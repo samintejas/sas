@@ -17,7 +17,8 @@
 //! `SAT_TRACK_H` and `SAT_PX_PER_BAR` set the arrange zoom.
 //! `SAT_KEY=<root>,<scale>` sets the project key (indexes into the scale
 //! lists); `SAT_ROLL=<words>` sets the piano roll: `fold`, `inkey`, `menu`
-//! (key chooser open), `zoom=<px per beat>`, `x0=<ticks>`, `row=<px>`, `gain` or `pan` (the lane under the notes shows that clip envelope).
+//! (key chooser open), `zoom=<px per beat>`, `x0=<ticks>`, `row=<px>`, `gain` or `pan` (the lane under the notes shows that clip envelope),
+//! `random` (the inspector's randomize page, with some amounts set) and `rolled` (the clip's notes randomized by them first).
 
 use sat_doc::sat_time::Ticks;
 use sat_ui::arrange::{ArrangeState, TransportView};
@@ -87,7 +88,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .find_map(|w| w.trim().strip_prefix(k).and_then(|v| v.strip_prefix('=')).map(str::to_owned))
     };
     let roll_has = |w: &str| roll_words.split(',').any(|x| x.trim() == w);
+    let mut random = sat_ui::randomize::Randomize::default();
+    if roll_has("random") || roll_has("rolled") {
+        use sat_ui::randomize::Param;
+        for (p, a) in [
+            (Param::Velocity, 0.4),
+            (Param::Timing, 0.15),
+            (Param::Length, 0.3),
+            (Param::Pan, 0.8),
+            (Param::Gain, 0.25),
+        ] {
+            random.set(p, a);
+        }
+    }
+    if roll_has("rolled") {
+        let clip = demo.doc.clips[&demo.selected].clone();
+        let (module, notes) = sat_ui::piano_roll::clip_notes(&demo.doc, clip.id);
+        let e = sat_ui::randomize::notes(&notes, &[], &random, Ticks(240), None, clip.length);
+        let envs = sat_ui::randomize::envelopes(&demo.doc, &clip, &e.notes, &[], &random);
+        let mut ops = vec![sat_doc::Op::WritePattern { module: module.unwrap(), clip: clip.id, notes: e.notes.into() }];
+        for (target, points) in envs {
+            ops.push(sat_doc::Op::SetClipEnvelope { clip: clip.id, target, points: points.into() });
+        }
+        let mut h = sat_doc::History::new(demo.doc.clone(), 4);
+        h.apply("randomize", ops).expect("randomize applies");
+        demo.doc = h.doc().clone();
+    }
     let roll = RollView {
+        inspector: if roll_has("random") || roll_has("rolled") {
+            sat_ui::piano_roll::Inspector::Random
+        } else {
+            sat_ui::piano_roll::Inspector::Notes
+        },
+        random,
         fold: roll_has("fold"),
         in_key: roll_has("inkey"),
         key_menu: roll_has("menu"),
