@@ -9,6 +9,7 @@ use crate::arrange::TransportView;
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Painter, TextStyle};
 use crate::panel::{self, PanelView, tab};
+pub use crate::quantize::Quantize;
 pub use crate::randomize::{NoteValue, Param, RandomMode, Randomize};
 
 pub use crate::panel::TABS_H;
@@ -314,6 +315,8 @@ pub struct RollView {
     pub random: Randomize,
     /// Which way the randomize page works.
     pub random_mode: RandomMode,
+    /// Quantize's settings.
+    pub quant: Quantize,
 }
 
 /// What the inspector beside the piano roll shows.
@@ -322,18 +325,21 @@ pub enum Inspector {
     /// The clip's notes at a glance.
     #[default]
     Notes,
+    /// Quantize: grid, strength, swing, humanize.
+    Quantize,
     /// Randomize: an amount per value and the roll button.
     Random,
 }
 
 impl Inspector {
     /// Every page, in tab order.
-    pub const ALL: [Inspector; 2] = [Inspector::Notes, Inspector::Random];
+    pub const ALL: [Inspector; 3] = [Inspector::Notes, Inspector::Quantize, Inspector::Random];
 
     /// Its tab label.
     pub fn label(self) -> &'static str {
         match self {
             Inspector::Notes => "notes",
+            Inspector::Quantize => "quantize",
             Inspector::Random => "randomize",
         }
     }
@@ -409,6 +415,7 @@ impl Default for RollView {
             inspector: Inspector::Notes,
             random: Randomize::default(),
             random_mode: RandomMode::EveryPlay,
+            quant: Quantize::default(),
         }
     }
 }
@@ -443,7 +450,8 @@ pub enum RollHit {
     Tool(Tool),
     /// The grid (snap) button.
     Snap,
-    /// The quantise button.
+    /// Quantize with the quantize page's settings (the toolbar button,
+    /// the page's button).
     Quantise,
     /// A lane in the chooser left of the lane under the notes.
     Lane(RollLane),
@@ -492,6 +500,17 @@ pub enum RollHit {
     },
     /// A randomize mode chip.
     RandomMode(RandomMode),
+    /// A quantize grid chip (index into the grids).
+    QuantGrid(usize),
+    /// A quantize slider, and its value at the point.
+    QuantSlider {
+        /// Which slider.
+        which: QuantSlider,
+        /// Value at the point, 0–1.
+        value: f32,
+    },
+    /// The quantize page's "starts" (true) or "ends" (false) chip.
+    QuantEdge(bool),
     /// Nothing editable.
     Nothing,
 }
@@ -530,7 +549,9 @@ pub struct RollGeom {
     /// The toolbar's dice button (randomize).
     pub dice: Rect,
     /// The inspector's tabs.
-    pub ins_tabs: [(Inspector, Rect); 2],
+    pub ins_tabs: [(Inspector, Rect); 3],
+    /// The quantize page, when the inspector shows it.
+    pub quant: Option<QuantPanel>,
     /// The randomize page, when the inspector shows it.
     pub random: Option<RandomPanel>,
 }
@@ -589,12 +610,100 @@ impl RandomPanel {
 }
 
 /// The inspector's tabs, at the top of the inspector at `ins`.
-fn inspector_tabs(ins: Rect) -> [(Inspector, Rect); 2] {
+fn inspector_tabs(ins: Rect) -> [(Inspector, Rect); 3] {
     let y = ins.y0 + 18.0;
     [
-        (Inspector::Notes, Rect::new(ins.x0 + 6.0, y - 11.0, ins.x0 + 64.0, y + 11.0)),
-        (Inspector::Random, Rect::new(ins.x0 + 70.0, y - 11.0, ins.x0 + 160.0, y + 11.0)),
+        (Inspector::Notes, Rect::new(ins.x0 + 6.0, y - 11.0, ins.x0 + 62.0, y + 11.0)),
+        (Inspector::Quantize, Rect::new(ins.x0 + 66.0, y - 11.0, ins.x0 + 146.0, y + 11.0)),
+        (Inspector::Random, Rect::new(ins.x0 + 150.0, y - 11.0, ins.x0 + 238.0, y + 11.0)),
     ]
+}
+
+/// A slider on the quantize page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuantSlider {
+    /// How far notes move to the grid.
+    Strength,
+    /// How late the off-beats fall.
+    Swing,
+    /// How much timing and velocity loosen after.
+    Humanize,
+}
+
+impl QuantSlider {
+    /// The sliders, in order.
+    pub const ALL: [QuantSlider; 3] = [QuantSlider::Strength, QuantSlider::Swing, QuantSlider::Humanize];
+
+    /// Its label.
+    pub fn label(self) -> &'static str {
+        match self {
+            QuantSlider::Strength => "strength",
+            QuantSlider::Swing => "swing",
+            QuantSlider::Humanize => "humanize",
+        }
+    }
+
+    /// Its value in `q`.
+    pub fn get(self, q: &Quantize) -> f32 {
+        match self {
+            QuantSlider::Strength => q.strength,
+            QuantSlider::Swing => q.swing,
+            QuantSlider::Humanize => q.humanize,
+        }
+    }
+
+    /// Sets its value in `q`.
+    pub fn set(self, q: &mut Quantize, v: f32) {
+        let v = v.clamp(0.0, 1.0);
+        match self {
+            QuantSlider::Strength => q.strength = v,
+            QuantSlider::Swing => q.swing = v,
+            QuantSlider::Humanize => q.humanize = v,
+        }
+    }
+}
+
+/// The quantize page of the inspector.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuantPanel {
+    /// A chip per grid, in [`crate::quantize::GRIDS`] order.
+    pub grids: Vec<Rect>,
+    /// The sliders: the row and the slider inside it.
+    pub sliders: [(QuantSlider, Rect, Rect); 3],
+    /// The "starts" and "ends" chips.
+    pub starts: Rect,
+    /// See `starts`.
+    pub ends: Rect,
+    /// The quantize button.
+    pub apply: Rect,
+}
+
+impl QuantPanel {
+    fn new(ins: Rect) -> QuantPanel {
+        let n = crate::quantize::GRIDS.len() as f64;
+        let (x0, x1) = (ins.x0 + 8.0, ins.x1 - 8.0);
+        let w = (x1 - x0 - (n - 1.0) * 4.0) / n;
+        let cy = ins.y0 + 46.0;
+        let grids = (0..crate::quantize::GRIDS.len())
+            .map(|i| {
+                let x = x0 + i as f64 * (w + 4.0);
+                Rect::new(x, cy - 10.0, x + w, cy + 10.0)
+            })
+            .collect();
+        let y0 = ins.y0 + 66.0;
+        let sliders = QuantSlider::ALL.map(|k| {
+            let i = QuantSlider::ALL.iter().position(|x| *x == k).unwrap() as f64;
+            let y = y0 + i * 22.0;
+            let row = Rect::new(x0, y, x1, y + 19.0);
+            (k, row, Rect::new(row.x0 + 74.0, y, row.x1 - 46.0, y + 19.0))
+        });
+        let y = y0 + 3.0 * 22.0 + 2.0;
+        let half = (x1 - x0 - 4.0) / 2.0;
+        let starts = Rect::new(x0, y, x0 + half, y + 20.0);
+        let ends = Rect::new(x0 + half + 4.0, y, x1, y + 20.0);
+        let apply = Rect::new(x0, y + 26.0, x1, y + 50.0);
+        QuantPanel { grids, sliders, starts, ends, apply }
+    }
 }
 
 /// The key chooser under the key button.
@@ -692,6 +801,7 @@ pub fn geometry(doc: &Document, clip: Option<ClipId>, r: Rect, view: &RollView) 
         dice,
         ins_tabs: inspector_tabs(ins),
         random: (view.inspector == Inspector::Random).then(|| RandomPanel::new(ins, view.random_mode)),
+        quant: (view.inspector == Inspector::Quantize).then(|| QuantPanel::new(ins)),
     })
 }
 
@@ -744,6 +854,23 @@ impl RollGeom {
         }
         if let Some((k, _)) = self.ins_tabs.iter().find(|(_, r)| r.contains(pt)) {
             return RollHit::Inspector(*k);
+        }
+        if let Some(qp) = &self.quant {
+            if qp.apply.contains(pt) {
+                return RollHit::Quantise;
+            }
+            if let Some(i) = qp.grids.iter().position(|r| r.contains(pt)) {
+                return RollHit::QuantGrid(i);
+            }
+            if qp.starts.contains(pt) {
+                return RollHit::QuantEdge(true);
+            }
+            if qp.ends.contains(pt) {
+                return RollHit::QuantEdge(false);
+            }
+            if let Some((k, _, s)) = qp.sliders.iter().find(|(_, r, _)| r.contains(pt)) {
+                return RollHit::QuantSlider { which: *k, value: RandomPanel::amount_at(*s, pt.x) };
+            }
         }
         if let Some(rp) = &self.random {
             if rp.apply.is_some_and(|r| r.contains(pt)) {
@@ -1177,9 +1304,10 @@ pub fn draw(
         let st = TextStyle::mono(12.0, if on { c.text_max } else { c.text_secondary });
         p.text(tr.center().x, tr.center().y, k.label(), &st, Align::Center);
     }
-    match &geom.random {
-        Some(rp) => draw_random(p, th, rp, view, &notes, ins, shade && (view.in_key || view.fold)),
-        None => draw_note_info(p, th, clip, &notes, ins),
+    match (&geom.random, &geom.quant) {
+        (Some(rp), _) => draw_random(p, th, rp, view, &notes, ins, shade && (view.in_key || view.fold)),
+        (_, Some(qp)) => draw_quant(p, th, qp, view, &notes),
+        _ => draw_note_info(p, th, clip, &notes, ins),
     }
     if let Some(m) = &geom.key_menu {
         draw_key_menu(p, th, m, doc.key);
@@ -1207,6 +1335,48 @@ fn draw_note_info(p: &mut Painter<'_>, th: &Theme, clip: &Clip, notes: &[Note], 
         p.text(row.x1 - 8.0, y, &v, &TextStyle::mono(11.5, c.text_strong), Align::Right);
         y += 26.0;
     }
+}
+
+/// The inspector's quantize page: grid chips, sliders, which edges move
+/// and the quantize button.
+fn draw_quant(p: &mut Painter<'_>, th: &Theme, qp: &QuantPanel, view: &RollView, notes: &[Note]) {
+    let c = &th.c;
+    let q = &view.quant;
+    for (i, r) in qp.grids.iter().enumerate() {
+        crate::area::button(p, th, *r, crate::quantize::GRIDS[i].1, q.grid == i);
+    }
+    for (k, row, sl) in &qp.sliders {
+        let a = k.get(q);
+        let dim = *k == QuantSlider::Swing && q.triplet();
+        let on = a > 0.0 && !dim;
+        p.rrect(*row, 4.0, c.bg_field);
+        let lc = if on { c.text_strong } else { c.text_secondary };
+        p.text(row.x0 + 8.0, row.center().y, k.label(), &TextStyle::mono(11.0, lc), Align::Left);
+        let cy = sl.center().y;
+        p.rrect(Rect::new(sl.x0, cy - 2.0, sl.x1, cy + 2.0), 2.0, c.bg_fill);
+        let x = sl.x0 + sl.width() * a as f64;
+        if on {
+            p.rrect(Rect::new(sl.x0, cy - 2.0, x.max(sl.x0 + 4.0), cy + 2.0), 2.0, c.accent_primary);
+        }
+        p.circle(Point::new(x, cy), 4.5, if on { c.accent_primary } else { c.text_secondary });
+        let v = if dim {
+            "triplet".into()
+        } else if a > 0.0 {
+            format!("{:.0}%", a * 100.0)
+        } else {
+            "off".into()
+        };
+        p.text(row.x1 - 8.0, row.center().y, &v, &TextStyle::mono(11.0, lc), Align::Right);
+    }
+    crate::area::button(p, th, qp.starts, "starts", q.starts);
+    crate::area::button(p, th, qp.ends, "ends", q.ends);
+    let n = if view.selected.is_empty() { notes.len() } else { view.selected.len() };
+    let live = n > 0 && (q.starts || q.ends);
+    let b = qp.apply;
+    p.rrect(b, 5.0, if live { c.accent_primary_subtle } else { c.bg_field });
+    let col = if live { c.accent_primary } else { c.text_secondary };
+    let label = if view.selected.is_empty() { format!("quantize all {n}") } else { format!("quantize {n} selected") };
+    p.text(b.center().x, b.center().y, &label, &TextStyle::mono(12.0, col).medium(), Align::Center);
 }
 
 /// The inspector's randomize page: what it applies to, a slider per value
@@ -1305,7 +1475,20 @@ mod tests {
         let g = geometry(&demo.doc, Some(demo.selected), r, &view).unwrap();
         assert!(g.random.is_none(), "the notes page is shown first");
         assert_eq!(g.hit(&[], g.dice.center()), RollHit::Dice);
-        assert_eq!(g.hit(&[], g.ins_tabs[1].1.center()), RollHit::Inspector(Inspector::Random));
+        assert_eq!(g.hit(&[], g.ins_tabs[2].1.center()), RollHit::Inspector(Inspector::Random));
+        assert_eq!(g.hit(&[], g.ins_tabs[1].1.center()), RollHit::Inspector(Inspector::Quantize));
+        let qv = RollView { inspector: Inspector::Quantize, ..RollView::default() };
+        let qg = geometry(&demo.doc, Some(demo.selected), r, &qv).unwrap();
+        let qp = qg.quant.clone().unwrap();
+        assert!(qp.apply.y1 <= r.y1, "the quantize button fits a default-height panel");
+        assert_eq!(qg.hit(&[], qp.apply.center()), RollHit::Quantise);
+        assert_eq!(qg.hit(&[], qp.grids[4].center()), RollHit::QuantGrid(4));
+        assert_eq!(qg.hit(&[], qp.ends.center()), RollHit::QuantEdge(false));
+        let (_, _, sl) = qp.sliders[1];
+        assert!(matches!(
+            qg.hit(&[], Point::new(sl.x0 + sl.width() / 2.0, sl.center().y)),
+            RollHit::QuantSlider { which: QuantSlider::Swing, .. }
+        ));
         view.inspector = Inspector::Random;
         let g = geometry(&demo.doc, Some(demo.selected), r, &view).unwrap();
         // every play first: ranges, no button

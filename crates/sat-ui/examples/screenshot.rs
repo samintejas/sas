@@ -20,7 +20,7 @@
 //! (key chooser open), `zoom=<px per beat>`, `x0=<ticks>`, `row=<px>`, `gain` or `pan` (the lane under the notes shows that clip envelope),
 //! `npan`/`ngain` (note pan or gain lane), `random` (the inspector's randomize page, every play; with `now`, the
 //! scatter-once page with some amounts set), `rolled` (the clip's notes scattered once first) and `ranges` (the
-//! clip's notes given every-play ranges first).
+//! clip's notes given every-play ranges first); `quant` shows the quantize page.
 
 use sat_doc::sat_time::Ticks;
 use sat_ui::arrange::{ArrangeState, TransportView};
@@ -127,10 +127,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let roll = RollView {
         inspector: if roll_has("random") || roll_has("rolled") || roll_has("ranges") {
             sat_ui::piano_roll::Inspector::Random
+        } else if roll_has("quant") {
+            sat_ui::piano_roll::Inspector::Quantize
         } else {
             sat_ui::piano_roll::Inspector::Notes
         },
         random,
+        quant: if roll_has("quant") {
+            sat_ui::quantize::Quantize { strength: 0.75, swing: 0.4, humanize: 0.15, ..Default::default() }
+        } else {
+            Default::default()
+        },
         random_mode: if roll_has("now") || roll_has("rolled") {
             sat_ui::randomize::RandomMode::Now
         } else {
