@@ -344,8 +344,16 @@ mod roll {
         let g = geometry(&d.doc, Some(c.id), panel(), &RollView::default()).unwrap();
         assert!(g.envelope.is_none(), "velocity by default");
         for (k, r) in g.lanes {
-            assert_eq!(g.hit(&notes, r.center()), RollHit::Lane(k));
+            let want = if k == RollLane::Cc { RollHit::CcMenu } else { RollHit::Lane(k) };
+            assert_eq!(g.hit(&notes, r.center()), want);
         }
+        // the cc picker lists the track's knobs; picking one is a hit on it
+        let v = RollView { cc_menu: true, ..Default::default() };
+        let g = geometry(&d.doc, Some(c.id), panel(), &v).unwrap();
+        let m = g.cc_menu.clone().unwrap();
+        let (i, e) = m.entries.iter().enumerate().find(|(_, e)| e.target.is_some()).unwrap();
+        assert_eq!(g.hit(&notes, e.rect.center()), RollHit::CcPick(i));
+        assert!(m.entries.iter().all(|e| m.rect.contains(e.rect.center())));
         // the pan lane shows the clip's envelope: points hit, empty space adds
         let v = RollView { lane: RollLane::EnvPan, ..Default::default() };
         let g = geometry(&d.doc, Some(c.id), panel(), &v).unwrap();

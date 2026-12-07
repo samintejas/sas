@@ -1221,6 +1221,16 @@ impl App {
         let (Some(g), Some((_, _, notes, len))) = (self.roll_geom.clone(), self.roll_target()) else { return };
         let shift = self.mods.shift_key();
         let hit = g.hit(&notes, pt);
+        // any press closes the cc picker (a press inside it, off an entry, keeps it)
+        let was_cc_menu = std::mem::take(&mut self.roll.cc_menu);
+        if was_cc_menu && matches!(hit, RollHit::Nothing) && g.cc_menu.as_ref().is_some_and(|m| m.rect.contains(pt)) {
+            self.roll.cc_menu = true;
+        }
+        // the cc lane edits nothing until it has a target
+        let hit = match hit {
+            RollHit::Velocity { .. } if self.roll.lane.note_value().is_none() => RollHit::Nothing,
+            h => h,
+        };
         if !matches!(hit, RollHit::KeyButton | RollHit::Root(_) | RollHit::Scale(_)) {
             let was = std::mem::take(&mut self.roll.key_menu);
             if was && g.key_menu.as_ref().is_some_and(|m| m.rect.contains(pt)) {
@@ -1231,6 +1241,16 @@ impl App {
         let scaled = (self.roll.in_key || self.roll.fold) && key.scale != 0;
         match hit {
             RollHit::KeyButton => self.roll.key_menu = !self.roll.key_menu,
+            RollHit::CcMenu => {
+                self.roll.lane = piano_roll::RollLane::Cc;
+                self.roll.cc_menu = !was_cc_menu;
+            }
+            RollHit::CcPick(i) => {
+                if let Some(t) = g.cc_menu.as_ref().and_then(|m| m.entries.get(i)).and_then(|e| e.target.clone()) {
+                    self.roll.cc = Some(t);
+                    self.roll.lane = piano_roll::RollLane::Cc;
+                }
+            }
             RollHit::Root(root) => self.edit("key", vec![Op::SetKey { key: sat_doc::Key { root, ..key } }]),
             RollHit::Scale(scale) => self.edit("key", vec![Op::SetKey { key: sat_doc::Key { scale, ..key } }]),
             RollHit::Fold => {

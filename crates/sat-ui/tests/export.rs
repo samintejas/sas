@@ -59,3 +59,64 @@ fn a_song_export_runs_on_until_its_tail_falls_silent() {
     assert!(l.len() <= bar + (sat_compile::MAX_TAIL_SECS * SR) as usize);
     assert!(l[l.len() - 100..].iter().all(|x| x.abs() < 1e-3), "it ends quiet");
 }
+
+/// The demo with the bass clip "bass b" carrying a lane for its voice-out
+/// level (a CC lane): `points` as (sixteenth, dB, hold).
+fn with_level_lane(points: &[(i64, f32, bool)]) -> (sat_ui::demo::Demo, sat_doc::TrackId) {
+    use sat_doc::{Breakpoint, Curve, Op, ParamTarget};
+    let mut d = demo();
+    let clip = d.doc.clips.values().find(|c| c.name == "bass b").unwrap().clone();
+    let grid = d.doc.tracks[&clip.track].instrument_grid.unwrap();
+    let vo = d
+        .doc
+        .modules
+        .values()
+        .find(|m| m.grid == grid && m.kind == sat_modules::instrument::VOICE_OUT)
+        .expect("a voice out")
+        .id;
+    let pts: Vec<Breakpoint> = points
+        .iter()
+        .map(|&(s, v, hold)| Breakpoint {
+            tick: Ticks::sixteenths(s),
+            value: v,
+            curve: if hold { Curve::Hold } else { Curve::Linear },
+        })
+        .collect();
+    let mut h = sat_doc::History::new(d.doc.clone(), 4);
+    h.apply(
+        "lane",
+        vec![Op::SetClipEnvelope {
+            clip: clip.id,
+            target: ParamTarget::Module { module: vo, param: "level".into() },
+            points: pts.into(),
+        }],
+    )
+    .unwrap();
+    d.doc = h.doc().clone();
+    (d, clip.track)
+}
+
+#[test]
+fn a_clip_lane_drives_its_parameter_where_the_clip_plays() {
+    let peak = |x: &[f32]| x.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let (plain, track) = with_level_lane(&[]);
+    // bars 5–6, where "bass b" plays
+    let bar = (60.0 / 124.0 * 4.0 * SR) as usize;
+    let (l0, _) = sat_compile::render_track(&plain.doc, plain.sounds.sounds(), SR, track).unwrap();
+    let l0 = &l0[4 * bar + bar / 4..6 * bar];
+    // every demo gets fresh ids, so each render names its own track
+    let (quiet, qtrack) = with_level_lane(&[(0, -60.0, true)]);
+    let (l1, _) = sat_compile::render_track(&quiet.doc, quiet.sounds.sounds(), SR, qtrack).unwrap();
+    // from the second beat (the bar before rings into the first)
+    let l1 = &l1[4 * bar + bar / 4..6 * bar];
+    assert!(peak(l0) > 0.05, "the bass plays");
+    assert!(peak(l1) < peak(l0) * 0.05, "the lane holds it at -60 dB: {} vs {}", peak(l1), peak(l0));
+    // a ramp exports sample for sample as it plays, whatever the callbacks
+    let (ramp, _) = with_level_lane(&[(0, -40.0, false), (16, 0.0, false)]);
+    let (from, to) = (bars(4), bars(6));
+    let (l, _) = sat_compile::render_range(&ramp.doc, ramp.sounds.sounds(), SR, from, to, false).unwrap();
+    for cb in [240, 441] {
+        let p = playback(&ramp, from, cb, l.len());
+        assert_eq!(p.iter().zip(&l).position(|(a, b)| a != b), None, "callbacks of {cb}");
+    }
+}

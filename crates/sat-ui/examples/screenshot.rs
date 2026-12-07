@@ -20,7 +20,7 @@
 //! (key chooser open), `zoom=<px per beat>`, `x0=<ticks>`, `row=<px>`, `gain` or `pan` (the lane under the notes shows that clip envelope),
 //! `npan`/`ngain` (note pan or gain lane), `random` (the inspector's randomize page, every play; with `now`, the
 //! scatter-once page with some amounts set), `rolled` (the clip's notes scattered once first) and `ranges` (the
-//! clip's notes given every-play ranges first); `quant` shows the quantize page.
+//! clip's notes given every-play ranges first); `quant` shows the quantize page; `cc` a cc lane, `ccmenu` its picker.
 
 use sat_doc::sat_time::Ticks;
 use sat_ui::arrange::{ArrangeState, TransportView};
@@ -124,7 +124,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         h.apply("randomize", ops).expect("randomize applies");
         demo.doc = h.doc().clone();
     }
+    // `cc` gives the clip a cc lane for its filter cutoff (or first knob) and shows it; `ccmenu` opens the picker
+    let mut cc = None;
+    if roll_has("cc") || roll_has("ccmenu") {
+        use sat_doc::{Breakpoint, Curve, Op};
+        let clip = demo.doc.clips[&demo.selected].clone();
+        let targets = sat_ui::piano_roll::cc_targets(&demo.doc, clip.track);
+        let pick = targets
+            .iter()
+            .filter_map(|(t, l)| t.clone().map(|t| (t, l)))
+            .find(|(_, l)| l.contains("cutoff"))
+            .or_else(|| targets.iter().find_map(|(t, l)| t.clone().map(|t| (t, l))))
+            .map(|(t, _)| t);
+        if let Some(t) = pick {
+            let lo = sat_ui::automation::value_at(&demo.doc, &t, 0.25);
+            let hi = sat_ui::automation::value_at(&demo.doc, &t, 0.85);
+            let q = clip.length.0 / 8;
+            let pts: Vec<Breakpoint> = (0..8)
+                .map(|k| Breakpoint {
+                    tick: Ticks(k * q),
+                    value: if k % 2 == 0 { lo } else { hi },
+                    curve: if k % 4 == 3 { Curve::Hold } else { Curve::Linear },
+                })
+                .collect();
+            let mut h = sat_doc::History::new(demo.doc.clone(), 4);
+            h.apply("cc", vec![Op::SetClipEnvelope { clip: clip.id, target: t.clone(), points: pts.into() }])
+                .expect("cc lane applies");
+            demo.doc = h.doc().clone();
+            cc = Some(t);
+        }
+    }
     let roll = RollView {
+        cc,
+        cc_menu: roll_has("ccmenu"),
         inspector: if roll_has("random") || roll_has("rolled") || roll_has("ranges") {
             sat_ui::piano_roll::Inspector::Random
         } else if roll_has("quant") {
@@ -154,6 +186,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             sat_ui::piano_roll::RollLane::Pan
         } else if roll_has("ngain") {
             sat_ui::piano_roll::RollLane::Gain
+        } else if roll_has("cc") || roll_has("ccmenu") {
+            sat_ui::piano_roll::RollLane::Cc
         } else {
             sat_ui::piano_roll::RollLane::Velocity
         },

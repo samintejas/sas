@@ -243,6 +243,21 @@ fn clips_carry_envelopes_for_their_own_tracks_gain_and_pan() {
     // no points removes it
     f.h.apply("clear", [Op::SetClipEnvelope { clip: f.clip, target: pan, points: Vector::new() }]).unwrap();
     assert!(f.h.doc().clips[&f.clip].envelopes.is_empty());
+    // its own grids' macros and module parameters too (CC lanes); not another track's
+    let grid = f.h.doc().tracks[&f.track].source_grid.unwrap();
+    let mac = ParamTarget::Macro { grid, index: 0 };
+    f.h.apply("cc", [Op::SetClipEnvelope { clip: f.clip, target: mac, points: Vector::from(vec![pt(0, 0.5)]) }])
+        .unwrap();
+    let (other, op) = Op::add_track("keys", None, 1);
+    f.h.apply("add track", [op]).unwrap();
+    let theirs = ParamTarget::Macro { grid: f.h.doc().tracks[&other].source_grid.unwrap(), index: 0 };
+    assert!(
+        f.h.apply(
+            "bad",
+            [Op::SetClipEnvelope { clip: f.clip, target: theirs, points: Vector::from(vec![pt(0, 0.5)]) }]
+        )
+        .is_err()
+    );
 }
 
 #[test]

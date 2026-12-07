@@ -22,7 +22,7 @@ pub const INSPECTOR_W: f64 = 296.0;
 /// Height of the beat ruler.
 pub const BEATS_H: f64 = 20.0;
 /// Height of the lane under the notes.
-pub const VEL_H: f64 = 84.0;
+pub const VEL_H: f64 = 96.0;
 
 fn is_black(p: u8) -> bool {
     matches!(p % 12, 1 | 3 | 6 | 8 | 10)
@@ -317,6 +317,10 @@ pub struct RollView {
     pub random_mode: RandomMode,
     /// Quantize's settings.
     pub quant: Quantize,
+    /// What the CC lane edits.
+    pub cc: Option<ParamTarget>,
+    /// The CC lane picker is open.
+    pub cc_menu: bool,
 }
 
 /// What the inspector beside the piano roll shows.
@@ -361,12 +365,15 @@ pub enum RollLane {
     EnvGain,
     /// The clip's pan envelope.
     EnvPan,
+    /// A CC lane: the clip's lane for the macro or module parameter in
+    /// [`RollView::cc`].
+    Cc,
 }
 
 impl RollLane {
     /// Every lane, in chooser order.
-    pub const ALL: [RollLane; 5] =
-        [RollLane::Velocity, RollLane::Pan, RollLane::Gain, RollLane::EnvGain, RollLane::EnvPan];
+    pub const ALL: [RollLane; 6] =
+        [RollLane::Velocity, RollLane::Pan, RollLane::Gain, RollLane::EnvGain, RollLane::EnvPan, RollLane::Cc];
 
     /// Its label in the chooser (envelope lanes also get an envelope icon).
     pub fn label(self) -> &'static str {
@@ -374,6 +381,7 @@ impl RollLane {
             RollLane::Velocity => "vel",
             RollLane::Pan | RollLane::EnvPan => "pan",
             RollLane::Gain | RollLane::EnvGain => "gain",
+            RollLane::Cc => "cc",
         }
     }
 
@@ -383,6 +391,7 @@ impl RollLane {
             RollLane::Velocity | RollLane::Pan | RollLane::Gain => None,
             RollLane::EnvGain => Some(ParamTarget::Gain(track)),
             RollLane::EnvPan => Some(ParamTarget::Pan(track)),
+            RollLane::Cc => None,
         }
     }
 
@@ -416,6 +425,8 @@ impl Default for RollView {
             random: Randomize::default(),
             random_mode: RandomMode::EveryPlay,
             quant: Quantize::default(),
+            cc: None,
+            cc_menu: false,
         }
     }
 }
@@ -500,6 +511,10 @@ pub enum RollHit {
     },
     /// A randomize mode chip.
     RandomMode(RandomMode),
+    /// The CC lane's row in the lane chooser: pick what it edits.
+    CcMenu,
+    /// An entry of the CC lane picker (index into its entries).
+    CcPick(usize),
     /// A quantize grid chip (index into the grids).
     QuantGrid(usize),
     /// A quantize slider, and its value at the point.
@@ -543,7 +558,9 @@ pub struct RollGeom {
     /// The key chooser, when open: its panel, its roots and its scales.
     pub key_menu: Option<KeyMenu>,
     /// The lane chooser, left of the lane under the notes.
-    pub lanes: [(RollLane, Rect); 5],
+    pub lanes: [(RollLane, Rect); 6],
+    /// The CC lane picker, when open.
+    pub cc_menu: Option<CcMenu>,
     /// The envelope the lane edits, with its points on screen.
     pub envelope: Option<(ParamTarget, Vec<Point>)>,
     /// The toolbar's dice button (randomize).
@@ -775,7 +792,11 @@ pub fn geometry(doc: &Document, clip: Option<ClipId>, r: Rect, view: &RollView) 
         Rect::new(zx - 52.0, ty - 11.0, zx, ty + 11.0),
     ];
     let lanes = lane_chooser(&layout, area);
-    let envelope = view.lane.target(clip.track).map(|t| {
+    let lane_target = match view.lane {
+        RollLane::Cc => view.cc.clone(),
+        l => l.target(clip.track),
+    };
+    let envelope = lane_target.map(|t| {
         let pts = clip.envelopes.get(&t).map_or_else(Vec::new, |ps| {
             ps.iter()
                 .map(|b| Point::new(layout.x_of(b.tick), env_y(&layout, crate::automation::pos_of(doc, &t, b.value))))
@@ -802,13 +823,16 @@ pub fn geometry(doc: &Document, clip: Option<ClipId>, r: Rect, view: &RollView) 
         ins_tabs: inspector_tabs(ins),
         random: (view.inspector == Inspector::Random).then(|| RandomPanel::new(ins, view.random_mode)),
         quant: (view.inspector == Inspector::Quantize).then(|| QuantPanel::new(ins)),
+        cc_menu: view
+            .cc_menu
+            .then(|| CcMenu::new(doc, clip.track, Rect::new(r.x0, tools_y0 + TOOLS_H, roll_right, r.y1))),
     })
 }
 
 /// The lane chooser's buttons, stacked in the keyboard column beside the
 /// lane under the notes.
-fn lane_chooser(l: &RollLayout, area: Rect) -> [(RollLane, Rect); 5] {
-    let h = (l.vel.height() - 6.0) / 5.0;
+fn lane_chooser(l: &RollLayout, area: Rect) -> [(RollLane, Rect); 6] {
+    let h = (l.vel.height() - 6.0) / 6.0;
     RollLane::ALL.map(|k| {
         let i = RollLane::ALL.iter().position(|x| *x == k).unwrap() as f64;
         let y = l.vel.y0 + 3.0 + i * h;
@@ -826,9 +850,110 @@ pub fn env_pos(l: &RollLayout, y: f64) -> f64 {
     crate::automation::pos_at(l.vel, y)
 }
 
+/// One entry of the CC lane picker: a heading (a grid or module name) or a
+/// macro or module parameter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CcEntry {
+    /// The parameter, or `None` for a heading.
+    pub target: Option<ParamTarget>,
+    /// What it shows.
+    pub label: String,
+    /// Where it is.
+    pub rect: Rect,
+}
+
+/// The CC lane picker: the track's assigned macros and the parameters of
+/// its instrument and fx modules, in columns over the roll.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CcMenu {
+    /// The whole panel.
+    pub rect: Rect,
+    /// Its entries.
+    pub entries: Vec<CcEntry>,
+}
+
+/// The macros and module parameters a clip on `track` can carry a CC lane
+/// for, as (target or heading, label), in picker order.
+pub fn cc_targets(doc: &Document, track: TrackId) -> Vec<(Option<ParamTarget>, String)> {
+    let Some(tr) = doc.tracks.get(&track) else { return Vec::new() };
+    let grids: Vec<GridId> = tr.instrument_grid.into_iter().chain(tr.fx_grids.iter().copied()).collect();
+    let mut out = Vec::new();
+    let macros: Vec<(ParamTarget, String)> = grids
+        .iter()
+        .filter_map(|g| doc.grids.get(g))
+        .flat_map(|g| g.slots.iter().map(move |(i, s)| (ParamTarget::Macro { grid: g.id, index: *i }, s.name.clone())))
+        .collect();
+    if !macros.is_empty() {
+        out.push((None, "macros".to_string()));
+        out.extend(macros.into_iter().map(|(t, n)| (Some(t), n)));
+    }
+    for g in &grids {
+        for m in doc.modules_on(*g) {
+            let specs = sat_modules::params_of(&m.kind);
+            if specs.is_empty() {
+                continue;
+            }
+            out.push((None, m.name.clone()));
+            out.extend(
+                specs
+                    .iter()
+                    .map(|s| (Some(ParamTarget::Module { module: m.id, param: s.key.into() }), s.label.to_string())),
+            );
+        }
+    }
+    out
+}
+
+/// What a CC lane is called: "macro name" or "module · param".
+pub fn cc_name(doc: &Document, target: &ParamTarget) -> String {
+    match target {
+        ParamTarget::Macro { grid, index } => doc
+            .grids
+            .get(grid)
+            .and_then(|g| g.slots.get(index))
+            .map_or_else(|| format!("macro {}", index + 1), |s| s.name.clone()),
+        ParamTarget::Module { module, param } => doc.modules.get(module).map_or_else(String::new, |m| {
+            let label = sat_modules::spec(&m.kind, param).map_or(param.as_str(), |s| s.label);
+            format!("{} · {label}", m.name)
+        }),
+        t => crate::automation::target_name(t).to_string(),
+    }
+}
+
+impl CcMenu {
+    /// Lays the picker out over `area` (the roll), in columns of entries.
+    fn new(doc: &Document, track: TrackId, area: Rect) -> CcMenu {
+        let rect = area.inset(-6.0);
+        let (row, col_w) = (17.0, 132.0);
+        let rows = (((rect.height() - 34.0) / row).floor() as usize).max(1);
+        let entries = cc_targets(doc, track)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, (target, label))| {
+                let (c, r) = ((i / rows) as f64, (i % rows) as f64);
+                let x = rect.x0 + 10.0 + c * (col_w + 6.0);
+                if x + col_w > rect.x1 {
+                    return None;
+                }
+                let y = rect.y0 + 26.0 + r * row;
+                Some(CcEntry { target, label, rect: Rect::new(x, y, x + col_w, y + row - 2.0) })
+            })
+            .collect();
+        CcMenu { rect, entries }
+    }
+}
+
 impl RollGeom {
     /// What is under `pt`, given the clip's `notes`.
     pub fn hit(&self, notes: &[Note], pt: Point) -> RollHit {
+        if let Some(m) = &self.cc_menu {
+            if let Some(i) = m.entries.iter().position(|e| e.target.is_some() && e.rect.contains(pt)) {
+                return RollHit::CcPick(i);
+            }
+            if m.rect.contains(pt) {
+                return RollHit::Nothing;
+            }
+        }
         if let Some(m) = &self.key_menu {
             if let Some(i) = m.roots.iter().position(|r| r.contains(pt)) {
                 return RollHit::Root(i as u8);
@@ -888,7 +1013,7 @@ impl RollGeom {
             }
         }
         if let Some((k, _)) = self.lanes.iter().find(|(_, r)| r.contains(pt)) {
-            return RollHit::Lane(*k);
+            return if *k == RollLane::Cc { RollHit::CcMenu } else { RollHit::Lane(*k) };
         }
         if let Some(i) = self.zoom.iter().position(|r| r.contains(pt)) {
             return match i {
@@ -965,10 +1090,11 @@ fn draw_envelope(
     }
     if pts.is_empty() {
         let hint = match target {
-            ParamTarget::Pan(_) => "click to add pan points that play when the clip is launched",
-            _ => "click to add gain points that play when the clip is launched",
+            ParamTarget::Pan(_) => "click to add pan points that play when the clip is launched".to_string(),
+            ParamTarget::Gain(_) => "click to add gain points that play when the clip is launched".to_string(),
+            t => format!("click to add {} points that play with the clip", cc_name(doc, t)),
         };
-        p.text(r.x0 + 10.0, r.center().y, hint, &TextStyle::mono(10.0, c.text_secondary), Align::Left);
+        p.text(r.x0 + 10.0, r.center().y, &hint, &TextStyle::mono(10.0, c.text_secondary), Align::Left);
         return;
     }
     p.clip(r, |p| {
@@ -1226,7 +1352,13 @@ pub fn draw(
         p.hline(rl.vel.x0, rl.vel.x1, rl.vel.y0, c.border_default);
         for (k, r) in &geom.lanes {
             let on = *k == view.lane;
-            let has = k.target(clip.track).is_some_and(|t| clip.envelopes.contains_key(&t));
+            let has = match k {
+                // a dot marks a clip with any cc lane
+                RollLane::Cc => {
+                    clip.envelopes.keys().any(|t| matches!(t, ParamTarget::Module { .. } | ParamTarget::Macro { .. }))
+                }
+                k => k.target(clip.track).is_some_and(|t| clip.envelopes.contains_key(&t)),
+            };
             if on {
                 p.rrect(*r, 3.0, c.accent_primary_subtle);
             }
@@ -1244,6 +1376,19 @@ pub fn draw(
                 // a dot marks an envelope the clip carries
                 p.circle(Point::new(r.x1 - 6.0, r.center().y), 2.0, c.accent_primary);
             }
+        }
+        if let (RollLane::Cc, Some((t, _))) = (view.lane, &geom.envelope) {
+            let name = cc_name(doc, t);
+            p.text(rl.vel.x0 + 8.0, rl.vel.y0 + 9.0, &name, &TextStyle::mono(9.5, c.accent_primary), Align::Left);
+        }
+        if view.lane == RollLane::Cc && geom.envelope.is_none() {
+            p.text(
+                rl.vel.x0 + 10.0,
+                rl.vel.center().y,
+                "click cc to pick a macro or knob for this lane",
+                &TextStyle::mono(10.0, c.text_secondary),
+                Align::Left,
+            );
         }
         if let Some((t, pts)) = &geom.envelope {
             let curves: Vec<Curve> =
@@ -1311,6 +1456,9 @@ pub fn draw(
     }
     if let Some(m) = &geom.key_menu {
         draw_key_menu(p, th, m, doc.key);
+    }
+    if let Some(m) = &geom.cc_menu {
+        draw_cc_menu(p, th, m, view.cc.as_ref());
     }
     Some(geom)
 }
@@ -1446,6 +1594,35 @@ fn draw_random(
     let x0 = b.center().x - (w + 20.0) / 2.0;
     icons::draw(p, Icon::Dice, Rect::new(x0, b.center().y - 6.5, x0 + 13.0, b.center().y + 6.5), col);
     p.text(x0 + 20.0, b.center().y, "randomize", &st, Align::Left);
+}
+
+fn draw_cc_menu(p: &mut Painter<'_>, th: &Theme, m: &CcMenu, on: Option<&ParamTarget>) {
+    let c = &th.c;
+    p.rrect(m.rect.inflate(1.0, 1.0), 7.0, Rgba::new(0, 0, 0, 120));
+    p.rrect(m.rect, 6.0, c.bg_raised);
+    p.rrect_stroke(m.rect.inset(-0.5), 6.0, 1.0, c.border_strong);
+    let title = if m.entries.is_empty() {
+        "this track's instrument and fx have no knobs to put on a cc lane"
+    } else {
+        "cc lane: a macro or knob that plays with the clip"
+    };
+    p.text(m.rect.x0 + 10.0, m.rect.y0 + 13.0, title, &TextStyle::mono(10.5, c.text_secondary), Align::Left);
+    for e in &m.entries {
+        let cy = e.rect.center().y;
+        match &e.target {
+            None => {
+                p.text(e.rect.x0 + 2.0, cy, &e.label, &TextStyle::mono(10.5, c.accent_primary).medium(), Align::Left);
+            }
+            Some(t) => {
+                let sel = on == Some(t);
+                if sel {
+                    p.rrect(e.rect, 3.0, c.accent_primary_subtle);
+                }
+                let col = if sel { c.accent_primary } else { c.text_strong };
+                p.text(e.rect.x0 + 10.0, cy, &e.label, &TextStyle::mono(10.5, col), Align::Left);
+            }
+        }
+    }
 }
 
 fn draw_key_menu(p: &mut Painter<'_>, th: &Theme, m: &KeyMenu, key: Key) {
