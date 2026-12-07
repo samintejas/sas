@@ -152,7 +152,8 @@ pub enum Op {
     DuplicateClip { src: ClipId, id: ClipId, cable: Option<CableId> },
     /// Makes a clip an audio clip (takes and comp), or a notes clip with `None`.
     SetClipAudio { clip: ClipId, audio: Option<AudioClip> },
-    /// Replaces a clip's envelope for its track's gain or pan (sorted by the
+    /// Replaces a clip's envelope for its track's gain, pan, or a macro or
+    /// module parameter on one of its grids (sorted by the
     /// reducer); no points removes it.
     SetClipEnvelope { clip: ClipId, target: ParamTarget, points: Vector<Breakpoint> },
     /// Sets (or clears, with `None`) a clip's snapshot value for a target.
@@ -810,8 +811,18 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
         }
         Op::SetClipEnvelope { clip, target, mut points } => {
             let c = d.clips.get(&clip).ok_or_else(|| nf("clip", clip))?;
-            if target != ParamTarget::Gain(c.track) && target != ParamTarget::Pan(c.track) {
-                return Err(OpError::NotAllowed("a clip carries envelopes for its own track's gain and pan"));
+            let own = match &target {
+                ParamTarget::Gain(t) | ParamTarget::Pan(t) => *t == c.track,
+                ParamTarget::Module { module, .. } => {
+                    d.modules.get(module).and_then(|m| d.grids.get(&m.grid)).is_some_and(|g| g.track == c.track)
+                }
+                ParamTarget::Macro { grid, .. } => d.grids.get(grid).is_some_and(|g| g.track == c.track),
+                _ => false,
+            };
+            if !own {
+                return Err(OpError::NotAllowed(
+                    "a clip carries envelopes for its own track's gain, pan, macros and module parameters",
+                ));
             }
             for p in points.iter() {
                 finite(p.value, "breakpoint value")?;

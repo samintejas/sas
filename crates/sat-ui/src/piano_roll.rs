@@ -9,6 +9,7 @@ use crate::arrange::TransportView;
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Painter, TextStyle};
 use crate::panel::{self, PanelView, tab};
+pub use crate::quantize::Quantize;
 pub use crate::randomize::{NoteValue, Param, RandomMode, Randomize};
 
 pub use crate::panel::TABS_H;
@@ -21,7 +22,7 @@ pub const INSPECTOR_W: f64 = 296.0;
 /// Height of the beat ruler.
 pub const BEATS_H: f64 = 20.0;
 /// Height of the lane under the notes.
-pub const VEL_H: f64 = 84.0;
+pub const VEL_H: f64 = 96.0;
 
 fn is_black(p: u8) -> bool {
     matches!(p % 12, 1 | 3 | 6 | 8 | 10)
@@ -314,6 +315,12 @@ pub struct RollView {
     pub random: Randomize,
     /// Which way the randomize page works.
     pub random_mode: RandomMode,
+    /// Quantize's settings.
+    pub quant: Quantize,
+    /// What the CC lane edits.
+    pub cc: Option<ParamTarget>,
+    /// The CC lane picker is open.
+    pub cc_menu: bool,
 }
 
 /// What the inspector beside the piano roll shows.
@@ -322,18 +329,21 @@ pub enum Inspector {
     /// The clip's notes at a glance.
     #[default]
     Notes,
+    /// Quantize: grid, strength, swing, humanize.
+    Quantize,
     /// Randomize: an amount per value and the roll button.
     Random,
 }
 
 impl Inspector {
     /// Every page, in tab order.
-    pub const ALL: [Inspector; 2] = [Inspector::Notes, Inspector::Random];
+    pub const ALL: [Inspector; 3] = [Inspector::Notes, Inspector::Quantize, Inspector::Random];
 
     /// Its tab label.
     pub fn label(self) -> &'static str {
         match self {
             Inspector::Notes => "notes",
+            Inspector::Quantize => "quantize",
             Inspector::Random => "randomize",
         }
     }
@@ -355,12 +365,15 @@ pub enum RollLane {
     EnvGain,
     /// The clip's pan envelope.
     EnvPan,
+    /// A CC lane: the clip's lane for the macro or module parameter in
+    /// [`RollView::cc`].
+    Cc,
 }
 
 impl RollLane {
     /// Every lane, in chooser order.
-    pub const ALL: [RollLane; 5] =
-        [RollLane::Velocity, RollLane::Pan, RollLane::Gain, RollLane::EnvGain, RollLane::EnvPan];
+    pub const ALL: [RollLane; 6] =
+        [RollLane::Velocity, RollLane::Pan, RollLane::Gain, RollLane::EnvGain, RollLane::EnvPan, RollLane::Cc];
 
     /// Its label in the chooser (envelope lanes also get an envelope icon).
     pub fn label(self) -> &'static str {
@@ -368,6 +381,7 @@ impl RollLane {
             RollLane::Velocity => "vel",
             RollLane::Pan | RollLane::EnvPan => "pan",
             RollLane::Gain | RollLane::EnvGain => "gain",
+            RollLane::Cc => "cc",
         }
     }
 
@@ -377,6 +391,7 @@ impl RollLane {
             RollLane::Velocity | RollLane::Pan | RollLane::Gain => None,
             RollLane::EnvGain => Some(ParamTarget::Gain(track)),
             RollLane::EnvPan => Some(ParamTarget::Pan(track)),
+            RollLane::Cc => None,
         }
     }
 
@@ -409,6 +424,9 @@ impl Default for RollView {
             inspector: Inspector::Notes,
             random: Randomize::default(),
             random_mode: RandomMode::EveryPlay,
+            quant: Quantize::default(),
+            cc: None,
+            cc_menu: false,
         }
     }
 }
@@ -443,7 +461,8 @@ pub enum RollHit {
     Tool(Tool),
     /// The grid (snap) button.
     Snap,
-    /// The quantise button.
+    /// Quantize with the quantize page's settings (the toolbar button,
+    /// the page's button).
     Quantise,
     /// A lane in the chooser left of the lane under the notes.
     Lane(RollLane),
@@ -492,6 +511,21 @@ pub enum RollHit {
     },
     /// A randomize mode chip.
     RandomMode(RandomMode),
+    /// The CC lane's row in the lane chooser: pick what it edits.
+    CcMenu,
+    /// An entry of the CC lane picker (index into its entries).
+    CcPick(usize),
+    /// A quantize grid chip (index into the grids).
+    QuantGrid(usize),
+    /// A quantize slider, and its value at the point.
+    QuantSlider {
+        /// Which slider.
+        which: QuantSlider,
+        /// Value at the point, 0–1.
+        value: f32,
+    },
+    /// The quantize page's "starts" (true) or "ends" (false) chip.
+    QuantEdge(bool),
     /// Nothing editable.
     Nothing,
 }
@@ -524,13 +558,17 @@ pub struct RollGeom {
     /// The key chooser, when open: its panel, its roots and its scales.
     pub key_menu: Option<KeyMenu>,
     /// The lane chooser, left of the lane under the notes.
-    pub lanes: [(RollLane, Rect); 5],
+    pub lanes: [(RollLane, Rect); 6],
+    /// The CC lane picker, when open.
+    pub cc_menu: Option<CcMenu>,
     /// The envelope the lane edits, with its points on screen.
     pub envelope: Option<(ParamTarget, Vec<Point>)>,
     /// The toolbar's dice button (randomize).
     pub dice: Rect,
     /// The inspector's tabs.
-    pub ins_tabs: [(Inspector, Rect); 2],
+    pub ins_tabs: [(Inspector, Rect); 3],
+    /// The quantize page, when the inspector shows it.
+    pub quant: Option<QuantPanel>,
     /// The randomize page, when the inspector shows it.
     pub random: Option<RandomPanel>,
 }
@@ -589,12 +627,100 @@ impl RandomPanel {
 }
 
 /// The inspector's tabs, at the top of the inspector at `ins`.
-fn inspector_tabs(ins: Rect) -> [(Inspector, Rect); 2] {
+fn inspector_tabs(ins: Rect) -> [(Inspector, Rect); 3] {
     let y = ins.y0 + 18.0;
     [
-        (Inspector::Notes, Rect::new(ins.x0 + 6.0, y - 11.0, ins.x0 + 64.0, y + 11.0)),
-        (Inspector::Random, Rect::new(ins.x0 + 70.0, y - 11.0, ins.x0 + 160.0, y + 11.0)),
+        (Inspector::Notes, Rect::new(ins.x0 + 6.0, y - 11.0, ins.x0 + 62.0, y + 11.0)),
+        (Inspector::Quantize, Rect::new(ins.x0 + 66.0, y - 11.0, ins.x0 + 146.0, y + 11.0)),
+        (Inspector::Random, Rect::new(ins.x0 + 150.0, y - 11.0, ins.x0 + 238.0, y + 11.0)),
     ]
+}
+
+/// A slider on the quantize page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuantSlider {
+    /// How far notes move to the grid.
+    Strength,
+    /// How late the off-beats fall.
+    Swing,
+    /// How much timing and velocity loosen after.
+    Humanize,
+}
+
+impl QuantSlider {
+    /// The sliders, in order.
+    pub const ALL: [QuantSlider; 3] = [QuantSlider::Strength, QuantSlider::Swing, QuantSlider::Humanize];
+
+    /// Its label.
+    pub fn label(self) -> &'static str {
+        match self {
+            QuantSlider::Strength => "strength",
+            QuantSlider::Swing => "swing",
+            QuantSlider::Humanize => "humanize",
+        }
+    }
+
+    /// Its value in `q`.
+    pub fn get(self, q: &Quantize) -> f32 {
+        match self {
+            QuantSlider::Strength => q.strength,
+            QuantSlider::Swing => q.swing,
+            QuantSlider::Humanize => q.humanize,
+        }
+    }
+
+    /// Sets its value in `q`.
+    pub fn set(self, q: &mut Quantize, v: f32) {
+        let v = v.clamp(0.0, 1.0);
+        match self {
+            QuantSlider::Strength => q.strength = v,
+            QuantSlider::Swing => q.swing = v,
+            QuantSlider::Humanize => q.humanize = v,
+        }
+    }
+}
+
+/// The quantize page of the inspector.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuantPanel {
+    /// A chip per grid, in [`crate::quantize::GRIDS`] order.
+    pub grids: Vec<Rect>,
+    /// The sliders: the row and the slider inside it.
+    pub sliders: [(QuantSlider, Rect, Rect); 3],
+    /// The "starts" and "ends" chips.
+    pub starts: Rect,
+    /// See `starts`.
+    pub ends: Rect,
+    /// The quantize button.
+    pub apply: Rect,
+}
+
+impl QuantPanel {
+    fn new(ins: Rect) -> QuantPanel {
+        let n = crate::quantize::GRIDS.len() as f64;
+        let (x0, x1) = (ins.x0 + 8.0, ins.x1 - 8.0);
+        let w = (x1 - x0 - (n - 1.0) * 4.0) / n;
+        let cy = ins.y0 + 46.0;
+        let grids = (0..crate::quantize::GRIDS.len())
+            .map(|i| {
+                let x = x0 + i as f64 * (w + 4.0);
+                Rect::new(x, cy - 10.0, x + w, cy + 10.0)
+            })
+            .collect();
+        let y0 = ins.y0 + 66.0;
+        let sliders = QuantSlider::ALL.map(|k| {
+            let i = QuantSlider::ALL.iter().position(|x| *x == k).unwrap() as f64;
+            let y = y0 + i * 22.0;
+            let row = Rect::new(x0, y, x1, y + 19.0);
+            (k, row, Rect::new(row.x0 + 74.0, y, row.x1 - 46.0, y + 19.0))
+        });
+        let y = y0 + 3.0 * 22.0 + 2.0;
+        let half = (x1 - x0 - 4.0) / 2.0;
+        let starts = Rect::new(x0, y, x0 + half, y + 20.0);
+        let ends = Rect::new(x0 + half + 4.0, y, x1, y + 20.0);
+        let apply = Rect::new(x0, y + 26.0, x1, y + 50.0);
+        QuantPanel { grids, sliders, starts, ends, apply }
+    }
 }
 
 /// The key chooser under the key button.
@@ -666,7 +792,11 @@ pub fn geometry(doc: &Document, clip: Option<ClipId>, r: Rect, view: &RollView) 
         Rect::new(zx - 52.0, ty - 11.0, zx, ty + 11.0),
     ];
     let lanes = lane_chooser(&layout, area);
-    let envelope = view.lane.target(clip.track).map(|t| {
+    let lane_target = match view.lane {
+        RollLane::Cc => view.cc.clone(),
+        l => l.target(clip.track),
+    };
+    let envelope = lane_target.map(|t| {
         let pts = clip.envelopes.get(&t).map_or_else(Vec::new, |ps| {
             ps.iter()
                 .map(|b| Point::new(layout.x_of(b.tick), env_y(&layout, crate::automation::pos_of(doc, &t, b.value))))
@@ -692,13 +822,17 @@ pub fn geometry(doc: &Document, clip: Option<ClipId>, r: Rect, view: &RollView) 
         dice,
         ins_tabs: inspector_tabs(ins),
         random: (view.inspector == Inspector::Random).then(|| RandomPanel::new(ins, view.random_mode)),
+        quant: (view.inspector == Inspector::Quantize).then(|| QuantPanel::new(ins)),
+        cc_menu: view
+            .cc_menu
+            .then(|| CcMenu::new(doc, clip.track, Rect::new(r.x0, tools_y0 + TOOLS_H, roll_right, r.y1))),
     })
 }
 
 /// The lane chooser's buttons, stacked in the keyboard column beside the
 /// lane under the notes.
-fn lane_chooser(l: &RollLayout, area: Rect) -> [(RollLane, Rect); 5] {
-    let h = (l.vel.height() - 6.0) / 5.0;
+fn lane_chooser(l: &RollLayout, area: Rect) -> [(RollLane, Rect); 6] {
+    let h = (l.vel.height() - 6.0) / 6.0;
     RollLane::ALL.map(|k| {
         let i = RollLane::ALL.iter().position(|x| *x == k).unwrap() as f64;
         let y = l.vel.y0 + 3.0 + i * h;
@@ -716,9 +850,110 @@ pub fn env_pos(l: &RollLayout, y: f64) -> f64 {
     crate::automation::pos_at(l.vel, y)
 }
 
+/// One entry of the CC lane picker: a heading (a grid or module name) or a
+/// macro or module parameter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CcEntry {
+    /// The parameter, or `None` for a heading.
+    pub target: Option<ParamTarget>,
+    /// What it shows.
+    pub label: String,
+    /// Where it is.
+    pub rect: Rect,
+}
+
+/// The CC lane picker: the track's assigned macros and the parameters of
+/// its instrument and fx modules, in columns over the roll.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CcMenu {
+    /// The whole panel.
+    pub rect: Rect,
+    /// Its entries.
+    pub entries: Vec<CcEntry>,
+}
+
+/// The macros and module parameters a clip on `track` can carry a CC lane
+/// for, as (target or heading, label), in picker order.
+pub fn cc_targets(doc: &Document, track: TrackId) -> Vec<(Option<ParamTarget>, String)> {
+    let Some(tr) = doc.tracks.get(&track) else { return Vec::new() };
+    let grids: Vec<GridId> = tr.instrument_grid.into_iter().chain(tr.fx_grids.iter().copied()).collect();
+    let mut out = Vec::new();
+    let macros: Vec<(ParamTarget, String)> = grids
+        .iter()
+        .filter_map(|g| doc.grids.get(g))
+        .flat_map(|g| g.slots.iter().map(move |(i, s)| (ParamTarget::Macro { grid: g.id, index: *i }, s.name.clone())))
+        .collect();
+    if !macros.is_empty() {
+        out.push((None, "macros".to_string()));
+        out.extend(macros.into_iter().map(|(t, n)| (Some(t), n)));
+    }
+    for g in &grids {
+        for m in doc.modules_on(*g) {
+            let specs = sat_modules::params_of(&m.kind);
+            if specs.is_empty() {
+                continue;
+            }
+            out.push((None, m.name.clone()));
+            out.extend(
+                specs
+                    .iter()
+                    .map(|s| (Some(ParamTarget::Module { module: m.id, param: s.key.into() }), s.label.to_string())),
+            );
+        }
+    }
+    out
+}
+
+/// What a CC lane is called: "macro name" or "module · param".
+pub fn cc_name(doc: &Document, target: &ParamTarget) -> String {
+    match target {
+        ParamTarget::Macro { grid, index } => doc
+            .grids
+            .get(grid)
+            .and_then(|g| g.slots.get(index))
+            .map_or_else(|| format!("macro {}", index + 1), |s| s.name.clone()),
+        ParamTarget::Module { module, param } => doc.modules.get(module).map_or_else(String::new, |m| {
+            let label = sat_modules::spec(&m.kind, param).map_or(param.as_str(), |s| s.label);
+            format!("{} · {label}", m.name)
+        }),
+        t => crate::automation::target_name(t).to_string(),
+    }
+}
+
+impl CcMenu {
+    /// Lays the picker out over `area` (the roll), in columns of entries.
+    fn new(doc: &Document, track: TrackId, area: Rect) -> CcMenu {
+        let rect = area.inset(-6.0);
+        let (row, col_w) = (17.0, 132.0);
+        let rows = (((rect.height() - 34.0) / row).floor() as usize).max(1);
+        let entries = cc_targets(doc, track)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, (target, label))| {
+                let (c, r) = ((i / rows) as f64, (i % rows) as f64);
+                let x = rect.x0 + 10.0 + c * (col_w + 6.0);
+                if x + col_w > rect.x1 {
+                    return None;
+                }
+                let y = rect.y0 + 26.0 + r * row;
+                Some(CcEntry { target, label, rect: Rect::new(x, y, x + col_w, y + row - 2.0) })
+            })
+            .collect();
+        CcMenu { rect, entries }
+    }
+}
+
 impl RollGeom {
     /// What is under `pt`, given the clip's `notes`.
     pub fn hit(&self, notes: &[Note], pt: Point) -> RollHit {
+        if let Some(m) = &self.cc_menu {
+            if let Some(i) = m.entries.iter().position(|e| e.target.is_some() && e.rect.contains(pt)) {
+                return RollHit::CcPick(i);
+            }
+            if m.rect.contains(pt) {
+                return RollHit::Nothing;
+            }
+        }
         if let Some(m) = &self.key_menu {
             if let Some(i) = m.roots.iter().position(|r| r.contains(pt)) {
                 return RollHit::Root(i as u8);
@@ -745,6 +980,23 @@ impl RollGeom {
         if let Some((k, _)) = self.ins_tabs.iter().find(|(_, r)| r.contains(pt)) {
             return RollHit::Inspector(*k);
         }
+        if let Some(qp) = &self.quant {
+            if qp.apply.contains(pt) {
+                return RollHit::Quantise;
+            }
+            if let Some(i) = qp.grids.iter().position(|r| r.contains(pt)) {
+                return RollHit::QuantGrid(i);
+            }
+            if qp.starts.contains(pt) {
+                return RollHit::QuantEdge(true);
+            }
+            if qp.ends.contains(pt) {
+                return RollHit::QuantEdge(false);
+            }
+            if let Some((k, _, s)) = qp.sliders.iter().find(|(_, r, _)| r.contains(pt)) {
+                return RollHit::QuantSlider { which: *k, value: RandomPanel::amount_at(*s, pt.x) };
+            }
+        }
         if let Some(rp) = &self.random {
             if rp.apply.is_some_and(|r| r.contains(pt)) {
                 return RollHit::Dice;
@@ -761,7 +1013,7 @@ impl RollGeom {
             }
         }
         if let Some((k, _)) = self.lanes.iter().find(|(_, r)| r.contains(pt)) {
-            return RollHit::Lane(*k);
+            return if *k == RollLane::Cc { RollHit::CcMenu } else { RollHit::Lane(*k) };
         }
         if let Some(i) = self.zoom.iter().position(|r| r.contains(pt)) {
             return match i {
@@ -838,10 +1090,11 @@ fn draw_envelope(
     }
     if pts.is_empty() {
         let hint = match target {
-            ParamTarget::Pan(_) => "click to add pan points that play when the clip is launched",
-            _ => "click to add gain points that play when the clip is launched",
+            ParamTarget::Pan(_) => "click to add pan points that play when the clip is launched".to_string(),
+            ParamTarget::Gain(_) => "click to add gain points that play when the clip is launched".to_string(),
+            t => format!("click to add {} points that play with the clip", cc_name(doc, t)),
         };
-        p.text(r.x0 + 10.0, r.center().y, hint, &TextStyle::mono(10.0, c.text_secondary), Align::Left);
+        p.text(r.x0 + 10.0, r.center().y, &hint, &TextStyle::mono(10.0, c.text_secondary), Align::Left);
         return;
     }
     p.clip(r, |p| {
@@ -1099,7 +1352,13 @@ pub fn draw(
         p.hline(rl.vel.x0, rl.vel.x1, rl.vel.y0, c.border_default);
         for (k, r) in &geom.lanes {
             let on = *k == view.lane;
-            let has = k.target(clip.track).is_some_and(|t| clip.envelopes.contains_key(&t));
+            let has = match k {
+                // a dot marks a clip with any cc lane
+                RollLane::Cc => {
+                    clip.envelopes.keys().any(|t| matches!(t, ParamTarget::Module { .. } | ParamTarget::Macro { .. }))
+                }
+                k => k.target(clip.track).is_some_and(|t| clip.envelopes.contains_key(&t)),
+            };
             if on {
                 p.rrect(*r, 3.0, c.accent_primary_subtle);
             }
@@ -1117,6 +1376,19 @@ pub fn draw(
                 // a dot marks an envelope the clip carries
                 p.circle(Point::new(r.x1 - 6.0, r.center().y), 2.0, c.accent_primary);
             }
+        }
+        if let (RollLane::Cc, Some((t, _))) = (view.lane, &geom.envelope) {
+            let name = cc_name(doc, t);
+            p.text(rl.vel.x0 + 8.0, rl.vel.y0 + 9.0, &name, &TextStyle::mono(9.5, c.accent_primary), Align::Left);
+        }
+        if view.lane == RollLane::Cc && geom.envelope.is_none() {
+            p.text(
+                rl.vel.x0 + 10.0,
+                rl.vel.center().y,
+                "click cc to pick a macro or knob for this lane",
+                &TextStyle::mono(10.0, c.text_secondary),
+                Align::Left,
+            );
         }
         if let Some((t, pts)) = &geom.envelope {
             let curves: Vec<Curve> =
@@ -1177,12 +1449,16 @@ pub fn draw(
         let st = TextStyle::mono(12.0, if on { c.text_max } else { c.text_secondary });
         p.text(tr.center().x, tr.center().y, k.label(), &st, Align::Center);
     }
-    match &geom.random {
-        Some(rp) => draw_random(p, th, rp, view, &notes, ins, shade && (view.in_key || view.fold)),
-        None => draw_note_info(p, th, clip, &notes, ins),
+    match (&geom.random, &geom.quant) {
+        (Some(rp), _) => draw_random(p, th, rp, view, &notes, ins, shade && (view.in_key || view.fold)),
+        (_, Some(qp)) => draw_quant(p, th, qp, view, &notes),
+        _ => draw_note_info(p, th, clip, &notes, ins),
     }
     if let Some(m) = &geom.key_menu {
         draw_key_menu(p, th, m, doc.key);
+    }
+    if let Some(m) = &geom.cc_menu {
+        draw_cc_menu(p, th, m, view.cc.as_ref());
     }
     Some(geom)
 }
@@ -1207,6 +1483,48 @@ fn draw_note_info(p: &mut Painter<'_>, th: &Theme, clip: &Clip, notes: &[Note], 
         p.text(row.x1 - 8.0, y, &v, &TextStyle::mono(11.5, c.text_strong), Align::Right);
         y += 26.0;
     }
+}
+
+/// The inspector's quantize page: grid chips, sliders, which edges move
+/// and the quantize button.
+fn draw_quant(p: &mut Painter<'_>, th: &Theme, qp: &QuantPanel, view: &RollView, notes: &[Note]) {
+    let c = &th.c;
+    let q = &view.quant;
+    for (i, r) in qp.grids.iter().enumerate() {
+        crate::area::button(p, th, *r, crate::quantize::GRIDS[i].1, q.grid == i);
+    }
+    for (k, row, sl) in &qp.sliders {
+        let a = k.get(q);
+        let dim = *k == QuantSlider::Swing && q.triplet();
+        let on = a > 0.0 && !dim;
+        p.rrect(*row, 4.0, c.bg_field);
+        let lc = if on { c.text_strong } else { c.text_secondary };
+        p.text(row.x0 + 8.0, row.center().y, k.label(), &TextStyle::mono(11.0, lc), Align::Left);
+        let cy = sl.center().y;
+        p.rrect(Rect::new(sl.x0, cy - 2.0, sl.x1, cy + 2.0), 2.0, c.bg_fill);
+        let x = sl.x0 + sl.width() * a as f64;
+        if on {
+            p.rrect(Rect::new(sl.x0, cy - 2.0, x.max(sl.x0 + 4.0), cy + 2.0), 2.0, c.accent_primary);
+        }
+        p.circle(Point::new(x, cy), 4.5, if on { c.accent_primary } else { c.text_secondary });
+        let v = if dim {
+            "triplet".into()
+        } else if a > 0.0 {
+            format!("{:.0}%", a * 100.0)
+        } else {
+            "off".into()
+        };
+        p.text(row.x1 - 8.0, row.center().y, &v, &TextStyle::mono(11.0, lc), Align::Right);
+    }
+    crate::area::button(p, th, qp.starts, "starts", q.starts);
+    crate::area::button(p, th, qp.ends, "ends", q.ends);
+    let n = if view.selected.is_empty() { notes.len() } else { view.selected.len() };
+    let live = n > 0 && (q.starts || q.ends);
+    let b = qp.apply;
+    p.rrect(b, 5.0, if live { c.accent_primary_subtle } else { c.bg_field });
+    let col = if live { c.accent_primary } else { c.text_secondary };
+    let label = if view.selected.is_empty() { format!("quantize all {n}") } else { format!("quantize {n} selected") };
+    p.text(b.center().x, b.center().y, &label, &TextStyle::mono(12.0, col).medium(), Align::Center);
 }
 
 /// The inspector's randomize page: what it applies to, a slider per value
@@ -1278,6 +1596,35 @@ fn draw_random(
     p.text(x0 + 20.0, b.center().y, "randomize", &st, Align::Left);
 }
 
+fn draw_cc_menu(p: &mut Painter<'_>, th: &Theme, m: &CcMenu, on: Option<&ParamTarget>) {
+    let c = &th.c;
+    p.rrect(m.rect.inflate(1.0, 1.0), 7.0, Rgba::new(0, 0, 0, 120));
+    p.rrect(m.rect, 6.0, c.bg_raised);
+    p.rrect_stroke(m.rect.inset(-0.5), 6.0, 1.0, c.border_strong);
+    let title = if m.entries.is_empty() {
+        "this track's instrument and fx have no knobs to put on a cc lane"
+    } else {
+        "cc lane: a macro or knob that plays with the clip"
+    };
+    p.text(m.rect.x0 + 10.0, m.rect.y0 + 13.0, title, &TextStyle::mono(10.5, c.text_secondary), Align::Left);
+    for e in &m.entries {
+        let cy = e.rect.center().y;
+        match &e.target {
+            None => {
+                p.text(e.rect.x0 + 2.0, cy, &e.label, &TextStyle::mono(10.5, c.accent_primary).medium(), Align::Left);
+            }
+            Some(t) => {
+                let sel = on == Some(t);
+                if sel {
+                    p.rrect(e.rect, 3.0, c.accent_primary_subtle);
+                }
+                let col = if sel { c.accent_primary } else { c.text_strong };
+                p.text(e.rect.x0 + 10.0, cy, &e.label, &TextStyle::mono(10.5, col), Align::Left);
+            }
+        }
+    }
+}
+
 fn draw_key_menu(p: &mut Painter<'_>, th: &Theme, m: &KeyMenu, key: Key) {
     let c = &th.c;
     p.rrect(m.rect.inflate(1.0, 1.0), 7.0, Rgba::new(0, 0, 0, 120));
@@ -1305,7 +1652,20 @@ mod tests {
         let g = geometry(&demo.doc, Some(demo.selected), r, &view).unwrap();
         assert!(g.random.is_none(), "the notes page is shown first");
         assert_eq!(g.hit(&[], g.dice.center()), RollHit::Dice);
-        assert_eq!(g.hit(&[], g.ins_tabs[1].1.center()), RollHit::Inspector(Inspector::Random));
+        assert_eq!(g.hit(&[], g.ins_tabs[2].1.center()), RollHit::Inspector(Inspector::Random));
+        assert_eq!(g.hit(&[], g.ins_tabs[1].1.center()), RollHit::Inspector(Inspector::Quantize));
+        let qv = RollView { inspector: Inspector::Quantize, ..RollView::default() };
+        let qg = geometry(&demo.doc, Some(demo.selected), r, &qv).unwrap();
+        let qp = qg.quant.clone().unwrap();
+        assert!(qp.apply.y1 <= r.y1, "the quantize button fits a default-height panel");
+        assert_eq!(qg.hit(&[], qp.apply.center()), RollHit::Quantise);
+        assert_eq!(qg.hit(&[], qp.grids[4].center()), RollHit::QuantGrid(4));
+        assert_eq!(qg.hit(&[], qp.ends.center()), RollHit::QuantEdge(false));
+        let (_, _, sl) = qp.sliders[1];
+        assert!(matches!(
+            qg.hit(&[], Point::new(sl.x0 + sl.width() / 2.0, sl.center().y)),
+            RollHit::QuantSlider { which: QuantSlider::Swing, .. }
+        ));
         view.inspector = Inspector::Random;
         let g = geometry(&demo.doc, Some(demo.selected), r, &view).unwrap();
         // every play first: ranges, no button

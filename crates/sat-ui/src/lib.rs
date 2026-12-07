@@ -28,6 +28,7 @@ pub mod paint;
 pub mod palette;
 pub mod panel;
 pub mod piano_roll;
+pub mod quantize;
 pub mod randomize;
 pub mod record;
 pub mod roll_edit;

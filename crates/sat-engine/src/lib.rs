@@ -33,7 +33,7 @@ pub use instrument::{Instrument, MAX_MODS, MAX_PARAMS, MAX_REGS, MAX_VOICES, NON
 pub use monitor::{InputChannel, Monitor, MonitorMode};
 pub use player::{AudioPlayer, AudioSeg};
 pub use sampler::{PlayMode, Sample};
-pub use schedule::ClipEnvelope;
+pub use schedule::{AutoSpan, ClipAuto, ClipEnvelope, ParamAuto};
 pub use schedule::{Buf, Meter, NodeId, NodeKind, Param, Schedule, ScheduleBuilder, ScheduleError, Strip, db_to_gain};
 pub use sequencer::SessionClip;
 pub use synth::{NoteEvent, NoteExpr, Rolled, Synth, SynthParam, Wave};

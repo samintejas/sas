@@ -26,10 +26,10 @@ use std::sync::Arc;
 use sat_doc::sat_time::{TempoMap, Ticks};
 use sat_doc::*;
 use sat_engine::{
-    AudioPlayer, AudioSeg, AutoCurve, AutoPoint, Automation, ClipEnvelope, Command, FX_PARAMS, Fx, FxKind, FxModule,
-    InputChannel, Instrument, MAX_FX, MAX_FX_REGS, MAX_MODS, MAX_PARAMS, MAX_REGS, Meter, Monitor, MonitorMode, NONE,
-    NodeId, NodeKind, NoteEvent, Param, Patch, Sample, Schedule, ScheduleBuilder, SessionClip, Strip, Synth,
-    SynthParam, VKind, VModule, Wave, db_to_gain,
+    AudioPlayer, AudioSeg, AutoCurve, AutoPoint, AutoSpan, Automation, ClipAuto, ClipEnvelope, Command, FX_PARAMS, Fx,
+    FxKind, FxModule, InputChannel, Instrument, MAX_FX, MAX_FX_REGS, MAX_MODS, MAX_PARAMS, MAX_REGS, Meter, Monitor,
+    MonitorMode, NONE, NodeId, NodeKind, NoteEvent, Param, ParamAuto, Patch, Sample, Schedule, ScheduleBuilder,
+    SessionClip, Strip, Synth, SynthParam, VKind, VModule, Wave, db_to_gain,
 };
 use sat_modules::instrument as ins;
 
@@ -311,7 +311,99 @@ fn clip_envelopes(doc: &Document, track: TrackId, tempo: &TempoMap, sr: f64) -> 
         .collect()
 }
 
+/// Turns a lane value into an engine parameter's value.
+type ValueFn = Box<dyn Fn(f32) -> f32>;
+
+/// What each macro drives: (node, param, spec, bind).
+type MacroMap = HashMap<ParamTarget, Vec<(NodeId, Param, &'static sat_modules::ParamSpec, MacroBind)>>;
+
+/// The clip lanes for macros and module parameters (CC lanes): one
+/// [`ParamAuto`] per engine parameter they drive, with each clip's lane
+/// converted to the parameter's own units and the clips' placements.
+fn clip_lanes(
+    doc: &Document,
+    params: &HashMap<ParamTarget, (NodeId, Param, Conv)>,
+    macros: &MacroMap,
+    strips: &HashMap<TrackId, NodeId>,
+    tempo: &TempoMap,
+    sr: f64,
+) -> Vec<ParamAuto> {
+    let at = |t: Ticks| tempo.tick_to_sample(t, sr).round() as i64;
+    let bound =
+        |module: ModuleId, param: &str| macros.values().flatten().any(|d| d.3.module == module && d.3.param == param);
+    let mut out = Vec::new();
+    for track in doc.tracks_in_order() {
+        let Some(&strip) = strips.get(&track) else { continue };
+        let clips: Vec<&Clip> = doc.clips_on(track).collect();
+        let mut targets: Vec<&ParamTarget> = clips
+            .iter()
+            .flat_map(|c| c.envelopes.keys())
+            .filter(|t| matches!(t, ParamTarget::Module { .. } | ParamTarget::Macro { .. }))
+            .collect();
+        targets.sort();
+        targets.dedup();
+        for target in targets {
+            // every engine parameter the lane reaches, and how a value converts
+            let driven: Vec<(NodeId, Param, ValueFn)> = match target {
+                ParamTarget::Macro { .. } => macros
+                    .get(target)
+                    .into_iter()
+                    .flatten()
+                    .map(|(node, param, spec, bind)| {
+                        let (spec, bind) = (*spec, bind.clone());
+                        let f: ValueFn = Box::new(move |v| sat_modules::macros::value_at(spec, &bind, v));
+                        (*node, *param, f)
+                    })
+                    .collect(),
+                ParamTarget::Module { module, param } if !bound(*module, param) => params
+                    .get(target)
+                    .map(|&(node, p, conv)| {
+                        let f: ValueFn = Box::new(move |v| match conv {
+                            Conv::Same => v,
+                            Conv::DbToLinear => db_to_gain(v),
+                        });
+                        (node, p, f)
+                    })
+                    .into_iter()
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let base = doc.base_value(target).unwrap_or(0.0);
+            for (node, param, conv) in driven {
+                let mut lanes = Vec::new();
+                let mut spans = Vec::new();
+                for c in clips.iter().filter(|c| c.envelopes.contains_key(target)) {
+                    let pts = &c.envelopes[target];
+                    let Some(auto) = points_automation_with(pts, tempo, sr, &conv) else { continue };
+                    let k = lanes.len();
+                    lanes.push(ClipAuto { key: clip_key(c.id), auto, len: at(c.length).max(1), looped: c.looped });
+                    for p in doc.placements.values().filter(|p| p.clip == c.id) {
+                        spans.push(AutoSpan {
+                            start: at(p.start),
+                            end: at(p.start + p.length),
+                            offset: at(p.offset),
+                            clip: k,
+                        });
+                    }
+                }
+                spans.sort_by_key(|s| s.start);
+                out.push(ParamAuto::new(strip, node, param, conv(base), lanes, spans));
+            }
+        }
+    }
+    out
+}
+
 fn points_automation(points: &im::Vector<Breakpoint>, tempo: &TempoMap, sr: f64) -> Option<Automation> {
+    points_automation_with(points, tempo, sr, &|v| v)
+}
+
+fn points_automation_with(
+    points: &im::Vector<Breakpoint>,
+    tempo: &TempoMap,
+    sr: f64,
+    conv: &dyn Fn(f32) -> f32,
+) -> Option<Automation> {
     if points.is_empty() {
         return None;
     }
@@ -320,7 +412,7 @@ fn points_automation(points: &im::Vector<Breakpoint>, tempo: &TempoMap, sr: f64)
             .iter()
             .map(|p| AutoPoint {
                 at: tempo.tick_to_sample(p.tick, sr).round() as i64,
-                value: p.value,
+                value: conv(p.value),
                 curve: match p.curve {
                     Curve::Hold => AutoCurve::Hold,
                     Curve::Linear => AutoCurve::Linear,
@@ -1044,6 +1136,9 @@ fn compile_inner(
         Some(_) => tapped.ok_or(CompileError::Silent)?,
         None => nid(doc.master, SALT_STRIP),
     };
+    for a in clip_lanes(doc, &params, &macros, &strips, &tempo, sample_rate) {
+        b.param_auto(a);
+    }
     let schedule = b.build(output).map_err(CompileError::Schedule)?;
     Ok(Compiled { schedule, output, tempo, params, macros, meters, players, audio: audio_nodes, strips })
 }

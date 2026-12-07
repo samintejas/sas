@@ -35,6 +35,14 @@ impl Automation {
         Automation { points }
     }
 
+    /// The value at `pos`, held at the first point before it and the last
+    /// after it; `None` only with no points.
+    pub fn value_held(&self, pos: i64) -> Option<f32> {
+        let first = self.points.first()?.at;
+        let last = self.points.last()?.at;
+        self.value_at(pos.clamp(first, last))
+    }
+
     /// The value at `pos`, or `None` outside the lane's data (the value then
     /// falls back to the next layer down: snapshot or base).
     pub fn value_at(&self, pos: i64) -> Option<f32> {

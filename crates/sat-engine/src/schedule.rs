@@ -213,6 +213,15 @@ impl Strip {
         self.pending = None;
     }
 
+    /// The launched clip's key and the position inside it at timeline
+    /// sample `pos`, while one plays and the automation follows the launcher.
+    pub(crate) fn launched_clip(&self, pos: i64) -> Option<(u64, i64)> {
+        if !self.launcher {
+            return None;
+        }
+        self.launched(pos).map(|(e, rel)| (e.key, rel))
+    }
+
     /// The launched clip's envelopes and the position inside the clip at
     /// timeline sample `pos`, while one plays.
     fn launched(&self, pos: i64) -> Option<(&ClipEnvelope, i64)> {
@@ -378,6 +387,7 @@ struct Pending {
 
 /// Collects nodes in any order; [`ScheduleBuilder::build`] sorts them.
 pub struct ScheduleBuilder {
+    autos: Vec<ParamAuto>,
     nodes: Vec<Pending>,
     sample_rate: f64,
     max_block: usize,
@@ -386,7 +396,7 @@ pub struct ScheduleBuilder {
 impl ScheduleBuilder {
     /// A builder for a schedule at `sample_rate` processing at most `max_block` frames at once.
     pub fn new(sample_rate: f64, max_block: usize) -> ScheduleBuilder {
-        ScheduleBuilder { nodes: Vec::new(), sample_rate, max_block: max_block.max(1) }
+        ScheduleBuilder { autos: Vec::new(), nodes: Vec::new(), sample_rate, max_block: max_block.max(1) }
     }
 
     /// The sample rate this schedule is built for.
@@ -397,6 +407,12 @@ impl ScheduleBuilder {
     /// Adds a node fed by `inputs` (source id, linear gain).
     pub fn node(&mut self, id: NodeId, kind: NodeKind, inputs: Vec<(NodeId, f32)>) -> &mut Self {
         self.nodes.push(Pending { id, kind, inputs });
+        self
+    }
+
+    /// Adds a parameter driven by clip lanes.
+    pub fn param_auto(&mut self, a: ParamAuto) -> &mut Self {
+        self.autos.push(a);
         self
     }
 
@@ -456,6 +472,7 @@ impl ScheduleBuilder {
         by_id.sort();
         let bufs = (0..n).map(|_| Buf::new(self.max_block)).collect();
         Ok(Schedule {
+            autos: self.autos,
             nodes,
             bufs,
             by_id,
@@ -466,10 +483,98 @@ impl ScheduleBuilder {
     }
 }
 
+/// How often lane-driven parameters are set, in timeline samples.
+pub const AUTO_STEP: i64 = 64;
+
+/// A clip's lane for one parameter, as a [`ParamAuto`] plays it: points
+/// in samples from the clip's start.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClipAuto {
+    /// The clip's key.
+    pub key: u64,
+    /// The lane, in the engine parameter's own units.
+    pub auto: Automation,
+    /// The clip's length in samples (at least 1).
+    pub len: i64,
+    /// Loops with the clip.
+    pub looped: bool,
+}
+
+/// Where a clip with a lane is placed in the arrangement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AutoSpan {
+    /// First timeline sample.
+    pub start: i64,
+    /// Timeline sample after the last.
+    pub end: i64,
+    /// Samples into the clip at `start`.
+    pub offset: i64,
+    /// Index into [`ParamAuto::clips`].
+    pub clip: usize,
+}
+
+/// A node parameter driven by its track's clip lanes: while a clip with a
+/// lane plays (placed in the arrangement, or launched when the track's
+/// automation follows the launcher) the parameter follows the lane, held
+/// flat before its first point and after its last; when none plays it
+/// returns to `base`. Set once per block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParamAuto {
+    /// The track's strip, which knows what the launcher plays.
+    pub strip: NodeId,
+    /// The node and parameter driven.
+    pub node: NodeId,
+    /// See `node`.
+    pub param: Param,
+    /// The value with no lane playing.
+    pub base: f32,
+    /// The track's clips with a lane for this parameter.
+    pub clips: Vec<ClipAuto>,
+    /// Their placements, sorted by start.
+    pub spans: Vec<AutoSpan>,
+    /// The value last set, while a lane plays.
+    last: Option<f32>,
+}
+
+impl ParamAuto {
+    /// A driven parameter with no last value yet.
+    pub fn new(
+        strip: NodeId,
+        node: NodeId,
+        param: Param,
+        base: f32,
+        clips: Vec<ClipAuto>,
+        spans: Vec<AutoSpan>,
+    ) -> ParamAuto {
+        ParamAuto { strip, node, param, base, clips, spans, last: None }
+    }
+
+    /// The lane's value at timeline sample `pos`, given what the strip's
+    /// launcher plays.
+    fn value(&self, pos: i64, launched: Option<(u64, i64)>, launcher: bool) -> Option<f32> {
+        if launcher {
+            let (key, rel) = launched?;
+            return self.clips.iter().find(|c| c.key == key)?.auto.value_held(rel);
+        }
+        let s = self.spans.iter().find(|s| s.start <= pos && pos < s.end)?;
+        let c = self.clips.get(s.clip)?;
+        let rel = pos - s.start + s.offset;
+        let rel = if c.looped {
+            rel.rem_euclid(c.len)
+        } else if rel >= c.len {
+            return None;
+        } else {
+            rel
+        };
+        c.auto.value_held(rel)
+    }
+}
+
 /// A compiled, ready-to-run schedule. Built off the audio thread; running it
 /// never allocates.
 #[derive(Debug, Clone)]
 pub struct Schedule {
+    autos: Vec<ParamAuto>,
     nodes: Vec<Node>,
     bufs: Vec<Buf>,
     by_id: Vec<(NodeId, u32)>,
@@ -673,6 +778,22 @@ impl Schedule {
     /// device input at the same offsets.
     pub(crate) fn run(&mut self, off: usize, len: usize, pos: Option<i64>, input: &Buf, recording: bool) {
         debug_assert!(off + len <= self.max_block);
+        let Some(p0) = pos.filter(|_| !self.autos.is_empty()) else {
+            return self.run_nodes(off, len, pos, input, recording);
+        };
+        // lane-driven parameters change on a fixed grid of the timeline, so a
+        // render comes out the same whatever the block sizes
+        let mut k = 0;
+        while k < len {
+            let p = p0 + k as i64;
+            let n = ((AUTO_STEP - p.rem_euclid(AUTO_STEP)) as usize).min(len - k);
+            self.run_autos(p);
+            self.run_nodes(off + k, n, Some(p), input, recording);
+            k += n;
+        }
+    }
+
+    fn run_nodes(&mut self, off: usize, len: usize, pos: Option<i64>, input: &Buf, recording: bool) {
         for i in 0..self.nodes.len() {
             let (before, rest) = self.bufs.split_at_mut(i);
             let out = &mut rest[0];
@@ -698,6 +819,36 @@ impl Schedule {
                 NodeKind::Monitor(s) => s.process(out, input, off, len, pos.is_some(), recording),
             }
         }
+    }
+
+    /// Sets every lane-driven parameter for timeline sample `pos`, read at
+    /// the grid line at or before it (so a block split between grid lines
+    /// changes nothing).
+    fn run_autos(&mut self, pos: i64) {
+        if self.autos.is_empty() {
+            return;
+        }
+        let pos = pos - pos.rem_euclid(AUTO_STEP);
+        // taken out so parameters can be set while reading them (no allocation)
+        let mut autos = std::mem::take(&mut self.autos);
+        for a in &mut autos {
+            let (launched, launcher) = match self.index_of(a.strip).map(|i| &self.nodes[i].kind) {
+                Some(NodeKind::Strip(s)) => (s.launched_clip(pos), s.launcher),
+                _ => (None, false),
+            };
+            match a.value(pos, launched, launcher) {
+                Some(v) if a.last != Some(v) => {
+                    self.set_param(a.node, a.param, v);
+                    a.last = Some(v);
+                }
+                None if a.last.is_some() => {
+                    self.set_param(a.node, a.param, a.base);
+                    a.last = None;
+                }
+                _ => {}
+            }
+        }
+        self.autos = autos;
     }
 
     /// The output buffer.
@@ -791,5 +942,26 @@ mod tests {
         s.back_to_arrangement();
         s.process(&mut b, 0, 64, Some(4990));
         assert_eq!(side(&s, 5100), 1);
+    }
+
+    #[test]
+    fn a_param_auto_follows_placements_or_the_launched_clip() {
+        let ramp = Automation::new(vec![
+            crate::AutoPoint { at: 10, value: 1.0, curve: crate::AutoCurve::Linear },
+            crate::AutoPoint { at: 20, value: 3.0, curve: crate::AutoCurve::Linear },
+        ]);
+        let clips = vec![ClipAuto { key: 7, auto: ramp, len: 40, looped: true }];
+        let spans = vec![AutoSpan { start: 100, end: 180, offset: 0, clip: 0 }];
+        let a = ParamAuto::new(NodeId(1), NodeId(2), Param::Pan, 0.5, clips, spans);
+        assert_eq!(a.value(50, None, false), None, "no clip plays");
+        assert_eq!(a.value(100, None, false), Some(1.0), "held before the first point");
+        assert_eq!(a.value(115, None, false), Some(2.0));
+        assert_eq!(a.value(135, None, false), Some(3.0), "held after the last point");
+        assert_eq!(a.value(155, None, false), Some(2.0), "loops with the clip");
+        assert_eq!(a.value(180, None, false), None, "the placement ended");
+        // the launcher: the launched clip, wherever the arrangement is
+        assert_eq!(a.value(50, Some((7, 15)), true), Some(2.0));
+        assert_eq!(a.value(115, Some((8, 15)), true), None, "another clip has no lane");
+        assert_eq!(a.value(115, None, true), None);
     }
 }

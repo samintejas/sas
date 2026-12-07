@@ -256,6 +256,8 @@ enum RollDrag {
     Envelope { target: ParamTarget, index: usize, points: Vec<Breakpoint> },
     /// Set a randomize amount from its slider.
     Amount { param: piano_roll::Param, slider: Rect },
+    /// Set a quantize slider.
+    Quant { which: piano_roll::QuantSlider, slider: Rect },
 }
 
 /// The spec of a module parameter.
@@ -535,6 +537,7 @@ impl App {
             inspector: self.roll.inspector,
             random: self.roll.random.clone(),
             random_mode: self.roll.random_mode,
+            quant: self.roll.quant.clone(),
             ..Default::default()
         };
         self.roll_drag = None;
@@ -1218,6 +1221,16 @@ impl App {
         let (Some(g), Some((_, _, notes, len))) = (self.roll_geom.clone(), self.roll_target()) else { return };
         let shift = self.mods.shift_key();
         let hit = g.hit(&notes, pt);
+        // any press closes the cc picker (a press inside it, off an entry, keeps it)
+        let was_cc_menu = std::mem::take(&mut self.roll.cc_menu);
+        if was_cc_menu && matches!(hit, RollHit::Nothing) && g.cc_menu.as_ref().is_some_and(|m| m.rect.contains(pt)) {
+            self.roll.cc_menu = true;
+        }
+        // the cc lane edits nothing until it has a target
+        let hit = match hit {
+            RollHit::Velocity { .. } if self.roll.lane.note_value().is_none() => RollHit::Nothing,
+            h => h,
+        };
         if !matches!(hit, RollHit::KeyButton | RollHit::Root(_) | RollHit::Scale(_)) {
             let was = std::mem::take(&mut self.roll.key_menu);
             if was && g.key_menu.as_ref().is_some_and(|m| m.rect.contains(pt)) {
@@ -1228,6 +1241,16 @@ impl App {
         let scaled = (self.roll.in_key || self.roll.fold) && key.scale != 0;
         match hit {
             RollHit::KeyButton => self.roll.key_menu = !self.roll.key_menu,
+            RollHit::CcMenu => {
+                self.roll.lane = piano_roll::RollLane::Cc;
+                self.roll.cc_menu = !was_cc_menu;
+            }
+            RollHit::CcPick(i) => {
+                if let Some(t) = g.cc_menu.as_ref().and_then(|m| m.entries.get(i)).and_then(|e| e.target.clone()) {
+                    self.roll.cc = Some(t);
+                    self.roll.lane = piano_roll::RollLane::Cc;
+                }
+            }
             RollHit::Root(root) => self.edit("key", vec![Op::SetKey { key: sat_doc::Key { root, ..key } }]),
             RollHit::Scale(scale) => self.edit("key", vec![Op::SetKey { key: sat_doc::Key { scale, ..key } }]),
             RollHit::Fold => {
@@ -1301,9 +1324,23 @@ impl App {
                 }
             }
             RollHit::Snap => self.roll.snap = next_snap(self.roll.snap),
-            RollHit::Quantise => {
-                let snap = self.roll.snap.unwrap_or(Ticks::sixteenths(1));
-                self.write_notes("quantise", roll_edit::quantise(&notes, &self.roll.selected, snap, len));
+            RollHit::Quantise => self.quantize_roll(),
+            RollHit::QuantGrid(i) => self.roll.quant.grid = i,
+            RollHit::QuantEdge(starts) => {
+                if starts {
+                    self.roll.quant.starts = !self.roll.quant.starts;
+                } else {
+                    self.roll.quant.ends = !self.roll.quant.ends;
+                }
+            }
+            RollHit::QuantSlider { which, value } => {
+                // double-click resets: full strength, no swing or humanize
+                let reset = if which == piano_roll::QuantSlider::Strength { 1.0 } else { 0.0 };
+                which.set(&mut self.roll.quant, if double { reset } else { value });
+                let slider = g.quant.as_ref().and_then(|q| q.sliders.iter().find(|(k, ..)| *k == which)).map(|r| r.2);
+                if let (Some(slider), false) = (slider, double) {
+                    self.roll_drag = Some(RollDrag::Quant { which, slider });
+                }
             }
             RollHit::Note { index, .. } if double => {
                 self.write_notes("delete note", roll_edit::delete(&notes, &[index]));
@@ -1472,10 +1509,26 @@ impl App {
                     self.edit("move point", vec![Op::SetClipEnvelope { clip: g.clip, target, points: after.into() }]);
                 }
             }
+            RollDrag::Quant { which, slider } => {
+                which.set(&mut self.roll.quant, piano_roll::RandomPanel::amount_at(slider, pt.x));
+            }
             RollDrag::Amount { param, slider } => {
                 self.roll.random.set(param, piano_roll::RandomPanel::amount_at(slider, pt.x));
             }
         }
+    }
+
+    /// Quantizes the selected notes (every note when none is selected)
+    /// with the quantize page's settings, as one undo step.
+    fn quantize_roll(&mut self) {
+        let Some((_, _, notes, len)) = self.roll_target() else { return };
+        let q = self.roll.quant.clone();
+        if !q.starts && !q.ends {
+            return;
+        }
+        let e = sat_ui::quantize::apply(&notes, &self.roll.selected, &q, self.roll.random.seed, len);
+        self.roll.random.seed = self.roll.random.seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        self.write_notes("quantize", e);
     }
 
     /// Randomizes the selected notes (every note when none is selected) by
@@ -1545,6 +1598,7 @@ impl App {
                 self.write_notes("move notes", roll_edit::move_by(&notes, &sel, step, 0, len));
             }
             Key::Named(NamedKey::Escape) => self.roll.selected.clear(),
+            Key::Character(c) if !ctrl && c.eq_ignore_ascii_case("q") => self.quantize_roll(),
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("a") => self.roll.selected = (0..notes.len()).collect(),
             _ => return false,
         }
