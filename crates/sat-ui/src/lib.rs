@@ -35,4 +35,5 @@ pub mod roll_edit;
 pub mod session;
 pub mod settings;
 pub mod shell;
+pub mod slice;
 pub mod steps;

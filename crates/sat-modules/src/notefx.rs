@@ -272,6 +272,7 @@ mod tests {
             pos: (0.0, 0.0),
             audio: None,
             plugin: None,
+            slices: Default::default(),
         }
     }
 

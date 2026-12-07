@@ -115,6 +115,7 @@ pub fn path_in(bundle: &Path, f: &AudioFile) -> PathBuf {
 pub struct Pool {
     sounds: Sounds,
     overviews: HashMap<AudioId, Vec<(f32, f32)>>,
+    onsets: HashMap<AudioId, Vec<u64>>,
 }
 
 /// Frames per entry of a sound's overview.
@@ -190,7 +191,13 @@ impl Pool {
 
     fn insert(&mut self, id: AudioId, sample: Sample) {
         self.overviews.insert(id, overview(&sample));
+        self.onsets.insert(id, sat_engine::onsets(&sample, 0.5));
         self.sounds.insert(id, Arc::new(sample));
+    }
+
+    /// Where a sound's transients start, in frames (see [`sat_engine::onsets`]).
+    pub fn onsets(&self, id: AudioId) -> Option<&[u64]> {
+        self.onsets.get(&id).map(|v| v.as_slice())
     }
 
     /// A sound's overview (see [`overview`]).

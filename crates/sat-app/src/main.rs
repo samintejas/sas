@@ -293,11 +293,13 @@ struct Recording {
 enum AudioDrag {
     /// Swiping a take lane: the take plays over the swiped range (or, for
     /// a click, over the comp segment under the press).
-    Comp { clip: ClipId, take: u16, origin: Ticks, from: Ticks, start: sat_doc::AudioClip },
+    Comp { clip: ClipId, take: u16, origin: Ticks, from: Ticks, start: Box<sat_doc::AudioClip> },
     /// Moving a fade handle.
     Fade { clip: ClipId, origin: Ticks, out: bool },
     /// Dragging a field of the audio clip editor.
     Field { clip: ClipId, field: sat_ui::audio_edit::AudioField, from: f64, start: f64 },
+    /// Dragging warp pin `index` of the clip in the audio clip editor.
+    Pin { clip: ClipId, index: usize, len: i64, wave: (f64, f64) },
 }
 
 /// What dropping a clip from the bank does.
@@ -612,6 +614,29 @@ impl App {
         eprintln!("loaded {} ({} frames at {} Hz)", file.name, file.frames, file.rate);
         self.edit("load sound", ops);
         self.grid.selected = Some(module);
+    }
+
+    /// Slices audio clip `clip` at its transients onto a new track, and
+    /// selects the new track's clip.
+    fn slice_clip(&mut self, clip: ClipId) {
+        let doc = self.history.doc();
+        let Some(a) = doc.clips.get(&clip).and_then(|c| c.audio.as_ref()) else { return };
+        let Some(take) = a.take_at(Ticks::ZERO).and_then(|k| a.takes.get(k as usize)) else { return };
+        let pool = &self.playback.pool;
+        let (Some(onsets), Some(snd), Ok(tempo)) = (pool.onsets(take.audio), pool.get(take.audio), doc.tempo_map())
+        else {
+            return;
+        };
+        let rate = snd.rate as f64;
+        let Some((track, ops)) = sat_ui::slice::slice_to_track(doc, &tempo, clip, onsets, rate) else { return };
+        let new = ops.iter().find_map(|op| match op {
+            Op::AddClip { id, track: t, .. } if *t == track => Some(*id),
+            _ => None,
+        });
+        self.edit("slice to new track", ops);
+        if let Some(id) = new {
+            self.arrange.selected_clip = Some(id);
+        }
     }
 
     /// Asks for a `.clap` file and hosts it in plugin module `id`, with the
@@ -1778,7 +1803,7 @@ impl App {
                 if after != a {
                     self.edit("comp", vec![Op::SetClipAudio { clip, audio: Some(after) }]);
                 }
-                self.audio_drag = Some(AudioDrag::Comp { clip, take, origin, from: snap16(at), start: a });
+                self.audio_drag = Some(AudioDrag::Comp { clip, take, origin, from: snap16(at), start: Box::new(a) });
             }
             Hit::Fade { placement, clip, out } => {
                 self.select_clip(clip);
@@ -2180,10 +2205,46 @@ impl App {
             }
             if let (Some(l), Some(clip)) = (&self.audio_layout, self.arrange.selected_clip) {
                 use sat_ui::audio_edit as ae;
-                let Some(field) = l.hit(pt) else { return };
                 let doc = self.history.doc();
+                if let Some(tool) = l.hit_tool(pt) {
+                    let a = match tool {
+                        ae::AudioTool::Warp => ae::toggled_warp(doc, clip),
+                        ae::AudioTool::Mode => ae::toggled_mode(doc, clip),
+                        ae::AudioTool::Slice => return self.slice_clip(clip),
+                    };
+                    if let Some(a) = a {
+                        self.edit("warp", vec![Op::SetClipAudio { clip, audio: Some(a) }]);
+                    }
+                    return;
+                }
+                if let Some(hit) = ae::wave_hit(doc, clip, &self.playback.pool, l, pt) {
+                    let (len, wave) = (l.len, (l.wave.x0, l.wave.x1));
+                    let a = match (hit, double) {
+                        (ae::WaveHit::Pin(i), true) => ae::without_pin(doc, clip, i),
+                        (ae::WaveHit::Pin(index), false) => {
+                            self.history.begin_gesture("move pin");
+                            self.audio_drag = Some(AudioDrag::Pin { clip, index, len, wave });
+                            None
+                        }
+                        (ae::WaveHit::Ruler(at), _) => ae::with_pin(doc, clip, at),
+                    };
+                    if let Some(a) = a {
+                        let index = a.warp.as_ref().and_then(|w| {
+                            w.markers.iter().position(|m| matches!(hit, ae::WaveHit::Ruler(t) if m.tick == t))
+                        });
+                        self.history.begin_gesture("pin");
+                        self.edit("pin", vec![Op::SetClipAudio { clip, audio: Some(a) }]);
+                        // a new pin can be dragged straight away
+                        match index {
+                            Some(index) if !double => self.audio_drag = Some(AudioDrag::Pin { clip, index, len, wave }),
+                            _ => self.history.end_gesture(),
+                        }
+                    }
+                    return;
+                }
+                let Some(field) = l.hit(pt) else { return };
                 if double {
-                    if let Some(a) = ae::with_value(doc, clip, field, field.default_value()) {
+                    if let Some(a) = ae::reset(doc, clip, field) {
                         self.edit("reset", vec![Op::SetClipAudio { clip, audio: Some(a) }]);
                     }
                     return;
@@ -2708,6 +2769,18 @@ impl App {
                     && doc.clips.get(&clip).and_then(|c| c.audio.as_ref()) != Some(&a)
                 {
                     self.edit("audio clip", vec![Op::SetClipAudio { clip, audio: Some(a) }]);
+                }
+            }
+            AudioDrag::Pin { clip, index, len, wave } => {
+                let Some(c) = doc.clips.get(&clip) else { return };
+                let Some(mut a) = c.audio.clone() else { return };
+                let Some(w) = &a.warp else { return };
+                let at = (self.cursor.x - wave.0) / (wave.1 - wave.0).max(1.0) * len as f64;
+                // on sixteenths unless shift is held
+                let at = if self.mods.shift_key() { at.round() as i64 } else { (at / 240.0).round() as i64 * 240 };
+                a.warp = Some(w.moved(index, Ticks(at)));
+                if c.audio.as_ref() != Some(&a) && a.warp.as_ref().is_some_and(|w| w.valid()) {
+                    self.edit("move pin", vec![Op::SetClipAudio { clip, audio: Some(a) }]);
                 }
             }
             AudioDrag::Fade { clip, origin, out } => {

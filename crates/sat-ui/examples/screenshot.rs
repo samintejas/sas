@@ -21,6 +21,8 @@
 //! `npan`/`ngain` (note pan or gain lane), `random` (the inspector's randomize page, every play; with `now`, the
 //! scatter-once page with some amounts set), `rolled` (the clip's notes scattered once first) and `ranges` (the
 //! clip's notes given every-play ranges first); `quant` shows the quantize page; `cc` a cc lane, `ccmenu` its picker.
+//! `SAT_AUDIO=<words>` shows the "vox" audio clip's editor: `loop` swaps its audio for a generated two-bar
+//! drum loop at 96 bpm, `warp` turns warp on, `pin` adds a pin dragged a sixteenth late, `repitch` sets that mode, `slice` slices it to a new track and shows its notes.
 
 use sat_doc::sat_time::Ticks;
 use sat_ui::arrange::{ArrangeState, TransportView};
@@ -78,6 +80,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut demo = sat_ui::demo::demo();
     if let Some(c) = demo.doc.clips.values().find(|c| c.name == view) {
         demo.selected = c.id;
+    }
+    if let Ok(words) = std::env::var("SAT_AUDIO") {
+        use sat_doc::*;
+        let has = |w: &str| words.split(',').any(|x| x.trim() == w);
+        let clip = demo.doc.clips.values().find(|c| c.name == "vox").unwrap().id;
+        demo.selected = clip;
+        let mut h = History::new(demo.doc.clone(), 10);
+        if has("loop") {
+            // kick on 1 and 3, snare on 2 and 4, hats on eighths, at 96 bpm
+            let (sr, beat) = (48_000usize, 30_000usize);
+            let mut l = vec![0.0f32; beat * 8];
+            let mut hit = |at: usize, len: usize, f: &dyn Fn(usize) -> f32| {
+                for j in 0..len.min(l.len() - at) {
+                    l[at + j] += f(j);
+                }
+            };
+            for b in 0..8 {
+                let at = b * beat;
+                if b % 2 == 0 {
+                    hit(at, 30_000, &|j| {
+                        let t = j as f32 / sr as f32;
+                        (t * 55.0 * std::f32::consts::TAU * (1.0 + 2.0 * (-t * 30.0).exp())).sin()
+                            * (-t * 9.0).exp()
+                            * 0.9
+                    });
+                } else {
+                    hit(at, 9_000, &|j| ((j * 7919 % 211) as f32 / 105.0 - 1.0) * (-(j as f32) / 1500.0).exp() * 0.6);
+                }
+                for e in 0..2 {
+                    hit(at + e * beat / 2 + 40, 2_000, &|j| {
+                        ((j * 104_729 % 97) as f32 / 48.0 - 1.0) * (-(j as f32) / 250.0).exp() * 0.25
+                    });
+                }
+            }
+            let file = demo.sounds.add("break 96", sat_disk::Sample { rate: sr as f32, r: l.clone(), l });
+            let take = Take { audio: file.id, name: "break".into(), offset: 0 };
+            let a = AudioClip { xfade_ms: 20.0, ..AudioClip::single(take) };
+            h.apply("loop", [Op::AddAudio { file }, Op::SetClipAudio { clip, audio: Some(a) }]).unwrap();
+        }
+        if has("warp") {
+            let a = sat_ui::audio_edit::toggled_warp(h.doc(), clip).unwrap();
+            h.apply("warp", [Op::SetClipAudio { clip, audio: Some(a) }]).unwrap();
+        }
+        if has("pin") {
+            let mut a = sat_ui::audio_edit::with_pin(h.doc(), clip, Ticks::quarters(6)).unwrap();
+            a.warp = a.warp.map(|w| w.moved(1, Ticks::quarters(6) + Ticks::sixteenths(1)));
+            h.apply("pin", [Op::SetClipAudio { clip, audio: Some(a) }]).unwrap();
+        }
+        if has("repitch") {
+            let a = sat_ui::audio_edit::toggled_mode(h.doc(), clip).unwrap();
+            h.apply("mode", [Op::SetClipAudio { clip, audio: Some(a) }]).unwrap();
+        }
+        if has("slice") {
+            let a = h.doc().clips[&clip].audio.clone().unwrap();
+            let id = a.takes[0].audio;
+            let tempo = h.doc().tempo_map().unwrap();
+            let onsets = demo.sounds.onsets(id).unwrap().to_vec();
+            let (track, ops) = sat_ui::slice::slice_to_track(h.doc(), &tempo, clip, &onsets, 48_000.0).unwrap();
+            h.apply("slice", ops).unwrap();
+            demo.selected = h.doc().clips.values().find(|c| c.track == track).unwrap().id;
+        }
+        demo.doc = h.doc().clone();
     }
     if let Ok(k) = std::env::var("SAT_KEY") {
         let mut it = k.split(',').filter_map(|v| v.trim().parse::<u8>().ok());

@@ -1360,6 +1360,7 @@ fn draw_take_names(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &Arrange
 fn take_peak(
     tempo: &sat_doc::sat_time::TempoMap,
     pl: &Placement,
+    a: &AudioClip,
     take: &Take,
     sounds: &sat_disk::Pool,
     ct0: f64,
@@ -1367,7 +1368,7 @@ fn take_peak(
 ) -> Option<(f32, f32)> {
     let ov = sounds.overview(take.audio)?;
     let rate = sounds.get(take.audio)?.rate as f64;
-    let f = |ct: f64| take.offset as f64 + clip_secs(tempo, pl, ct) * rate;
+    let f = |ct: f64| take.offset as f64 + crate::audio_edit::take_secs(tempo, pl, a, ct) * rate;
     Some(sat_disk::overview_range(ov, f(ct0), f(ct1)))
 }
 
@@ -1420,7 +1421,7 @@ fn draw_audio_clip(
             let Some(take) = a.take_at(Ticks(ct0.floor() as i64)).and_then(|i| a.takes.get(i as usize)) else {
                 continue;
             };
-            let Some((lo, hi)) = take_peak(tempo, pl, take, sounds, ct0, ct1) else { continue };
+            let Some((lo, hi)) = take_peak(tempo, pl, a, take, sounds, ct0, ct1) else { continue };
             let (lo, hi) = ((lo * gain).max(-1.0) as f64, (hi * gain).min(1.0) as f64);
             let (y0, y1) = (cy - hi * half, cy - lo * half);
             p.rect(Rect::new(x, y0.min(cy - 0.5), x + 1.0, y1.max(cy + 0.5)), col.alpha(0.9));
@@ -1500,7 +1501,7 @@ fn draw_take(
     }
     let (cy, half) = (r.center().y, r.height() / 2.0 - 1.0);
     for (x, ct0, ct1) in columns(l, pl, r, 2.0) {
-        let Some((lo, hi)) = take_peak(tempo, pl, take, sounds, ct0, ct1) else { continue };
+        let Some((lo, hi)) = take_peak(tempo, pl, a, take, sounds, ct0, ct1) else { continue };
         let on = a.take_at(Ticks(ct0.floor() as i64)) == Some(k.take);
         let (y0, y1) = (cy - hi.min(1.0) as f64 * half, cy - lo.max(-1.0) as f64 * half);
         p.rect(Rect::new(x, y0.min(cy - 0.5), x + 1.0, y1.max(cy + 0.5)), col.alpha(if on { 0.95 } else { 0.35 }));

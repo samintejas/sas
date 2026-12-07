@@ -2,7 +2,16 @@
 //! for gain, fades and crossfade time.
 //!
 //! Fades are stored in ticks but shown and edited in milliseconds, measured
-//! on the clip's first placement (audio does not follow the tempo).
+//! on the clip's first placement.
+//!
+//! Warping: the warp chip makes the clip follow the project tempo, from the
+//! tempo its audio was played at (the bpm field, guessed from the sound's
+//! length when warp goes on). The mode chip picks stretch (pitch kept) or
+//! repitch. The strip along the waveform's top shows the sound's transients;
+//! clicking it pins the audio there (at a transient when one is near), and
+//! dragging a pin moves what is heard there onto another beat. A double
+//! click removes a pin. "slice" chops the clip at its transients onto a new
+//! track: a sampler and a clip of notes playing the slices in place.
 
 use sat_doc::sat_time::{PPQ, TempoMap, Ticks};
 use sat_doc::*;
@@ -25,11 +34,37 @@ pub enum AudioField {
     FadeOut,
     /// Crossfade at comp boundaries, in ms.
     Xfade,
+    /// The tempo the audio was played at; setting it turns warp on.
+    Bpm,
 }
+
+/// A button of the audio clip editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioTool {
+    /// Warp on or off.
+    Warp,
+    /// Stretch or repitch.
+    Mode,
+    /// Slice to a new track.
+    Slice,
+}
+
+/// What is under a point in the waveform's pin strip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WaveHit {
+    /// Pin `i` of the clip's warp.
+    Pin(usize),
+    /// A place to pin, at this clip time (on a transient when one is near).
+    Ruler(Ticks),
+}
+
+/// Height of the pin strip along the waveform's top.
+pub const PIN_STRIP: f64 = 22.0;
 
 impl AudioField {
     /// Every field, in panel order.
-    pub const ALL: [AudioField; 4] = [AudioField::Gain, AudioField::FadeIn, AudioField::FadeOut, AudioField::Xfade];
+    pub const ALL: [AudioField; 5] =
+        [AudioField::Gain, AudioField::FadeIn, AudioField::FadeOut, AudioField::Xfade, AudioField::Bpm];
 
     /// How far one pixel of vertical drag moves the value.
     pub fn per_px(self) -> f64 {
@@ -37,6 +72,7 @@ impl AudioField {
             AudioField::Gain => 0.1,
             AudioField::FadeIn | AudioField::FadeOut => 5.0,
             AudioField::Xfade => 1.0,
+            AudioField::Bpm => 0.25,
         }
     }
 
@@ -54,6 +90,7 @@ impl AudioField {
             AudioField::FadeIn => "fade in",
             AudioField::FadeOut => "fade out",
             AudioField::Xfade => "xfade",
+            AudioField::Bpm => "bpm",
         }
     }
 }
@@ -63,8 +100,12 @@ impl AudioField {
 pub struct AudioEditLayout {
     /// The fields.
     pub fields: Vec<(AudioField, Rect)>,
+    /// The buttons.
+    pub tools: Vec<(AudioTool, Rect)>,
     /// The waveform.
     pub wave: Rect,
+    /// The clip's length, for placing clip time across the waveform.
+    pub len: i64,
 }
 
 impl AudioEditLayout {
@@ -74,14 +115,47 @@ impl AudioEditLayout {
         let mut x = r.x0 + 12.0;
         let fields = AudioField::ALL
             .map(|f| {
-                let w = if f == AudioField::Gain { 118.0 } else { 136.0 };
+                let w = match f {
+                    AudioField::Gain => 118.0,
+                    AudioField::Bpm => 104.0,
+                    _ => 136.0,
+                };
                 let rect = Rect::new(x, cy - 11.0, x + w, cy + 11.0);
                 x += w + 8.0;
                 (f, rect)
             })
             .to_vec();
+        // the warp chip sits just before the bpm field it goes with
+        let mut fields = fields;
+        let bpm = fields.pop().expect("bpm field");
+        let warp = Rect::new(bpm.1.x0, cy - 11.0, bpm.1.x0 + 58.0, cy + 11.0);
+        let bpm_r = bpm.1 + vello::kurbo::Vec2::new(66.0, 0.0);
+        fields.push((bpm.0, bpm_r));
+        let mode = Rect::new(bpm_r.x1 + 8.0, cy - 11.0, bpm_r.x1 + 84.0, cy + 11.0);
+        let slice = Rect::new(mode.x1 + 16.0, cy - 11.0, mode.x1 + 74.0, cy + 11.0);
+        let tools = vec![(AudioTool::Warp, warp), (AudioTool::Mode, mode), (AudioTool::Slice, slice)];
         let wave = Rect::new(r.x0 + 12.0, r.y0 + TABS_H + TOOLS_H + 8.0, r.x1 - 12.0, r.y1 - 12.0);
-        AudioEditLayout { fields, wave }
+        AudioEditLayout { fields, tools, wave, len: 0 }
+    }
+
+    /// The button under `pt`.
+    pub fn hit_tool(&self, pt: Point) -> Option<AudioTool> {
+        self.tools.iter().find(|(_, r)| r.contains(pt)).map(|(t, _)| *t)
+    }
+
+    /// The x of clip time `ct` across the waveform.
+    pub fn x_of(&self, ct: f64) -> f64 {
+        self.wave.x0 + ct / self.len.max(1) as f64 * self.wave.width()
+    }
+
+    /// The clip time at `x` across the waveform.
+    pub fn tick_at(&self, x: f64) -> f64 {
+        (x - self.wave.x0) / self.wave.width().max(1.0) * self.len.max(1) as f64
+    }
+
+    /// The pin strip along the waveform's top.
+    pub fn strip(&self) -> Rect {
+        Rect::new(self.wave.x0, self.wave.y0, self.wave.x1, self.wave.y0 + PIN_STRIP)
     }
 
     /// The field under `pt`.
@@ -113,6 +187,7 @@ pub fn value(doc: &Document, clip: ClipId, f: AudioField) -> Option<f64> {
         AudioField::FadeIn => ms(0, a.fade_in.0),
         AudioField::FadeOut => ms(c.length.0 - a.fade_out.0, c.length.0),
         AudioField::Xfade => a.xfade_ms as f64,
+        AudioField::Bpm => a.warp.as_ref().map_or(tempo.bpm_at(p.start - p.offset), |w| w.bpm as f64),
     })
 }
 
@@ -135,13 +210,162 @@ pub fn with_value(doc: &Document, clip: ClipId, f: AudioField, v: f64) -> Option
             a.fade_out = Ticks((len - t).clamp(0, len - a.fade_in.0));
         }
         AudioField::Xfade => a.xfade_ms = v.clamp(0.0, 500.0) as f32,
+        AudioField::Bpm => {
+            let bpm = (v.clamp(20.0, 999.0) * 100.0).round() as f32 / 100.0;
+            match &mut a.warp {
+                Some(w) => w.bpm = bpm,
+                None => a.warp = Some(Warp::at(bpm)),
+            }
+        }
     }
     Some(a)
+}
+
+/// The clip's audio with field `f` back at its default; the bpm goes back
+/// to the guess from the sound's length.
+pub fn reset(doc: &Document, clip: ClipId, f: AudioField) -> Option<AudioClip> {
+    match f {
+        AudioField::Bpm => with_value(doc, clip, f, guess(doc, clip)?),
+        _ => with_value(doc, clip, f, f.default_value()),
+    }
+}
+
+/// A tempo for a sound `secs` long: the one that makes it a whole number
+/// of bars (1 to 16 of 4/4) nearest `project`, between 60 and 200 bpm.
+pub fn guess_bpm(secs: f64, project: f64) -> f64 {
+    if secs.is_nan() || secs <= 0.1 {
+        return project;
+    }
+    [1.0, 2.0, 4.0, 8.0, 16.0]
+        .iter()
+        .map(|bars| 240.0 * bars / secs)
+        .filter(|b| (60.0..200.0).contains(b))
+        .min_by(|a, b| (a / project).ln().abs().total_cmp(&(b / project).ln().abs()))
+        .unwrap_or(project)
+}
+
+/// The tempo guess for `clip`: from the length of the take playing at its
+/// start, after the take's offset.
+pub fn guess(doc: &Document, clip: ClipId) -> Option<f64> {
+    let c = doc.clips.get(&clip)?;
+    let a = c.audio.as_ref()?;
+    let take = a.takes.get(a.take_at(Ticks::ZERO)? as usize)?;
+    let f = doc.audio.get(&take.audio)?;
+    let secs = f.frames.saturating_sub(take.offset) as f64 / f.rate.max(1) as f64;
+    let p = placement(doc, c);
+    Some(guess_bpm(secs, doc.tempo_map().ok()?.bpm_at(p.start - p.offset)))
+}
+
+/// The clip's audio with warp switched: on at the guessed tempo, or off.
+pub fn toggled_warp(doc: &Document, clip: ClipId) -> Option<AudioClip> {
+    let mut a = doc.clips.get(&clip)?.audio.clone()?;
+    a.warp = match a.warp {
+        Some(_) => None,
+        None => Some(Warp::at(guess(doc, clip)? as f32)),
+    };
+    Some(a)
+}
+
+/// The clip's audio switched between stretch and repitch (warp turns on at
+/// the project tempo if it was off, so nothing moves).
+pub fn toggled_mode(doc: &Document, clip: ClipId) -> Option<AudioClip> {
+    let mut a = with_warp(doc, clip)?;
+    if let Some(w) = &mut a.warp {
+        w.mode = match w.mode {
+            WarpMode::Stretch => WarpMode::Repitch,
+            WarpMode::Repitch => WarpMode::Stretch,
+        };
+    }
+    Some(a)
+}
+
+/// The clip's audio, warped: as it is, or turned on at the tempo it plays
+/// at now so that nothing moves.
+pub fn with_warp(doc: &Document, clip: ClipId) -> Option<AudioClip> {
+    let c = doc.clips.get(&clip)?;
+    let mut a = c.audio.clone()?;
+    if a.warp.is_none() {
+        let p = placement(doc, c);
+        a.warp = Some(Warp::at(doc.tempo_map().ok()?.bpm_at(p.start - p.offset) as f32));
+    }
+    Some(a)
+}
+
+/// The clip's audio with a pin at `at` (warp turns on first if off).
+pub fn with_pin(doc: &Document, clip: ClipId, at: Ticks) -> Option<AudioClip> {
+    let mut a = with_warp(doc, clip)?;
+    a.warp = a.warp.map(|w| w.pinned(at));
+    Some(a)
+}
+
+/// The clip's audio without pin `i`.
+pub fn without_pin(doc: &Document, clip: ClipId, i: usize) -> Option<AudioClip> {
+    let mut a = doc.clips.get(&clip)?.audio.clone()?;
+    let w = a.warp.as_mut()?;
+    (i < w.markers.len()).then(|| w.markers.remove(i))?;
+    Some(a)
+}
+
+/// Transients of the take playing at `clip`'s start, as clip times.
+pub fn transients(doc: &Document, clip: ClipId, sounds: &sat_disk::Pool) -> Vec<f64> {
+    let Some(c) = doc.clips.get(&clip) else { return Vec::new() };
+    let Some(a) = &c.audio else { return Vec::new() };
+    let Some(take) = a.take_at(Ticks::ZERO).and_then(|k| a.takes.get(k as usize)) else { return Vec::new() };
+    let (Some(on), Some(snd), Ok(tempo)) = (sounds.onsets(take.audio), sounds.get(take.audio), doc.tempo_map()) else {
+        return Vec::new();
+    };
+    let rate = snd.rate as f64;
+    on.iter()
+        .map(|&f| crate::slice::tick_of_frame(doc, &tempo, c, take, rate, f))
+        .filter(|t| (0.0..c.length.0 as f64).contains(t))
+        .collect()
+}
+
+/// What is under `pt` in the pin strip of layout `l`.
+pub fn wave_hit(
+    doc: &Document,
+    clip: ClipId,
+    sounds: &sat_disk::Pool,
+    l: &AudioEditLayout,
+    pt: Point,
+) -> Option<WaveHit> {
+    if !l.strip().contains(pt) {
+        return None;
+    }
+    let a = doc.clips.get(&clip)?.audio.as_ref()?;
+    if let Some(w) = &a.warp {
+        let near = w
+            .markers
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (i, (l.x_of(m.tick.0 as f64) - pt.x).abs()))
+            .filter(|(_, d)| *d <= 6.0)
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((i, _)) = near {
+            return Some(WaveHit::Pin(i));
+        }
+    }
+    let at = transients(doc, clip, sounds)
+        .into_iter()
+        .filter(|t| (l.x_of(*t) - pt.x).abs() <= 6.0)
+        .min_by(|a, b| (l.x_of(*a) - pt.x).abs().total_cmp(&(l.x_of(*b) - pt.x).abs()))
+        .unwrap_or_else(|| l.tick_at(pt.x));
+    Some(WaveHit::Ruler(Ticks(at.round().max(0.0) as i64)))
+}
+
+/// Seconds into a take heard at clip time `ct`: through the clip's warp,
+/// or at the sound's own speed on placement `pl`.
+pub fn take_secs(tempo: &TempoMap, pl: &Placement, a: &AudioClip, ct: f64) -> f64 {
+    match &a.warp {
+        Some(w) => w.secs_at_f(ct),
+        None => clip_secs(tempo, pl, ct),
+    }
 }
 
 fn field_text(f: AudioField, v: f64) -> String {
     match f {
         AudioField::Gain => format!("{:+.1} db", v),
+        AudioField::Bpm => format!("{:.2}", v),
         _ => format!("{:.0} ms", v),
     }
 }
@@ -159,14 +383,29 @@ pub fn draw(
     let cl = clip_bar(p, th, doc, Some(clip), r)?;
     let a = cl.audio.as_ref()?;
     let tempo = doc.tempo_map().ok()?;
-    let l = AudioEditLayout::new(r);
+    let mut l = AudioEditLayout::new(r);
+    l.len = cl.length.0;
+    let warped = a.warp.is_some();
     for (f, fr) in &l.fields {
         p.rrect(*fr, 5.0, c.bg_control);
         p.rrect_stroke(fr.inset(-0.5), 5.0, 1.0, c.border_strong.alpha(0.6));
         let cy = fr.center().y;
         p.text(fr.x0 + 10.0, cy, f.label(), &TextStyle::mono(12.0, c.text_secondary), Align::Left);
         let v = value(doc, clip, *f).unwrap_or(0.0);
-        p.text(fr.x1 - 10.0, cy, &field_text(*f, v), &TextStyle::mono(12.0, c.text_max), Align::Right);
+        let dim = *f == AudioField::Bpm && !warped;
+        let col = if dim { c.text_secondary } else { c.text_max };
+        p.text(fr.x1 - 10.0, cy, &field_text(*f, v), &TextStyle::mono(12.0, col), Align::Right);
+    }
+    for (t, tr) in &l.tools {
+        match t {
+            AudioTool::Warp => crate::area::button(p, th, *tr, "warp", warped),
+            AudioTool::Mode => {
+                let mode = a.warp.as_ref().map_or(WarpMode::Stretch, |w| w.mode);
+                let label = if mode == WarpMode::Stretch { "stretch" } else { "repitch" };
+                crate::area::button(p, th, *tr, label, false)
+            }
+            AudioTool::Slice => crate::area::button(p, th, *tr, "slice", false),
+        }
     }
     let cy = l.fields[0].1.center().y;
     let secs = a
@@ -179,6 +418,7 @@ pub fn draw(
     let info = format!("{} takes · {}:{:02}", a.takes.len(), secs / 60, secs % 60);
     p.text(r.x1 - 16.0, cy, &info, &TextStyle::mono(12.0, c.text_secondary), Align::Right);
     draw_wave(p, th, doc, cl, a, &tempo, sounds, l.wave);
+    draw_pins(p, th, doc, cl, a, sounds, &l);
     Some(l)
 }
 
@@ -210,7 +450,7 @@ fn draw_wave(
             if bar {
                 p.text(
                     x + 5.0,
-                    w.y0 + 10.0,
+                    w.y0 + PIN_STRIP + 10.0,
                     &(k / 4 + 1).to_string(),
                     &TextStyle::mono(11.0, c.text_primary),
                     Align::Left,
@@ -227,7 +467,7 @@ fn draw_wave(
             let peak = take.and_then(|t| {
                 let ov = sounds.overview(t.audio)?;
                 let rate = sounds.get(t.audio)?.rate as f64;
-                let f = |ct: f64| t.offset as f64 + clip_secs(tempo, &pl, ct) * rate;
+                let f = |ct: f64| t.offset as f64 + take_secs(tempo, &pl, a, ct) * rate;
                 Some(sat_disk::overview_range(ov, f(ct0), f(ct1)))
             });
             if let Some((lo, hi)) = peak {
@@ -274,6 +514,40 @@ fn draw_wave(
     });
 }
 
+/// The pin strip: transients as ticks, pins as markers with a line down
+/// the waveform.
+fn draw_pins(
+    p: &mut Painter<'_>,
+    th: &Theme,
+    doc: &Document,
+    cl: &Clip,
+    a: &AudioClip,
+    sounds: &sat_disk::Pool,
+    l: &AudioEditLayout,
+) {
+    let c = &th.c;
+    let s = l.strip();
+    p.clip(l.wave, |p| {
+        p.rect(Rect::new(s.x0, s.y1 - 1.0, s.x1, s.y1), Rgba::new(255, 255, 255, 14));
+        for t in transients(doc, cl.id, sounds) {
+            let x = l.x_of(t).round() + 0.5;
+            p.vline(x, s.y1 - 6.0, s.y1, c.text_secondary.alpha(0.8));
+        }
+        let Some(w) = &a.warp else { return };
+        let col = th.c.text_max;
+        for m in &w.markers {
+            let x = l.x_of(m.tick.0 as f64).round() + 0.5;
+            p.vline(x, s.y1, l.wave.y1, col.alpha(0.35));
+            let mut b = vello::kurbo::BezPath::new();
+            b.move_to((x - 5.0, s.y1 - 12.0));
+            b.line_to((x + 5.0, s.y1 - 12.0));
+            b.line_to((x, s.y1 - 3.0));
+            b.close_path();
+            p.path(&b, col);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,5 +572,41 @@ mod tests {
         let l = AudioEditLayout::new(Rect::new(0.0, 0.0, 1400.0, 300.0));
         assert_eq!(l.hit(l.fields[2].1.center()), Some(AudioField::FadeOut));
         assert_eq!(l.hit(l.wave.center()), None);
+    }
+
+    #[test]
+    fn tempo_guesses_make_whole_bars() {
+        // two bars at 90 bpm last 5.333 s: guessed as 90 near a 124 project
+        assert!((guess_bpm(16.0 / 3.0, 124.0) - 90.0).abs() < 1e-9);
+        // a bar at 120 in a 128 project
+        assert!((guess_bpm(2.0, 128.0) - 120.0).abs() < 1e-9);
+        assert_eq!(guess_bpm(0.0, 124.0), 124.0);
+    }
+
+    #[test]
+    fn warp_turns_on_without_moving_anything_and_pins_come_and_go() {
+        let d = crate::demo::demo();
+        let vox = d.doc.clips.values().find(|c| c.name == "vox").unwrap().id;
+        let a = with_warp(&d.doc, vox).unwrap();
+        let w = a.warp.clone().unwrap();
+        assert_eq!(w.bpm, 124.0, "the project tempo: plays as before");
+        // a pin where the strip is clicked, then gone on a double click
+        let mut l = AudioEditLayout::new(Rect::new(0.0, 0.0, 1400.0, 300.0));
+        l.len = d.doc.clips[&vox].length.0;
+        let x = l.x_of(1920.0);
+        let pt = Point::new(x, l.wave.y0 + 5.0);
+        let Some(WaveHit::Ruler(at)) = wave_hit(&d.doc, vox, &d.sounds, &l, pt) else { panic!("strip") };
+        let mut doc = d.doc.clone();
+        let mut h = History::new(doc.clone(), 10);
+        h.apply("pin", [Op::SetClipAudio { clip: vox, audio: with_pin(&doc, vox, at) }]).unwrap();
+        doc = h.doc().clone();
+        let w = doc.clips[&vox].audio.as_ref().unwrap().warp.clone().unwrap();
+        assert_eq!(w.markers.len(), 2, "the pin and one at the start");
+        assert_eq!(wave_hit(&doc, vox, &d.sounds, &l, Point::new(l.x_of(at.0 as f64), pt.y)), Some(WaveHit::Pin(1)));
+        assert_eq!(without_pin(&doc, vox, 1).unwrap().warp.unwrap().markers.len(), 1);
+        assert_eq!(wave_hit(&doc, vox, &d.sounds, &l, l.wave.center()), None, "only the strip pins");
+        // the mode chip flips stretch and repitch; the warp chip switches it off
+        assert_eq!(toggled_mode(&doc, vox).unwrap().warp.unwrap().mode, WarpMode::Repitch);
+        assert!(toggled_warp(&doc, vox).unwrap().warp.is_none());
     }
 }
