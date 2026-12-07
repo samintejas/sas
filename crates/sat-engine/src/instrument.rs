@@ -277,6 +277,15 @@ impl Instrument {
         Instrument::with(events, Engine::Sampler(Sampler::new(sample, params)))
     }
 
+    /// This sampler cut at `slices` (frames, rising): each note from
+    /// [`crate::SLICE_BASE`] up plays one slice. Other instruments are unchanged.
+    pub fn with_slices(mut self, slices: Arc<[u64]>) -> Instrument {
+        if let Engine::Sampler(s) = &mut self.engine {
+            s.slices = slices;
+        }
+        self
+    }
+
     /// Sets parameter `index` of module `slot` (the drum synth and the
     /// sampler are slot 0; the drum synth's parameters are level dB, tune,
     /// decay). Returns false if there is no such parameter.

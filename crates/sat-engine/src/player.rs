@@ -27,6 +27,95 @@ pub struct AudioSeg {
     pub fade_out: i64,
     /// Linear gain.
     pub gain: f32,
+    /// Warping: where in the sound each timeline sample reads, instead of
+    /// running from `src` at the sound's own speed.
+    pub warp: Option<Arc<WarpMap>>,
+}
+
+/// A warped segment's read position over the timeline: points of
+/// (timeline sample, sound frame), rising, joined by straight lines and
+/// extended past both ends along the end slopes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WarpMap {
+    /// The points.
+    pub points: Vec<(i64, f64)>,
+    /// Time stretch (pitch kept) rather than varispeed.
+    pub stretch: bool,
+    /// Timeline samples where the sound's transients land, rising. The
+    /// stretcher starts its grains afresh at each, so hits stay sharp.
+    pub onsets: Vec<i64>,
+}
+
+/// How long a stretched slice rings on under the next hit, in samples.
+const SLICE_XF: i64 = 96;
+
+/// Grain length of the stretcher, in timeline samples. Grains start every
+/// half grain on a grid fixed to the timeline, so any block renders the same.
+pub const GRAIN: i64 = 2048;
+
+impl WarpMap {
+    /// The sound frame read at timeline sample `t`.
+    pub fn frame_at(&self, t: f64) -> f64 {
+        let p = &self.points;
+        match p.len() {
+            0 => 0.0,
+            1 => p[0].1,
+            n => {
+                let i = p.partition_point(|q| (q.0 as f64) <= t).clamp(1, n - 1);
+                let (a, b) = (p[i - 1], p[i]);
+                a.1 + (t - a.0 as f64) * (b.1 - a.1) / (b.0 - a.0).max(1) as f64
+            }
+        }
+    }
+
+    /// One frame of the warped sound at timeline sample `t`. Repitch reads
+    /// straight along the map; stretch overlaps grains, each read at the
+    /// sound's own speed from where the map puts the grain's start.
+    fn read(&self, sound: &Sample, t: i64, ratio: f64) -> (f32, f32) {
+        if !self.stretch {
+            return sound.at(self.frame_at(t as f64));
+        }
+        let i = self.onsets.partition_point(|&o| o <= t);
+        let anchor = i.checked_sub(1).map(|k| self.onsets[k]);
+        let (mut l, mut r) = self.grains(sound, anchor, t, ratio);
+        // the slice before rings on briefly under a new hit
+        if let Some(a) = anchor
+            && t - a < SLICE_XF
+        {
+            let before = i.checked_sub(2).map(|k| self.onsets[k]);
+            let (pl, pr) = self.grains(sound, before, t, ratio);
+            let g = 1.0 - (t - a) as f32 / SLICE_XF as f32;
+            l += pl * g;
+            r += pr * g;
+        }
+        (l, r)
+    }
+
+    /// Two grains overlapping at `t` on a grid every half grain from
+    /// `anchor` (or from the timeline's start), under a sin² window, which
+    /// sums to one at that spacing. The first grain after an anchor plays
+    /// at full level from its start.
+    fn grains(&self, sound: &Sample, anchor: Option<i64>, t: i64, ratio: f64) -> (f32, f32) {
+        let hop = GRAIN / 2;
+        let base = anchor.unwrap_or(0);
+        let k0 = (t - base).div_euclid(hop);
+        let (mut l, mut r) = (0.0, 0.0);
+        for k in [k0, k0 - 1] {
+            let g = base + k * hop;
+            let w = if anchor.is_some() && k < 0 {
+                continue;
+            } else if anchor.is_some() && k0 == 0 {
+                1.0
+            } else {
+                let x = (t - g) as f64 / GRAIN as f64;
+                (x * core::f64::consts::PI).sin().powi(2) as f32
+            };
+            let (a, b) = sound.at(self.frame_at(g as f64) + (t - g) as f64 * ratio);
+            l += a * w;
+            r += b * w;
+        }
+        (l, r)
+    }
 }
 
 /// The node playing a track's audio segments.
@@ -126,7 +215,10 @@ impl AudioPlayer {
                 if left <= s.fade_out {
                     g *= fade((left as f64 - 0.5) / s.fade_out as f64);
                 }
-                let (l, r) = s.sound.at(s.src + rel as f64 * ratio);
+                let (l, r) = match &s.warp {
+                    Some(w) => w.read(&s.sound, t, ratio),
+                    None => s.sound.at(s.src + rel as f64 * ratio),
+                };
                 let i = off + (t - t0) as usize;
                 let g = g * env((t - t0) as usize);
                 let g = match cut {
@@ -173,6 +265,7 @@ mod tests {
             fade_in: fi,
             fade_out: fo,
             gain: 1.0,
+            warp: None,
         };
         // two takes of the same level crossfaded over 200 samples: no dip in power
         let mut p = AudioPlayer::new(vec![seg(1100, 1000, 0.5, 200, 0), seg(100, 1200, 0.5, 0, 200)]);
@@ -191,7 +284,16 @@ mod tests {
 
     #[test]
     fn handed_to_the_launcher_the_audio_fades_out_and_comes_back() {
-        let seg = AudioSeg { at: 0, len: 10_000, sound: dc(0.5, 10_000), src: 0.0, fade_in: 0, fade_out: 0, gain: 1.0 };
+        let seg = AudioSeg {
+            at: 0,
+            len: 10_000,
+            sound: dc(0.5, 10_000),
+            src: 0.0,
+            fade_in: 0,
+            fade_out: 0,
+            gain: 1.0,
+            warp: None,
+        };
         let mut p = AudioPlayer::new(vec![seg]);
         p.follow_launcher(1_000);
         assert!(p.follows_launcher());
@@ -207,8 +309,16 @@ mod tests {
     fn sources_play_from_their_offset_at_their_own_rate() {
         let ramp: Vec<f32> = (0..1000).map(|i| i as f32).collect();
         let sound = Arc::new(Sample { rate: 24_000.0, l: ramp.clone(), r: ramp });
-        let mut p =
-            AudioPlayer::new(vec![AudioSeg { at: 0, len: 100, sound, src: 10.0, fade_in: 0, fade_out: 0, gain: 1.0 }]);
+        let mut p = AudioPlayer::new(vec![AudioSeg {
+            at: 0,
+            len: 100,
+            sound,
+            src: 10.0,
+            fade_in: 0,
+            fade_out: 0,
+            gain: 1.0,
+            warp: None,
+        }]);
         let v = render(&mut p, 0, 128);
         // at half the engine rate the sound moves half a frame per sample
         assert_eq!(v[0], 10.0);
@@ -218,7 +328,16 @@ mod tests {
 
     #[test]
     fn stopping_mid_sound_fades_out_instead_of_cutting() {
-        let seg = AudioSeg { at: 0, len: 48_000, sound: dc(1.0, 48_000), src: 0.0, fade_in: 0, fade_out: 0, gain: 1.0 };
+        let seg = AudioSeg {
+            at: 0,
+            len: 48_000,
+            sound: dc(1.0, 48_000),
+            src: 0.0,
+            fade_in: 0,
+            fade_out: 0,
+            gain: 1.0,
+            warp: None,
+        };
         let mut p = AudioPlayer::new(vec![seg]);
         assert_eq!(render(&mut p, 0, 640)[639], 1.0);
         let mut out = Vec::new();
@@ -232,5 +351,62 @@ mod tests {
         assert!(out[0] > 0.99);
         assert!(out.windows(2).all(|w| (w[0] - w[1]).abs() < 0.01));
         assert!(out[240..].iter().all(|v| *v == 0.0));
+    }
+
+    fn sine(freq: f64, frames: usize) -> Arc<Sample> {
+        let l: Vec<f32> =
+            (0..frames).map(|i| (i as f64 * freq * core::f64::consts::TAU / 48_000.0).sin() as f32).collect();
+        Arc::new(Sample { rate: 48_000.0, r: l.clone(), l })
+    }
+
+    fn crossings(v: &[f32]) -> usize {
+        v.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count()
+    }
+
+    fn warped(sound: Arc<Sample>, len: i64, speed: f64, stretch: bool) -> AudioPlayer {
+        let map = WarpMap { points: vec![(0, 0.0), (len, len as f64 * speed)], stretch, onsets: Vec::new() };
+        AudioPlayer::new(vec![AudioSeg {
+            at: 0,
+            len,
+            sound,
+            src: 0.0,
+            fade_in: 0,
+            fade_out: 0,
+            gain: 1.0,
+            warp: Some(Arc::new(map)),
+        }])
+    }
+
+    #[test]
+    fn repitch_reads_faster_and_raises_the_pitch() {
+        let mut p = warped(sine(200.0, 96_000), 24_000, 2.0, false);
+        // half a second at double speed: a second of 200 Hz, heard as 400 Hz
+        let v = render(&mut p, 0, 24_000);
+        assert!((198..=201).contains(&crossings(&v)), "{}", crossings(&v));
+    }
+
+    #[test]
+    fn stretch_keeps_the_pitch_and_follows_the_map() {
+        // half speed: 0.5 s of sound fills a second, still at 200 Hz
+        let mut p = warped(sine(200.0, 48_000), 48_000, 0.5, true);
+        let v = render(&mut p, 0, 48_000);
+        let n = crossings(&v[2048..46_000]);
+        assert!((170..=195).contains(&n), "{n}");
+        // and it is no quieter for being stretched (the windows sum to one)
+        let peak = v[24_000..26_000].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(peak > 0.7, "{peak}");
+    }
+
+    #[test]
+    fn stretch_at_the_sounds_own_speed_is_the_plain_sound() {
+        let snd = sine(300.0, 20_000);
+        let mut a = warped(snd.clone(), 16_000, 1.0, true);
+        let plain =
+            AudioSeg { at: 0, len: 16_000, sound: snd, src: 0.0, fade_in: 0, fade_out: 0, gain: 1.0, warp: None };
+        let mut b = AudioPlayer::new(vec![plain]);
+        let (x, y) = (render(&mut a, 0, 16_000), render(&mut b, 0, 16_000));
+        for (i, (x, y)) in x.iter().zip(&y).enumerate().skip(GRAIN as usize) {
+            assert!((x - y).abs() < 1e-4, "{i}: {x} {y}");
+        }
     }
 }

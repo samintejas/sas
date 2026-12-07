@@ -559,3 +559,70 @@ fn armed_tracks_monitor_their_input_through_their_strip() {
     s.h.apply("off", [Op::SetMonitor { id: s.lead, monitor: Monitor::Off }]).unwrap();
     assert_eq!(run(s.h.doc(), false), 0.0);
 }
+
+#[test]
+fn warped_audio_follows_the_tempo_and_its_pins() {
+    use std::sync::Arc;
+    let mut h = History::new(Document::new(1), 10);
+    let (t, op) = Op::add_track("loop", None, 0);
+    let (clip, a) = (ClipId::new(), AudioId::new());
+    let file = AudioFile { id: a, name: "a".into(), file: "a.wav".into(), rate: 48_000, channels: 1, frames: 240_000 };
+    let place = Op::AddPlacement {
+        id: PlacementId::new(),
+        clip,
+        start: Ticks::ZERO,
+        offset: Ticks::ZERO,
+        length: Ticks::quarters(4),
+    };
+    let add = Op::AddClip {
+        id: clip,
+        track: t,
+        name: "loop".into(),
+        color: Color(4),
+        length: Ticks::quarters(4),
+        looped: false,
+        seed: 1,
+    };
+    h.apply("clip", [op, add, Op::AddAudio { file }, place]).unwrap();
+    // a loop played at 60 bpm: a click every second
+    let mut l = vec![0.0f32; 240_000];
+    for k in 0..5 {
+        l[k * 48_000..k * 48_000 + 64].fill(1.0);
+    }
+    let mut sounds = sat_compile::Sounds::new();
+    sounds.insert(a, Arc::new(sat_engine::Sample { rate: 48_000.0, r: l.clone(), l }));
+    let take = Take { audio: a, name: "take 1".into(), offset: 0 };
+    let clicks = |h: &History, warp: Option<Warp>, block: usize| {
+        let ac = AudioClip { warp, ..AudioClip::single(take.clone()) };
+        let mut h = h.clone();
+        h.apply("warp", [Op::SetClipAudio { clip, audio: Some(ac) }]).unwrap();
+        let c = sat_compile::compile_with(h.doc(), SR, block, &sounds).unwrap();
+        let (l, _) = sat_engine::render(c.schedule, 0, 4 * 24_000, block);
+        let on: Vec<usize> = (1..l.len()).filter(|&i| l[i] > 0.4 && l[i - 1] <= 0.4).collect();
+        (on, l)
+    };
+    // unwarped it plays at its own speed: a click a second, one inside the clip's four beats
+    assert_eq!(clicks(&h, None, BLOCK).0, vec![48_000]);
+    // warped at 60 bpm into the project's 120: a click every beat
+    let mut w = Warp { mode: WarpMode::Repitch, ..Warp::at(60.0) };
+    assert_eq!(clicks(&h, Some(w.clone()), BLOCK).0, vec![24_000, 48_000, 72_000]);
+    // a pin on the second click dragged to beat 2: it lands there, the rest follow
+    w = w.pinned(Ticks::quarters(1)).moved(1, Ticks::quarters(2));
+    let (on, _) = clicks(&h, Some(w.clone()), BLOCK);
+    assert_eq!(on, vec![48_000, 72_000]);
+    // stretched, the clicks land on the beats too, and any block size renders the same
+    let w = Warp::at(60.0);
+    let (on, a) = clicks(&h, Some(w.clone()), BLOCK);
+    assert!(
+        on.len() >= 3 && on.iter().take(3).zip([24_000, 48_000, 72_000]).all(|(x, y)| x.abs_diff(y) < 64),
+        "{on:?}"
+    );
+    let (_, b) = clicks(&h, Some(w), 100);
+    assert_eq!(a, b);
+    // a warp with crossed pins is refused
+    let bad = Warp::at(60.0).pinned(Ticks::quarters(1)).pinned(Ticks::quarters(2));
+    let mut bad = bad;
+    bad.markers[2].secs = 0.5;
+    let ac = AudioClip { warp: Some(bad), ..AudioClip::single(take) };
+    assert!(h.clone().apply("bad", [Op::SetClipAudio { clip, audio: Some(ac) }]).is_err());
+}

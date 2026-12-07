@@ -6,6 +6,10 @@
 //! mode (gate, one shot, loop), attack (s), release (s), velocity
 //! sensitivity (0–1), loop start (0–1 of the sound).
 //!
+//! With slices, each note from [`SLICE_BASE`] up plays one slice (from its
+//! start to the next) at the sound's own pitch, so a chopped loop plays
+//! back from a piano roll.
+//!
 //! A loop runs from the loop start to the end of the sound. Its last few
 //! milliseconds crossfade into the frames just after the loop start, so
 //! the seam does not click whatever the sound.
@@ -81,6 +85,11 @@ impl PlayMode {
 /// Longest loop crossfade, in frames of the sound.
 const XFADE: f64 = 1024.0;
 
+/// The note that plays slice 0 (C1).
+pub const SLICE_BASE: u8 = 36;
+/// Fade at a slice's end, in frames of the sound.
+const SLICE_FADE: f64 = 128.0;
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct SVoice {
     active: bool,
@@ -93,6 +102,10 @@ pub(crate) struct SVoice {
     age: u64,
     pos: f64,
     step: f64,
+    /// Where it stops: the sound's end, or its slice's.
+    end: f64,
+    /// Plays a slice (no loop, a short fade at the end).
+    slice: bool,
     env: Adsr,
 }
 
@@ -102,11 +115,13 @@ pub(crate) struct Sampler {
     pub(crate) sample: Option<Arc<Sample>>,
     pub(crate) params: [f32; MAX_PARAMS],
     pub(crate) voices: Box<[SVoice; MAX_VOICES]>,
+    /// Slice starts in frames, rising (empty: notes repitch the sound).
+    pub(crate) slices: Arc<[u64]>,
 }
 
 impl Sampler {
     pub(crate) fn new(sample: Option<Arc<Sample>>, params: [f32; MAX_PARAMS]) -> Sampler {
-        Sampler { sample, params, voices: Box::new([SVoice::default(); MAX_VOICES]) }
+        Sampler { sample, params, voices: Box::new([SVoice::default(); MAX_VOICES]), slices: Arc::from([]) }
     }
 
     fn start_frame(&self) -> f64 {
@@ -151,8 +166,19 @@ impl Sampler {
         let slot = (0..MAX_VOICES)
             .find(|&i| !self.voices[i].active)
             .unwrap_or_else(|| (0..MAX_VOICES).min_by_key(|&i| self.voices[i].age).unwrap_or(0));
-        let step = self.step(pitch as f32, sr);
-        let pos = self.start_frame();
+        let n = self.sample.as_ref().map_or(0, |s| s.frames()) as f64;
+        let (pos, end, step, slice) = if self.slices.is_empty() {
+            (self.start_frame(), n, self.step(pitch as f32, sr), false)
+        } else {
+            let Some(k) = pitch.checked_sub(SLICE_BASE).map(usize::from).filter(|&k| k < self.slices.len()) else {
+                return;
+            };
+            let end = self.slices.get(k + 1).map_or(n, |&e| (e as f64).min(n));
+            (self.slices[k] as f64, end, self.step(self.params[1], sr), true)
+        };
+        if pos >= end {
+            return;
+        }
         self.voices[slot] = SVoice {
             active: true,
             remaining: len.max(1),
@@ -165,6 +191,8 @@ impl Sampler {
             age: clock,
             pos,
             step,
+            end,
+            slice,
             env: Adsr::default(),
         };
     }
@@ -173,7 +201,8 @@ impl Sampler {
     pub(crate) fn refresh(&mut self, sr: f32) {
         for i in 0..MAX_VOICES {
             if self.voices[i].active {
-                self.voices[i].step = self.step(self.voices[i].pitch, sr);
+                let pitch = if self.voices[i].slice { self.params[1] } else { self.voices[i].pitch };
+                self.voices[i].step = self.step(pitch, sr);
             }
         }
     }
@@ -195,8 +224,9 @@ impl Sampler {
             if held {
                 v.remaining -= 1;
             }
+            let mode = if v.slice && mode == PlayMode::Loop { PlayMode::Gate } else { mode };
             let gate = match mode {
-                PlayMode::OneShot => v.pos < n,
+                PlayMode::OneShot => v.pos < v.end,
                 _ => held,
             };
             let e = v.env.next(gate, &ap, sr);
@@ -208,14 +238,17 @@ impl Sampler {
                 a = a * (1.0 - t) + c * t;
                 b = b * (1.0 - t) + d * t;
             }
-            let g = e * level * (1.0 - sens * (1.0 - v.vel));
+            let mut g = e * level * (1.0 - sens * (1.0 - v.vel));
+            if v.slice && v.end - v.pos < SLICE_FADE {
+                g *= ((v.end - v.pos) / SLICE_FADE).max(0.0) as f32;
+            }
             l += a * g * v.lr.0;
             r += b * g * v.lr.1;
             v.pos += v.step;
             if mode == PlayMode::Loop && held && v.pos >= n {
                 v.pos = ls + xf + (v.pos - n);
             }
-            if v.pos >= n || (v.env.done() && !gate) {
+            if v.pos >= v.end || (v.env.done() && !gate) {
                 v.active = false;
             }
         }
@@ -306,5 +339,22 @@ mod tests {
             p,
         );
         assert!(render(&mut none, 512).iter().all(|x| *x == 0.0));
+    }
+
+    #[test]
+    fn slices_play_from_their_note_to_the_next_slice() {
+        // four steps of level: slice k is a plateau at (k + 1) / 4
+        let d: Vec<f32> = (0..48_000).map(|i| (i / 12_000 + 1) as f32 / 4.0).collect();
+        let snd = Arc::new(Sample::from_interleaved(48_000.0, 1, &d));
+        let note = |at, pitch| NoteEvent { at, len: 30_000, pitch, velocity: 1.0, expr: crate::NoteExpr::NONE };
+        // slice 2 at 0, slice 0 later, and a note past the last slice that stays silent
+        let ev = vec![note(0, SLICE_BASE + 2), note(20_000, SLICE_BASE), note(40_000, SLICE_BASE + 9)];
+        let slices: Arc<[u64]> = Arc::from([0u64, 12_000, 24_000, 36_000]);
+        let mut i = Instrument::sampler(ev, Some(snd), params(0.0)).with_slices(slices);
+        let v = render(&mut i, 60_000);
+        assert!((v[6_000] - 0.75).abs() < 1e-3, "slice 2 at its own pitch: {}", v[6_000]);
+        assert!(v[12_000..20_000].iter().all(|x| x.abs() < 1e-3), "stops at the next slice");
+        assert!((v[26_000] - 0.25).abs() < 1e-3, "slice 0: {}", v[26_000]);
+        assert!(v[33_000..].iter().all(|x| x.abs() < 1e-3), "and nothing past the slices");
     }
 }

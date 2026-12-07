@@ -131,6 +131,8 @@ pub enum Op {
     RemoveAudio { id: AudioId },
     /// Sets (or clears) the sound a module plays.
     SetModuleAudio { module: ModuleId, audio: Option<AudioId> },
+    /// Set a module's slice starts, in frames of its sound.
+    SetModuleSlices { module: ModuleId, slices: Vector<u64> },
     /// Sets the plugin a plugin module hosts (a `.clap` path).
     SetModulePlugin { module: ModuleId, plugin: Option<String> },
 
@@ -563,7 +565,10 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             for v in params.values() {
                 finite(*v, "parameter")?;
             }
-            d.modules.insert(id, Module { id, grid, kind, name, params, pos, audio: None, plugin: None });
+            d.modules.insert(
+                id,
+                Module { id, grid, kind, name, params, pos, audio: None, plugin: None, slices: Vector::new() },
+            );
             Structure
         }
         Op::RemoveModule { id } => {
@@ -605,6 +610,13 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                 return Err(nf("audio file", a));
             }
             d.modules.get_mut(&module).ok_or_else(|| nf("module", module))?.audio = audio;
+            Structure
+        }
+        Op::SetModuleSlices { module, slices } => {
+            if slices.iter().zip(slices.iter().skip(1)).any(|(a, b)| a >= b) || slices.len() > 128 {
+                return Err(OpError::BadValue("slices rise, at most 128"));
+            }
+            d.modules.get_mut(&module).ok_or_else(|| nf("module", module))?.slices = slices;
             Structure
         }
         Op::SetModulePlugin { module, plugin } => {
@@ -804,6 +816,9 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                 finite(a.xfade_ms, "crossfade")?;
                 if a.fade_in.0 < 0 || a.fade_out.0 < 0 || !(0.0..=500.0).contains(&a.xfade_ms) {
                     return Err(OpError::BadValue("fades are positive, crossfades 0–500 ms"));
+                }
+                if a.warp.as_ref().is_some_and(|w| !w.valid()) {
+                    return Err(OpError::BadValue("warp: 20–999 bpm, pins rise in time and source"));
                 }
             }
             d.clips.get_mut(&clip).ok_or_else(|| nf("clip", clip))?.audio = audio;

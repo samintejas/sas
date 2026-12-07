@@ -23,13 +23,13 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use sat_doc::sat_time::{TempoMap, Ticks};
+use sat_doc::sat_time::{PPQ, TempoMap, Ticks};
 use sat_doc::*;
 use sat_engine::{
     AudioPlayer, AudioSeg, AutoCurve, AutoPoint, AutoSpan, Automation, ClipAuto, ClipEnvelope, Command, FX_PARAMS, Fx,
-    FxKind, FxModule, InputChannel, Instrument, MAX_FX, MAX_FX_REGS, MAX_MODS, MAX_PARAMS, MAX_REGS, Meter, Monitor,
-    MonitorMode, NONE, NodeId, NodeKind, NoteEvent, Param, ParamAuto, Patch, Sample, Schedule, ScheduleBuilder,
-    SessionClip, Strip, Synth, SynthParam, VKind, VModule, Wave, db_to_gain,
+    FxKind, FxModule, GRAIN, InputChannel, Instrument, MAX_FX, MAX_FX_REGS, MAX_MODS, MAX_PARAMS, MAX_REGS, Meter,
+    Monitor, MonitorMode, NONE, NodeId, NodeKind, NoteEvent, Param, ParamAuto, Patch, Sample, Schedule,
+    ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, VKind, VModule, WarpMap, Wave, db_to_gain,
 };
 use sat_modules::instrument as ins;
 
@@ -667,7 +667,8 @@ fn build_instrument(
     }
     if let Some(m) = doc.modules_on(g).find(|m| m.kind == ins::SAMPLER) {
         let sound = m.audio.and_then(|a| sounds.get(&a)).cloned();
-        let i = Instrument::sampler(events, sound, param_values(doc, m));
+        let slices: Arc<[u64]> = m.slices.iter().copied().collect();
+        let i = Instrument::sampler(events, sound, param_values(doc, m)).with_slices(slices);
         return Some((NodeKind::Instrument(Box::new(i)), module_targets(doc, &[m.id])));
     }
     let m = doc.modules_on(g).find(|m| m.kind == TEST_SYNTH)?;
@@ -728,6 +729,7 @@ pub fn audio_segments(doc: &Document, track: TrackId, tempo: &TempoMap, sr: f64,
     let s = |t: i64| tempo.tick_to_sample(Ticks(t), sr).round() as i64;
     let declick = (DECLICK_S * sr).round() as i64;
     let mut out = Vec::new();
+    let mut onset_cache: HashMap<AudioId, Vec<u64>> = HashMap::new();
     for p in doc.placements.values() {
         let Some(c) = doc.clips.get(&p.clip).filter(|c| c.track == track) else { continue };
         let Some(a) = &c.audio else { continue };
@@ -768,14 +770,54 @@ pub fn audio_segments(doc: &Document, track: TrackId, tempo: &TempoMap, sr: f64,
             if len <= 0 {
                 continue;
             }
+            let warp = a.warp.as_ref().map(|w| {
+                let rate = sound.rate as f64;
+                let frame = |ct: i64| take.offset as f64 + w.secs_at(Ticks(ct)) * rate;
+                let tl_f = |ct: i64| tempo.tick_to_sample(Ticks(p.start.0 + ct - p.offset.0), sr);
+                // a point every beat (so tempo changes bend it) and at every pin,
+                // a grain beyond each end for the stretcher
+                let pad = (2 * GRAIN) as f64 * w.bpm.max(20.0) as f64 * PPQ as f64 / (60.0 * sr);
+                let (c0, c1) = (st - pad.ceil() as i64 - PPQ, en + pad.ceil() as i64 + PPQ);
+                let mut cts: Vec<i64> = (c0.div_euclid(PPQ)..=c1.div_euclid(PPQ) + 1).map(|b| b * PPQ).collect();
+                cts.extend(w.markers.iter().map(|m| m.tick.0).filter(|t| (c0..=c1).contains(t)));
+                cts.sort_unstable();
+                cts.dedup();
+                let mut points: Vec<(i64, f64)> = Vec::with_capacity(cts.len());
+                for ct in cts {
+                    let x = tl_f(ct).round() as i64;
+                    if points.last().is_none_or(|q| q.0 < x) {
+                        points.push((x, frame(ct)));
+                    }
+                }
+                let stretch = w.mode == WarpMode::Stretch;
+                let onsets = if stretch {
+                    let hits = onset_cache.entry(take.audio).or_insert_with(|| sat_engine::onsets(sound, 0.5));
+                    let mut v: Vec<i64> = hits
+                        .iter()
+                        .map(|&f| w.tick_at_f((f as f64 - take.offset as f64) / rate))
+                        .filter(|ct| (c0 as f64..=c1 as f64).contains(ct))
+                        .map(|ct| tl_f(ct.round() as i64).round() as i64)
+                        .collect();
+                    v.dedup();
+                    v
+                } else {
+                    Vec::new()
+                };
+                Arc::new(WarpMap { points, stretch, onsets })
+            });
+            let src = match &warp {
+                Some(m) => m.frame_at(at as f64),
+                None => take.offset as f64 + (at - clip0) as f64 * sound.rate as f64 / sr,
+            };
             out.push(AudioSeg {
                 at,
                 len,
                 sound: sound.clone(),
-                src: take.offset as f64 + (at - clip0) as f64 * sound.rate as f64 / sr,
+                src,
                 fade_in: fade_in.clamp(0, len),
                 fade_out: fade_out.clamp(0, len),
                 gain,
+                warp,
             });
         }
     }
@@ -969,7 +1011,7 @@ fn compile_inner(
             TrackKind::Track if frozen.is_some() => {
                 let sound = frozen.clone().unwrap();
                 let len = (sound.frames() as f64 * sample_rate / sound.rate as f64).round() as i64;
-                let seg = AudioSeg { at: 0, len, sound, src: 0.0, fade_in: 0, fade_out: 0, gain: 1.0 };
+                let seg = AudioSeg { at: 0, len, sound, src: 0.0, fade_in: 0, fade_out: 0, gain: 1.0, warp: None };
                 let id = nid(t, SALT_FROZEN);
                 b.node(id, NodeKind::Audio(Box::new(AudioPlayer::new(vec![seg]))), vec![]);
                 Some(id)

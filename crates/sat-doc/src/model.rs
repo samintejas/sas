@@ -203,6 +203,10 @@ pub struct Module {
     /// The plugin a plugin module hosts: a `.clap` file's path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin: Option<String>,
+    /// Slice starts in the module's sound, in frames, rising: a sampler in
+    /// slice mode plays slice `n` for note `36 + n`.
+    #[serde(default, skip_serializing_if = "Vector::is_empty")]
+    pub slices: Vector<u64>,
 }
 
 /// A sound file in the project's audio pool. The samples live in the
@@ -463,6 +467,136 @@ pub struct AudioClip {
     pub fade_out: Ticks,
     /// Crossfade at each comp boundary, in milliseconds.
     pub xfade_ms: f32,
+    /// Warping: the clip follows the project tempo instead of playing at
+    /// its recorded speed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warp: Option<Warp>,
+}
+
+/// How a warped clip changes speed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum WarpMode {
+    /// Time stretch: pitch stays, speed follows the tempo.
+    #[default]
+    Stretch,
+    /// Varispeed: pitch follows the speed, like a tape.
+    Repitch,
+}
+
+/// A pin: the source time `secs` (seconds into the take, after its offset)
+/// lands on clip time `tick`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WarpMarker {
+    /// Clip time.
+    pub tick: Ticks,
+    /// Seconds into the source.
+    pub secs: f64,
+}
+
+/// Warping of an audio clip. Between markers the source is spread evenly;
+/// before the first and after the last it runs at `bpm`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Warp {
+    /// Tempo the source was played at.
+    pub bpm: f32,
+    /// Stretch or repitch.
+    #[serde(default)]
+    pub mode: WarpMode,
+    /// Pins, increasing in both tick and secs.
+    #[serde(default)]
+    pub markers: Vector<WarpMarker>,
+}
+
+impl Warp {
+    /// A warp at `bpm` with no pins.
+    pub fn at(bpm: f32) -> Warp {
+        Warp { bpm, mode: WarpMode::Stretch, markers: Vector::new() }
+    }
+
+    /// Seconds of source per tick at the source tempo.
+    pub fn secs_per_tick(&self) -> f64 {
+        60.0 / (self.bpm as f64 * sat_time::PPQ as f64)
+    }
+
+    /// Source seconds heard at clip time `t`.
+    pub fn secs_at(&self, t: Ticks) -> f64 {
+        self.secs_at_f(t.0 as f64)
+    }
+
+    /// [`Warp::secs_at`] at fractional ticks.
+    pub fn secs_at_f(&self, t: f64) -> f64 {
+        let k = self.secs_per_tick();
+        let m = &self.markers;
+        let (Some(first), Some(last)) = (m.front(), m.back()) else {
+            return t * k;
+        };
+        if t <= first.tick.0 as f64 {
+            return first.secs + (t - first.tick.0 as f64) * k;
+        }
+        if t >= last.tick.0 as f64 {
+            return last.secs + (t - last.tick.0 as f64) * k;
+        }
+        let i = m.iter().take_while(|p| p.tick.0 as f64 <= t).count();
+        let (a, b) = (m[i - 1], m[i]);
+        let f = (t - a.tick.0 as f64) / (b.tick.0 - a.tick.0) as f64;
+        a.secs + f * (b.secs - a.secs)
+    }
+
+    /// Clip time (fractional ticks) at which source second `secs` is heard:
+    /// the inverse of [`Warp::secs_at_f`].
+    pub fn tick_at_f(&self, secs: f64) -> f64 {
+        let k = self.secs_per_tick();
+        let m = &self.markers;
+        let (Some(first), Some(last)) = (m.front(), m.back()) else {
+            return secs / k;
+        };
+        if secs <= first.secs {
+            return first.tick.0 as f64 + (secs - first.secs) / k;
+        }
+        if secs >= last.secs {
+            return last.tick.0 as f64 + (secs - last.secs) / k;
+        }
+        let i = m.iter().take_while(|p| p.secs <= secs).count();
+        let (a, b) = (m[i - 1], m[i]);
+        let f = (secs - a.secs) / (b.secs - a.secs);
+        a.tick.0 as f64 + f * (b.tick.0 - a.tick.0) as f64
+    }
+
+    /// This warp with a pin at `tick` for whatever is heard there now, so
+    /// nothing moves until the pin is dragged. Replaces a pin at `tick`. The
+    /// first pin brings one at the clip start too, so dragging it stretches
+    /// the audio before it rather than sliding it.
+    pub fn pinned(&self, tick: Ticks) -> Warp {
+        let secs = self.secs_at(tick);
+        let mut out = self.clone();
+        if out.markers.is_empty() && tick != Ticks::ZERO {
+            out.markers.push_back(WarpMarker { tick: Ticks::ZERO, secs: self.secs_at(Ticks::ZERO) });
+        }
+        out.markers.retain(|p| p.tick != tick);
+        let i = out.markers.iter().take_while(|p| p.tick < tick).count();
+        out.markers.insert(i, WarpMarker { tick, secs });
+        out
+    }
+
+    /// This warp with pin `i` moved to clip time `tick`, kept between its
+    /// neighbours.
+    pub fn moved(&self, i: usize, tick: Ticks) -> Warp {
+        let mut out = self.clone();
+        let lo = if i > 0 { out.markers[i - 1].tick.0 + 1 } else { i64::MIN / 4 };
+        let hi = out.markers.get(i + 1).map_or(i64::MAX / 4, |p| p.tick.0 - 1);
+        if let Some(p) = out.markers.get_mut(i) {
+            p.tick = Ticks(tick.0.clamp(lo, hi.max(lo)));
+        }
+        out
+    }
+
+    /// Whether the pins rise in both tick and secs and the tempo is sane.
+    pub fn valid(&self) -> bool {
+        self.bpm.is_finite()
+            && (20.0..=999.0).contains(&self.bpm)
+            && self.markers.iter().all(|p| p.secs.is_finite())
+            && self.markers.iter().zip(self.markers.iter().skip(1)).all(|(a, b)| a.tick < b.tick && a.secs < b.secs)
+    }
 }
 
 impl AudioClip {
@@ -475,6 +609,7 @@ impl AudioClip {
             fade_in: Ticks(0),
             fade_out: Ticks(0),
             xfade_ms: 20.0,
+            warp: None,
         }
     }
 

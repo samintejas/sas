@@ -73,3 +73,26 @@ fn audio_clips_are_validated_saved_and_keep_their_sounds() {
     let bytes = file::to_bytes(h.doc()).unwrap();
     assert_eq!(file::from_bytes(&bytes).unwrap().clips[&clip].audio, Some(a));
 }
+
+#[test]
+fn warp_maps_clip_time_to_source_time_through_its_pins() {
+    let q = Ticks::quarters;
+    // a loop played at 60 bpm: a second of audio per beat
+    let w = Warp::at(60.0);
+    assert!((w.secs_at(q(3)) - 3.0).abs() < 1e-12);
+    // pinned at beat 1, nothing moves; the first pin brings one at the start
+    let p = w.pinned(q(1));
+    assert_eq!(p.markers.len(), 2);
+    assert!((p.secs_at(q(3)) - 3.0).abs() < 1e-12);
+    // dragged to beat 2: the first second spreads over two beats, the rest follows at 60
+    let m = p.moved(1, q(2));
+    assert!((m.secs_at(q(1)) - 0.5).abs() < 1e-12);
+    assert!((m.secs_at(q(4)) - 3.0).abs() < 1e-12);
+    // the inverse agrees
+    for s in [0.25, 1.0, 2.5] {
+        assert!((m.secs_at_f(m.tick_at_f(s)) - s).abs() < 1e-9);
+    }
+    // a pin cannot pass its neighbours
+    assert_eq!(m.moved(1, Ticks(-50)).markers[1].tick, Ticks(1));
+    assert!(m.valid() && !Warp::at(5.0).valid());
+}
