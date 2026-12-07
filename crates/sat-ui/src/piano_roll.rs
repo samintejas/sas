@@ -9,7 +9,7 @@ use crate::arrange::TransportView;
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Painter, TextStyle};
 use crate::panel::{self, PanelView, tab};
-pub use crate::randomize::{Param, Randomize};
+pub use crate::randomize::{NoteValue, Param, RandomMode, Randomize};
 
 pub use crate::panel::TABS_H;
 /// Height of the editor toolbar.
@@ -20,8 +20,8 @@ pub const KEYS_W: f64 = 64.0;
 pub const INSPECTOR_W: f64 = 296.0;
 /// Height of the beat ruler.
 pub const BEATS_H: f64 = 20.0;
-/// Height of the velocity lane.
-pub const VEL_H: f64 = 60.0;
+/// Height of the lane under the notes.
+pub const VEL_H: f64 = 84.0;
 
 fn is_black(p: u8) -> bool {
     matches!(p % 12, 1 | 3 | 6 | 8 | 10)
@@ -312,6 +312,8 @@ pub struct RollView {
     pub inspector: Inspector,
     /// Randomize's amounts and next seed.
     pub random: Randomize,
+    /// Which way the randomize page works.
+    pub random_mode: RandomMode,
 }
 
 /// What the inspector beside the piano roll shows.
@@ -337,38 +339,54 @@ impl Inspector {
     }
 }
 
-/// What the lane under the piano roll's notes edits: note velocities, or
-/// one of the clip's envelopes (which play when the clip is launched).
+/// What the lane under the piano roll's notes edits: a per-note value
+/// (velocity, pan, gain, each with the range it is rolled in every play),
+/// or one of the clip's envelopes (which play when the clip is launched).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RollLane {
     /// Note velocities.
     #[default]
     Velocity,
-    /// The clip's gain envelope.
-    Gain,
-    /// The clip's pan envelope.
+    /// Note pan.
     Pan,
+    /// Note gain.
+    Gain,
+    /// The clip's gain envelope.
+    EnvGain,
+    /// The clip's pan envelope.
+    EnvPan,
 }
 
 impl RollLane {
     /// Every lane, in chooser order.
-    pub const ALL: [RollLane; 3] = [RollLane::Velocity, RollLane::Gain, RollLane::Pan];
+    pub const ALL: [RollLane; 5] =
+        [RollLane::Velocity, RollLane::Pan, RollLane::Gain, RollLane::EnvGain, RollLane::EnvPan];
 
-    /// Its label in the chooser.
+    /// Its label in the chooser (envelope lanes also get an envelope icon).
     pub fn label(self) -> &'static str {
         match self {
             RollLane::Velocity => "vel",
-            RollLane::Gain => "gain",
-            RollLane::Pan => "pan",
+            RollLane::Pan | RollLane::EnvPan => "pan",
+            RollLane::Gain | RollLane::EnvGain => "gain",
         }
     }
 
     /// The envelope target on `track`, for an envelope lane.
     pub fn target(self, track: TrackId) -> Option<ParamTarget> {
         match self {
-            RollLane::Velocity => None,
-            RollLane::Gain => Some(ParamTarget::Gain(track)),
-            RollLane::Pan => Some(ParamTarget::Pan(track)),
+            RollLane::Velocity | RollLane::Pan | RollLane::Gain => None,
+            RollLane::EnvGain => Some(ParamTarget::Gain(track)),
+            RollLane::EnvPan => Some(ParamTarget::Pan(track)),
+        }
+    }
+
+    /// For a note lane, the per-note value it edits.
+    pub fn note_value(self) -> Option<NoteValue> {
+        match self {
+            RollLane::Velocity => Some(NoteValue::Velocity),
+            RollLane::Pan => Some(NoteValue::Pan),
+            RollLane::Gain => Some(NoteValue::Gain),
+            _ => None,
         }
     }
 }
@@ -390,6 +408,7 @@ impl Default for RollView {
             lane: RollLane::Velocity,
             inspector: Inspector::Notes,
             random: Randomize::default(),
+            random_mode: RandomMode::EveryPlay,
         }
     }
 }
@@ -464,6 +483,15 @@ pub enum RollHit {
         /// Amount at the point, 0–1.
         value: f32,
     },
+    /// An every-play slider, and its position at the point.
+    Range {
+        /// The note value whose range (or chance) it sets.
+        value: NoteValue,
+        /// Slider position at the point, 0–1.
+        amount: f32,
+    },
+    /// A randomize mode chip.
+    RandomMode(RandomMode),
     /// Nothing editable.
     Nothing,
 }
@@ -496,7 +524,7 @@ pub struct RollGeom {
     /// The key chooser, when open: its panel, its roots and its scales.
     pub key_menu: Option<KeyMenu>,
     /// The lane chooser, left of the lane under the notes.
-    pub lanes: [(RollLane, Rect); 3],
+    pub lanes: [(RollLane, Rect); 5],
     /// The envelope the lane edits, with its points on screen.
     pub envelope: Option<(ParamTarget, Vec<Point>)>,
     /// The toolbar's dice button (randomize).
@@ -507,26 +535,51 @@ pub struct RollGeom {
     pub random: Option<RandomPanel>,
 }
 
+/// A row of the randomize page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RandomRow {
+    /// Every play: a note value's range (chance's own value).
+    Play(NoteValue),
+    /// Now: how far a value is scattered.
+    Now(Param),
+}
+
 /// The randomize page of the inspector.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RandomPanel {
+    /// The mode chips.
+    pub modes: [(RandomMode, Rect); 2],
     /// A row per value: the row, and the slider inside it.
-    pub rows: [(Param, Rect, Rect); 7],
-    /// The randomize button.
-    pub apply: Rect,
+    pub rows: Vec<(RandomRow, Rect, Rect)>,
+    /// The randomize button (now mode only).
+    pub apply: Option<Rect>,
 }
 
 impl RandomPanel {
-    fn new(ins: Rect) -> RandomPanel {
-        let (pitch, h) = (23.0, 20.0);
-        let y0 = ins.y0 + 56.0;
-        let rows = Param::ALL.map(|p| {
-            let y = y0 + p.index() as f64 * pitch;
-            let row = Rect::new(ins.x0 + 8.0, y, ins.x1 - 8.0, y + h);
-            (p, row, Rect::new(row.x0 + 74.0, y, row.x1 - 46.0, y + h))
-        });
-        let y = y0 + 7.0 * pitch + 4.0;
-        RandomPanel { rows, apply: Rect::new(ins.x0 + 8.0, y, ins.x1 - 8.0, y + 26.0) }
+    fn new(ins: Rect, mode: RandomMode) -> RandomPanel {
+        let cy = ins.y0 + 44.0;
+        let modes = [
+            (RandomMode::EveryPlay, Rect::new(ins.x0 + 8.0, cy - 10.0, ins.x0 + 104.0, cy + 10.0)),
+            (RandomMode::Now, Rect::new(ins.x0 + 108.0, cy - 10.0, ins.x0 + 160.0, cy + 10.0)),
+        ];
+        let kinds: Vec<RandomRow> = match mode {
+            RandomMode::EveryPlay => NoteValue::ROWS.iter().map(|v| RandomRow::Play(*v)).collect(),
+            RandomMode::Now => Param::ALL.iter().map(|p| RandomRow::Now(*p)).collect(),
+        };
+        let (pitch, h) = (22.0, 19.0);
+        let y0 = ins.y0 + 76.0;
+        let rows: Vec<(RandomRow, Rect, Rect)> = kinds
+            .into_iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let y = y0 + i as f64 * pitch;
+                let row = Rect::new(ins.x0 + 8.0, y, ins.x1 - 8.0, y + h);
+                (k, row, Rect::new(row.x0 + 74.0, y, row.x1 - 62.0, y + h))
+            })
+            .collect();
+        let y = y0 + rows.len() as f64 * pitch + 3.0;
+        let apply = (mode == RandomMode::Now).then(|| Rect::new(ins.x0 + 8.0, y, ins.x1 - 8.0, y + 24.0));
+        RandomPanel { modes, rows, apply }
     }
 
     /// The amount at screen x on a slider.
@@ -638,14 +691,14 @@ pub fn geometry(doc: &Document, clip: Option<ClipId>, r: Rect, view: &RollView) 
         envelope,
         dice,
         ins_tabs: inspector_tabs(ins),
-        random: (view.inspector == Inspector::Random).then(|| RandomPanel::new(ins)),
+        random: (view.inspector == Inspector::Random).then(|| RandomPanel::new(ins, view.random_mode)),
     })
 }
 
 /// The lane chooser's buttons, stacked in the keyboard column beside the
 /// lane under the notes.
-fn lane_chooser(l: &RollLayout, area: Rect) -> [(RollLane, Rect); 3] {
-    let h = (l.vel.height() - 6.0) / 3.0;
+fn lane_chooser(l: &RollLayout, area: Rect) -> [(RollLane, Rect); 5] {
+    let h = (l.vel.height() - 6.0) / 5.0;
     RollLane::ALL.map(|k| {
         let i = RollLane::ALL.iter().position(|x| *x == k).unwrap() as f64;
         let y = l.vel.y0 + 3.0 + i * h;
@@ -693,11 +746,18 @@ impl RollGeom {
             return RollHit::Inspector(*k);
         }
         if let Some(rp) = &self.random {
-            if rp.apply.contains(pt) {
+            if rp.apply.is_some_and(|r| r.contains(pt)) {
                 return RollHit::Dice;
             }
-            if let Some((p, _, s)) = rp.rows.iter().find(|(_, r, _)| r.contains(pt)) {
-                return RollHit::Amount { param: *p, value: RandomPanel::amount_at(*s, pt.x) };
+            if let Some((m, _)) = rp.modes.iter().find(|(_, r)| r.contains(pt)) {
+                return RollHit::RandomMode(*m);
+            }
+            if let Some((k, _, s)) = rp.rows.iter().find(|(_, r, _)| r.contains(pt)) {
+                let a = RandomPanel::amount_at(*s, pt.x);
+                return match k {
+                    RandomRow::Now(p) => RollHit::Amount { param: *p, value: a },
+                    RandomRow::Play(v) => RollHit::Range { value: *v, amount: a },
+                };
             }
         }
         if let Some((k, _)) = self.lanes.iter().find(|(_, r)| r.contains(pt)) {
@@ -1018,6 +1078,10 @@ pub fn draw(
             }
             let sel = view.selected.contains(&i);
             p.rrect(nr, 1.5, nc.mix(Rgba::hex(0x111111), 0.35 + 0.65 * n.velocity));
+            if n.expr.random() && nr.width() > 8.0 {
+                // a note that plays differently each time
+                p.circle(Point::new(nr.x1 - 4.0, nr.center().y), 1.6, Rgba::hex(0x111111));
+            }
             if sel {
                 p.rrect_stroke(nr.inset(-0.5), 1.5, 1.5, c.text_max);
             } else if shade && !in_key(n.pitch, key) {
@@ -1040,7 +1104,15 @@ pub fn draw(
                 p.rrect(*r, 3.0, c.accent_primary_subtle);
             }
             let col = if on { c.accent_primary } else { c.text_secondary };
-            p.text(r.x0 + 6.0, r.center().y, k.label(), &TextStyle::mono(10.0, col), Align::Left);
+            let tx = if k.target(clip.track).is_some() {
+                // envelope lanes carry an envelope mark
+                let cy = r.center().y;
+                icons::draw(p, Icon::Envelope, Rect::new(r.x0 + 4.0, cy - 4.5, r.x0 + 13.0, cy + 4.5), col);
+                r.x0 + 16.0
+            } else {
+                r.x0 + 6.0
+            };
+            p.text(tx, r.center().y, k.label(), &TextStyle::mono(10.0, col), Align::Left);
             if has {
                 // a dot marks an envelope the clip carries
                 p.circle(Point::new(r.x1 - 6.0, r.center().y), 2.0, c.accent_primary);
@@ -1052,16 +1124,36 @@ pub fn draw(
             draw_envelope(p, th, doc, rl, t, pts, &curves, nc);
         }
         p.clip(rl.vel, |p| {
-            if geom.envelope.is_some() {
-                return;
+            let Some(v) = view.lane.note_value() else { return };
+            // the value at rest (pan centre, 0 dB), where stems start
+            let rest = rl.vel_y(v.rest() as f32);
+            if v.rest() > 0.0 {
+                p.hline(rl.vel.x0, rl.vel.x1, rest, c.text_secondary.alpha(0.35));
             }
             for (i, n) in notes.iter().enumerate() {
                 let x = rl.x_of(n.start) + 1.0;
-                let top = rl.vel_y(n.velocity);
+                let pos = v.pos(n);
+                let top = rl.vel_y(pos as f32);
                 let col = if view.selected.contains(&i) { c.text_max } else { nc };
-                p.vline(x, top, rl.vel.y1 - 4.0, col);
+                let d = v.range_pos(n);
+                if d > 0.0 {
+                    // the range a value is picked in every play
+                    let (a, b) = (rl.vel_y((pos + d) as f32), rl.vel_y((pos - d) as f32));
+                    p.rrect(Rect::new(x - 2.5, a, x + 3.5, b.max(a + 2.0)), 2.0, col.alpha(0.28));
+                    p.hline(x - 3.0, x + 4.0, a, col.alpha(0.7));
+                    p.hline(x - 3.0, x + 4.0, b, col.alpha(0.7));
+                }
+                let base = if v.rest() > 0.0 { rest } else { rl.vel.y1 - 4.0 };
+                p.vline(x, top.min(base), top.max(base), col);
                 p.circle(Point::new(x + 0.5, top), 2.5, col);
             }
+            p.text(
+                rl.vel.x1 - 8.0,
+                rl.vel.y0 + 9.0,
+                "alt-drag a stem: range picked every play",
+                &TextStyle::mono(9.5, c.text_secondary.alpha(0.7)),
+                Align::Right,
+            );
         });
         // playhead, if inside a placement of this clip
         if let Some(rel) = clip_playhead(doc, clip, tr) {
@@ -1129,20 +1221,40 @@ fn draw_random(
     keyed: bool,
 ) {
     let c = &th.c;
+    for (m, r) in &rp.modes {
+        crate::area::button(p, th, *r, m.label(), *m == view.random_mode);
+    }
     let n = if view.selected.is_empty() { notes.len() } else { view.selected.len() };
-    let what = match (view.selected.is_empty(), n) {
-        (_, 0) => "no notes to randomize".to_string(),
-        (true, 1) => "applies to the clip's note".to_string(),
-        (true, n) => format!("applies to all {n} notes"),
-        (false, 1) => "applies to the selected note".to_string(),
-        (false, n) => format!("applies to {n} selected notes"),
+    let whom = match (view.selected.is_empty(), n) {
+        (_, 0) => "no notes".to_string(),
+        (true, 1) => "the clip's note".to_string(),
+        (true, n) => format!("all {n} notes"),
+        (false, 1) => "the selected note".to_string(),
+        (false, n) => format!("{n} selected notes"),
     };
-    p.text(ins.x0 + 14.0, ins.y0 + 44.0, &what, &TextStyle::mono(10.5, c.text_secondary), Align::Left);
-    for (param, row, sl) in &rp.rows {
-        let a = view.random.amount(*param);
-        let on = a > 0.0;
+    let what = match view.random_mode {
+        RandomMode::EveryPlay => format!("picked in range each play · {whom}"),
+        RandomMode::Now => format!("scatter once · {whom}"),
+    };
+    p.text(ins.x0 + 14.0, ins.y0 + 64.0, &what, &TextStyle::mono(10.5, c.text_secondary), Align::Left);
+    let shown = crate::randomize::shown(notes, &view.selected);
+    for (kind, row, sl) in &rp.rows {
+        let (label, a, on, v) = match kind {
+            RandomRow::Now(param) => {
+                let a = view.random.amount(*param);
+                let label = if *param == Param::Pitch && keyed { "pitch·key" } else { param.label() };
+                (label, a, a > 0.0, if a > 0.0 { format!("{:.0}%", a * 100.0) } else { "off".into() })
+            }
+            RandomRow::Play(value) => {
+                let a = shown.map_or(0.0, |n| value.amount(n));
+                let on = match value {
+                    NoteValue::Chance => a < 1.0,
+                    _ => a > 0.0,
+                };
+                (value.label(), a, on, shown.map_or_else(|| "–".into(), |n| value.fmt_amount(n)))
+            }
+        };
         p.rrect(*row, 4.0, c.bg_field);
-        let label = if *param == Param::Pitch && keyed { "pitch·key" } else { param.label() };
         let lc = if on { c.text_strong } else { c.text_secondary };
         p.text(row.x0 + 8.0, row.center().y, label, &TextStyle::mono(11.0, lc), Align::Left);
         let cy = sl.center().y;
@@ -1153,11 +1265,10 @@ fn draw_random(
             p.rrect(Rect::new(sl.x0, cy - 2.0, x.max(sl.x0 + 4.0), cy + 2.0), 2.0, c.accent_primary);
         }
         p.circle(Point::new(x, cy), 4.5, if on { c.accent_primary } else { c.text_secondary });
-        let v = if on { format!("{:.0}%", a * 100.0) } else { "off".into() };
         p.text(row.x1 - 8.0, row.center().y, &v, &TextStyle::mono(11.0, lc), Align::Right);
     }
+    let Some(b) = rp.apply else { return };
     let live = view.random.any() && n > 0;
-    let b = rp.apply;
     p.rrect(b, 5.0, if live { c.accent_primary_subtle } else { c.bg_field });
     let col = if live { c.accent_primary } else { c.text_secondary };
     let st = TextStyle::mono(12.0, col).medium();
@@ -1197,13 +1308,28 @@ mod tests {
         assert_eq!(g.hit(&[], g.ins_tabs[1].1.center()), RollHit::Inspector(Inspector::Random));
         view.inspector = Inspector::Random;
         let g = geometry(&demo.doc, Some(demo.selected), r, &view).unwrap();
+        // every play first: ranges, no button
         let rp = g.random.clone().unwrap();
-        assert!(rp.apply.y1 <= r.y1, "the button fits a default-height panel");
-        assert_eq!(g.hit(&[], rp.apply.center()), RollHit::Dice);
-        let (param, _, sl) = rp.rows[Param::Pan.index()];
+        assert!(rp.apply.is_none());
+        assert_eq!(g.hit(&[], rp.modes[1].1.center()), RollHit::RandomMode(RandomMode::Now));
+        let (_, _, sl) = rp.rows[1];
+        match g.hit(&[], Point::new(sl.x0 + sl.width() * 0.25, sl.center().y)) {
+            RollHit::Range { value, amount } => {
+                assert_eq!(value, NoteValue::Pan);
+                assert!((amount - 0.25).abs() < 0.01);
+            }
+            h => panic!("{h:?}"),
+        }
+        view.random_mode = RandomMode::Now;
+        let g = geometry(&demo.doc, Some(demo.selected), r, &view).unwrap();
+        let rp = g.random.clone().unwrap();
+        let apply = rp.apply.unwrap();
+        assert!(apply.y1 <= r.y1, "the button fits a default-height panel");
+        assert_eq!(g.hit(&[], apply.center()), RollHit::Dice);
+        let (_, _, sl) = rp.rows[Param::Pan.index()];
         match g.hit(&[], Point::new(sl.x0 + sl.width() * 0.75, sl.center().y)) {
-            RollHit::Amount { param: p, value } => {
-                assert_eq!(p, param);
+            RollHit::Amount { param, value } => {
+                assert_eq!(param, Param::Pan);
                 assert!((value - 0.75).abs() < 0.01);
             }
             h => panic!("{h:?}"),

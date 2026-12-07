@@ -11,7 +11,14 @@ pub fn bars(n: i64) -> Ticks {
 }
 
 fn n(start16: i64, len16: i64, pitch: u8, vel: f32) -> Note {
-    Note { start: Ticks::sixteenths(start16), len: Ticks::sixteenths(len16), pitch, velocity: vel, chance: 1.0 }
+    Note {
+        start: Ticks::sixteenths(start16),
+        len: Ticks::sixteenths(len16),
+        pitch,
+        velocity: vel,
+        chance: 1.0,
+        expr: sat_doc::Expr::NONE,
+    }
 }
 
 struct B {

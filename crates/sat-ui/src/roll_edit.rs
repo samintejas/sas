@@ -216,7 +216,14 @@ mod tests {
     use super::*;
 
     fn n(start16: i64, len16: i64, pitch: u8) -> Note {
-        Note { start: Ticks::sixteenths(start16), len: Ticks::sixteenths(len16), pitch, velocity: 0.8, chance: 1.0 }
+        Note {
+            start: Ticks::sixteenths(start16),
+            len: Ticks::sixteenths(len16),
+            pitch,
+            velocity: 0.8,
+            chance: 1.0,
+            expr: sat_doc::Expr::NONE,
+        }
     }
 
     const BAR: Ticks = Ticks(3840);
@@ -295,7 +302,14 @@ mod tests {
     #[test]
     fn moving_in_key_walks_degrees() {
         let key = sat_doc::Key { root: 0, scale: 1 }; // c major
-        let n = |p: u8| Note { start: Ticks(0), len: Ticks(240), pitch: p, velocity: 0.8, chance: 1.0 };
+        let n = |p: u8| Note {
+            start: Ticks(0),
+            len: Ticks(240),
+            pitch: p,
+            velocity: 0.8,
+            chance: 1.0,
+            expr: sat_doc::Expr::NONE,
+        };
         // c-e-g up one degree is d-f-a
         let notes = vec![n(60), n(64), n(67)];
         let e = move_in_key(&notes, &[0, 1, 2], 0, 1, key, Ticks(3840));

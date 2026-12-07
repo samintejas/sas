@@ -145,6 +145,7 @@ fn concretise(d: &Document, a: &Act) -> Option<Op> {
                     pitch: *p,
                     velocity: 0.5,
                     chance: 1.0,
+                    expr: sat_doc::Expr::NONE,
                 })
                 .collect(),
         },

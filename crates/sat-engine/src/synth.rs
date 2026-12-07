@@ -14,6 +14,64 @@ pub struct NoteEvent {
     pub pitch: u8,
     /// Velocity 0–1.
     pub velocity: f32,
+    /// Pan and gain, and the ranges rolled each time it plays.
+    pub expr: NoteExpr,
+}
+
+/// A note's pan and gain, and the random ranges around its velocity, pan
+/// and gain: each time the note starts, a value is picked anywhere in
+/// value ± range.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct NoteExpr {
+    /// Pan offset, −1 to 1.
+    pub pan: f32,
+    /// Gain offset in dB.
+    pub gain_db: f32,
+    /// Velocity ± this much.
+    pub vel_range: f32,
+    /// Pan ± this much.
+    pub pan_range: f32,
+    /// Gain ± this many dB.
+    pub gain_range: f32,
+}
+
+/// One play of a note: velocity, pan and linear gain.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rolled {
+    /// Velocity, 0–1.
+    pub velocity: f32,
+    /// Pan offset, −1 to 1.
+    pub pan: f32,
+    /// Linear gain.
+    pub gain: f32,
+}
+
+impl NoteExpr {
+    /// No expression, no randomness.
+    pub const NONE: NoteExpr = NoteExpr { pan: 0.0, gain_db: 0.0, vel_range: 0.0, pan_range: 0.0, gain_range: 0.0 };
+
+    /// Picks this play's values; `n` is a counter that moves on with every
+    /// note started (so each play differs, and a fresh render repeats).
+    pub fn roll(&self, velocity: f32, n: u64, pitch: u8) -> Rolled {
+        let mut h = n.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ ((pitch as u64) << 48);
+        let mut next = || {
+            h = h.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = h;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            ((z >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        let (a, b, c) = (next(), next(), next());
+        let velocity = if self.vel_range > 0.0 { velocity + a * self.vel_range } else { velocity };
+        let pan = if self.pan_range > 0.0 { self.pan + b * self.pan_range } else { self.pan };
+        let db = if self.gain_range > 0.0 { self.gain_db + c * self.gain_range } else { self.gain_db };
+        Rolled {
+            velocity: velocity.clamp(1.0 / 127.0, 1.0),
+            pan: pan.clamp(-1.0, 1.0),
+            gain: if db == 0.0 { 1.0 } else { 10f32.powf(db / 20.0) },
+        }
+    }
 }
 
 /// Oscillator shape.
@@ -83,7 +141,10 @@ fn start(voices: &mut [Voice; VOICES], clock: &mut u64, e: &NoteEvent, sr: f64) 
         inc: pitch_to_hz(e.pitch) / sr as f32,
         remaining: e.len.max(1),
         env: 0.0,
-        vel: e.velocity,
+        vel: {
+            let r = e.expr.roll(e.velocity, *clock, e.pitch);
+            r.velocity * r.gain
+        },
         age: *clock,
         pitch: e.pitch,
     };
@@ -136,7 +197,7 @@ impl Synth {
     /// Starts (`on`) or releases a note played live, held until released.
     pub(crate) fn live(&mut self, pitch: u8, velocity: f32, on: bool, sr: f64) {
         if on {
-            let e = NoteEvent { at: 0, len: crate::LIVE_HOLD, pitch, velocity };
+            let e = NoteEvent { at: 0, len: crate::LIVE_HOLD, pitch, velocity, expr: NoteExpr::NONE };
             start(&mut self.voices, &mut self.clock, &e, sr);
         } else {
             for v in

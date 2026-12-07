@@ -94,7 +94,14 @@ fn instrument(
 }
 
 pub fn note(start16: i64, len16: i64, pitch: u8, velocity: f32) -> Note {
-    Note { start: Ticks::sixteenths(start16), len: Ticks::sixteenths(len16), pitch, velocity, chance: 1.0 }
+    Note {
+        start: Ticks::sixteenths(start16),
+        len: Ticks::sixteenths(len16),
+        pitch,
+        velocity,
+        chance: 1.0,
+        expr: sat_doc::Expr::NONE,
+    }
 }
 
 /// Two bars at 120 bpm: drums and bass in a group, a lead with a send to a
@@ -183,6 +190,7 @@ pub fn sixty_four() -> Document {
                         pitch: (36 + (i % 24) + k * 4) as u8,
                         velocity: 0.5,
                         chance: 1.0,
+                        expr: sat_doc::Expr::NONE,
                     })
                 })
                 .collect();

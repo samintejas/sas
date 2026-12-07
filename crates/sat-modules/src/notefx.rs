@@ -230,8 +230,10 @@ fn arp(m: &Module, input: &[Note], len: Ticks, seed: u64) -> Vec<Note> {
         if mode != 4 {
             base.sort_by_key(|n| n.pitch);
         }
-        let seq: Vec<(i32, f32)> =
-            (0..octaves).flat_map(|o| base.iter().map(move |n| (n.pitch as i32 + 12 * o, n.velocity))).collect();
+        // each step keeps its held note's velocity and expressions
+        let seq: Vec<(i32, f32, sat_doc::Expr)> = (0..octaves)
+            .flat_map(|o| base.iter().map(move |n| (n.pitch as i32 + 12 * o, n.velocity, n.expr)))
+            .collect();
         let n = seq.len();
         let k = match mode {
             1 => n - 1 - i % n,
@@ -243,8 +245,8 @@ fn arp(m: &Module, input: &[Note], len: Ticks, seed: u64) -> Vec<Note> {
             3 => (unit(seed, t as u64) * n as f32) as usize % n,
             _ => i % n,
         };
-        let (p, vel) = seq[k];
-        out.push(Note { start: Ticks(t), len: note_len, pitch: pitch(p), velocity: vel, chance: 1.0 });
+        let (p, vel, expr) = seq[k];
+        out.push(Note { start: Ticks(t), len: note_len, pitch: pitch(p), velocity: vel, chance: 1.0, expr });
         i += 1;
         t += rate;
     }
@@ -274,7 +276,14 @@ mod tests {
     }
 
     fn n(start16: i64, len16: i64, pitch: u8) -> Note {
-        Note { start: Ticks::sixteenths(start16), len: Ticks::sixteenths(len16), pitch, velocity: 0.8, chance: 1.0 }
+        Note {
+            start: Ticks::sixteenths(start16),
+            len: Ticks::sixteenths(len16),
+            pitch,
+            velocity: 0.8,
+            chance: 1.0,
+            expr: sat_doc::Expr::NONE,
+        }
     }
 
     fn pitches(v: &[Note]) -> Vec<u8> {

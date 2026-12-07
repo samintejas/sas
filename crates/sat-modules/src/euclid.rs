@@ -123,6 +123,7 @@ impl Params {
                     pitch: self.note,
                     velocity: if acc { 1.0 } else { self.vel },
                     chance: 1.0,
+                    expr: sat_doc::Expr::NONE,
                 })
             })
             .collect()

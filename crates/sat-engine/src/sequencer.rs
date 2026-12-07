@@ -202,7 +202,7 @@ mod tests {
     use super::*;
 
     fn ev(at: i64, pitch: u8) -> NoteEvent {
-        NoteEvent { at, len: 10, pitch, velocity: 1.0 }
+        NoteEvent { at, len: 10, pitch, velocity: 1.0, expr: crate::NoteExpr::NONE }
     }
 
     /// Runs samples `from..to` in blocks of 7 and collects (sample, pitch) starts.

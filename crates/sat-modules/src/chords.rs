@@ -515,7 +515,14 @@ pub fn generate(p: &Params, chords: &[ChordSlot], len: Ticks) -> Vec<Note> {
             return;
         }
         let l = dur.min(end - start).min(len.0 - start).max(1);
-        out.push(Note { start: Ticks(start), len: Ticks(l), pitch: pitch as u8, velocity: vel, chance: 1.0 });
+        out.push(Note {
+            start: Ticks(start),
+            len: Ticks(l),
+            pitch: pitch as u8,
+            velocity: vel,
+            chance: 1.0,
+            expr: sat_doc::Expr::NONE,
+        });
     };
     let voices = voiced(p, chords);
     for (s, (v, bass)) in chords.iter().zip(voices) {

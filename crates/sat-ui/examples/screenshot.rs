@@ -18,7 +18,9 @@
 //! `SAT_KEY=<root>,<scale>` sets the project key (indexes into the scale
 //! lists); `SAT_ROLL=<words>` sets the piano roll: `fold`, `inkey`, `menu`
 //! (key chooser open), `zoom=<px per beat>`, `x0=<ticks>`, `row=<px>`, `gain` or `pan` (the lane under the notes shows that clip envelope),
-//! `random` (the inspector's randomize page, with some amounts set) and `rolled` (the clip's notes randomized by them first).
+//! `npan`/`ngain` (note pan or gain lane), `random` (the inspector's randomize page, every play; with `now`, the
+//! scatter-once page with some amounts set), `rolled` (the clip's notes scattered once first) and `ranges` (the
+//! clip's notes given every-play ranges first).
 
 use sat_doc::sat_time::Ticks;
 use sat_ui::arrange::{ArrangeState, TransportView};
@@ -101,33 +103,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             random.set(p, a);
         }
     }
-    if roll_has("rolled") {
+    // `ranges` gives the clip's notes every-play ranges (and some pan) to show
+    if roll_has("rolled") || roll_has("ranges") {
+        use sat_ui::randomize::NoteValue;
         let clip = demo.doc.clips[&demo.selected].clone();
         let (module, notes) = sat_ui::piano_roll::clip_notes(&demo.doc, clip.id);
-        let e = sat_ui::randomize::notes(&notes, &[], &random, Ticks(240), None, clip.length);
-        let envs = sat_ui::randomize::envelopes(&demo.doc, &clip, &e.notes, &[], &random);
-        let mut ops = vec![sat_doc::Op::WritePattern { module: module.unwrap(), clip: clip.id, notes: e.notes.into() }];
-        for (target, points) in envs {
-            ops.push(sat_doc::Op::SetClipEnvelope { clip: clip.id, target, points: points.into() });
-        }
+        let e = if roll_has("rolled") {
+            sat_ui::randomize::notes(&notes, &[], &random, Ticks(240), None, clip.length)
+        } else {
+            sat_ui::randomize::map_targets(&notes, &[], |n| {
+                let k = (n.start.0 / 240) as f32;
+                let n = NoteValue::Velocity.with_amount(n, 0.2 + 0.15 * (k % 3.0));
+                let n = NoteValue::Pan.with_amount(n, 0.3 + 0.1 * (k % 4.0));
+                let n = NoteValue::Pan.with_pos(n, 0.5 + 0.08 * ((k % 5.0) - 2.0) as f64);
+                NoteValue::Gain.with_amount(n, 0.25)
+            })
+        };
+        let ops = vec![sat_doc::Op::WritePattern { module: module.unwrap(), clip: clip.id, notes: e.notes.into() }];
         let mut h = sat_doc::History::new(demo.doc.clone(), 4);
         h.apply("randomize", ops).expect("randomize applies");
         demo.doc = h.doc().clone();
     }
     let roll = RollView {
-        inspector: if roll_has("random") || roll_has("rolled") {
+        inspector: if roll_has("random") || roll_has("rolled") || roll_has("ranges") {
             sat_ui::piano_roll::Inspector::Random
         } else {
             sat_ui::piano_roll::Inspector::Notes
         },
         random,
+        random_mode: if roll_has("now") || roll_has("rolled") {
+            sat_ui::randomize::RandomMode::Now
+        } else {
+            sat_ui::randomize::RandomMode::EveryPlay
+        },
         fold: roll_has("fold"),
         in_key: roll_has("inkey"),
         key_menu: roll_has("menu"),
         lane: if roll_has("gain") {
-            sat_ui::piano_roll::RollLane::Gain
+            sat_ui::piano_roll::RollLane::EnvGain
         } else if roll_has("pan") {
+            sat_ui::piano_roll::RollLane::EnvPan
+        } else if roll_has("npan") {
             sat_ui::piano_roll::RollLane::Pan
+        } else if roll_has("ngain") {
+            sat_ui::piano_roll::RollLane::Gain
         } else {
             sat_ui::piano_roll::RollLane::Velocity
         },
