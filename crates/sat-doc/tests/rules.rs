@@ -14,7 +14,14 @@ struct Fx {
 }
 
 fn note(start: i64, pitch: u8) -> Note {
-    Note { start: Ticks::sixteenths(start), len: Ticks::sixteenths(1), pitch, velocity: 0.8, chance: 1.0 }
+    Note {
+        start: Ticks::sixteenths(start),
+        len: Ticks::sixteenths(1),
+        pitch,
+        velocity: 0.8,
+        chance: 1.0,
+        expr: sat_doc::Expr::NONE,
+    }
 }
 
 /// A project with one track, a step sequencer on its source grid wired into

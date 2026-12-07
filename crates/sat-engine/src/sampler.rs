@@ -88,6 +88,8 @@ pub(crate) struct SVoice {
     remaining: i64,
     pitch: f32,
     vel: f32,
+    /// Left and right gain from the note's pan and gain.
+    lr: (f32, f32),
     age: u64,
     pos: f64,
     step: f64,
@@ -142,7 +144,7 @@ impl Sampler {
         }
     }
 
-    pub(crate) fn start(&mut self, pitch: u8, vel: f32, len: i64, clock: u64, sr: f32) {
+    pub(crate) fn start(&mut self, pitch: u8, rolled: crate::Rolled, len: i64, clock: u64, sr: f32) {
         if self.sample.as_ref().is_none_or(|s| s.frames() == 0) {
             return;
         }
@@ -155,7 +157,11 @@ impl Sampler {
             active: true,
             remaining: len.max(1),
             pitch: pitch as f32,
-            vel,
+            vel: rolled.velocity,
+            lr: {
+                let (l, r) = sat_dsp::pan_gains(rolled.pan);
+                (l * rolled.gain, r * rolled.gain)
+            },
             age: clock,
             pos,
             step,
@@ -203,8 +209,8 @@ impl Sampler {
                 b = b * (1.0 - t) + d * t;
             }
             let g = e * level * (1.0 - sens * (1.0 - v.vel));
-            l += a * g;
-            r += b * g;
+            l += a * g * v.lr.0;
+            r += b * g * v.lr.1;
             v.pos += v.step;
             if mode == PlayMode::Loop && held && v.pos >= n {
                 v.pos = ls + xf + (v.pos - n);
@@ -252,7 +258,7 @@ mod tests {
 
     #[test]
     fn notes_repitch_from_the_root_and_gate_mode_stops_on_release() {
-        let ev = vec![NoteEvent { at: 0, len: 24_000, pitch: 72, velocity: 1.0 }];
+        let ev = vec![NoteEvent { at: 0, len: 24_000, pitch: 72, velocity: 1.0, expr: crate::NoteExpr::NONE }];
         let mut i = Instrument::sampler(ev, Some(sine()), params(0.0));
         let v = render(&mut i, 48_000);
         // an octave up plays the sine at 200 Hz, twice as fast
@@ -262,7 +268,7 @@ mod tests {
 
     #[test]
     fn one_shots_play_out_and_loops_hold() {
-        let short = vec![NoteEvent { at: 0, len: 100, pitch: 60, velocity: 1.0 }];
+        let short = vec![NoteEvent { at: 0, len: 100, pitch: 60, velocity: 1.0, expr: crate::NoteExpr::NONE }];
         let mut one = Instrument::sampler(short, Some(sine()), params(1.0));
         let v = render(&mut one, 60_000);
         assert!(v[40_000..47_000].iter().any(|x| x.abs() > 0.5), "plays to the end");
@@ -271,7 +277,7 @@ mod tests {
         let mut p = params(2.0);
         p[3] = 0.1; // start a little in
         p[8] = 0.503; // and loop the second half, from a point that does not line up with the end
-        let long = vec![NoteEvent { at: 0, len: 96_000, pitch: 60, velocity: 1.0 }];
+        let long = vec![NoteEvent { at: 0, len: 96_000, pitch: 60, velocity: 1.0, expr: crate::NoteExpr::NONE }];
         let mut lp = Instrument::sampler(long, Some(sine()), p);
         let v = render(&mut lp, 100_000);
         assert!(v[80_000..90_000].iter().any(|x| x.abs() > 0.5), "still sounding past the sound's end");
@@ -282,7 +288,7 @@ mod tests {
 
     #[test]
     fn velocity_and_live_params() {
-        let ev = vec![NoteEvent { at: 0, len: 4_800, pitch: 60, velocity: 0.5 }];
+        let ev = vec![NoteEvent { at: 0, len: 4_800, pitch: 60, velocity: 0.5, expr: crate::NoteExpr::NONE }];
         let mut p = params(0.0);
         p[7] = 1.0;
         let mut i = Instrument::sampler(ev, Some(sine()), p);
@@ -294,7 +300,11 @@ mod tests {
         let v = render(&mut i, 1_024);
         assert!(v.iter().all(|x| x.abs() < 1e-4));
         // no sound loaded: silent, no panic
-        let mut none = Instrument::sampler(vec![NoteEvent { at: 0, len: 10, pitch: 60, velocity: 1.0 }], None, p);
+        let mut none = Instrument::sampler(
+            vec![NoteEvent { at: 0, len: 10, pitch: 60, velocity: 1.0, expr: crate::NoteExpr::NONE }],
+            None,
+            p,
+        );
         assert!(render(&mut none, 512).iter().all(|x| *x == 0.0));
     }
 }

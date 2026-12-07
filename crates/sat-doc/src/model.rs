@@ -308,6 +308,55 @@ pub struct Note {
     pub velocity: f32,
     /// Probability of playing, 0–1.
     pub chance: f32,
+    /// Per-note expressions (pan, gain) and the random ranges rolled each
+    /// time the note plays.
+    #[serde(default, skip_serializing_if = "Expr::is_none")]
+    pub expr: Expr,
+}
+
+/// A note's expressions and random ranges. Every time the note plays,
+/// velocity, pan and gain are each picked anywhere in their value ± range.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Expr {
+    /// Pan offset, −1 (left) to 1 (right).
+    pub pan: f32,
+    /// Gain offset in dB, −24 to 12.
+    pub gain_db: f32,
+    /// Velocity range: ± this much, 0–1.
+    pub vel_range: f32,
+    /// Pan range: ± this much, 0–1.
+    pub pan_range: f32,
+    /// Gain range: ± this many dB, 0–12.
+    pub gain_range: f32,
+}
+
+impl Expr {
+    /// No expression and no randomness.
+    pub const NONE: Expr = Expr { pan: 0.0, gain_db: 0.0, vel_range: 0.0, pan_range: 0.0, gain_range: 0.0 };
+    /// Most gain cut and boost, in dB.
+    pub const GAIN_DB: (f32, f32) = (-24.0, 12.0);
+    /// Widest gain range, in dB.
+    pub const GAIN_RANGE: f32 = 12.0;
+
+    /// Whether it is [`Expr::NONE`].
+    pub fn is_none(&self) -> bool {
+        *self == Expr::NONE
+    }
+
+    /// Whether any range is set: the note plays differently each time.
+    pub fn random(&self) -> bool {
+        self.vel_range > 0.0 || self.pan_range > 0.0 || self.gain_range > 0.0
+    }
+
+    /// Whether every value is in its range.
+    pub fn valid(&self) -> bool {
+        (-1.0..=1.0).contains(&self.pan)
+            && (Expr::GAIN_DB.0..=Expr::GAIN_DB.1).contains(&self.gain_db)
+            && (0.0..=1.0).contains(&self.vel_range)
+            && (0.0..=1.0).contains(&self.pan_range)
+            && (0.0..=Expr::GAIN_RANGE).contains(&self.gain_range)
+    }
 }
 
 /// Hand edits on top of a generator's output.

@@ -226,6 +226,19 @@ pub struct TimelineNote {
     pub pitch: u8,
     /// Velocity.
     pub velocity: f32,
+    /// Pan, gain and the random ranges rolled each time it plays.
+    pub expr: sat_doc::Expr,
+}
+
+/// The engine's form of a note's expressions.
+fn note_expr(e: &sat_doc::Expr) -> sat_engine::NoteExpr {
+    sat_engine::NoteExpr {
+        pan: e.pan,
+        gain_db: e.gain_db,
+        vel_range: e.vel_range,
+        pan_range: e.pan_range,
+        gain_range: e.gain_range,
+    }
 }
 
 /// Expands one placement of a clip into timeline notes, looping the clip if
@@ -262,7 +275,13 @@ pub fn placement_notes(doc: &Document, p: &Placement) -> Vec<TimelineNote> {
             let start = p.start.0 + ct - win_start;
             // a note stops at the end of the clip cycle and of the placement
             let end = (start + n.len.0).min(p.start.0 + (k * len + len) - win_start).min(p.start.0 + p.length.0);
-            out.push(TimelineNote { start: Ticks(start), end: Ticks(end), pitch: n.pitch, velocity: n.velocity });
+            out.push(TimelineNote {
+                start: Ticks(start),
+                end: Ticks(end),
+                pitch: n.pitch,
+                velocity: n.velocity,
+                expr: n.expr,
+            });
         }
     }
     out
@@ -598,6 +617,7 @@ fn session_clips(doc: &Document, track: TrackId, tempo: &TempoMap, sample_rate: 
                     len: (at(n.end) - at(n.start)).max(1),
                     pitch: n.pitch,
                     velocity: n.velocity,
+                    expr: note_expr(&n.expr),
                 })
                 .collect();
             SessionClip { key: clip_key(c.id), events, len: at(c.length).max(1), looped: c.looped }
@@ -868,7 +888,13 @@ fn compile_inner(
                     for n in placement_notes(doc, p) {
                         let at = tick_to_sample(n.start);
                         let len = (tick_to_sample(n.end) - at).max(1);
-                        events.push(NoteEvent { at, len, pitch: n.pitch, velocity: n.velocity });
+                        events.push(NoteEvent {
+                            at,
+                            len,
+                            pitch: n.pitch,
+                            velocity: n.velocity,
+                            expr: note_expr(&n.expr),
+                        });
                     }
                 }
                 let inst = build_instrument(doc, tr, events, sounds).map(|(kind, targets)| {

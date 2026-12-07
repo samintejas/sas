@@ -347,7 +347,7 @@ mod roll {
             assert_eq!(g.hit(&notes, r.center()), RollHit::Lane(k));
         }
         // the pan lane shows the clip's envelope: points hit, empty space adds
-        let v = RollView { lane: RollLane::Pan, ..Default::default() };
+        let v = RollView { lane: RollLane::EnvPan, ..Default::default() };
         let g = geometry(&d.doc, Some(c.id), panel(), &v).unwrap();
         let (_, pts) = g.envelope.clone().unwrap();
         assert_eq!(pts.len(), 3);

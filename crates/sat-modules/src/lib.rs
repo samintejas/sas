@@ -525,7 +525,7 @@ pub fn unbake(module: ModuleId) -> Vec<Op> {
 
 /// The note at a step for editors that write one note per step.
 pub fn step_note(start: Ticks, len: Ticks, pitch: u8, velocity: f32) -> Note {
-    Note { start, len: Ticks(len.0.max(1)), pitch, velocity, chance: 1.0 }
+    Note { start, len: Ticks(len.0.max(1)), pitch, velocity, chance: 1.0, expr: sat_doc::Expr::NONE }
 }
 
 #[cfg(test)]

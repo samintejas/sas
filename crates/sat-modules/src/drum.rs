@@ -50,7 +50,14 @@ mod tests {
 
     #[test]
     fn rows_add_unknown_pitches_and_velocities_cycle() {
-        let n = |p| Note { start: Ticks(0), len: Ticks(240), pitch: p, velocity: 0.8, chance: 1.0 };
+        let n = |p| Note {
+            start: Ticks(0),
+            len: Ticks(240),
+            pitch: p,
+            velocity: 0.8,
+            chance: 1.0,
+            expr: sat_doc::Expr::NONE,
+        };
         let r = rows(&[n(36), n(60), n(51), n(60)]);
         assert_eq!(r.len(), KIT.len() + 2);
         assert_eq!((r[8].pitch, r[9].pitch), (60, 51));

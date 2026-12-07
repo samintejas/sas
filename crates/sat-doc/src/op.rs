@@ -292,6 +292,9 @@ fn check_note(n: &Note) -> Result<(), OpError> {
     if !(0.0..=1.0).contains(&n.velocity) || !(0.0..=1.0).contains(&n.chance) {
         return Err(OpError::BadValue("velocity and chance are 0–1"));
     }
+    if !n.expr.valid() {
+        return Err(OpError::BadValue("note pan, gain or a range out of bounds"));
+    }
     Ok(())
 }
 

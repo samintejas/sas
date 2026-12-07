@@ -245,8 +245,11 @@ enum RollDrag {
     Move { notes: Vec<Note>, sel: Vec<usize>, anchor: Note, from: Point },
     /// Resize the selection by the anchor note's end.
     Resize { notes: Vec<Note>, sel: Vec<usize>, anchor: Note, from: Point },
-    /// Set the selection's velocity.
-    Velocity { notes: Vec<Note>, sel: Vec<usize> },
+    /// Set the selection's value in a note lane (velocity, pan, gain), or
+    /// with `range` its range picked every play, measured from `anchor`.
+    Velocity { notes: Vec<Note>, sel: Vec<usize>, value: randomize::NoteValue, range: Option<Note> },
+    /// Set an every-play slider for the target notes.
+    Range { notes: Vec<Note>, sel: Vec<usize>, value: randomize::NoteValue, slider: Rect },
     /// Box-select from a point; `keep` is the selection to add to.
     Box { from: Point, keep: Vec<usize> },
     /// Move point `index` of the clip's envelope for `target`.
@@ -531,6 +534,7 @@ impl App {
             in_key: self.roll.in_key,
             inspector: self.roll.inspector,
             random: self.roll.random.clone(),
+            random_mode: self.roll.random_mode,
             ..Default::default()
         };
         self.roll_drag = None;
@@ -1285,7 +1289,11 @@ impl App {
                 self.randomize_roll();
             }
             RollHit::Amount { param, value } => {
-                let slider = g.random.as_ref().and_then(|rp| rp.rows.iter().find(|(p, ..)| *p == param)).map(|r| r.2);
+                let slider = g
+                    .random
+                    .as_ref()
+                    .and_then(|rp| rp.rows.iter().find(|(p, ..)| *p == piano_roll::RandomRow::Now(param)))
+                    .map(|r| r.2);
                 // double-click turns a value off
                 self.roll.random.set(param, if double { 0.0 } else { value });
                 if let (Some(slider), false) = (slider, double) {
@@ -1322,7 +1330,8 @@ impl App {
             RollHit::Grid { tick, pitch } if self.roll.tool == Tool::Draw => {
                 let pitch = if scaled { piano_roll::key_snap(pitch, key) } else { pitch };
                 let start = roll_edit::snap_floor(tick, self.roll.snap);
-                let note = Note { start, len: self.note_len, pitch, velocity: 0.8, chance: 1.0 };
+                let note =
+                    Note { start, len: self.note_len, pitch, velocity: 0.8, chance: 1.0, expr: sat_doc::Expr::NONE };
                 self.history.begin_gesture("draw note");
                 let e = roll_edit::add(&notes, note, len);
                 let (sel, anchor) = (e.selected.clone(), e.notes[e.selected[0]]);
@@ -1337,14 +1346,44 @@ impl App {
                 self.roll_drag = Some(RollDrag::Box { from: pt, keep });
                 self.history.begin_gesture("select");
             }
-            RollHit::Velocity { index: Some(i), value } => {
+            RollHit::Velocity { index: Some(i), value: pos } => {
                 if !self.roll.selected.contains(&i) {
                     self.roll.selected = vec![i];
                 }
                 let sel = self.roll.selected.clone();
-                self.history.begin_gesture("velocity");
-                self.write_notes("velocity", roll_edit::set_velocity(&notes, &sel, value));
-                self.roll_drag = Some(RollDrag::Velocity { notes, sel });
+                let value = self.roll.lane.note_value().unwrap_or(randomize::NoteValue::Velocity);
+                // alt drags the range picked every play, out from the value
+                let range = self.mods.alt_key().then_some(notes[i]);
+                let label = if range.is_some() { "range" } else { value.label() };
+                self.history.begin_gesture(label);
+                let e = match range {
+                    Some(a) => {
+                        randomize::map_targets(&notes, &sel, |n| value.with_range_pos(n, pos as f64 - value.pos(&a)))
+                    }
+                    None => randomize::map_targets(&notes, &sel, |n| value.with_pos(n, pos as f64)),
+                };
+                self.write_notes(label, e);
+                self.roll_drag = Some(RollDrag::Velocity { notes, sel, value, range });
+            }
+            RollHit::RandomMode(m) => self.roll.random_mode = m,
+            RollHit::Range { value, amount } => {
+                let sel = self.roll.selected.clone();
+                // double-click turns a range off (chance back to always)
+                let amount = match (double, value) {
+                    (true, randomize::NoteValue::Chance) => 1.0,
+                    (true, _) => 0.0,
+                    _ => amount,
+                };
+                self.history.begin_gesture("range");
+                self.write_notes("range", randomize::map_targets(&notes, &sel, |n| value.with_amount(n, amount)));
+                let slider = g
+                    .random
+                    .as_ref()
+                    .and_then(|rp| rp.rows.iter().find(|(k, ..)| *k == piano_roll::RandomRow::Play(value)))
+                    .map(|r| r.2);
+                if let (Some(slider), false) = (slider, double) {
+                    self.roll_drag = Some(RollDrag::Range { notes, sel, value, slider });
+                }
             }
             RollHit::Key(pitch) => {
                 self.roll.selected =
@@ -1393,8 +1432,17 @@ impl App {
                 }
                 self.write_notes("resize notes", e);
             }
-            RollDrag::Velocity { notes, sel } => {
-                self.write_notes("velocity", roll_edit::set_velocity(&notes, &sel, l.vel_at(pt.y)));
+            RollDrag::Velocity { notes, sel, value, range } => {
+                let pos = l.vel_at(pt.y) as f64;
+                let e = match range {
+                    Some(a) => randomize::map_targets(&notes, &sel, |n| value.with_range_pos(n, pos - value.pos(&a))),
+                    None => randomize::map_targets(&notes, &sel, |n| value.with_pos(n, pos)),
+                };
+                self.write_notes(if range.is_some() { "range" } else { value.label() }, e);
+            }
+            RollDrag::Range { notes, sel, value, slider } => {
+                let a = piano_roll::RandomPanel::amount_at(slider, pt.x);
+                self.write_notes("range", randomize::map_targets(&notes, &sel, |n| value.with_amount(n, a)));
             }
             RollDrag::Box { from, keep } => {
                 let notes = self.roll_target().map(|t| t.2).unwrap_or_default();
@@ -1444,19 +1492,8 @@ impl App {
         let keyed = (self.roll.in_key || self.roll.fold) && key.scale != 0;
         let grid = self.roll.snap.unwrap_or(Ticks::sixteenths(1));
         let e = randomize::notes(&notes, &self.roll.selected, &r, grid, keyed.then_some(key), len);
-        // envelope points follow the notes' new starts; with no selection
-        // every note is a target
-        let sel = if self.roll.selected.is_empty() { Vec::new() } else { e.selected.clone() };
-        let envs = doc.clips.get(&clip).map(|c| randomize::envelopes(doc, c, &e.notes, &sel, &r)).unwrap_or_default();
-        let mut ops = Vec::new();
         if e.notes != notes {
-            ops.push(Op::WritePattern { module, clip, notes: im::Vector::from(e.notes.clone()) });
-        }
-        for (target, points) in envs {
-            ops.push(Op::SetClipEnvelope { clip, target, points: points.into() });
-        }
-        if !ops.is_empty() {
-            self.edit("randomize", ops);
+            self.edit("randomize", vec![Op::WritePattern { module, clip, notes: im::Vector::from(e.notes.clone()) }]);
         }
         self.roll.selected = e.selected;
         self.roll.random.seed = self.roll.random.seed.wrapping_add(0x9e37_79b9_7f4a_7c15);

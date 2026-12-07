@@ -139,6 +139,9 @@ struct PVoice {
     remaining: i64,
     pitch: f32,
     vel: f32,
+    /// This play's pan offset and linear gain.
+    pan: f32,
+    gain: f32,
     age: u64,
     /// Declick fade for patches without an envelope, 0–1.
     fade: f32,
@@ -153,6 +156,8 @@ impl Default for PVoice {
             remaining: 0,
             pitch: 60.0,
             vel: 0.0,
+            pan: 0.0,
+            gain: 1.0,
             age: 0,
             fade: 0.0,
             regs: [0.0; MAX_REGS],
@@ -198,6 +203,8 @@ enum Engine {
         voices: Box<[drums::Voice; MAX_VOICES]>,
         on: [bool; MAX_VOICES],
         ages: [u64; MAX_VOICES],
+        /// Each voice's left and right gain from its note's pan and gain.
+        lr: Box<[(f32, f32); MAX_VOICES]>,
     },
     Sampler(Sampler),
 }
@@ -258,6 +265,7 @@ impl Instrument {
                 voices: Box::new([drums::Voice::default(); MAX_VOICES]),
                 on: [false; MAX_VOICES],
                 ages: [0; MAX_VOICES],
+                lr: Box::new([(1.0, 1.0); MAX_VOICES]),
             },
         )
     }
@@ -317,10 +325,14 @@ impl Instrument {
             {
                 **voices = **ov;
             }
-            (Engine::Drums { voices, on, ages, .. }, Engine::Drums { voices: v2, on: o2, ages: a2, .. }) => {
+            (
+                Engine::Drums { voices, on, ages, lr, .. },
+                Engine::Drums { voices: v2, on: o2, ages: a2, lr: l2, .. },
+            ) => {
                 **voices = **v2;
                 *on = *o2;
                 *ages = *a2;
+                **lr = **l2;
             }
             (Engine::Sampler(s), Engine::Sampler(o)) if s.same_sound(o) => {
                 *s.voices = *o.voices;
@@ -337,7 +349,7 @@ impl Instrument {
     /// Starts (`on`) or releases a note played live, held until released.
     pub(crate) fn live(&mut self, pitch: u8, velocity: f32, on: bool, sr: f64) {
         if on {
-            let e = NoteEvent { at: 0, len: crate::LIVE_HOLD, pitch, velocity };
+            let e = NoteEvent { at: 0, len: crate::LIVE_HOLD, pitch, velocity, expr: crate::NoteExpr::NONE };
             start(&mut self.engine, &mut self.clock, &e, sr as f32);
             return;
         }
@@ -373,6 +385,7 @@ fn release(engine: &mut Engine) {
 fn start(engine: &mut Engine, clock: &mut u64, e: &NoteEvent, sr: f32) {
     *clock += 1;
     let clock = *clock;
+    let rolled = e.expr.roll(e.velocity, clock, e.pitch);
     match engine {
         Engine::Patch { patch, voices } => {
             let n = patch.voices();
@@ -384,7 +397,9 @@ fn start(engine: &mut Engine, clock: &mut u64, e: &NoteEvent, sr: f32) {
             v.active = true;
             v.remaining = e.len.max(1);
             v.pitch = e.pitch as f32 + patch.transpose();
-            v.vel = e.velocity;
+            v.vel = rolled.velocity;
+            v.pan = rolled.pan;
+            v.gain = rolled.gain;
             v.age = clock;
             v.fade = if fresh { 0.0 } else { v.fade };
             if fresh {
@@ -397,7 +412,7 @@ fn start(engine: &mut Engine, clock: &mut u64, e: &NoteEvent, sr: f32) {
                 }
             }
         }
-        Engine::Drums { voices, on, ages, .. } => {
+        Engine::Drums { voices, on, ages, lr, .. } => {
             let kind = drums::Kind::of(e.pitch);
             // a closed hat chokes an open one
             if kind == drums::Kind::ClosedHat {
@@ -410,11 +425,13 @@ fn start(engine: &mut Engine, clock: &mut u64, e: &NoteEvent, sr: f32) {
             let slot = (0..MAX_VOICES)
                 .find(|&i| !on[i])
                 .unwrap_or_else(|| (0..MAX_VOICES).min_by_key(|&i| ages[i]).unwrap_or(0));
-            voices[slot] = drums::Voice::new(e.pitch, e.velocity, clock as u32);
+            voices[slot] = drums::Voice::new(e.pitch, rolled.velocity, clock as u32);
+            let (gl, gr) = sat_dsp::pan_gains(rolled.pan);
+            lr[slot] = (gl * rolled.gain, gr * rolled.gain);
             on[slot] = true;
             ages[slot] = clock;
         }
-        Engine::Sampler(s) => s.start(e.pitch, e.velocity, e.len, clock, sr),
+        Engine::Sampler(s) => s.start(e.pitch, rolled, e.len, clock, sr),
     }
 }
 
@@ -438,17 +455,19 @@ impl Instrument {
             }
             let (l, r) = match &mut self.engine {
                 Engine::Patch { patch, voices } => run_patch(patch, voices, sr),
-                Engine::Drums { kit, level, voices, on, .. } => {
-                    let mut s = 0.0;
+                Engine::Drums { kit, level, voices, on, lr, .. } => {
+                    let (mut sl, mut sr_) = (0.0, 0.0);
                     for i in 0..MAX_VOICES {
                         if on[i] {
-                            s += voices[i].next(kit, sr);
+                            let s = voices[i].next(kit, sr);
+                            sl += s * lr[i].0;
+                            sr_ += s * lr[i].1;
                             if voices[i].done(kit, sr) {
                                 on[i] = false;
                             }
                         }
                     }
-                    (s * *level, s * *level)
+                    (sl * *level, sr_ * *level)
                 }
                 Engine::Sampler(s) => s.next(sr),
             };
@@ -510,8 +529,8 @@ fn run_patch(patch: &Patch, voices: &mut [PVoice; MAX_VOICES], sr: f32) -> (f32,
                     (y * p[2], (y + 1.0) * 0.5 * p[2], 0.0)
                 }
                 VKind::VoiceOut => {
-                    let s = ins(0, 0.0) * db_gain(p[0]) * v.fade.max(0.0);
-                    let (gl, gr) = pan_gains(p[1]);
+                    let s = ins(0, 0.0) * db_gain(p[0]) * v.fade.max(0.0) * v.gain;
+                    let (gl, gr) = pan_gains((p[1] + v.pan).clamp(-1.0, 1.0));
                     l += s * gl;
                     r += s * gr;
                     (0.0, 0.0, 0.0)
@@ -662,7 +681,7 @@ mod tests {
 
     #[test]
     fn a_patch_plays_its_notes_and_its_voices_end() {
-        let ev = vec![NoteEvent { at: 100, len: 4800, pitch: 69, velocity: 1.0 }];
+        let ev = vec![NoteEvent { at: 100, len: 4800, pitch: 69, velocity: 1.0, expr: crate::NoteExpr::NONE }];
         let mut i = Instrument::patch(ev, simple_patch());
         let v = render(&mut i, 48_000);
         assert!(v[..100].iter().all(|x| *x == 0.0));
@@ -678,8 +697,9 @@ mod tests {
 
     #[test]
     fn voices_are_limited_and_params_change_live() {
-        let ev: Vec<NoteEvent> =
-            (0..6).map(|k| NoteEvent { at: 0, len: 48_000, pitch: 60 + k, velocity: 0.5 }).collect();
+        let ev: Vec<NoteEvent> = (0..6)
+            .map(|k| NoteEvent { at: 0, len: 48_000, pitch: 60 + k, velocity: 0.5, expr: crate::NoteExpr::NONE })
+            .collect();
         let mut i = Instrument::patch(ev, simple_patch());
         render(&mut i, 1024);
         let Engine::Patch { voices, .. } = &i.engine else { panic!() };
@@ -697,7 +717,7 @@ mod tests {
         let mut out = VModule::new(VKind::VoiceOut);
         out.ins[0] = probe;
         mods.push(out);
-        let ev = vec![NoteEvent { at: 0, len: 48_000, pitch, velocity: 1.0 }];
+        let ev = vec![NoteEvent { at: 0, len: 48_000, pitch, velocity: 1.0, expr: crate::NoteExpr::NONE }];
         render(&mut Instrument::patch(ev, Patch { mods }), frames)
     }
 
@@ -840,9 +860,9 @@ mod tests {
     #[test]
     fn drums_sound_and_hats_choke() {
         let ev = vec![
-            NoteEvent { at: 0, len: 10, pitch: 36, velocity: 1.0 },
-            NoteEvent { at: 0, len: 10, pitch: 46, velocity: 1.0 },
-            NoteEvent { at: 2000, len: 10, pitch: 42, velocity: 1.0 },
+            NoteEvent { at: 0, len: 10, pitch: 36, velocity: 1.0, expr: crate::NoteExpr::NONE },
+            NoteEvent { at: 0, len: 10, pitch: 46, velocity: 1.0, expr: crate::NoteExpr::NONE },
+            NoteEvent { at: 2000, len: 10, pitch: 42, velocity: 1.0, expr: crate::NoteExpr::NONE },
         ];
         let mut i = Instrument::drums(ev, 0.0, 0.0, 1.0);
         let v = render(&mut i, 4096);
@@ -850,5 +870,38 @@ mod tests {
         let Engine::Drums { on, voices, .. } = &i.engine else { panic!() };
         assert!(!(0..MAX_VOICES).any(|k| on[k] && voices[k].kind == drums::Kind::OpenHat), "open hat choked");
         assert!(i.set_param(0, 2, 2.0));
+    }
+
+    #[test]
+    fn note_ranges_are_rolled_every_play_and_pan_moves_the_sound() {
+        // the same kick eight times with a wide velocity range: the hits differ
+        let wide = crate::NoteExpr { vel_range: 0.5, ..crate::NoteExpr::NONE };
+        let ev: Vec<NoteEvent> =
+            (0..8).map(|k| NoteEvent { at: k * 4800, len: 10, pitch: 36, velocity: 0.5, expr: wide }).collect();
+        let mut i = Instrument::drums(ev, 0.0, 0.0, 1.0);
+        let v = render(&mut i, 8 * 4800);
+        let peaks: Vec<f32> =
+            (0..8).map(|k| v[k * 4800..k * 4800 + 2400].iter().fold(0f32, |m, x| m.max(x.abs()))).collect();
+        let (lo, hi) = peaks.iter().fold((f32::MAX, 0f32), |(a, b), p| (a.min(*p), b.max(*p)));
+        assert!(hi > lo * 1.2, "{peaks:?}");
+        // a fresh render rolls the same way
+        let ev2: Vec<NoteEvent> =
+            (0..8).map(|k| NoteEvent { at: k * 4800, len: 10, pitch: 36, velocity: 0.5, expr: wide }).collect();
+        assert_eq!(render(&mut Instrument::drums(ev2, 0.0, 0.0, 1.0), 8 * 4800), v);
+        // hard left: the right side is silent
+        let left = crate::NoteExpr { pan: -1.0, ..crate::NoteExpr::NONE };
+        let mut i =
+            Instrument::drums(vec![NoteEvent { at: 0, len: 10, pitch: 36, velocity: 1.0, expr: left }], 0.0, 0.0, 1.0);
+        let mut b = Buf { l: vec![0.0; 2048], r: vec![0.0; 2048] };
+        i.process(&mut b, 0, 2048, Some(0), 48_000.0);
+        let peak = |x: &[f32]| x.iter().fold(0f32, |m, y| m.max(y.abs()));
+        assert!(peak(&b.l) > 0.3 && peak(&b.r) < 1e-4, "{} {}", peak(&b.l), peak(&b.r));
+        // the roll stays inside the range
+        for n in 0..200 {
+            let r = crate::NoteExpr { vel_range: 0.2, pan_range: 0.3, gain_range: 6.0, ..crate::NoteExpr::NONE }
+                .roll(0.5, n, 60);
+            assert!((0.3..=0.7).contains(&r.velocity) && r.pan.abs() <= 0.3);
+            assert!((0.5..=2.0).contains(&r.gain));
+        }
     }
 }

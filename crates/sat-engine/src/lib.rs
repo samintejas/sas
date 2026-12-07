@@ -36,7 +36,7 @@ pub use sampler::{PlayMode, Sample};
 pub use schedule::ClipEnvelope;
 pub use schedule::{Buf, Meter, NodeId, NodeKind, Param, Schedule, ScheduleBuilder, ScheduleError, Strip, db_to_gain};
 pub use sequencer::SessionClip;
-pub use synth::{NoteEvent, Synth, SynthParam, Wave};
+pub use synth::{NoteEvent, NoteExpr, Rolled, Synth, SynthParam, Wave};
 
 /// A message to the audio thread.
 #[derive(Debug)]
