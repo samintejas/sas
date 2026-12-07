@@ -70,6 +70,7 @@ use sat_ui::paint::{Fonts, color};
 use sat_ui::palette::{self, Action, PaletteLayout, PaletteView};
 use sat_ui::panel::{self, PanelView};
 use sat_ui::piano_roll::{self, RollGeom, RollHit, RollView, Tool, clip_notes, next_snap};
+use sat_ui::randomize;
 use sat_ui::roll_edit::{self, Edited};
 use sat_ui::session::{Part, SessionHit, SessionView};
 use sat_ui::settings::{Section, SettingsHit, SettingsLayout, SettingsView};
@@ -250,6 +251,8 @@ enum RollDrag {
     Box { from: Point, keep: Vec<usize> },
     /// Move point `index` of the clip's envelope for `target`.
     Envelope { target: ParamTarget, index: usize, points: Vec<Breakpoint> },
+    /// Set a randomize amount from its slider.
+    Amount { param: piano_roll::Param, slider: Rect },
 }
 
 /// The spec of a module parameter.
@@ -526,6 +529,8 @@ impl App {
             row_h: self.roll.row_h,
             fold: self.roll.fold,
             in_key: self.roll.in_key,
+            inspector: self.roll.inspector,
+            random: self.roll.random.clone(),
             ..Default::default()
         };
         self.roll_drag = None;
@@ -1274,6 +1279,19 @@ impl App {
                     }
                 }
             }
+            RollHit::Inspector(k) => self.roll.inspector = k,
+            RollHit::Dice => {
+                self.roll.inspector = piano_roll::Inspector::Random;
+                self.randomize_roll();
+            }
+            RollHit::Amount { param, value } => {
+                let slider = g.random.as_ref().and_then(|rp| rp.rows.iter().find(|(p, ..)| *p == param)).map(|r| r.2);
+                // double-click turns a value off
+                self.roll.random.set(param, if double { 0.0 } else { value });
+                if let (Some(slider), false) = (slider, double) {
+                    self.roll_drag = Some(RollDrag::Amount { param, slider });
+                }
+            }
             RollHit::Snap => self.roll.snap = next_snap(self.roll.snap),
             RollHit::Quantise => {
                 let snap = self.roll.snap.unwrap_or(Ticks::sixteenths(1));
@@ -1406,7 +1424,42 @@ impl App {
                     self.edit("move point", vec![Op::SetClipEnvelope { clip: g.clip, target, points: after.into() }]);
                 }
             }
+            RollDrag::Amount { param, slider } => {
+                self.roll.random.set(param, piano_roll::RandomPanel::amount_at(slider, pt.x));
+            }
         }
+    }
+
+    /// Randomizes the selected notes (every note when none is selected) by
+    /// the randomize panel's amounts, as one undo step, then moves the seed
+    /// on so the next roll falls differently.
+    fn randomize_roll(&mut self) {
+        let Some((clip, module, notes, len)) = self.roll_target() else { return };
+        let r = self.roll.random.clone();
+        if !r.any() || notes.is_empty() {
+            return;
+        }
+        let doc = self.history.doc();
+        let key = doc.key;
+        let keyed = (self.roll.in_key || self.roll.fold) && key.scale != 0;
+        let grid = self.roll.snap.unwrap_or(Ticks::sixteenths(1));
+        let e = randomize::notes(&notes, &self.roll.selected, &r, grid, keyed.then_some(key), len);
+        // envelope points follow the notes' new starts; with no selection
+        // every note is a target
+        let sel = if self.roll.selected.is_empty() { Vec::new() } else { e.selected.clone() };
+        let envs = doc.clips.get(&clip).map(|c| randomize::envelopes(doc, c, &e.notes, &sel, &r)).unwrap_or_default();
+        let mut ops = Vec::new();
+        if e.notes != notes {
+            ops.push(Op::WritePattern { module, clip, notes: im::Vector::from(e.notes.clone()) });
+        }
+        for (target, points) in envs {
+            ops.push(Op::SetClipEnvelope { clip, target, points: points.into() });
+        }
+        if !ops.is_empty() {
+            self.edit("randomize", ops);
+        }
+        self.roll.selected = e.selected;
+        self.roll.random.seed = self.roll.random.seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
     }
 
     /// Zooms the piano roll's time by `k` around screen x `x`.
@@ -3530,7 +3583,15 @@ fn main() {
         layout: None,
         mixer: None,
         drag: None,
-        roll: RollView::default(),
+        roll: RollView {
+            random: sat_ui::randomize::Randomize {
+                seed: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(1, |d| d.as_nanos() as u64),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
         roll_geom: None,
         roll_drag: None,
         steps: StepView::default(),

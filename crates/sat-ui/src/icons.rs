@@ -68,6 +68,8 @@ pub enum Icon {
     Envelope,
     /// Back to the arrangement: an arrow returning onto timeline rows.
     BackToArrangement,
+    /// A die showing five: randomize.
+    Dice,
 }
 
 /// Draws `icon` centred in `r`.
@@ -255,6 +257,13 @@ pub fn draw(p: &mut Painter<'_>, icon: Icon, r: Rect, c: Rgba) {
             }
             p.polyline(&[pt(-0.15, -0.45), pt(-0.75, -0.45), pt(-0.75, 0.45), pt(0.0, 0.45)], w, c);
             p.polyline(&[pt(-0.25, 0.2), pt(0.0, 0.45), pt(-0.25, 0.7)], w, c);
+        }
+        Icon::Dice => {
+            let q = Rect::new(cx - 0.75 * s, cy - 0.75 * s, cx + 0.75 * s, cy + 0.75 * s);
+            p.rrect_stroke(q, 0.25 * s, 1.2, c);
+            for (x, y) in [(-0.38, -0.38), (0.38, -0.38), (0.0, 0.0), (-0.38, 0.38), (0.38, 0.38)] {
+                p.circle(pt(x, y), 0.13 * s, c);
+            }
         }
         Icon::Pulse => {
             p.polyline(

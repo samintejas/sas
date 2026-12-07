@@ -9,6 +9,7 @@ use crate::arrange::TransportView;
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Painter, TextStyle};
 use crate::panel::{self, PanelView, tab};
+pub use crate::randomize::{Param, Randomize};
 
 pub use crate::panel::TABS_H;
 /// Height of the editor toolbar.
@@ -307,6 +308,33 @@ pub struct RollView {
     pub key_menu: bool,
     /// What the lane under the notes edits.
     pub lane: RollLane,
+    /// What the inspector beside the roll shows.
+    pub inspector: Inspector,
+    /// Randomize's amounts and next seed.
+    pub random: Randomize,
+}
+
+/// What the inspector beside the piano roll shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Inspector {
+    /// The clip's notes at a glance.
+    #[default]
+    Notes,
+    /// Randomize: an amount per value and the roll button.
+    Random,
+}
+
+impl Inspector {
+    /// Every page, in tab order.
+    pub const ALL: [Inspector; 2] = [Inspector::Notes, Inspector::Random];
+
+    /// Its tab label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Inspector::Notes => "notes",
+            Inspector::Random => "randomize",
+        }
+    }
 }
 
 /// What the lane under the piano roll's notes edits: note velocities, or
@@ -360,6 +388,8 @@ impl Default for RollView {
             in_key: false,
             key_menu: false,
             lane: RollLane::Velocity,
+            inspector: Inspector::Notes,
+            random: Randomize::default(),
         }
     }
 }
@@ -422,6 +452,18 @@ pub enum RollHit {
     Zoom(bool),
     /// Fit the clip in view.
     ZoomFit,
+    /// Roll the dice: randomize the selection (or every note) by the
+    /// panel's amounts.
+    Dice,
+    /// An inspector tab.
+    Inspector(Inspector),
+    /// A randomize amount slider, and the amount at the point.
+    Amount {
+        /// The value the slider scatters.
+        param: Param,
+        /// Amount at the point, 0–1.
+        value: f32,
+    },
     /// Nothing editable.
     Nothing,
 }
@@ -457,6 +499,49 @@ pub struct RollGeom {
     pub lanes: [(RollLane, Rect); 3],
     /// The envelope the lane edits, with its points on screen.
     pub envelope: Option<(ParamTarget, Vec<Point>)>,
+    /// The toolbar's dice button (randomize).
+    pub dice: Rect,
+    /// The inspector's tabs.
+    pub ins_tabs: [(Inspector, Rect); 2],
+    /// The randomize page, when the inspector shows it.
+    pub random: Option<RandomPanel>,
+}
+
+/// The randomize page of the inspector.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RandomPanel {
+    /// A row per value: the row, and the slider inside it.
+    pub rows: [(Param, Rect, Rect); 7],
+    /// The randomize button.
+    pub apply: Rect,
+}
+
+impl RandomPanel {
+    fn new(ins: Rect) -> RandomPanel {
+        let (pitch, h) = (23.0, 20.0);
+        let y0 = ins.y0 + 56.0;
+        let rows = Param::ALL.map(|p| {
+            let y = y0 + p.index() as f64 * pitch;
+            let row = Rect::new(ins.x0 + 8.0, y, ins.x1 - 8.0, y + h);
+            (p, row, Rect::new(row.x0 + 74.0, y, row.x1 - 46.0, y + h))
+        });
+        let y = y0 + 7.0 * pitch + 4.0;
+        RandomPanel { rows, apply: Rect::new(ins.x0 + 8.0, y, ins.x1 - 8.0, y + 26.0) }
+    }
+
+    /// The amount at screen x on a slider.
+    pub fn amount_at(slider: Rect, x: f64) -> f32 {
+        (((x - slider.x0) / slider.width().max(1.0)) as f32).clamp(0.0, 1.0)
+    }
+}
+
+/// The inspector's tabs, at the top of the inspector at `ins`.
+fn inspector_tabs(ins: Rect) -> [(Inspector, Rect); 2] {
+    let y = ins.y0 + 18.0;
+    [
+        (Inspector::Notes, Rect::new(ins.x0 + 6.0, y - 11.0, ins.x0 + 64.0, y + 11.0)),
+        (Inspector::Random, Rect::new(ins.x0 + 70.0, y - 11.0, ins.x0 + 160.0, y + 11.0)),
+    ]
 }
 
 /// The key chooser under the key button.
@@ -519,6 +604,8 @@ pub fn geometry(doc: &Document, clip: Option<ClipId>, r: Rect, view: &RollView) 
     let key = Rect::new(tg.x1 + 12.0, ty - 11.0, tg.x1 + 124.0, ty + 11.0);
     let fold = Rect::new(key.x1 + 4.0, key.y0, key.x1 + 52.0, key.y1);
     let in_key = Rect::new(fold.x1 + 4.0, key.y0, fold.x1 + 64.0, key.y1);
+    let dice = Rect::new(in_key.x1 + 8.0, key.y0, in_key.x1 + 34.0, key.y1);
+    let ins = Rect::new(roll_right, tools_y0, r.x1, r.y1);
     let zx = roll_right - 300.0 - 12.0;
     let zoom = [
         Rect::new(zx - 104.0, ty - 11.0, zx - 80.0, ty + 11.0),
@@ -549,6 +636,9 @@ pub fn geometry(doc: &Document, clip: Option<ClipId>, r: Rect, view: &RollView) 
         key_menu: view.key_menu.then(|| KeyMenu::new(key)),
         lanes,
         envelope,
+        dice,
+        ins_tabs: inspector_tabs(ins),
+        random: (view.inspector == Inspector::Random).then(|| RandomPanel::new(ins)),
     })
 }
 
@@ -595,6 +685,20 @@ impl RollGeom {
         }
         if self.in_key.contains(pt) {
             return RollHit::InKey;
+        }
+        if self.dice.contains(pt) {
+            return RollHit::Dice;
+        }
+        if let Some((k, _)) = self.ins_tabs.iter().find(|(_, r)| r.contains(pt)) {
+            return RollHit::Inspector(*k);
+        }
+        if let Some(rp) = &self.random {
+            if rp.apply.contains(pt) {
+                return RollHit::Dice;
+            }
+            if let Some((p, _, s)) = rp.rows.iter().find(|(_, r, _)| r.contains(pt)) {
+                return RollHit::Amount { param: *p, value: RandomPanel::amount_at(*s, pt.x) };
+            }
         }
         if let Some((k, _)) = self.lanes.iter().find(|(_, r)| r.contains(pt)) {
             return RollHit::Lane(*k);
@@ -655,6 +759,7 @@ impl RollGeom {
 /// Draws a clip envelope in the lane under the notes: the track's own
 /// value as a dim line, then the curve through the points (held flat
 /// before the first and after the last).
+#[allow(clippy::too_many_arguments)]
 fn draw_envelope(
     p: &mut Painter<'_>,
     th: &Theme,
@@ -662,6 +767,7 @@ fn draw_envelope(
     rl: &RollLayout,
     target: &ParamTarget,
     pts: &[Point],
+    curves: &[Curve],
     col: Rgba,
 ) {
     let c = &th.c;
@@ -679,8 +785,14 @@ fn draw_envelope(
         return;
     }
     p.clip(r, |p| {
-        let mut line = vec![Point::new(r.x0, pts[0].y)];
-        line.extend_from_slice(pts);
+        // held segments step, the rest run straight
+        let mut line = vec![Point::new(r.x0, pts[0].y), pts[0]];
+        for (i, w) in pts.windows(2).enumerate() {
+            if curves.get(i) == Some(&Curve::Hold) {
+                line.push(Point::new(w[1].x, w[0].y));
+            }
+            line.push(w[1]);
+        }
         line.push(Point::new(r.x1, pts[pts.len() - 1].y));
         p.polyline(&line, 1.5, col);
         for q in pts {
@@ -783,6 +895,9 @@ pub fn draw(
     crate::area::button(p, th, geom.key, &key_label(doc.key), view.key_menu);
     crate::area::button(p, th, geom.fold, "fold", view.fold && doc.key.scale != 0);
     crate::area::button(p, th, geom.in_key, "in key", view.in_key);
+    crate::area::widget(p, th, geom.dice, view.inspector == Inspector::Random);
+    let dc = if view.inspector == Inspector::Random { c.accent_primary } else { c.text_strong };
+    icons::draw(p, Icon::Dice, Rect::from_center_size(geom.dice.center(), (13.0, 13.0)), dc);
     for (r, label) in geom.zoom.iter().zip(["−", "+", "fit"]) {
         button(p, th, *r, label);
     }
@@ -932,7 +1047,9 @@ pub fn draw(
             }
         }
         if let Some((t, pts)) = &geom.envelope {
-            draw_envelope(p, th, doc, rl, t, pts, nc);
+            let curves: Vec<Curve> =
+                clip.envelopes.get(t).map_or_else(Vec::new, |v| v.iter().map(|b| b.curve).collect());
+            draw_envelope(p, th, doc, rl, t, pts, &curves, nc);
         }
         p.clip(rl.vel, |p| {
             if geom.envelope.is_some() {
@@ -960,18 +1077,28 @@ pub fn draw(
     let ins = Rect::new(roll_right, tools.y0, r.x1, r.y1);
     p.rect(ins, c.bg_surface);
     p.vline(ins.x0, ins.y0, ins.y1, c.border_default);
-    let mut y = ins.y0 + 18.0;
-    let mut tx = ins.x0 + 12.0;
-    for (i, t) in ["notes", "clip", "groove"].iter().enumerate() {
-        let st = TextStyle::mono(12.0, if i == 0 { c.text_max } else { c.text_secondary });
-        let w = p.fonts.measure(t, &st) as f64;
-        if i == 0 {
-            p.rrect(Rect::new(tx - 6.0, y - 11.0, tx + w + 6.0, y + 11.0), 4.0, c.bg_fill);
+    for (k, tr) in &geom.ins_tabs {
+        let on = *k == view.inspector;
+        if on {
+            p.rrect(*tr, 4.0, c.bg_fill);
         }
-        p.text(tx, y, t, &st, Align::Left);
-        tx += w + 24.0;
+        let st = TextStyle::mono(12.0, if on { c.text_max } else { c.text_secondary });
+        p.text(tr.center().x, tr.center().y, k.label(), &st, Align::Center);
     }
-    y += 26.0;
+    match &geom.random {
+        Some(rp) => draw_random(p, th, rp, view, &notes, ins, shade && (view.in_key || view.fold)),
+        None => draw_note_info(p, th, clip, &notes, ins),
+    }
+    if let Some(m) = &geom.key_menu {
+        draw_key_menu(p, th, m, doc.key);
+    }
+    Some(geom)
+}
+
+/// The inspector's notes page: the clip at a glance.
+fn draw_note_info(p: &mut Painter<'_>, th: &Theme, clip: &Clip, notes: &[Note], ins: Rect) {
+    let c = &th.c;
+    let mut y = ins.y0 + 44.0;
     let (lo, hi) = notes.iter().fold((127u8, 0u8), |(a, b), n| (a.min(n.pitch), b.max(n.pitch)));
     let rows: [(&str, String); 6] = [
         ("notes", notes.len().to_string()),
@@ -988,10 +1115,56 @@ pub fn draw(
         p.text(row.x1 - 8.0, y, &v, &TextStyle::mono(11.5, c.text_strong), Align::Right);
         y += 26.0;
     }
-    if let Some(m) = &geom.key_menu {
-        draw_key_menu(p, th, m, doc.key);
+}
+
+/// The inspector's randomize page: what it applies to, a slider per value
+/// and the randomize button.
+fn draw_random(
+    p: &mut Painter<'_>,
+    th: &Theme,
+    rp: &RandomPanel,
+    view: &RollView,
+    notes: &[Note],
+    ins: Rect,
+    keyed: bool,
+) {
+    let c = &th.c;
+    let n = if view.selected.is_empty() { notes.len() } else { view.selected.len() };
+    let what = match (view.selected.is_empty(), n) {
+        (_, 0) => "no notes to randomize".to_string(),
+        (true, 1) => "applies to the clip's note".to_string(),
+        (true, n) => format!("applies to all {n} notes"),
+        (false, 1) => "applies to the selected note".to_string(),
+        (false, n) => format!("applies to {n} selected notes"),
+    };
+    p.text(ins.x0 + 14.0, ins.y0 + 44.0, &what, &TextStyle::mono(10.5, c.text_secondary), Align::Left);
+    for (param, row, sl) in &rp.rows {
+        let a = view.random.amount(*param);
+        let on = a > 0.0;
+        p.rrect(*row, 4.0, c.bg_field);
+        let label = if *param == Param::Pitch && keyed { "pitch·key" } else { param.label() };
+        let lc = if on { c.text_strong } else { c.text_secondary };
+        p.text(row.x0 + 8.0, row.center().y, label, &TextStyle::mono(11.0, lc), Align::Left);
+        let cy = sl.center().y;
+        let track = Rect::new(sl.x0, cy - 2.0, sl.x1, cy + 2.0);
+        p.rrect(track, 2.0, c.bg_fill);
+        let x = sl.x0 + sl.width() * a as f64;
+        if on {
+            p.rrect(Rect::new(sl.x0, cy - 2.0, x.max(sl.x0 + 4.0), cy + 2.0), 2.0, c.accent_primary);
+        }
+        p.circle(Point::new(x, cy), 4.5, if on { c.accent_primary } else { c.text_secondary });
+        let v = if on { format!("{:.0}%", a * 100.0) } else { "off".into() };
+        p.text(row.x1 - 8.0, row.center().y, &v, &TextStyle::mono(11.0, lc), Align::Right);
     }
-    Some(geom)
+    let live = view.random.any() && n > 0;
+    let b = rp.apply;
+    p.rrect(b, 5.0, if live { c.accent_primary_subtle } else { c.bg_field });
+    let col = if live { c.accent_primary } else { c.text_secondary };
+    let st = TextStyle::mono(12.0, col).medium();
+    let w = p.fonts.measure("randomize", &st) as f64;
+    let x0 = b.center().x - (w + 20.0) / 2.0;
+    icons::draw(p, Icon::Dice, Rect::new(x0, b.center().y - 6.5, x0 + 13.0, b.center().y + 6.5), col);
+    p.text(x0 + 20.0, b.center().y, "randomize", &st, Align::Left);
 }
 
 fn draw_key_menu(p: &mut Painter<'_>, th: &Theme, m: &KeyMenu, key: Key) {
@@ -1006,5 +1179,34 @@ fn draw_key_menu(p: &mut Painter<'_>, th: &Theme, m: &KeyMenu, key: Key) {
     for (i, r) in m.scales.iter().enumerate() {
         let on = key.scale as usize == i;
         crate::area::button(p, th, *r, sat_dsp::scale::NAMES[i], on);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_randomize_page_hits_its_sliders_and_button() {
+        let demo = crate::demo::demo();
+        let r = Rect::new(0.0, 0.0, 1400.0, crate::dock::PANEL_H);
+        let mut view = RollView::default();
+        let g = geometry(&demo.doc, Some(demo.selected), r, &view).unwrap();
+        assert!(g.random.is_none(), "the notes page is shown first");
+        assert_eq!(g.hit(&[], g.dice.center()), RollHit::Dice);
+        assert_eq!(g.hit(&[], g.ins_tabs[1].1.center()), RollHit::Inspector(Inspector::Random));
+        view.inspector = Inspector::Random;
+        let g = geometry(&demo.doc, Some(demo.selected), r, &view).unwrap();
+        let rp = g.random.clone().unwrap();
+        assert!(rp.apply.y1 <= r.y1, "the button fits a default-height panel");
+        assert_eq!(g.hit(&[], rp.apply.center()), RollHit::Dice);
+        let (param, _, sl) = rp.rows[Param::Pan.index()];
+        match g.hit(&[], Point::new(sl.x0 + sl.width() * 0.75, sl.center().y)) {
+            RollHit::Amount { param: p, value } => {
+                assert_eq!(p, param);
+                assert!((value - 0.75).abs() < 0.01);
+            }
+            h => panic!("{h:?}"),
+        }
     }
 }
