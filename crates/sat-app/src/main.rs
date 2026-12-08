@@ -113,6 +113,9 @@ struct Playback {
     pool: sat_disk::Pool,
     /// The plugin modules' host processes.
     hosts: plugins::Hosts,
+    /// Where play last started (or was located to while playing): where
+    /// stopping returns to.
+    play_start: Ticks,
 }
 
 impl Playback {
@@ -135,6 +138,7 @@ impl Playback {
                 clock: None,
                 pool,
                 hosts,
+                play_start: Ticks::ZERO,
             },
             Err(e) => Playback {
                 status: format!("no audio ({e})"),
@@ -145,6 +149,7 @@ impl Playback {
                 clock: None,
                 pool,
                 hosts,
+                play_start: Ticks::ZERO,
             },
         }
     }
@@ -187,6 +192,9 @@ impl Playback {
 
     fn toggle(&mut self) {
         let here = self.playhead();
+        if !self.playing {
+            self.play_start = here;
+        }
         self.playing = !self.playing;
         self.clock = Some((Instant::now(), here));
         self.send(if self.playing { Command::Play } else { Command::Stop });
@@ -198,7 +206,20 @@ impl Playback {
         }
     }
 
+    /// Stops, then with `back` returns to where play started.
+    fn stop_at(&mut self, back: bool) {
+        if self.playing {
+            self.toggle();
+            if back {
+                self.locate(self.play_start);
+            }
+        }
+    }
+
     fn locate(&mut self, t: Ticks) {
+        if self.playing {
+            self.play_start = t;
+        }
         self.clock = Some((Instant::now(), t));
         let s = self.compiled.sample(t);
         self.send(Command::Locate(s));
@@ -559,6 +580,8 @@ struct App {
     cursor_icon: winit::window::CursorIcon,
     /// Length of the last drawn or resized note.
     note_len: sat_doc::sat_time::Ticks,
+    /// Stopping returns the playhead to where play started.
+    stop_returns: bool,
     last_click: Option<(Instant, Point)>,
     last_frame: Instant,
     /// The input, opened the first time something is recorded.
@@ -997,11 +1020,15 @@ impl App {
     }
 
     /// Play or pause; pausing ends a recording.
-    fn toggle_play(&mut self) {
+    /// Space: plays, or stops and (unless `pause`, or the other way round
+    /// when the setting says stay) returns to where play started.
+    fn toggle_play(&mut self, pause: bool) {
         if self.playback.playing {
             self.stop_recording();
+            self.playback.stop_at(self.stop_returns != pause);
+        } else {
+            self.playback.toggle();
         }
-        self.playback.toggle();
     }
 
     /// Starts recording onto the armed tracks (arming the selected track if
@@ -1853,13 +1880,13 @@ impl App {
                 Some(TransportButton::Stop) => {
                     self.stop_recording();
                     if self.playback.playing {
-                        self.playback.stop();
+                        self.playback.stop_at(self.stop_returns);
                     } else {
                         self.playback.locate(Ticks::ZERO);
                     }
                     return;
                 }
-                Some(TransportButton::Play) => return self.toggle_play(),
+                Some(TransportButton::Play) => return self.toggle_play(false),
                 Some(TransportButton::Record) => {
                     return if self.rec.is_some() { self.stop_recording() } else { self.start_recording() };
                 }
@@ -4281,6 +4308,7 @@ impl App {
             ui_scale: self.ui_scale,
             snap: self.arrange.snap,
             note_len: self.note_len,
+            stop_returns: self.stop_returns,
             device: out.map_or(String::new(), |o| o.name.clone()),
             sample_rate: out.map_or(0.0, |o| o.sample_rate),
             latency_ms: out.map_or(0.0, |o| o.latency() * 1000.0),
@@ -4291,7 +4319,13 @@ impl App {
     fn prefs(&self) -> prefs::Prefs {
         let mut dock = self.dock;
         dock.zoom = None;
-        prefs::Prefs { ui_scale: self.ui_scale, snap: self.arrange.snap, note_len: self.note_len, dock }
+        prefs::Prefs {
+            ui_scale: self.ui_scale,
+            snap: self.arrange.snap,
+            note_len: self.note_len,
+            stop_returns: self.stop_returns,
+            dock,
+        }
     }
 
     /// A press in the settings window.
@@ -4305,6 +4339,7 @@ impl App {
             SettingsHit::ResetLayout => self.dock = Dock::default(),
             SettingsHit::Snap(s) => self.arrange.snap = s,
             SettingsHit::NoteLen(n) => self.note_len = n,
+            SettingsHit::StopReturns(b) => self.stop_returns = b,
             SettingsHit::Inside => return,
         }
         self.prefs().save();
@@ -4619,7 +4654,7 @@ impl App {
         let ctrl = self.mods.control_key() || self.mods.super_key();
         let shift = self.mods.shift_key();
         match key {
-            Key::Named(NamedKey::Space) => self.toggle_play(),
+            Key::Named(NamedKey::Space) => self.toggle_play(shift),
             Key::Named(NamedKey::Home) => self.playback.locate(Ticks::ZERO),
             Key::Named(NamedKey::Tab) => {
                 // clip and mixer; a collapsed panel opens
@@ -5007,6 +5042,7 @@ fn main() {
         ui_scale: UI_SCALE,
         snap: arrange.snap,
         note_len: Ticks::sixteenths(1),
+        stop_returns: true,
         dock: Dock::default(),
     });
     arrange.snap = prefs.snap;
@@ -5086,6 +5122,7 @@ fn main() {
         bank_focus: false,
         cursor_icon: winit::window::CursorIcon::Default,
         note_len: prefs.note_len,
+        stop_returns: prefs.stop_returns,
         last_click: None,
         last_frame: Instant::now(),
         input: None,

@@ -17,6 +17,9 @@ pub struct Prefs {
     pub snap: Option<Ticks>,
     /// The length a drawn note starts at.
     pub note_len: Ticks,
+    /// Stopping returns the playhead to where play started (Shift+Space
+    /// does the other).
+    pub stop_returns: bool,
     /// The docked layout.
     pub dock: Dock,
 }
@@ -51,6 +54,7 @@ impl Prefs {
                 "ui_scale" => p.ui_scale = num.map_or(p.ui_scale, |s| s.clamp(0.7, 1.4)),
                 "snap" => p.snap = if v == "off" { None } else { v.parse().ok().map(Ticks).or(p.snap) },
                 "note_len" => p.note_len = v.parse().ok().filter(|t| *t > 0).map_or(p.note_len, Ticks),
+                "stop_returns" => p.stop_returns = flag.unwrap_or(p.stop_returns),
                 "left_open" => p.dock.left_open = flag.unwrap_or(p.dock.left_open),
                 "panel_open" => p.dock.panel_open = flag.unwrap_or(p.dock.panel_open),
                 "left_w" => p.dock.left_w = num.map_or(p.dock.left_w, |w| w.clamp(160.0, 900.0)),
@@ -66,12 +70,13 @@ impl Prefs {
     pub fn to_text(&self) -> String {
         let d = &self.dock;
         format!(
-            "# sat settings\nui_scale = {:.2}\nsnap = {}\nnote_len = {}\n\
+            "# sat settings\nui_scale = {:.2}\nsnap = {}\nnote_len = {}\nstop_returns = {}\n\
              left_open = {}\nleft_w = {:.0}\nleft_shows = {}\n\
              panel_open = {}\nroll_h = {:.0}\n",
             self.ui_scale,
             self.snap.map_or("off".to_string(), |t| t.0.to_string()),
             self.note_len.0,
+            self.stop_returns,
             d.left_open,
             d.left_w,
             d.left_shows.label(),
@@ -95,7 +100,13 @@ mod tests {
     use super::*;
 
     fn defaults() -> Prefs {
-        Prefs { ui_scale: 0.9, snap: Some(Ticks(3840)), note_len: Ticks(240), dock: Dock::default() }
+        Prefs {
+            ui_scale: 0.9,
+            snap: Some(Ticks(3840)),
+            note_len: Ticks(240),
+            stop_returns: true,
+            dock: Dock::default(),
+        }
     }
 
     #[test]
@@ -103,6 +114,7 @@ mod tests {
         let mut p = defaults();
         p.ui_scale = 1.1;
         p.snap = None;
+        p.stop_returns = false;
         p.dock.left_shows = EditorType::Browser;
         p.dock.left_w = 300.0;
         p.dock.panel_open = false;
