@@ -18,6 +18,7 @@ pub mod chords;
 pub mod context;
 pub mod controls;
 pub mod demo;
+pub mod demo_sounds;
 pub mod dock;
 pub mod gfx;
 pub mod grid;

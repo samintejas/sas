@@ -601,6 +601,8 @@ fn fx_kind(kind: &str) -> Option<FxKind> {
         f::COMP => FxKind::Comp,
         f::DELAY => FxKind::Delay,
         f::REVERB => FxKind::Reverb,
+        f::HALL => FxKind::Hall,
+        f::FILTER_DELAY => FxKind::FilterDelay,
         f::DRIVE => FxKind::Drive,
         f::LIMITER => FxKind::Limiter,
         f::FX_FILTER => FxKind::Filter,
@@ -682,6 +684,10 @@ fn build_instrument(
     if let Some(m) = doc.modules_on(g).find(|m| m.kind == ins::DRUM_SYNTH) {
         let v = param_values(doc, m);
         let i = Instrument::drums(events, v[0], v[1], v[2]);
+        return Some((NodeKind::Instrument(Box::new(i)), module_targets(doc, &[m.id])));
+    }
+    if let Some(m) = doc.modules_on(g).find(|m| m.kind == ins::BASS_808) {
+        let i = Instrument::bass_808(events, param_values(doc, m));
         return Some((NodeKind::Instrument(Box::new(i)), module_targets(doc, &[m.id])));
     }
     if let Some(m) = doc.modules_on(g).find(|m| m.kind == ins::SAMPLER) {
@@ -1211,7 +1217,7 @@ mod tests {
     #[test]
     fn every_module_fits_its_engine() {
         for (k, _) in ins::MODULES {
-            if k == ins::DRUM_SYNTH || k == ins::SAMPLER {
+            if k == ins::DRUM_SYNTH || k == ins::SAMPLER || k == ins::BASS_808 {
                 continue;
             }
             assert!(vkind(k).is_some(), "{k} has no voice module");

@@ -6,6 +6,7 @@
 
 #![warn(missing_docs)]
 
+pub mod bass808;
 pub mod drums;
 pub mod fx;
 pub mod scale;
