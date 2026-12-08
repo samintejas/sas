@@ -53,6 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui_scale: 0.9,
         snap: Some(sat_doc::sat_time::Ticks(sat_doc::sat_time::PPQ * 4)),
         note_len: sat_doc::sat_time::Ticks(sat_doc::sat_time::PPQ / 4),
+        stop_returns: true,
         device: "built-in output".into(),
         sample_rate: 48000.0,
         latency_ms: 10.7,
