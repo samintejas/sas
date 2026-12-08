@@ -268,6 +268,72 @@ pub fn move_ops(doc: &Document, p: &Placement, target: TrackId, span: Span) -> O
     Some((pid, ops))
 }
 
+/// The notes placement `p` plays, on the timeline from the placement's
+/// start: its clip's notes, repeated as the clip loops, cut at its end.
+pub fn played_notes(doc: &Document, p: &Placement) -> Option<Vec<sat_doc::Note>> {
+    let c = doc.clips.get(&p.clip)?;
+    if c.audio.is_some() {
+        return None;
+    }
+    let Some(src) = sat_modules::editing_source(doc, c.id) else { return Some(Vec::new()) };
+    let notes = sat_modules::effective_notes(doc, src, c.id);
+    let len = c.length.0.max(1);
+    let cycles = if c.looped { (p.offset.0 + p.length.0) / len + 1 } else { 1 };
+    let mut out = Vec::new();
+    for k in 0..cycles {
+        for n in &notes {
+            let at = n.start.0 + k * len - p.offset.0;
+            if at < 0 || at >= p.length.0 || (!c.looped && n.start.0 >= len) {
+                continue;
+            }
+            let cut = Ticks(n.len.0.min(p.length.0 - at).max(1));
+            out.push(sat_doc::Note { start: Ticks(at), len: cut, ..*n });
+        }
+    }
+    Some(out)
+}
+
+/// Ops that join notes placements on one track into a single new clip
+/// spanning them all (the gaps stay silent), like Ableton's consolidate.
+/// The new placement and the ops; `None` for audio clips, or placements on
+/// more than one track.
+pub fn consolidate_ops(doc: &Document, ids: &[PlacementId]) -> Option<(PlacementId, Vec<Op>)> {
+    let ps: Vec<Placement> = ids.iter().filter_map(|id| doc.placements.get(id)).copied().collect();
+    let first = ps.first()?;
+    let track = doc.clips.get(&first.clip)?.track;
+    if ps.iter().any(|p| doc.clips.get(&p.clip).is_none_or(|c| c.track != track)) {
+        return None;
+    }
+    let start = ps.iter().map(|p| p.start).min()?;
+    let end = ps.iter().map(|p| p.start + p.length).max()?;
+    let mut notes = Vec::new();
+    for p in &ps {
+        let shift = p.start - start;
+        notes.extend(played_notes(doc, p)?.into_iter().map(|n| sat_doc::Note { start: n.start + shift, ..n }));
+    }
+    let tr = doc.tracks.get(&track)?;
+    let src = doc.clips.get(&first.clip).and_then(|c| sat_modules::editing_source(doc, c.id));
+    let kind = src.and_then(|m| doc.modules.get(&m)).map(|m| m.kind.as_str());
+    let (home, add) = notes_home(doc, track, kind)?;
+    let id = ClipId::new();
+    let mut ops = vec![Op::AddClip {
+        id,
+        track,
+        name: doc.clips[&first.clip].name.clone(),
+        color: tr.color,
+        length: end - start,
+        looped: true,
+        seed: doc.clips[&first.clip].seed,
+    }];
+    ops.extend(add);
+    ops.push(Op::Connect { id: CableId::new(), from: PortRef::new(home, "notes"), to: Endpoint::Inlet(id) });
+    ops.push(Op::WritePattern { module: home, clip: id, notes: notes.into() });
+    ops.extend(ps.iter().map(|p| Op::RemovePlacement { id: p.id }));
+    let pid = PlacementId::new();
+    ops.push(Op::AddPlacement { id: pid, clip: id, start, offset: Ticks::ZERO, length: end - start });
+    Some((pid, ops))
+}
+
 /// Placements on `tracks` that play somewhere between `a` and `b`.
 pub fn placements_in(doc: &Document, tracks: &BTreeSet<TrackId>, a: Ticks, b: Ticks) -> Vec<Placement> {
     doc.placements
@@ -645,5 +711,21 @@ mod tests {
         assert_eq!(q.start + q.length, to.start);
         let others = placements_in(d, &[track].into(), to.start, to.end());
         assert!(others.iter().all(|x| x.id == pid), "only the copy plays where it was dropped");
+    }
+
+    #[test]
+    fn consolidating_keeps_every_note_where_it_played() {
+        let doc = crate::demo::demo().doc;
+        let p = notes_placement(&doc);
+        let track = doc.clips[&p.clip].track;
+        let ids: Vec<PlacementId> =
+            doc.placements.values().filter(|q| doc.clips[&q.clip].track == track).map(|q| q.id).collect();
+        let before: usize = ids.iter().map(|id| played_notes(&doc, &doc.placements[id]).unwrap().len()).sum();
+        let (pid, ops) = consolidate_ops(&doc, &ids).unwrap();
+        let mut h = sat_doc::History::new(doc.clone(), 10);
+        h.apply("join", ops).unwrap();
+        let d = h.doc();
+        assert_eq!(d.placements.values().filter(|q| d.clips[&q.clip].track == track).count(), 1);
+        assert_eq!(played_notes(d, &d.placements[&pid]).unwrap().len(), before);
     }
 }

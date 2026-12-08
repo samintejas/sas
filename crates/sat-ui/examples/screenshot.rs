@@ -301,7 +301,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             state.selected_section = demo.doc.sections.get(1).map(|s| s.id);
         }
         if arrange_words.contains("rename") {
-            state.renaming = demo.doc.sections.get(1).map(|s| (s.id, "chorus".into()));
+            state.renaming =
+                demo.doc.sections.get(1).map(|s| (sat_ui::arrange::Rename::Section(s.id), "chorus".into()));
         }
         if arrange_words.contains("loopoff") {
             demo.doc.loop_range.enabled = false;
@@ -341,6 +342,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut dock = dock;
     dock.panel_h = dock.target(shell::panel_kind(&demo.doc, panel, state.selected_clip));
     let frame = Frame {
+        context: None,
         doc: &demo.doc,
         name: "untitled set",
         arrange: &state,

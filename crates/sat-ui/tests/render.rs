@@ -47,6 +47,7 @@ fn renders_the_arrange_view() {
     let playhead = bars(6) + Ticks::QUARTER;
     let levels = Levels::new();
     let frame = Frame {
+        context: None,
         doc: &d.doc,
         name: "test",
         arrange: &state,
@@ -120,6 +121,7 @@ fn renders_the_mixer() {
     let state = ArrangeState::default();
     let levels = sat_ui::demo::levels(&d.doc);
     let frame = Frame {
+        context: None,
         doc: &d.doc,
         name: "test",
         arrange: &state,

@@ -213,7 +213,7 @@ impl SettingsLayout {
 }
 
 /// The shortcuts the keys section lists.
-pub const KEYS: [(&str, &str); 24] = [
+pub const KEYS: [(&str, &str); 25] = [
     ("space", "play / stop"),
     ("r", "record"),
     ("l", "loop on / off"),
@@ -231,6 +231,7 @@ pub const KEYS: [(&str, &str); 24] = [
     ("ctrl s", "save (shift: save as)"),
     ("ctrl o", "open"),
     ("ctrl n", "new project"),
+    ("ctrl t", "add a track"),
     ("ctrl r", "export (shift: the loop)"),
     ("ctrl e", "split clips"),
     ("ctrl c  x  v", "copy, cut, paste clips"),

@@ -1,0 +1,302 @@
+//! Track management from the arrangement: duplicating, moving, adding and
+//! removing tracks, as pure functions from a document to ops.
+
+use std::collections::HashMap;
+
+use sat_doc::{
+    CableId, ClipId, Document, Endpoint, GridId, LaneId, ModuleId, NewGrids, Op, ParamTarget, PlacementId, PortRef,
+    TrackFlag, TrackId, TrackKind,
+};
+
+/// Old ids to the copy's ids.
+#[derive(Default)]
+struct Ids {
+    grids: HashMap<GridId, GridId>,
+    modules: HashMap<ModuleId, ModuleId>,
+    clips: HashMap<ClipId, ClipId>,
+    track: Option<(TrackId, TrackId)>,
+}
+
+impl Ids {
+    fn target(&self, t: &ParamTarget) -> Option<ParamTarget> {
+        let (from, to) = self.track?;
+        Some(match t {
+            ParamTarget::Module { module, param } => {
+                ParamTarget::Module { module: *self.modules.get(module)?, param: param.clone() }
+            }
+            ParamTarget::Macro { grid, index } => ParamTarget::Macro { grid: *self.grids.get(grid)?, index: *index },
+            ParamTarget::Gain(x) if *x == from => ParamTarget::Gain(to),
+            ParamTarget::Pan(x) if *x == from => ParamTarget::Pan(to),
+            ParamTarget::SendLevel { track, target } if *track == from => {
+                ParamTarget::SendLevel { track: to, target: *target }
+            }
+            _ => return None,
+        })
+    }
+
+    fn port(&self, p: &PortRef) -> Option<PortRef> {
+        Some(PortRef::new(*self.modules.get(&p.module)?, p.port.clone()))
+    }
+}
+
+/// Where `t` sits: its parent and index among its siblings.
+pub fn position(doc: &Document, t: TrackId) -> Option<(Option<TrackId>, usize)> {
+    let parent = doc.tracks.get(&t)?.parent;
+    let i = doc.children_of(parent).iter().position(|x| *x == t)?;
+    Some((parent, i))
+}
+
+/// Ops that copy track `t` right below itself: its grids with every module,
+/// macro and cable, its clips with their patterns, its placements, session
+/// slots, automation lanes, mixer settings and sends. A group is copied
+/// without its tracks. The copy's id and the ops; `None` for master.
+pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)> {
+    let tr = doc.tracks.get(&t)?;
+    if tr.kind == TrackKind::Master {
+        return None;
+    }
+    let (parent, index) = position(doc, t)?;
+    let id = TrackId::new();
+    let mut ids = Ids { track: Some((t, id)), ..Default::default() };
+    let fresh = |g: Option<GridId>, ids: &mut Ids| {
+        g.map(|g| {
+            let n = GridId::new();
+            ids.grids.insert(g, n);
+            n
+        })
+    };
+    let source = fresh(tr.source_grid, &mut ids);
+    let instrument = fresh(tr.instrument_grid, &mut ids);
+    let fx = fresh(tr.fx_grids.front().copied(), &mut ids)?;
+    let mut ops = vec![Op::AddTrack {
+        id,
+        kind: tr.kind,
+        name: format!("{} copy", tr.name),
+        color: tr.color,
+        parent,
+        index: index + 1,
+        grids: NewGrids { source, instrument, fx },
+    }];
+    for (i, g) in tr.fx_grids.iter().enumerate().skip(1) {
+        let n = GridId::new();
+        ids.grids.insert(*g, n);
+        ops.push(Op::AddFxGrid { id: n, track: id, index: i });
+    }
+    // modules, then their sounds, slices and plugins
+    let grids: Vec<GridId> = ids.grids.keys().copied().collect();
+    for g in &grids {
+        for m in doc.modules_on(*g) {
+            let n = ModuleId::new();
+            ids.modules.insert(m.id, n);
+            ops.push(Op::AddModule {
+                id: n,
+                grid: ids.grids[g],
+                kind: m.kind.clone(),
+                name: m.name.clone(),
+                params: m.params.clone(),
+                pos: m.pos,
+            });
+            if m.audio.is_some() {
+                ops.push(Op::SetModuleAudio { module: n, audio: m.audio });
+            }
+            if !m.slices.is_empty() {
+                ops.push(Op::SetModuleSlices { module: n, slices: m.slices.clone() });
+            }
+            if m.plugin.is_some() {
+                ops.push(Op::SetModulePlugin { module: n, plugin: m.plugin.clone() });
+            }
+        }
+    }
+    // clips, before the cables that feed their inlets
+    for c in doc.clips_on(t) {
+        let n = ClipId::new();
+        ids.clips.insert(c.id, n);
+        ops.push(Op::AddClip {
+            id: n,
+            track: id,
+            name: c.name.clone(),
+            color: c.color,
+            length: c.length,
+            looped: c.looped,
+            seed: c.seed,
+        });
+        if c.audio.is_some() {
+            ops.push(Op::SetClipAudio { clip: n, audio: c.audio.clone() });
+        }
+    }
+    for g in &grids {
+        for k in doc.cables_on(*g) {
+            let to = match &k.to {
+                Endpoint::Port(p) => Endpoint::Port(ids.port(p)?),
+                Endpoint::Inlet(c) => Endpoint::Inlet(*ids.clips.get(c)?),
+            };
+            ops.push(Op::Connect { id: CableId::new(), from: ids.port(&k.from)?, to });
+        }
+        let grid = &doc.grids[g];
+        for (i, slot) in grid.slots.iter() {
+            let mut slot = slot.clone();
+            for b in slot.binds.iter_mut() {
+                b.module = ids.modules[&b.module];
+            }
+            ops.push(Op::SetMacroSlot { grid: ids.grids[g], index: *i, slot: Some(slot) });
+        }
+        for (i, v) in grid.macros.iter().enumerate() {
+            if *v != 0.0 {
+                ops.push(Op::SetValue { target: ParamTarget::Macro { grid: ids.grids[g], index: i as u8 }, value: *v });
+            }
+        }
+    }
+    // patterns, clip envelopes and snapshots
+    for ((m, c), pat) in doc.patterns.iter() {
+        let (Some(nm), Some(nc)) = (ids.modules.get(m), ids.clips.get(c)) else { continue };
+        ops.push(Op::WritePattern { module: *nm, clip: *nc, notes: pat.notes.clone() });
+        if !pat.overrides.is_empty() {
+            ops.push(Op::SetOverrides { module: *nm, clip: *nc, overrides: pat.overrides.clone() });
+        }
+        if !pat.chords.is_empty() {
+            ops.push(Op::WriteChords { module: *nm, clip: *nc, chords: pat.chords.clone() });
+        }
+    }
+    for c in doc.clips_on(t) {
+        let n = ids.clips[&c.id];
+        for (target, points) in &c.envelopes {
+            if let Some(target) = ids.target(target) {
+                ops.push(Op::SetClipEnvelope { clip: n, target, points: points.clone() });
+            }
+        }
+        for (target, v) in &c.snapshot {
+            if let Some(target) = ids.target(target) {
+                ops.push(Op::SetSnapshot { clip: n, target, value: Some(*v) });
+            }
+        }
+    }
+    // the arrangement and the session
+    for p in doc.placements.values() {
+        if let Some(c) = ids.clips.get(&p.clip) {
+            ops.push(Op::AddPlacement {
+                id: PlacementId::new(),
+                clip: *c,
+                start: p.start,
+                offset: p.offset,
+                length: p.length,
+            });
+        }
+    }
+    for ((scene, track), clip) in doc.slots.iter() {
+        if *track == t
+            && let Some(c) = ids.clips.get(clip)
+        {
+            ops.push(Op::SetSlot { scene: *scene, track: id, clip: Some(*c) });
+        }
+    }
+    for l in doc.lanes.values() {
+        if let Some(target) = ids.target(&l.target) {
+            let lane = LaneId::new();
+            ops.push(Op::AddLane { id: lane, target });
+            ops.push(Op::SetLanePoints { id: lane, points: l.points.clone() });
+        }
+    }
+    // the mixer
+    ops.push(Op::SetValue { target: ParamTarget::Gain(id), value: tr.mixer.gain_db });
+    ops.push(Op::SetValue { target: ParamTarget::Pan(id), value: tr.mixer.pan });
+    if tr.mixer.mute {
+        ops.push(Op::SetTrackFlag { id, flag: TrackFlag::Mute, on: true });
+    }
+    for s in tr.sends.iter() {
+        ops.push(Op::AddSend { track: id, target: s.target, level_db: s.level_db, pre_fader: s.pre_fader });
+    }
+    let default = if tr.kind.has_clips() { sat_doc::Monitor::Auto } else { sat_doc::Monitor::Off };
+    if tr.monitor != default {
+        ops.push(Op::SetMonitor { id, monitor: tr.monitor });
+    }
+    Some((id, ops))
+}
+
+/// The op that moves `t` one place up (or down) among its siblings, if it can.
+pub fn move_by(doc: &Document, t: TrackId, down: bool) -> Option<Op> {
+    let (parent, i) = position(doc, t)?;
+    let siblings = doc.children_of(parent);
+    let j = if down { i + 1 } else { i.checked_sub(1)? };
+    let other = *siblings.get(j)?;
+    // returns stay below tracks and groups, master stays last
+    let kind = |x: TrackId| doc.tracks[&x].kind;
+    let bus = |k: TrackKind| matches!(k, TrackKind::Return | TrackKind::Master);
+    if bus(kind(t)) != bus(kind(other)) || kind(other) == TrackKind::Master {
+        return None;
+    }
+    Some(Op::MoveTrack { id: t, parent, index: j })
+}
+
+/// The next of the theme's track colours after `c`.
+pub fn next_color(c: sat_doc::Color) -> sat_doc::Color {
+    sat_doc::Color((c.0 + 1) % 8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_duplicated_track_plays_the_same_clips_through_the_same_patch() {
+        let doc = crate::demo::demo().doc;
+        let t =
+            *doc.clips.values().find(|c| sat_modules::editing_source(&doc, c.id).is_some()).map(|c| &c.track).unwrap();
+        let (id, ops) = duplicate_track(&doc, t).unwrap();
+        let mut h = sat_doc::History::new(doc.clone(), 10);
+        h.apply("dup", ops).unwrap();
+        let d = h.doc();
+        let (a, b) = (&d.tracks[&t], &d.tracks[&id]);
+        assert_eq!(position(d, id).unwrap().1, position(d, t).unwrap().1 + 1);
+        let count = |g: Option<GridId>| g.map_or(0, |g| d.modules_on(g).count());
+        assert_eq!(count(a.instrument_grid), count(b.instrument_grid));
+        assert_eq!(count(a.source_grid), count(b.source_grid));
+        assert_eq!(d.cables_on(a.instrument_grid.unwrap()).count(), d.cables_on(b.instrument_grid.unwrap()).count());
+        let placed = |track: TrackId| {
+            let mut v: Vec<_> = d
+                .placements
+                .values()
+                .filter(|p| d.clips[&p.clip].track == track)
+                .map(|p| (p.start, p.length))
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(placed(t), placed(id));
+        for c in d.clips_on(t) {
+            let copy = d.clips_on(id).find(|x| x.name == c.name && x.length == c.length).unwrap();
+            if let (Some(sa), Some(sb)) =
+                (sat_modules::editing_source(d, c.id), sat_modules::editing_source(d, copy.id))
+            {
+                assert_eq!(sat_modules::effective_notes(d, sa, c.id), sat_modules::effective_notes(d, sb, copy.id));
+            }
+        }
+    }
+
+    #[test]
+    fn every_track_of_the_demo_duplicates() {
+        let doc = crate::demo::demo().doc;
+        for t in doc.tracks.keys() {
+            let Some((_, ops)) = duplicate_track(&doc, *t) else {
+                assert_eq!(doc.tracks[t].kind, TrackKind::Master);
+                continue;
+            };
+            let mut h = sat_doc::History::new(doc.clone(), 10);
+            h.apply("dup", ops).unwrap_or_else(|e| panic!("{}: {e}", doc.tracks[t].name));
+        }
+    }
+
+    #[test]
+    fn tracks_move_among_their_siblings_but_not_past_the_returns() {
+        let doc = crate::demo::demo().doc;
+        let first = doc.root[0];
+        assert!(move_by(&doc, first, false).is_none());
+        assert_eq!(move_by(&doc, first, true), Some(Op::MoveTrack { id: first, parent: None, index: 1 }));
+        let last_main = *doc
+            .root
+            .iter()
+            .rev()
+            .find(|t| !matches!(doc.tracks[*t].kind, TrackKind::Return | TrackKind::Master))
+            .unwrap();
+        assert!(move_by(&doc, last_main, true).is_none());
+    }
+}
