@@ -23,6 +23,8 @@
 //! clip's notes given every-play ranges first); `quant` shows the quantize page; `cc` a cc lane, `ccmenu` its picker.
 //! `SAT_AUDIO=<words>` shows the "vox" audio clip's editor: `loop` swaps its audio for a generated two-bar
 //! drum loop at 96 bpm, `warp` turns warp on, `pin` adds a pin dragged a sixteenth late, `repitch` sets that mode, `slice` slices it to a new track and shows its notes.
+//! `SAT_ARRANGE=<words>` sets the arrangement: `sel` (clips selected), `range` (a time selection), `drag` (the
+//! selection dragged a track down), `loopoff` (the loop brace off).
 
 use sat_doc::sat_time::Ticks;
 use sat_ui::arrange::{ArrangeState, TransportView};
@@ -267,7 +269,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // SAT_LAUNCHER=1 shows the clip launcher beside the arrangement (with
     // the verse playing); SAT_TRACK_H sets the track height
     let launcher = std::env::var("SAT_LAUNCHER").map_or(true, |v| v != "0");
-    let state = ArrangeState {
+    let mut state = ArrangeState {
         selected_clip: Some(demo.selected),
         selected_track: Some(demo.doc.clips[&demo.selected].track),
         launcher,
@@ -275,6 +277,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         px_per_bar: std::env::var("SAT_PX_PER_BAR").ok().and_then(|v| v.parse().ok()).unwrap_or(76.0),
         ..Default::default()
     };
+    // SAT_ARRANGE=<words>: `sel` selects every clip in bars 5–8, `range` draws a
+    // time selection over bars 5–7 of the first three clip tracks, `drag`
+    // shows the selection being dragged a track down, `loopoff` turns the loop off
+    let arrange_words = std::env::var("SAT_ARRANGE").unwrap_or_default();
+    {
+        use sat_ui::arrange_edit as ae;
+        let bars = sat_ui::demo::bars;
+        let tracks: std::collections::BTreeSet<_> = ae::clip_tracks(&demo.doc).into_iter().take(3).collect();
+        if arrange_words.contains("sel") {
+            let all = ae::clip_tracks(&demo.doc).into_iter().collect();
+            state.selection = ae::placements_in(&demo.doc, &all, bars(4), bars(8)).into_iter().map(|p| p.id).collect();
+        }
+        if arrange_words.contains("range") {
+            state.selection =
+                ae::placements_in(&demo.doc, &tracks, bars(4), bars(6)).into_iter().map(|p| p.id).collect();
+            state.time_sel = Some(sat_ui::arrange::TimeSel { start: bars(4), end: bars(6), tracks });
+        }
+        if arrange_words.contains("drag") {
+            state.drag_rows = 1;
+        }
+        if arrange_words.contains("loopoff") {
+            demo.doc.loop_range.enabled = false;
+        }
+    }
     let view = match args.next().as_deref() {
         Some("grid") => MainView::Grid(demo.doc.tracks[&demo.doc.clips[&demo.selected].track].source_grid.unwrap()),
         Some("fx") => MainView::Grid(demo.doc.tracks[&demo.doc.clips[&demo.selected].track].fx_grids[0]),
