@@ -678,6 +678,19 @@ pub fn demo() -> Demo {
         points: Vector::unit(Breakpoint { tick: Ticks::ZERO, value: 124.0, curve: Curve::Hold }),
     });
     b.ops.push(Op::SetLoop { range: LoopRange { start: bars(4), end: bars(12), enabled: true } });
+    // the song's sections
+    let section = |name: &str, start: i64, len: i64, color: u8| sat_doc::Section {
+        id: sat_doc::SectionId::new(),
+        name: name.into(),
+        start: bars(start),
+        length: bars(len),
+        color: Color(color),
+    };
+    b.ops.push(Op::SetSections {
+        sections: [section("intro", 0, 4, 0), section("verse", 4, 8, 1), section("break", 12, 4, 2)]
+            .into_iter()
+            .collect(),
+    });
     for op in b.ops {
         apply(&mut doc, op).expect("demo ops are valid");
     }

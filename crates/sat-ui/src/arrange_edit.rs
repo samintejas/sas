@@ -92,8 +92,11 @@ pub fn copy_ops(doc: &Document, p: &Placement, span: Span) -> Option<(ClipId, Pl
     let id = ClipId::new();
     let cable = doc.inlet_cable(p.clip).map(|_| sat_doc::CableId::new());
     let pid = PlacementId::new();
+    // the copy keeps the clip's name, as in other DAWs
+    let name = doc.clips[&p.clip].name.clone();
     let ops = vec![
         Op::DuplicateClip { src: p.clip, id, cable },
+        Op::UpdateClip { id, props: sat_doc::ClipProps { name: Some(name), ..Default::default() } },
         Op::AddPlacement { id: pid, clip: id, start: span.start, offset: span.offset, length: span.length },
     ];
     Some((id, pid, ops))
@@ -163,10 +166,8 @@ pub fn split_ops(doc: &Document, p: &Placement, at: Ticks) -> Option<(PlacementI
         return None;
     }
     let right = crop(p, clip, at, s.end())?;
-    let (id, pid, mut ops) = copy_ops(doc, p, right)?;
+    let (_, pid, mut ops) = copy_ops(doc, p, right)?;
     ops.insert(0, Span { length: at - s.start, ..s }.op(p.id));
-    // the halves keep the clip's name, as in other DAWs
-    ops.push(Op::UpdateClip { id, props: sat_doc::ClipProps { name: Some(clip.name.clone()), ..Default::default() } });
     Some((pid, ops))
 }
 

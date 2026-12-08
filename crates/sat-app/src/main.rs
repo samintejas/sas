@@ -333,6 +333,15 @@ struct SelDrag {
     add: bool,
 }
 
+/// A drag on a song section: its body (to move it and its music) or its
+/// right edge (to resize the marker).
+#[derive(Debug, Clone, Copy)]
+struct SectionDrag {
+    id: sat_doc::SectionId,
+    press: Point,
+    edge: bool,
+}
+
 /// A drag in the ruler's loop strip: the part grabbed, the loop as it was,
 /// and the snapped tick of the press.
 #[derive(Debug, Clone, Copy)]
@@ -492,6 +501,8 @@ struct App {
     sel_drag: Option<SelDrag>,
     /// The loop brace being dragged.
     loop_drag: Option<LoopDrag>,
+    /// A song section being dragged.
+    section_drag: Option<SectionDrag>,
     /// Placements copied or cut in the arrangement.
     clipboard: arrange_edit::Clipboard,
     /// A breakpoint being dragged: its lane, index, and the lane's points when the drag began.
@@ -578,6 +589,9 @@ impl App {
         self.clip_drag = None;
         self.sel_drag = None;
         self.loop_drag = None;
+        self.section_drag = None;
+        self.arrange.selected_section = None;
+        self.arrange.renaming = None;
         self.arrange.selection.clear();
         self.arrange.time_sel = None;
         self.auto_drag = None;
@@ -1145,6 +1159,9 @@ impl App {
             if !self.playback.playing {
                 self.playback.locate(d.anchor);
             }
+        }
+        if let Some(d) = self.section_drag.take() {
+            self.end_section_drag(d);
         }
         if let Some(d) = self.loop_drag.take() {
             if d.part == LoopPart::Body && (self.cursor - d.press).hypot() < 3.0 {
@@ -1827,6 +1844,7 @@ impl App {
         match layout.hit_with(Some(self.history.doc()), pt) {
             Hit::Session(h) => self.session_hit(h),
             Hit::Clip { placement, clip } => {
+                self.arrange.selected_section = None;
                 let add = self.mods.shift_key() || self.mods.control_key() || self.mods.super_key();
                 self.arrange.time_sel = None;
                 if add && self.arrange.selection.remove(&placement) {
@@ -1844,6 +1862,40 @@ impl App {
                 self.arrange.time_sel = None;
                 self.arrange.selection = [placement].into();
                 self.begin_clip_drag(placement, Some(right), false);
+            }
+            Hit::Section { id, edge } => {
+                self.arrange.selection.clear();
+                self.arrange.time_sel = None;
+                if self.arrange.renaming.as_ref().is_some_and(|(r, _)| *r != id) {
+                    self.commit_rename();
+                }
+                if double && !edge {
+                    let name = self.history.doc().sections.iter().find(|s| s.id == id).map(|s| s.name.clone());
+                    self.arrange.renaming = name.map(|n| (id, n));
+                    return;
+                }
+                self.arrange.selected_section = Some(id);
+                if let Some(sc) = self.history.doc().sections.iter().find(|s| s.id == id)
+                    && !self.playback.playing
+                {
+                    self.playback.locate(sc.start);
+                }
+                if edge {
+                    self.history.begin_gesture("resize section");
+                }
+                self.section_drag = Some(SectionDrag { id, press: pt, edge });
+            }
+            Hit::SectionLane(at) => {
+                self.commit_rename();
+                self.arrange.selected_section = None;
+                if double {
+                    let bar = Ticks::quarters(4);
+                    let at = Ticks(at.0 - at.0.rem_euclid(bar.0)).max(Ticks::ZERO);
+                    if let Some((id, ops)) = sat_ui::song::add_section(self.history.doc(), at, Ticks(bar.0 * 8)) {
+                        self.edit("add section", ops);
+                        self.arrange.selected_section = Some(id);
+                    }
+                }
             }
             Hit::LoopStrip(part, at) => {
                 let at = self.snap_tick(at);
@@ -1908,6 +1960,7 @@ impl App {
                 if !add {
                     self.arrange.selection.clear();
                 }
+                self.arrange.selected_section = None;
                 self.arrange.time_sel = Some(TimeSel { start: anchor, end: anchor, tracks });
                 self.sel_drag = Some(SelDrag { anchor, y: pt.y, press: pt, add });
             }
@@ -1939,6 +1992,135 @@ impl App {
         }
         self.arrange.selection.extend(inside);
         self.arrange.time_sel = Some(TimeSel { start, end, tracks });
+    }
+
+    /// Where a dragged section would land: the section boundary (or bar,
+    /// when none is near) closest to the pointer, outside the section.
+    fn section_target(&self, d: SectionDrag) -> Option<Ticks> {
+        let l = self.layout.as_ref()?;
+        let doc = self.history.doc();
+        let s = doc.sections.iter().find(|s| s.id == d.id)?;
+        let t = l.tick_at(self.cursor.x);
+        let bar = Ticks::quarters(4).0;
+        let mut options: Vec<Ticks> = doc.sections.iter().flat_map(|x| [x.start, x.end()]).collect();
+        options.push(Ticks((t.0 as f64 / bar as f64).round() as i64 * bar).max(Ticks::ZERO));
+        // boundaries win within half a bar
+        let best = options
+            .into_iter()
+            .filter(|o| *o < s.start || *o > s.end())
+            .filter(|o| doc.sections.iter().all(|x| *o <= x.start || *o >= x.end()))
+            .min_by_key(|o| {
+                let d = (o.0 - t.0).abs();
+                let boundary = doc.sections.iter().any(|x| x.start == *o || x.end() == *o);
+                if boundary && d < bar / 2 { d - bar } else { d }
+            })?;
+        Some(best)
+    }
+
+    /// Drags a section: its right edge resizes the marker; its body shows
+    /// where it would land.
+    fn section_drag_to(&mut self) {
+        let Some(d) = self.section_drag else { return };
+        if (self.cursor - d.press).hypot() < 3.0 {
+            return;
+        }
+        if d.edge {
+            let Some(l) = self.layout.as_ref() else { return };
+            let end = self.snap_tick(l.tick_at(self.cursor.x));
+            if let Some(ops) = sat_ui::song::resize_section(self.history.doc(), d.id, end) {
+                let doc = self.history.doc();
+                if doc.sections.iter().any(|s| s.id == d.id && s.end() != end) {
+                    self.edit("resize section", ops);
+                }
+            }
+            return;
+        }
+        self.arrange.section_drop = self.section_target(d);
+    }
+
+    /// Drops a dragged section: its music moves where it was dropped.
+    fn end_section_drag(&mut self, d: SectionDrag) {
+        if d.edge {
+            self.history.end_gesture();
+            return;
+        }
+        let Some(to) = self.arrange.section_drop.take() else { return };
+        if let Some(ops) = sat_ui::song::move_section(self.history.doc(), d.id, to) {
+            self.edit("move section", ops);
+        }
+    }
+
+    /// Ends renaming a section, keeping the typed name (an empty one is ignored).
+    fn commit_rename(&mut self) {
+        let Some((id, name)) = self.arrange.renaming.take() else { return };
+        if name.trim().is_empty() {
+            return;
+        }
+        if let Some(ops) = sat_ui::song::rename_section(self.history.doc(), id, &name) {
+            self.edit("rename section", ops);
+        }
+    }
+
+    /// Keys while a section is being renamed: type, Backspace, Enter, Esc.
+    fn rename_key(&mut self, key: &Key) -> bool {
+        let Some((_, text)) = self.arrange.renaming.as_mut() else { return false };
+        match key {
+            Key::Named(NamedKey::Enter) => self.commit_rename(),
+            Key::Named(NamedKey::Escape) => self.arrange.renaming = None,
+            Key::Named(NamedKey::Backspace) => {
+                text.pop();
+            }
+            Key::Named(NamedKey::Space) => text.push(' '),
+            Key::Character(c) if !(self.mods.control_key() || self.mods.super_key()) && text.chars().count() < 32 => {
+                text.push_str(c);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Keys for the selected section: Delete removes it and its music
+    /// (Alt+Delete only the marker), Ctrl+D duplicates it, Ctrl+L loops
+    /// it, Enter renames it, Esc deselects.
+    fn section_key(&mut self, key: &Key) -> bool {
+        if self.panel_focus || self.view != MainView::Arrange {
+            return false;
+        }
+        let Some(id) = self.arrange.selected_section else { return false };
+        let doc = self.history.doc();
+        let Some(sc) = doc.sections.iter().find(|s| s.id == id).cloned() else {
+            self.arrange.selected_section = None;
+            return false;
+        };
+        let ctrl = self.mods.control_key() || self.mods.super_key();
+        match key {
+            Key::Named(NamedKey::Delete | NamedKey::Backspace) if self.mods.alt_key() => {
+                if let Some(ops) = sat_ui::song::remove_section(doc, id) {
+                    self.edit("remove section marker", ops);
+                }
+                self.arrange.selected_section = None;
+            }
+            Key::Named(NamedKey::Delete | NamedKey::Backspace) => {
+                if let Some(ops) = sat_ui::song::delete_section(doc, id) {
+                    self.edit("delete section", ops);
+                }
+                self.arrange.selected_section = None;
+            }
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("d") => {
+                if let Some((copy, ops)) = sat_ui::song::duplicate_section(doc, id) {
+                    self.edit("duplicate section", ops);
+                    self.arrange.selected_section = Some(copy);
+                }
+            }
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("l") => {
+                let range = sat_doc::LoopRange { start: sc.start, end: sc.end(), enabled: true };
+                self.edit("loop section", vec![Op::SetLoop { range }]);
+            }
+            Key::Named(NamedKey::Enter) => self.arrange.renaming = Some((id, sc.name.clone())),
+            Key::Named(NamedKey::Escape) => self.arrange.selected_section = None,
+            _ => return false,
+        }
+        true
     }
 
     /// Drags the loop brace: an edge, the whole brace, or a new loop.
@@ -2336,6 +2518,37 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Time edits over the time selection's range, on every track:
+    /// Ctrl+Shift+D duplicates it (moving the rest of the song later),
+    /// Ctrl+Shift+Delete cuts it out (closing the gap), Ctrl+I inserts its
+    /// length of silence at its start.
+    fn time_key(&mut self, key: &Key) -> bool {
+        if self.panel_focus || self.view != MainView::Arrange {
+            return false;
+        }
+        let Some(r) = self.arrange.time_sel.clone().filter(|t| t.is_range()) else { return false };
+        let ctrl = self.mods.control_key() || self.mods.super_key();
+        let shift = self.mods.shift_key();
+        let doc = self.history.doc();
+        let len = r.end - r.start;
+        match key {
+            Key::Character(c) if ctrl && shift && c.eq_ignore_ascii_case("d") => {
+                self.edit("duplicate time", sat_ui::song::duplicate_time(doc, r.start, r.end));
+                self.arrange.time_sel = Some(TimeSel { start: r.end, end: r.end + len, ..r });
+            }
+            Key::Named(NamedKey::Delete | NamedKey::Backspace) if ctrl && shift => {
+                self.edit("delete time", sat_ui::song::delete_time(doc, r.start, r.end));
+                self.arrange.time_sel = Some(TimeSel { end: r.start, ..r });
+            }
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("i") => {
+                self.edit("insert time", sat_ui::song::insert_time(doc, r.start, len));
+            }
+            _ => return false,
+        }
+        self.arrange.selection.clear();
+        true
     }
 
     /// Arrangement keys while the main view has focus. With a time
@@ -3707,7 +3920,7 @@ impl App {
             self.edit("delete clip", vec![Op::RemoveClip { id: c }]);
             return self.update_title();
         }
-        if self.arrange_key(key) {
+        if self.rename_key(key) || self.section_key(key) || self.time_key(key) || self.arrange_key(key) {
             return self.update_title();
         }
         if self.roll_key(key) {
@@ -3921,6 +4134,7 @@ impl ApplicationHandler for App {
                     || self.clip_drag.is_some()
                     || self.sel_drag.is_some()
                     || self.loop_drag.is_some()
+                    || self.section_drag.is_some()
                     || self.auto_drag.is_some()
                     || self.bank_drag.is_some()
                     || self.dock_drag.is_some();
@@ -3929,6 +4143,7 @@ impl ApplicationHandler for App {
                 self.clip_drag_to();
                 self.sel_drag_to();
                 self.loop_drag_to();
+                self.section_drag_to();
                 self.auto_drag_to();
                 self.update_cursor();
                 self.audio_drag_to();
@@ -4166,6 +4381,7 @@ fn main() {
         clip_drag: None,
         sel_drag: None,
         loop_drag: None,
+        section_drag: None,
         clipboard: Default::default(),
         auto_drag: None,
         panel_focus: false,

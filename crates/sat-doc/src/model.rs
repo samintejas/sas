@@ -738,6 +738,30 @@ impl Default for Key {
     }
 }
 
+/// A named section of the song (intro, verse, chorus...) on the
+/// arrangement's timeline: the arranger marker that whole parts of the song
+/// are moved, duplicated or deleted by.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Section {
+    /// Its id.
+    pub id: SectionId,
+    /// Display name.
+    pub name: String,
+    /// Where it starts.
+    pub start: Ticks,
+    /// How long it is.
+    pub length: Ticks,
+    /// Colour.
+    pub color: Color,
+}
+
+impl Section {
+    /// Where it ends.
+    pub fn end(&self) -> Ticks {
+        self.start + self.length
+    }
+}
+
 /// Loop and punch state saved with the project.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LoopRange {

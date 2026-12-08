@@ -24,7 +24,7 @@
 //! `SAT_AUDIO=<words>` shows the "vox" audio clip's editor: `loop` swaps its audio for a generated two-bar
 //! drum loop at 96 bpm, `warp` turns warp on, `pin` adds a pin dragged a sixteenth late, `repitch` sets that mode, `slice` slices it to a new track and shows its notes.
 //! `SAT_ARRANGE=<words>` sets the arrangement: `sel` (clips selected), `range` (a time selection), `drag` (the
-//! selection dragged a track down), `loopoff` (the loop brace off).
+//! selection dragged a track down), `loopoff` (the loop brace off), `section` (the verse selected), `rename` (it renamed).
 
 use sat_doc::sat_time::Ticks;
 use sat_ui::arrange::{ArrangeState, TransportView};
@@ -296,6 +296,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if arrange_words.contains("drag") {
             state.drag_rows = 1;
+        }
+        if arrange_words.contains("section") {
+            state.selected_section = demo.doc.sections.get(1).map(|s| s.id);
+        }
+        if arrange_words.contains("rename") {
+            state.renaming = demo.doc.sections.get(1).map(|s| (s.id, "chorus".into()));
         }
         if arrange_words.contains("loopoff") {
             demo.doc.loop_range.enabled = false;

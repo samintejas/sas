@@ -194,6 +194,9 @@ pub enum Op {
     SetLoop { range: LoopRange },
     /// Sets the project's key (root 0–11; scale indexes the scale list).
     SetKey { key: Key },
+    /// Replaces the song sections (sorted by the reducer; they must not
+    /// overlap and must have a length).
+    SetSections { sections: Vector<Section> },
 }
 
 /// What an applied op changed, so the app knows how to react.
@@ -1040,6 +1043,19 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             d.key = key;
             // sources may follow the key, so recompile
             Structure
+        }
+        Op::SetSections { mut sections } => {
+            sections.sort_by(|a, b| a.start.cmp(&b.start));
+            for (i, x) in sections.iter().enumerate() {
+                if x.length.0 <= 0 || x.start.0 < 0 {
+                    return Err(OpError::BadValue("section start and length"));
+                }
+                if sections.get(i + 1).is_some_and(|n| n.start < x.end()) {
+                    return Err(OpError::BadValue("sections overlap"));
+                }
+            }
+            d.sections = sections;
+            Cosmetic
         }
     })
 }
