@@ -1,4 +1,4 @@
-//! Instrument nodes: a voice patch that every voice runs, a drum synth, or
+//! Instrument nodes: a voice patch that every voice runs, a drum rack, or
 //! a sampler.
 //!
 //! A [`Patch`] is a list of modules in dependency order. Each module reads
@@ -12,7 +12,7 @@
 //! envelopes 0–1, lfos and random -1–1 (scaled by depth). A signal is "high"
 //! (for gates, triggers and logic) while it is above 0.
 
-use sat_dsp::drums::{self, Kit};
+use sat_dsp::drums::{self, Kit, Pad};
 use sat_dsp::{Adsr, AdsrParams, Mode, Noise, Osc, Shape, Svf, db_gain, midi_hz, pan_gains, scale};
 
 use std::sync::Arc;
@@ -200,6 +200,8 @@ enum Engine {
     Drums {
         kit: Kit,
         level: f32,
+        /// What each note plays.
+        pads: Box<[Pad; 128]>,
         voices: Box<[drums::Voice; MAX_VOICES]>,
         on: [bool; MAX_VOICES],
         ages: [u64; MAX_VOICES],
@@ -209,7 +211,7 @@ enum Engine {
     Sampler(Sampler),
 }
 
-/// An instrument node: plays note events through a patch or the drum synth.
+/// An instrument node: plays note events through a patch, the drum rack or the sampler.
 #[derive(Debug, Clone)]
 pub struct Instrument {
     seq: Sequencer,
@@ -255,13 +257,16 @@ impl Instrument {
         Instrument::with(events, Engine::Patch { patch, voices: Box::new([PVoice::default(); MAX_VOICES]) })
     }
 
-    /// The drum synth, with `level` in dB, `tune` in semitones and `decay` as a length multiplier.
+    /// The drum rack, with `level` in dB, `tune` in semitones and `decay` as
+    /// a length multiplier, every note on its General MIDI pad (see
+    /// [`Instrument::with_pads`]).
     pub fn drums(events: Vec<NoteEvent>, level_db: f32, tune: f32, decay: f32) -> Instrument {
         Instrument::with(
             events,
             Engine::Drums {
                 kit: Kit { tune, decay },
                 level: db_gain(level_db),
+                pads: Box::new(std::array::from_fn(|n| Pad::gm(n as u8))),
                 voices: Box::new([drums::Voice::default(); MAX_VOICES]),
                 on: [false; MAX_VOICES],
                 ages: [0; MAX_VOICES],
@@ -277,6 +282,17 @@ impl Instrument {
         Instrument::with(events, Engine::Sampler(Sampler::new(sample, params)))
     }
 
+    /// This drum rack playing `pads` (by note; notes past the end play
+    /// nothing). Other instruments are unchanged.
+    pub fn with_pads(mut self, map: &[Pad]) -> Instrument {
+        if let Engine::Drums { pads, .. } = &mut self.engine {
+            for (n, p) in pads.iter_mut().enumerate() {
+                *p = map.get(n).copied().unwrap_or_default();
+            }
+        }
+        self
+    }
+
     /// This sampler cut at `slices` (frames, rising): each note from
     /// [`crate::SLICE_BASE`] up plays one slice. Other instruments are unchanged.
     pub fn with_slices(mut self, slices: Arc<[u64]>) -> Instrument {
@@ -286,9 +302,11 @@ impl Instrument {
         self
     }
 
-    /// Sets parameter `index` of module `slot` (the drum synth and the
-    /// sampler are slot 0; the drum synth's parameters are level dB, tune,
-    /// decay). Returns false if there is no such parameter.
+    /// Sets parameter `index` of module `slot` (the drum rack and the
+    /// sampler are slot 0; the drum rack's parameters are level dB, tune,
+    /// decay, and the pad of note `n` is slot `n + 1`, its parameters sound
+    /// (an index into [`drums::Kind::ALL`], below 0 for unmapped), level dB,
+    /// tune, decay and pan). Returns false if there is no such parameter.
     pub fn set_param(&mut self, slot: u8, index: u8, v: f32) -> bool {
         match &mut self.engine {
             Engine::Patch { patch, .. } => match patch.mods.get_mut(slot as usize) {
@@ -298,6 +316,21 @@ impl Instrument {
                 }
                 _ => false,
             },
+            Engine::Drums { pads, .. } if slot > 0 => {
+                let Some(p) = pads.get_mut(slot as usize - 1) else { return false };
+                match index {
+                    0 => {
+                        p.on = v >= 0.0;
+                        p.kind = drums::Kind::from_index(v);
+                    }
+                    1 => p.gain = db_gain(v),
+                    2 => p.tune = v,
+                    3 => p.decay = v,
+                    4 => p.pan = v,
+                    _ => return false,
+                }
+                true
+            }
             Engine::Drums { kit, level, .. } => match (slot, index) {
                 (0, 0) => {
                     *level = db_gain(v);
@@ -421,8 +454,12 @@ fn start(engine: &mut Engine, clock: &mut u64, e: &NoteEvent, sr: f32) {
                 }
             }
         }
-        Engine::Drums { voices, on, ages, lr, .. } => {
-            let kind = drums::Kind::of(e.pitch);
+        Engine::Drums { pads, voices, on, ages, lr, .. } => {
+            let pad = pads[(e.pitch as usize).min(127)];
+            if !pad.on {
+                return;
+            }
+            let kind = pad.kind;
             // a closed hat chokes an open one
             if kind == drums::Kind::ClosedHat {
                 for i in 0..MAX_VOICES {
@@ -434,9 +471,10 @@ fn start(engine: &mut Engine, clock: &mut u64, e: &NoteEvent, sr: f32) {
             let slot = (0..MAX_VOICES)
                 .find(|&i| !on[i])
                 .unwrap_or_else(|| (0..MAX_VOICES).min_by_key(|&i| ages[i]).unwrap_or(0));
-            voices[slot] = drums::Voice::new(e.pitch, rolled.velocity, clock as u32);
-            let (gl, gr) = sat_dsp::pan_gains(rolled.pan);
-            lr[slot] = (gl * rolled.gain, gr * rolled.gain);
+            voices[slot] = drums::Voice::pad(e.pitch, &pad, rolled.velocity, clock as u32);
+            let (gl, gr) = sat_dsp::pan_gains((rolled.pan + pad.pan).clamp(-1.0, 1.0));
+            let g = rolled.gain * pad.gain;
+            lr[slot] = (gl * g, gr * g);
             on[slot] = true;
             ages[slot] = clock;
         }
@@ -879,6 +917,27 @@ mod tests {
         let Engine::Drums { on, voices, .. } = &i.engine else { panic!() };
         assert!(!(0..MAX_VOICES).any(|k| on[k] && voices[k].kind == drums::Kind::OpenHat), "open hat choked");
         assert!(i.set_param(0, 2, 2.0));
+    }
+
+    #[test]
+    fn a_drum_rack_plays_only_its_pads() {
+        let ev = |p| vec![NoteEvent { at: 0, len: 10, pitch: p, velocity: 1.0, expr: crate::NoteExpr::NONE }];
+        let peak = |x: &[f32]| x.iter().fold(0f32, |m, y| m.max(y.abs()));
+        let mut map = vec![Pad::default(); 128];
+        map[60] = Pad::of(drums::Kind::Kick);
+        // note 60 plays a kick; the General MIDI kick note plays nothing
+        let kick60 = render(&mut Instrument::drums(ev(60), 0.0, 0.0, 1.0).with_pads(&map), 4096);
+        let kick36 = render(&mut Instrument::drums(ev(36), 0.0, 0.0, 1.0), 4096);
+        assert_eq!(kick60, kick36, "the same sound on another note");
+        assert_eq!(peak(&render(&mut Instrument::drums(ev(36), 0.0, 0.0, 1.0).with_pads(&map), 4096)), 0.0);
+        // pads change live: mapped, quieter, then unmapped
+        let mut i = Instrument::drums(ev(50), 0.0, 0.0, 1.0).with_pads(&map);
+        assert!(i.set_param(51, 0, drums::Kind::Snare.index() as f32) && i.set_param(51, 1, -6.0));
+        assert!(peak(&render(&mut i, 4096)) > 0.1);
+        let mut i = Instrument::drums(ev(36), 0.0, 0.0, 1.0);
+        assert!(i.set_param(37, 0, -1.0));
+        assert_eq!(peak(&render(&mut i, 4096)), 0.0);
+        assert!(!i.set_param(37, 9, 0.0) && !i.set_param(200, 0, 0.0));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! filter, envelope, vca, lfo, voice out, plus audio shapers and control
 //! utilities: ring mod, folder, cv mix, attenuverter, quantizer, sample and
 //! hold, slew, random, comparator, logic, clock divider) that every voice runs, a drum
-//! synth that plays General MIDI drums by pitch, or a sampler that plays a
+//! rack that maps each note to a drum sound (see [`crate::rack`]), or a sampler that plays a
 //! sound from the audio pool repitched by note.
 //!
 //! Parameter order here is the order the engine reads them in.
@@ -28,8 +28,9 @@ pub const VCA: &str = "vca";
 pub const LFO: &str = "lfo";
 /// Voice out: where each voice's audio leaves the patch.
 pub const VOICE_OUT: &str = "voice_out";
-/// A self-contained drum synth (no patch needed).
-pub const DRUM_SYNTH: &str = "drum_synth";
+/// The drum rack: each note it maps plays a drum sound (see [`crate::rack`]).
+/// The key is the drum synth's it grew out of, so older projects open.
+pub const DRUM_RACK: &str = "drum_synth";
 /// A self-contained sampler: plays its module's sound (see `Module::audio`).
 pub const SAMPLER: &str = "sampler";
 /// Control-voltage mixer: adds up to three signals (an adder).
@@ -89,7 +90,7 @@ pub const MODULES: [(&str, &str); 22] = [
     (COMPARE, "compare"),
     (LOGIC, "logic"),
     (CLOCK_DIV, "clock div"),
-    (DRUM_SYNTH, "drum synth"),
+    (DRUM_RACK, "drum rack"),
     (SAMPLER, "sampler"),
 ];
 
@@ -232,7 +233,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         VCA => &VCA_P,
         LFO => &LFO_P,
         VOICE_OUT => &VOICE_OUT_P,
-        DRUM_SYNTH => &DRUM_P,
+        DRUM_RACK => &DRUM_P,
         SAMPLER => &SAMPLER_P,
         CV_MIX => &CV_MIX_P,
         ATTEN => &ATTEN_P,
@@ -253,14 +254,14 @@ pub fn is_instrument(kind: &str) -> bool {
 }
 
 /// How an instrument grid reads in a track header: "synth patch" for a voice
-/// patch, the drum synth's name, the sampler's sound, or the first module's
+/// patch, the drum rack's name, the sampler's sound, or the first module's
 /// name (in the order the compiler picks an instrument).
 pub fn label(doc: &sat_doc::Document, grid: sat_doc::GridId) -> Option<String> {
     let mods: Vec<&sat_doc::Module> = doc.modules_on(grid).collect();
     if mods.iter().any(|m| m.kind == VOICE_OUT) {
         return Some("synth patch".into());
     }
-    if let Some(m) = mods.iter().find(|m| m.kind == DRUM_SYNTH) {
+    if let Some(m) = mods.iter().find(|m| m.kind == DRUM_RACK) {
         return Some(m.name.clone());
     }
     if let Some(m) = mods.iter().find(|m| m.kind == SAMPLER) {

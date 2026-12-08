@@ -222,9 +222,9 @@ fn instrument_grids_play_patches_and_drums() {
     ops.push(Op::AddModule {
         id: drum,
         grid: dgrid,
-        kind: ins::DRUM_SYNTH.into(),
+        kind: ins::DRUM_RACK.into(),
         name: "drum synth".into(),
-        params: sat_modules::default_params(ins::DRUM_SYNTH),
+        params: sat_modules::default_params(ins::DRUM_RACK),
         pos: (0.0, 0.0),
     });
     s.h.apply("patch", ops).unwrap();

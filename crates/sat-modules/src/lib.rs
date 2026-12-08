@@ -17,6 +17,7 @@ pub mod fx;
 pub mod instrument;
 pub mod macros;
 pub mod notefx;
+pub mod rack;
 pub mod spec;
 pub mod turing;
 
@@ -102,7 +103,10 @@ pub fn params_of(kind: &str) -> &'static [ParamSpec] {
 
 /// The spec of one parameter of a module kind.
 pub fn spec(kind: &str, key: &str) -> Option<&'static ParamSpec> {
-    params_of(kind).iter().find(|p| p.key == key)
+    params_of(kind)
+        .iter()
+        .find(|p| p.key == key)
+        .or_else(|| if kind == instrument::DRUM_RACK { rack::spec(key) } else { None })
 }
 
 /// The modules that can be added to a grid of `kind`: kind and label.
@@ -298,7 +302,11 @@ pub fn shapes_notes(doc: &Document, target: &ParamTarget) -> bool {
 
 /// Default parameters for a new module of `kind`.
 pub fn default_params(kind: &str) -> im::OrdMap<String, f32> {
-    params_of(kind).iter().map(|p| (p.key.to_string(), p.default)).collect()
+    let mut v: im::OrdMap<String, f32> = params_of(kind).iter().map(|p| (p.key.to_string(), p.default)).collect();
+    if kind == instrument::DRUM_RACK {
+        v.extend(rack::default_pads());
+    }
+    v
 }
 
 fn sort(v: &mut [Note]) {
