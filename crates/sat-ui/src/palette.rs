@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn words_find_a_tracks_grid() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         let found = matches(&doc, "bass fx");
         let first = found.first().expect("a match");
         let Action::Grid(t, GridKind::Fx) = first.action else { panic!("{first:?}") };

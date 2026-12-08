@@ -14,8 +14,26 @@ const RATE: f32 = 44_100.0;
 /// Rate of the long transition sounds (less to compute, nothing lost).
 const FX_RATE: f32 = 32_000.0;
 
-/// The kit's pads, in slice order: note 36 + index plays pad `index`.
-pub const KIT: [&str; 9] = ["kick", "snare", "rim", "ch hat", "op hat", "crash", "ride", "hi tom", "lo tom"];
+/// The kit's pads, in slice order: note 36 + index plays pad `index`, laid
+/// out on the General MIDI drum notes so the drum sequencer's rows fit.
+pub const KIT: [&str; 16] = [
+    "kick",
+    "rim",
+    "snare",
+    "clap",
+    "ghost",
+    "floor tom",
+    "ch hat",
+    "low tom",
+    "pedal hat",
+    "mid tom",
+    "op hat",
+    "mid tom 2",
+    "hi tom",
+    "crash",
+    "hi tom 2",
+    "ride",
+];
 
 /// Note of a kit pad by name.
 pub fn pad(name: &str) -> u8 {
@@ -82,6 +100,20 @@ fn snare(rate: f32) -> Vec<f32> {
         .collect()
 }
 
+fn clap(rate: f32) -> Vec<f32> {
+    let n = secs(0.35, rate);
+    let (mut noise, mut bp) = (Noise::new(29), Svf::default());
+    (0..n)
+        .map(|i| {
+            let t = i as f32 / rate;
+            let burst =
+                [0.0, 0.009, 0.019, 0.027].iter().map(|s| if t >= *s { env(t - s, 0.01) } else { 0.0 }).sum::<f32>();
+            let tail = if t > 0.027 { env(t - 0.027, 0.2) * 0.7 } else { 0.0 };
+            bp.process(noise.sample(), 1300.0, 0.45, rate, Mode::BandPass) * (burst + tail) * 1.8
+        })
+        .collect()
+}
+
 fn rim(rate: f32) -> Vec<f32> {
     let n = secs(0.12, rate);
     let (mut osc, mut noise, mut bp) = (Osc::default(), Noise::new(5), Svf::default());
@@ -118,7 +150,13 @@ fn cymbal(rate: f32, len: f32, ride: bool) -> Vec<f32> {
         .map(|i| {
             let t = i as f32 / rate;
             let m = metal.next(if ride { 1.9 } else { 1.15 }, if ride { 7000.0 } else { 6000.0 }, rate);
-            let wash = lp.process(hp.process(noise.sample(), 4500.0, 0.1, rate, Mode::HighPass), 13_000.0, 0.0, rate, Mode::LowPass);
+            let wash = lp.process(
+                hp.process(noise.sample(), 4500.0, 0.1, rate, Mode::HighPass),
+                13_000.0,
+                0.0,
+                rate,
+                Mode::LowPass,
+            );
             let ping = if ride { bell.next(Shape::Sine, 2950.0 / rate, 0.0) * env(t, 0.5) * 0.25 } else { 0.0 };
             let swell = if ride { 1.0 } else { 0.6 + 0.4 * (t / 0.03).min(1.0) };
             let y = if ride { m * 0.9 + wash * 0.35 } else { m * 0.8 + wash * 0.9 };
@@ -162,16 +200,24 @@ fn normalize(l: &mut [f32], r: &mut [f32], peak: f32) {
 /// The drum kit as one sound and where each pad's slice starts (frames).
 fn make_kit() -> (Sample, Vec<u64>) {
     let rate = RATE;
-    let hits: Vec<((Vec<f32>, Vec<f32>), f32)> = vec![
+    type Hit = ((Vec<f32>, Vec<f32>), f32);
+    let hits: Vec<Hit> = vec![
         (roomy(kick(rate), 0.12, 0.5, rate), 1.0),
-        (roomy(snare(rate), 0.32, 0.9, rate), 0.9),
         (roomy(rim(rate), 0.2, 0.6, rate), 0.55),
+        (roomy(snare(rate), 0.32, 0.9, rate), 0.9),
+        (roomy(clap(rate), 0.3, 0.8, rate), 0.7),
+        (roomy(snare(rate), 0.12, 0.5, rate), 0.45),
+        (roomy(tom(rate, 82.0), 0.3, 0.9, rate), 0.85),
         (roomy(hat(rate, 0.14, false), 0.1, 0.5, rate), 0.42),
-        (roomy(hat(rate, 0.7, true), 0.12, 0.6, rate), 0.4),
-        (roomy(cymbal(rate, 2.6, false), 0.12, 1.2, rate), 0.5),
-        (roomy(cymbal(rate, 1.8, true), 0.1, 1.0, rate), 0.36),
-        (roomy(tom(rate, 146.0), 0.3, 0.8, rate), 0.8),
         (roomy(tom(rate, 98.0), 0.3, 0.9, rate), 0.85),
+        (roomy(hat(rate, 0.08, false), 0.06, 0.4, rate), 0.32),
+        (roomy(tom(rate, 123.0), 0.3, 0.8, rate), 0.8),
+        (roomy(hat(rate, 0.7, true), 0.12, 0.6, rate), 0.4),
+        (roomy(tom(rate, 138.0), 0.3, 0.8, rate), 0.8),
+        (roomy(tom(rate, 155.0), 0.3, 0.8, rate), 0.8),
+        (roomy(cymbal(rate, 2.6, false), 0.12, 1.2, rate), 0.5),
+        (roomy(tom(rate, 175.0), 0.3, 0.8, rate), 0.78),
+        (roomy(cymbal(rate, 1.8, true), 0.1, 1.0, rate), 0.36),
     ];
     let (mut l, mut r, mut slices) = (Vec::new(), Vec::new(), Vec::new());
     for ((mut hl, mut hr), peak) in hits {
@@ -311,7 +357,7 @@ mod tests {
     fn kit_pads_sound_and_fx_are_finite() {
         let s = sounds(60.0 / 104.0 * 4.0);
         assert_eq!(s.slices.len(), KIT.len());
-        assert_eq!(pad("snare"), 37);
+        assert_eq!((pad("snare"), pad("ch hat"), pad("crash")), (38, 42, 49));
         for (k, w) in s.slices.windows(2).enumerate() {
             let peak = s.kit.l[w[0] as usize..w[1] as usize].iter().fold(0f32, |a, x| a.max(x.abs()));
             assert!(peak > 0.3, "{} is too quiet: {peak}", KIT[k]);

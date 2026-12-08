@@ -3,7 +3,7 @@
 //! reads on small speakers. One voice: a new note while one sounds slides
 //! to it without a new punch.
 
-use crate::{midi_hz, Osc, Shape};
+use crate::{Osc, Shape, midi_hz};
 
 /// Controls of the 808.
 #[derive(Debug, Clone, Copy, PartialEq)]

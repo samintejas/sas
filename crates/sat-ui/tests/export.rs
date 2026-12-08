@@ -4,13 +4,13 @@
 
 use sat_doc::sat_time::Ticks;
 use sat_engine::{Command, engine};
-use sat_ui::demo::{bars, demo};
+use sat_ui::fixture::{bars, fixture};
 
 const SR: f64 = 48_000.0;
 
 /// Plays from `from` like the app does: a schedule for blocks of 1024,
 /// device callbacks of `cb` frames, the loop off.
-fn playback(d: &sat_ui::demo::Demo, from: Ticks, cb: usize, frames: usize) -> Vec<f32> {
+fn playback(d: &sat_ui::fixture::Demo, from: Ticks, cb: usize, frames: usize) -> Vec<f32> {
     let c = sat_compile::compile_with(&d.doc, SR, 1024, d.sounds.sounds()).unwrap();
     let start = c.sample(from);
     let (mut e, mut h) = engine(c.schedule, 8);
@@ -33,7 +33,7 @@ fn playback(d: &sat_ui::demo::Demo, from: Ticks, cb: usize, frames: usize) -> Ve
 
 #[test]
 fn the_demo_exports_sample_for_sample_as_it_plays() {
-    let d = demo();
+    let d = fixture();
     // bars 5–6: the verse, with the comped vocal and its crossfades
     let (from, to) = (bars(4), bars(6));
     let (l, r) = sat_compile::render_range(&d.doc, d.sounds.sounds(), SR, from, to, false).unwrap();
@@ -49,7 +49,7 @@ fn the_demo_exports_sample_for_sample_as_it_plays() {
 
 #[test]
 fn a_song_export_runs_on_until_its_tail_falls_silent() {
-    let d = demo();
+    let d = fixture();
     let end = sat_compile::song_end(&d.doc);
     assert_eq!(end, bars(16));
     // the last bar, with the reverb and echo ringing out after it
@@ -62,9 +62,9 @@ fn a_song_export_runs_on_until_its_tail_falls_silent() {
 
 /// The demo with the bass clip "bass b" carrying a lane for its voice-out
 /// level (a CC lane): `points` as (sixteenth, dB, hold).
-fn with_level_lane(points: &[(i64, f32, bool)]) -> (sat_ui::demo::Demo, sat_doc::TrackId) {
+fn with_level_lane(points: &[(i64, f32, bool)]) -> (sat_ui::fixture::Demo, sat_doc::TrackId) {
     use sat_doc::{Breakpoint, Curve, Op, ParamTarget};
-    let mut d = demo();
+    let mut d = fixture();
     let clip = d.doc.clips.values().find(|c| c.name == "bass b").unwrap().clone();
     let grid = d.doc.tracks[&clip.track].instrument_grid.unwrap();
     let vo = d
@@ -127,7 +127,7 @@ fn an_arrangement_lane_drives_a_module_parameter_where_no_clip_lane_plays() {
     let peak = |x: &[f32]| x.iter().fold(0f32, |m, v| m.max(v.abs()));
     let bar = (60.0 / 124.0 * 4.0 * SR) as usize;
     let lane = |db: Option<f32>| {
-        let mut d = demo();
+        let mut d = fixture();
         let clip = d.doc.clips.values().find(|c| c.name == "bass b").unwrap().clone();
         let grid = d.doc.tracks[&clip.track].instrument_grid.unwrap();
         let vo =

@@ -269,7 +269,7 @@ mod tests {
 
     #[test]
     fn heights_round_trip_through_values() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         let t = doc.master;
         for pos in [0.25, 0.5, 0.8] {
             let pan = ParamTarget::Pan(t);

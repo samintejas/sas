@@ -248,7 +248,7 @@ mod tests {
 
     /// A document with the crash-test plugin in a fx grid.
     fn doc_with_plugin() -> (Document, ModuleId) {
-        let mut doc = sat_ui::demo::demo().doc;
+        let mut doc = sat_ui::fixture::fixture().doc;
         let keys = doc.tracks.values().find(|t| t.name == "keys").unwrap();
         let grid = *keys.fx_grids.front().unwrap();
         let (m, mut ops) = sat_modules::fx::insert(&doc, grid, sat_modules::fx::PLUGIN);

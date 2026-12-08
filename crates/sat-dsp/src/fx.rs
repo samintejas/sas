@@ -721,8 +721,10 @@ impl Hall {
     /// A hall for sample rate `sr`.
     pub fn new(sr: f32) -> Hall {
         let ms = |v: f32| (v * 0.001 * sr) as usize;
-        let lines =
-            HALL_LINES.iter().map(|l| vec![0.0; ms(l * HALL_MAX_SIZE) + (HALL_MOD * sr / 48_000.0) as usize + 4]).collect();
+        let lines = HALL_LINES
+            .iter()
+            .map(|l| vec![0.0; ms(l * HALL_MAX_SIZE) + (HALL_MOD * sr / 48_000.0) as usize + 4])
+            .collect();
         let diff_len: usize = HALL_DIFFUSE.iter().map(|d| ms(*d * 1.13) + 2).sum();
         Hall {
             lines,

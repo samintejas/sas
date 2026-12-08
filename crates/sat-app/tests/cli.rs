@@ -18,8 +18,8 @@ fn exports_the_demo_loop_to_a_wav_file() {
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
     let s = sat_disk::decode(&out).unwrap();
     assert_eq!(s.rate, 8000.0);
-    // the demo loop is eight bars at 124 bpm
-    let want = 8.0 * 4.0 * 60.0 / 124.0 * 8000.0;
+    // the demo loops its eight-bar drop
+    let want = 8.0 * 4.0 * 60.0 / sat_ui::demo::BPM as f64 * 8000.0;
     assert!((s.frames() as f64 - want).abs() <= 1.0, "{} frames, want {want}", s.frames());
     assert!(s.l.iter().any(|v| v.abs() > 0.01), "the export is silent");
     std::fs::remove_dir_all(&dir).ok();
@@ -32,11 +32,11 @@ fn rejects_unknown_options() {
     assert!(String::from_utf8_lossy(&run.stderr).contains("unknown option --nope"));
 }
 
-/// Saves the demo as a bundle in `dir`, with the crash-test plugin on the
+/// Saves the test fixture as a bundle in `dir`, with the crash-test plugin on the
 /// keys track at `gain_db` if given.
 fn demo_bundle(dir: &std::path::Path, gain_db: Option<f32>) -> std::path::PathBuf {
     use sat_doc::{Op, ParamTarget, apply};
-    let mut d = sat_ui::demo::demo();
+    let mut d = sat_ui::fixture::fixture();
     if let Some(db) = gain_db {
         let keys = d.doc.tracks.values().find(|t| t.name == "keys").unwrap();
         let grid = *keys.fx_grids.front().unwrap();

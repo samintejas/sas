@@ -108,8 +108,8 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
     match kind {
         FX_IN => &IN_PORTS,
         FX_OUT => &OUT_PORTS,
-        EQ | DELAY | REVERB | HALL | FILTER_DELAY | DRIVE | LIMITER | FX_FILTER | CHORUS | FLANGER | PHASER | TREMOLO | CRUSH | UTILITY
-        | PLUGIN => &THROUGH,
+        EQ | DELAY | REVERB | HALL | FILTER_DELAY | DRIVE | LIMITER | FX_FILTER | CHORUS | FLANGER | PHASER
+        | TREMOLO | CRUSH | UTILITY | PLUGIN => &THROUGH,
         COMP | GATE => &COMP_PORTS,
         RING_MOD => &RING_PORTS,
         SPLIT => &SPLIT_PORTS,
