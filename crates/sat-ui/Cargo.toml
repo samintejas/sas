@@ -25,3 +25,4 @@ workspace = true
 
 [dev-dependencies]
 sat-compile.workspace = true
+assert_no_alloc.workspace = true

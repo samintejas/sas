@@ -2539,6 +2539,7 @@ dependencies = [
  "sat-plug",
  "sat-theme",
  "sat-ui",
+ "thread-priority",
  "vello",
  "winit",
 ]
@@ -2645,6 +2646,7 @@ dependencies = [
 name = "sat-ui"
 version = "0.1.0"
 dependencies = [
+ "assert_no_alloc",
  "im",
  "parley",
  "png",
@@ -2965,6 +2967,20 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "thread-priority"
+version = "3.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d2e834949be5111506bb252643498af1514f600d9e1dceedaa42afae155b67f"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "libc",
+ "log",
+ "rustversion",
+ "windows",
 ]
 
 [[package]]

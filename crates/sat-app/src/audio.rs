@@ -1,8 +1,16 @@
 //! Audio output: runs the engine inside the device callback, with the
 //! input (once one is handed over) for monitoring.
+//!
+//! The callback asks for a fixed buffer (the "audio buffer" setting)
+//! rather than the device's default: through PipeWire's ALSA plugin the
+//! default is a small period with only two periods of buffer, shorter
+//! than PipeWire's own cycle, which underruns all the time. It also tries
+//! to run at real-time priority, and counts dropouts and its own load
+//! instead of printing from the audio thread.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use sat_engine::Engine;
@@ -12,6 +20,79 @@ use crate::cushion::Cushion;
 /// Largest callback the input cushion reads in one go; bigger callbacks
 /// play without input.
 const MAX_CALLBACK: usize = 8192;
+
+/// The buffer used until one is chosen: past PipeWire's usual 1024-frame
+/// cycle at 48 kHz once doubled, so it holds even with other apps playing.
+pub const DEFAULT_BUFFER: Option<u32> = Some(1024);
+
+/// What the callback reports to the rest of the app, through atomics.
+#[derive(Debug, Default)]
+pub struct Health {
+    /// Dropouts (underruns or overruns) since the stream started.
+    xruns: AtomicU32,
+    /// The last callback's time as a share of its budget, in thousandths.
+    load: AtomicU32,
+    /// The highest load since it was last read, in thousandths.
+    peak: AtomicU32,
+    /// The callback runs at real-time priority.
+    realtime: AtomicBool,
+}
+
+impl Health {
+    /// Dropouts so far.
+    pub fn xruns(&self) -> u32 {
+        self.xruns.load(Ordering::Relaxed)
+    }
+
+    /// The highest callback load since the last call (1.0 = the whole
+    /// budget), and resets it.
+    pub fn take_peak(&self) -> f32 {
+        self.peak.swap(0, Ordering::Relaxed) as f32 / 1000.0
+    }
+
+    /// The last callback's load (1.0 = the whole budget).
+    pub fn load(&self) -> f32 {
+        self.load.load(Ordering::Relaxed) as f32 / 1000.0
+    }
+
+    /// Whether the callback got real-time priority.
+    pub fn realtime(&self) -> bool {
+        self.realtime.load(Ordering::Relaxed)
+    }
+
+    fn note_load(&self, secs: f64, budget: f64) {
+        let k = (secs / budget.max(1e-9) * 1000.0).min(u32::MAX as f64) as u32;
+        self.load.store(k, Ordering::Relaxed);
+        self.peak.fetch_max(k, Ordering::Relaxed);
+    }
+}
+
+/// Asks the OS to run the calling (audio) thread ahead of the UI. On Linux
+/// that is SCHED_FIFO, which needs an rtprio limit (the `audio` or
+/// `pipewire` group on most distributions); without it the thread keeps
+/// its normal priority. Elsewhere the audio API already does this.
+fn promote() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use thread_priority::{
+            RealtimeThreadSchedulePolicy, ThreadPriority, ThreadSchedulePolicy, set_thread_priority_and_policy,
+            thread_native_id,
+        };
+        // below PipeWire's own data thread (88), above everything else
+        let prio = ThreadPriority::from_posix(thread_priority::ScheduleParams { sched_priority: 70 });
+        let fifo = ThreadSchedulePolicy::Realtime(RealtimeThreadSchedulePolicy::Fifo);
+        if set_thread_priority_and_policy(thread_native_id(), prio, fifo).is_ok() {
+            return true;
+        }
+        // the next best: the most favourable normal priority allowed
+        let _ = thread_priority::set_current_thread_priority(ThreadPriority::Max);
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
 
 /// A running output stream. Dropping it stops audio.
 pub struct Output {
@@ -24,6 +105,10 @@ pub struct Output {
     monitor: rtrb::Producer<rtrb::Consumer<f32>>,
     /// Output latency the device reports, in microseconds.
     latency_us: Arc<AtomicU32>,
+    /// Frames per callback the device settled on (0 when it does not say).
+    pub buffer: u32,
+    /// Dropouts, load and priority.
+    pub health: Arc<Health>,
 }
 
 impl Output {
@@ -44,16 +129,61 @@ pub fn device_rate() -> Option<f64> {
     Some(dev.default_output_config().ok()?.sample_rate() as f64)
 }
 
-/// Opens the default output device and runs `engine` in its callback.
+/// The buffer to ask for: `want` frames, kept inside what the device
+/// supports, or the device's default.
+fn buffer_size(want: Option<u32>, supported: &cpal::SupportedBufferSize) -> cpal::BufferSize {
+    match (want, supported) {
+        (None, _) => cpal::BufferSize::Default,
+        (Some(n), cpal::SupportedBufferSize::Range { min, max }) if min <= max => {
+            cpal::BufferSize::Fixed(n.clamp(*min, *max))
+        }
+        (Some(n), _) => cpal::BufferSize::Fixed(n),
+    }
+}
+
+/// Opens the default output device with a callback of about `buffer`
+/// frames (`None`: the device's default) and runs `engine` in it.
 /// `max_block` must not exceed what the engine's schedule was built for.
-pub fn start(mut engine: Engine, max_block: usize) -> Result<Output, String> {
+/// If the device refuses the buffer, its default is used.
+pub fn start(engine: Engine, max_block: usize, buffer: Option<u32>) -> Result<Output, String> {
     let host = cpal::default_host();
     let dev = host.default_output_device().ok_or("no output device")?;
     let supported = dev.default_output_config().map_err(|e| e.to_string())?;
-    let channels = supported.channels() as usize;
-    let sample_rate = supported.sample_rate() as f64;
-    let config: cpal::StreamConfig = supported.config();
+    if supported.sample_format() != cpal::SampleFormat::F32 {
+        return Err(format!("unsupported output format {:?}", supported.sample_format()));
+    }
+    let mut config: cpal::StreamConfig = supported.config();
+    config.buffer_size = buffer_size(buffer, supported.buffer_size());
+    // the engine comes back on failure, so the default can be tried with it
+    let slot = Arc::new(std::sync::Mutex::new(Some(engine)));
+    match open(&dev, config, max_block, &slot) {
+        Ok(out) => Ok(out),
+        Err(e) if config.buffer_size != cpal::BufferSize::Default => {
+            eprintln!("audio: buffer {:?} refused ({e}); using the device default", config.buffer_size);
+            config.buffer_size = cpal::BufferSize::Default;
+            open(&dev, config, max_block, &slot)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn open(
+    dev: &cpal::Device,
+    config: cpal::StreamConfig,
+    max_block: usize,
+    slot: &Arc<std::sync::Mutex<Option<Engine>>>,
+) -> Result<Output, String> {
+    let channels = config.channels as usize;
+    let sample_rate = config.sample_rate as f64;
     let name = dev.description().map(|d| d.to_string()).unwrap_or_else(|_| "output".into());
+    let health = Arc::new(Health::default());
+    let (h_cb, h_err) = (health.clone(), health.clone());
+    // the callback takes the engine on its first run (an uncontended
+    // try_lock, once); until then, and if the stream never starts, the
+    // engine stays in the slot
+    let slot_cb = slot.clone();
+    let mut engine: Option<Engine> = None;
+    let mut promoted = false;
     // scratch buffers, allocated here so the callback never allocates
     let mut left = vec![0.0f32; max_block];
     let mut right = vec![0.0f32; max_block];
@@ -66,6 +196,20 @@ pub fn start(mut engine: Engine, max_block: usize) -> Result<Output, String> {
         .build_output_stream(
             config,
             move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                let t0 = Instant::now();
+                if !promoted {
+                    promoted = true;
+                    h_cb.realtime.store(promote(), Ordering::Relaxed);
+                }
+                if engine.is_none()
+                    && let Ok(mut g) = slot_cb.try_lock()
+                {
+                    engine = g.take();
+                }
+                let Some(engine) = engine.as_mut() else {
+                    data.fill(0.0);
+                    return;
+                };
                 if input.is_none()
                     && let Ok(i) = monitor_rx.pop()
                 {
@@ -98,11 +242,50 @@ pub fn start(mut engine: Engine, max_block: usize) -> Result<Output, String> {
                     }
                     done += n;
                 }
+                h_cb.note_load(t0.elapsed().as_secs_f64(), frames as f64 / sample_rate);
             },
-            |e| eprintln!("audio error: {e}"),
+            // this runs on the audio thread too: count, never print
+            move |e| match e.kind() {
+                cpal::ErrorKind::Xrun => {
+                    h_err.xruns.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => eprintln!("audio error: {e}"),
+            },
             None,
         )
         .map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;
-    Ok(Output { _stream: stream, sample_rate, name, monitor, latency_us })
+    let buffer = stream.buffer_size().unwrap_or(0);
+    Ok(Output { _stream: stream, sample_rate, name, monitor, latency_us, buffer, health })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_buffer_stays_inside_what_the_device_takes() {
+        let range = cpal::SupportedBufferSize::Range { min: 64, max: 4096 };
+        assert_eq!(buffer_size(Some(1024), &range), cpal::BufferSize::Fixed(1024));
+        assert_eq!(buffer_size(Some(8192), &range), cpal::BufferSize::Fixed(4096));
+        assert_eq!(buffer_size(Some(16), &range), cpal::BufferSize::Fixed(64));
+        assert_eq!(buffer_size(None, &range), cpal::BufferSize::Default);
+        assert_eq!(buffer_size(Some(512), &cpal::SupportedBufferSize::Unknown), cpal::BufferSize::Fixed(512));
+    }
+
+    /// Plays a silent schedule on the default output for a moment
+    /// (`cargo test -p sat-app -- --ignored`, needs an output device).
+    #[test]
+    #[ignore]
+    fn opens_the_default_output() {
+        use sat_engine::{InputChannel, Monitor, MonitorMode, NodeId, NodeKind, ScheduleBuilder};
+        let mut b = ScheduleBuilder::new(device_rate().unwrap_or(48_000.0), 1024);
+        let m = NodeId(1);
+        b.node(m, NodeKind::Monitor(Box::new(Monitor::new(MonitorMode::Off, InputChannel::Left))), vec![]);
+        let (e, h) = sat_engine::engine(b.build(m).unwrap(), 8);
+        let out = start(e, 1024, Some(1024)).expect("output");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        eprintln!("buffer {} xruns {} realtime {}", out.buffer, out.health.xruns(), out.health.realtime());
+        assert!(h.telemetry().blocks() > 0, "the callback ran");
+    }
 }

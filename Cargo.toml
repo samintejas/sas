@@ -40,6 +40,7 @@ cpal = "0.18"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 dirs = "6"
 hound = "3.5"
+thread-priority = "3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
