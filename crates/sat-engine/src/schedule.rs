@@ -517,7 +517,9 @@ pub struct AutoSpan {
 /// lane plays (placed in the arrangement, or launched when the track's
 /// automation follows the launcher) the parameter follows the lane, held
 /// flat before its first point and after its last; when none plays it
-/// returns to `base`. Set once per block.
+/// returns to the arrangement's lane for it, if there is one (held flat
+/// before its first point and after its last), else to `base`. Set once
+/// per block.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParamAuto {
     /// The track's strip, which knows what the launcher plays.
@@ -532,6 +534,10 @@ pub struct ParamAuto {
     pub clips: Vec<ClipAuto>,
     /// Their placements, sorted by start.
     pub spans: Vec<AutoSpan>,
+    /// The arrangement's automation lane for the parameter, in its units:
+    /// it plays wherever no clip lane does, unless the track's automation
+    /// follows the launcher.
+    pub lane: Option<Automation>,
     /// The value last set, while a lane plays.
     last: Option<f32>,
 }
@@ -546,7 +552,13 @@ impl ParamAuto {
         clips: Vec<ClipAuto>,
         spans: Vec<AutoSpan>,
     ) -> ParamAuto {
-        ParamAuto { strip, node, param, base, clips, spans, last: None }
+        ParamAuto { strip, node, param, base, clips, spans, lane: None, last: None }
+    }
+
+    /// The same, with the arrangement's lane for the parameter.
+    pub fn with_lane(mut self, lane: Option<Automation>) -> ParamAuto {
+        self.lane = lane;
+        self
     }
 
     /// The lane's value at timeline sample `pos`, given what the strip's
@@ -556,17 +568,20 @@ impl ParamAuto {
             let (key, rel) = launched?;
             return self.clips.iter().find(|c| c.key == key)?.auto.value_held(rel);
         }
-        let s = self.spans.iter().find(|s| s.start <= pos && pos < s.end)?;
-        let c = self.clips.get(s.clip)?;
-        let rel = pos - s.start + s.offset;
-        let rel = if c.looped {
-            rel.rem_euclid(c.len)
-        } else if rel >= c.len {
-            return None;
-        } else {
-            rel
+        let clip = || {
+            let s = self.spans.iter().find(|s| s.start <= pos && pos < s.end)?;
+            let c = self.clips.get(s.clip)?;
+            let rel = pos - s.start + s.offset;
+            let rel = if c.looped {
+                rel.rem_euclid(c.len)
+            } else if rel >= c.len {
+                return None;
+            } else {
+                rel
+            };
+            c.auto.value_held(rel)
         };
-        c.auto.value_held(rel)
+        clip().or_else(|| self.lane.as_ref()?.value_held(pos))
     }
 }
 
@@ -962,6 +977,12 @@ mod tests {
         // the launcher: the launched clip, wherever the arrangement is
         assert_eq!(a.value(50, Some((7, 15)), true), Some(2.0));
         assert_eq!(a.value(115, Some((8, 15)), true), None, "another clip has no lane");
+        assert_eq!(a.value(115, None, true), None);
+        // an arrangement lane fills in where no clip plays, but not for the launcher
+        let lane = Automation::new(vec![crate::AutoPoint { at: 0, value: 9.0, curve: crate::AutoCurve::Linear }]);
+        let a = a.with_lane(Some(lane));
+        assert_eq!(a.value(50, None, false), Some(9.0));
+        assert_eq!(a.value(115, None, false), Some(2.0), "the clip's lane wins");
         assert_eq!(a.value(115, None, true), None);
     }
 }

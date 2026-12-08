@@ -56,6 +56,10 @@ pub struct ArrangeState {
     pub hidden_lanes: BTreeSet<TrackId>,
     /// The breakpoint being dragged, shown with its value.
     pub active_point: Option<(LaneId, usize)>,
+    /// Selected breakpoints: a lane and point indices.
+    pub auto_sel: Option<(LaneId, Vec<usize>)>,
+    /// The box being dragged to select breakpoints.
+    pub auto_box: Option<Rect>,
     /// Vertical zoom: height of a track's clip row, in px.
     pub track_h: f64,
     /// The clip launcher shows beside the timeline (session slots per track row).
@@ -141,6 +145,8 @@ impl Default for ArrangeState {
             snap: Some(Ticks(PPQ * 4)),
             hidden_lanes: BTreeSet::new(),
             active_point: None,
+            auto_sel: None,
+            auto_box: None,
             track_h: TRACK_H,
             launcher: true,
         }
@@ -437,7 +443,7 @@ fn row_height(kind: RowKind) -> f64 {
         RowKind::Track => TRACK_H,
         RowKind::Group => 42.0,
         RowKind::Return | RowKind::Master => 30.0,
-        RowKind::Lane(_) => 30.0,
+        RowKind::Lane(_) => 48.0,
     }
 }
 
@@ -513,8 +519,8 @@ impl ArrangeLayout {
             rows.push(Row { track: t, kind, y, h, depth: depth(t), clip_h });
             y += h;
             if matches!(kind, RowKind::Track | RowKind::Group) && !st.hidden_lanes.contains(&t) {
-                for target in crate::automation::lane_targets(t) {
-                    if let Some(l) = crate::automation::lane_of(doc, &target) {
+                for l in crate::automation::track_lanes(doc, t) {
+                    {
                         let k = RowKind::Lane(l.id);
                         rows.push(Row {
                             track: t,
@@ -1203,11 +1209,14 @@ fn draw_row(
                     "level"
                 }
                 _ => {
-                    let name = target.as_ref().map_or("", crate::automation::target_name);
-                    p.text(hr.x0 + indent + 10.0, cy, name, &TextStyle::mono(11.0, c.text_secondary), Align::Left);
+                    let name = target.as_ref().map_or_else(String::new, |x| crate::automation::lane_name(doc, x));
+                    let x0 = hr.x0 + indent + 10.0;
+                    let w = hc.lane_add.map_or(hr.x1, |r| r.x0) - 6.0 - x0;
+                    p.text_fit(x0, cy, &name, &TextStyle::mono(11.0, c.text_secondary), w);
                     // + only while the track has a lane left to add
-                    let more = crate::automation::lane_targets(row.track)
+                    let more = crate::automation::track_targets(doc, row.track)
                         .iter()
+                        .filter_map(|(x, _)| x.as_ref())
                         .any(|x| crate::automation::lane_of(doc, x).is_none());
                     let add = hc.lane_add.filter(|_| more);
                     for (r, ic) in [(add, Icon::Plus), (hc.lane_remove, Icon::Close)] {
@@ -1362,7 +1371,7 @@ fn draw_auto_button(
     t: &Track,
 ) {
     let Some(r) = hc.auto else { return };
-    let has = crate::automation::lane_targets(t.id).iter().any(|x| crate::automation::lane_of(doc, x).is_some());
+    let has = crate::automation::has_lanes(doc, t.id);
     let on = has && !st.hidden_lanes.contains(&t.id);
     small_button(p, th, r, "", on.then_some(th.c.accent_primary));
     icons::draw(p, Icon::Pulse, r.inset(-5.0), if on { th.c.accent_primary } else { th.c.text_primary });
@@ -1404,11 +1413,17 @@ fn draw_automation(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &Arrange
         }
     }
     p.polyline(&line, 1.25, c.text_strong);
+    if let Some(b) = st.auto_box.filter(|b| b.overlaps(r)) {
+        let b = b.intersect(r);
+        p.rect(b, c.accent_primary.alpha(0.12));
+        p.rrect_stroke(b, 0.0, 1.0, c.accent_primary_border);
+    }
     for (i, q) in a.points.iter().enumerate() {
         let active = st.active_point.is_some_and(|(id, k)| Some(id) == a.lane && k == i);
-        let (rad, fill) = if active { (4.0, c.accent_primary) } else { (3.0, c.bg_base) };
+        let picked = st.auto_sel.as_ref().is_some_and(|(id, v)| Some(*id) == a.lane && v.contains(&i));
+        let (rad, fill) = if active || picked { (4.0, c.accent_primary) } else { (3.0, c.bg_base) };
         p.circle(*q, rad, fill);
-        p.circle_stroke(*q, rad, 1.2, if active { c.accent_primary } else { c.text_strong });
+        p.circle_stroke(*q, rad, 1.2, if active || picked { c.accent_primary } else { c.text_strong });
         if active && let Some(b) = points.get(i) {
             let label = fmt_value(&a.target, b.value);
             let y = if q.y - r.y0 > 14.0 { q.y - 10.0 } else { q.y + 10.0 };

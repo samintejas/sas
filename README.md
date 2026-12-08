@@ -236,8 +236,10 @@ the app: the device's rate).
 | Ctrl+T | add a track below the selected one |
 | clip bank (left sidebar): every clip by track, with how often the arrangement and session use it | drag a clip onto its track's lane or a session slot to place it there, double-click to place it at the playhead, + for a new clip, × or Delete to delete an unused (or the selected) clip for good |
 | arrange: double-click an empty lane | a new looping clip there, fed by the track's first source module |
-| arrange: a track header's automation button, a lane's + and × | start a gain lane (or show / hide the track's lanes), add its pan lane, remove the lane |
+| arrange: a track header's automation button, a lane's + and ×, "automate a parameter…" in a header's menu | start a gain lane (or show / hide the track's lanes); pick anything on the track to automate (gain, pan, its macros, or any knob of its instrument and fx modules, each module opening its parameters); remove the lane. A module or macro lane plays wherever no clip's cc lane for it is playing |
 | arrange: click an automation lane, drag a point, double-click a point | add a breakpoint (snapped to sixteenths; Alt places it freely), move it (its value shows while dragging), delete it; a return's or master's row is its gain lane |
+| arrange: shift-click points or shift-drag a box on a lane, then drag or Delete | select several points, move them together (they stay between the points around them), delete them; Esc clears the selection |
+| arrange: alt-drag a segment of a lane, right-click a point or segment | bend the curve (up bows it up); a menu to make the segment linear, hold then jump, bent up or down, delete points, select all points, clear or remove the lane |
 | piano roll: click empty space (draw tool) | draw a note; keep dragging to set its length |
 | piano roll: drag a note, its right edge, the velocity lane | move it (time and pitch), resize it, set velocity; the selection moves together |
 | piano roll: double-click a note, Delete, arrows, Ctrl+A, Esc | delete, delete the selection, nudge by the grid or transpose (Shift: octave), select all, clear |

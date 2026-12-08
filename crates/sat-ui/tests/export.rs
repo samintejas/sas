@@ -120,3 +120,30 @@ fn a_clip_lane_drives_its_parameter_where_the_clip_plays() {
         assert_eq!(p.iter().zip(&l).position(|(a, b)| a != b), None, "callbacks of {cb}");
     }
 }
+
+#[test]
+fn an_arrangement_lane_drives_a_module_parameter_where_no_clip_lane_plays() {
+    use sat_doc::{Breakpoint, Curve, LaneId, Op, ParamTarget};
+    let peak = |x: &[f32]| x.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let bar = (60.0 / 124.0 * 4.0 * SR) as usize;
+    let lane = |db: Option<f32>| {
+        let mut d = demo();
+        let clip = d.doc.clips.values().find(|c| c.name == "bass b").unwrap().clone();
+        let grid = d.doc.tracks[&clip.track].instrument_grid.unwrap();
+        let vo =
+            d.doc.modules.values().find(|m| m.grid == grid && m.kind == sat_modules::instrument::VOICE_OUT).unwrap().id;
+        if let Some(db) = db {
+            let id = LaneId::new();
+            let target = ParamTarget::Module { module: vo, param: "level".into() };
+            let pts = vec![Breakpoint { tick: Ticks::ZERO, value: db, curve: Curve::Linear }];
+            let mut h = sat_doc::History::new(d.doc.clone(), 4);
+            h.apply("lane", vec![Op::AddLane { id, target }, Op::SetLanePoints { id, points: pts.into() }]).unwrap();
+            d.doc = h.doc().clone();
+        }
+        let (l, _) = sat_compile::render_track(&d.doc, d.sounds.sounds(), SR, clip.track).unwrap();
+        peak(&l[4 * bar + bar / 4..6 * bar])
+    };
+    let (plain, quiet) = (lane(None), lane(Some(-60.0)));
+    assert!(plain > 0.05, "the bass plays");
+    assert!(quiet < plain * 0.05, "the arrangement lane holds it at -60 dB: {quiet} vs {plain}");
+}

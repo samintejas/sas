@@ -50,13 +50,25 @@ pub enum Act {
     RemoveMarker,
     LoopSection,
     ColorSection,
+    // automation
+    /// Pick entry `n` of a list the app keeps beside the menu.
+    Pick(u16),
+    AddLane,
+    CurveLinear,
+    CurveHold,
+    CurveUp,
+    CurveDown,
+    DeletePoints,
+    SelectLanePoints,
+    ClearLane,
+    RemoveLane,
 }
 
 /// One row: a label, a shortcut hint, and what it does (`None` greys it out).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
     /// What the row says.
-    pub label: &'static str,
+    pub label: String,
     /// The shortcut, shown on the right.
     pub hint: &'static str,
     /// What it does, if it can now.
@@ -70,21 +82,24 @@ pub enum Row {
     Item(Item),
     /// A divider.
     Line,
+    /// A small caption over the rows that follow.
+    Heading(String),
 }
 
 /// Shorthand for a row.
-pub fn item(label: &'static str, hint: &'static str, act: Act) -> Row {
-    Row::Item(Item { label, hint, act: Some(act) })
+pub fn item(label: impl Into<String>, hint: &'static str, act: Act) -> Row {
+    Row::Item(Item { label: label.into(), hint, act: Some(act) })
 }
 
 /// Shorthand for a greyed-out row.
-pub fn off(label: &'static str, hint: &'static str) -> Row {
-    Row::Item(Item { label, hint, act: None })
+pub fn off(label: impl Into<String>, hint: &'static str) -> Row {
+    Row::Item(Item { label: label.into(), hint, act: None })
 }
 
 /// Height of a row and of a divider.
 const ROW_H: f64 = 24.0;
 const LINE_H: f64 = 9.0;
+const HEADING_H: f64 = 20.0;
 /// Width of a menu.
 const MENU_W: f64 = 232.0;
 
@@ -100,7 +115,12 @@ pub struct ContextMenu {
 impl ContextMenu {
     /// `rows` opened at `at`, kept inside `window`.
     pub fn new(rows: Vec<Row>, at: Point, window: Rect) -> ContextMenu {
-        let h: f64 = rows.iter().map(|r| if matches!(r, Row::Line) { LINE_H } else { ROW_H }).sum::<f64>() + 8.0;
+        let height = |r: &Row| match r {
+            Row::Line => LINE_H,
+            Row::Heading(_) => HEADING_H,
+            Row::Item(_) => ROW_H,
+        };
+        let h: f64 = rows.iter().map(height).sum::<f64>() + 8.0;
         let x0 = at.x.min(window.x1 - MENU_W - 4.0).max(window.x0 + 4.0);
         let y0 = if at.y + h > window.y1 - 4.0 { (at.y - h).max(window.y0 + 4.0) } else { at.y };
         let rect = Rect::new(x0, y0, x0 + MENU_W, y0 + h);
@@ -108,7 +128,7 @@ impl ContextMenu {
         let rows = rows
             .into_iter()
             .map(|r| {
-                let rh = if matches!(r, Row::Line) { LINE_H } else { ROW_H };
+                let rh = height(&r);
                 let b = Rect::new(x0 + 4.0, y, x0 + MENU_W - 4.0, y + rh);
                 y += rh;
                 (r, b)
@@ -121,7 +141,7 @@ impl ContextMenu {
     pub fn hit(&self, pt: Point) -> Option<Act> {
         self.rows.iter().find(|(_, b)| b.contains(pt)).and_then(|(r, _)| match r {
             Row::Item(i) => i.act,
-            Row::Line => None,
+            Row::Line | Row::Heading(_) => None,
         })
     }
 }
@@ -134,13 +154,16 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, m: &ContextMenu, pointer: Point) {
     for (r, b) in &m.rows {
         match r {
             Row::Line => p.hline(b.x0 + 6.0, b.x1 - 6.0, b.center().y, c.border_default),
+            Row::Heading(h) => {
+                p.text(b.x0 + 10.0, b.center().y + 2.0, h, &TextStyle::mono(10.0, c.text_secondary), Align::Left);
+            }
             Row::Item(i) => {
                 let on = i.act.is_some();
                 if on && b.contains(pointer) {
                     p.rrect(*b, 4.0, c.accent_primary_subtle);
                 }
                 let col = if on { c.text_strong } else { c.text_secondary.alpha(0.5) };
-                p.text(b.x0 + 10.0, b.center().y, i.label, &TextStyle::sans(12.0, col), Align::Left);
+                p.text_fit(b.x0 + 10.0, b.center().y, &i.label, &TextStyle::sans(12.0, col), b.width() - 70.0);
                 p.text(b.x1 - 8.0, b.center().y, i.hint, &TextStyle::mono(10.5, c.text_secondary), Align::Right);
             }
         }
