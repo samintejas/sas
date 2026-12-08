@@ -33,8 +33,15 @@ pub struct ArrangeState {
     pub selected_track: Option<TrackId>,
     /// Collapsed groups.
     pub collapsed: BTreeSet<TrackId>,
-    /// The selected placement (moved, trimmed, duplicated or deleted by keys).
-    pub selected_placement: Option<PlacementId>,
+    /// The selected placements (moved, split, copied, duplicated or deleted
+    /// together).
+    pub selection: BTreeSet<PlacementId>,
+    /// The time selection: a range over some tracks, drawn by dragging on
+    /// empty timeline.
+    pub time_sel: Option<TimeSel>,
+    /// While selected clips are dragged up or down: how many clip tracks
+    /// they have moved (drawn there; moved for real on release).
+    pub drag_rows: i32,
     /// The grid clip edits snap to; `None` is off.
     pub snap: Option<Ticks>,
     /// Tracks whose automation lanes are folded away.
@@ -45,6 +52,24 @@ pub struct ArrangeState {
     pub track_h: f64,
     /// The clip launcher shows beside the timeline (session slots per track row).
     pub launcher: bool,
+}
+
+/// A time range over some tracks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeSel {
+    /// Where it starts.
+    pub start: Ticks,
+    /// Where it ends (after `start`).
+    pub end: Ticks,
+    /// The clip tracks it covers.
+    pub tracks: BTreeSet<TrackId>,
+}
+
+impl TimeSel {
+    /// Is it more than a point?
+    pub fn is_range(&self) -> bool {
+        self.end > self.start
+    }
 }
 
 /// Smallest and largest track height (vertical zoom), in px.
@@ -81,7 +106,9 @@ impl Default for ArrangeState {
             selected_clip: None,
             selected_track: None,
             collapsed: BTreeSet::new(),
-            selected_placement: None,
+            selection: BTreeSet::new(),
+            time_sel: None,
+            drag_rows: 0,
             snap: Some(Ticks(PPQ * 4)),
             hidden_lanes: BTreeSet::new(),
             active_point: None,
@@ -269,6 +296,9 @@ pub enum Hit {
     Lane(TrackId, Ticks),
     /// The ruler, at a tick.
     Ruler(Ticks),
+    /// The loop strip at the top of the ruler: a part of the loop brace (or
+    /// empty strip, to draw a new loop), at a tick.
+    LoopStrip(LoopPart, Ticks),
     /// A slot or scene in the clip launcher beside the timeline.
     Session(SessionHit),
     /// Nothing.
@@ -323,6 +353,22 @@ pub struct AutoBox {
     /// Its breakpoints on screen.
     pub points: Vec<Point>,
 }
+
+/// What part of the loop brace a press in the loop strip grabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopPart {
+    /// Its start edge.
+    Start,
+    /// Its end edge.
+    End,
+    /// The brace between them: drag to move the loop.
+    Body,
+    /// Outside it: drag to draw a new loop.
+    New,
+}
+
+/// Height of the loop strip at the top of the ruler.
+pub const LOOP_STRIP_H: f64 = 17.0;
 
 /// How close to a breakpoint a press grabs it, in px.
 pub const POINT_GRAB: f64 = 6.0;
@@ -464,7 +510,12 @@ impl ArrangeLayout {
         let mut takes = Vec::new();
         for p in doc.placements.values() {
             let Some(c) = doc.clips.get(&p.clip) else { continue };
-            let Some(row) = layout.rows.iter().find(|r| r.track == c.track && r.kind == RowKind::Track) else {
+            let track = match st.drag_rows {
+                0 => Some(c.track),
+                n if st.selection.contains(&p.id) => crate::arrange_edit::track_offset(doc, c.track, n),
+                _ => Some(c.track),
+            };
+            let Some(row) = layout.rows.iter().find(|r| Some(r.track) == track && r.kind == RowKind::Track) else {
                 continue;
             };
             let x0 = layout.x_of(p.start);
@@ -472,7 +523,7 @@ impl ArrangeLayout {
             if x1 <= timeline.x0 || x0 >= timeline.x1 {
                 continue;
             }
-            let lanes = take_lanes(doc, c.track);
+            let lanes = take_lanes(doc, row.track);
             let bottom = if lanes > 0 { row.y + row.clip_h - 3.0 } else { row.y + row.h - 4.0 };
             let rect = Rect::new(x0 + 1.0, row.y + 4.0, x1 - 1.0, bottom);
             let fades = c.audio.as_ref().map(|a| {
@@ -523,10 +574,53 @@ impl ArrangeLayout {
                 Some(AutoBox { track: r.track, lane, target, rect, points })
             })
             .collect();
-        clips.sort_by(|a, b| a.rect.x0.total_cmp(&b.rect.x0));
+        // clips being dragged to another track draw over what is there
+        let lifted = |c: &ClipBox| st.drag_rows != 0 && st.selection.contains(&c.placement);
+        clips.sort_by(|a, b| lifted(a).cmp(&lifted(b)).then(a.rect.x0.total_cmp(&b.rect.x0)));
         layout.clips = clips;
         layout.takes = takes;
         layout
+    }
+
+    /// What part of the loop brace is at screen x (the edges grab a few px
+    /// either side; a loop that is off still shows its brace dimmed).
+    pub fn loop_part(&self, doc: &Document, x: f64) -> LoopPart {
+        let lr = doc.loop_range;
+        let (x0, x1) = (self.x_of(lr.start), self.x_of(lr.end));
+        let grab = EDGE_GRAB.min((x1 - x0) / 3.0);
+        if (x - x0).abs() <= grab {
+            LoopPart::Start
+        } else if (x - x1).abs() <= grab {
+            LoopPart::End
+        } else if x > x0 && x < x1 {
+            LoopPart::Body
+        } else {
+            LoopPart::New
+        }
+    }
+
+    /// The clip tracks covered by rows from screen y `a` to `b` (a group's
+    /// row covers its tracks).
+    pub fn tracks_between(&self, doc: &Document, a: f64, b: f64) -> BTreeSet<TrackId> {
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        let mut out = BTreeSet::new();
+        for r in self.rows.iter().filter(|r| r.y + r.h > lo && r.y <= hi) {
+            match r.kind {
+                RowKind::Track => {
+                    out.insert(r.track);
+                }
+                RowKind::Group => {
+                    // a folded group's row stands for its tracks
+                    out.extend(doc.tracks_in_order().into_iter().filter(|t| {
+                        doc.tracks[t].kind == TrackKind::Track
+                            && doc.is_within(*t, r.track)
+                            && !self.rows.iter().any(|x| x.track == *t)
+                    }));
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     /// Screen x of a tick.
@@ -601,6 +695,11 @@ impl ArrangeLayout {
             return Hit::Snap;
         }
         if self.ruler.contains(pt) {
+            if let Some(doc) = doc
+                && pt.y < self.ruler.y0 + LOOP_STRIP_H
+            {
+                return Hit::LoopStrip(self.loop_part(doc, pt.x), self.tick_at(pt.x));
+            }
             return Hit::Ruler(self.tick_at(pt.x));
         }
         for c in self.clips.iter().rev() {
@@ -794,20 +893,29 @@ pub fn draw(
         p.rect(l.ruler, c.bg_surface);
         p.hline(l.ruler.x0, l.ruler.x1, l.ruler.y1 - 1.0, c.border_default);
         let strip = Rect::new(l.ruler.x0, l.ruler.y0 + 3.0, l.ruler.x1, l.ruler.y0 + 15.0);
-        if lr.enabled {
+        {
+            // the brace shows dimmed while the loop is off, so it can still be dragged
             let (x0, x1) = (l.x_of(lr.start), l.x_of(lr.end));
             let band = Rect::new(x0, strip.y0, x1, strip.y1);
-            p.rect(band, Rgba::hex(0x3a3a3a));
-            p.rect(Rect::new(x0, strip.y0, x0 + 2.0, strip.y1 + 3.0), c.text_strong);
-            p.rect(Rect::new(x1 - 2.0, strip.y0, x1, strip.y1 + 3.0), c.text_strong);
-            let bars = (lr.end.0 - lr.start.0) / bar_ticks;
-            p.text(
-                x0 + 8.0,
-                band.center().y,
-                &format!("loop {bars} bars"),
-                &TextStyle::mono(10.0, c.text_max),
-                Align::Left,
-            );
+            let (fill, edge, text) = if lr.enabled {
+                (Rgba::hex(0x3a3a3a), c.text_strong, c.text_max)
+            } else {
+                (Rgba::hex(0x262626), c.text_secondary.alpha(0.6), c.text_secondary)
+            };
+            p.rect(band, fill);
+            p.rect(Rect::new(x0, strip.y0, x0 + 2.0, strip.y1 + 3.0), edge);
+            p.rect(Rect::new(x1 - 2.0, strip.y0, x1, strip.y1 + 3.0), edge);
+            let len = lr.end.0 - lr.start.0;
+            let label = if len % bar_ticks == 0 {
+                format!("loop {} bars", len / bar_ticks)
+            } else {
+                format!("loop {:.2} bars", len as f64 / bar_ticks as f64)
+            };
+            p.text(x0 + 8.0, band.center().y, &label, &TextStyle::mono(10.0, text), Align::Left);
+        }
+        if let Some(ts) = st.time_sel.as_ref().filter(|t| t.is_range()) {
+            let (x0, x1) = (l.x_of(ts.start), l.x_of(ts.end));
+            p.rect(Rect::new(x0, strip.y1 + 3.0, x1, l.ruler.y1 - 1.0), c.accent_primary.alpha(0.18));
         }
         for bar in first_bar..=last_bar {
             let x = l.x_of(Ticks(bar * bar_ticks));
@@ -865,6 +973,7 @@ pub fn draw(
                 draw_take(p, th, doc, l, k, tempo, sounds);
             }
         }
+        draw_time_sel(p, th, st, l);
         // a track playing the session greys out its arrangement clips
         for cb in &l.clips {
             if doc.clips.get(&cb.clip).is_some_and(|cl| session.following.contains(&cl.track)) {
@@ -1305,12 +1414,33 @@ fn draw_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState,
     draw_selection(p, th, st, cb);
 }
 
+/// The time selection over the rows of its tracks: a tinted range, or a
+/// thin insert line when it is a point.
+fn draw_time_sel(p: &mut Painter<'_>, th: &Theme, st: &ArrangeState, l: &ArrangeLayout) {
+    let Some(ts) = &st.time_sel else { return };
+    let (x0, x1) = (l.x_of(ts.start).max(l.timeline.x0), l.x_of(ts.end).min(l.timeline.x1));
+    if x1 < x0 {
+        return;
+    }
+    let col = th.c.accent_primary;
+    for r in l.rows.iter().filter(|r| r.kind == RowKind::Track && ts.tracks.contains(&r.track)) {
+        let band = Rect::new(x0, r.y, x1.max(x0 + 1.0), r.y + r.h);
+        if ts.is_range() {
+            p.rect(band, col.alpha(0.22));
+            p.vline(x0, band.y0, band.y1, col.alpha(0.7));
+            p.vline(x1, band.y0, band.y1, col.alpha(0.7));
+        } else {
+            p.vline(x0, band.y0, band.y1, col);
+        }
+    }
+}
+
 /// Outlines the selected placement, with grips at its trim edges; other
 /// placements of the selected clip (which play the same clip) get a faint outline.
 fn draw_selection(p: &mut Painter<'_>, th: &Theme, st: &ArrangeState, cb: &ClipBox) {
     let c = &th.c;
     let r = cb.rect;
-    if st.selected_placement == Some(cb.placement) {
+    if st.selection.contains(&cb.placement) {
         p.rrect_stroke(r.inset(1.0), 4.0, 2.0, c.accent_primary);
         if r.width() > 24.0 {
             let cy = r.center().y + 4.0;
@@ -1319,8 +1449,8 @@ fn draw_selection(p: &mut Painter<'_>, th: &Theme, st: &ArrangeState, cb: &ClipB
             }
         }
     } else if st.selected_clip == Some(cb.clip) {
-        let w = if st.selected_placement.is_none() { 2.0 } else { 1.0 };
-        let a = if st.selected_placement.is_none() { 1.0 } else { 0.45 };
+        let w = if st.selection.is_empty() { 2.0 } else { 1.0 };
+        let a = if st.selection.is_empty() { 1.0 } else { 0.45 };
         p.rrect_stroke(r.inset(1.0), 4.0, w, c.accent_primary.alpha(a));
     }
 }

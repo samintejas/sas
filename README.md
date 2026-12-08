@@ -72,7 +72,7 @@ recording. Recording adds a recorder module to the track's source grid
 (its `input` picks both input channels or one) and wires new clips to it;
 takes are shifted by the input and output latency the device reports, so
 they line up with what was heard. Phase 5 is done. Phase 6 (generative +
-export) has started with export: Ctrl+E (or `sat --export`) renders the song
+export) has started with export: Ctrl+R (or `sat --export`) renders the song
 offline to a WAV file, running on past the last clip until reverb and delay
 tails fall silent, and Ctrl+Shift+E renders the loop range. The render runs
 the engine exactly as playback does, so it matches what was heard sample for
@@ -216,14 +216,19 @@ the app: the device's rate).
 | `m` / `s` buttons, or the keys | mute / solo (the keys act on the selected track); the round button arms recording |
 | Ctrl+Z, Ctrl+Shift+Z | undo, redo |
 | Ctrl+O, Ctrl+S, Ctrl+Shift+S, Ctrl+N, Ctrl+Q | open, save, save as, new, quit (Cmd on macOS) |
-| Ctrl+E, Ctrl+Shift+E | export the song (with its tail) or the loop range to WAV |
+| Ctrl+R, Ctrl+Shift+R | export the song (with its tail) or the loop range to WAV |
 | Ctrl+F | freeze the selected track (render its sources and fx to audio), or unfreeze it |
 | drop a `.sat` folder on the window | open it |
 | drop a `.wav` on the window | load it into the shown instrument grid's (or the selected track's) sampler, adding a sampler if there is none |
 | click a clip, the ruler, a group's chevron | edit it in the piano roll, move the playhead, fold the group |
-| arrange: drag a clip, drag its left or right edge | move it along its track, trim or extend it (a looping clip repeats, a one-shot stops at its ends); both snap to the toolbar's snap (1 bar, 1 beat, 1/16, off), Alt trims off the grid |
-| arrange: Alt-drag a clip, Ctrl+D | drag a copy (the original stays), put a copy right after it; a copy is a clip of its own playing the same notes or audio |
-| arrange: Delete, Left / Right, Ctrl+L, Esc | take the selected clip out of the arrangement (it stays in the clip bank), nudge it by the snap, loop over it, deselect |
+| arrange: click, Shift- or Ctrl-click a clip | select it, add it to the selection or take it out |
+| arrange: drag a clip, drag its left or right edge | move the selection along the timeline and up or down to other tracks (a notes clip moved to another track takes its notes into that track's piano roll or drum sequencer; an audio clip takes its takes and comp), trim or extend it (a looping clip repeats, a one-shot stops at its ends); both snap to the toolbar's snap (1 bar, 1 beat, 1/16, off), Alt trims off the grid. A clip dropped over others trims or replaces what is under it |
+| arrange: drag on empty timeline, click empty timeline | draw a time selection over the tracks you drag across (the clips in it are selected; Shift adds), set the insert point (and the playhead, when stopped) |
+| arrange: drag the loop brace at the top of the ruler | move an edge, move the whole loop, or drag outside it to draw a new loop; click the brace to turn the loop on or off |
+| arrange: Alt-drag a clip, Ctrl+D | drag copies (the originals stay), duplicate the selection (or the time selection) right after itself; a copy is a clip of its own playing the same notes or audio |
+| arrange: Ctrl+E | split the selected clips at the insert point or playhead, or the clips in the time selection at its edges; the halves are separate clips |
+| arrange: Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+A | copy or cut the selection (or what plays in the time selection), paste at the insert point or playhead onto the selected track (several tracks keep their layout), select every clip |
+| arrange: Delete, Left / Right, Up / Down, Ctrl+L, Esc | take the selection out of the arrangement (clips stay in the clip bank) or clear the time selection, nudge by the snap, move to the track above or below, loop over the selection, deselect |
 | clip bank (left sidebar): every clip by track, with how often the arrangement and session use it | drag a clip onto its track's lane or a session slot to place it there, double-click to place it at the playhead, + for a new clip, × or Delete to delete an unused (or the selected) clip for good |
 | arrange: double-click an empty lane | a new looping clip there, fed by the track's first source module |
 | arrange: a track header's automation button, a lane's + and × | start a gain lane (or show / hide the track's lanes), add its pan lane, remove the lane |

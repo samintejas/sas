@@ -57,7 +57,7 @@ use sat_doc::{
 use sat_engine::{Command, EngineHandle};
 use sat_modules::{Editor, PortKind, drum};
 use sat_ui::area::{EditorType, MenuLayout, Slot};
-use sat_ui::arrange::{ArrangeLayout, ArrangeState, Hit, RowKind, TransportView};
+use sat_ui::arrange::{ArrangeLayout, ArrangeState, Hit, LoopPart, RowKind, TimeSel, TransportView};
 use sat_ui::arrange_edit::{self, Span};
 use sat_ui::automation;
 use sat_ui::bank::{BankHit, BankLayout, BankView};
@@ -315,11 +315,32 @@ enum Drop {
 /// placement had when the drag began, so every move recomputes from it.
 #[derive(Debug, Clone)]
 enum ClipDrag {
-    /// Moving it along its track; `copy` (alt at the press) moves a copy
-    /// instead, made once the pointer has moved.
-    Move { placement: PlacementId, from: Span, x: f64, copy: bool },
+    /// Moving the selection, grabbed by `anchor` at `press`: along the
+    /// timeline live, and to other tracks on release. `copy` (alt at the
+    /// press) moves copies instead, made once the pointer has moved.
+    Move { anchor: PlacementId, items: Vec<(PlacementId, Span)>, press: Point, copy: bool, add: bool },
     /// Dragging its left or right edge.
     Trim { placement: PlacementId, from: Span, x: f64, right: bool },
+}
+
+/// A drag on empty timeline drawing a time selection from `anchor` (a
+/// snapped tick) at screen y `y`.
+#[derive(Debug, Clone, Copy)]
+struct SelDrag {
+    anchor: Ticks,
+    y: f64,
+    press: Point,
+    add: bool,
+}
+
+/// A drag in the ruler's loop strip: the part grabbed, the loop as it was,
+/// and the snapped tick of the press.
+#[derive(Debug, Clone, Copy)]
+struct LoopDrag {
+    part: LoopPart,
+    from: sat_doc::LoopRange,
+    at: Ticks,
+    press: Point,
 }
 
 /// The comp with `take` over the segment of `a` holding clip time `at`.
@@ -467,6 +488,12 @@ struct App {
     audio_drag: Option<AudioDrag>,
     audio_layout: Option<sat_ui::audio_edit::AudioEditLayout>,
     clip_drag: Option<ClipDrag>,
+    /// A time selection being drawn in the arrangement.
+    sel_drag: Option<SelDrag>,
+    /// The loop brace being dragged.
+    loop_drag: Option<LoopDrag>,
+    /// Placements copied or cut in the arrangement.
+    clipboard: arrange_edit::Clipboard,
     /// A breakpoint being dragged: its lane, index, and the lane's points when the drag began.
     auto_drag: Option<(LaneId, usize, Vec<Breakpoint>)>,
     /// The last press was in the bottom panel (keys go to its editor), else
@@ -549,6 +576,10 @@ impl App {
         self.grid_drag = None;
         self.audio_drag = None;
         self.clip_drag = None;
+        self.sel_drag = None;
+        self.loop_drag = None;
+        self.arrange.selection.clear();
+        self.arrange.time_sel = None;
         self.auto_drag = None;
         self.playback.recompile(&doc);
         self.history = History::new(doc, 500);
@@ -1099,7 +1130,28 @@ impl App {
         if self.audio_drag.take().is_some() {
             self.history.end_gesture();
         }
-        if self.clip_drag.take().is_some() {
+        if let Some(d) = self.clip_drag.take() {
+            self.end_clip_drag(d);
+            self.history.end_gesture();
+        }
+        if let Some(d) = self.sel_drag.take()
+            && (self.cursor - d.press).hypot() < 3.0
+            && !d.add
+        {
+            // a click on empty timeline: the insert point (and the playhead, when stopped)
+            if let Some(ts) = &mut self.arrange.time_sel {
+                ts.end = ts.start;
+            }
+            if !self.playback.playing {
+                self.playback.locate(d.anchor);
+            }
+        }
+        if let Some(d) = self.loop_drag.take() {
+            if d.part == LoopPart::Body && (self.cursor - d.press).hypot() < 3.0 {
+                let mut range = d.from;
+                range.enabled = !range.enabled;
+                self.edit("loop", vec![Op::SetLoop { range }]);
+            }
             self.history.end_gesture();
         }
         if self.auto_drag.take().is_some() {
@@ -1775,14 +1827,28 @@ impl App {
         match layout.hit_with(Some(self.history.doc()), pt) {
             Hit::Session(h) => self.session_hit(h),
             Hit::Clip { placement, clip } => {
+                let add = self.mods.shift_key() || self.mods.control_key() || self.mods.super_key();
+                self.arrange.time_sel = None;
+                if add && self.arrange.selection.remove(&placement) {
+                    return;
+                }
+                if !add && !self.arrange.selection.contains(&placement) {
+                    self.arrange.selection.clear();
+                }
+                self.arrange.selection.insert(placement);
                 self.select_clip(clip);
-                self.arrange.selected_placement = Some(placement);
-                self.begin_clip_drag(placement, None);
+                self.begin_clip_drag(placement, None, add);
             }
             Hit::ClipEdge { placement, clip, right } => {
                 self.select_clip(clip);
-                self.arrange.selected_placement = Some(placement);
-                self.begin_clip_drag(placement, Some(right));
+                self.arrange.time_sel = None;
+                self.arrange.selection = [placement].into();
+                self.begin_clip_drag(placement, Some(right), false);
+            }
+            Hit::LoopStrip(part, at) => {
+                let at = self.snap_tick(at);
+                self.history.begin_gesture("loop");
+                self.loop_drag = Some(LoopDrag { part, from: self.history.doc().loop_range, at, press: pt });
             }
             Hit::AutoToggle(t) => self.toggle_lanes(t),
             Hit::LaneAdd(t) => self.add_lane(t),
@@ -1830,7 +1896,74 @@ impl App {
                 let snapped = Ticks((t.0 / 960) * 960).max(Ticks::ZERO);
                 self.playback.locate(snapped);
             }
-            Hit::Lane(..) | Hit::Nothing => self.arrange.selected_placement = None,
+            Hit::Lane(_, at)
+                if layout.row_at(pt.y).is_some_and(|r| matches!(r.kind, RowKind::Track | RowKind::Group)) =>
+            {
+                let add = self.mods.shift_key();
+                let anchor = self.snap_tick(at);
+                let tracks = layout.tracks_between(self.history.doc(), pt.y, pt.y);
+                if let Some(r) = layout.row_at(pt.y).filter(|r| r.kind == RowKind::Track) {
+                    self.arrange.selected_track = Some(r.track);
+                }
+                if !add {
+                    self.arrange.selection.clear();
+                }
+                self.arrange.time_sel = Some(TimeSel { start: anchor, end: anchor, tracks });
+                self.sel_drag = Some(SelDrag { anchor, y: pt.y, press: pt, add });
+            }
+            Hit::Lane(..) | Hit::Nothing => {
+                self.arrange.selection.clear();
+                self.arrange.time_sel = None;
+            }
+        }
+    }
+
+    /// `t` on the arrange snap (a sixteenth when snap is off, none with Alt).
+    fn snap_tick(&self, t: Ticks) -> Ticks {
+        let snap = if self.mods.alt_key() { None } else { Some(self.arrange.snap.unwrap_or(Ticks::sixteenths(1))) };
+        arrange_edit::snap_round(t, snap).max(Ticks::ZERO)
+    }
+
+    /// Draws the time selection to the pointer, selecting the clips in it.
+    fn sel_drag_to(&mut self) {
+        let Some(d) = self.sel_drag else { return };
+        let Some(l) = self.layout.as_ref() else { return };
+        let doc = self.history.doc();
+        let t = self.snap_tick(l.tick_at(self.cursor.x));
+        let (start, end) = if t < d.anchor { (t, d.anchor) } else { (d.anchor, t) };
+        let tracks = l.tracks_between(doc, d.y, self.cursor.y.clamp(l.timeline.y0, l.timeline.y1 - 1.0));
+        let inside: Vec<PlacementId> =
+            arrange_edit::placements_in(doc, &tracks, start, end).into_iter().map(|p| p.id).collect();
+        if !d.add {
+            self.arrange.selection.clear();
+        }
+        self.arrange.selection.extend(inside);
+        self.arrange.time_sel = Some(TimeSel { start, end, tracks });
+    }
+
+    /// Drags the loop brace: an edge, the whole brace, or a new loop.
+    fn loop_drag_to(&mut self) {
+        let Some(d) = self.loop_drag else { return };
+        let Some(l) = self.layout.as_ref() else { return };
+        let t = self.snap_tick(l.tick_at(self.cursor.x));
+        let min = Ticks(self.arrange.snap.unwrap_or(Ticks::sixteenths(1)).0.max(1));
+        let from = d.from;
+        let range = match d.part {
+            LoopPart::Start => sat_doc::LoopRange { start: t.min(from.end - min), ..from },
+            LoopPart::End => sat_doc::LoopRange { end: t.max(from.start + min), ..from },
+            LoopPart::Body => {
+                let delta = Ticks((t - d.at).0.max(-from.start.0));
+                sat_doc::LoopRange { start: from.start + delta, end: from.end + delta, ..from }
+            }
+            LoopPart::New => {
+                if t == d.at {
+                    return;
+                }
+                sat_doc::LoopRange { start: t.min(d.at), end: t.max(d.at), enabled: true }
+            }
+        };
+        if range != self.history.doc().loop_range {
+            self.edit("loop", vec![Op::SetLoop { range }]);
         }
     }
 
@@ -1913,10 +2046,12 @@ impl App {
         }
     }
 
-    /// Starts moving a placement or, given an edge (`Some(right)`), trimming
-    /// it. Alt-dragging a clip's body drags a copy and leaves the original.
-    fn begin_clip_drag(&mut self, placement: PlacementId, edge: Option<bool>) {
-        let Some(p) = self.history.doc().placements.get(&placement).cloned() else { return };
+    /// Starts moving the selection (grabbed by `placement`) or, given an
+    /// edge (`Some(right)`), trimming `placement`. Alt-dragging a clip's body
+    /// drags copies and leaves the originals.
+    fn begin_clip_drag(&mut self, placement: PlacementId, edge: Option<bool>, add: bool) {
+        let doc = self.history.doc();
+        let Some(p) = doc.placements.get(&placement).cloned() else { return };
         let from = Span::of(&p);
         let x = self.cursor.x;
         if let Some(right) = edge {
@@ -1924,43 +2059,149 @@ impl App {
             self.clip_drag = Some(ClipDrag::Trim { placement, from, x, right });
             return;
         }
+        let items: Vec<(PlacementId, Span)> =
+            self.arrange.selection.iter().filter_map(|id| doc.placements.get(id).map(|q| (*id, Span::of(q)))).collect();
         let copy = self.mods.alt_key();
         self.history.begin_gesture(if copy { "copy clip" } else { "move clip" });
-        self.clip_drag = Some(ClipDrag::Move { placement, from, x, copy });
+        self.clip_drag = Some(ClipDrag::Move { anchor: placement, items, press: self.cursor, copy, add });
     }
 
     fn clip_drag_to(&mut self) {
         let Some(mut d) = self.clip_drag.clone() else { return };
-        if let ClipDrag::Move { placement, from, x, copy: true } = d {
-            if (self.cursor.x - x).abs() < 3.0 {
+        if let ClipDrag::Move { anchor, items, press, copy: true, add } = &d {
+            if (self.cursor - *press).hypot() < 3.0 {
                 return;
             }
+            // the copies are made once, where the originals are, then dragged
             let doc = self.history.doc();
-            let Some(p) = doc.placements.get(&placement) else { return };
-            let Some((clip, pid, ops)) = arrange_edit::copy_ops(doc, p, from) else { return };
-            self.edit("copy clip", ops);
-            self.select_clip(clip);
-            self.arrange.selected_placement = Some(pid);
-            d = ClipDrag::Move { placement: pid, from, x, copy: false };
+            let mut batch = arrange_edit::Batch::new(doc);
+            let mut copies = Vec::new();
+            let mut new_anchor = *anchor;
+            for (id, span) in items {
+                let Some(p) = doc.placements.get(id) else { continue };
+                if let Some((_, pid, ops)) = arrange_edit::copy_ops(batch.doc(), p, *span)
+                    && batch.push(ops)
+                {
+                    if id == anchor {
+                        new_anchor = pid;
+                    }
+                    copies.push((pid, *span));
+                }
+            }
+            self.edit("copy clip", batch.ops);
+            self.arrange.selection = copies.iter().map(|(id, _)| *id).collect();
+            if let Some(c) = self.history.doc().placements.get(&new_anchor).map(|p| p.clip) {
+                self.select_clip(c);
+            }
+            d = ClipDrag::Move { anchor: new_anchor, items: copies, press: *press, copy: false, add: *add };
             self.clip_drag = Some(d.clone());
         }
         let Some(l) = self.layout.as_ref() else { return };
         // alt trims off the grid (alt at the press already chose a copy for moves)
         let snap = if self.mods.alt_key() && matches!(d, ClipDrag::Trim { .. }) { None } else { self.arrange.snap };
         let doc = self.history.doc();
-        let (placement, span) = match d {
-            ClipDrag::Move { placement, from, x, .. } => {
-                let delta = l.tick_at(self.cursor.x).0 - l.tick_at(x).0;
-                (placement, arrange_edit::moved(from, delta, snap))
+        match d {
+            ClipDrag::Move { anchor, items, press, .. } => {
+                let Some(&(_, from)) = items.iter().find(|(id, _)| *id == anchor) else { return };
+                let delta = l.tick_at(self.cursor.x).0 - l.tick_at(press.x).0;
+                // the grabbed clip snaps; the others keep their distance to it
+                let first = items.iter().map(|(_, s)| s.start.0).min().unwrap_or(0);
+                let shift = (arrange_edit::moved(from, delta, snap).start.0 - from.start.0).max(-first);
+                let ops: Vec<Op> = items
+                    .iter()
+                    .filter(|(id, s)| doc.placements.get(id).is_some_and(|p| p.start.0 != s.start.0 + shift))
+                    .map(|(id, s)| Span { start: Ticks(s.start.0 + shift), ..*s }.op(*id))
+                    .collect();
+                if !ops.is_empty() {
+                    self.edit("clip", ops);
+                }
+                self.arrange.drag_rows = self.drag_rows(&items, press);
             }
             ClipDrag::Trim { placement, from, x, right } => {
                 let Some(clip) = doc.placements.get(&placement).and_then(|p| doc.clips.get(&p.clip)) else { return };
                 let delta = l.tick_at(self.cursor.x).0 - l.tick_at(x).0;
-                (placement, arrange_edit::trimmed(from, clip, right, delta, snap))
+                let span = arrange_edit::trimmed(from, clip, right, delta, snap);
+                if doc.placements.get(&placement).is_some_and(|p| Span::of(p) != span) {
+                    self.edit("clip", vec![span.op(placement)]);
+                }
+            }
+        }
+    }
+
+    /// How many clip tracks up or down the pointer has moved the dragged
+    /// clips since `press`, kept so that every clip lands on a track.
+    fn drag_rows(&self, items: &[(PlacementId, Span)], press: Point) -> i32 {
+        let Some(l) = self.layout.as_ref() else { return 0 };
+        let doc = self.history.doc();
+        let order = arrange_edit::clip_tracks(doc);
+        let index = |y: f64| {
+            let r = l.rows.iter().filter(|r| r.kind == RowKind::Track).find(|r| y >= r.y && y < r.y + r.h)?;
+            order.iter().position(|t| *t == r.track)
+        };
+        let (Some(a), Some(b)) = (index(press.y), index(self.cursor.y)) else { return self.arrange.drag_rows };
+        let at: Vec<usize> = items
+            .iter()
+            .filter_map(|(id, _)| doc.placements.get(id).and_then(|p| doc.clips.get(&p.clip)))
+            .filter_map(|c| order.iter().position(|t| *t == c.track))
+            .collect();
+        let (lo, hi) = (at.iter().min().copied().unwrap_or(0) as i32, at.iter().max().copied().unwrap_or(0) as i32);
+        (b as i32 - a as i32).clamp(-lo, order.len() as i32 - 1 - hi)
+    }
+
+    /// Ends a clip drag: clips dragged to other tracks move there (in the
+    /// same undo step), and a click on a clip of a larger selection selects
+    /// just it.
+    fn end_clip_drag(&mut self, d: ClipDrag) {
+        let rows = std::mem::take(&mut self.arrange.drag_rows);
+        let (anchor, items, press, add) = match d {
+            ClipDrag::Move { anchor, items, press, add, .. } => (anchor, items, press, add),
+            ClipDrag::Trim { placement, .. } => {
+                let doc = self.history.doc();
+                let ops = arrange_edit::with_room(doc, Vec::new(), &[placement].into());
+                if !ops.is_empty() {
+                    self.edit("trim clip", ops);
+                }
+                return;
             }
         };
-        if doc.placements.get(&placement).is_some_and(|p| Span::of(p) != span) {
-            self.edit("clip", vec![span.op(placement)]);
+        if rows == 0 {
+            if (self.cursor - press).hypot() < 3.0 {
+                if !add {
+                    self.arrange.selection = [anchor].into();
+                }
+                return;
+            }
+            let placed: std::collections::BTreeSet<PlacementId> = items.iter().map(|(id, _)| *id).collect();
+            let ops = arrange_edit::with_room(self.history.doc(), Vec::new(), &placed);
+            if !ops.is_empty() {
+                self.edit("move clip", ops);
+            }
+            return;
+        }
+        let doc = self.history.doc().clone();
+        let mut batch = arrange_edit::Batch::new(&doc);
+        let mut moved = std::collections::BTreeSet::new();
+        let mut focus = None;
+        for (id, _) in &items {
+            let Some(p) = doc.placements.get(id) else { continue };
+            let Some(target) = doc.clips.get(&p.clip).and_then(|c| arrange_edit::track_offset(&doc, c.track, rows))
+            else {
+                continue;
+            };
+            if let Some((pid, ops)) = arrange_edit::move_ops(batch.doc(), p, target, Span::of(p))
+                && batch.push(ops)
+            {
+                moved.insert(pid);
+                if *id == anchor {
+                    focus = Some(pid);
+                }
+            }
+        }
+        let ops = arrange_edit::with_room(&doc, batch.ops, &moved);
+        self.edit("move clip", ops);
+        self.arrange.selection = moved;
+        if let Some(c) = focus.and_then(|f| self.history.doc().placements.get(&f)).map(|p| p.clip) {
+            self.select_clip(c);
         }
     }
 
@@ -1976,7 +2217,7 @@ impl App {
         ops.push(Op::AddPlacement { id: pid, clip: id, start, offset: Ticks::ZERO, length });
         self.edit("draw clip", ops);
         self.select_clip(id);
-        self.arrange.selected_placement = Some(pid);
+        self.arrange.selection = [pid].into();
         self.panel = PanelView::Clip;
     }
 
@@ -2011,7 +2252,7 @@ impl App {
             BankHit::Card(c) => {
                 self.bank.selected = Some(c);
                 self.select_clip(c);
-                self.arrange.selected_placement = None;
+                self.arrange.selection.clear();
                 if double {
                     // at the playhead, on the clip's own track
                     let at = self.playback.playhead();
@@ -2050,7 +2291,7 @@ impl App {
             vec![Op::AddPlacement { id, clip, start: start.max(Ticks::ZERO), offset: Ticks::ZERO, length }],
         );
         self.select_clip(clip);
-        self.arrange.selected_placement = Some(id);
+        self.arrange.selection = [id].into();
     }
 
     /// Where a clip dragged out of the bank would land under the pointer:
@@ -2097,45 +2338,176 @@ impl App {
         }
     }
 
-    /// Keys for the selected placement while the main view has focus:
-    /// delete, ctrl+d (a copy right after it), left / right (nudge by the
-    /// snap), ctrl+l (loop over it), escape (deselect).
+    /// Arrangement keys while the main view has focus. With a time
+    /// selection they act on the range (over its tracks), else on the
+    /// selected clips: Delete, Ctrl+D duplicate, Ctrl+E split (at the
+    /// range's edges, or at the insert point or playhead), Ctrl+C / X / V,
+    /// Ctrl+A select all, Ctrl+L loop, Left / Right nudge by the snap,
+    /// Up / Down move to the next track, Esc deselect.
     fn arrange_key(&mut self, key: &Key) -> bool {
         if self.panel_focus || self.view != MainView::Arrange || self.clip_drag.is_some() {
             return false;
         }
-        let doc = self.history.doc();
-        let Some(p) = self.arrange.selected_placement.and_then(|p| doc.placements.get(&p)).cloned() else {
-            return false;
-        };
+        let doc = self.history.doc().clone();
         let ctrl = self.mods.control_key() || self.mods.super_key();
-        let from = Span::of(&p);
+        let alt = self.mods.alt_key();
+        let sel: Vec<sat_doc::Placement> =
+            self.arrange.selection.iter().filter_map(|id| doc.placements.get(id)).copied().collect();
+        let point = self.arrange.time_sel.clone();
+        let range = point.clone().filter(|t| t.is_range());
         let step = self.arrange.snap.unwrap_or(Ticks::sixteenths(1)).0;
+        let ch = |c: &str| matches!(key, Key::Character(k) if ctrl && k.eq_ignore_ascii_case(c));
+        if ch("a") {
+            self.arrange.selection = doc.placements.keys().copied().collect();
+            self.arrange.time_sel = None;
+            return true;
+        }
+        if ch("v") {
+            if self.clipboard.items.is_empty() {
+                return true;
+            }
+            let at = point.as_ref().map_or(self.playback.playhead(), |t| t.start);
+            let onto =
+                self.arrange.selected_track.filter(|t| doc.tracks.get(t).is_some_and(|x| x.kind == TrackKind::Track));
+            let (made, ops) = self.clipboard.paste(&doc, at, onto);
+            let made: std::collections::BTreeSet<PlacementId> = made.into_iter().collect();
+            self.edit("paste", arrange_edit::with_room(&doc, ops, &made));
+            self.arrange.selection = made;
+            self.arrange.time_sel = None;
+            return true;
+        }
+        if range.is_none() && sel.is_empty() {
+            if matches!(key, Key::Named(NamedKey::Escape)) && point.is_some() {
+                self.arrange.time_sel = None;
+                return true;
+            }
+            return false;
+        }
         match key {
             Key::Named(NamedKey::Delete | NamedKey::Backspace) => {
-                let ops = arrange_edit::remove_ops(doc, p.id);
-                self.edit("delete clip", ops);
-                self.arrange.selected_placement = None;
+                let ops = match &range {
+                    Some(r) => arrange_edit::clear_range(&doc, &r.tracks, r.start, r.end),
+                    None => sel.iter().flat_map(|p| arrange_edit::remove_ops(&doc, p.id)).collect(),
+                };
+                self.edit("delete", ops);
+                self.arrange.selection.clear();
             }
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("d") => {
-                let to = Span { start: from.end(), ..from };
-                let Some((clip, pid, ops)) = arrange_edit::copy_ops(doc, &p, to) else { return true };
-                self.edit("duplicate clip", ops);
-                self.select_clip(clip);
-                self.arrange.selected_placement = Some(pid);
-            }
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("l") => {
-                let range = sat_doc::LoopRange { start: from.start, end: from.end(), enabled: true };
-                self.edit("loop to clip", vec![Op::SetLoop { range }]);
-            }
-            Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) if !self.mods.alt_key() => {
-                let d = if matches!(key, Key::Named(NamedKey::ArrowLeft)) { -step } else { step };
-                let to = Span { start: Ticks((from.start.0 + d).max(0)), ..from };
-                if to != from {
-                    self.edit("nudge clip", vec![to.op(p.id)]);
+            Key::Character(c) if ctrl && (c.eq_ignore_ascii_case("c") || c.eq_ignore_ascii_case("x")) => {
+                self.clipboard = match &range {
+                    Some(r) => arrange_edit::Clipboard::of_range(&doc, &r.tracks, r.start, r.end),
+                    None => arrange_edit::Clipboard::of(&doc, sel.iter().map(|p| p.id)),
+                };
+                if c.eq_ignore_ascii_case("x") {
+                    let ops = match &range {
+                        Some(r) => arrange_edit::clear_range(&doc, &r.tracks, r.start, r.end),
+                        None => sel.iter().flat_map(|p| arrange_edit::remove_ops(&doc, p.id)).collect(),
+                    };
+                    self.edit("cut", ops);
+                    self.arrange.selection.clear();
                 }
             }
-            Key::Named(NamedKey::Escape) => self.arrange.selected_placement = None,
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("d") => match &range {
+                Some(r) => {
+                    let len = r.end - r.start;
+                    let (made, ops) = arrange_edit::copy_range(&doc, &r.tracks, r.start, r.end, r.end);
+                    // the copy replaces what was after the range on those tracks
+                    let ops = [arrange_edit::clear_range(&doc, &r.tracks, r.end, r.end + len), ops].concat();
+                    self.edit("duplicate", ops);
+                    self.arrange.selection = made.into_iter().collect();
+                    self.arrange.time_sel = Some(TimeSel { start: r.end, end: r.end + len, tracks: r.tracks.clone() });
+                }
+                None => {
+                    let first = sel.iter().map(|p| p.start).min().unwrap_or(Ticks::ZERO);
+                    let last = sel.iter().map(|p| p.start + p.length).max().unwrap_or(Ticks::ZERO);
+                    let mut batch = arrange_edit::Batch::new(&doc);
+                    let mut made = std::collections::BTreeSet::new();
+                    for p in &sel {
+                        let to = Span { start: p.start + (last - first), ..Span::of(p) };
+                        if let Some((_, pid, ops)) = arrange_edit::copy_ops(batch.doc(), p, to)
+                            && batch.push(ops)
+                        {
+                            made.insert(pid);
+                        }
+                    }
+                    self.edit("duplicate", arrange_edit::with_room(&doc, batch.ops, &made));
+                    self.arrange.selection = made;
+                }
+            },
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("e") => {
+                let mut batch = arrange_edit::Batch::new(&doc);
+                let mut made = std::collections::BTreeSet::new();
+                match &range {
+                    Some(r) => {
+                        // split at the end first, so the start split cuts what is left
+                        for p in arrange_edit::placements_in(&doc, &r.tracks, r.start, r.end) {
+                            if let Some((_, ops)) = arrange_edit::split_ops(batch.doc(), &p, r.end) {
+                                batch.push(ops);
+                            }
+                            let Some(q) = batch.doc().placements.get(&p.id).copied() else { continue };
+                            match arrange_edit::split_ops(batch.doc(), &q, r.start) {
+                                Some((mid, ops)) if batch.push(ops.clone()) => made.insert(mid),
+                                _ => made.insert(p.id),
+                            };
+                        }
+                    }
+                    None => {
+                        let at = point.as_ref().map_or(self.playback.playhead(), |t| t.start);
+                        for p in &sel {
+                            match arrange_edit::split_ops(batch.doc(), p, at) {
+                                Some((right, ops)) if batch.push(ops.clone()) => made.insert(right),
+                                _ => made.insert(p.id),
+                            };
+                        }
+                    }
+                }
+                self.edit("split", batch.ops);
+                self.arrange.selection = made;
+            }
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("l") => {
+                let (start, end) = match &range {
+                    Some(r) => (r.start, r.end),
+                    None => (
+                        sel.iter().map(|p| p.start).min().unwrap_or(Ticks::ZERO),
+                        sel.iter().map(|p| p.start + p.length).max().unwrap_or(Ticks::ZERO),
+                    ),
+                };
+                self.edit(
+                    "loop to selection",
+                    vec![Op::SetLoop { range: sat_doc::LoopRange { start, end, enabled: true } }],
+                );
+            }
+            Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) if !alt && !sel.is_empty() => {
+                let first = sel.iter().map(|p| p.start.0).min().unwrap_or(0);
+                let d = if matches!(key, Key::Named(NamedKey::ArrowLeft)) { (-step).max(-first) } else { step };
+                if d != 0 {
+                    let ops = sel.iter().map(|p| Span { start: p.start + Ticks(d), ..Span::of(p) }.op(p.id)).collect();
+                    let placed = sel.iter().map(|p| p.id).collect();
+                    self.edit("nudge clip", arrange_edit::with_room(&doc, ops, &placed));
+                }
+            }
+            Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) if !alt && !ctrl && !sel.is_empty() => {
+                let rows = if matches!(key, Key::Named(NamedKey::ArrowUp)) { -1 } else { 1 };
+                let targets: Option<Vec<TrackId>> = sel
+                    .iter()
+                    .map(|p| doc.clips.get(&p.clip).and_then(|c| arrange_edit::track_offset(&doc, c.track, rows)))
+                    .collect();
+                let Some(targets) = targets else { return true };
+                let mut batch = arrange_edit::Batch::new(&doc);
+                let mut moved = std::collections::BTreeSet::new();
+                for (p, t) in sel.iter().zip(targets) {
+                    if let Some((pid, ops)) = arrange_edit::move_ops(batch.doc(), p, t, Span::of(p))
+                        && batch.push(ops)
+                    {
+                        moved.insert(pid);
+                    }
+                }
+                self.edit("move clip", arrange_edit::with_room(&doc, batch.ops, &moved));
+                self.arrange.selection = moved;
+            }
+            Key::Named(NamedKey::Escape) => {
+                self.arrange.selection.clear();
+                self.arrange.time_sel = None;
+            }
             _ => return false,
         }
         true
@@ -2153,9 +2525,14 @@ impl App {
             _ if handle.is_some() => CursorIcon::ColResize,
             Some(ClipDrag::Trim { .. }) => CursorIcon::EwResize,
             Some(ClipDrag::Move { .. }) => CursorIcon::Grabbing,
+            None if self.loop_drag.is_some_and(|d| matches!(d.part, LoopPart::Start | LoopPart::End)) => {
+                CursorIcon::EwResize
+            }
             None if self.view == MainView::Arrange && self.palette.is_none() => {
-                match self.layout.as_ref().map(|l| l.hit(self.cursor)) {
-                    Some(Hit::ClipEdge { .. }) => CursorIcon::EwResize,
+                match self.layout.as_ref().map(|l| l.hit_with(Some(self.history.doc()), self.cursor)) {
+                    Some(Hit::ClipEdge { .. } | Hit::LoopStrip(LoopPart::Start | LoopPart::End, _)) => {
+                        CursorIcon::EwResize
+                    }
                     _ => CursorIcon::Default,
                 }
             }
@@ -3362,7 +3739,7 @@ impl App {
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("s") => self.save(shift),
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("o") => self.open(),
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("n") => self.new_project(),
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("e") => {
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("r") => {
                 self.export(if shift { export::Span::Loop } else { export::Span::Song })
             }
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("q") => self.quit = true,
@@ -3542,12 +3919,16 @@ impl ApplicationHandler for App {
                     || self.grid_drag.is_some()
                     || self.audio_drag.is_some()
                     || self.clip_drag.is_some()
+                    || self.sel_drag.is_some()
+                    || self.loop_drag.is_some()
                     || self.auto_drag.is_some()
                     || self.bank_drag.is_some()
                     || self.dock_drag.is_some();
                 self.dock_drag_to();
                 self.drag_to();
                 self.clip_drag_to();
+                self.sel_drag_to();
+                self.loop_drag_to();
                 self.auto_drag_to();
                 self.update_cursor();
                 self.audio_drag_to();
@@ -3783,6 +4164,9 @@ fn main() {
         audio_drag: None,
         audio_layout: None,
         clip_drag: None,
+        sel_drag: None,
+        loop_drag: None,
+        clipboard: Default::default(),
         auto_drag: None,
         panel_focus: false,
         bank_focus: false,

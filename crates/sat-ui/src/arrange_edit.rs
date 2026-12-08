@@ -2,8 +2,12 @@
 //! was when the drag began to the span it has now. The app turns spans into
 //! `UpdatePlacement` ops, so every drag replays from the same start.
 
+use std::collections::BTreeSet;
+
 use sat_doc::sat_time::{PPQ, Ticks};
-use sat_doc::{Clip, ClipId, Document, Op, Placement, PlacementId};
+use sat_doc::{
+    CableId, Clip, ClipId, Document, Endpoint, Op, ParamTarget, Placement, PlacementId, PortRef, TrackId, TrackKind,
+};
 
 /// Where a placement plays: start on the timeline, offset into its clip, length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +106,320 @@ pub fn remove_ops(doc: &Document, p: PlacementId) -> Vec<Op> {
     if doc.placements.contains_key(&p) { vec![Op::RemovePlacement { id: p }] } else { Vec::new() }
 }
 
+/// Ops gathered against a scratch copy of the document, so each step sees
+/// what the steps before it did (a module the first moved clip added is
+/// there for the second). The app applies [`Batch::ops`] as one edit.
+pub struct Batch {
+    doc: Document,
+    /// The ops so far, in order.
+    pub ops: Vec<Op>,
+}
+
+impl Batch {
+    /// A batch over `doc`.
+    pub fn new(doc: &Document) -> Batch {
+        Batch { doc: doc.clone(), ops: Vec::new() }
+    }
+
+    /// The document with the ops so far applied.
+    pub fn doc(&self) -> &Document {
+        &self.doc
+    }
+
+    /// Adds `ops` if they all apply; else leaves the batch as it was.
+    pub fn push(&mut self, ops: Vec<Op>) -> bool {
+        let mut d = self.doc.clone();
+        for op in &ops {
+            if sat_doc::apply(&mut d, op.clone()).is_err() {
+                return false;
+            }
+        }
+        self.doc = d;
+        self.ops.extend(ops);
+        true
+    }
+}
+
+/// `off` wrapped into a looping clip's length (unchanged for one-shots).
+fn wrap(clip: &Clip, off: i64) -> Ticks {
+    if clip.looped { Ticks(off.rem_euclid(clip.length.0.max(1))) } else { Ticks(off) }
+}
+
+/// The part of placement `p` that plays between `a` and `b`, if any.
+pub fn crop(p: &Placement, clip: &Clip, a: Ticks, b: Ticks) -> Option<Span> {
+    let s = Span::of(p);
+    let (x0, x1) = (s.start.max(a), s.end().min(b));
+    (x1 > x0).then(|| Span { start: x0, offset: wrap(clip, s.offset.0 + (x0 - s.start).0), length: x1 - x0 })
+}
+
+/// Ops that split placement `p` at `at`: it keeps the part before, and the
+/// part after becomes a copy of its own (like Ableton and Bitwig, the halves
+/// are separate clips). The right half's placement id and the ops; `None`
+/// when `at` is not inside it.
+pub fn split_ops(doc: &Document, p: &Placement, at: Ticks) -> Option<(PlacementId, Vec<Op>)> {
+    let clip = doc.clips.get(&p.clip)?;
+    let s = Span::of(p);
+    if at <= s.start || at >= s.end() {
+        return None;
+    }
+    let right = crop(p, clip, at, s.end())?;
+    let (id, pid, mut ops) = copy_ops(doc, p, right)?;
+    ops.insert(0, Span { length: at - s.start, ..s }.op(p.id));
+    // the halves keep the clip's name, as in other DAWs
+    ops.push(Op::UpdateClip { id, props: sat_doc::ClipProps { name: Some(clip.name.clone()), ..Default::default() } });
+    Some((pid, ops))
+}
+
+/// The tracks that hold clips, in display order.
+pub fn clip_tracks(doc: &Document) -> Vec<TrackId> {
+    doc.tracks_in_order().into_iter().filter(|t| doc.tracks[t].kind == TrackKind::Track).collect()
+}
+
+/// The clip track `rows` clip tracks below (above, if negative) `t`.
+pub fn track_offset(doc: &Document, t: TrackId, rows: i32) -> Option<TrackId> {
+    let order = clip_tracks(doc);
+    let i = order.iter().position(|x| *x == t)? as i64 + rows as i64;
+    usize::try_from(i).ok().and_then(|i| order.get(i)).copied()
+}
+
+/// The module on `track`'s source grid that a copied notes clip is written
+/// into: one of the same kind as `like`, else a piano roll, else a drum
+/// sequencer. `None` (with the op adding a piano roll) when it has none.
+fn notes_home(doc: &Document, track: TrackId, like: Option<&str>) -> Option<(sat_doc::ModuleId, Option<Op>)> {
+    use sat_modules::{DRUM_SEQ, PIANO_ROLL};
+    let grid = doc.tracks.get(&track)?.source_grid?;
+    let mut kinds: Vec<&str> = like.into_iter().filter(|k| *k == PIANO_ROLL || *k == DRUM_SEQ).collect();
+    kinds.extend([PIANO_ROLL, DRUM_SEQ]);
+    for k in kinds {
+        if let Some(m) = doc.modules_on(grid).find(|m| m.kind == k) {
+            return Some((m.id, None));
+        }
+    }
+    let (id, op) = sat_modules::add_module(doc, grid, PIANO_ROLL, (40.0, 40.0));
+    Some((id, Some(op)))
+}
+
+/// Ops that copy placement `p` onto `target` as a new clip playing `span`.
+/// On its own track this is [`copy_ops`]. On another track the copy keeps
+/// the clip's audio, or the notes it plays (written into the target's piano
+/// roll or drum sequencer, one added if it has neither), and its gain and
+/// pan envelopes, now for the target.
+pub fn track_copy_ops(
+    doc: &Document,
+    p: &Placement,
+    target: TrackId,
+    span: Span,
+) -> Option<(ClipId, PlacementId, Vec<Op>)> {
+    let c = doc.clips.get(&p.clip)?;
+    if c.track == target {
+        return copy_ops(doc, p, span);
+    }
+    let tr = doc.tracks.get(&target).filter(|t| t.kind == TrackKind::Track)?;
+    let id = ClipId::new();
+    let mut ops = vec![Op::AddClip {
+        id,
+        track: target,
+        name: c.name.clone(),
+        color: tr.color,
+        length: c.length,
+        looped: c.looped,
+        seed: c.seed,
+    }];
+    if let Some(a) = &c.audio {
+        ops.push(Op::SetClipAudio { clip: id, audio: Some(a.clone()) });
+    } else if let Some(src) = sat_modules::editing_source(doc, c.id) {
+        let kind = doc.modules.get(&src).map(|m| m.kind.as_str());
+        let notes = sat_modules::effective_notes(doc, src, c.id);
+        let (home, add) = notes_home(doc, target, kind)?;
+        ops.extend(add);
+        ops.push(Op::Connect { id: CableId::new(), from: PortRef::new(home, "notes"), to: Endpoint::Inlet(id) });
+        ops.push(Op::WritePattern { module: home, clip: id, notes: notes.into() });
+    }
+    for (t, points) in &c.envelopes {
+        let to = match t {
+            ParamTarget::Gain(x) if *x == c.track => ParamTarget::Gain(target),
+            ParamTarget::Pan(x) if *x == c.track => ParamTarget::Pan(target),
+            _ => continue,
+        };
+        ops.push(Op::SetClipEnvelope { clip: id, target: to, points: points.clone() });
+    }
+    let pid = PlacementId::new();
+    ops.push(Op::AddPlacement { id: pid, clip: id, start: span.start, offset: span.offset, length: span.length });
+    Some((id, pid, ops))
+}
+
+/// Ops that move placement `p` to `span` on `target`. On its own track it
+/// is an `UpdatePlacement`; on another it is copied there
+/// ([`track_copy_ops`]) and removed here, with its clip when nothing else
+/// plays it. The placement's id afterwards and the ops.
+pub fn move_ops(doc: &Document, p: &Placement, target: TrackId, span: Span) -> Option<(PlacementId, Vec<Op>)> {
+    let c = doc.clips.get(&p.clip)?;
+    if c.track == target {
+        return Some((p.id, vec![span.op(p.id)]));
+    }
+    let (_, pid, mut ops) = track_copy_ops(doc, p, target, span)?;
+    ops.push(Op::RemovePlacement { id: p.id });
+    let used =
+        doc.placements.values().any(|q| q.clip == c.id && q.id != p.id) || doc.slots.values().any(|x| *x == c.id);
+    if !used {
+        ops.push(Op::RemoveClip { id: c.id });
+    }
+    Some((pid, ops))
+}
+
+/// Placements on `tracks` that play somewhere between `a` and `b`.
+pub fn placements_in(doc: &Document, tracks: &BTreeSet<TrackId>, a: Ticks, b: Ticks) -> Vec<Placement> {
+    doc.placements
+        .values()
+        .filter(|p| doc.clips.get(&p.clip).is_some_and(|c| tracks.contains(&c.track)))
+        .filter(|p| p.start < b && p.start + p.length > a)
+        .copied()
+        .collect()
+}
+
+/// Ops that clear `a`..`b` on `tracks`: clips inside go, clips across an
+/// edge are trimmed to it, and a clip across both keeps its two ends (the
+/// right one a copy). Nothing moves in time.
+pub fn clear_range(doc: &Document, tracks: &BTreeSet<TrackId>, a: Ticks, b: Ticks) -> Vec<Op> {
+    clear_range_except(doc, tracks, a, b, &BTreeSet::new())
+}
+
+/// [`clear_range`], leaving the placements in `keep` alone.
+pub fn clear_range_except(
+    doc: &Document,
+    tracks: &BTreeSet<TrackId>,
+    a: Ticks,
+    b: Ticks,
+    keep: &BTreeSet<PlacementId>,
+) -> Vec<Op> {
+    let mut batch = Batch::new(doc);
+    for p in placements_in(doc, tracks, a, b).into_iter().filter(|p| !keep.contains(&p.id)) {
+        let Some(clip) = doc.clips.get(&p.clip) else { continue };
+        let s = Span::of(&p);
+        let left = (s.start < a).then(|| Span { length: a - s.start, ..s });
+        let right = (s.end() > b).then(|| crop(&p, clip, b, s.end())).flatten();
+        let ops = match (left, right) {
+            (None, None) => vec![Op::RemovePlacement { id: p.id }],
+            (Some(l), None) => vec![l.op(p.id)],
+            (None, Some(r)) => vec![r.op(p.id)],
+            (Some(l), Some(r)) => {
+                let Some((_, _, mut ops)) = copy_ops(batch.doc(), &p, r) else { continue };
+                ops.insert(0, l.op(p.id));
+                ops
+            }
+        };
+        batch.push(ops);
+    }
+    batch.ops
+}
+
+/// `ops`, then the ops that make room for the placements in `placed` once
+/// they have applied: whatever else is under them on their tracks is
+/// trimmed or removed, as a clip dropped over another does in other DAWs.
+pub fn with_room(doc: &Document, ops: Vec<Op>, placed: &BTreeSet<PlacementId>) -> Vec<Op> {
+    let mut batch = Batch::new(doc);
+    if !batch.push(ops) {
+        return Vec::new();
+    }
+    for id in placed {
+        let d = batch.doc();
+        let Some(p) = d.placements.get(id).copied() else { continue };
+        let Some(track) = d.clips.get(&p.clip).map(|c| c.track) else { continue };
+        let room = clear_range_except(d, &[track].into(), p.start, p.start + p.length, placed);
+        batch.push(room);
+    }
+    batch.ops
+}
+
+/// Ops that copy what plays in `a`..`b` on `tracks` to start at `to` (the
+/// parts of clips across the edges are cropped); the new placements and
+/// the ops. What is already at `to` stays (copies play on top).
+pub fn copy_range(
+    doc: &Document,
+    tracks: &BTreeSet<TrackId>,
+    a: Ticks,
+    b: Ticks,
+    to: Ticks,
+) -> (Vec<PlacementId>, Vec<Op>) {
+    let mut batch = Batch::new(doc);
+    let mut made = Vec::new();
+    for p in placements_in(doc, tracks, a, b) {
+        let Some(clip) = doc.clips.get(&p.clip) else { continue };
+        let Some(s) = crop(&p, clip, a, b) else { continue };
+        let span = Span { start: to + (s.start - a), ..s };
+        if let Some((_, pid, ops)) = copy_ops(batch.doc(), &p, span)
+            && batch.push(ops)
+        {
+            made.push(pid);
+        }
+    }
+    (made, batch.ops)
+}
+
+/// Copied placements, for paste: each with its track and its start
+/// relative to the earliest one.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Clipboard {
+    /// The placements as copied, with their track and relative start.
+    pub items: Vec<(Placement, TrackId, Ticks)>,
+}
+
+impl Clipboard {
+    /// Copies `ids` from `doc`.
+    pub fn of(doc: &Document, ids: impl IntoIterator<Item = PlacementId>) -> Clipboard {
+        let mut items: Vec<(Placement, TrackId)> = ids
+            .into_iter()
+            .filter_map(|id| {
+                let p = doc.placements.get(&id)?;
+                Some((*p, doc.clips.get(&p.clip)?.track))
+            })
+            .collect();
+        let first = items.iter().map(|(p, _)| p.start).min().unwrap_or(Ticks::ZERO);
+        items.sort_by_key(|(p, _)| p.start);
+        Clipboard { items: items.into_iter().map(|(p, t)| (p, t, p.start - first)).collect() }
+    }
+
+    /// Copies what plays in `a`..`b` on `tracks`, cropped to the range; its
+    /// items start relative to `a` (so a paste keeps the range's gaps).
+    pub fn of_range(doc: &Document, tracks: &BTreeSet<TrackId>, a: Ticks, b: Ticks) -> Clipboard {
+        let mut items: Vec<(Placement, TrackId, Ticks)> = placements_in(doc, tracks, a, b)
+            .into_iter()
+            .filter_map(|p| {
+                let c = doc.clips.get(&p.clip)?;
+                let s = crop(&p, c, a, b)?;
+                let q = Placement { start: s.start, offset: s.offset, length: s.length, ..p };
+                Some((q, c.track, s.start - a))
+            })
+            .collect();
+        items.sort_by_key(|(p, _, _)| p.start);
+        Clipboard { items }
+    }
+
+    /// Ops that paste it at `at`, shifted down from its topmost track to
+    /// `onto` (kept on its own tracks with `None`); the new placements and
+    /// the ops. Clips no longer in the project are skipped.
+    pub fn paste(&self, doc: &Document, at: Ticks, onto: Option<TrackId>) -> (Vec<PlacementId>, Vec<Op>) {
+        let order = clip_tracks(doc);
+        let top = self.items.iter().filter_map(|(_, t, _)| order.iter().position(|x| x == t)).min();
+        let shift = match (onto.and_then(|o| order.iter().position(|x| *x == o)), top) {
+            (Some(o), Some(t)) => o as i32 - t as i32,
+            _ => 0,
+        };
+        let mut batch = Batch::new(doc);
+        let mut made = Vec::new();
+        for (p, t, rel) in &self.items {
+            let Some(target) = track_offset(doc, *t, shift).or(Some(*t)) else { continue };
+            let span = Span { start: at + *rel, ..Span::of(p) };
+            if let Some((_, pid, ops)) = track_copy_ops(batch.doc(), p, target, span)
+                && batch.push(ops)
+            {
+                made.push(pid);
+            }
+        }
+        (made, batch.ops)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,5 +501,148 @@ mod tests {
             sat_modules::effective_notes(d, src.module, id),
             sat_modules::effective_notes(d, src.module, p.clip)
         );
+    }
+
+    fn notes_placement(doc: &Document) -> Placement {
+        *doc.placements
+            .values()
+            .find(|p| sat_modules::editing_source(doc, p.clip).is_some() && doc.clips[&p.clip].audio.is_none())
+            .unwrap()
+    }
+
+    fn notes_of(doc: &Document, clip: ClipId) -> Vec<sat_doc::Note> {
+        let src = sat_modules::editing_source(doc, clip).unwrap();
+        sat_modules::effective_notes(doc, src, clip)
+    }
+
+    #[test]
+    fn splitting_makes_two_clips_that_play_the_same_as_before() {
+        let doc = crate::demo::demo().doc;
+        let p = notes_placement(&doc);
+        let at = p.start + Ticks(PPQ);
+        assert!(split_ops(&doc, &p, p.start).is_none());
+        let (right, ops) = split_ops(&doc, &p, at).unwrap();
+        let mut h = sat_doc::History::new(doc.clone(), 10);
+        h.apply("split", ops).unwrap();
+        let d = h.doc();
+        assert_eq!(d.placements[&p.id].length, Ticks(PPQ));
+        let r = d.placements[&right];
+        assert_eq!((r.start, r.length), (at, p.length - Ticks(PPQ)));
+        let clip = &doc.clips[&p.clip];
+        assert_eq!(r.offset, wrap(clip, p.offset.0 + PPQ));
+        assert_ne!(r.clip, p.clip);
+        assert_eq!(notes_of(d, r.clip), notes_of(d, p.clip));
+    }
+
+    #[test]
+    fn clearing_a_range_trims_and_keeps_both_ends() {
+        let doc = crate::demo::demo().doc;
+        let p = notes_placement(&doc);
+        let track = doc.clips[&p.clip].track;
+        let tracks: BTreeSet<TrackId> = [track].into();
+        let (a, b) = (p.start + Ticks(PPQ), p.start + Ticks(PPQ * 2));
+        let mut h = sat_doc::History::new(doc.clone(), 10);
+        h.apply("clear", clear_range(&doc, &tracks, a, b)).unwrap();
+        let d = h.doc();
+        assert!(placements_in(d, &tracks, a, b).is_empty());
+        assert_eq!(d.placements[&p.id].start + d.placements[&p.id].length, a);
+        let right: Vec<_> = placements_in(d, &tracks, b, b + Ticks(1));
+        assert_eq!(right.len(), 1);
+        assert_eq!(right[0].start + right[0].length, p.start + p.length);
+    }
+
+    #[test]
+    fn copying_a_range_crops_at_its_edges() {
+        let doc = crate::demo::demo().doc;
+        let p = notes_placement(&doc);
+        let track = doc.clips[&p.clip].track;
+        let tracks: BTreeSet<TrackId> = [track].into();
+        let (a, b) = (p.start + Ticks(PPQ), p.start + Ticks(PPQ * 2));
+        let to = Ticks(BAR * 200);
+        let (made, ops) = copy_range(&doc, &tracks, a, b, to);
+        let mut h = sat_doc::History::new(doc.clone(), 10);
+        h.apply("dup", ops).unwrap();
+        let d = h.doc();
+        assert!(!made.is_empty());
+        for id in made {
+            let q = d.placements[&id];
+            assert!(q.start >= to && q.start + q.length <= to + (b - a));
+        }
+    }
+
+    #[test]
+    fn a_notes_clip_moved_to_another_track_keeps_its_notes() {
+        let doc = crate::demo::demo().doc;
+        let p = notes_placement(&doc);
+        let from = doc.clips[&p.clip].track;
+        let order = clip_tracks(&doc);
+        let target = *order.iter().find(|t| **t != from && doc.tracks[*t].source_grid.is_some()).unwrap();
+        let before = notes_of(&doc, p.clip);
+        let (pid, ops) = move_ops(&doc, &p, target, Span::of(&p)).unwrap();
+        let mut h = sat_doc::History::new(doc.clone(), 10);
+        h.apply("move", ops).unwrap();
+        let d = h.doc();
+        assert!(!d.placements.contains_key(&p.id));
+        let q = d.placements[&pid];
+        assert_eq!(d.clips[&q.clip].track, target);
+        assert_eq!((q.start, q.offset, q.length), (p.start, p.offset, p.length));
+        let mut after = notes_of(d, q.clip);
+        let mut want = before;
+        after.sort_by_key(|n| (n.start, n.pitch));
+        want.sort_by_key(|n| (n.start, n.pitch));
+        assert_eq!(after.len(), want.len());
+        assert!(after.iter().zip(&want).all(|(x, y)| x.start == y.start && x.pitch == y.pitch));
+    }
+
+    #[test]
+    fn an_audio_clip_moves_across_tracks() {
+        let doc = crate::demo::demo().doc;
+        let p = *doc.placements.values().find(|p| doc.clips[&p.clip].audio.is_some()).unwrap();
+        let from = doc.clips[&p.clip].track;
+        let target = *clip_tracks(&doc).iter().find(|t| **t != from).unwrap();
+        let (pid, ops) = move_ops(&doc, &p, target, Span::of(&p)).unwrap();
+        let mut h = sat_doc::History::new(doc.clone(), 10);
+        h.apply("move", ops).unwrap();
+        let d = h.doc();
+        let c = &d.clips[&d.placements[&pid].clip];
+        assert_eq!(c.track, target);
+        assert_eq!(c.audio, doc.clips[&p.clip].audio);
+    }
+
+    #[test]
+    fn pasting_onto_another_track_shifts_every_item_down_together() {
+        let doc = crate::demo::demo().doc;
+        let order = clip_tracks(&doc);
+        let p = notes_placement(&doc);
+        let from = doc.clips[&p.clip].track;
+        let i = order.iter().position(|t| *t == from).unwrap();
+        let onto = order[(i + 1) % order.len()];
+        let cb = Clipboard::of(&doc, [p.id]);
+        let (made, ops) = cb.paste(&doc, Ticks(BAR * 100), Some(onto));
+        let mut h = sat_doc::History::new(doc.clone(), 10);
+        h.apply("paste", ops).unwrap();
+        let d = h.doc();
+        assert_eq!(made.len(), 1);
+        let q = d.placements[&made[0]];
+        assert_eq!(q.start, Ticks(BAR * 100));
+        assert_eq!(d.clips[&q.clip].track, onto);
+    }
+
+    #[test]
+    fn a_dropped_clip_trims_what_is_under_it() {
+        let doc = crate::demo::demo().doc;
+        let p = notes_placement(&doc);
+        let track = doc.clips[&p.clip].track;
+        // a copy dropped over the second half of p
+        let to = Span { start: p.start + Ticks(p.length.0 / 2), ..Span::of(&p) };
+        let (_, pid, ops) = copy_ops(&doc, &p, to).unwrap();
+        let ops = with_room(&doc, ops, &[pid].into());
+        let mut h = sat_doc::History::new(doc.clone(), 10);
+        h.apply("copy", ops).unwrap();
+        let d = h.doc();
+        let q = d.placements[&p.id];
+        assert_eq!(q.start + q.length, to.start);
+        let others = placements_in(d, &[track].into(), to.start, to.end());
+        assert!(others.iter().all(|x| x.id == pid), "only the copy plays where it was dropped");
     }
 }
