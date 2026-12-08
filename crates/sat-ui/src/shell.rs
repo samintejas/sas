@@ -257,6 +257,8 @@ pub struct Frame<'a> {
     /// A clip dragged out of the bank: the clip, the pointer, and where it
     /// would land (and whether it can).
     pub drag_clip: Option<DragClip>,
+    /// An open right-click menu.
+    pub context: Option<&'a crate::context::ContextMenu>,
 }
 
 /// Layouts of everything drawn, for hit testing.
@@ -666,6 +668,9 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
         Some(m)
     });
     let pl = f.palette.map(|v| crate::palette::draw(&mut p, th, f.doc, v, Rect::new(0.0, 0.0, w, h)));
+    if let Some(m) = f.context {
+        crate::context::draw(&mut p, th, m, f.pointer);
+    }
     let st = f.settings.map(|v| crate::settings::draw(&mut p, th, v, Rect::new(0.0, 0.0, w, h)));
     Drawn {
         shell: sl,
@@ -720,7 +725,7 @@ fn strips(p: &mut Painter<'_>, th: &Theme, f: &Frame<'_>, sl: &ShellLayout) {
 fn hint(ty: EditorType) -> &'static str {
     match ty {
         EditorType::Arrange => {
-            "drag clips (up or down to other tracks) · shift-click adds · drag empty space to select a range · ctrl e split · ctrl c / v · ctrl d duplicate · drag the loop brace · double-click the section lane to add a section"
+            "drag clips (up or down to other tracks) · shift-click adds · drag empty space to select a range · ctrl e split · ctrl c / v · ctrl d duplicate · drag the loop brace · right-click for more"
         }
         EditorType::SourceGrid | EditorType::InstrumentGrid | EditorType::FxGrid => {
             "drag from an out port to an in port of the same colour · drag a wire off to unplug · delete removes a module"

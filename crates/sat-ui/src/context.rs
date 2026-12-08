@@ -1,0 +1,167 @@
+//! Right-click menus: a list of actions opened at the pointer.
+
+use sat_theme::Theme;
+use vello::kurbo::{Point, Rect};
+
+use crate::paint::{Align, Painter, TextStyle};
+
+/// What a menu row does. The app decides what each means for what was
+/// right-clicked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum Act {
+    // clips
+    Split,
+    Duplicate,
+    Copy,
+    Cut,
+    Paste,
+    Delete,
+    Consolidate,
+    LoopSelection,
+    ToggleClipLoop,
+    RenameClip,
+    ColorClip,
+    OpenClip,
+    SelectAll,
+    // time
+    InsertTime,
+    DeleteTime,
+    DuplicateTime,
+    AddSection,
+    NewClip,
+    // tracks
+    RenameTrack,
+    DuplicateTrack,
+    DeleteTrack,
+    AddTrack,
+    AddGroup,
+    AddReturn,
+    MoveUp,
+    MoveDown,
+    ColorTrack,
+    Freeze,
+    Automation,
+    OpenTrack,
+    // sections
+    RenameSection,
+    DuplicateSection,
+    DeleteSection,
+    RemoveMarker,
+    LoopSection,
+    ColorSection,
+}
+
+/// One row: a label, a shortcut hint, and what it does (`None` greys it out).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    /// What the row says.
+    pub label: &'static str,
+    /// The shortcut, shown on the right.
+    pub hint: &'static str,
+    /// What it does, if it can now.
+    pub act: Option<Act>,
+}
+
+/// A row, or a line between groups of rows.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Row {
+    /// An action.
+    Item(Item),
+    /// A divider.
+    Line,
+}
+
+/// Shorthand for a row.
+pub fn item(label: &'static str, hint: &'static str, act: Act) -> Row {
+    Row::Item(Item { label, hint, act: Some(act) })
+}
+
+/// Shorthand for a greyed-out row.
+pub fn off(label: &'static str, hint: &'static str) -> Row {
+    Row::Item(Item { label, hint, act: None })
+}
+
+/// Height of a row and of a divider.
+const ROW_H: f64 = 24.0;
+const LINE_H: f64 = 9.0;
+/// Width of a menu.
+const MENU_W: f64 = 232.0;
+
+/// An open right-click menu.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextMenu {
+    /// Its box.
+    pub rect: Rect,
+    /// Its rows with their boxes.
+    pub rows: Vec<(Row, Rect)>,
+}
+
+impl ContextMenu {
+    /// `rows` opened at `at`, kept inside `window`.
+    pub fn new(rows: Vec<Row>, at: Point, window: Rect) -> ContextMenu {
+        let h: f64 = rows.iter().map(|r| if matches!(r, Row::Line) { LINE_H } else { ROW_H }).sum::<f64>() + 8.0;
+        let x0 = at.x.min(window.x1 - MENU_W - 4.0).max(window.x0 + 4.0);
+        let y0 = if at.y + h > window.y1 - 4.0 { (at.y - h).max(window.y0 + 4.0) } else { at.y };
+        let rect = Rect::new(x0, y0, x0 + MENU_W, y0 + h);
+        let mut y = y0 + 4.0;
+        let rows = rows
+            .into_iter()
+            .map(|r| {
+                let rh = if matches!(r, Row::Line) { LINE_H } else { ROW_H };
+                let b = Rect::new(x0 + 4.0, y, x0 + MENU_W - 4.0, y + rh);
+                y += rh;
+                (r, b)
+            })
+            .collect();
+        ContextMenu { rect, rows }
+    }
+
+    /// The action of the row under `pt`, if it is enabled.
+    pub fn hit(&self, pt: Point) -> Option<Act> {
+        self.rows.iter().find(|(_, b)| b.contains(pt)).and_then(|(r, _)| match r {
+            Row::Item(i) => i.act,
+            Row::Line => None,
+        })
+    }
+}
+
+/// Draws the menu, the row under `pointer` lit.
+pub fn draw(p: &mut Painter<'_>, th: &Theme, m: &ContextMenu, pointer: Point) {
+    let c = &th.c;
+    p.rrect(m.rect, 7.0, c.bg_overlay);
+    p.rrect_stroke(m.rect.inset(-0.5), 7.0, 1.0, c.border_strong);
+    for (r, b) in &m.rows {
+        match r {
+            Row::Line => p.hline(b.x0 + 6.0, b.x1 - 6.0, b.center().y, c.border_default),
+            Row::Item(i) => {
+                let on = i.act.is_some();
+                if on && b.contains(pointer) {
+                    p.rrect(*b, 4.0, c.accent_primary_subtle);
+                }
+                let col = if on { c.text_strong } else { c.text_secondary.alpha(0.5) };
+                p.text(b.x0 + 10.0, b.center().y, i.label, &TextStyle::sans(12.0, col), Align::Left);
+                p.text(b.x1 - 8.0, b.center().y, i.hint, &TextStyle::mono(10.5, c.text_secondary), Align::Right);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menus_stay_on_screen_and_skip_greyed_rows() {
+        let window = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let m = ContextMenu::new(
+            vec![item("split", "ctrl e", Act::Split), Row::Line, off("paste", "ctrl v")],
+            Point::new(790.0, 590.0),
+            window,
+        );
+        assert!(m.rect.x1 <= 800.0 && m.rect.y1 <= 600.0 && m.rect.y0 >= 0.0);
+        assert_eq!(m.hit(m.rows[0].1.center()), Some(Act::Split));
+        assert_eq!(m.hit(m.rows[1].1.center()), None);
+        assert_eq!(m.hit(m.rows[2].1.center()), None);
+    }
+}

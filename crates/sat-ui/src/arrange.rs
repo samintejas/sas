@@ -46,8 +46,8 @@ pub struct ArrangeState {
     pub drag_rows: i32,
     /// The selected song section.
     pub selected_section: Option<SectionId>,
-    /// A section being renamed, and the name typed so far.
-    pub renaming: Option<(SectionId, String)>,
+    /// What is being renamed, and the name typed so far.
+    pub renaming: Option<(Rename, String)>,
     /// While a section is dragged: where it would land.
     pub section_drop: Option<Ticks>,
     /// The grid clip edits snap to; `None` is off.
@@ -60,6 +60,24 @@ pub struct ArrangeState {
     pub track_h: f64,
     /// The clip launcher shows beside the timeline (session slots per track row).
     pub launcher: bool,
+}
+
+/// What a name being typed in the arrangement belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rename {
+    /// A song section.
+    Section(SectionId),
+    /// A track.
+    Track(TrackId),
+    /// A clip.
+    Clip(ClipId),
+}
+
+impl ArrangeState {
+    /// The name being typed for `what`, with a caret, if it is being renamed.
+    pub fn typing(&self, what: Rename) -> Option<String> {
+        self.renaming.as_ref().filter(|(r, _)| *r == what).map(|(_, t)| format!("{t}|"))
+    }
 }
 
 /// A time range over some tracks.
@@ -1093,7 +1111,7 @@ fn draw_row(
                 let w = p.text(
                     hr.x0 + indent + 16.0,
                     cy,
-                    &t.name,
+                    &st.typing(Rename::Track(t.id)).unwrap_or_else(|| t.name.clone()),
                     &TextStyle::sans(13.0, c.text_strong).medium(),
                     Align::Left,
                 );
@@ -1123,7 +1141,8 @@ fn draw_row(
             } else {
                 let cy = if row.compact() { hr.y0 + row.clip_h / 2.0 } else { hr.y0 + 17.0 };
                 let name_w = hc.auto.map_or(hr.width(), |r| r.x0 - 6.0 - hr.x0 - indent);
-                p.text_fit(hr.x0 + indent, cy, &t.name, &TextStyle::sans(13.0, c.text_strong).medium(), name_w);
+                let name = st.typing(Rename::Track(t.id)).unwrap_or_else(|| t.name.clone());
+                p.text_fit(hr.x0 + indent, cy, &name, &TextStyle::sans(13.0, c.text_strong).medium(), name_w);
                 if !row.compact() {
                     p.text_fit(
                         hr.x0 + indent,
@@ -1416,7 +1435,7 @@ fn draw_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState,
         p.text_fit(
             r.x0 + 6.0,
             r.y0 + header_h / 2.0,
-            &clip.name,
+            &st.typing(Rename::Clip(clip.id)).unwrap_or_else(|| clip.name.clone()),
             &TextStyle::sans(11.5, c.on_accent_primary).medium(),
             r.width() - 12.0,
         );
@@ -1485,8 +1504,7 @@ fn draw_sections(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeSt
         if selected {
             p.rrect_stroke(r.inset(-0.5), 3.0, 1.0, c.text_max);
         }
-        let renaming = st.renaming.as_ref().filter(|(x, _)| x == id);
-        let name = renaming.map_or_else(|| sc.name.clone(), |(_, t)| format!("{t}|"));
+        let name = st.typing(Rename::Section(*id)).unwrap_or_else(|| sc.name.clone());
         let style = TextStyle::mono(10.5, if selected { c.text_max } else { c.text_strong });
         p.clip(r, |p| {
             p.text(r.x0 + 7.0, r.center().y, &name, &style, Align::Left);

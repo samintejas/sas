@@ -57,11 +57,12 @@ use sat_doc::{
 use sat_engine::{Command, EngineHandle};
 use sat_modules::{Editor, PortKind, drum};
 use sat_ui::area::{EditorType, MenuLayout, Slot};
-use sat_ui::arrange::{ArrangeLayout, ArrangeState, Hit, LoopPart, RowKind, TimeSel, TransportView};
+use sat_ui::arrange::{ArrangeLayout, ArrangeState, Hit, LoopPart, Rename, RowKind, TimeSel, TransportView};
 use sat_ui::arrange_edit::{self, Span};
 use sat_ui::automation;
 use sat_ui::bank::{BankHit, BankLayout, BankView};
 use sat_ui::browser::{BrowserHit, BrowserLayout, BrowserView};
+use sat_ui::context::{self as ctx, Act, ContextMenu};
 use sat_ui::controls::{self, SILENT_DB};
 use sat_ui::dock::{Dock, DockButton, Handle, PanelButton, Side, Zoom};
 use sat_ui::grid::{self, GridHit, GridLayout, GridView};
@@ -333,6 +334,19 @@ struct SelDrag {
     add: bool,
 }
 
+/// What a right-click menu was opened on.
+#[derive(Debug, Clone, Copy)]
+enum Target {
+    /// The selected clips.
+    Clips,
+    /// Empty timeline on a track (or over the time selection).
+    Lane(Option<TrackId>, Ticks),
+    /// A track header.
+    Header(TrackId),
+    /// A song section.
+    Section(sat_doc::SectionId),
+}
+
 /// A drag on a song section: its body (to move it and its music) or its
 /// right edge (to resize the marker).
 #[derive(Debug, Clone, Copy)]
@@ -503,6 +517,8 @@ struct App {
     loop_drag: Option<LoopDrag>,
     /// A song section being dragged.
     section_drag: Option<SectionDrag>,
+    /// An open right-click menu and what it was opened on.
+    context: Option<(ContextMenu, Target)>,
     /// Placements copied or cut in the arrangement.
     clipboard: arrange_edit::Clipboard,
     /// A breakpoint being dragged: its lane, index, and the lane's points when the drag began.
@@ -836,6 +852,7 @@ impl App {
         self.session.advance(self.history.doc(), self.playback.playhead());
         let plugin_views = self.playback.hosts.views();
         let frame = Frame {
+            context: self.context.as_ref().map(|(m, _)| m),
             doc: self.history.doc(),
             name: &self.project.name,
             arrange: &self.arrange,
@@ -1719,6 +1736,20 @@ impl App {
             }
             return;
         }
+        if let Some((m, target)) = self.context.take() {
+            if let Some(act) = m.hit(pt) {
+                self.run_act(act, target);
+            }
+            return self.update_title();
+        }
+        if self.arrange.renaming.is_some()
+            && !matches!(
+                self.layout.as_ref().map(|l| l.hit_with(Some(self.history.doc()), pt)),
+                Some(Hit::Section { .. })
+            )
+        {
+            self.commit_rename();
+        }
         let Some(sl) = self.shell else { return };
         // a press anywhere but the browser's search field ends typing there
         self.browser.typing = false;
@@ -1866,13 +1897,11 @@ impl App {
             Hit::Section { id, edge } => {
                 self.arrange.selection.clear();
                 self.arrange.time_sel = None;
-                if self.arrange.renaming.as_ref().is_some_and(|(r, _)| *r != id) {
+                if self.arrange.renaming.as_ref().is_some_and(|(r, _)| *r != Rename::Section(id)) {
                     self.commit_rename();
                 }
                 if double && !edge {
-                    let name = self.history.doc().sections.iter().find(|s| s.id == id).map(|s| s.name.clone());
-                    self.arrange.renaming = name.map(|n| (id, n));
-                    return;
+                    return self.start_rename(Rename::Section(id));
                 }
                 self.arrange.selected_section = Some(id);
                 if let Some(sc) = self.history.doc().sections.iter().find(|s| s.id == id)
@@ -1971,6 +2000,303 @@ impl App {
         }
     }
 
+    /// A right-click: in the arrangement, a menu for what is under the
+    /// pointer (selecting it first, as a left click would).
+    fn right_press(&mut self) {
+        let pt = self.cursor;
+        if self.context.take().is_some() || self.palette.is_some() || self.settings.is_some() {
+            return;
+        }
+        self.commit_rename();
+        if self.view != MainView::Arrange || !self.shell.is_some_and(|sl| sl.arrange.contains(pt)) {
+            return;
+        }
+        let Some(layout) = self.layout.clone() else { return };
+        self.panel_focus = false;
+        let doc = self.history.doc().clone();
+        let has_clip = !self.clipboard.items.is_empty();
+        let paste = || if has_clip { ctx::item("paste", "ctrl v", Act::Paste) } else { ctx::off("paste", "ctrl v") };
+        let (rows, target) = match layout.hit_with(Some(&doc), pt) {
+            Hit::Clip { placement, clip } | Hit::ClipEdge { placement, clip, .. } => {
+                if !self.arrange.selection.contains(&placement) {
+                    self.arrange.selection = [placement].into();
+                }
+                self.arrange.time_sel = None;
+                self.arrange.selected_section = None;
+                self.select_clip(clip);
+                let notes = self.arrange.selection.iter().all(|p| {
+                    doc.placements.get(p).and_then(|p| doc.clips.get(&p.clip)).is_some_and(|c| c.audio.is_none())
+                });
+                let rows = vec![
+                    ctx::item("split at playhead", "ctrl e", Act::Split),
+                    ctx::item("duplicate", "ctrl d", Act::Duplicate),
+                    if notes { ctx::item("consolidate", "", Act::Consolidate) } else { ctx::off("consolidate", "") },
+                    ctx::item("loop selection", "ctrl l", Act::LoopSelection),
+                    ctx::Row::Line,
+                    ctx::item("copy", "ctrl c", Act::Copy),
+                    ctx::item("cut", "ctrl x", Act::Cut),
+                    paste(),
+                    ctx::item("delete", "del", Act::Delete),
+                    ctx::Row::Line,
+                    ctx::item("rename", "", Act::RenameClip),
+                    ctx::item("colour", "", Act::ColorClip),
+                    ctx::item("loop clip on / off", "", Act::ToggleClipLoop),
+                    ctx::item("edit in the clip editor", "click", Act::OpenClip),
+                ];
+                (rows, Target::Clips)
+            }
+            Hit::Lane(t, at) => {
+                let in_range = self
+                    .arrange
+                    .time_sel
+                    .as_ref()
+                    .is_some_and(|r| r.is_range() && at >= r.start && at <= r.end && r.tracks.contains(&t));
+                let is_track = doc.tracks.get(&t).is_some_and(|x| x.kind == TrackKind::Track);
+                if !in_range {
+                    let anchor = self.snap_tick(at);
+                    self.arrange.selection.clear();
+                    self.arrange.time_sel =
+                        Some(TimeSel { start: anchor, end: anchor, tracks: layout.tracks_between(&doc, pt.y, pt.y) });
+                }
+                if is_track {
+                    self.arrange.selected_track = Some(t);
+                }
+                let time =
+                    |label, hint, act| if in_range { ctx::item(label, hint, act) } else { ctx::off(label, hint) };
+                let rows = vec![
+                    paste(),
+                    if is_track {
+                        ctx::item("new clip here", "double-click", Act::NewClip)
+                    } else {
+                        ctx::off("new clip here", "")
+                    },
+                    ctx::Row::Line,
+                    time("insert time", "ctrl i", Act::InsertTime),
+                    time("delete time", "ctrl shift del", Act::DeleteTime),
+                    time("duplicate time", "ctrl shift d", Act::DuplicateTime),
+                    time("loop selection", "ctrl l", Act::LoopSelection),
+                    ctx::Row::Line,
+                    ctx::item("add a section here", "", Act::AddSection),
+                    ctx::item("select all clips", "ctrl a", Act::SelectAll),
+                ];
+                (rows, Target::Lane(is_track.then_some(t), at))
+            }
+            Hit::Header(t) | Hit::AutoToggle(t) | Hit::Source(t, _) => {
+                self.arrange.selected_track = Some(t);
+                let kind = doc.tracks[&t].kind;
+                let master = kind == TrackKind::Master;
+                let can =
+                    |b: bool, label, hint, act| if b { ctx::item(label, hint, act) } else { ctx::off(label, hint) };
+                let rows = vec![
+                    can(!master, "rename", "", Act::RenameTrack),
+                    can(!master, "colour", "", Act::ColorTrack),
+                    can(!master, "duplicate track", "", Act::DuplicateTrack),
+                    can(!master, "delete track", "", Act::DeleteTrack),
+                    ctx::Row::Line,
+                    ctx::item("add track below", "ctrl t", Act::AddTrack),
+                    ctx::item("add group", "", Act::AddGroup),
+                    ctx::item("add return", "", Act::AddReturn),
+                    ctx::Row::Line,
+                    can(sat_ui::tracks::move_by(&doc, t, false).is_some(), "move up", "", Act::MoveUp),
+                    can(sat_ui::tracks::move_by(&doc, t, true).is_some(), "move down", "", Act::MoveDown),
+                    ctx::Row::Line,
+                    can(matches!(kind, TrackKind::Track | TrackKind::Group), "show automation", "", Act::Automation),
+                    can(kind == TrackKind::Track, "freeze / unfreeze", "ctrl f", Act::Freeze),
+                    ctx::item("open its grids", "double-click", Act::OpenTrack),
+                ];
+                (rows, Target::Header(t))
+            }
+            Hit::Section { id, .. } => {
+                self.arrange.selected_section = Some(id);
+                self.arrange.selection.clear();
+                self.arrange.time_sel = None;
+                let rows = vec![
+                    ctx::item("rename", "enter", Act::RenameSection),
+                    ctx::item("colour", "", Act::ColorSection),
+                    ctx::Row::Line,
+                    ctx::item("duplicate with its music", "ctrl d", Act::DuplicateSection),
+                    ctx::item("delete with its music", "del", Act::DeleteSection),
+                    ctx::item("remove the marker only", "alt del", Act::RemoveMarker),
+                    ctx::item("loop it", "ctrl l", Act::LoopSection),
+                ];
+                (rows, Target::Section(id))
+            }
+            Hit::SectionLane(at) | Hit::Ruler(at) | Hit::LoopStrip(_, at) => {
+                (vec![ctx::item("add a section here", "", Act::AddSection)], Target::Lane(None, at))
+            }
+            _ => return,
+        };
+        let window = self.shell.map_or(Rect::ZERO, |sl| Rect::new(0.0, 0.0, sl.topbar.x1, sl.status.y1));
+        self.context = Some((ContextMenu::new(rows, pt, window), target));
+    }
+
+    /// Runs `key` as if pressed with `mods` held.
+    fn press_key(&mut self, mods: ModifiersState, key: Key) {
+        let held = std::mem::replace(&mut self.mods, mods);
+        self.key(&key);
+        self.mods = held;
+    }
+
+    /// Does what a right-click menu row says, on what the menu was opened on.
+    fn run_act(&mut self, act: Act, target: Target) {
+        let ctrl = ModifiersState::CONTROL;
+        let ch = |c: &str| Key::Character(c.into());
+        let doc = self.history.doc().clone();
+        let clips: Vec<sat_doc::ClipId> = self
+            .arrange
+            .selection
+            .iter()
+            .filter_map(|p| doc.placements.get(p).map(|p| p.clip))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        match act {
+            Act::Split => self.press_key(ctrl, ch("e")),
+            Act::Duplicate | Act::DuplicateSection => self.press_key(ctrl, ch("d")),
+            Act::Copy => self.press_key(ctrl, ch("c")),
+            Act::Cut => self.press_key(ctrl, ch("x")),
+            Act::Paste => self.press_key(ctrl, ch("v")),
+            Act::SelectAll => self.press_key(ctrl, ch("a")),
+            Act::LoopSelection | Act::LoopSection => self.press_key(ctrl, ch("l")),
+            Act::Delete | Act::DeleteSection => self.press_key(ModifiersState::empty(), Key::Named(NamedKey::Delete)),
+            Act::RemoveMarker => self.press_key(ModifiersState::ALT, Key::Named(NamedKey::Delete)),
+            Act::InsertTime => self.press_key(ctrl, ch("i")),
+            Act::DeleteTime => self.press_key(ctrl | ModifiersState::SHIFT, Key::Named(NamedKey::Delete)),
+            Act::DuplicateTime => self.press_key(ctrl | ModifiersState::SHIFT, ch("d")),
+            Act::Consolidate => {
+                let ids: Vec<PlacementId> = self.arrange.selection.iter().copied().collect();
+                match arrange_edit::consolidate_ops(&doc, &ids) {
+                    Some((pid, ops)) => {
+                        self.edit("consolidate", ops);
+                        self.arrange.selection = [pid].into();
+                        if let Some(c) = self.history.doc().placements.get(&pid).map(|p| p.clip) {
+                            self.select_clip(c);
+                        }
+                    }
+                    None => eprintln!("consolidate joins notes clips on one track"),
+                }
+            }
+            Act::ToggleClipLoop => {
+                let ops = clips
+                    .iter()
+                    .filter_map(|c| doc.clips.get(c))
+                    .map(|c| Op::UpdateClip {
+                        id: c.id,
+                        props: sat_doc::ClipProps { looped: Some(!c.looped), ..Default::default() },
+                    })
+                    .collect();
+                self.edit("loop clip", ops);
+            }
+            Act::ColorClip => {
+                let ops = clips
+                    .iter()
+                    .filter_map(|c| doc.clips.get(c))
+                    .map(|c| Op::UpdateClip {
+                        id: c.id,
+                        props: sat_doc::ClipProps {
+                            color: Some(sat_ui::tracks::next_color(c.color)),
+                            ..Default::default()
+                        },
+                    })
+                    .collect();
+                self.edit("clip colour", ops);
+            }
+            Act::RenameClip => {
+                if let Some(c) = self.arrange.selected_clip {
+                    self.start_rename(Rename::Clip(c));
+                }
+            }
+            Act::OpenClip => {
+                self.panel = PanelView::Clip;
+                self.dock.open_panel();
+            }
+            Act::NewClip => {
+                if let Target::Lane(Some(t), at) = target {
+                    self.draw_clip(t, at);
+                }
+            }
+            Act::AddSection => {
+                let at = match target {
+                    Target::Lane(_, at) => at,
+                    _ => self.playback.playhead(),
+                };
+                let bar = Ticks::quarters(4);
+                let at = Ticks(at.0 - at.0.rem_euclid(bar.0)).max(Ticks::ZERO);
+                match sat_ui::song::add_section(&doc, at, Ticks(bar.0 * 8)) {
+                    Some((id, ops)) => {
+                        self.edit("add section", ops);
+                        self.arrange.selected_section = Some(id);
+                        self.start_rename(Rename::Section(id));
+                    }
+                    None => eprintln!("a section is already there"),
+                }
+            }
+            Act::RenameSection => {
+                if let Target::Section(id) = target {
+                    self.start_rename(Rename::Section(id));
+                }
+            }
+            Act::ColorSection => {
+                if let Target::Section(id) = target {
+                    let sections = doc
+                        .sections
+                        .iter()
+                        .map(|s| {
+                            if s.id == id {
+                                sat_doc::Section { color: sat_ui::tracks::next_color(s.color), ..s.clone() }
+                            } else {
+                                s.clone()
+                            }
+                        })
+                        .collect();
+                    self.edit("section colour", vec![Op::SetSections { sections }]);
+                }
+            }
+            _ => {
+                let Target::Header(t) = target else { return };
+                self.track_act(act, t);
+            }
+        }
+    }
+
+    /// A track header's menu row, for track `t`.
+    fn track_act(&mut self, act: Act, t: TrackId) {
+        let doc = self.history.doc().clone();
+        let Some(tr) = doc.tracks.get(&t) else { return };
+        match act {
+            Act::RenameTrack => self.start_rename(Rename::Track(t)),
+            Act::ColorTrack => self
+                .edit("track colour", vec![Op::SetTrackColor { id: t, color: sat_ui::tracks::next_color(tr.color) }]),
+            Act::DuplicateTrack => {
+                if let Some((id, ops)) = sat_ui::tracks::duplicate_track(&doc, t) {
+                    self.edit("duplicate track", ops);
+                    self.arrange.selected_track = Some(id);
+                }
+            }
+            Act::DeleteTrack => {
+                self.edit("delete track", vec![Op::RemoveTrack { id: t }]);
+                let d = self.history.doc();
+                self.arrange.selection.retain(|p| d.placements.contains_key(p));
+                if self.arrange.selected_clip.is_some_and(|c| !d.clips.contains_key(&c)) {
+                    self.arrange.selected_clip = None;
+                }
+                self.arrange.selected_track = None;
+            }
+            Act::AddTrack => self.add_track_after(TrackKind::Track, Some(t)),
+            Act::AddGroup => self.add_track_after(TrackKind::Group, Some(t)),
+            Act::AddReturn => self.add_track(TrackKind::Return),
+            Act::MoveUp | Act::MoveDown => {
+                if let Some(op) = sat_ui::tracks::move_by(&doc, t, act == Act::MoveDown) {
+                    self.edit("move track", vec![op]);
+                }
+            }
+            Act::Automation => self.toggle_lanes(t),
+            Act::Freeze => self.toggle_freeze(t),
+            Act::OpenTrack => self.open_track(t),
+            _ => {}
+        }
+    }
+
     /// `t` on the arrange snap (a sixteenth when snap is off, none with Alt).
     fn snap_tick(&self, t: Ticks) -> Ticks {
         let snap = if self.mods.alt_key() { None } else { Some(self.arrange.snap.unwrap_or(Ticks::sixteenths(1))) };
@@ -2050,14 +2376,34 @@ impl App {
         }
     }
 
-    /// Ends renaming a section, keeping the typed name (an empty one is ignored).
+    /// Starts typing a new name for a section, track or clip.
+    fn start_rename(&mut self, what: Rename) {
+        let doc = self.history.doc();
+        let name = match what {
+            Rename::Section(id) => doc.sections.iter().find(|s| s.id == id).map(|s| s.name.clone()),
+            Rename::Track(t) => doc.tracks.get(&t).map(|t| t.name.clone()),
+            Rename::Clip(c) => doc.clips.get(&c).map(|c| c.name.clone()),
+        };
+        self.arrange.renaming = name.map(|n| (what, n));
+    }
+
+    /// Ends renaming, keeping the typed name (an empty one is ignored).
     fn commit_rename(&mut self) {
-        let Some((id, name)) = self.arrange.renaming.take() else { return };
-        if name.trim().is_empty() {
+        let Some((what, name)) = self.arrange.renaming.take() else { return };
+        let name = name.trim().to_string();
+        if name.is_empty() {
             return;
         }
-        if let Some(ops) = sat_ui::song::rename_section(self.history.doc(), id, &name) {
-            self.edit("rename section", ops);
+        let doc = self.history.doc();
+        let ops = match what {
+            Rename::Section(id) => sat_ui::song::rename_section(doc, id, &name),
+            Rename::Track(id) => Some(vec![Op::RenameTrack { id, name }]),
+            Rename::Clip(id) => {
+                Some(vec![Op::UpdateClip { id, props: sat_doc::ClipProps { name: Some(name), ..Default::default() } }])
+            }
+        };
+        if let Some(ops) = ops {
+            self.edit("rename", ops);
         }
     }
 
@@ -2116,7 +2462,7 @@ impl App {
                 let range = sat_doc::LoopRange { start: sc.start, end: sc.end(), enabled: true };
                 self.edit("loop section", vec![Op::SetLoop { range }]);
             }
-            Key::Named(NamedKey::Enter) => self.arrange.renaming = Some((id, sc.name.clone())),
+            Key::Named(NamedKey::Enter) => self.start_rename(Rename::Section(id)),
             Key::Named(NamedKey::Escape) => self.arrange.selected_section = None,
             _ => return false,
         }
@@ -3730,9 +4076,21 @@ impl App {
     /// Adds a track (with the default voice patch), group or return after
     /// the last of its kind at the top level, and selects it.
     fn add_track(&mut self, kind: sat_doc::TrackKind) {
+        self.add_track_after(kind, None)
+    }
+
+    /// Adds a track or group right after `after` (in its group), or where
+    /// [`App::add_track`] puts it; a return always goes after the returns.
+    fn add_track_after(&mut self, kind: sat_doc::TrackKind, after: Option<TrackId>) {
         use sat_doc::TrackKind;
         let doc = self.history.doc();
         let roots: Vec<TrackId> = doc.root.iter().copied().collect();
+        let near = after
+            .filter(|t| {
+                kind != TrackKind::Return
+                    && doc.tracks.get(t).is_some_and(|x| matches!(x.kind, TrackKind::Track | TrackKind::Group))
+            })
+            .and_then(|t| sat_ui::tracks::position(doc, t));
         // tracks and groups before the returns, returns before the master
         let index = match kind {
             TrackKind::Return => roots.iter().take_while(|t| doc.tracks[t].kind != TrackKind::Master).count(),
@@ -3748,9 +4106,10 @@ impl App {
             _ => format!("track {n}"),
         };
         let color = sat_doc::Color((doc.tracks.len() % 8) as u8);
+        let (parent, index) = near.map_or((None, index), |(p, i)| (p, i + 1));
         let (id, op) = match kind {
-            TrackKind::Track => Op::add_track(name, None, index),
-            _ => Op::add_bus(kind, name, None, index),
+            TrackKind::Track => Op::add_track(name, parent, index),
+            _ => Op::add_bus(kind, name, parent, index),
         };
         let mut ops = Vec::new();
         let (ins, fx) = match &op {
@@ -3912,6 +4271,9 @@ impl App {
         if self.menu.take().is_some() && matches!(key, Key::Named(NamedKey::Escape)) {
             return;
         }
+        if self.context.take().is_some() && matches!(key, Key::Named(NamedKey::Escape)) {
+            return;
+        }
         if self.bank_focus
             && self.dock.side_of(EditorType::Bank).is_some()
             && matches!(key, Key::Named(NamedKey::Delete | NamedKey::Backspace))
@@ -3956,6 +4318,9 @@ impl App {
                 self.export(if shift { export::Span::Loop } else { export::Span::Song })
             }
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("q") => self.quit = true,
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("t") => {
+                self.add_track_after(sat_doc::TrackKind::Track, self.arrange.selected_track)
+            }
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("f") => {
                 if let Some(t) = self.arrange.selected_track {
                     self.toggle_freeze(t);
@@ -4149,6 +4514,10 @@ impl ApplicationHandler for App {
                 self.audio_drag_to();
                 self.roll_drag_to();
                 self.grid_drag_to();
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
+                self.right_press();
+                self.update_title();
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => match state {
                 ElementState::Pressed => self.press(),
@@ -4382,6 +4751,7 @@ fn main() {
         sel_drag: None,
         loop_drag: None,
         section_drag: None,
+        context: None,
         clipboard: Default::default(),
         auto_drag: None,
         panel_focus: false,
