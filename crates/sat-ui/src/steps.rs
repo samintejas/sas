@@ -125,10 +125,10 @@ impl StepGeom {
     }
 }
 
-/// The source module whose notes `clip`'s editor edits (see
-/// [`sat_modules::editing_source`]) and the editor it opens.
-pub fn source(doc: &Document, clip: ClipId) -> Option<(&Module, Editor)> {
-    let m = doc.modules.get(&sat_modules::editing_source(doc, clip)?)?;
+/// The source module whose notes `clip`'s editor edits (the source tab
+/// `pick`, see [`crate::panel::panel_source`]) and the editor it opens.
+pub fn source(doc: &Document, clip: ClipId, pick: Option<ModuleId>) -> Option<(&Module, Editor)> {
+    let m = doc.modules.get(&crate::panel::panel_source(doc, clip, pick)?)?;
     Some((m, sat_modules::editor_of(&m.kind)))
 }
 
@@ -157,8 +157,8 @@ pub const FIT_CARD_H: f64 = 190.0;
 
 /// How tall the step editor for `clip` is when it shows everything and no
 /// more (the bottom panel fits it), or `None` when the clip has none.
-pub fn fit_height(doc: &Document, clip: ClipId) -> Option<f64> {
-    let (m, editor) = source(doc, clip)?;
+pub fn fit_height(doc: &Document, clip: ClipId, pick: Option<ModuleId>) -> Option<f64> {
+    let (m, editor) = source(doc, clip, pick)?;
     let body = match editor {
         Editor::Drums => {
             let notes = sat_modules::effective_notes(doc, m.id, clip);
@@ -172,9 +172,15 @@ pub fn fit_height(doc: &Document, clip: ClipId) -> Option<f64> {
 }
 
 /// Lays out the step editor at `r` (the whole bottom panel) for `clip`.
-pub fn geometry(doc: &Document, clip: Option<ClipId>, r: Rect, view: &StepView) -> Option<StepGeom> {
+pub fn geometry(
+    doc: &Document,
+    clip: Option<ClipId>,
+    pick: Option<ModuleId>,
+    r: Rect,
+    view: &StepView,
+) -> Option<StepGeom> {
     let clip = doc.clips.get(&clip?)?;
-    let (m, editor) = source(doc, clip.id)?;
+    let (m, editor) = source(doc, clip.id, pick)?;
     let rate = match editor {
         Editor::Euclid | Editor::Turing => sat_modules::gen_steps(doc, m.id, clip.id)?.rate,
         Editor::Drums => DRUM_RATE,
@@ -275,18 +281,20 @@ struct Look {
 }
 
 /// Draws the step editor for the selected clip and returns its geometry.
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     p: &mut Painter<'_>,
     th: &Theme,
     doc: &Document,
     clip: Option<ClipId>,
+    pick: Option<ModuleId>,
     view: &StepView,
     tr: &TransportView,
     r: Rect,
 ) -> Option<StepGeom> {
     let c = &th.c;
-    let clip_ref = clip_bar(p, th, doc, clip, r)?;
-    let g = geometry(doc, clip, r, view)?;
+    let clip_ref = clip_bar(p, th, doc, clip, pick, r)?;
+    let g = geometry(doc, clip, pick, r, view)?;
     let m = &doc.modules[&g.module];
     let tools = Rect::new(r.x0, r.y0 + TABS_H, r.x1, r.y0 + TABS_H + TOOLS_H);
     let ty = tools.center().y;

@@ -88,7 +88,7 @@ pub struct Dock {
     pub left_w: f64,
     /// The bottom panel is open; collapsed, only its header shows.
     pub panel_open: bool,
-    /// Its height as drawn: eases towards the height of the editor shown.
+    /// Its height as drawn: the height of the editor shown.
     pub panel_h: f64,
     /// The height the piano roll and the mixer share.
     pub roll_h: f64,
@@ -130,17 +130,10 @@ impl Dock {
         }
     }
 
-    /// Eases the drawn height towards `kind`'s over `dt` seconds; true while
-    /// it is still moving.
-    pub fn ease(&mut self, kind: PanelKind, dt: f64) -> bool {
-        let t = self.target(kind);
-        let d = t - self.panel_h;
-        if d.abs() < 0.5 {
-            self.panel_h = t;
-            return false;
-        }
-        self.panel_h += d * (dt * 16.0).min(1.0);
-        true
+    /// Snaps the drawn height to `kind`'s at once: switching editors never
+    /// animates, so the panel is ready the frame it is asked for.
+    pub fn fit(&mut self, kind: PanelKind) {
+        self.panel_h = self.target(kind);
     }
 
     /// What a sidebar shows.
@@ -426,9 +419,9 @@ mod tests {
         d.remember(PanelKind::Tall);
         assert_eq!(d.target(PanelKind::Tall), 480.0);
         // a step editor shows at its fixed height, then the group comes back
-        while d.ease(PanelKind::Fixed(250.0), 0.016) {}
-        assert_eq!(d.panel_h, 250.0);
-        while d.ease(PanelKind::Tall, 0.016) {}
+        d.fit(PanelKind::Fixed(250.0));
+        assert_eq!(d.panel_h, 250.0, "in one frame, no easing");
+        d.fit(PanelKind::Tall);
         assert_eq!(d.panel_h, 480.0);
         // dragging a fixed editor does not resize it, or the group
         for h in [180.0, 600.0] {

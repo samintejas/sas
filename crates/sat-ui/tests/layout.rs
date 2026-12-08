@@ -251,8 +251,8 @@ mod roll {
     #[test]
     fn notes_grid_velocity_and_buttons_hit_where_drawn() {
         let d = demo();
-        let g = geometry(&d.doc, Some(d.selected), panel(), &RollView::default()).unwrap();
-        let (module, notes) = clip_notes(&d.doc, d.selected);
+        let g = geometry(&d.doc, Some(d.selected), None, panel(), &RollView::default()).unwrap();
+        let (module, notes) = clip_notes(&d.doc, d.selected, None);
         assert_eq!(g.module, module);
         let l = &g.layout;
         let n = notes[3];
@@ -278,24 +278,24 @@ mod roll {
     fn a_fixed_bottom_pitch_holds_the_rows_still() {
         let d = demo();
         let view = RollView { lo: Some(30), ..Default::default() };
-        let g = geometry(&d.doc, Some(d.selected), panel(), &view).unwrap();
+        let g = geometry(&d.doc, Some(d.selected), None, panel(), &view).unwrap();
         assert_eq!(g.layout.lo, 30);
         let top = RollView { lo: Some(127), ..Default::default() };
-        let g = geometry(&d.doc, Some(d.selected), panel(), &top).unwrap();
+        let g = geometry(&d.doc, Some(d.selected), None, panel(), &top).unwrap();
         assert_eq!(g.layout.hi, 127, "scrolling up stops with the top row at 127");
     }
 
     #[test]
     fn zooming_time_holds_the_tick_under_the_pointer() {
         let d = demo();
-        let g = geometry(&d.doc, Some(d.selected), panel(), &RollView::default()).unwrap();
+        let g = geometry(&d.doc, Some(d.selected), None, panel(), &RollView::default()).unwrap();
         let l = &g.layout;
         assert!(l.fits());
         let x = l.grid.x0 + l.grid.width() * 0.3;
         let at = l.tick_at(x);
         let (zoom, x0) = l.zoomed(3.0, x).unwrap();
         let view = RollView { zoom: Some(zoom), x0, ..Default::default() };
-        let g2 = geometry(&d.doc, Some(d.selected), panel(), &view).unwrap();
+        let g2 = geometry(&d.doc, Some(d.selected), None, panel(), &view).unwrap();
         assert!(!g2.layout.fits());
         assert!((g2.layout.tick_at(x).0 - at.0).abs() <= 2, "the tick under the pointer stays put");
         assert!(l.zoomed(0.2, x).is_none(), "zooming out past the clip fits it again");
@@ -306,12 +306,12 @@ mod roll {
         let mut d = demo();
         let short = RollView { row_h: 8.0, lo: Some(40), ..Default::default() };
         let tall = RollView { row_h: 24.0, lo: Some(40), ..Default::default() };
-        let a = geometry(&d.doc, Some(d.selected), panel(), &short).unwrap();
-        let b = geometry(&d.doc, Some(d.selected), panel(), &tall).unwrap();
+        let a = geometry(&d.doc, Some(d.selected), None, panel(), &short).unwrap();
+        let b = geometry(&d.doc, Some(d.selected), None, panel(), &tall).unwrap();
         assert!(a.layout.rows.len() > 2 * b.layout.rows.len());
         d.doc.key = sat_doc::Key { root: 9, scale: 2 }; // a minor
         let fold = RollView { fold: true, lo: Some(57), ..Default::default() };
-        let g = geometry(&d.doc, Some(d.selected), panel(), &fold).unwrap();
+        let g = geometry(&d.doc, Some(d.selected), None, panel(), &fold).unwrap();
         let l = &g.layout;
         assert!(l.rows.iter().all(|p| sat_ui::piano_roll::in_key(*p, d.doc.key)));
         assert_eq!(l.lo, 57);
@@ -327,8 +327,8 @@ mod roll {
     fn the_key_chooser_hits_roots_and_scales() {
         let d = demo();
         let open = RollView { key_menu: true, ..Default::default() };
-        let g = geometry(&d.doc, Some(d.selected), panel(), &open).unwrap();
-        let (_, notes) = clip_notes(&d.doc, d.selected);
+        let g = geometry(&d.doc, Some(d.selected), None, panel(), &open).unwrap();
+        let (_, notes) = clip_notes(&d.doc, d.selected, None);
         assert_eq!(g.hit(&notes, g.key.center()), RollHit::KeyButton);
         let m = g.key_menu.as_ref().unwrap();
         assert_eq!(g.hit(&notes, m.roots[9].center()), RollHit::Root(9));
@@ -343,8 +343,8 @@ mod roll {
     fn the_lane_under_the_notes_edits_velocity_or_a_clip_envelope() {
         let d = demo();
         let c = d.doc.clips.values().find(|c| c.name == "bass c").unwrap();
-        let (_, notes) = clip_notes(&d.doc, c.id);
-        let g = geometry(&d.doc, Some(c.id), panel(), &RollView::default()).unwrap();
+        let (_, notes) = clip_notes(&d.doc, c.id, None);
+        let g = geometry(&d.doc, Some(c.id), None, panel(), &RollView::default()).unwrap();
         assert!(g.envelope.is_none(), "velocity by default");
         for (k, r) in g.lanes {
             let want = if k == RollLane::Cc { RollHit::CcMenu } else { RollHit::Lane(k) };
@@ -352,14 +352,14 @@ mod roll {
         }
         // the cc picker lists the track's knobs; picking one is a hit on it
         let v = RollView { cc_menu: true, ..Default::default() };
-        let g = geometry(&d.doc, Some(c.id), panel(), &v).unwrap();
+        let g = geometry(&d.doc, Some(c.id), None, panel(), &v).unwrap();
         let m = g.cc_menu.clone().unwrap();
         let (i, e) = m.entries.iter().enumerate().find(|(_, e)| e.target.is_some()).unwrap();
         assert_eq!(g.hit(&notes, e.rect.center()), RollHit::CcPick(i));
         assert!(m.entries.iter().all(|e| m.rect.contains(e.rect.center())));
         // the pan lane shows the clip's envelope: points hit, empty space adds
         let v = RollView { lane: RollLane::EnvPan, ..Default::default() };
-        let g = geometry(&d.doc, Some(c.id), panel(), &v).unwrap();
+        let g = geometry(&d.doc, Some(c.id), None, panel(), &v).unwrap();
         let (_, pts) = g.envelope.clone().unwrap();
         assert_eq!(pts.len(), 3);
         assert!(matches!(g.hit(&notes, pts[1]), RollHit::Envelope { index: Some(1), .. }));
@@ -400,15 +400,61 @@ mod steps {
     #[test]
     fn piano_roll_clips_get_no_step_editor() {
         let d = demo();
-        assert_eq!(source(&d.doc, d.selected).unwrap().1, Editor::PianoRoll);
-        assert!(geometry(&d.doc, Some(d.selected), panel(), &StepView::default()).is_none());
+        assert_eq!(source(&d.doc, d.selected, None).unwrap().1, Editor::PianoRoll);
+        assert!(geometry(&d.doc, Some(d.selected), None, panel(), &StepView::default()).is_none());
+    }
+
+    #[test]
+    fn every_source_on_the_clips_grid_gets_a_tab() {
+        use sat_ui::dock::PanelKind;
+        use sat_ui::panel::PanelView;
+        use sat_ui::piano_roll::{open_grid_button, source_tabs};
+        let mut d = demo();
+        let clip = d.selected;
+        let track = d.doc.clips[&clip].track;
+        let grid = d.doc.tracks[&track].source_grid.unwrap();
+        // a euclid beside the clip's piano roll, not wired to it
+        let roll = sat_modules::editing_source(&d.doc, clip).unwrap();
+        let eu = ModuleId::new();
+        let kind = sat_modules::EUCLID;
+        let (params, pos) = (sat_modules::default_params(kind), (900.0, 900.0));
+        let op = Op::AddModule { id: eu, grid, kind: kind.into(), name: "euclid x".into(), params, pos };
+        let mut h = History::new(d.doc.clone(), 10);
+        h.apply("eu", [op]).unwrap();
+        d.doc = h.doc().clone();
+        let tabs = source_tabs(&d.doc, Some(clip), None, panel());
+        assert_eq!(tabs[0].module, roll, "the wired source comes first and shows");
+        assert!(tabs[0].on && tabs[0].wired);
+        let t = tabs.iter().find(|t| t.module == eu).expect("the euclid has a tab");
+        assert!(!t.on && !t.wired);
+        // tabs sit in the header, side by side, clear of the grid button
+        for w in tabs.windows(2) {
+            assert_eq!(w[0].rect.x1, w[1].rect.x0);
+        }
+        assert!(tabs.iter().all(|t| t.rect.y1 <= panel().y0 + sat_ui::panel::TABS_H));
+        assert!(tabs.last().unwrap().rect.x1 < open_grid_button(panel()).x0);
+        // picking it: the panel shows the euclid's step editor at its height
+        let pick = Some(eu);
+        assert!(source_tabs(&d.doc, Some(clip), pick, panel()).iter().any(|t| t.module == eu && t.on));
+        assert_eq!(source(&d.doc, clip, pick).unwrap().1, Editor::Euclid);
+        let g = geometry(&d.doc, Some(clip), pick, panel(), &StepView::default()).unwrap();
+        assert_eq!((g.module, g.editor), (eu, Editor::Euclid));
+        let kind = sat_ui::shell::panel_kind(&d.doc, PanelView::Clip, Some(clip), pick);
+        assert_eq!(kind, PanelKind::Fixed(sat_ui::steps::fit_height(&d.doc, clip, pick).unwrap()));
+        // a pick that is not one of a clip's sources falls back to its feed
+        let other = clip_of_other_track(&d.doc, track);
+        assert_eq!(sat_ui::panel::panel_source(&d.doc, other, pick), sat_modules::editing_source(&d.doc, other));
+    }
+
+    fn clip_of_other_track(d: &Document, track: TrackId) -> ClipId {
+        d.clips.values().find(|c| c.track != track && sat_modules::editing_source(d, c.id).is_some()).unwrap().id
     }
 
     #[test]
     fn drum_cells_pages_and_rows_hit_where_laid_out() {
         let d = demo();
         let groove = clip(&d.doc, "groove");
-        let g = geometry(&d.doc, Some(groove), panel(), &StepView::default()).unwrap();
+        let g = geometry(&d.doc, Some(groove), None, panel(), &StepView::default()).unwrap();
         assert_eq!(g.editor, Editor::Drums);
         assert_eq!((g.steps, g.pages.len()), (32, 2), "two bars of sixteenths");
         // one row per pad of the drums' rack, named after its sound
@@ -422,7 +468,7 @@ mod steps {
         assert_eq!(g.hit(c.rect.center()), StepHit::Cell { step: 5, pitch: 37 });
         assert_eq!(g.hit(g.pages[1].center()), StepHit::Page(1));
         // the second page shows steps 16..32, and an out-of-range page clamps
-        let g2 = geometry(&d.doc, Some(groove), panel(), &StepView { page: 7 }).unwrap();
+        let g2 = geometry(&d.doc, Some(groove), None, panel(), &StepView { page: 7 }).unwrap();
         assert_eq!(g2.page, 1);
         assert_eq!(g2.cells[0].step, 16);
         assert_eq!(g2.tick_of(16), Ticks::sixteenths(16));
@@ -437,7 +483,7 @@ mod steps {
     fn euclid_knobs_buttons_and_trigs_hit_where_laid_out() {
         let d = demo();
         let eu = clip(&d.doc, "euclid");
-        let g = geometry(&d.doc, Some(eu), panel(), &StepView::default()).unwrap();
+        let g = geometry(&d.doc, Some(eu), None, panel(), &StepView::default()).unwrap();
         assert_eq!(g.editor, Editor::Euclid);
         assert_eq!((g.steps, g.cells.len()), (16, 16));
         assert!(g.pages.is_empty());
@@ -675,8 +721,8 @@ mod chords {
     fn pads_lane_and_tools_hit_where_laid_out() {
         let d = demo();
         let clip = d.doc.clips.values().find(|c| c.name == "chords").unwrap().id;
-        assert_eq!(sat_ui::steps::fit_height(&d.doc, clip), Some(fit_height()));
-        let g = geometry(&d.doc, Some(clip), panel(), &ChordView::default()).unwrap();
+        assert_eq!(sat_ui::steps::fit_height(&d.doc, clip, None), Some(fit_height()));
+        let g = geometry(&d.doc, Some(clip), None, panel(), &ChordView::default()).unwrap();
         // seven triads, seven sevenths and seven borrowed chords
         assert_eq!(g.pads.len(), 21);
         assert_eq!(g.pad_for_key(0, 1), Some(Step::Degree(0, 3)));
@@ -693,7 +739,8 @@ mod chords {
         assert_eq!(g.hit(g.knobs[7].1.center()), ChordHit::Knob("rhythm"));
         // the selected chord's tools show only with a selection
         assert!(!g.buttons.iter().any(|(h, _)| *h == ChordHit::Delete));
-        let g = geometry(&d.doc, Some(clip), panel(), &ChordView { selected: Some(1), ..Default::default() }).unwrap();
+        let g = geometry(&d.doc, Some(clip), None, panel(), &ChordView { selected: Some(1), ..Default::default() })
+            .unwrap();
         let del = g.buttons.iter().find(|(h, _)| *h == ChordHit::Delete).unwrap().1;
         assert_eq!(g.hit(del.center()), ChordHit::Delete);
         for h in [ChordHit::Apply, ChordHit::ToRoll, ChordHit::Clear, ChordHit::Write, ChordHit::Preset(1)] {
@@ -702,6 +749,6 @@ mod chords {
         }
         // no chord builder, no chord editor
         let pads = d.doc.clips.values().find(|c| c.name == "pads").unwrap().id;
-        assert!(geometry(&d.doc, Some(pads), panel(), &ChordView::default()).is_none());
+        assert!(geometry(&d.doc, Some(pads), None, panel(), &ChordView::default()).is_none());
     }
 }
