@@ -85,6 +85,8 @@ pub struct SettingsView {
     pub snap: Option<Ticks>,
     /// The length a drawn note starts at.
     pub note_len: Ticks,
+    /// Stopping returns the playhead to where play started.
+    pub stop_returns: bool,
     /// The output device's name ("" when there is none).
     pub device: String,
     /// The output's sample rate in Hz.
@@ -110,6 +112,8 @@ pub enum SettingsHit {
     Snap(Option<Ticks>),
     /// A note length for drawing.
     NoteLen(Ticks),
+    /// What stopping does: return to where play started, or stay.
+    StopReturns(bool),
     /// The close button.
     Close,
     /// Somewhere in the window, on nothing.
@@ -191,6 +195,10 @@ impl SettingsLayout {
                 for (l, r) in segments(x1, row(1), 58.0, &note_lengths().map(|(l, _)| l)) {
                     controls.push((SettingsHit::NoteLen(l), r));
                 }
+                rows.push(("when playback stops", "shift space does the other", row(2)));
+                for (b, r) in segments(x1, row(2), 96.0, &[true, false]) {
+                    controls.push((SettingsHit::StopReturns(b), r));
+                }
             }
             Section::Keys => {}
         }
@@ -214,7 +222,7 @@ impl SettingsLayout {
 
 /// The shortcuts the keys section lists.
 pub const KEYS: [(&str, &str); 25] = [
-    ("space", "play / stop"),
+    ("space", "play / stop (shift: pause)"),
     ("r", "record"),
     ("l", "loop on / off"),
     ("ctrl k", "command palette"),
@@ -255,6 +263,7 @@ fn label(view: &SettingsView, h: SettingsHit) -> (String, bool) {
             let l = note_lengths().iter().find(|(x, _)| *x == n).map_or("", |(_, l)| *l);
             (l.into(), view.note_len == n)
         }
+        SettingsHit::StopReturns(b) => ((if b { "back to start" } else { "stay" }).into(), view.stop_returns == b),
         _ => (String::new(), false),
     }
 }
@@ -349,6 +358,7 @@ mod tests {
             section,
             ui_scale: 0.9,
             snap: Some(Ticks(PPQ)),
+            stop_returns: true,
             note_len: Ticks(PPQ / 4),
             device: "out".into(),
             sample_rate: 48000.0,

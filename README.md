@@ -186,7 +186,7 @@ the app: the device's rate).
 
 | Keys and mouse | Does |
 |---|---|
-| Space, Home, `l` | play / stop, back to the start, loop on / off |
+| Space, Shift+Space, Home, `l` | play, or stop and go back to where play started (clicking the ruler while playing moves that point); pause where it is; back to the start; loop on / off. Settings › editing swaps Space and Shift+Space |
 | top bar: stop, play, record, loop | stop (again: back to the start), play / pause, record onto the armed tracks (arming the selected track if none is; starts the transport; again: stop recording, keep playing), loop on / off |
 | an armed track's in / auto / off | monitor its input always, while stopped or recording, or never |
 | audio clip panel: drag gain, fade in, fade out or xfade up / down, double-click | change it (shift for fine steps), reset it |
