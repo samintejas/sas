@@ -51,7 +51,7 @@ use std::time::{Duration, Instant};
 use sat_compile::{Compiled, SourcePart};
 use sat_doc::sat_time::Ticks;
 use sat_doc::{
-    Breakpoint, CableId, ClipId, Document, Endpoint, GridKind, History, LaneId, ModuleId, Note, Op, ParamTarget,
+    Breakpoint, CableId, ClipId, Curve, Document, Endpoint, GridKind, History, LaneId, ModuleId, Note, Op, ParamTarget,
     PlacementId, PortRef, TrackFlag, TrackId, TrackKind,
 };
 use sat_engine::{Command, EngineHandle};
@@ -334,8 +334,29 @@ struct SelDrag {
     add: bool,
 }
 
+/// An entry of the lane picker: a lane to add, or a module whose
+/// parameters open in a second menu.
+#[derive(Debug, Clone)]
+enum LanePick {
+    Add(ParamTarget),
+    Module(ModuleId),
+}
+
+/// A drag on an automation lane.
+#[derive(Debug, Clone)]
+enum AutoDrag {
+    /// One point, from where the lane's points were.
+    Point { lane: LaneId, index: usize, pts: Vec<Breakpoint> },
+    /// The selected points together, from the press.
+    Many { lane: LaneId, sel: Vec<usize>, pts: Vec<Breakpoint>, press: Point },
+    /// Bend the segment that starts at `index`.
+    Bend { lane: LaneId, index: usize, pts: Vec<Breakpoint>, press: Point, start: f32, rising: bool },
+    /// Box-select points on a lane; `keep` is the selection to add to.
+    Box { lane: LaneId, from: Point, keep: Vec<usize> },
+}
+
 /// What a right-click menu was opened on.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Target {
     /// The selected clips.
     Clips,
@@ -345,6 +366,12 @@ enum Target {
     Header(TrackId),
     /// A song section.
     Section(sat_doc::SectionId),
+    /// The lane picker for a track.
+    Lanes(TrackId, Vec<LanePick>),
+    /// Points on a lane (the segment menu when one point).
+    Points(LaneId, Vec<usize>),
+    /// A lane's empty space.
+    AutoLane(LaneId),
 }
 
 /// A drag on a song section: its body (to move it and its music) or its
@@ -522,7 +549,7 @@ struct App {
     /// Placements copied or cut in the arrangement.
     clipboard: arrange_edit::Clipboard,
     /// A breakpoint being dragged: its lane, index, and the lane's points when the drag began.
-    auto_drag: Option<(LaneId, usize, Vec<Breakpoint>)>,
+    auto_drag: Option<AutoDrag>,
     /// The last press was in the bottom panel (keys go to its editor), else
     /// in the main view (keys edit clips there).
     panel_focus: bool,
@@ -611,6 +638,7 @@ impl App {
         self.arrange.selection.clear();
         self.arrange.time_sel = None;
         self.auto_drag = None;
+        self.arrange.auto_sel = None;
         self.playback.recompile(&doc);
         self.history = History::new(doc, 500);
         self.playback.locate(Ticks::ZERO);
@@ -1188,9 +1216,13 @@ impl App {
             }
             self.history.end_gesture();
         }
-        if self.auto_drag.take().is_some() {
-            self.arrange.active_point = None;
-            self.history.end_gesture();
+        match self.auto_drag.take() {
+            Some(AutoDrag::Box { .. }) => self.arrange.auto_box = None,
+            Some(_) => {
+                self.arrange.active_point = None;
+                self.history.end_gesture();
+            }
+            None => {}
         }
     }
 
@@ -1872,7 +1904,11 @@ impl App {
             return self.back_to_arrangement();
         }
         let Some(layout) = &self.layout else { return };
-        match layout.hit_with(Some(self.history.doc()), pt) {
+        let hit = layout.hit_with(Some(self.history.doc()), pt);
+        if !matches!(hit, Hit::AutoPoint { .. } | Hit::AutoLane { .. }) {
+            self.arrange.auto_sel = None;
+        }
+        match hit {
             Hit::Session(h) => self.session_hit(h),
             Hit::Clip { placement, clip } => {
                 self.arrange.selected_section = None;
@@ -1932,7 +1968,7 @@ impl App {
                 self.loop_drag = Some(LoopDrag { part, from: self.history.doc().loop_range, at, press: pt });
             }
             Hit::AutoToggle(t) => self.toggle_lanes(t),
-            Hit::LaneAdd(t) => self.add_lane(t),
+            Hit::LaneAdd(t) => self.open_lane_picker(t, None),
             Hit::LaneRemove(id) => self.edit("remove lane", vec![Op::RemoveLane { id }]),
             hit @ (Hit::AutoPoint { .. } | Hit::AutoLane { .. }) => self.press_lane(hit, double),
             Hit::Snap => self.arrange.snap = sat_ui::arrange::next_snap(self.arrange.snap),
@@ -2101,6 +2137,7 @@ impl App {
                     can(sat_ui::tracks::move_by(&doc, t, true).is_some(), "move down", "", Act::MoveDown),
                     ctx::Row::Line,
                     can(matches!(kind, TrackKind::Track | TrackKind::Group), "show automation", "", Act::Automation),
+                    can(matches!(kind, TrackKind::Track | TrackKind::Group), "automate a parameter…", "", Act::AddLane),
                     can(kind == TrackKind::Track, "freeze / unfreeze", "ctrl f", Act::Freeze),
                     ctx::item("open its grids", "double-click", Act::OpenTrack),
                 ];
@@ -2120,6 +2157,67 @@ impl App {
                     ctx::item("loop it", "ctrl l", Act::LoopSection),
                 ];
                 (rows, Target::Section(id))
+            }
+            Hit::AutoPoint { lane, index } => {
+                let mut which = self.picked(lane);
+                if !which.contains(&index) {
+                    which = vec![index];
+                    self.arrange.auto_sel = Some((lane, which.clone()));
+                }
+                let n = which.len();
+                let pl = if n > 1 { "s" } else { "" };
+                let rows = vec![
+                    ctx::Row::Heading(if n > 1 {
+                        format!("{n} points: curve after each")
+                    } else {
+                        "curve to the next point".into()
+                    }),
+                    ctx::item("linear", "", Act::CurveLinear),
+                    ctx::item("hold, then jump", "", Act::CurveHold),
+                    ctx::item("bend up", "alt drag", Act::CurveUp),
+                    ctx::item("bend down", "alt drag", Act::CurveDown),
+                    ctx::Row::Line,
+                    ctx::item(format!("delete point{pl}"), "del", Act::DeletePoints),
+                    ctx::item("select all points", "", Act::SelectLanePoints),
+                ];
+                (rows, Target::Points(lane, which))
+            }
+            Hit::AutoLane { lane: Some(lane), tick, .. } => {
+                let pts: Vec<Breakpoint> =
+                    doc.lanes.get(&lane).map(|l| l.points.iter().copied().collect()).unwrap_or_default();
+                let track = layout.autos.iter().find(|a| a.lane == Some(lane)).map(|a| a.track);
+                if let Some(t) = track {
+                    self.arrange.selected_track = Some(t);
+                }
+                let mut rows = Vec::new();
+                let target = match automation::segment_at(&pts, tick) {
+                    Some(i) => {
+                        rows.extend([
+                            ctx::Row::Heading("this segment".into()),
+                            ctx::item("linear", "", Act::CurveLinear),
+                            ctx::item("hold, then jump", "", Act::CurveHold),
+                            ctx::item("bend up", "alt drag", Act::CurveUp),
+                            ctx::item("bend down", "alt drag", Act::CurveDown),
+                            ctx::Row::Line,
+                        ]);
+                        Target::Points(lane, vec![i])
+                    }
+                    None => Target::AutoLane(lane),
+                };
+                let some = !pts.is_empty();
+                let can = |b: bool, label: &str, hint, act| {
+                    if b { ctx::item(label, hint, act) } else { ctx::off(label, hint) }
+                };
+                rows.extend([
+                    can(some, "select all points", "shift drag", Act::SelectLanePoints),
+                    can(some, "clear the lane", "", Act::ClearLane),
+                    ctx::item("remove the lane", "", Act::RemoveLane),
+                ]);
+                if track.is_some() {
+                    rows.push(ctx::Row::Line);
+                    rows.push(ctx::item("automate a parameter…", "+", Act::AddLane));
+                }
+                (rows, target)
             }
             Hit::SectionLane(at) | Hit::Ruler(at) | Hit::LoopStrip(_, at) => {
                 (vec![ctx::item("add a section here", "", Act::AddSection)], Target::Lane(None, at))
@@ -2252,6 +2350,69 @@ impl App {
                     self.edit("section colour", vec![Op::SetSections { sections }]);
                 }
             }
+            Act::Pick(n) => {
+                if let Target::Lanes(t, picks) = target {
+                    match picks.get(n as usize).cloned() {
+                        Some(LanePick::Add(x)) => self.add_lane_for(t, x),
+                        Some(LanePick::Module(m)) => self.open_lane_picker(t, Some(m)),
+                        None => {}
+                    }
+                }
+            }
+            Act::CurveLinear | Act::CurveHold | Act::CurveUp | Act::CurveDown | Act::DeletePoints => {
+                let Target::Points(lane, which) = target else { return };
+                let Some(l) = doc.lanes.get(&lane) else { return };
+                let pts: Vec<Breakpoint> = l.points.iter().copied().collect();
+                let (label, after, sel) = match act {
+                    Act::DeletePoints => ("delete points", automation::remove_all(&pts, &which), Vec::new()),
+                    _ => {
+                        let curve = match act {
+                            Act::CurveHold => Curve::Hold,
+                            Act::CurveUp => Curve::Bend(-0.5),
+                            Act::CurveDown => Curve::Bend(0.5),
+                            _ => Curve::Linear,
+                        };
+                        // a bend bows the same way whichever way the segment runs
+                        let after: Vec<Breakpoint> = which.iter().fold(pts.clone(), |v, &i| {
+                            let rising = pts.get(i + 1).is_some_and(|n| n.value >= pts[i].value);
+                            let c = match curve {
+                                Curve::Bend(k) if !rising => Curve::Bend(-k),
+                                c => c,
+                            };
+                            automation::set_curve(&v, &[i], c)
+                        });
+                        ("curve", after, which.clone())
+                    }
+                };
+                self.set_points(label, lane, after, sel);
+            }
+            Act::SelectLanePoints => {
+                let lane = match target {
+                    Target::AutoLane(l) | Target::Points(l, _) => l,
+                    _ => return,
+                };
+                let n = doc.lanes.get(&lane).map_or(0, |l| l.points.len());
+                self.arrange.auto_sel = (n > 0).then(|| (lane, (0..n).collect()));
+            }
+            Act::ClearLane => {
+                if let Target::AutoLane(lane) | Target::Points(lane, _) = target {
+                    self.set_points("clear lane", lane, Vec::new(), Vec::new());
+                }
+            }
+            Act::AddLane if matches!(target, Target::AutoLane(_) | Target::Points(..)) => {
+                let (Target::AutoLane(lane) | Target::Points(lane, _)) = target else { return };
+                let t =
+                    self.layout.as_ref().and_then(|l| l.autos.iter().find(|a| a.lane == Some(lane)).map(|a| a.track));
+                if let Some(t) = t {
+                    self.open_lane_picker(t, None);
+                }
+            }
+            Act::RemoveLane => {
+                if let Target::AutoLane(lane) | Target::Points(lane, _) = target {
+                    self.arrange.auto_sel = None;
+                    self.edit("remove lane", vec![Op::RemoveLane { id: lane }]);
+                }
+            }
             _ => {
                 let Target::Header(t) = target else { return };
                 self.track_act(act, t);
@@ -2291,6 +2452,7 @@ impl App {
                 }
             }
             Act::Automation => self.toggle_lanes(t),
+            Act::AddLane => self.open_lane_picker(t, None),
             Act::Freeze => self.toggle_freeze(t),
             Act::OpenTrack => self.open_track(t),
             _ => {}
@@ -2498,8 +2660,7 @@ impl App {
     /// The track's lanes: shown or hidden, or a gain lane started when it has none.
     fn toggle_lanes(&mut self, t: TrackId) {
         let doc = self.history.doc();
-        let has = automation::lane_targets(t).iter().any(|x| automation::lane_of(doc, x).is_some());
-        if has {
+        if automation::has_lanes(doc, t) {
             if !self.arrange.hidden_lanes.remove(&t) {
                 self.arrange.hidden_lanes.insert(t);
             }
@@ -2509,35 +2670,148 @@ impl App {
         }
     }
 
-    /// Adds the track's next lane that does not exist yet (gain, then pan).
-    fn add_lane(&mut self, t: TrackId) {
+    /// Opens the lane picker for track `t` at the pointer: gain, pan and
+    /// the track's macros, then its modules (each opens its parameters);
+    /// with `module`, that module's parameters.
+    fn open_lane_picker(&mut self, t: TrackId, module: Option<ModuleId>) {
         let doc = self.history.doc();
-        if let Some(target) = automation::lane_targets(t).into_iter().find(|x| automation::lane_of(doc, x).is_none()) {
-            self.edit("add lane", vec![Op::AddLane { id: LaneId::new(), target }]);
+        let mut rows = Vec::new();
+        let mut picks = Vec::new();
+        let free = |x: &ParamTarget| automation::lane_of(doc, x).is_none();
+        let mut pick = |rows: &mut Vec<ctx::Row>, label: String, hint: &'static str, p: LanePick, on: bool| {
+            if on {
+                rows.push(ctx::item(label, hint, Act::Pick(picks.len() as u16)));
+                picks.push(p);
+            } else {
+                rows.push(ctx::off(label, "added"));
+            }
+        };
+        match module {
+            Some(m) => {
+                let Some(md) = doc.modules.get(&m) else { return };
+                rows.push(ctx::Row::Heading(md.name.clone()));
+                for sp in sat_modules::params_of(&md.kind) {
+                    let x = ParamTarget::Module { module: m, param: sp.key.into() };
+                    let on = free(&x);
+                    pick(&mut rows, sp.label.to_string(), "", LanePick::Add(x), on);
+                }
+            }
+            None => {
+                rows.push(ctx::Row::Heading("mixer".into()));
+                for x in automation::lane_targets(t) {
+                    let on = free(&x);
+                    pick(&mut rows, automation::target_name(&x).to_string(), "", LanePick::Add(x), on);
+                }
+                let mut heading = None;
+                for (x, label) in sat_ui::piano_roll::cc_targets(doc, t) {
+                    match x {
+                        None => heading = Some(label),
+                        Some(x @ ParamTarget::Macro { .. }) => {
+                            if let Some(h) = heading.take() {
+                                rows.push(ctx::Row::Heading(h));
+                            }
+                            let on = free(&x);
+                            pick(&mut rows, label, "", LanePick::Add(x), on);
+                        }
+                        Some(ParamTarget::Module { module, .. }) => {
+                            // one row per module; its parameters open in a second menu
+                            if heading.take().is_some() {
+                                if !rows.iter().any(|r| matches!(r, ctx::Row::Heading(h) if h == "modules")) {
+                                    rows.push(ctx::Row::Heading("modules".into()));
+                                }
+                                let name = doc.modules.get(&module).map_or_else(String::new, |m| m.name.clone());
+                                pick(&mut rows, format!("{name} ›"), "", LanePick::Module(module), true);
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
         }
+        let window = self.shell.map_or(Rect::ZERO, |sl| Rect::new(0.0, 0.0, sl.topbar.x1, sl.status.y1));
+        self.context = Some((ContextMenu::new(rows, self.cursor, window), Target::Lanes(t, picks)));
     }
 
-    /// A press on a lane: on a point, drag it (double-click deletes it); on
+    /// Adds a lane for `target` under track `t` and shows the track's lanes.
+    fn add_lane_for(&mut self, t: TrackId, target: ParamTarget) {
+        if automation::lane_of(self.history.doc(), &target).is_none() {
+            self.edit("add lane", vec![Op::AddLane { id: LaneId::new(), target }]);
+        }
+        self.arrange.hidden_lanes.remove(&t);
+    }
+
+    /// Sets the lane's points, selecting `sel` among them.
+    fn set_points(&mut self, label: &str, lane: LaneId, pts: Vec<Breakpoint>, sel: Vec<usize>) {
+        self.edit(label, vec![Op::SetLanePoints { id: lane, points: pts.into() }]);
+        self.arrange.auto_sel = (!sel.is_empty()).then_some((lane, sel));
+    }
+
+    /// The selected points of `lane`.
+    fn picked(&self, lane: LaneId) -> Vec<usize> {
+        self.arrange.auto_sel.as_ref().filter(|(id, _)| *id == lane).map(|(_, v)| v.clone()).unwrap_or_default()
+    }
+
+    /// A press on a lane: on a point, drag it (with the other selected
+    /// points; shift toggles it in the selection, double-click deletes it);
+    /// alt on a segment bends it; shift on empty space box-selects; on
     /// empty space, add a point there (creating the lane if needed) and drag it.
     fn press_lane(&mut self, hit: Hit, double: bool) {
-        let snap = if self.mods.alt_key() { None } else { Some(Ticks::sixteenths(1)) };
+        let alt = self.mods.alt_key();
+        let shift = self.mods.shift_key();
+        let snap = if alt { None } else { Some(Ticks::sixteenths(1)) };
         match hit {
             Hit::AutoPoint { lane, index } => {
                 let Some(l) = self.history.doc().lanes.get(&lane) else { return };
                 let pts: Vec<Breakpoint> = l.points.iter().copied().collect();
+                let mut sel = self.picked(lane);
                 if double {
-                    self.edit(
-                        "delete point",
-                        vec![Op::SetLanePoints { id: lane, points: automation::remove(&pts, index).into() }],
-                    );
+                    let which = if sel.contains(&index) { sel } else { vec![index] };
+                    self.set_points("delete point", lane, automation::remove_all(&pts, &which), Vec::new());
                     self.arrange.active_point = None;
                     return;
                 }
+                if shift {
+                    match sel.iter().position(|i| *i == index) {
+                        Some(k) => {
+                            sel.remove(k);
+                        }
+                        None => sel.push(index),
+                    }
+                    self.arrange.auto_sel = (!sel.is_empty()).then_some((lane, sel));
+                    return;
+                }
                 self.history.begin_gesture("move point");
+                if sel.len() > 1 && sel.contains(&index) {
+                    self.auto_drag = Some(AutoDrag::Many { lane, sel, pts, press: self.cursor });
+                    return;
+                }
+                self.arrange.auto_sel = Some((lane, vec![index]));
                 self.arrange.active_point = Some((lane, index));
-                self.auto_drag = Some((lane, index, pts));
+                self.auto_drag = Some(AutoDrag::Point { lane, index, pts });
+            }
+            Hit::AutoLane { lane: Some(lane), .. } if shift => {
+                let keep = self.picked(lane);
+                self.auto_drag = Some(AutoDrag::Box { lane, from: self.cursor, keep });
+            }
+            Hit::AutoLane { lane: Some(lane), tick, .. }
+                if alt
+                    && self.history.doc().lanes.get(&lane).is_some_and(|l| {
+                        automation::segment_at(&l.points.iter().copied().collect::<Vec<_>>(), tick).is_some()
+                    }) =>
+            {
+                let pts: Vec<Breakpoint> = self.history.doc().lanes[&lane].points.iter().copied().collect();
+                let Some(index) = automation::segment_at(&pts, tick) else { return };
+                let start = match pts[index].curve {
+                    Curve::Bend(k) => k,
+                    _ => 0.0,
+                };
+                let rising = pts[index + 1].value >= pts[index].value;
+                self.history.begin_gesture("bend");
+                self.arrange.auto_sel = None;
+                self.auto_drag = Some(AutoDrag::Bend { lane, index, pts, press: self.cursor, start, rising });
             }
             Hit::AutoLane { track, lane, tick, pos } => {
+                self.arrange.auto_sel = None;
                 let doc = self.history.doc();
                 let mut ops = Vec::new();
                 let (id, target, pts) = match lane.and_then(|id| doc.lanes.get(&id)) {
@@ -2554,23 +2828,60 @@ impl App {
                 self.history.begin_gesture("add point");
                 self.edit("add point", ops);
                 self.arrange.active_point = Some((id, index));
-                self.auto_drag = Some((id, index, after));
+                self.auto_drag = Some(AutoDrag::Point { lane: id, index, pts: after });
             }
             _ => {}
         }
     }
 
     fn auto_drag_to(&mut self) {
-        let (Some((lane, index, pts)), Some(l)) = (self.auto_drag.clone(), self.layout.as_ref()) else { return };
+        let (Some(d), Some(l)) = (self.auto_drag.clone(), self.layout.as_ref()) else { return };
         let doc = self.history.doc();
+        let lane = match &d {
+            AutoDrag::Point { lane, .. }
+            | AutoDrag::Many { lane, .. }
+            | AutoDrag::Bend { lane, .. }
+            | AutoDrag::Box { lane, .. } => *lane,
+        };
         let Some(target) = doc.lanes.get(&lane).map(|x| x.target.clone()) else { return };
         let Some(a) = l.autos.iter().find(|a| a.lane == Some(lane)) else { return };
         let snap = if self.mods.alt_key() { None } else { Some(Ticks::sixteenths(1)) };
-        let tick = arrange_edit::snap_round(l.tick_at(self.cursor.x), snap).max(Ticks::ZERO);
-        let value = automation::value_at(doc, &target, automation::pos_at(a.rect, self.cursor.y));
-        let after = automation::move_point(&pts, index, tick, value);
+        let (after, sel) = match d {
+            AutoDrag::Point { index, pts, .. } => {
+                let tick = arrange_edit::snap_round(l.tick_at(self.cursor.x), snap).max(Ticks::ZERO);
+                let value = automation::value_at(doc, &target, automation::pos_at(a.rect, self.cursor.y));
+                (automation::move_point(&pts, index, tick, value), vec![index])
+            }
+            AutoDrag::Many { sel, pts, press, .. } => {
+                let dt = l.tick_at(self.cursor.x) - l.tick_at(press.x);
+                let dt = arrange_edit::snap_round(dt, snap);
+                let dpos = automation::pos_at(a.rect, self.cursor.y) - automation::pos_at(a.rect, press.y);
+                automation::move_points(doc, &target, &pts, &sel, dt, dpos)
+            }
+            AutoDrag::Bend { index, pts, press, start, rising, .. } => {
+                let k = automation::bend_for(start, press.y - self.cursor.y, rising);
+                let curve = if k == 0.0 { Curve::Linear } else { Curve::Bend(k) };
+                (automation::set_curve(&pts, &[index], curve), Vec::new())
+            }
+            AutoDrag::Box { from, keep, .. } => {
+                let b = Rect::from_points(from, self.cursor);
+                self.arrange.auto_box = Some(b);
+                let mut sel = keep;
+                sel.extend(a.points.iter().enumerate().filter(|(_, q)| b.contains(**q)).map(|(i, _)| i));
+                sel.sort_unstable();
+                sel.dedup();
+                self.arrange.auto_sel = (!sel.is_empty()).then_some((lane, sel));
+                return;
+            }
+        };
         if doc.lanes.get(&lane).is_some_and(|x| x.points.iter().ne(after.iter())) {
             self.edit("move point", vec![Op::SetLanePoints { id: lane, points: after.into() }]);
+        }
+        if !sel.is_empty() {
+            if sel.len() == 1 {
+                self.arrange.active_point = Some((lane, sel[0]));
+            }
+            self.arrange.auto_sel = Some((lane, sel));
         }
     }
 
@@ -2906,6 +3217,23 @@ impl App {
     fn arrange_key(&mut self, key: &Key) -> bool {
         if self.panel_focus || self.view != MainView::Arrange || self.clip_drag.is_some() {
             return false;
+        }
+        if let Some((lane, which)) = self.arrange.auto_sel.clone() {
+            match key {
+                Key::Named(NamedKey::Delete | NamedKey::Backspace) => {
+                    if let Some(l) = self.history.doc().lanes.get(&lane) {
+                        let pts: Vec<Breakpoint> = l.points.iter().copied().collect();
+                        self.set_points("delete points", lane, automation::remove_all(&pts, &which), Vec::new());
+                    }
+                    self.arrange.active_point = None;
+                    return true;
+                }
+                Key::Named(NamedKey::Escape) => {
+                    self.arrange.auto_sel = None;
+                    return true;
+                }
+                _ => {}
+            }
         }
         let doc = self.history.doc().clone();
         let ctrl = self.mods.control_key() || self.mods.super_key();

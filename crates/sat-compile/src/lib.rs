@@ -317,9 +317,10 @@ type ValueFn = Box<dyn Fn(f32) -> f32>;
 /// What each macro drives: (node, param, spec, bind).
 type MacroMap = HashMap<ParamTarget, Vec<(NodeId, Param, &'static sat_modules::ParamSpec, MacroBind)>>;
 
-/// The clip lanes for macros and module parameters (CC lanes): one
-/// [`ParamAuto`] per engine parameter they drive, with each clip's lane
-/// converted to the parameter's own units and the clips' placements.
+/// The clip lanes (CC lanes) and arrangement lanes for macros and module
+/// parameters: one [`ParamAuto`] per engine parameter they drive, with each
+/// clip's lane converted to the parameter's own units and the clips'
+/// placements, and the arrangement's lane for where no clip lane plays.
 fn clip_lanes(
     doc: &Document,
     params: &HashMap<ParamTarget, (NodeId, Param, Conv)>,
@@ -335,9 +336,19 @@ fn clip_lanes(
     for track in doc.tracks_in_order() {
         let Some(&strip) = strips.get(&track) else { continue };
         let clips: Vec<&Clip> = doc.clips_on(track).collect();
+        let owner = |t: &ParamTarget| {
+            match t {
+                ParamTarget::Module { module, .. } => doc.modules.get(module).and_then(|m| doc.grids.get(&m.grid)),
+                ParamTarget::Macro { grid, .. } => doc.grids.get(grid),
+                _ => None,
+            }
+            .map(|g| g.track)
+        };
+        let arranged = doc.lanes.values().map(|l| &l.target).filter(|t| owner(t) == Some(track));
         let mut targets: Vec<&ParamTarget> = clips
             .iter()
             .flat_map(|c| c.envelopes.keys())
+            .chain(arranged)
             .filter(|t| matches!(t, ParamTarget::Module { .. } | ParamTarget::Macro { .. }))
             .collect();
         targets.sort();
@@ -387,7 +398,15 @@ fn clip_lanes(
                     }
                 }
                 spans.sort_by_key(|s| s.start);
-                out.push(ParamAuto::new(strip, node, param, conv(base), lanes, spans));
+                let lane = doc
+                    .lanes
+                    .values()
+                    .find(|l| &l.target == target)
+                    .and_then(|l| points_automation_with(&l.points, tempo, sr, &conv));
+                if lanes.is_empty() && lane.is_none() {
+                    continue;
+                }
+                out.push(ParamAuto::new(strip, node, param, conv(base), lanes, spans).with_lane(lane));
             }
         }
     }

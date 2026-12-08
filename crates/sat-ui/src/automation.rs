@@ -7,9 +7,104 @@ use vello::kurbo::Rect;
 
 use crate::controls;
 
-/// The lanes a track can show under its row, in order.
+/// The mixer lanes every track can show under its row, in order.
 pub fn lane_targets(t: TrackId) -> [ParamTarget; 2] {
     [ParamTarget::Gain(t), ParamTarget::Pan(t)]
+}
+
+/// Everything on track `t` an arrangement lane can drive, as (target or
+/// heading, label), in order: gain and pan, then the track's macros and
+/// the parameters of its instrument and fx modules.
+pub fn track_targets(doc: &Document, t: TrackId) -> Vec<(Option<ParamTarget>, String)> {
+    let mut out: Vec<(Option<ParamTarget>, String)> =
+        lane_targets(t).into_iter().map(|x| (Some(x.clone()), target_name(&x).to_string())).collect();
+    out.extend(crate::piano_roll::cc_targets(doc, t));
+    out
+}
+
+/// The lanes shown under track `t`, in [`track_targets`] order.
+pub fn track_lanes(doc: &Document, t: TrackId) -> Vec<&Lane> {
+    track_targets(doc, t).iter().filter_map(|(x, _)| x.as_ref()).filter_map(|x| lane_of(doc, x)).collect()
+}
+
+/// Whether track `t` has any lane.
+pub fn has_lanes(doc: &Document, t: TrackId) -> bool {
+    !track_lanes(doc, t).is_empty()
+}
+
+/// What a lane header calls its lane: "gain", a macro's name, or
+/// "module · param".
+pub fn lane_name(doc: &Document, target: &ParamTarget) -> String {
+    crate::piano_roll::cc_name(doc, target)
+}
+
+/// The tension of a bend dragged `dy` px (up is positive) over a segment
+/// that rises (`rising`) or falls: dragging up bows the line up.
+pub fn bend_for(start: f32, dy: f64, rising: bool) -> f32 {
+    let k = (start as f64 + dy / 120.0 * if rising { -1.0 } else { 1.0 }).clamp(-1.0, 1.0);
+    if k.abs() < 0.03 { 0.0 } else { (k * 100.0).round() as f32 / 100.0 }
+}
+
+/// The index of the point that starts the segment holding `tick`, if
+/// `tick` is between two points.
+pub fn segment_at(points: &[Breakpoint], tick: Ticks) -> Option<usize> {
+    let i = points.partition_point(|p| p.tick <= tick);
+    (i > 0 && i < points.len()).then(|| i - 1)
+}
+
+/// `points` with the segments starting at `which` given `curve`.
+pub fn set_curve(points: &[Breakpoint], which: &[usize], curve: Curve) -> Vec<Breakpoint> {
+    let mut v = points.to_vec();
+    for &i in which {
+        if let Some(p) = v.get_mut(i) {
+            p.curve = curve;
+        }
+    }
+    v
+}
+
+/// `points` without the points in `which`.
+pub fn remove_all(points: &[Breakpoint], which: &[usize]) -> Vec<Breakpoint> {
+    points.iter().enumerate().filter(|(i, _)| !which.contains(i)).map(|(_, p)| *p).collect()
+}
+
+/// `from` (a lane's points) with the points in `which` moved by `dt` and
+/// `dpos` (in lane heights), each value moved on its target's own scale.
+/// The moved points keep their order and stay between the points that
+/// did not move; the result is sorted and returns the new indices of the
+/// moved points.
+pub fn move_points(
+    doc: &Document,
+    target: &ParamTarget,
+    from: &[Breakpoint],
+    which: &[usize],
+    dt: Ticks,
+    dpos: f64,
+) -> (Vec<Breakpoint>, Vec<usize>) {
+    let mut sel: Vec<usize> = which.iter().copied().filter(|i| *i < from.len()).collect();
+    sel.sort_unstable();
+    sel.dedup();
+    let (Some(&lo_i), Some(&hi_i)) = (sel.first(), sel.last()) else { return (from.to_vec(), Vec::new()) };
+    // the block moves no further than the unmoved points either side of it
+    let lo = from[..lo_i].last().map_or(Ticks::ZERO, |p| p.tick + Ticks(1));
+    let hi = from.get(hi_i + 1).map(|p| p.tick - Ticks(1));
+    let first = from[lo_i].tick;
+    let last = from[hi_i].tick;
+    let mut dt = dt.max(lo - first);
+    if let Some(hi) = hi {
+        dt = dt.min(hi - last);
+    }
+    let mut v = from.to_vec();
+    for &i in &sel {
+        v[i].tick += dt;
+        v[i].value = value_at(doc, target, pos_of(doc, target, v[i].value) + dpos);
+    }
+    // points between the moved ones that were not selected keep their place
+    let mut tagged: Vec<(Breakpoint, bool)> = v.into_iter().enumerate().map(|(i, p)| (p, sel.contains(&i))).collect();
+    tagged.sort_by_key(|(p, moved)| (p.tick, !*moved));
+    tagged.dedup_by(|b, a| a.0.tick == b.0.tick);
+    let idx = tagged.iter().enumerate().filter(|(_, (_, m))| *m).map(|(i, _)| i).collect();
+    (tagged.into_iter().map(|(p, _)| p).collect(), idx)
 }
 
 /// The lane driving `target`, if there is one.
@@ -145,6 +240,31 @@ mod tests {
         assert_eq!(move_point(&pts, 1, Ticks(-5), 2.0)[1], bp(1, 2.0));
         assert_eq!(move_point(&pts, 0, Ticks(-5), 3.0)[0], bp(0, 3.0));
         assert_eq!(remove(&pts, 1), vec![bp(0, 0.0), bp(200, 0.0)]);
+    }
+
+    #[test]
+    fn segments_and_curves() {
+        let pts = [bp(0, 0.0), bp(100, 1.0), bp(200, 0.0)];
+        assert_eq!(segment_at(&pts, Ticks(50)), Some(0));
+        assert_eq!(segment_at(&pts, Ticks(150)), Some(1));
+        assert_eq!(segment_at(&pts, Ticks(250)), None);
+        let v = set_curve(&pts, &[1], Curve::Hold);
+        assert_eq!(v[1].curve, Curve::Hold);
+        assert_eq!(remove_all(&pts, &[0, 2]).len(), 1);
+        assert!(bend_for(0.0, 60.0, true) < 0.0 && bend_for(0.0, 60.0, false) > 0.0);
+        assert_eq!(bend_for(0.0, 1.0, true), 0.0);
+    }
+
+    #[test]
+    fn moved_points_stay_between_the_unmoved_ones() {
+        let doc = Document::new(1);
+        let t = ParamTarget::Tempo;
+        let pts = [bp(0, 100.0), bp(100, 120.0), bp(200, 130.0), bp(300, 100.0)];
+        let (v, idx) = move_points(&doc, &t, &pts, &[1, 2], Ticks(500), 0.0);
+        assert_eq!(v.iter().map(|p| p.tick.0).collect::<Vec<_>>(), vec![0, 199, 299, 300]);
+        assert_eq!(idx, vec![1, 2]);
+        let (v, _) = move_points(&doc, &t, &pts, &[1, 2], Ticks(-20), 0.0);
+        assert_eq!(v[1].tick, Ticks(80));
     }
 
     #[test]

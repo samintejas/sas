@@ -694,5 +694,25 @@ pub fn demo() -> Demo {
     for op in b.ops {
         apply(&mut doc, op).expect("demo ops are valid");
     }
+    // the bass filter opens across the verse and snaps shut for the break
+    let filter =
+        doc.tracks[&bass].instrument_grid.and_then(|g| doc.modules_on(g).find(|m| m.kind == FILTER).map(|m| m.id));
+    if let Some(module) = filter {
+        let lane = LaneId::new();
+        let pt = |bar: i64, value: f32, curve| Breakpoint { tick: bars(bar), value, curve };
+        for op in [
+            Op::AddLane { id: lane, target: ParamTarget::Module { module, param: "cutoff".into() } },
+            Op::SetLanePoints {
+                id: lane,
+                points: Vector::from(vec![
+                    pt(4, 180.0, Curve::Bend(0.6)),
+                    pt(12, 5000.0, Curve::Hold),
+                    pt(13, 180.0, Curve::Linear),
+                ]),
+            },
+        ] {
+            apply(&mut doc, op).expect("demo ops are valid");
+        }
+    }
     Demo { doc, selected, sounds }
 }
