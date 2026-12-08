@@ -1368,6 +1368,27 @@ impl App {
         }
         self.arrange.selected_clip = Some(clip);
         self.arrange.selected_track = self.history.doc().clips.get(&clip).map(|c| c.track);
+        self.follow_clip();
+    }
+
+    /// A grid on screen moves to the selected clip's track: the same kind
+    /// of grid if that track has one, else its instrument, else its fx.
+    fn follow_clip(&mut self) {
+        let MainView::Grid(g) = self.view else { return };
+        let doc = self.history.doc();
+        let Some(track) = self.arrange.selected_clip.and_then(|c| doc.clips.get(&c)).map(|c| c.track) else {
+            return;
+        };
+        let Some(here) = doc.grids.get(&g) else { return };
+        if here.track == track {
+            return;
+        }
+        let kinds = grid::grid_kinds(doc, track);
+        let kind =
+            [here.kind, GridKind::Instrument, GridKind::Fx].into_iter().find(|k| kinds.iter().any(|(gk, _)| gk == k));
+        if let Some(k) = kind {
+            self.open_grid(Some(track), k);
+        }
     }
 
     /// The edited clip, its source module, its notes and its length.

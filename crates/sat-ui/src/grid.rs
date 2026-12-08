@@ -644,8 +644,16 @@ fn chip(p: &mut Painter<'_>, th: &Theme, r: Rect, label: &str, icon: Option<Icon
 
 /// The track list beside the canvas: the grid's track is highlighted, a
 /// click shows another track's grid of the same kind.
-fn draw_tracks(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &GridLayout, levels: &crate::mixer::Levels) {
+fn draw_tracks(
+    p: &mut Painter<'_>,
+    th: &Theme,
+    doc: &Document,
+    l: &GridLayout,
+    levels: &crate::mixer::Levels,
+    selected_clip: Option<ClipId>,
+) {
     let c = &th.c;
+    let clip = selected_clip.and_then(|id| doc.clips.get(&id));
     p.rect(l.track_list, c.bg_surface);
     p.vline(l.track_list.x1 - 0.5, l.track_list.y0, l.track_list.y1, c.border_default);
     for row in &l.tracks {
@@ -663,7 +671,15 @@ fn draw_tracks(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &GridLayout, 
         let x = r.x0 + 10.0 + 8.0 * row.depth as f64;
         let name = if master { "master" } else { t.name.as_str() };
         let tc = if has { c.text_strong } else { c.text_secondary };
-        p.text_fit(x, r.center().y, name, &TextStyle::sans(12.0, tc).medium(), row.mute.x0 - x - 14.0);
+        // the selected clip's track carries the clip icon, wherever the grid is
+        let mut name_w = row.mute.x0 - x - 14.0;
+        if let Some(cl) = clip.filter(|cl| cl.track == row.track) {
+            let ix = row.mute.x0 - 28.0;
+            let cy = r.center().y;
+            icons::draw(p, Icon::Clip, Rect::new(ix, cy - 5.5, ix + 11.0, cy + 5.5), th.track(cl.color.0));
+            name_w -= 16.0;
+        }
+        p.text_fit(x, r.center().y, name, &TextStyle::sans(12.0, tc).medium(), name_w);
         let (lv, rv) = levels.get(&row.track).copied().unwrap_or((0.0, 0.0));
         let m = Rect::new(row.mute.x0 - 10.0, r.y0 + 6.0, row.mute.x0 - 4.0, r.y1 - 6.0);
         crate::controls::meter(p, m, crate::controls::meter_pos(lv), crate::controls::meter_pos(rv));
@@ -699,6 +715,32 @@ fn preview_clip(doc: &Document, m: ModuleId, selected: Option<ClipId>) -> Option
         i += 1;
     }
     selected.filter(|s| feeds.contains(s)).or(feeds.first().copied())
+}
+
+/// The modules that make `clip`'s notes: whatever is wired, directly or
+/// through note processors and modulators, into its inlet.
+pub fn clip_chain(doc: &Document, clip: ClipId) -> Vec<ModuleId> {
+    let mut chain: Vec<ModuleId> = Vec::new();
+    let mut i = 0;
+    if let Some(k) = doc.inlet_cable(clip) {
+        chain.push(k.from.module);
+    }
+    while i < chain.len() {
+        let to = chain[i];
+        for k in doc.cables.values() {
+            if matches!(&k.to, Endpoint::Port(p) if p.module == to) && !chain.contains(&k.from.module) {
+                chain.push(k.from.module);
+            }
+        }
+        i += 1;
+    }
+    chain
+}
+
+/// The selected clip, when it plays on the grid's track: the grid is its
+/// context and shows it.
+fn focus(doc: &Document, l: &GridLayout, selected: Option<ClipId>) -> Option<ClipId> {
+    selected.filter(|id| doc.clips.get(id).is_some_and(|c| c.track == l.track))
 }
 
 /// A sampler's waveform, with where notes start and where the loop starts.
@@ -758,8 +800,15 @@ pub fn draw(
     r: Rect,
 ) -> Option<GridLayout> {
     let l = layout(doc, grid, r, view)?;
-    draw_tracks(p, th, doc, &l, levels);
+    draw_tracks(p, th, doc, &l, levels, selected_clip);
     let c = &th.c;
+    // the selected clip, if this grid is its track's, and what makes its notes
+    let focus = focus(doc, &l, selected_clip).and_then(|id| doc.clips.get(&id));
+    let fcol = focus.map(|cl| th.track(cl.color.0));
+    let chain = match focus {
+        Some(cl) if l.kind == GridKind::Source => clip_chain(doc, cl.id),
+        _ => Vec::new(),
+    };
     let source = l.kind == GridKind::Source;
     let tr = &doc.tracks[&l.track];
     let tcol = th.track(tr.color.0);
@@ -800,7 +849,23 @@ pub fn draw(
     let cable_clip = if source { l.dock.x0 + 10.0 } else { l.canvas.x1 };
     p.clip(Rect::new(l.canvas.x0, l.canvas.y0, cable_clip, l.canvas.y1), |p| {
         for w in &l.wires {
-            p.cable(w.from, w.to, 2.0, port_color(th, w.kind), w.kind == PortKind::Mod);
+            let col = port_color(th, w.kind);
+            match (fcol, chain.is_empty()) {
+                (Some(fc), false) => {
+                    let k = &doc.cables[&w.cable];
+                    let into = match &k.to {
+                        Endpoint::Inlet(id) => focus.is_some_and(|cl| cl.id == *id),
+                        Endpoint::Port(pr) => chain.contains(&pr.module),
+                    };
+                    if into && chain.contains(&k.from.module) {
+                        p.cable(w.from, w.to, 3.5, fc.alpha(0.35), false);
+                        p.cable(w.from, w.to, 2.0, col, w.kind == PortKind::Mod);
+                    } else {
+                        p.cable(w.from, w.to, 2.0, col.alpha(0.35), w.kind == PortKind::Mod);
+                    }
+                }
+                _ => p.cable(w.from, w.to, 2.0, col, w.kind == PortKind::Mod),
+            }
         }
         if let Some((a, b, k)) = view.wire {
             p.cable(a, b, 2.0, port_color(th, k).alpha(0.8), true);
@@ -810,14 +875,19 @@ pub fn draw(
         for card in &l.cards {
             let m = &doc.modules[&card.module];
             let sel = view.selected == Some(m.id);
+            let mine = chain.contains(&m.id);
             let r = card.rect;
             p.rrect(r, 6.0, c.bg_surface);
-            p.rrect_stroke(
-                r.inset(-0.5),
-                6.0,
-                if sel { 1.5 } else { 1.0 },
-                if sel { c.accent_primary } else { c.border_default },
-            );
+            let (sw, scol) = match (sel, mine.then_some(fcol).flatten()) {
+                (true, _) => (1.5, c.accent_primary),
+                (false, Some(fc)) => (1.5, fc),
+                _ => (1.0, c.border_default),
+            };
+            p.rrect_stroke(r.inset(-0.5), 6.0, sw, scol);
+            if let Some(fc) = mine.then_some(fcol).flatten() {
+                // the clip's colour down the header's left edge
+                p.rect(Rect::new(r.x0 + 1.0, r.y0 + 6.0, r.x0 + 4.0, card.header.y1 - 4.0), fc);
+            }
             p.hline(r.x0 + 1.0, r.x1 - 1.0, card.header.y1, c.border_subtle);
             let hy = card.header.center().y;
             let mark = sat_modules::ports(&m.kind)
@@ -969,6 +1039,10 @@ pub fn draw(
                 let body = Rect::new(r.x0 + 1.0, card.header.y1 + 1.0, r.x1 - 1.0, r.y1 - 1.0);
                 p.rect(body, c.bg_surface.alpha(0.6));
             }
+            // modules that don't play the selected clip step back
+            if !chain.is_empty() && !mine && !sel {
+                p.rrect(r, 6.0, Rgba::hex(0x0b0b0b).alpha(0.45));
+            }
         }
         if l.cards.is_empty() {
             let at = l.canvas.center();
@@ -987,6 +1061,11 @@ pub fn draw(
     });
     if source {
         draw_dock(p, th, doc, &l, selected_clip);
+    }
+    // a grid of the selected clip's track is framed in the clip's colour
+    if let Some(fc) = fcol {
+        let all = Rect::new(l.canvas.x0, l.canvas.y0, if source { l.dock.x1 } else { l.canvas.x1 }, l.canvas.y1);
+        p.rrect_stroke(all.inset(-1.0), 2.0, 2.0, fc.alpha(0.7));
     }
     // port dots over the cards
     p.clip(l.canvas, |p| {
@@ -1034,10 +1113,14 @@ pub fn draw(
         p.text(r.center().x, cy, title, &TextStyle::mono(12.0, col), Align::Center);
     }
     let x = l.kinds.last().map_or(l.next.x1, |(_, r)| r.x1) + 16.0;
-    if let Some(clip) = selected_clip.and_then(|id| doc.clips.get(&id)).filter(|cl| cl.track == l.track && source) {
-        let label = format!("clip · {}", clip.name);
-        let w = p.fonts.measure(&label, &TextStyle::mono(12.0, c.text_strong)) as f64;
-        chip(p, th, Rect::new(x, cy - 11.0, x + w + 20.0, cy + 11.0), &label, None);
+    if let (Some(clip), Some(fc)) = (focus, fcol) {
+        // the clip this grid is shown for: its colour, the clip icon, its name
+        let w = p.fonts.measure(&clip.name, &TextStyle::mono(12.0, c.text_strong)) as f64;
+        let r = Rect::new(x, cy - 11.0, x + w + 38.0, cy + 11.0);
+        p.rrect(r, 5.0, fc.alpha(0.16));
+        p.rrect_stroke(r.inset(-0.5), 5.0, 1.0, fc.alpha(0.7));
+        icons::draw(p, Icon::Clip, Rect::new(r.x0 + 8.0, cy - 6.0, r.x0 + 20.0, cy + 6.0), fc);
+        p.text(r.x0 + 26.0, cy, &clip.name, &TextStyle::mono(12.0, c.text_max), Align::Left);
     }
     let mut lx = l.add_module.x0 - 16.0;
     // the cable legend, when the header has room for it
@@ -1093,9 +1176,9 @@ fn draw_dock(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &GridLayout, se
         let clip = &doc.clips[&row.clip];
         let sel = selected_clip == Some(clip.id);
         let col = th.track(clip.color.0);
-        p.rrect(row.rect, 5.0, if sel { c.accent_primary_subtle } else { c.bg_field });
+        p.rrect(row.rect, 5.0, if sel { col.alpha(0.16) } else { c.bg_field });
         if sel {
-            p.rrect_stroke(row.rect.inset(-0.5), 5.0, 1.0, c.accent_primary.alpha(0.7));
+            p.rrect_stroke(row.rect.inset(-0.5), 5.0, 1.5, col.alpha(0.8));
         }
         let badge =
             Rect::new(row.rect.x0 + 8.0, row.rect.center().y - 9.0, row.rect.x0 + 26.0, row.rect.center().y + 9.0);
@@ -1155,4 +1238,21 @@ fn draw_plugin(p: &mut Painter<'_>, th: &Theme, m: &Module, view: Option<&Plugin
 
 fn file_stem(path: &str) -> String {
     std::path::Path::new(path).file_stem().map_or_else(|| path.to_string(), |s| s.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+
+    #[test]
+    fn a_clips_chain_is_what_feeds_its_inlet() {
+        let demo = crate::demo::demo();
+        let doc = &demo.doc;
+        let clip = |name: &str| doc.clips.values().find(|c| c.name == name).unwrap().id;
+        let module = |name: &str| doc.modules.values().find(|m| m.name == name).unwrap().id;
+        assert_eq!(clip_chain(doc, clip("chords")), vec![module("chord builder")]);
+        let pads = clip_chain(doc, clip("pads"));
+        assert_eq!(pads.len(), 1);
+        assert!(!pads.contains(&module("chord builder")));
+    }
 }
