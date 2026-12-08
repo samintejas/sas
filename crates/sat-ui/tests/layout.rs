@@ -411,10 +411,15 @@ mod steps {
         let g = geometry(&d.doc, Some(groove), panel(), &StepView::default()).unwrap();
         assert_eq!(g.editor, Editor::Drums);
         assert_eq!((g.steps, g.pages.len()), (32, 2), "two bars of sixteenths");
-        assert_eq!(g.cells.len(), PAGE * drum::KIT.len());
+        // one row per pad of the drums' rack, named after its sound
+        let notes = sat_modules::effective_notes(&d.doc, g.module, groove);
+        let rows = drum::rows(&d.doc, d.doc.clips[&groove].track, &notes);
+        assert_eq!(rows.iter().map(|r| r.pitch).collect::<Vec<_>>(), [36, 37, 38, 39, 40, 42, 45, 46, 49]);
+        assert_eq!((rows[0].name.as_str(), rows[4].name.as_str()), ("kick", "snare"));
+        assert_eq!(g.cells.len(), PAGE * rows.len());
         let c = g.cells[PAGE + 5];
-        assert_eq!(c.pitch, drum::KIT[1].1);
-        assert_eq!(g.hit(c.rect.center()), StepHit::Cell { step: 5, pitch: drum::KIT[1].1 });
+        assert_eq!(c.pitch, 37);
+        assert_eq!(g.hit(c.rect.center()), StepHit::Cell { step: 5, pitch: 37 });
         assert_eq!(g.hit(g.pages[1].center()), StepHit::Page(1));
         // the second page shows steps 16..32, and an out-of-range page clamps
         let g2 = geometry(&d.doc, Some(groove), panel(), &StepView { page: 7 }).unwrap();
@@ -506,7 +511,7 @@ mod grid {
         let pt = to_screen(b.canvas, v.scroll, (120.0, 64.0));
         assert_eq!(to_pos(b.canvas, v.scroll, pt), (120.0, 64.0));
         let (x, y) = free_pos(&d.doc, grid);
-        let low = d.doc.modules_on(grid).map(|m| m.pos.1 + sat_ui::grid::card_h(m) as f32).fold(0.0, f32::max);
+        let low = d.doc.modules_on(grid).map(|m| m.pos.1 + sat_ui::grid::card_h(&d.doc, m) as f32).fold(0.0, f32::max);
         assert!(x == 0.0 && y > low, "below the lowest card");
         // an unknown grid has no grid view
         assert!(layout(&d.doc, sat_doc::GridId::new(), area(), &GridView::default()).is_none());

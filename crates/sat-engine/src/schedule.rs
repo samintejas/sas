@@ -56,7 +56,7 @@ pub enum Param {
     InputChannel,
     /// Parameter `index` of module `slot` of an instrument.
     Module {
-        /// Module slot in the patch (0 for the drum synth).
+        /// Module slot in the patch (0 for the drum rack; a rack pad is its note + 1).
         slot: u8,
         /// Parameter index.
         index: u8,
@@ -338,7 +338,7 @@ pub enum NodeKind {
     Strip(Box<Strip>),
     /// A built-in test synth playing note events.
     Synth(Box<Synth>),
-    /// A patch or drum synth playing note events.
+    /// A patch, drum rack or sampler playing note events.
     Instrument(Box<crate::Instrument>),
     /// A track's fx grid, processing its input in place.
     Fx(Box<crate::Fx>),

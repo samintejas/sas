@@ -276,6 +276,8 @@ enum GridDrag {
     Wire { from: PortRef, kind: PortKind, start: Point, detach: Option<CableId> },
     /// Panning the canvas.
     Pan { from: Point, start: Vec2 },
+    /// Moving a drum rack pad to another note: up is higher.
+    PadNote { module: ModuleId, note: u8, from: Point, start: u8 },
 }
 
 /// A recording in progress: the input captured since record was pressed.
@@ -583,7 +585,9 @@ impl App {
         let doc = self.history.doc();
         let patterns = changes.iter().any(|c| match c {
             sat_doc::Change::Pattern { .. } => true,
-            sat_doc::Change::Value { target, .. } => sat_modules::shapes_notes(doc, target),
+            sat_doc::Change::Value { target, .. } => {
+                sat_modules::shapes_notes(doc, target) || sat_modules::rack::remaps(doc, target)
+            }
             _ => false,
         });
         if structural || patterns {
@@ -3892,6 +3896,16 @@ impl App {
         self.open_grid(Some(t), kind);
     }
 
+    /// Plays `note` on `track`'s instrument, as a key would.
+    fn audition(&mut self, track: TrackId, note: u8) {
+        if let Some(cmd) = self.playback.compiled.live(track, note, 0.8, true) {
+            self.playback.send(cmd);
+        }
+        if let Some(cmd) = self.playback.compiled.live(track, note, 0.0, false) {
+            self.playback.send(cmd);
+        }
+    }
+
     fn press_grid(&mut self, pt: Point, double: bool) {
         let Some(l) = self.grid_layout.clone() else { return };
         let hit = l.hit(pt);
@@ -3958,6 +3972,44 @@ impl App {
                 self.begin_drag(target, Axis::Horizontal { travel }, double);
             }
             GridHit::Module(id) => self.grid.selected = Some(id),
+            GridHit::AddPad(id) => {
+                self.grid.selected = Some(id);
+                if let Some((_, ops)) = sat_modules::rack::add_pad(self.history.doc(), id) {
+                    self.edit("add pad", ops);
+                }
+            }
+            GridHit::PadRemove(id, note) => {
+                self.grid.selected = Some(id);
+                let ops = sat_modules::rack::remove_pad(self.history.doc(), id, note);
+                self.edit("remove pad", ops);
+            }
+            GridHit::PadSound(id, note) => {
+                // click for the next sound, shift-click for the previous
+                self.grid.selected = Some(id);
+                let ops = sat_modules::rack::step_sound(self.history.doc(), id, note, !self.mods.shift_key());
+                self.edit("pad sound", ops);
+                self.audition(l.track, note);
+            }
+            GridHit::PadNote(id, note) => {
+                self.grid.selected = Some(id);
+                if double {
+                    self.audition(l.track, note);
+                } else {
+                    self.history.begin_gesture("move pad");
+                    self.grid_drag = Some(GridDrag::PadNote { module: id, note, from: pt, start: note });
+                }
+            }
+            GridHit::PadKnob(id, note, part) => {
+                self.grid.selected = Some(id);
+                // a rack from before pads spells its map out first
+                let spell = sat_modules::rack::spell_out(self.history.doc(), id);
+                if !spell.is_empty() {
+                    self.edit("map pads", spell);
+                }
+                let travel = l.card(id).and_then(|c| c.pads.first()).map_or(44.0, |r| r.knobs[0].1.width() * 3.0);
+                let target = ParamTarget::Module { module: id, param: sat_modules::rack::key(note, part) };
+                self.begin_drag(target, Axis::Horizontal { travel }, double);
+            }
             GridHit::Sound(id) => {
                 self.grid.selected = Some(id);
                 let dialog = rfd::FileDialog::new().set_title("Load a sound").add_filter("WAV audio", &["wav", "WAV"]);
@@ -4079,13 +4131,24 @@ impl App {
                 let s = start - (pt - from);
                 self.grid.scroll = Vec2::new(s.x.max(0.0), s.y.max(0.0));
             }
+            GridDrag::PadNote { module, note, from, start } => {
+                // eight pixels a semitone
+                let to = (start as f64 + ((from.y - pt.y) / 8.0).round()).clamp(0.0, 127.0) as u8;
+                if to != note {
+                    let ops = sat_modules::rack::move_pad(self.history.doc(), module, note, to);
+                    if !ops.is_empty() {
+                        self.edit("move pad", ops);
+                        self.grid_drag = Some(GridDrag::PadNote { module, note: to, from, start });
+                    }
+                }
+            }
         }
     }
 
     fn end_grid_drag(&mut self, d: GridDrag) {
         self.grid.wire = None;
         match d {
-            GridDrag::Module { .. } => self.history.end_gesture(),
+            GridDrag::Module { .. } | GridDrag::PadNote { .. } => self.history.end_gesture(),
             // patching between ports (on a source grid: into a note processor's input)
             GridDrag::Wire { from, detach, .. }
                 if self

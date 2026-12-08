@@ -162,7 +162,7 @@ pub fn fit_height(doc: &Document, clip: ClipId) -> Option<f64> {
     let body = match editor {
         Editor::Drums => {
             let notes = sat_modules::effective_notes(doc, m.id, clip);
-            12.0 + drum::rows(&notes).len().max(1) as f64 * FIT_ROW_H + 6.0
+            12.0 + drum::rows(doc, doc.clips.get(&clip)?.track, &notes).len().max(1) as f64 * FIT_ROW_H + 6.0
         }
         Editor::Euclid | Editor::Turing => FIT_CARD_H + 16.0,
         Editor::Chords => return Some(crate::chords::fit_height()),
@@ -215,7 +215,7 @@ pub fn geometry(doc: &Document, clip: Option<ClipId>, r: Rect, view: &StepView) 
     match editor {
         Editor::Drums => {
             let notes = sat_modules::effective_notes(doc, m.id, clip.id);
-            let rows = drum::rows(&notes);
+            let rows = drum::rows(doc, clip.track, &notes);
             let rh = ((body.height() - 12.0) / rows.len() as f64).clamp(10.0, 30.0);
             let xs = cell_xs(body.x0 + PAD_W + 12.0, body.x1 - 16.0, PAGE);
             for (ri, row) in rows.iter().enumerate() {
@@ -316,10 +316,13 @@ pub fn draw(
     match g.editor {
         Editor::Drums => {
             let mut x = r.x0 + 16.0;
-            x += label(p, th, x, ty, "kit", "gm drums");
+            // the sounds are mapped on the instrument grid, not here
+            let track = doc.clips[&g.clip].track;
+            let sounds = sat_modules::rack::of_track(doc, track).map_or("none mapped", |m| m.name.as_str());
+            x += label(p, th, x, ty, "sounds", sounds);
             x += label(p, th, x, ty, "length", &g.steps.to_string());
             label(p, th, x, ty, "rate", &rate);
-            let rows = drum::rows(&notes);
+            let rows = drum::rows(doc, track, &notes);
             for (ri, row) in rows.iter().enumerate() {
                 let col = th.track(ri as u8);
                 let cells: Vec<&Cell> = g.cells.iter().filter(|c| c.pitch == row.pitch).collect();

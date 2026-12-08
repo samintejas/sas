@@ -85,9 +85,9 @@ fn instrument_patches_drums_and_samplers_do_not_allocate() {
     ops.push(Op::AddModule {
         id: ModuleId::new(),
         grid: dgrid,
-        kind: ins::DRUM_SYNTH.into(),
+        kind: ins::DRUM_RACK.into(),
         name: "drum synth".into(),
-        params: sat_modules::default_params(ins::DRUM_SYNTH),
+        params: sat_modules::default_params(ins::DRUM_RACK),
         pos: (0.0, 0.0),
     });
     s.h.apply("patch", ops).unwrap();
