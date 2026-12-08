@@ -1382,7 +1382,7 @@ mod focus_tests {
 
     #[test]
     fn a_clips_chain_is_what_feeds_its_inlet() {
-        let demo = crate::demo::demo();
+        let demo = crate::fixture::fixture();
         let doc = &demo.doc;
         let clip = |name: &str| doc.clips.values().find(|c| c.name == name).unwrap().id;
         let module = |name: &str| doc.modules.values().find(|m| m.name == name).unwrap().id;
