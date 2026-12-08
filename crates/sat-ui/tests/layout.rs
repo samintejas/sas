@@ -46,7 +46,10 @@ fn clicks_find_clips_headers_and_the_ruler() {
     let row = l.rows.iter().find(|r| r.track == track && r.kind == RowKind::Track).unwrap();
     assert_eq!(l.hit(Point::new(20.0, row.y + 10.0)), Hit::Header(track));
     let x = l.x_of(bars(2));
-    assert_eq!(l.hit(Point::new(x, l.ruler.center().y)), Hit::Ruler(bars(2)));
+    assert_eq!(l.hit(Point::new(x, l.ruler.y1 - 8.0)), Hit::Ruler(bars(2)));
+    // the section lane above the bar numbers: the demo's intro covers bars 1-4
+    let intro = d.doc.sections[0].id;
+    assert_eq!(l.hit(Point::new(x, l.section_lane.center().y)), Hit::Section { id: intro, edge: false });
     // empty space in the bass lane before nothing is placed? every bar has a clip, so use the group lane
     let group_row = &l.rows[0];
     assert!(matches!(l.hit(Point::new(x, group_row.y + 2.0)), Hit::Lane(t, _) if t == group_row.track));

@@ -57,6 +57,9 @@ pub struct Document {
     /// The project's key (C major in projects saved before it existed).
     #[serde(default)]
     pub key: Key,
+    /// Song sections, sorted by start and never overlapping.
+    #[serde(default, skip_serializing_if = "Vector::is_empty")]
+    pub sections: Vector<Section>,
 }
 
 impl Document {
@@ -108,6 +111,7 @@ impl Document {
             loop_range: LoopRange { start: Ticks::ZERO, end: Ticks::quarters(16), enabled: false },
             audio: OrdMap::new(),
             key: Key::default(),
+            sections: Vector::new(),
         }
     }
 

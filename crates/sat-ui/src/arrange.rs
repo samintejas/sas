@@ -13,8 +13,10 @@ use crate::session::{SessionHit, SessionView};
 
 /// Width of the track header column.
 pub const HEADER_W: f64 = 196.0;
-/// Height of the ruler.
-pub const RULER_H: f64 = 44.0;
+/// Height of the ruler (loop strip, section lane, bar numbers).
+pub const RULER_H: f64 = 64.0;
+/// Height of the section lane in the ruler, below the loop strip.
+pub const SECTION_H: f64 = 20.0;
 /// Height of the arrange toolbar row.
 pub const TOOLBAR_H: f64 = crate::area::HEADER_H;
 
@@ -42,6 +44,12 @@ pub struct ArrangeState {
     /// While selected clips are dragged up or down: how many clip tracks
     /// they have moved (drawn there; moved for real on release).
     pub drag_rows: i32,
+    /// The selected song section.
+    pub selected_section: Option<SectionId>,
+    /// A section being renamed, and the name typed so far.
+    pub renaming: Option<(SectionId, String)>,
+    /// While a section is dragged: where it would land.
+    pub section_drop: Option<Ticks>,
     /// The grid clip edits snap to; `None` is off.
     pub snap: Option<Ticks>,
     /// Tracks whose automation lanes are folded away.
@@ -109,6 +117,9 @@ impl Default for ArrangeState {
             selection: BTreeSet::new(),
             time_sel: None,
             drag_rows: 0,
+            selected_section: None,
+            renaming: None,
+            section_drop: None,
             snap: Some(Ticks(PPQ * 4)),
             hidden_lanes: BTreeSet::new(),
             active_point: None,
@@ -296,6 +307,16 @@ pub enum Hit {
     Lane(TrackId, Ticks),
     /// The ruler, at a tick.
     Ruler(Ticks),
+    /// A song section in the ruler's section lane; `edge` is its right
+    /// edge (drag to resize).
+    Section {
+        /// The section.
+        id: SectionId,
+        /// The right edge.
+        edge: bool,
+    },
+    /// Empty section lane, at a tick.
+    SectionLane(Ticks),
     /// The loop strip at the top of the ruler: a part of the loop brace (or
     /// empty strip, to draw a new loop), at a tick.
     LoopStrip(LoopPart, Ticks),
@@ -329,6 +350,10 @@ pub struct ArrangeLayout {
     pub autos: Vec<AutoBox>,
     /// The clip launcher beside the timeline, when shown (below the ruler).
     pub launcher: Option<Rect>,
+    /// The section lane in the ruler.
+    pub section_lane: Rect,
+    /// Visible song sections in the section lane.
+    pub sections: Vec<(SectionId, Rect)>,
     /// The launcher's scene heads, in the ruler band.
     pub scene_heads: Vec<(SceneId, Rect)>,
     /// The launcher's "+ scene" head after the last scene.
@@ -497,6 +522,8 @@ impl ArrangeLayout {
             snap: snap_button(bounds),
             autos: Vec::new(),
             launcher,
+            section_lane: Rect::new(ruler.x0, ruler.y0 + LOOP_STRIP_H, ruler.x1, ruler.y0 + LOOP_STRIP_H + SECTION_H),
+            sections: Vec::new(),
             add_scene: launcher.map(|_| {
                 let x = hx + 4.0 + doc.scenes.len() as f64 * SLOT_W;
                 Rect::new(x, top + RULER_H - 26.0, x + SLOT_W * 0.5 - 4.0, top + RULER_H - 4.0)
@@ -506,6 +533,15 @@ impl ArrangeLayout {
             origin: st.origin,
             px_per_tick,
         };
+        layout.sections = doc
+            .sections
+            .iter()
+            .map(|sc| {
+                let r = layout.section_lane;
+                (sc.id, Rect::new(layout.x_of(sc.start), r.y0 + 2.0, layout.x_of(sc.end()), r.y1 - 2.0))
+            })
+            .filter(|(_, r)| r.x1 > ruler.x0 && r.x0 < ruler.x1)
+            .collect();
         let mut clips = Vec::new();
         let mut takes = Vec::new();
         for p in doc.placements.values() {
@@ -699,6 +735,13 @@ impl ArrangeLayout {
                 && pt.y < self.ruler.y0 + LOOP_STRIP_H
             {
                 return Hit::LoopStrip(self.loop_part(doc, pt.x), self.tick_at(pt.x));
+            }
+            if self.section_lane.contains(pt) {
+                if let Some((id, r)) = self.sections.iter().rev().find(|(_, r)| pt.x >= r.x0 && pt.x <= r.x1 + 3.0) {
+                    let edge = pt.x >= r.x1 - EDGE_GRAB.min(r.width() / 4.0);
+                    return Hit::Section { id: *id, edge };
+                }
+                return Hit::SectionLane(self.tick_at(pt.x));
             }
             return Hit::Ruler(self.tick_at(pt.x));
         }
@@ -915,8 +958,9 @@ pub fn draw(
         }
         if let Some(ts) = st.time_sel.as_ref().filter(|t| t.is_range()) {
             let (x0, x1) = (l.x_of(ts.start), l.x_of(ts.end));
-            p.rect(Rect::new(x0, strip.y1 + 3.0, x1, l.ruler.y1 - 1.0), c.accent_primary.alpha(0.18));
+            p.rect(Rect::new(x0, l.section_lane.y1, x1, l.ruler.y1 - 1.0), c.accent_primary.alpha(0.18));
         }
+        draw_sections(p, th, doc, st, l);
         for bar in first_bar..=last_bar {
             let x = l.x_of(Ticks(bar * bar_ticks));
             p.vline(x, l.ruler.y1 - 22.0, l.ruler.y1, c.border_default);
@@ -933,6 +977,19 @@ pub fn draw(
                 p.vline(bx, l.timeline.y0, l.timeline.y1, Rgba::new(255, 255, 255, 6));
             }
             p.vline(x, l.timeline.y0, l.timeline.y1, c.border_subtle);
+        }
+        // section boundaries run down the timeline
+        for sc in doc.sections.iter() {
+            for t in [sc.start, sc.end()] {
+                let x = l.x_of(t);
+                if x > l.timeline.x0 && x < l.timeline.x1 {
+                    p.vline(x, l.timeline.y0, l.timeline.y1, Rgba::new(255, 255, 255, 22));
+                }
+            }
+        }
+        if let Some(t) = st.section_drop {
+            let x = l.x_of(t);
+            p.rect(Rect::new(x - 1.0, l.section_lane.y0, x + 1.0, l.timeline.y1), c.accent_primary);
         }
         // dim outside the loop
         if lr.enabled {
@@ -1412,6 +1469,29 @@ fn draw_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState,
     });
     p.rrect_stroke(r.inset(-0.5), 4.0, 1.0, col.alpha(0.7));
     draw_selection(p, th, st, cb);
+}
+
+/// The song sections in the ruler's section lane: coloured tabs with their
+/// names (and the name being typed while renaming).
+fn draw_sections(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState, l: &ArrangeLayout) {
+    let c = &th.c;
+    for (id, r) in &l.sections {
+        let Some(sc) = doc.sections.iter().find(|s| s.id == *id) else { continue };
+        let col = th.track(sc.color.0);
+        let selected = st.selected_section == Some(*id);
+        let r = Rect::new(r.x0 + 1.0, r.y0, r.x1 - 1.0, r.y1);
+        p.rrect(r, 3.0, col.mix(Rgba::hex(0x111111), if selected { 0.15 } else { 0.55 }));
+        p.rect(Rect::new(r.x0, r.y0, r.x0 + 2.0, r.y1), col);
+        if selected {
+            p.rrect_stroke(r.inset(-0.5), 3.0, 1.0, c.text_max);
+        }
+        let renaming = st.renaming.as_ref().filter(|(x, _)| x == id);
+        let name = renaming.map_or_else(|| sc.name.clone(), |(_, t)| format!("{t}|"));
+        let style = TextStyle::mono(10.5, if selected { c.text_max } else { c.text_strong });
+        p.clip(r, |p| {
+            p.text(r.x0 + 7.0, r.center().y, &name, &style, Align::Left);
+        });
+    }
 }
 
 /// The time selection over the rows of its tracks: a tinted range, or a

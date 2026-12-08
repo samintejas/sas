@@ -36,4 +36,5 @@ pub mod session;
 pub mod settings;
 pub mod shell;
 pub mod slice;
+pub mod song;
 pub mod steps;

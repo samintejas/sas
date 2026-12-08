@@ -58,4 +58,6 @@ ids! {
     LaneId,
     /// A sound file in the project's audio pool.
     AudioId,
+    /// A song section (an arranger marker) on the timeline.
+    SectionId,
 }

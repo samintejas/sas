@@ -720,7 +720,7 @@ fn strips(p: &mut Painter<'_>, th: &Theme, f: &Frame<'_>, sl: &ShellLayout) {
 fn hint(ty: EditorType) -> &'static str {
     match ty {
         EditorType::Arrange => {
-            "drag clips (up or down to other tracks) · shift-click adds · drag empty space to select a range · ctrl e split · ctrl c / v · ctrl d duplicate · drag the loop brace"
+            "drag clips (up or down to other tracks) · shift-click adds · drag empty space to select a range · ctrl e split · ctrl c / v · ctrl d duplicate · drag the loop brace · double-click the section lane to add a section"
         }
         EditorType::SourceGrid | EditorType::InstrumentGrid | EditorType::FxGrid => {
             "drag from an out port to an in port of the same colour · drag a wire off to unplug · delete removes a module"
