@@ -1,5 +1,6 @@
-//! Synthesised drum voices, picked by General MIDI pitch, so a drum track
-//! sounds like drums without any samples.
+//! Synthesised drum voices. A drum rack maps each note to one of them (a
+//! [`Pad`]); [`Pad::gm`] is the General MIDI map, so a drum track sounds
+//! like drums without any samples.
 
 use crate::{Mode, Noise, Osc, Shape, Svf, midi_hz};
 
@@ -28,6 +29,29 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Every kind, in the order a pad's sound index counts them.
+    pub const ALL: [Kind; 9] = [
+        Kind::Kick,
+        Kind::Rim,
+        Kind::Snare,
+        Kind::Clap,
+        Kind::ClosedHat,
+        Kind::OpenHat,
+        Kind::Tom,
+        Kind::Cymbal,
+        Kind::Blip,
+    ];
+
+    /// The kind at `index` in [`Kind::ALL`] (clamped).
+    pub fn from_index(index: f32) -> Kind {
+        Kind::ALL[(index.round().max(0.0) as usize).min(Kind::ALL.len() - 1)]
+    }
+
+    /// Its index in [`Kind::ALL`].
+    pub fn index(self) -> usize {
+        Kind::ALL.iter().position(|k| *k == self).unwrap_or(0)
+    }
+
     /// The drum a General MIDI pitch plays.
     pub fn of(pitch: u8) -> Kind {
         match pitch {
@@ -59,6 +83,41 @@ impl Kind {
     }
 }
 
+/// What one note of a drum rack plays: a drum sound and its own mix.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pad {
+    /// Mapped at all? An unmapped note plays nothing.
+    pub on: bool,
+    /// The sound.
+    pub kind: Kind,
+    /// Linear gain.
+    pub gain: f32,
+    /// Tuning in semitones, on top of the kit's.
+    pub tune: f32,
+    /// Length multiplier, on top of the kit's.
+    pub decay: f32,
+    /// Pan, -1 to 1, added to the note's.
+    pub pan: f32,
+}
+
+impl Default for Pad {
+    fn default() -> Self {
+        Pad { on: false, kind: Kind::Kick, gain: 1.0, tune: 0.0, decay: 1.0, pan: 0.0 }
+    }
+}
+
+impl Pad {
+    /// A pad playing `kind` at unity.
+    pub fn of(kind: Kind) -> Pad {
+        Pad { on: true, kind, ..Pad::default() }
+    }
+
+    /// The General MIDI pad for `pitch`: every note mapped, by [`Kind::of`].
+    pub fn gm(pitch: u8) -> Pad {
+        Pad::of(Kind::of(pitch))
+    }
+}
+
 /// One sounding drum hit.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Voice {
@@ -74,6 +133,9 @@ pub struct Voice {
     noise: Noise,
     f1: Svf,
     f2: Svf,
+    /// The pad's own tuning (semitones) and length multiplier.
+    tune: f32,
+    decay: f32,
 }
 
 /// Controls shared by all hits of a kit.
@@ -99,7 +161,12 @@ fn env(t: f32, len: f32) -> f32 {
 impl Voice {
     /// A hit of `pitch` at velocity `vel`, with noise seeded by `seed`.
     pub fn new(pitch: u8, vel: f32, seed: u32) -> Voice {
-        let kind = Kind::of(pitch);
+        Voice::pad(pitch, &Pad::gm(pitch), vel, seed)
+    }
+
+    /// A hit of note `pitch` on `pad` (pitched sounds follow the note).
+    pub fn pad(pitch: u8, pad: &Pad, vel: f32, seed: u32) -> Voice {
+        let kind = pad.kind;
         let hz = match kind {
             Kind::Kick => 52.0,
             Kind::Snare => 185.0,
@@ -107,20 +174,29 @@ impl Voice {
             Kind::Tom => midi_hz(pitch as f32 - 2.0),
             _ => midi_hz(pitch as f32),
         };
-        Voice { kind, t: 0, vel, hz, noise: Noise::new(seed.wrapping_mul(2_654_435_761) | 1), ..Voice::default() }
+        Voice {
+            kind,
+            t: 0,
+            vel,
+            hz,
+            noise: Noise::new(seed.wrapping_mul(2_654_435_761) | 1),
+            tune: pad.tune,
+            decay: pad.decay.clamp(0.25, 4.0),
+            ..Voice::default()
+        }
     }
 
     /// Finished?
     pub fn done(&self, kit: &Kit, sr: f32) -> bool {
-        self.t as f32 > self.kind.length() * kit.decay.clamp(0.25, 4.0) * sr
+        self.t as f32 > self.kind.length() * kit.decay.clamp(0.25, 4.0) * self.decay * sr
     }
 
     /// The next sample.
     pub fn next(&mut self, kit: &Kit, sr: f32) -> f32 {
         let t = self.t as f32 / sr;
         self.t = self.t.saturating_add(1);
-        let len = self.kind.length() * kit.decay.clamp(0.25, 4.0);
-        let tune = 2f32.powf(kit.tune / 12.0);
+        let len = self.kind.length() * kit.decay.clamp(0.25, 4.0) * self.decay;
+        let tune = 2f32.powf((kit.tune + self.tune) / 12.0);
         let hz = self.hz * tune;
         let y = match self.kind {
             Kind::Kick => {
@@ -189,5 +265,11 @@ mod tests {
         let long = Kit { decay: 2.0, ..kit };
         let v = Voice { t: (0.6 * sr) as u32, ..Voice::new(36, 1.0, 1) };
         assert!(v.done(&kit, sr) && !v.done(&long, sr));
+        // a pad's own decay and sound
+        let pad = Pad { decay: 2.0, ..Pad::of(Kind::Kick) };
+        let v = Voice { t: (0.6 * sr) as u32, ..Voice::pad(60, &pad, 1.0, 1) };
+        assert!(!v.done(&kit, sr));
+        assert_eq!(Voice::pad(60, &Pad::of(Kind::Snare), 1.0, 1).kind, Kind::Snare);
+        assert!(Kind::ALL.iter().all(|k| Kind::from_index(k.index() as f32) == *k));
     }
 }

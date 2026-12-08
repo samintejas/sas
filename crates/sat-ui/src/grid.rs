@@ -23,6 +23,10 @@ pub const TRACKS_W: f64 = 176.0;
 pub const TRACK_ROW_H: f64 = 34.0;
 /// Width of a module card.
 pub const CARD_W: f64 = 172.0;
+/// Width of a drum rack's card (its pad rows hold four knobs).
+pub const RACK_W: f64 = 336.0;
+/// Height of a drum rack pad row.
+pub const PAD_ROW_H: f64 = 22.0;
 /// Height of a card's header.
 pub const HEADER_H: f64 = 26.0;
 /// Height of a port row.
@@ -78,6 +82,27 @@ pub struct Card {
     pub preview: Option<Rect>,
     /// Parameter rows: key (if draggable) and rect.
     pub params: Vec<(Option<&'static str>, Rect)>,
+    /// A drum rack's pad rows.
+    pub pads: Vec<PadRow>,
+    /// A drum rack's add-pad button.
+    pub add_pad: Option<Rect>,
+}
+
+/// One pad of a drum rack's card: the note it maps and what it plays.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PadRow {
+    /// The note.
+    pub note: u8,
+    /// The whole row.
+    pub rect: Rect,
+    /// The note's name (drag up or down to move the pad to another note).
+    pub note_rect: Rect,
+    /// The sound (click for the next, right-click for the previous).
+    pub sound: Rect,
+    /// Level, tune, decay and pan.
+    pub knobs: [(sat_modules::rack::Part, Rect); 4],
+    /// The remove button.
+    pub remove: Rect,
 }
 
 /// A clip's row in the dock.
@@ -140,6 +165,16 @@ pub enum GridHit {
     In(ModuleId, &'static str),
     /// A module parameter row.
     Param(ModuleId, &'static str),
+    /// A drum rack pad's note (drag to move the pad).
+    PadNote(ModuleId, u8),
+    /// A drum rack pad's sound.
+    PadSound(ModuleId, u8),
+    /// One of a drum rack pad's knobs.
+    PadKnob(ModuleId, u8, sat_modules::rack::Part),
+    /// A drum rack pad's remove button.
+    PadRemove(ModuleId, u8),
+    /// A drum rack's add-pad button.
+    AddPad(ModuleId),
     /// Elsewhere on a module.
     Module(ModuleId),
     /// A clip's inlet.
@@ -306,7 +341,7 @@ pub fn to_pos(canvas: Rect, scroll: Vec2, pt: Point) -> (f32, f32) {
 }
 
 /// A card's height for module `m`.
-pub fn card_h(m: &Module) -> f64 {
+pub fn card_h(doc: &Document, m: &Module) -> f64 {
     let ports = port_rows(sat_modules::ports(&m.kind)) as f64;
     let preview = if is_source(&m.kind) {
         PREVIEW_H
@@ -317,24 +352,40 @@ pub fn card_h(m: &Module) -> f64 {
     } else {
         4.0
     };
-    HEADER_H + PORT_H * ports + preview + PARAM_H * rows_of(m).len() as f64 + 10.0
+    HEADER_H + PORT_H * ports + preview + PARAM_H * rows_of(m).len() as f64 + pads_h(doc, m) + 10.0
 }
+
+/// A card's width.
+pub fn card_w(m: &Module) -> f64 {
+    if sat_modules::rack::is_rack(m) { RACK_W } else { CARD_W }
+}
+
+/// Height of a drum rack's pad rows and add button (0 for other modules).
+fn pads_h(doc: &Document, m: &Module) -> f64 {
+    if !sat_modules::rack::is_rack(m) {
+        return 0.0;
+    }
+    6.0 + PAD_HEAD_H + PAD_ROW_H * (sat_modules::rack::pads(doc, m).len() + 1) as f64
+}
+
+/// Height of the column labels above a drum rack's pads.
+const PAD_HEAD_H: f64 = 14.0;
 
 /// A free spot for a new module. On a source grid: at the left edge, below
 /// the lowest card (cables run to the dock on the right, so new cards stay out
 /// of their way). Elsewhere: along the top, right of the rightmost card.
 pub fn free_pos(doc: &Document, grid: GridId) -> (f32, f32) {
     if doc.grids.get(&grid).is_some_and(|g| g.kind != GridKind::Source) {
-        let x = doc.modules_on(grid).map(|m| m.pos.0 + CARD_W as f32 + 24.0).fold(0.0f32, f32::max);
+        let x = doc.modules_on(grid).map(|m| m.pos.0 + card_w(m) as f32 + 24.0).fold(0.0f32, f32::max);
         return (x, 0.0);
     }
-    let y = doc.modules_on(grid).map(|m| m.pos.1 + card_h(m) as f32 + 24.0).fold(0.0f32, f32::max);
+    let y = doc.modules_on(grid).map(|m| m.pos.1 + card_h(doc, m) as f32 + 24.0).fold(0.0f32, f32::max);
     (0.0, y)
 }
 
-fn card(m: &Module, canvas: Rect, scroll: Vec2) -> Card {
+fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2) -> Card {
     let o = to_screen(canvas, scroll, m.pos);
-    let rect = Rect::new(o.x, o.y, o.x + CARD_W, o.y + card_h(m));
+    let rect = Rect::new(o.x, o.y, o.x + card_w(m), o.y + card_h(doc, m));
     let header = Rect::new(rect.x0, rect.y0, rect.x1, rect.y0 + HEADER_H);
     let hy = header.center().y;
     let power =
@@ -369,7 +420,27 @@ fn card(m: &Module, canvas: Rect, scroll: Vec2) -> Card {
             (k, r)
         })
         .collect();
-    Card { module: m.id, rect, header, power, outs, ins, preview, params }
+    let (mut pads, mut add_pad) = (Vec::new(), None);
+    if sat_modules::rack::is_rack(m) {
+        use sat_modules::rack::Part;
+        y += 6.0 + PAD_HEAD_H;
+        for pad in sat_modules::rack::pads(doc, m) {
+            let row = Rect::new(rect.x0 + 8.0, y + 1.0, rect.x1 - 8.0, y + PAD_ROW_H - 1.0);
+            let note_rect = Rect::new(row.x0, row.y0, row.x0 + 36.0, row.y1);
+            let sound = Rect::new(note_rect.x1 + 3.0, row.y0, note_rect.x1 + 75.0, row.y1);
+            let remove = Rect::new(row.x1 - 18.0, row.y0, row.x1, row.y1);
+            let kw = (remove.x0 - 3.0 - (sound.x1 + 3.0)) / 4.0;
+            let knobs = std::array::from_fn(|i| {
+                let x = sound.x1 + 3.0 + kw * i as f64;
+                (Part::KNOBS[i], Rect::new(x, row.y0, x + kw - 2.0, row.y1))
+            });
+            pads.push(PadRow { note: pad.note, rect: row, note_rect, sound, knobs, remove });
+            y += PAD_ROW_H;
+        }
+        let cx = rect.center().x;
+        add_pad = Some(Rect::new(cx - 11.0, y + 2.0, cx + 11.0, y + PAD_ROW_H - 2.0));
+    }
+    Card { module: m.id, rect, header, power, outs, ins, preview, params, pads, add_pad }
 }
 
 /// The editor type of a grid kind, for its area header.
@@ -459,7 +530,7 @@ pub fn layout(doc: &Document, grid: GridId, r: Rect, view: &GridView) -> Option<
     } else {
         (Rect::ZERO, Rect::ZERO)
     };
-    let cards: Vec<Card> = doc.modules_on(grid).map(|m| card(m, canvas, view.scroll)).collect();
+    let cards: Vec<Card> = doc.modules_on(grid).map(|m| card(doc, m, canvas, view.scroll)).collect();
     let rows: Vec<DockRow> = doc
         .clips_on(track)
         .filter(|_| source)
@@ -578,6 +649,24 @@ impl GridLayout {
             }
             if let Some((Some(k), _)) = c.params.iter().find(|(_, r)| r.contains(pt)) {
                 return GridHit::Param(c.module, k);
+            }
+            if c.add_pad.is_some_and(|r| r.contains(pt)) {
+                return GridHit::AddPad(c.module);
+            }
+            if let Some(row) = c.pads.iter().find(|r| r.rect.contains(pt)) {
+                if row.remove.contains(pt) {
+                    return GridHit::PadRemove(c.module, row.note);
+                }
+                if row.sound.contains(pt) {
+                    return GridHit::PadSound(c.module, row.note);
+                }
+                if let Some((part, _)) = row.knobs.iter().find(|(_, r)| r.contains(pt)) {
+                    return GridHit::PadKnob(c.module, row.note, *part);
+                }
+                if row.note_rect.contains(pt) {
+                    return GridHit::PadNote(c.module, row.note);
+                }
+                return GridHit::Module(c.module);
             }
             if self.kind == GridKind::Instrument && c.preview.is_some_and(|r| r.contains(pt)) {
                 return GridHit::Sound(c.module);
@@ -842,9 +931,10 @@ pub fn draw(
             for (k, at) in &card.ins {
                 p.text(at.x + 12.0, at.y, k, &TextStyle::mono(11.0, c.text_secondary), Align::Left);
             }
-            if m.kind == sat_modules::instrument::DRUM_SYNTH {
+            if m.kind == sat_modules::instrument::DRUM_RACK {
                 let y = card.header.y1 + PORT_H / 2.0;
-                p.text(r.x0 + 12.0, y, "plays drums by pitch", &TextStyle::mono(10.5, c.text_secondary), Align::Left);
+                let msg = "each note plays its pad";
+                p.text(r.x0 + 12.0, y, msg, &TextStyle::mono(10.5, c.text_secondary), Align::Left);
             }
             if is_sampler(&m.kind) {
                 let y = card.header.y1 + PORT_H / 2.0;
@@ -899,6 +989,52 @@ pub fn draw(
                         );
                     }
                 }
+            }
+            // a drum rack's pads: note, sound, level, tune, decay, pan, remove
+            if let Some(first) = card.pads.first() {
+                let head = TextStyle::mono(9.5, c.text_secondary);
+                let hy = first.rect.y0 - PAD_HEAD_H / 2.0 - 1.0;
+                p.text(first.note_rect.center().x, hy, "note", &head, Align::Center);
+                p.text(first.sound.x0 + 4.0, hy, "sound", &head, Align::Left);
+                for (part, kr) in &first.knobs {
+                    p.text(kr.center().x, hy, part.spec().label, &head, Align::Center);
+                }
+            }
+            let pads = if card.pads.is_empty() { Vec::new() } else { sat_modules::rack::pads(doc, m) };
+            for (i, (row, pad)) in card.pads.iter().zip(&pads).enumerate() {
+                p.rrect(row.note_rect, 3.0, c.bg_field);
+                let name = sat_modules::euclid::note_name(row.note);
+                let txt = TextStyle::mono(11.0, c.text_strong);
+                p.text(row.note_rect.center().x, row.note_rect.center().y, &name, &txt, Align::Center);
+                p.rrect(row.sound, 3.0, c.bg_control);
+                let sy = row.sound.center().y;
+                let dot = Rect::new(row.sound.x0 + 6.0, sy - 3.0, row.sound.x0 + 12.0, sy + 3.0);
+                // the same colour as the note's row in the drum sequencer
+                p.rrect(dot, 1.5, th.track(i as u8));
+                p.text(row.sound.x0 + 17.0, sy, pad.name(), &txt, Align::Left);
+                for (part, kr) in &row.knobs {
+                    let spec = part.spec();
+                    let v = pad.get(*part);
+                    p.rrect(*kr, 3.0, c.bg_field);
+                    if *part == sat_modules::rack::Part::Pan || *part == sat_modules::rack::Part::Tune {
+                        // centred: fill from the middle
+                        let (a, b) = (kr.x0 + kr.width() * 0.5, kr.x0 + kr.width() * spec.pos(v));
+                        p.rect(
+                            Rect::new(a.min(b), kr.y0, a.max(b).max(a.min(b) + 1.0), kr.y1),
+                            Rgba::new(255, 255, 255, 18),
+                        );
+                    } else {
+                        let fill = Rect::new(kr.x0, kr.y0, kr.x0 + kr.width() * spec.pos(v), kr.y1);
+                        p.rrect(fill, 3.0, Rgba::new(255, 255, 255, 14));
+                    }
+                    let style = TextStyle::mono(10.0, c.text_strong);
+                    p.text(kr.center().x, kr.center().y, &spec.show(v), &style, Align::Center);
+                }
+                icons::draw(p, Icon::Close, row.remove.inset(-4.0), c.text_secondary);
+            }
+            if let Some(add) = card.add_pad {
+                p.rrect(add, 4.0, c.bg_control);
+                icons::draw(p, Icon::Plus, add.inset(-5.0), c.text_strong);
             }
             // parameters
             for (k, pr) in &card.params {

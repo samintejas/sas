@@ -32,7 +32,7 @@ struct B {
 enum Ins {
     /// The default voice patch with (module kind, parameter, value) tweaks.
     Patch(&'static [(&'static str, &'static str, f32)]),
-    /// The drum synth.
+    /// The drum rack.
     Drums,
     /// A sampler playing a pool sound, with (parameter, value) tweaks.
     Sampler(AudioId, &'static [(&'static str, f32)]),
@@ -145,13 +145,16 @@ impl B {
         match ins_kind {
             Ins::Patch(tweaks) => self.ops.extend(sat_modules::instrument::default_patch_ops(ins, tweaks).0),
             Ins::Drums => {
-                let kind = sat_modules::instrument::DRUM_SYNTH;
+                // the kit's pads, plus a second snare on 40 for the fill
+                let kind = sat_modules::instrument::DRUM_RACK;
+                let mut params = sat_modules::default_params(kind);
+                params.insert(sat_modules::rack::key(40, sat_modules::rack::Part::Sound), 2.0);
                 self.ops.push(Op::AddModule {
                     id: ModuleId::new(),
                     grid: ins,
                     kind: kind.into(),
                     name: sat_modules::label_of(kind).into(),
-                    params: sat_modules::default_params(kind),
+                    params,
                     pos: (0.0, 0.0),
                 })
             }

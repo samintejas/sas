@@ -7,7 +7,7 @@
 //! state carries over when a recompiled schedule replaces the running one.
 //!
 //! A track's instrument is the voice patch on its instrument grid (see
-//! [`build_patch`]), else its drum synth, else its sampler (playing a sound
+//! [`build_patch`]), else its drum rack, else its sampler (playing a sound
 //! from the [`Sounds`] the app has loaded), else the old built-in test synth
 //! (a module of kind [`TEST_SYNTH`]). A clip plays the pattern
 //! of the source module wired straight into its dock inlet (a generator's
@@ -32,6 +32,7 @@ use sat_engine::{
     ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, VKind, VModule, WarpMap, Wave, db_to_gain,
 };
 use sat_modules::instrument as ins;
+use sat_modules::rack;
 
 /// Decoded sounds of the audio pool, by id. The compiler shares them into
 /// the schedule; it never loads files itself.
@@ -679,10 +680,18 @@ fn build_instrument(
         let targets = module_targets(doc, &slots);
         return Some((NodeKind::Instrument(Box::new(Instrument::patch(events, patch))), targets));
     }
-    if let Some(m) = doc.modules_on(g).find(|m| m.kind == ins::DRUM_SYNTH) {
+    if let Some(m) = doc.modules_on(g).find(|m| m.kind == ins::DRUM_RACK) {
         let v = param_values(doc, m);
-        let i = Instrument::drums(events, v[0], v[1], v[2]);
-        return Some((NodeKind::Instrument(Box::new(i)), module_targets(doc, &[m.id])));
+        let i = Instrument::drums(events, v[0], v[1], v[2]).with_pads(&rack::engine_map(doc, m));
+        let mut targets = module_targets(doc, &[m.id]);
+        // every pad's parts play live, mapped or not
+        for note in 0..128u8 {
+            for part in [rack::Part::Sound, rack::Part::Level, rack::Part::Tune, rack::Part::Decay, rack::Part::Pan] {
+                let target = ParamTarget::Module { module: m.id, param: rack::key(note, part) };
+                targets.push((target, Param::Module { slot: note + 1, index: part.index() }));
+            }
+        }
+        return Some((NodeKind::Instrument(Box::new(i)), targets));
     }
     if let Some(m) = doc.modules_on(g).find(|m| m.kind == ins::SAMPLER) {
         let sound = m.audio.and_then(|a| sounds.get(&a)).cloned();
@@ -1211,7 +1220,7 @@ mod tests {
     #[test]
     fn every_module_fits_its_engine() {
         for (k, _) in ins::MODULES {
-            if k == ins::DRUM_SYNTH || k == ins::SAMPLER {
+            if k == ins::DRUM_RACK || k == ins::SAMPLER {
                 continue;
             }
             assert!(vkind(k).is_some(), "{k} has no voice module");
