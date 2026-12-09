@@ -64,6 +64,9 @@ pub struct Document {
     /// before it existed).
     #[serde(default)]
     pub launch_quant: LaunchQuant,
+    /// Controller knobs mapped to the values they move (MIDI learn).
+    #[serde(default, with = "entries", skip_serializing_if = "OrdMap::is_empty")]
+    pub midi_map: OrdMap<MidiCc, ParamTarget>,
 }
 
 impl Document {
@@ -117,6 +120,7 @@ impl Document {
             key: Key::default(),
             sections: Vector::new(),
             launch_quant: LaunchQuant::Bar,
+            midi_map: OrdMap::new(),
         }
     }
 

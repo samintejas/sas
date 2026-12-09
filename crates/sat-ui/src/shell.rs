@@ -90,6 +90,8 @@ pub enum TopButton {
     Browser,
     /// The audio engine: opens the audio settings.
     Engine,
+    /// MIDI map mode: click a control, then move a knob on a controller.
+    MidiMap,
     /// Undo.
     Undo,
     /// Redo.
@@ -123,7 +125,7 @@ pub fn transport_fields(topbar: Rect) -> (Rect, Rect) {
 }
 
 /// Where the top bar's other buttons are.
-pub fn top_buttons(topbar: Rect) -> [(TopButton, Rect); 6] {
+pub fn top_buttons(topbar: Rect) -> [(TopButton, Rect); 7] {
     let cy = topbar.center().y;
     let rx = topbar.x1 - 6.0;
     let metre = fields(topbar).1;
@@ -131,6 +133,7 @@ pub fn top_buttons(topbar: Rect) -> [(TopButton, Rect); 6] {
         (TopButton::File, ctrl(cy, topbar.x0 + 6.0, topbar.x0 + 6.0 + FILE_W)),
         (TopButton::Browser, ctrl(cy, topbar.x0 + 10.0 + FILE_W, topbar.x0 + 36.0 + FILE_W)),
         (TopButton::Engine, ctrl(cy, metre.x1 + 32.0, metre.x1 + 58.0)),
+        (TopButton::MidiMap, ctrl(cy, rx - 116.0, rx - 82.0)),
         (TopButton::Undo, ctrl(cy, rx - 78.0, rx - 52.0)),
         (TopButton::Redo, ctrl(cy, rx - 52.0, rx - 26.0)),
         (TopButton::Settings, ctrl(cy, rx - 26.0, rx)),
@@ -236,6 +239,9 @@ pub struct Frame<'a> {
     /// MIDI input for the status bar's light: `None` when no input is
     /// open, else whether a message just arrived.
     pub midi: Option<bool>,
+    /// MIDI map mode: `None` when off, else the control picked to map
+    /// (by name), if one is.
+    pub midi_map: Option<Option<String>>,
     /// The interface scale, for the status bar.
     pub ui_scale: f64,
     /// What the bottom panel shows.
@@ -561,7 +567,23 @@ fn topbar(p: &mut Painter<'_>, th: &Theme, f: &Frame<'_>, r: Rect) {
         dock::draw_glyph(p, b, br.inset(-2.0), on, if on { c.text_strong } else { c.text_secondary });
     }
     sep(p, tops[3].1.x0 - 6.0);
-    for (b, br) in &tops[3..] {
+    // MIDI map mode, a text button as Live's "MIDI" switch
+    let mr = tops[3].1;
+    let on = f.midi_map.is_some();
+    if on {
+        p.rect(mr, c.accent_primary.alpha(0.2));
+    } else if hover(mr) {
+        p.rect(mr, c.bg_control);
+    }
+    let ink = if on {
+        c.accent_primary
+    } else if hover(mr) {
+        c.text_max
+    } else {
+        c.text_strong
+    };
+    p.text(mr.center().x, mr.center().y, "midi", &TextStyle::mono(11.0, ink), Align::Center);
+    for (b, br) in &tops[4..] {
         let ic = match b {
             TopButton::Undo => Icon::Undo,
             TopButton::Redo => Icon::Redo,
@@ -831,9 +853,16 @@ fn status_bar(p: &mut Painter<'_>, th: &Theme, f: &Frame<'_>, sl: &ShellLayout) 
     let slot = sl.slot_at(f.pointer).unwrap_or(f.focus);
     let ty = editor_in(f.doc, f.view, f.panel, &f.dock, slot);
     let x = r.x0 + 12.0;
-    let lw = p.text(x, cy, ty.label(), &TextStyle::sans(11.0, c.accent_primary).medium(), Align::Left);
+    let label = if f.midi_map.is_some() { "midi map" } else { ty.label() };
+    let lw = p.text(x, cy, label, &TextStyle::sans(11.0, c.accent_primary).medium(), Align::Left);
     let room = r.x1 - 24.0 - rw - (x + lw + 10.0);
-    let text = format!("{} · {keys}", hint(ty));
+    let text = match &f.midi_map {
+        // map mode says what it waits for instead of the area's hints
+        Some(Some(name)) => format!("{name} · move a knob or fader on your controller to map it · esc done"),
+        Some(None) => "click a knob, fader or macro, then move a control on your controller · esc done".to_string(),
+        None => format!("{} · {keys}", hint(ty)),
+    };
+    let st = if f.midi_map.is_some() { TextStyle::sans(11.0, c.text_strong) } else { st };
     p.text_fit(x + lw + 10.0, cy, &text, &st, room);
 }
 

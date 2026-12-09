@@ -733,6 +733,35 @@ fn value_at(doc: &Document, target: &ParamTarget, pos: f64) -> f32 {
     }
 }
 
+/// Whether a controller knob can move `target` now (it exists, and a send
+/// is there to turn).
+fn mappable(doc: &Document, target: &ParamTarget) -> bool {
+    match target {
+        ParamTarget::Gain(t) | ParamTarget::Pan(t) => doc.tracks.contains_key(t),
+        ParamTarget::SendLevel { track, target } => {
+            doc.tracks.get(track).is_some_and(|t| t.sends.iter().any(|s| s.target == *target))
+        }
+        ParamTarget::Macro { grid, .. } => doc.grids.contains_key(grid),
+        ParamTarget::Module { .. } => module_spec(doc, target).is_some(),
+        _ => false,
+    }
+}
+
+/// What a mapped knob at `value` (0–127) sets, when it is mapped to
+/// something that is there and the value changes.
+fn knob_value(doc: &Document, knob: sat_doc::MidiCc, value: u8) -> Option<(ParamTarget, f32)> {
+    let target = doc.midi_map.get(&knob)?;
+    if !mappable(doc, target) {
+        return None;
+    }
+    let v = value_at(doc, target, value.min(127) as f64 / 127.0);
+    let now = value_at(doc, target, position_of(doc, target));
+    ((v - now).abs() > f32::EPSILON).then(|| (target.clone(), v))
+}
+
+/// How long a controller rests before its moves become one undo step.
+const CC_IDLE: Duration = Duration::from_millis(400);
+
 /// The value double-click resets a control to.
 fn default_value(doc: &Document, target: &ParamTarget) -> f32 {
     match target {
@@ -821,6 +850,12 @@ struct App {
     bank_drag: Option<(ClipId, Point)>,
     /// Macro learn mode: the next touched parameter maps to a free macro.
     learn: bool,
+    /// MIDI map mode (Live's ctrl m): `None` when off, else the control
+    /// clicked last, which the next controller move maps to.
+    midi_map: Option<Option<ParamTarget>>,
+    /// When a mapped controller last moved a value, while its moves are
+    /// gathered into one undo step.
+    cc_gesture: Option<Instant>,
     macro_layout: Option<sat_ui::macros::MacroLayout>,
     grid_drag: Option<GridDrag>,
     audio_drag: Option<AudioDrag>,
@@ -1260,6 +1295,10 @@ impl App {
             pointer: self.cursor,
             status: &self.playback.status,
             midi: self.playback.midi.listening().then(|| self.playback.midi.lit()),
+            midi_map: self
+                .midi_map
+                .as_ref()
+                .map(|t| t.as_ref().map(|t| sat_ui::automation::full_name(self.history.doc(), t))),
             ui_scale: self.ui_scale,
             panel: self.panel,
             mixer_scroll: self.mixer_scroll,
@@ -1745,9 +1784,68 @@ impl App {
         self.edit(label, vec![Op::SetTrackFlag { id: t, flag, on }]);
     }
 
+    /// Turns MIDI map mode on or off.
+    fn toggle_midi_map(&mut self) {
+        self.midi_map = if self.midi_map.is_some() { None } else { Some(None) };
+        self.learn = false;
+    }
+
+    /// Acts on controller moves: in map mode the first one maps the picked
+    /// control; otherwise mapped knobs set their values, gathered into one
+    /// undo step until the controller rests.
+    fn on_ccs(&mut self, ccs: Vec<midi::Cc>) {
+        for cc in ccs {
+            let key = sat_doc::MidiCc { channel: cc.channel, cc: cc.cc };
+            if let Some(map) = &self.midi_map {
+                if let Some(t) = map.clone() {
+                    self.end_cc_gesture();
+                    self.edit("midi map", vec![Op::MapMidi { cc: key, target: Some(t) }]);
+                    self.midi_map = Some(None);
+                }
+                continue;
+            }
+            let Some((target, value)) = knob_value(self.history.doc(), key, cc.value) else { continue };
+            // the mouse wins while it holds the same control
+            if self.drag.as_ref().is_some_and(|d| d.target == target) {
+                continue;
+            }
+            if self.cc_gesture.is_none() && !self.history.in_gesture() {
+                self.history.begin_gesture("controller");
+                self.cc_gesture = Some(Instant::now());
+            }
+            if let Some(t) = &mut self.cc_gesture {
+                *t = Instant::now();
+            }
+            self.edit("controller", vec![Op::SetValue { target, value }]);
+        }
+    }
+
+    /// Closes the undo step controller moves were gathered into.
+    fn end_cc_gesture(&mut self) {
+        if self.cc_gesture.take().is_some() {
+            self.history.end_gesture();
+            self.update_title();
+        }
+    }
+
     /// Starts dragging `target`; double-click resets it instead.
     fn begin_drag(&mut self, target: ParamTarget, axis: Axis, double: bool) {
         let doc = self.history.doc();
+        if self.midi_map.is_some() {
+            // map mode picks the control instead of moving it (a
+            // macro-driven parameter is mapped through its macro)
+            let target = match &target {
+                ParamTarget::Module { module, param } => match sat_modules::macros::bound(doc, *module, param) {
+                    Some((index, _)) => ParamTarget::Macro { grid: doc.modules[module].grid, index },
+                    None => target,
+                },
+                _ => target,
+            };
+            if mappable(doc, &target) {
+                self.midi_map = Some(Some(target));
+            }
+            return;
+        }
         if let ParamTarget::Module { module, param } = &target {
             // learn mode maps the parameter to a free macro instead
             if self.learn
@@ -2517,6 +2615,8 @@ impl App {
     }
 
     fn press(&mut self) {
+        // a mouse gesture starts its own undo step
+        self.end_cc_gesture();
         let now = Instant::now();
         let pt = self.cursor;
         let double =
@@ -2654,6 +2754,7 @@ impl App {
                 }
                 Some(TopButton::Browser) => return self.toggle_browser(),
                 Some(TopButton::Engine) => return self.settings = Some(Section::Audio),
+                Some(TopButton::MidiMap) => return self.toggle_midi_map(),
                 Some(TopButton::Settings) => return self.settings = Some(Section::Interface),
                 Some(b @ (TopButton::Undo | TopButton::Redo)) => {
                     self.undo(b == TopButton::Redo);
@@ -2846,6 +2947,13 @@ impl App {
             && shell::metronome_button(sl.topbar).contains(pt)
         {
             self.settings = Some(Section::Record);
+            return;
+        }
+        // the midi map button: the mappings
+        if let Some(sl) = self.shell
+            && shell::top_buttons(sl.topbar)[3].1.contains(pt)
+        {
+            self.settings = Some(Section::Mappings);
             return;
         }
         // a mixer strip or an outliner row: the track's menu
@@ -4467,7 +4575,9 @@ impl App {
             MacroHit::Learn => self.learn = !self.learn,
             MacroHit::Knob(grid, index) => {
                 let assigned = self.history.doc().grids.get(&grid).is_some_and(|g| g.slots.contains_key(&index));
-                if !assigned {
+                if self.midi_map.is_some() {
+                    self.begin_drag(ParamTarget::Macro { grid, index }, Axis::Vertical { travel: KNOB_TRAVEL }, false);
+                } else if !assigned {
                     // an empty macro: learn maps the next touched parameter to one
                     self.learn = true;
                 } else if self.learn {
@@ -5435,6 +5545,18 @@ impl App {
                 })
                 .collect(),
             midi_error: self.playback.midi.error.clone().unwrap_or_default(),
+            mappings: self
+                .history
+                .doc()
+                .midi_map
+                .iter()
+                .map(|(k, t)| {
+                    (
+                        format!("cc {} · ch {}", k.cc, k.channel + 1),
+                        sat_ui::automation::full_name(self.history.doc(), t),
+                    )
+                })
+                .collect(),
             metronome: self.playback.click.0,
             click_db: self.playback.click.1,
             count_in: self.count_in,
@@ -5494,6 +5616,11 @@ impl App {
                 self.playback.open_output(self.history.doc(), b);
             }
             SettingsHit::MidiInput(i, on) => self.playback.midi.set_on(i, on),
+            SettingsHit::Unmap(i) => {
+                if let Some(cc) = self.history.doc().midi_map.keys().nth(i).copied() {
+                    self.edit("unmap knob", vec![Op::MapMidi { cc, target: None }]);
+                }
+            }
             SettingsHit::Metronome(on) => self.playback.set_click(on, self.playback.click.1),
             SettingsHit::ClickDb(db) => self.playback.set_click(self.playback.click.0, db),
             SettingsHit::CountIn(n) => self.count_in = n,
@@ -5821,6 +5948,15 @@ impl App {
         if self.learn && matches!(key, Key::Named(NamedKey::Escape)) {
             self.learn = false;
             return self.update_title();
+        }
+        if self.midi_map.is_some() && matches!(key, Key::Named(NamedKey::Escape)) {
+            self.midi_map = None;
+            return self.update_title();
+        }
+        if (self.mods.control_key() || self.mods.super_key())
+            && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("m"))
+        {
+            return self.toggle_midi_map();
         }
         if self.grid_key(key) {
             return self.update_title();
@@ -6234,7 +6370,13 @@ impl ApplicationHandler for App {
         if self.quit {
             return self.quit(el);
         }
-        let midi_changed = self.playback.midi.poll();
+        let ccs = self.playback.midi.take_ccs();
+        let moved = !ccs.is_empty();
+        self.on_ccs(ccs);
+        if self.cc_gesture.is_some_and(|t| t.elapsed() >= CC_IDLE) {
+            self.end_cc_gesture();
+        }
+        let midi_changed = self.playback.midi.poll() || moved;
         let lit = self.playback.midi.lit();
         let lights = midi_changed || lit != std::mem::replace(&mut self.playback.midi_lit_drawn, lit);
         if (self.playback.check_health() || lights)
@@ -6259,7 +6401,8 @@ impl ApplicationHandler for App {
             // activity light going out
             let midi = &self.playback.midi;
             let light = midi.last_activity.map(|t| t + midi::LIGHT).filter(|t| *t > Instant::now());
-            let at = [self.project.next_autosave(v), Some(midi.next_wake()), light].into_iter().flatten().min();
+            let idle = self.cc_gesture.map(|t| t + CC_IDLE);
+            let at = [self.project.next_autosave(v), Some(midi.next_wake()), light, idle].into_iter().flatten().min();
             el.set_control_flow(at.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
         }
     }
@@ -6446,6 +6589,8 @@ fn main() {
         settings_layout: None,
         bank_drag: None,
         learn: false,
+        midi_map: None,
+        cc_gesture: None,
         macro_layout: None,
         grid_drag: None,
         audio_drag: None,
@@ -6516,5 +6661,29 @@ mod tests {
         apply(&mut doc, Op::SetTrackFlag { id: a, flag: TrackFlag::Arm, on: false }).unwrap();
         apply(&mut doc, Op::SetMonitor { id: c, monitor: sat_doc::Monitor::Auto }).unwrap();
         assert_eq!(live_tracks(&doc, Some(c)), vec![c]);
+    }
+
+    #[test]
+    fn a_mapped_knob_sweeps_its_control_from_end_to_end() {
+        let mut doc = Document::new(1);
+        let (a, op) = Op::add_track("a", None, 0);
+        apply(&mut doc, op).unwrap();
+        let knob = sat_doc::MidiCc { channel: 0, cc: 21 };
+        assert_eq!(knob_value(&doc, knob, 100), None, "not mapped");
+        apply(&mut doc, Op::MapMidi { cc: knob, target: Some(ParamTarget::Pan(a)) }).unwrap();
+        let (t, left) = knob_value(&doc, knob, 0).unwrap();
+        assert_eq!(t, ParamTarget::Pan(a));
+        assert_eq!(left, -1.0);
+        assert_eq!(knob_value(&doc, knob, 127).unwrap().1, 1.0);
+        assert_eq!(knob_value(&doc, knob, 64), None, "the middle snaps to centre, where it is");
+        apply(&mut doc, Op::MapMidi { cc: knob, target: Some(ParamTarget::Gain(a)) }).unwrap();
+        let top = knob_value(&doc, knob, 127).unwrap().1;
+        apply(&mut doc, Op::SetValue { target: ParamTarget::Gain(a), value: top }).unwrap();
+        assert_eq!(knob_value(&doc, knob, 127), None, "already there");
+        assert!(knob_value(&doc, knob, 0).unwrap().1 < -60.0, "the bottom is near silence");
+        // a send that is not there cannot be turned
+        let (r, op) = Op::add_track("r", None, 1);
+        apply(&mut doc, op).unwrap();
+        assert!(!mappable(&doc, &ParamTarget::SendLevel { track: a, target: r }));
     }
 }
