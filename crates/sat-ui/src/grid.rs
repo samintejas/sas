@@ -37,8 +37,6 @@ pub const PREVIEW_H: f64 = 34.0;
 pub const PARAM_H: f64 = 20.0;
 /// Height of a dock row.
 pub const ROW_H: f64 = 46.0;
-/// Height of the hint strip along the bottom of the canvas and dock.
-pub const FOOT_H: f64 = 24.0;
 /// Top of the dock's clip list, below the dock's title row.
 const LIST_TOP: f64 = 44.0;
 /// How close (px) a click must be to a port.
@@ -236,8 +234,6 @@ pub struct GridLayout {
     pub dock_max: f64,
     /// How far the track list can scroll.
     pub tracks_max: f64,
-    /// The hint strip along the bottom of the canvas and dock.
-    pub foot: Rect,
     /// Add-clip button (empty except on source grids).
     pub add_clip: Rect,
     /// Module cards, in drawing order.
@@ -544,11 +540,9 @@ pub fn layout(doc: &Document, grid: GridId, r: Rect, view: &GridView) -> Option<
         })
         .filter(|row| row.rect.y1 > track_list.y0 && row.rect.y0 < track_list.y1)
         .collect();
-    // the hint strip takes its own space under the canvas and dock
-    let foot = Rect::new(track_list.x1, (r.y1 - FOOT_H).max(bar.y1), r.x1, r.y1);
-    let canvas = Rect::new(track_list.x1, bar.y1, if source { r.x1 - DOCK_W } else { r.x1 }, foot.y0);
+    let canvas = Rect::new(track_list.x1, bar.y1, if source { r.x1 - DOCK_W } else { r.x1 }, r.y1);
     let (dock, add_clip) = if source {
-        let dock = Rect::new(canvas.x1, bar.y1, r.x1, foot.y0);
+        let dock = Rect::new(canvas.x1, bar.y1, r.x1, r.y1);
         (dock, Rect::new(dock.x1 - 34.0, dock.y0 + 10.0, dock.x1 - 10.0, dock.y0 + 34.0))
     } else {
         (Rect::ZERO, Rect::ZERO)
@@ -614,7 +608,6 @@ pub fn layout(doc: &Document, grid: GridId, r: Rect, view: &GridView) -> Option<
         dock_scroll: dscroll,
         dock_max,
         tracks_max,
-        foot,
         add_clip,
         cards,
         rows,
@@ -662,7 +655,7 @@ impl GridLayout {
         if let Some(r) = self.visible_rows().find(|r| r.rect.contains(pt)) {
             return GridHit::Row(r.clip);
         }
-        if self.dock.contains(pt) || self.bar.contains(pt) || self.foot.contains(pt) {
+        if self.dock.contains(pt) || self.bar.contains(pt) {
             return GridHit::Nothing;
         }
         if !self.canvas.contains(pt) {
@@ -985,22 +978,6 @@ pub fn draw(
         }
         y += step;
     }
-    // hint, in its own strip under the canvas and dock
-    p.rect(l.foot, c.bg_surface);
-    p.hline(l.foot.x0, l.foot.x1, l.foot.y0, c.border_default);
-    p.text_fit(
-        l.foot.x0 + 16.0,
-        l.foot.center().y,
-        if source {
-            "drag from an out port to a clip's inlet or a note fx's in to wire it · drag a wire off to unplug it"
-        } else if l.kind == GridKind::Fx {
-            "+ module adds an effect before out · drag between ports to reroute · the power icon bypasses"
-        } else {
-            "drag from an out port to an in port of the same colour · drag a wire off an in port to unplug it"
-        },
-        &TextStyle::mono(11.0, c.text_secondary),
-        l.canvas.width() - 32.0,
-    );
     // dock background, then cables under the cards
     if source {
         p.rect(l.dock, c.bg_surface);
@@ -1379,13 +1356,6 @@ fn draw_dock(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &GridLayout, se
     p.rrect(l.add_clip, 4.0, c.bg_control);
     p.rrect_stroke(l.add_clip.inset(-0.5), 4.0, 1.0, c.border_default);
     icons::draw(p, Icon::Plus, l.add_clip.inset(-6.0), c.text_primary);
-    p.text_fit(
-        l.dock.x0 + 18.0,
-        l.foot.center().y,
-        "a wire into an inlet feeds that clip",
-        &TextStyle::mono(10.5, c.text_secondary),
-        l.dock.width() - 28.0,
-    );
     // the rows scroll under the title row, inlets and all
     p.clip(Rect::new(l.dock.x0 - PORT_GRAB, l.dock_list.y0, l.dock.x1, l.dock_list.y1), |p| {
         draw_rows(p, th, doc, l, selected_clip)
