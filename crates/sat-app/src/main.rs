@@ -639,6 +639,8 @@ struct App {
     palette_layout: Option<PaletteLayout>,
     grid: GridView,
     grid_layout: Option<GridLayout>,
+    /// The clip dock should scroll the selected clip into view.
+    grid_reveal: bool,
     /// What the session is playing and queued.
     session: SessionView,
     /// The clip bank's scroll and selection.
@@ -1126,6 +1128,16 @@ impl App {
             self.view = MainView::Arrange;
         }
         self.grid_layout = drawn.grid;
+        // a newly selected clip scrolls into the clip dock's view
+        if std::mem::take(&mut self.grid_reveal)
+            && let (Some(l), Some(clip)) = (&self.grid_layout, self.arrange.selected_clip)
+        {
+            let s = l.reveal(clip);
+            if s != l.dock_scroll {
+                self.grid.dock_scroll = s;
+                g.window.request_redraw();
+            }
+        }
         if let Some(m) = &drawn.macros {
             self.macro_scroll = self.macro_scroll.min(m.max_scroll);
         }
@@ -1561,6 +1573,7 @@ impl App {
             self.roll.zoom = None;
             self.roll.x0 = Ticks::ZERO;
         }
+        self.grid_reveal = true;
         self.arrange.selected_clip = clip;
         self.bank.selected = clip;
         // placements of another clip stay selected only alongside one of this clip
@@ -4402,7 +4415,8 @@ impl App {
             self.prev_view = self.view;
         }
         if self.view != MainView::Grid(g) {
-            self.grid = GridView::default();
+            // a fresh canvas, but the track list stays where it was
+            self.grid = GridView { tracks_scroll: self.grid.tracks_scroll, ..GridView::default() };
         }
         self.grid.back_label = "arrange";
         self.view = MainView::Grid(g);
@@ -5441,6 +5455,17 @@ impl App {
 
     fn scroll(&mut self, dx: f64, dy: f64) {
         if matches!(self.view, MainView::Grid(_)) && self.shell.is_some_and(|sl| sl.arrange.contains(self.cursor)) {
+            // the clip dock and the track list scroll on their own
+            if let Some(l) = &self.grid_layout {
+                if l.dock.contains(self.cursor) {
+                    self.grid.dock_scroll = (l.dock_scroll - dy).clamp(0.0, l.dock_max);
+                    return;
+                }
+                if l.track_list.contains(self.cursor) {
+                    self.grid.tracks_scroll = (self.grid.tracks_scroll.min(l.tracks_max) - dy).clamp(0.0, l.tracks_max);
+                    return;
+                }
+            }
             let (dx, dy) = if self.mods.shift_key() { (dy, dx) } else { (dx, dy) };
             self.grid.scroll = Vec2::new((self.grid.scroll.x - dx).max(0.0), (self.grid.scroll.y - dy).max(0.0));
             return;
@@ -5892,6 +5917,7 @@ fn main() {
         palette_layout: None,
         grid: GridView::default(),
         grid_layout: None,
+        grid_reveal: false,
         session: SessionView::default(),
         bank: BankView::default(),
         bank_layout: None,

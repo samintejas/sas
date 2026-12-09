@@ -37,6 +37,8 @@ pub const PREVIEW_H: f64 = 34.0;
 pub const PARAM_H: f64 = 20.0;
 /// Height of a dock row.
 pub const ROW_H: f64 = 46.0;
+/// Top of the dock's clip list, below the dock's title row.
+const LIST_TOP: f64 = 44.0;
 /// How close (px) a click must be to a port.
 pub const PORT_GRAB: f64 = 9.0;
 /// Canvas margin before module position (0, 0).
@@ -61,6 +63,10 @@ pub struct GridView {
     pub wire: Option<(Point, Point, PortKind)>,
     /// What the back button returns to ("arrange" when empty).
     pub back_label: &'static str,
+    /// How far the clip dock's list is scrolled, in px.
+    pub dock_scroll: f64,
+    /// How far the track list is scrolled, in px.
+    pub tracks_scroll: f64,
 }
 
 /// A module card's geometry.
@@ -220,6 +226,14 @@ pub struct GridLayout {
     pub canvas: Rect,
     /// Clip dock (empty except on source grids).
     pub dock: Rect,
+    /// The part of the dock the clip rows scroll in.
+    pub dock_list: Rect,
+    /// How far the clip list is scrolled (clamped).
+    pub dock_scroll: f64,
+    /// How far the clip list can scroll.
+    pub dock_max: f64,
+    /// How far the track list can scroll.
+    pub tracks_max: f64,
     /// Add-clip button (empty except on source grids).
     pub add_clip: Rect,
     /// Module cards, in drawing order.
@@ -498,11 +512,14 @@ pub fn layout(doc: &Document, grid: GridId, r: Rect, view: &GridView) -> Option<
         Vec::new()
     };
     let track_list = Rect::new(r.x0, bar.y1, r.x0 + TRACKS_W, r.y1);
-    let tracks = listed_tracks(doc)
+    let listed = listed_tracks(doc);
+    let tracks_max = (12.0 + listed.len() as f64 * TRACK_ROW_H - track_list.height()).max(0.0);
+    let tscroll = view.tracks_scroll.clamp(0.0, tracks_max);
+    let tracks = listed
         .into_iter()
         .enumerate()
         .map(|(i, t)| {
-            let y = track_list.y0 + 6.0 + i as f64 * TRACK_ROW_H;
+            let y = track_list.y0 + 6.0 + i as f64 * TRACK_ROW_H - tscroll;
             let rect = Rect::new(track_list.x0 + 4.0, y, track_list.x1 - 4.0, y + TRACK_ROW_H - 2.0);
             let cy = rect.center().y;
             let b = |x: f64| Rect::new(x, cy - 9.0, x + 18.0, cy + 9.0);
@@ -521,7 +538,7 @@ pub fn layout(doc: &Document, grid: GridId, r: Rect, view: &GridView) -> Option<
                 depth,
             }
         })
-        .filter(|row| row.rect.y1 <= r.y1)
+        .filter(|row| row.rect.y1 > track_list.y0 && row.rect.y0 < track_list.y1)
         .collect();
     let canvas = Rect::new(track_list.x1, bar.y1, if source { r.x1 - DOCK_W } else { r.x1 }, r.y1);
     let (dock, add_clip) = if source {
@@ -530,14 +547,19 @@ pub fn layout(doc: &Document, grid: GridId, r: Rect, view: &GridView) -> Option<
     } else {
         (Rect::ZERO, Rect::ZERO)
     };
+    let dock_list =
+        if source { Rect::new(dock.x0, (dock.y0 + LIST_TOP).min(dock.y1), dock.x1, dock.y1) } else { Rect::ZERO };
+    let clip_count = if source { doc.clips_on(track).count() } else { 0 };
+    let dock_max = (6.0 + clip_count as f64 * (ROW_H + 6.0) - dock_list.height()).max(0.0);
+    let dscroll = view.dock_scroll.clamp(0.0, dock_max);
     let cards: Vec<Card> = doc.modules_on(grid).map(|m| card(doc, m, canvas, view.scroll)).collect();
     let rows: Vec<DockRow> = doc
         .clips_on(track)
         .filter(|_| source)
         .enumerate()
         .map(|(i, c)| {
-            let y = dock.y0 + 44.0 + i as f64 * (ROW_H + 6.0);
-            let rect = Rect::new(dock.x0 + 18.0, y, dock.x1 - 10.0, y + ROW_H);
+            let y = dock_list.y0 + i as f64 * (ROW_H + 6.0) - dscroll;
+            let rect = Rect::new(dock.x0 + 18.0, y, dock.x1 - 14.0, y + ROW_H);
             DockRow { clip: c.id, rect, inlet: Point::new(dock.x0 + 2.0, rect.center().y) }
         })
         .collect();
@@ -555,7 +577,11 @@ pub fn layout(doc: &Document, grid: GridId, r: Rect, view: &GridView) -> Option<
         .filter_map(|k| {
             let (from, kind) = out_at(&k.from)?;
             let to = match &k.to {
-                Endpoint::Inlet(c) => rows.iter().find(|r| r.clip == *c)?.inlet,
+                // a clip scrolled out of the list keeps its wire, pinned to the list's edge
+                Endpoint::Inlet(c) => {
+                    let at = rows.iter().find(|r| r.clip == *c)?.inlet;
+                    Point::new(at.x, at.y.clamp(dock_list.y0, dock_list.y1))
+                }
                 Endpoint::Port(p) => {
                     cards.iter().find(|c| c.module == p.module)?.ins.iter().find(|(key, _)| *key == p.port)?.1
                 }
@@ -578,6 +604,10 @@ pub fn layout(doc: &Document, grid: GridId, r: Rect, view: &GridView) -> Option<
         menu,
         canvas,
         dock,
+        dock_list,
+        dock_scroll: dscroll,
+        dock_max,
+        tracks_max,
         add_clip,
         cards,
         rows,
@@ -619,10 +649,10 @@ impl GridLayout {
         if self.add_clip.contains(pt) {
             return GridHit::AddClip;
         }
-        if let Some(r) = self.rows.iter().find(|r| (r.inlet - pt).hypot() <= PORT_GRAB) {
+        if let Some(r) = self.visible_rows().find(|r| (r.inlet - pt).hypot() <= PORT_GRAB) {
             return GridHit::Inlet(r.clip);
         }
-        if let Some(r) = self.rows.iter().find(|r| r.rect.contains(pt)) {
+        if let Some(r) = self.visible_rows().find(|r| r.rect.contains(pt)) {
             return GridHit::Row(r.clip);
         }
         if self.dock.contains(pt) || self.bar.contains(pt) {
@@ -684,10 +714,30 @@ impl GridLayout {
         self.cards.iter().find(|c| c.module == module)
     }
 
+    /// The clip list's scroll that brings `clip`'s row fully into view.
+    pub fn reveal(&self, clip: ClipId) -> f64 {
+        let Some(r) = self.rows.iter().find(|r| r.clip == clip) else { return self.dock_scroll };
+        let s = if r.rect.y0 < self.dock_list.y0 {
+            self.dock_scroll - (self.dock_list.y0 - r.rect.y0)
+        } else if r.rect.y1 > self.dock_list.y1 {
+            self.dock_scroll + (r.rect.y1 - self.dock_list.y1) + 6.0
+        } else {
+            self.dock_scroll
+        };
+        s.clamp(0.0, self.dock_max)
+    }
+
+    /// Dock rows whose inlet is inside the scrolled list.
+    fn visible_rows(&self) -> impl Iterator<Item = &DockRow> {
+        self.rows.iter().filter(|r| r.inlet.y >= self.dock_list.y0 && r.inlet.y <= self.dock_list.y1)
+    }
+
     /// The inlet nearest `pt` within grabbing distance (for dropping a cable).
     pub fn inlet_near(&self, pt: Point) -> Option<ClipId> {
-        self.rows
-            .iter()
+        if !self.dock_list.inflate(PORT_GRAB * 2.0, 0.0).contains(pt) {
+            return None;
+        }
+        self.visible_rows()
             .filter(|r| (r.inlet - pt).hypot() <= PORT_GRAB * 2.0 || r.rect.contains(pt))
             .min_by(|a, b| (a.inlet - pt).hypot().total_cmp(&(b.inlet - pt).hypot()))
             .map(|r| r.clip)
@@ -745,6 +795,18 @@ fn draw_tracks(
     let clip = selected_clip.and_then(|id| doc.clips.get(&id));
     p.rect(l.track_list, c.bg_surface);
     p.vline(l.track_list.x1 - 0.5, l.track_list.y0, l.track_list.y1, c.border_default);
+    p.clip(l.track_list, |p| draw_track_rows(p, th, doc, l, levels, clip));
+}
+
+fn draw_track_rows(
+    p: &mut Painter<'_>,
+    th: &Theme,
+    doc: &Document,
+    l: &GridLayout,
+    levels: &crate::mixer::Levels,
+    clip: Option<&sat_doc::Clip>,
+) {
+    let c = &th.c;
     for row in &l.tracks {
         let Some(t) = doc.tracks.get(&row.track) else { continue };
         let r = row.rect;
@@ -916,20 +978,6 @@ pub fn draw(
         }
         y += step;
     }
-    // hint, under everything
-    p.text(
-        l.canvas.x0 + 16.0,
-        l.canvas.y1 - 16.0,
-        if source {
-            "drag from an out port to a clip's inlet or a note fx's in to wire it · drag a wire off to unplug it"
-        } else if l.kind == GridKind::Fx {
-            "+ module adds an effect before out · drag between ports to reroute · the power icon bypasses"
-        } else {
-            "drag from an out port to an in port of the same colour · drag a wire off an in port to unplug it"
-        },
-        &TextStyle::mono(11.0, c.text_secondary),
-        Align::Left,
-    );
     // dock background, then cables under the cards
     if source {
         p.rect(l.dock, c.bg_surface);
@@ -1308,7 +1356,24 @@ fn draw_dock(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &GridLayout, se
     p.rrect(l.add_clip, 4.0, c.bg_control);
     p.rrect_stroke(l.add_clip.inset(-0.5), 4.0, 1.0, c.border_default);
     icons::draw(p, Icon::Plus, l.add_clip.inset(-6.0), c.text_primary);
+    // the rows scroll under the title row, inlets and all
+    p.clip(Rect::new(l.dock.x0 - PORT_GRAB, l.dock_list.y0, l.dock.x1, l.dock_list.y1), |p| {
+        draw_rows(p, th, doc, l, selected_clip)
+    });
+    if l.dock_max > 0.0 {
+        let list = l.dock_list.inset(-4.0);
+        let h = (list.height() * list.height() / (list.height() + l.dock_max)).max(24.0);
+        let y = list.y0 + (list.height() - h) * (l.dock_scroll / l.dock_max);
+        p.rrect(Rect::new(l.dock.x1 - 7.0, y, l.dock.x1 - 3.0, y + h), 2.0, c.border_strong);
+    }
+}
+
+fn draw_rows(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &GridLayout, selected_clip: Option<ClipId>) {
+    let c = &th.c;
     for (i, row) in l.rows.iter().enumerate() {
+        if row.rect.y1 < l.dock_list.y0 || row.rect.y0 > l.dock_list.y1 {
+            continue;
+        }
         let clip = &doc.clips[&row.clip];
         let sel = selected_clip == Some(clip.id);
         let col = th.track(clip.color.0);
@@ -1339,12 +1404,6 @@ fn draw_dock(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &GridLayout, se
         };
         p.text(row.rect.x1 - 10.0, row.rect.center().y, src, &TextStyle::mono(11.0, scol), Align::Right);
         port_dot(p, th, row.inlet, if feed.is_some() { c.accent_warning } else { c.text_secondary }, feed.is_some());
-    }
-    let hy = l.dock.y1 - 30.0;
-    for (i, line) in
-        ["one clip per inlet: a wire from a module's", "notes out into an inlet feeds that clip"].iter().enumerate()
-    {
-        p.text(l.dock.x0 + 18.0, hy + i as f64 * 15.0, line, &TextStyle::mono(10.5, c.text_secondary), Align::Left);
     }
 }
 

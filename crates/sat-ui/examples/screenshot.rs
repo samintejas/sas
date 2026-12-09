@@ -6,6 +6,8 @@
 //! argument `grid` shows the selected clip's source grid instead of the arrangement.
 //! `SAT_PALETTE=<query>` draws the command palette open with that query.
 //! `SAT_GRID_MENU=1` draws a grid view with its add-module menu open.
+//! `SAT_GRID_CLIPS=<n>` adds n clips to the selected clip's track (to fill the clip dock);
+//! `SAT_GRID_SCROLL=<px>` scrolls the clip dock.
 //! `SAT_DOCK=<words>` sets the docked areas: `noleft`, `right` (the inspector in the
 //! sidebar; `macros` also shows it), `collapsed`, `max` (panel maximized), `focus`
 //! (main view zoomed), `tall` (a 480 px panel). Every editor shares the panel's
@@ -401,6 +403,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    if let Some(n) = std::env::var("SAT_GRID_CLIPS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        let track = demo.doc.clips[&demo.selected].track;
+        let color = demo.doc.tracks[&track].color;
+        let ops: Vec<_> = (0..n)
+            .map(|i| sat_doc::Op::AddClip {
+                id: sat_doc::ClipId::new(),
+                track,
+                name: format!("variation {}", i + 1),
+                color,
+                length: sat_ui::demo::bars(1 + (i % 4) as i64),
+                looped: true,
+                seed: i as u64,
+            })
+            .collect();
+        let mut h = sat_doc::History::new(demo.doc.clone(), 4);
+        h.apply("clips", ops).unwrap();
+        demo.doc = h.doc().clone();
+    }
+    let dock_scroll = std::env::var("SAT_GRID_SCROLL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
     let view = match args.next().as_deref() {
         Some("grid") => MainView::Grid(demo.doc.tracks[&demo.doc.clips[&demo.selected].track].source_grid.unwrap()),
         Some("fx") => MainView::Grid(demo.doc.tracks[&demo.doc.clips[&demo.selected].track].fx_grids[0]),
@@ -477,7 +498,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         },
         view,
-        grid: &sat_ui::grid::GridView { menu: std::env::var_os("SAT_GRID_MENU").is_some(), ..Default::default() },
+        grid: &sat_ui::grid::GridView {
+            menu: std::env::var_os("SAT_GRID_MENU").is_some(),
+            dock_scroll,
+            ..Default::default()
+        },
         learn: false,
         sounds: &demo.sounds,
         plugins: &Default::default(),
