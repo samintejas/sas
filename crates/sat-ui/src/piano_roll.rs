@@ -8,7 +8,7 @@ use vello::kurbo::{Point, Rect};
 use crate::arrange::TransportView;
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Painter, TextStyle};
-use crate::panel::{self, PanelView, tab};
+use crate::panel::{self, PanelView};
 pub use crate::quantize::Quantize;
 pub use crate::randomize::{NoteValue, Param, RandomMode, Randomize};
 
@@ -760,19 +760,26 @@ impl KeyMenu {
     }
 }
 
-/// The notes the clip panel edits for `clip`: the pattern of the module that
-/// feeds it, or of the head of the note-processor chain that does.
-pub fn clip_notes(doc: &Document, clip: ClipId) -> (Option<ModuleId>, Vec<Note>) {
-    let module = sat_modules::editing_source(doc, clip);
+/// The notes the clip panel edits for `clip`: the pattern of the source tab
+/// `pick` when it is one of the clip's, else of the module that feeds it (or
+/// of the head of the note-processor chain that does).
+pub fn clip_notes(doc: &Document, clip: ClipId, pick: Option<ModuleId>) -> (Option<ModuleId>, Vec<Note>) {
+    let module = panel::panel_source(doc, clip, pick);
     let notes =
         module.and_then(|m| doc.pattern(m, clip)).map(|pt| pt.notes.iter().copied().collect()).unwrap_or_default();
     (module, notes)
 }
 
 /// Lays out the clip panel at `r` for the selected clip.
-pub fn geometry(doc: &Document, clip: Option<ClipId>, r: Rect, view: &RollView) -> Option<RollGeom> {
+pub fn geometry(
+    doc: &Document,
+    clip: Option<ClipId>,
+    pick: Option<ModuleId>,
+    r: Rect,
+    view: &RollView,
+) -> Option<RollGeom> {
     let clip = doc.clips.get(&clip?)?;
-    let (module, notes) = clip_notes(doc, clip.id);
+    let (module, notes) = clip_notes(doc, clip.id, pick);
     let tools_y0 = r.y0 + TABS_H;
     let ty = tools_y0 + TOOLS_H / 2.0;
     let tg = Rect::new(r.x0 + 12.0, ty - 11.0, r.x0 + 140.0, ty + 11.0);
@@ -1119,13 +1126,59 @@ fn button(p: &mut Painter<'_>, th: &Theme, r: Rect, label: &str) {
     crate::area::button(p, th, r, label, false);
 }
 
-/// Draws the clip panel's tab bar with the clip's name, track, bars and
-/// source, and returns the clip (or `None`, saying so, when none is selected).
+/// One source tab in the clip bar: a source module of the selected clip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SourceTab {
+    /// The source it shows.
+    pub module: ModuleId,
+    /// Its tab.
+    pub rect: Rect,
+    /// It feeds the clip (else it sits on the clip's source grid unwired).
+    pub wired: bool,
+    /// The panel shows it.
+    pub on: bool,
+}
+
+/// The icon of a source's editor.
+pub fn source_icon(kind: &str) -> Icon {
+    match sat_modules::editor_of(kind) {
+        sat_modules::Editor::PianoRoll => Icon::Keys,
+        sat_modules::Editor::Drums => Icon::Steps,
+        sat_modules::Editor::Euclid => Icon::Euclid,
+        sat_modules::Editor::Turing => Icon::Pulse,
+        sat_modules::Editor::Chords => Icon::Chord,
+    }
+}
+
+/// The clip bar's source tabs for `clip` in the bottom panel at `r`, right
+/// of the editor menu: one per source the clip can edit (see
+/// [`sat_modules::editing_sources`]), so a piano roll and a euclid on the same
+/// grid can both be reached. `pick` is the tab chosen last.
+pub fn source_tabs(doc: &Document, clip: Option<ClipId>, pick: Option<ModuleId>, r: Rect) -> Vec<SourceTab> {
+    let Some(clip) = clip.and_then(|id| doc.clips.get(&id)).filter(|c| c.audio.is_none()) else { return Vec::new() };
+    let shown = panel::panel_source(doc, clip.id, pick);
+    let mut x = crate::area::pill_rect(r, crate::area::EditorType::Clip).x1 + 12.0;
+    let (y0, y1) = (r.y0, r.y0 + TABS_H);
+    sat_modules::editing_sources(doc, clip.id)
+        .into_iter()
+        .filter_map(|(module, wired)| {
+            let w = panel::tab_width(&doc.modules.get(&module)?.name, true);
+            let rect = Rect::new(x, y0, x + w, y1);
+            x += w;
+            Some(SourceTab { module, rect, wired, on: shown == Some(module) })
+        })
+        .collect()
+}
+
+/// Draws the clip panel's tab bar: a tab per source of the clip (the one
+/// edited lit), then the clip's name, track and bars. Returns the clip (or
+/// `None`, saying so, when none is selected).
 pub fn clip_bar<'d>(
     p: &mut Painter<'_>,
     th: &Theme,
     doc: &'d Document,
     clip: Option<ClipId>,
+    pick: Option<ModuleId>,
     r: Rect,
 ) -> Option<&'d Clip> {
     let c = &th.c;
@@ -1134,8 +1187,28 @@ pub fn clip_bar<'d>(
         p.text(x, tabs.center().y, "no clip selected", &TextStyle::mono(12.0, c.text_secondary), Align::Left);
         return None;
     };
-    let col = th.track(clip.color.0);
     let cy = tabs.center().y;
+    let st = source_tabs(doc, Some(clip.id), pick, r);
+    for t in &st {
+        let m = &doc.modules[&t.module];
+        let col = match (t.on, t.wired) {
+            (true, _) => c.text_max,
+            (false, true) => c.text_secondary,
+            (false, false) => c.text_secondary.alpha(0.55),
+        };
+        let ic = if t.on { c.accent_primary } else { col };
+        icons::draw(p, source_icon(&m.kind), Rect::new(t.rect.x0 + 11.0, cy - 6.0, t.rect.x0 + 23.0, cy + 6.0), ic);
+        p.text(t.rect.x0 + 32.0, cy, &m.name, &TextStyle::mono(12.0, col), Align::Left);
+        if t.on {
+            p.rect(Rect::new(t.rect.x0 + 6.0, t.rect.y1 - 2.0, t.rect.x1 - 6.0, t.rect.y1), c.accent_primary);
+        }
+    }
+    if let Some(last) = st.last() {
+        x = last.rect.x1 + 6.0;
+        p.vline(x, tabs.y0 + 6.0, tabs.y1 - 6.0, c.border_subtle);
+        x += 12.0;
+    }
+    let col = th.track(clip.color.0);
     p.rrect(Rect::new(x, cy - 5.0, x + 10.0, cy + 5.0), 2.0, col);
     x += 18.0;
     x += p.text(x, cy, &clip.name, &TextStyle::mono(12.0, c.text_max).medium(), Align::Left) + 10.0;
@@ -1146,26 +1219,24 @@ pub fn clip_bar<'d>(
         .filter(|pl| pl.clip == clip.id)
         .map(|pl| (pl.start.0 / (PPQ * 4) + 1, (pl.start.0 + pl.length.0) / (PPQ * 4)))
         .min();
-    let info = match bars {
+    let mut info = match bars {
         Some((a, b)) => format!("{} · bars {a}–{b}", track.name),
         None => track.name.clone(),
     };
-    x += p.text(x, cy, &info, &TextStyle::mono(12.0, c.text_secondary), Align::Left) + 24.0;
-    let feed = sat_modules::editing_source(doc, clip.id).and_then(|m| doc.modules.get(&m));
-    if let Some(m) = feed {
-        x += tab(p, th, x, tabs, Some(Icon::Pencil), &m.name, true);
+    if st.iter().any(|t| t.on && !t.wired) {
+        info.push_str(" · not wired: plays nothing here yet");
     }
-    tab(p, th, x, tabs, Some(Icon::ChevronRight), "output", false);
-    button(p, th, open_grid_button(r), "open source grid");
+    p.text(x, cy, &info, &TextStyle::mono(12.0, c.text_secondary), Align::Left);
+    crate::area::icon_button(p, th, open_grid_button(r), Icon::Grid);
 
     Some(clip)
 }
 
-/// The clip bar's "open source grid" button, for the bottom panel at `r`
-/// (left of the panel's own maximize and collapse buttons).
+/// The clip bar's "open source grid" icon button, for the bottom panel at
+/// `r` (left of the panel's own maximize and collapse buttons).
 pub fn open_grid_button(r: Rect) -> Rect {
     let cy = r.y0 + TABS_H / 2.0;
-    Rect::new(r.x1 - 204.0, cy - 11.0, r.x1 - 76.0, cy + 11.0)
+    Rect::new(r.x1 - 100.0, cy - 11.0, r.x1 - 74.0, cy + 11.0)
 }
 
 /// Where the playhead is inside `clip`, if it is inside a placement of it.
@@ -1178,17 +1249,21 @@ pub fn clip_playhead(doc: &Document, clip: &Clip, tr: &TransportView) -> Option<
 }
 
 /// Draws the bottom panel for the selected clip and returns its geometry.
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     p: &mut Painter<'_>,
     th: &Theme,
     doc: &Document,
     clip: Option<ClipId>,
+    pick: Option<ModuleId>,
     view: &RollView,
     tr: &TransportView,
     r: Rect,
 ) -> Option<RollGeom> {
     let c = &th.c;
-    let (Some(geom), Some(clip)) = (geometry(doc, clip, r, view), clip_bar(p, th, doc, clip, r)) else { return None };
+    let (Some(geom), Some(clip)) = (geometry(doc, clip, pick, r, view), clip_bar(p, th, doc, clip, pick, r)) else {
+        return None;
+    };
     // toolbar
     let tools = Rect::new(r.x0, r.y0 + TABS_H, r.x1, r.y0 + TABS_H + TOOLS_H);
     let ty = tools.center().y;
@@ -1216,7 +1291,7 @@ pub fn draw(
     }
 
     // roll
-    let (_, notes) = clip_notes(doc, clip.id);
+    let (_, notes) = clip_notes(doc, clip.id, pick);
     let area = geom.area;
     let rl = &geom.layout;
     let key = rl.key;
@@ -1649,13 +1724,13 @@ mod tests {
         let demo = crate::fixture::fixture();
         let r = Rect::new(0.0, 0.0, 1400.0, crate::dock::PANEL_H);
         let mut view = RollView::default();
-        let g = geometry(&demo.doc, Some(demo.selected), r, &view).unwrap();
+        let g = geometry(&demo.doc, Some(demo.selected), None, r, &view).unwrap();
         assert!(g.random.is_none(), "the notes page is shown first");
         assert_eq!(g.hit(&[], g.dice.center()), RollHit::Dice);
         assert_eq!(g.hit(&[], g.ins_tabs[2].1.center()), RollHit::Inspector(Inspector::Random));
         assert_eq!(g.hit(&[], g.ins_tabs[1].1.center()), RollHit::Inspector(Inspector::Quantize));
         let qv = RollView { inspector: Inspector::Quantize, ..RollView::default() };
-        let qg = geometry(&demo.doc, Some(demo.selected), r, &qv).unwrap();
+        let qg = geometry(&demo.doc, Some(demo.selected), None, r, &qv).unwrap();
         let qp = qg.quant.clone().unwrap();
         assert!(qp.apply.y1 <= r.y1, "the quantize button fits a default-height panel");
         assert_eq!(qg.hit(&[], qp.apply.center()), RollHit::Quantise);
@@ -1667,7 +1742,7 @@ mod tests {
             RollHit::QuantSlider { which: QuantSlider::Swing, .. }
         ));
         view.inspector = Inspector::Random;
-        let g = geometry(&demo.doc, Some(demo.selected), r, &view).unwrap();
+        let g = geometry(&demo.doc, Some(demo.selected), None, r, &view).unwrap();
         // every play first: ranges, no button
         let rp = g.random.clone().unwrap();
         assert!(rp.apply.is_none());
@@ -1681,7 +1756,7 @@ mod tests {
             h => panic!("{h:?}"),
         }
         view.random_mode = RandomMode::Now;
-        let g = geometry(&demo.doc, Some(demo.selected), r, &view).unwrap();
+        let g = geometry(&demo.doc, Some(demo.selected), None, r, &view).unwrap();
         let rp = g.random.clone().unwrap();
         let apply = rp.apply.unwrap();
         assert!(apply.y1 <= r.y1, "the button fits a default-height panel");

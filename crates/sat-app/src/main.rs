@@ -552,8 +552,6 @@ struct App {
     /// The area whose editor-type menu is open, and the menu as drawn.
     menu: Option<Slot>,
     menu_layout: Option<MenuLayout>,
-    /// The bottom panel is easing to a new height.
-    animating: bool,
     /// The interface scale on top of the display's (ctrl = / ctrl - / ctrl 0).
     ui_scale: f64,
     /// The outliner's scroll and layout.
@@ -953,9 +951,11 @@ impl App {
         }
         let dt = self.last_frame.elapsed().as_secs_f32().min(0.25);
         self.playback.update_levels(self.history.doc(), &mut self.levels, dt);
-        // the bottom panel eases to the height of the editor it shows
-        let kind = shell::panel_kind(self.history.doc(), self.panel, self.arrange.selected_clip);
-        self.animating = self.dock_drag.is_none() && self.dock.ease(kind, (dt as f64).min(0.05));
+        // the bottom panel takes the height of the editor it shows, at once
+        if self.dock_drag.is_none() {
+            let doc = self.history.doc();
+            self.dock.fit(shell::panel_kind(doc, self.panel, self.arrange.selected_clip, self.arrange.panel_source));
+        }
         let scale = g.window.scale_factor() * self.ui_scale;
         let (w, h) = (size.width as f64 / scale, size.height as f64 / scale);
         self.session.advance(self.history.doc(), self.playback.playhead());
@@ -1429,6 +1429,16 @@ impl App {
         self.follow_clip();
     }
 
+    /// The clip panel edits source `module` (a tab in its bar).
+    fn show_source(&mut self, module: sat_doc::ModuleId) {
+        if self.arrange.panel_source != Some(module) {
+            self.steps.page = 0;
+            self.chords.selected = None;
+            self.roll.selected.clear();
+        }
+        self.arrange.panel_source = Some(module);
+    }
+
     /// A grid on screen moves to the selected clip's track: the same kind
     /// of grid if that track has one, else its instrument, else its fx.
     fn follow_clip(&mut self) {
@@ -1453,7 +1463,7 @@ impl App {
     fn roll_target(&self) -> Option<(ClipId, sat_doc::ModuleId, Vec<Note>, Ticks)> {
         let clip = self.arrange.selected_clip?;
         let len = self.history.doc().clips.get(&clip)?.length;
-        let (module, notes) = clip_notes(self.history.doc(), clip);
+        let (module, notes) = clip_notes(self.history.doc(), clip, self.arrange.panel_source);
         Some((clip, module?, notes, len))
     }
 
@@ -3569,6 +3579,12 @@ impl App {
             }
         }
         if self.panel == PanelView::Clip {
+            let (doc, clip, pick) = (self.history.doc(), self.arrange.selected_clip, self.arrange.panel_source);
+            if let Some(t) =
+                piano_roll::source_tabs(doc, clip, pick, sl.panel).into_iter().find(|t| t.rect.contains(pt))
+            {
+                return self.show_source(t.module);
+            }
             if piano_roll::open_grid_button(sl.panel).contains(pt) {
                 let track = self.arrange.selected_clip.and_then(|c| self.history.doc().clips.get(&c)).map(|c| c.track);
                 return self.open_grid(track, GridKind::Source);
@@ -4713,7 +4729,12 @@ impl App {
         self.dock.drag(h, self.cursor, w, hh);
         if h == Handle::Panel {
             // the editor shown keeps the height it was dragged to
-            self.dock.remember(shell::panel_kind(self.history.doc(), self.panel, self.arrange.selected_clip));
+            self.dock.remember(shell::panel_kind(
+                self.history.doc(),
+                self.panel,
+                self.arrange.selected_clip,
+                self.arrange.panel_source,
+            ));
         }
     }
 
@@ -5093,7 +5114,7 @@ impl ApplicationHandler for App {
         }
         // while playing or meters are falling, redraw at display rate; otherwise
         // sleep until input or the next autosave
-        if self.playback.playing || self.metering() || self.animating {
+        if self.playback.playing || self.metering() {
             if let Some(g) = &self.gfx {
                 g.window.request_redraw();
             }
@@ -5211,7 +5232,6 @@ fn main() {
         focus: Slot::Main,
         menu: None,
         menu_layout: None,
-        animating: false,
         ui_scale: prefs.ui_scale,
         outline_scroll: 0.0,
         outline_layout: None,

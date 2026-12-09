@@ -70,6 +70,12 @@ pub enum Icon {
     BackToArrangement,
     /// A die showing five: randomize.
     Dice,
+    /// A ring of hits (euclid).
+    Euclid,
+    /// Three stacked notes (chord builder).
+    Chord,
+    /// A row of steps (drum sequencer).
+    Steps,
 }
 
 /// Draws `icon` centred in `r`.
@@ -263,6 +269,29 @@ pub fn draw(p: &mut Painter<'_>, icon: Icon, r: Rect, c: Rgba) {
             p.rrect_stroke(q, 0.25 * s, 1.2, c);
             for (x, y) in [(-0.38, -0.38), (0.38, -0.38), (0.0, 0.0), (-0.38, 0.38), (0.38, 0.38)] {
                 p.circle(pt(x, y), 0.13 * s, c);
+            }
+        }
+        Icon::Euclid => {
+            p.circle_stroke(pt(0.0, 0.0), 0.62 * s, 1.0, c);
+            for k in 0..5 {
+                let a = std::f64::consts::TAU * k as f64 / 5.0 - std::f64::consts::FRAC_PI_2;
+                p.circle(pt(0.62 * a.cos(), 0.62 * a.sin()), if k == 0 { 0.2 * s } else { 0.13 * s }, c);
+            }
+        }
+        Icon::Chord => {
+            for (i, x) in [-0.35, 0.0, 0.35].iter().enumerate() {
+                let y = 0.45 - i as f64 * 0.45;
+                p.rrect(Rect::from_center_size(pt(*x * 0.3, y), (0.9 * s, 0.28 * s)), 0.1 * s, c);
+            }
+        }
+        Icon::Steps => {
+            for (i, on) in [true, false, true, true].iter().enumerate() {
+                let q = Rect::from_center_size(pt(-0.54 + i as f64 * 0.36, 0.0), (0.26 * s, 0.7 * s));
+                if *on {
+                    p.rrect(q, 0.06 * s, c);
+                } else {
+                    p.rrect_stroke(q, 0.06 * s, 1.0, c);
+                }
             }
         }
         Icon::Pulse => {
