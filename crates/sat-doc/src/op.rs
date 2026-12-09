@@ -183,6 +183,13 @@ pub enum Op {
     RemoveScene { id: SceneId },
     /// Puts a clip in a session slot, or empties it with `None`.
     SetSlot { scene: SceneId, track: TrackId, clip: Option<ClipId> },
+    /// Makes a clip an automation clip for one of its track's parameters
+    /// (gain, pan, a macro or a module parameter), or a plain clip again
+    /// with `None` (which empties its automation slots).
+    SetClipAuto { clip: ClipId, target: Option<ParamTarget> },
+    /// Puts an automation clip in its parameter's launcher slot in a
+    /// scene, or empties the slot with `None`.
+    SetAutoSlot { scene: SceneId, target: ParamTarget, clip: Option<ClipId> },
 
     // --- automation and time ---
     /// Adds an automation lane.
@@ -324,6 +331,7 @@ fn drop_module(d: &mut Document, m: ModuleId) {
     d.lanes.retain(|_, l| !matches!(&l.target, ParamTarget::Module { module, .. } if *module == m));
     let hit = |t: &ParamTarget| matches!(t, ParamTarget::Module { module, .. } if *module == m);
     d.clips.update_where(|c| c.snapshot.keys().any(hit), |c| c.snapshot.retain(|t, _| !hit(t)));
+    drop_auto_clips(d, hit);
     // macros stop driving it
     let drives = |s: &MacroSlot| s.binds.iter().any(|b| b.module == m);
     d.grids.update_where(
@@ -338,7 +346,26 @@ fn drop_clip(d: &mut Document, c: ClipId) {
     d.patterns.retain(|(_, pc), _| *pc != c);
     d.placements.retain(|_, p| p.clip != c);
     d.slots.retain(|_, s| *s != c);
+    d.auto_slots.retain(|_, s| *s != c);
     d.clips.remove(&c);
+}
+
+/// Removes the automation clips whose parameter `gone` says is going away.
+fn drop_auto_clips(d: &mut Document, gone: impl Fn(&ParamTarget) -> bool) {
+    let clips: Vec<ClipId> = d.clips.values().filter(|c| c.auto.as_ref().is_some_and(&gone)).map(|c| c.id).collect();
+    for c in clips {
+        drop_clip(d, c);
+    }
+}
+
+/// Whether `target` is one of `track`'s own parameters a clip can carry:
+/// its gain or pan, or a macro or module parameter on one of its grids.
+fn own_target(d: &Document, track: TrackId, target: &ParamTarget) -> bool {
+    match target {
+        ParamTarget::Gain(t) | ParamTarget::Pan(t) => *t == track,
+        ParamTarget::Module { .. } | ParamTarget::Macro { .. } => d.target_track(target) == Some(track),
+        _ => false,
+    }
 }
 
 fn target_mentions_track(t: &ParamTarget, d: &Document, track: TrackId) -> bool {
@@ -358,7 +385,7 @@ fn drop_track(d: &mut Document, id: TrackId) {
     for c in t.children.iter() {
         drop_track(d, *c);
     }
-    let clips: Vec<ClipId> = d.clips_on(id).map(|c| c.id).collect();
+    let clips: Vec<ClipId> = d.all_clips_on(id).map(|c| c.id).collect();
     for c in clips {
         drop_clip(d, c);
     }
@@ -560,6 +587,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             d.lanes.retain(|_, l| !matches!(l.target, ParamTarget::Macro { grid, .. } if grid == id));
             let hit = |k: &ParamTarget| matches!(k, ParamTarget::Macro { grid, .. } if *grid == id);
             d.clips.update_where(|c| c.snapshot.keys().any(hit), |c| c.snapshot.retain(|k, _| !hit(k)));
+            drop_auto_clips(d, hit);
             drop_grid(d, id);
             Structure
         }
@@ -662,6 +690,9 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     if d.inlet_cable(*c).is_some() {
                         return Err(OpError::InletTaken);
                     }
+                    if clip.is_auto() {
+                        return Err(OpError::NotAllowed("an automation clip has no inlet"));
+                    }
                 }
             }
             if d.cables.values().any(|c| c.from == from && c.to == to) {
@@ -747,6 +778,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     seed,
                     audio: None,
                     envelopes: OrdMap::new(),
+                    auto: None,
                 },
             );
             Structure
@@ -834,15 +866,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
         }
         Op::SetClipEnvelope { clip, target, mut points } => {
             let c = d.clips.get(&clip).ok_or_else(|| nf("clip", clip))?;
-            let own = match &target {
-                ParamTarget::Gain(t) | ParamTarget::Pan(t) => *t == c.track,
-                ParamTarget::Module { module, .. } => {
-                    d.modules.get(module).and_then(|m| d.grids.get(&m.grid)).is_some_and(|g| g.track == c.track)
-                }
-                ParamTarget::Macro { grid, .. } => d.grids.get(grid).is_some_and(|g| g.track == c.track),
-                _ => false,
-            };
-            if !own {
+            if !own_target(d, c.track, &target) {
                 return Err(OpError::NotAllowed(
                     "a clip carries envelopes for its own track's gain, pan, macros and module parameters",
                 ));
@@ -981,6 +1005,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             let i = d.scenes.iter().position(|s| s.id == id).ok_or_else(|| nf("scene", id))?;
             d.scenes.remove(i);
             d.slots.retain(|(s, _), _| *s != id);
+            d.auto_slots.retain(|(s, _), _| *s != id);
             Structure
         }
         Op::SetSlot { scene, track: t, clip } => {
@@ -998,6 +1023,42 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                 }
                 None => {
                     d.slots.remove(&(scene, t));
+                }
+            }
+            Structure
+        }
+        Op::SetClipAuto { clip, target } => {
+            let c = d.clips.get(&clip).ok_or_else(|| nf("clip", clip))?;
+            if let Some(t) = &target {
+                if !own_target(d, c.track, t) {
+                    return Err(OpError::NotAllowed(
+                        "an automation clip drives its own track's gain, pan, a macro or a module parameter",
+                    ));
+                }
+                if c.audio.is_some() || d.inlet_cable(clip).is_some() {
+                    return Err(OpError::NotAllowed("an automation clip plays no notes or audio"));
+                }
+            }
+            if c.auto != target {
+                d.auto_slots.retain(|_, s| *s != clip);
+            }
+            d.clips.get_mut(&clip).unwrap().auto = target;
+            Structure
+        }
+        Op::SetAutoSlot { scene, target, clip } => {
+            if !d.scenes.iter().any(|s| s.id == scene) {
+                return Err(nf("scene", scene));
+            }
+            match clip {
+                Some(c) => {
+                    let cl = d.clips.get(&c).ok_or_else(|| nf("clip", c))?;
+                    if cl.auto.as_ref() != Some(&target) {
+                        return Err(OpError::NotAllowed("an automation slot holds a clip of its own parameter"));
+                    }
+                    d.auto_slots.insert((scene, target), c);
+                }
+                None => {
+                    d.auto_slots.remove(&(scene, target));
                 }
             }
             Structure

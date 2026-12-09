@@ -36,6 +36,22 @@ pub struct SessionView {
     pub recording: Option<(TrackId, SceneId, Ticks)>,
     /// Tracks whose playing clip is being overdubbed.
     pub overdub: HashSet<TrackId>,
+    /// The automation clip each automation lane plays, by its parameter.
+    pub lanes: HashMap<ParamTarget, ClipId>,
+    /// Automation clip launches (or stops) waiting for their line.
+    pub lane_queued: HashMap<ParamTarget, (Option<ClipId>, Ticks)>,
+    /// When each playing automation clip started.
+    pub lane_started: HashMap<ParamTarget, Ticks>,
+}
+
+/// A column of launcher slots: a track's clips, or the automation clips
+/// of one of its parameters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Col<'a> {
+    /// A track's note and audio clips.
+    Track(TrackId),
+    /// The automation clips driving a parameter.
+    Lane(&'a ParamTarget),
 }
 
 impl SessionView {
@@ -70,12 +86,69 @@ impl SessionView {
         for t in ended {
             self.playing.remove(&t);
         }
+        // automation lanes the same way
+        let due: Vec<ParamTarget> =
+            self.lane_queued.iter().filter(|(_, (_, at))| *at <= playhead).map(|(x, _)| x.clone()).collect();
+        changed |= !due.is_empty();
+        for x in due {
+            let (clip, at) = self.lane_queued.remove(&x).unwrap();
+            match clip {
+                Some(c) => {
+                    self.lanes.insert(x.clone(), c);
+                    self.lane_started.insert(x, at);
+                }
+                None => {
+                    self.lanes.remove(&x);
+                }
+            }
+        }
+        let ended: Vec<ParamTarget> = self
+            .lanes
+            .iter()
+            .filter(|(x, c)| {
+                let Some(clip) = doc.clips.get(c) else { return true };
+                !clip.looped && self.lane_started.get(*x).is_some_and(|s| playhead >= *s + clip.length)
+            })
+            .map(|(x, _)| x.clone())
+            .collect();
+        changed |= !ended.is_empty();
+        for x in ended {
+            self.lanes.remove(&x);
+        }
         changed
     }
 
     /// Whether any track takes its clips or automation from the launcher.
     pub fn any_launcher(&self) -> bool {
-        !self.following.is_empty() || !self.auto.is_empty() || !self.queued.is_empty()
+        !self.following.is_empty()
+            || !self.auto.is_empty()
+            || !self.queued.is_empty()
+            || !self.lanes.is_empty()
+            || !self.lane_queued.is_empty()
+    }
+
+    /// The clip playing in a column.
+    pub fn playing_in(&self, col: Col<'_>) -> Option<ClipId> {
+        match col {
+            Col::Track(t) => self.playing.get(&t).copied(),
+            Col::Lane(x) => self.lanes.get(x).copied(),
+        }
+    }
+
+    /// The launch (a clip, or a stop) waiting in a column, and its line.
+    pub fn queued_in(&self, col: Col<'_>) -> Option<(Option<ClipId>, Ticks)> {
+        match col {
+            Col::Track(t) => self.queued.get(&t).copied(),
+            Col::Lane(x) => self.lane_queued.get(x).copied(),
+        }
+    }
+
+    /// When the clip playing in a column started.
+    pub fn started_in(&self, col: Col<'_>) -> Option<Ticks> {
+        match col {
+            Col::Track(t) => self.started.get(&t).copied(),
+            Col::Lane(x) => self.lane_started.get(x).copied(),
+        }
     }
 
     /// Back to the arrangement: nothing plays or waits.
@@ -86,6 +159,9 @@ impl SessionView {
         self.auto.clear();
         self.started.clear();
         self.overdub.clear();
+        self.lanes.clear();
+        self.lane_queued.clear();
+        self.lane_started.clear();
     }
 }
 
@@ -162,6 +238,10 @@ pub enum SessionHit {
     /// An empty slot on an armed track (or the slot recording): record a
     /// clip into it (or finish the one recording).
     Record(TrackId, SceneId),
+    /// An automation clip's launch triangle, in its lane's row.
+    LaneLaunch(LaneId, ClipId),
+    /// An empty slot in an automation lane's row, in a scene: stop the lane.
+    LaneStop(LaneId, SceneId),
     /// Stop every clip.
     StopAll,
     /// Every track plays the arrangement again.
@@ -191,8 +271,8 @@ pub fn tracks_of(doc: &Document, col: TrackId) -> Vec<TrackId> {
 /// follows the session and the queued-launch blink phase.
 #[derive(Debug, Clone, Copy)]
 pub struct Slot<'d> {
-    /// The track.
-    pub track: TrackId,
+    /// The column: a track, or one of its automation lanes.
+    pub col: Col<'d>,
     /// The clip in the slot.
     pub clip: Option<&'d Clip>,
     /// The track follows the session.
@@ -218,12 +298,12 @@ pub fn draw_slot(
     cell: Rect,
 ) {
     let c = &th.c;
-    let (track, blink, follows) = (slot.track, slot.blink, slot.follows);
+    let (col, blink, follows) = (slot.col, slot.blink, slot.follows);
     match slot.clip {
         Some(clip) => {
             let ccol = th.track(clip.color.0);
-            let playing = view.playing.get(&track) == Some(&clip.id);
-            let queued = view.queued.get(&track).is_some_and(|(q, _)| *q == Some(clip.id));
+            let playing = view.playing_in(col) == Some(clip.id);
+            let queued = view.queued_in(col).is_some_and(|(q, _)| q == Some(clip.id));
             let sel = selected_clip == Some(clip.id);
             p.rrect(cell, 1.0, if playing { ccol.alpha(0.85) } else { ccol.alpha(0.28) });
             let play_w = PLAY_W.min(cell.height().max(16.0));
@@ -244,13 +324,13 @@ pub fn draw_slot(
             };
             icons::draw(p, Icon::Play, tri, tcol);
             let ink = if playing { Rgba::hex(0x0b0b0b) } else { c.text_strong };
-            if playing && view.overdub.contains(&track) {
+            if playing && matches!(col, Col::Track(t) if view.overdub.contains(&t)) {
                 // overdubbing: the launch area turns red
                 p.rrect(play_r, 1.0, c.accent_danger.alpha(0.85));
                 icons::draw(p, Icon::Play, tri, c.text_max);
             }
             // a clip carrying automation shows a small envelope at its right
-            let env_w = if clip.envelopes.is_empty() { 0.0 } else { 16.0 };
+            let env_w = if clip.envelopes.is_empty() || clip.is_auto() { 0.0 } else { 16.0 };
             p.text_fit(
                 cell.x0 + play_w + 6.0,
                 cell.center().y,
@@ -262,7 +342,7 @@ pub fn draw_slot(
                 let r = Rect::new(cell.x1 - 17.0, cell.center().y - 6.0, cell.x1 - 5.0, cell.center().y + 6.0);
                 icons::draw(p, Icon::Envelope, r, ink.alpha(0.8));
             }
-            if playing && let Some(start) = view.started.get(&track) {
+            if playing && let Some(start) = view.started_in(col) {
                 // how far through its loop the clip is
                 let len = clip.length.0.max(1) as f64;
                 let f = ((transport.playhead.0 - start.0).max(0) as f64 % len) / len;
@@ -308,8 +388,8 @@ pub fn draw_slot(
             p.rrect(cell, 1.0, c.bg_surface.alpha(0.45));
             // empty slots stop the track: bright while it plays something
             // to stop, blinking once a stop is queued (until it lands)
-            let stopping = view.queued.get(&track).filter(|(q, _)| q.is_none()).map(|(_, at)| *at);
-            let live = view.playing.contains_key(&track) || view.queued.get(&track).is_some_and(|(q, _)| q.is_some());
+            let stopping = view.queued_in(col).filter(|(q, _)| q.is_none()).map(|(_, at)| at);
+            let live = view.playing_in(col).is_some() || view.queued_in(col).is_some_and(|(q, _)| q.is_some());
             let sq =
                 Rect::new(cell.center().x - 4.0, cell.center().y - 4.0, cell.center().x + 4.0, cell.center().y + 4.0);
             let col = match stopping {

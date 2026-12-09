@@ -386,3 +386,98 @@ fn macros_bind_parameters_on_their_own_grid() {
     f.h.apply("clear", [Op::SetMacroSlot { grid: ins, index: 2, slot: None }]).unwrap();
     assert!(f.h.doc().grids[&ins].slots.is_empty());
 }
+
+#[test]
+fn automation_clips_drive_one_parameter_and_sit_in_its_lane_slots() {
+    let mut f = fixture();
+    let gain = ParamTarget::Gain(f.track);
+    let scene = SceneId::new();
+    let auto = ClipId::new();
+    f.h.apply(
+        "auto",
+        [
+            Op::AddScene { id: scene, name: "a".into(), index: 0 },
+            Op::AddClip {
+                id: auto,
+                track: f.track,
+                name: "riser".into(),
+                color: Color(1),
+                length: Ticks::quarters(16),
+                looped: true,
+                seed: 1,
+            },
+            Op::SetClipAuto { clip: auto, target: Some(gain.clone()) },
+            Op::SetAutoSlot { scene, target: gain.clone(), clip: Some(auto) },
+        ],
+    )
+    .unwrap();
+    let d = f.h.doc();
+    assert!(d.clips[&auto].is_auto());
+    assert!(!d.clips_on(f.track).any(|c| c.id == auto), "not one of the track's note clips");
+    assert_eq!(d.all_clips_on(f.track).count(), 2);
+    assert_eq!(d.auto_slots.get(&(scene, gain.clone())), Some(&auto));
+    // a wired clip cannot drive automation, nor another track's parameter,
+    // and a slot holds only its own parameter's clips
+    let refuse = |h: &mut History, op: Op| assert!(h.apply("x", [op]).is_err());
+    refuse(&mut f.h, Op::SetClipAuto { clip: f.clip, target: Some(gain.clone()) });
+    refuse(&mut f.h, Op::SetClipAuto { clip: auto, target: Some(ParamTarget::Tempo) });
+    refuse(&mut f.h, Op::SetAutoSlot { scene, target: ParamTarget::Pan(f.track), clip: Some(auto) });
+    refuse(&mut f.h, Op::Connect { id: CableId::new(), from: PortRef::new(f.seq, "notes"), to: Endpoint::Inlet(auto) });
+    // saved and loaded, it is the same
+    let json = serde_json::to_string(f.h.doc()).unwrap();
+    let back: Document = serde_json::from_str(&json).unwrap();
+    assert_eq!(&back, f.h.doc());
+    // a plain clip again empties its slots; removing the scene or clip does too
+    let mut h2 = History::new(f.h.doc().clone(), 10);
+    h2.apply("plain", [Op::SetClipAuto { clip: auto, target: None }]).unwrap();
+    assert!(h2.doc().auto_slots.is_empty());
+    let mut h3 = History::new(f.h.doc().clone(), 10);
+    h3.apply("rm", [Op::RemoveScene { id: scene }]).unwrap();
+    assert!(h3.doc().auto_slots.is_empty());
+    f.h.apply("rm", [Op::RemoveClip { id: auto }]).unwrap();
+    assert!(f.h.doc().auto_slots.is_empty());
+}
+
+#[test]
+fn projects_saved_before_automation_clips_still_load() {
+    let f = fixture();
+    let mut v = serde_json::to_value(f.h.doc()).unwrap();
+    // an older file has neither field
+    v.as_object_mut().unwrap().remove("auto_slots");
+    for c in v["clips"].as_object_mut().unwrap().values_mut() {
+        c.as_object_mut().unwrap().remove("auto");
+    }
+    let d: Document = serde_json::from_value(v).unwrap();
+    assert_eq!(&d, f.h.doc());
+    assert!(d.clips.values().all(|c| !c.is_auto()));
+}
+
+#[test]
+fn removing_a_module_removes_the_automation_clips_driving_it() {
+    let mut f = fixture();
+    let ins = f.h.doc().tracks[&f.track].instrument_grid.unwrap();
+    let m = ModuleId::new();
+    let target = ParamTarget::Module { module: m, param: "cutoff".into() };
+    let auto = ClipId::new();
+    let mut params = OrdMap::new();
+    params.insert("cutoff".to_string(), 0.5);
+    f.h.apply(
+        "auto",
+        [
+            Op::AddModule { id: m, grid: ins, kind: "filter".into(), name: "f".into(), params, pos: (0.0, 0.0) },
+            Op::AddClip {
+                id: auto,
+                track: f.track,
+                name: "sweep".into(),
+                color: Color(1),
+                length: Ticks::quarters(4),
+                looped: true,
+                seed: 1,
+            },
+            Op::SetClipAuto { clip: auto, target: Some(target) },
+        ],
+    )
+    .unwrap();
+    f.h.apply("rm", [Op::RemoveModule { id: m }]).unwrap();
+    assert!(!f.h.doc().clips.contains_key(&auto));
+}

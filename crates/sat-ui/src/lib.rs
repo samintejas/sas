@@ -11,6 +11,7 @@ pub mod area;
 pub mod arrange;
 pub mod arrange_edit;
 pub mod audio_edit;
+pub mod auto_edit;
 pub mod automation;
 pub mod bank;
 pub mod browser;

@@ -145,7 +145,96 @@ pub struct Strip {
     /// A launch waiting for its sample: the clip (or a stop) and whether
     /// the automation then comes from the launcher.
     pending: Option<(Option<u64>, i64, bool)>,
+    /// What each of the track's automation lanes has launched: one entry
+    /// per parameter with automation clips, made when compiled.
+    pub lanes: Vec<LaneLaunch>,
+    /// The lane keys of the strip's own gain and pan.
+    pub gain_key: u64,
+    /// See `gain_key`.
+    pub pan_key: u64,
+    /// The track's automation clips for its gain, in dB.
+    pub gain_clips: AutoClips,
+    /// The track's automation clips for its pan.
+    pub pan_clips: AutoClips,
     gains: (Smooth, Smooth),
+}
+
+/// What one automation lane of a track has launched in the clip launcher:
+/// the automation clip playing (by key, with the sample it started at) and
+/// a launch waiting for its sample. A launched automation clip drives its
+/// parameter, over the arrangement and over any launched clip's
+/// envelopes, until it is stopped or the set goes back to the arrangement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LaneLaunch {
+    /// The lane's key (its parameter's).
+    pub key: u64,
+    playing: Option<(u64, i64)>,
+    pending: Option<(Option<u64>, i64)>,
+}
+
+impl LaneLaunch {
+    /// A lane with nothing launched.
+    pub fn new(key: u64) -> LaneLaunch {
+        LaneLaunch { key, playing: None, pending: None }
+    }
+
+    /// The clip playing at timeline sample `pos` and its start, counting a
+    /// launch whose sample has come.
+    fn at(&self, pos: i64) -> Option<(u64, i64)> {
+        match self.pending {
+            Some((clip, at)) if pos >= at => clip.map(|c| (c, at)),
+            _ => self.playing,
+        }
+    }
+}
+
+/// Automation clips for one parameter: their lanes, and where they are
+/// placed in the arrangement.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AutoClips {
+    /// The clips.
+    pub clips: Vec<ClipAuto>,
+    /// Their placements, sorted by start.
+    pub spans: Vec<AutoSpan>,
+}
+
+impl AutoClips {
+    /// The value of the clip placed at timeline sample `pos`, if one is.
+    pub fn placed(&self, pos: i64) -> Option<f32> {
+        span_value(&self.clips, &self.spans, pos)
+    }
+
+    /// The value of launched clip `key`, started at `start`, at `pos`.
+    pub fn launched(&self, key: u64, start: i64, pos: i64) -> Option<f32> {
+        launched_value(&self.clips, key, start, pos)
+    }
+}
+
+/// The value at timeline sample `pos` of whichever of `clips` is placed
+/// there (`spans` index into `clips`).
+fn span_value(clips: &[ClipAuto], spans: &[AutoSpan], pos: i64) -> Option<f32> {
+    let s = spans.iter().find(|s| s.start <= pos && pos < s.end)?;
+    let c = clips.get(s.clip)?;
+    let rel = pos - s.start + s.offset;
+    let rel = if c.looped {
+        rel.rem_euclid(c.len)
+    } else if rel >= c.len {
+        return None;
+    } else {
+        rel
+    };
+    c.auto.value_held(rel)
+}
+
+/// The value at `pos` of clip `key` launched at `start`: `None` before it
+/// starts and after a one-shot clip ends.
+fn launched_value(clips: &[ClipAuto], key: u64, start: i64, pos: i64) -> Option<f32> {
+    let c = clips.iter().find(|c| c.key == key)?;
+    let rel = pos - start;
+    if rel < 0 || (!c.looped && rel >= c.len) {
+        return None;
+    }
+    c.auto.value_held(rel.rem_euclid(c.len))
 }
 
 /// A clip's envelopes as a strip plays them once launched: points in
@@ -178,6 +267,11 @@ impl Strip {
             envelopes: Vec::new(),
             playing: None,
             pending: None,
+            lanes: Vec::new(),
+            gain_key: 0,
+            pan_key: 0,
+            gain_clips: AutoClips::default(),
+            pan_clips: AutoClips::default(),
             gains: (Smooth::new(0.0), Smooth::new(0.0)),
         };
         let (l, r) = s.target_gains(None);
@@ -199,6 +293,39 @@ impl Strip {
         self
     }
 
+    /// Adds the track's automation lanes (the keys of every parameter with
+    /// automation clips) and the automation clips for its gain and pan.
+    pub fn with_auto_lanes(mut self, keys: Vec<u64>, gain: (u64, AutoClips), pan: (u64, AutoClips)) -> Strip {
+        self.lanes = keys.into_iter().map(LaneLaunch::new).collect();
+        (self.gain_key, self.gain_clips) = gain;
+        (self.pan_key, self.pan_clips) = pan;
+        let (l, r) = self.target_gains(None);
+        self.gains = (Smooth::new(l), Smooth::new(r));
+        self
+    }
+
+    /// Queues automation clip `clip` (or a stop, with `None`) in the lane
+    /// with key `lane` for timeline sample `at`. Returns false if the
+    /// track has no such lane.
+    pub fn launch_lane(&mut self, lane: u64, clip: Option<u64>, at: i64) -> bool {
+        match self.lanes.iter_mut().find(|l| l.key == lane) {
+            Some(l) => {
+                l.pending = Some((clip, at));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The automation clip lane `lane` plays at timeline sample `pos`
+    /// (its key and start), if one is launched there.
+    pub(crate) fn lane_clip(&self, lane: u64, pos: i64) -> Option<(u64, i64)> {
+        if lane == 0 {
+            return None;
+        }
+        self.lanes.iter().find(|l| l.key == lane)?.at(pos)
+    }
+
     /// Queues the envelopes of launched clip `clip` (or a stop, with
     /// `None`) for timeline sample `at`; from then the automation comes
     /// from the launcher if `takeover`, else from the arrangement.
@@ -211,6 +338,10 @@ impl Strip {
         self.launcher = false;
         self.playing = None;
         self.pending = None;
+        for l in &mut self.lanes {
+            l.playing = None;
+            l.pending = None;
+        }
     }
 
     /// The launched clip's key and the position inside it at timeline
@@ -237,6 +368,9 @@ impl Strip {
     /// Gain automation is read this block: the arrangement's lane, or the
     /// launched clip's gain envelope.
     fn gain_automated(&self, pos: i64) -> bool {
+        if !self.gain_clips.clips.is_empty() {
+            return true;
+        }
         if self.launcher { self.launched(pos).is_some_and(|(e, _)| e.gain.is_some()) } else { self.gain_lane.is_some() }
     }
 
@@ -250,22 +384,29 @@ impl Strip {
         if self.mute {
             return (0.0, 0.0);
         }
-        let (gain_lane, pan_lane, pos) = match pos {
+        let (gain_lane, pan_lane, lane_pos) = match pos {
             Some(p) if self.launcher => match self.launched(p) {
                 Some((e, rel)) => (e.gain.as_ref(), e.pan.as_ref(), Some(rel)),
                 None => (None, None, None),
             },
             p => (self.gain_lane.as_ref(), self.pan_lane.as_ref(), p),
         };
-        let db = match (pos, gain_lane) {
+        // a launched automation clip wins, then (playing the arrangement)
+        // one placed there, then the lanes above
+        let clip = |key: u64, clips: &AutoClips| {
+            let p = pos?;
+            let launched = self.lane_clip(key, p).and_then(|(k, start)| clips.launched(k, start, p));
+            launched.or_else(|| if self.launcher { None } else { clips.placed(p) })
+        };
+        let db = clip(self.gain_key, &self.gain_clips).unwrap_or_else(|| match (lane_pos, gain_lane) {
             (Some(p), Some(lane)) => lane.value_at(p).unwrap_or(self.gain_db),
             _ => self.gain_db,
-        };
+        });
         let g = db_to_gain(db);
-        let pan = match (pos, pan_lane) {
+        let pan = clip(self.pan_key, &self.pan_clips).unwrap_or_else(|| match (lane_pos, pan_lane) {
             (Some(p), Some(lane)) => lane.value_at(p).unwrap_or(self.pan),
             _ => self.pan,
-        };
+        });
         // equal-power pan
         let a = (pan.clamp(-1.0, 1.0) + 1.0) * core::f32::consts::FRAC_PI_4;
         (g * a.cos() * core::f32::consts::SQRT_2, g * a.sin() * core::f32::consts::SQRT_2)
@@ -282,6 +423,16 @@ impl Strip {
             self.pending = None;
             self.launcher = takeover;
             self.playing = clip.filter(|k| self.envelopes.iter().any(|e| e.key == *k)).map(|k| (k, at));
+        }
+        if let Some(p) = pos {
+            for l in &mut self.lanes {
+                if let Some((clip, at)) = l.pending
+                    && at <= p
+                {
+                    l.pending = None;
+                    l.playing = clip.map(|c| (c, at));
+                }
+            }
         }
         if let (Some(p), false) = (pos, self.mute)
             && self.gain_automated(p)
@@ -552,6 +703,8 @@ pub struct ParamAuto {
     /// it plays wherever no clip lane does, unless the track's automation
     /// follows the launcher.
     pub lane: Option<Automation>,
+    /// The key of the parameter's automation lane in the launcher (0: none).
+    pub lane_key: u64,
     /// The value last set, while a lane plays.
     last: Option<f32>,
 }
@@ -566,7 +719,7 @@ impl ParamAuto {
         clips: Vec<ClipAuto>,
         spans: Vec<AutoSpan>,
     ) -> ParamAuto {
-        ParamAuto { strip, node, param, base, clips, spans, lane: None, last: None }
+        ParamAuto { strip, node, param, base, clips, spans, lane: None, lane_key: 0, last: None }
     }
 
     /// The same, with the arrangement's lane for the parameter.
@@ -575,27 +728,32 @@ impl ParamAuto {
         self
     }
 
+    /// The same, with the key of the parameter's launcher lane.
+    pub fn with_lane_key(mut self, key: u64) -> ParamAuto {
+        self.lane_key = key;
+        self
+    }
+
     /// The lane's value at timeline sample `pos`, given what the strip's
-    /// launcher plays.
-    fn value(&self, pos: i64, launched: Option<(u64, i64)>, launcher: bool) -> Option<f32> {
+    /// launcher plays: the automation clip launched in the parameter's own
+    /// lane (`lane_clip`: its key and start) wins over everything.
+    fn value(
+        &self,
+        pos: i64,
+        launched: Option<(u64, i64)>,
+        launcher: bool,
+        lane_clip: Option<(u64, i64)>,
+    ) -> Option<f32> {
+        if let Some((key, start)) = lane_clip
+            && let Some(v) = launched_value(&self.clips, key, start, pos)
+        {
+            return Some(v);
+        }
         if launcher {
             let (key, rel) = launched?;
             return self.clips.iter().find(|c| c.key == key)?.auto.value_held(rel);
         }
-        let clip = || {
-            let s = self.spans.iter().find(|s| s.start <= pos && pos < s.end)?;
-            let c = self.clips.get(s.clip)?;
-            let rel = pos - s.start + s.offset;
-            let rel = if c.looped {
-                rel.rem_euclid(c.len)
-            } else if rel >= c.len {
-                return None;
-            } else {
-                rel
-            };
-            c.auto.value_held(rel)
-        };
-        clip().or_else(|| self.lane.as_ref()?.value_held(pos))
+        span_value(&self.clips, &self.spans, pos).or_else(|| self.lane.as_ref()?.value_held(pos))
     }
 }
 
@@ -690,6 +848,11 @@ impl Schedule {
                             n.launcher = o.launcher;
                             n.playing = o.playing;
                             n.pending = o.pending;
+                            for l in &mut n.lanes {
+                                if let Some(ol) = o.lanes.iter().find(|x| x.key == l.key) {
+                                    *l = *ol;
+                                }
+                            }
                         }
                         (NodeKind::Audio(n), NodeKind::Audio(o)) => n.adopt(o),
                         _ => {}
@@ -709,6 +872,16 @@ impl Schedule {
         match &mut self.nodes[i].kind {
             NodeKind::Synth(s) => s.seq_mut().launch(clip, at),
             NodeKind::Instrument(s) => s.seq_mut().launch(clip, at),
+            _ => false,
+        }
+    }
+
+    /// Queues automation clip `clip` (or a stop) in lane `lane` of strip
+    /// node `id` for timeline sample `at`; see [`Strip::launch_lane`].
+    pub fn launch_lane(&mut self, id: NodeId, lane: u64, clip: Option<u64>, at: i64) -> bool {
+        let Some(i) = self.index_of(id) else { return false };
+        match &mut self.nodes[i].kind {
+            NodeKind::Strip(s) => s.launch_lane(lane, clip, at),
             _ => false,
         }
     }
@@ -867,11 +1040,11 @@ impl Schedule {
         // taken out so parameters can be set while reading them (no allocation)
         let mut autos = std::mem::take(&mut self.autos);
         for a in &mut autos {
-            let (launched, launcher) = match self.index_of(a.strip).map(|i| &self.nodes[i].kind) {
-                Some(NodeKind::Strip(s)) => (s.launched_clip(pos), s.launcher),
-                _ => (None, false),
+            let (launched, launcher, lane) = match self.index_of(a.strip).map(|i| &self.nodes[i].kind) {
+                Some(NodeKind::Strip(s)) => (s.launched_clip(pos), s.launcher, s.lane_clip(a.lane_key, pos)),
+                _ => (None, false, None),
             };
-            match a.value(pos, launched, launcher) {
+            match a.value(pos, launched, launcher, lane) {
                 Some(v) if a.last != Some(v) => {
                     self.set_param(a.node, a.param, v);
                     a.last = Some(v);
@@ -988,21 +1161,66 @@ mod tests {
         let clips = vec![ClipAuto { key: 7, auto: ramp, len: 40, looped: true }];
         let spans = vec![AutoSpan { start: 100, end: 180, offset: 0, clip: 0 }];
         let a = ParamAuto::new(NodeId(1), NodeId(2), Param::Pan, 0.5, clips, spans);
-        assert_eq!(a.value(50, None, false), None, "no clip plays");
-        assert_eq!(a.value(100, None, false), Some(1.0), "held before the first point");
-        assert_eq!(a.value(115, None, false), Some(2.0));
-        assert_eq!(a.value(135, None, false), Some(3.0), "held after the last point");
-        assert_eq!(a.value(155, None, false), Some(2.0), "loops with the clip");
-        assert_eq!(a.value(180, None, false), None, "the placement ended");
+        assert_eq!(a.value(50, None, false, None), None, "no clip plays");
+        assert_eq!(a.value(100, None, false, None), Some(1.0), "held before the first point");
+        assert_eq!(a.value(115, None, false, None), Some(2.0));
+        assert_eq!(a.value(135, None, false, None), Some(3.0), "held after the last point");
+        assert_eq!(a.value(155, None, false, None), Some(2.0), "loops with the clip");
+        assert_eq!(a.value(180, None, false, None), None, "the placement ended");
         // the launcher: the launched clip, wherever the arrangement is
-        assert_eq!(a.value(50, Some((7, 15)), true), Some(2.0));
-        assert_eq!(a.value(115, Some((8, 15)), true), None, "another clip has no lane");
-        assert_eq!(a.value(115, None, true), None);
+        assert_eq!(a.value(50, Some((7, 15)), true, None), Some(2.0));
+        assert_eq!(a.value(115, Some((8, 15)), true, None), None, "another clip has no lane");
+        assert_eq!(a.value(115, None, true, None), None);
         // an arrangement lane fills in where no clip plays, but not for the launcher
         let lane = Automation::new(vec![crate::AutoPoint { at: 0, value: 9.0, curve: crate::AutoCurve::Linear }]);
         let a = a.with_lane(Some(lane));
-        assert_eq!(a.value(50, None, false), Some(9.0));
-        assert_eq!(a.value(115, None, false), Some(2.0), "the clip's lane wins");
-        assert_eq!(a.value(115, None, true), None);
+        assert_eq!(a.value(50, None, false, None), Some(9.0));
+        assert_eq!(a.value(115, None, false, None), Some(2.0), "the clip's lane wins");
+        assert_eq!(a.value(115, None, true, None), None);
+        // an automation clip launched in the parameter's own lane wins over
+        // everything, and gives way once a one-shot clip has played
+        assert_eq!(a.value(115, None, false, Some((7, 100))), Some(2.0));
+        assert_eq!(a.value(50, Some((8, 15)), true, Some((7, 35))), Some(2.0));
+        let mut a = a;
+        a.clips[0].looped = false;
+        assert_eq!(a.value(200, None, false, Some((7, 100))), Some(9.0), "played out: the lane again");
+    }
+
+    #[test]
+    fn automation_lanes_launch_on_their_sample_and_survive_a_swap() {
+        let ramp =
+            |v: f32| Automation::new(vec![crate::AutoPoint { at: 0, value: v, curve: crate::AutoCurve::Linear }]);
+        let gain =
+            AutoClips { clips: vec![ClipAuto { key: 3, auto: ramp(-60.0), len: 100, looped: true }], spans: vec![] };
+        let mut s =
+            Strip::new(0.0, 0.0, false, None).with_auto_lanes(vec![11, 22], (11, gain), (22, AutoClips::default()));
+        assert!(s.launch_lane(11, Some(3), 1000));
+        assert!(!s.launch_lane(99, Some(3), 1000), "no such lane");
+        assert_eq!(s.lane_clip(11, 999), None);
+        assert_eq!(s.lane_clip(11, 1000), Some((3, 1000)), "lands on its sample");
+        // the clip's gain plays over the fader
+        let (l, _) = s.target_gains(Some(1010));
+        assert!(l < 0.01, "{l}");
+        let mut b = Buf::new(64);
+        s.process(&mut b, 0, 64, Some(1000));
+        assert_eq!(s.lanes[0].playing, Some((3, 1000)));
+        // a recompiled strip takes the launch over
+        let mut n = Strip::new(0.0, 0.0, false, None).with_auto_lanes(
+            vec![11],
+            (11, AutoClips::default()),
+            (22, AutoClips::default()),
+        );
+        for l in &mut n.lanes {
+            if let Some(o) = s.lanes.iter().find(|x| x.key == l.key) {
+                *l = *o;
+            }
+        }
+        assert_eq!(n.lane_clip(11, 2000), Some((3, 1000)));
+        // a stop, and back to the arrangement
+        s.launch_lane(11, None, 3000);
+        assert_eq!(s.lane_clip(11, 3000), None);
+        s.launch_lane(11, Some(3), 4000);
+        s.back_to_arrangement();
+        assert_eq!(s.lane_clip(11, 5000), None);
     }
 }
