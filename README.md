@@ -184,6 +184,16 @@ cargo run --release -p sat-app -- --export loop.wav --loop --rate 44100  # the d
 Exports are 32-bit float WAV at 48 kHz unless `--rate` says otherwise (from
 the app: the device's rate).
 
+Audio plays through the system's default output with a 1024-frame buffer
+(about 21 ms at 48 kHz). Settings › audio changes it (128 to 2048, or auto
+for the device's own choice, which through PipeWire's ALSA plugin is often
+too short and drops out) and shows dropouts since the output opened, the
+audio callback's load and whether it got real-time priority; the status bar
+counts dropouts too. On Linux real-time priority needs an rtprio limit, which
+most distributions give the `audio` or `pipewire` group. To see how much of
+the budget the demo set takes, per callback size:
+`cargo run --release -p sat-ui --example audio_load -- 256`.
+
 | Keys and mouse | Does |
 |---|---|
 | Space, Shift+Space, Home, `l` | play, or stop and go back to where play started (clicking the ruler while playing moves that point); pause where it is; back to the start; loop on / off. Settings › editing swaps Space and Shift+Space |

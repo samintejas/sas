@@ -57,6 +57,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         device: "built-in output".into(),
         sample_rate: 48000.0,
         latency_ms: 10.7,
+        buffer: Some(1024),
+        frames: 1024,
+        xruns: 0,
+        load: 0.06,
+        realtime: true,
     });
     let dock = Dock {
         left_open: !has("noleft"),

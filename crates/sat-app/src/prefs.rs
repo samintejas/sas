@@ -20,6 +20,8 @@ pub struct Prefs {
     /// Stopping returns the playhead to where play started (Shift+Space
     /// does the other).
     pub stop_returns: bool,
+    /// The audio callback's buffer in frames (`None`: the device's default).
+    pub buffer: Option<u32>,
     /// The docked layout.
     pub dock: Dock,
 }
@@ -33,6 +35,18 @@ fn side(name: &str) -> Option<EditorType> {
 }
 
 impl Prefs {
+    /// The settings before any are changed.
+    pub fn defaults() -> Prefs {
+        Prefs {
+            ui_scale: crate::UI_SCALE,
+            snap: Some(Ticks(sat_doc::sat_time::PPQ * 4)),
+            note_len: Ticks::sixteenths(1),
+            stop_returns: true,
+            buffer: crate::audio::DEFAULT_BUFFER,
+            dock: Dock::default(),
+        }
+    }
+
     /// Reads the settings over `defaults`; a missing or odd line keeps its default.
     pub fn load(defaults: Prefs) -> Prefs {
         let text = path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
@@ -55,6 +69,13 @@ impl Prefs {
                 "snap" => p.snap = if v == "off" { None } else { v.parse().ok().map(Ticks).or(p.snap) },
                 "note_len" => p.note_len = v.parse().ok().filter(|t| *t > 0).map_or(p.note_len, Ticks),
                 "stop_returns" => p.stop_returns = flag.unwrap_or(p.stop_returns),
+                "audio_buffer" => {
+                    if v == "default" {
+                        p.buffer = None
+                    } else if let Ok(n) = v.parse::<u32>() {
+                        p.buffer = Some(n.clamp(16, 8192))
+                    }
+                }
                 "left_open" => p.dock.left_open = flag.unwrap_or(p.dock.left_open),
                 "panel_open" => p.dock.panel_open = flag.unwrap_or(p.dock.panel_open),
                 "left_w" => p.dock.left_w = num.map_or(p.dock.left_w, |w| w.clamp(160.0, 900.0)),
@@ -70,13 +91,14 @@ impl Prefs {
     pub fn to_text(&self) -> String {
         let d = &self.dock;
         format!(
-            "# sat settings\nui_scale = {:.2}\nsnap = {}\nnote_len = {}\nstop_returns = {}\n\
+            "# sat settings\nui_scale = {:.2}\nsnap = {}\nnote_len = {}\nstop_returns = {}\naudio_buffer = {}\n\
              left_open = {}\nleft_w = {:.0}\nleft_shows = {}\n\
              panel_open = {}\nroll_h = {:.0}\n",
             self.ui_scale,
             self.snap.map_or("off".to_string(), |t| t.0.to_string()),
             self.note_len.0,
             self.stop_returns,
+            self.buffer.map_or("default".to_string(), |n| n.to_string()),
             d.left_open,
             d.left_w,
             d.left_shows.label(),
@@ -105,6 +127,7 @@ mod tests {
             snap: Some(Ticks(3840)),
             note_len: Ticks(240),
             stop_returns: true,
+            buffer: Some(1024),
             dock: Dock::default(),
         }
     }
@@ -115,6 +138,7 @@ mod tests {
         p.ui_scale = 1.1;
         p.snap = None;
         p.stop_returns = false;
+        p.buffer = None;
         p.dock.left_shows = EditorType::Browser;
         p.dock.left_w = 300.0;
         p.dock.panel_open = false;

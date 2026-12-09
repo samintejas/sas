@@ -93,7 +93,20 @@ pub struct SettingsView {
     pub sample_rate: f64,
     /// The output's latency in ms.
     pub latency_ms: f64,
+    /// The buffer asked for, in frames (`None`: the device's default).
+    pub buffer: Option<u32>,
+    /// The frames per callback the device settled on (0: unknown).
+    pub frames: u32,
+    /// Dropouts since the output opened.
+    pub xruns: u32,
+    /// The audio callback's load, 1.0 = its whole time budget.
+    pub load: f32,
+    /// The audio callback runs at real-time priority.
+    pub realtime: bool,
 }
+
+/// Audio buffer sizes offered, in frames (`None`: the device's default).
+pub const BUFFERS: [Option<u32>; 6] = [Some(128), Some(256), Some(512), Some(1024), Some(2048), None];
 
 /// What is under a point in the settings window.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -114,6 +127,8 @@ pub enum SettingsHit {
     NoteLen(Ticks),
     /// What stopping does: return to where play started, or stay.
     StopReturns(bool),
+    /// The audio buffer, in frames (`None`: the device's default).
+    Buffer(Option<u32>),
     /// The close button.
     Close,
     /// Somewhere in the window, on nothing.
@@ -183,8 +198,14 @@ impl SettingsLayout {
             Section::Audio => {
                 rows.push(("output device", "", row(0)));
                 rows.push(("sample rate", "", row(1)));
-                rows.push(("output latency", "", row(2)));
-                rows.push(("", "", row(3)));
+                rows.push(("audio buffer", "bigger is safer", row(2)));
+                for (b, r) in segments(x1, row(2), 52.0, &BUFFERS) {
+                    controls.push((SettingsHit::Buffer(b), r));
+                }
+                rows.push(("output latency", "", row(3)));
+                rows.push(("dropouts", "since the output opened", row(4)));
+                rows.push(("audio load", "", row(5)));
+                rows.push(("", "", row(6)));
             }
             Section::Editing => {
                 rows.push(("arrangement snap", "", row(0)));
@@ -264,6 +285,7 @@ fn label(view: &SettingsView, h: SettingsHit) -> (String, bool) {
             (l.into(), view.note_len == n)
         }
         SettingsHit::StopReturns(b) => ((if b { "back to start" } else { "stay" }).into(), view.stop_returns == b),
+        SettingsHit::Buffer(b) => (b.map_or("auto".into(), |n| n.to_string()), view.buffer == b),
         _ => (String::new(), false),
     }
 }
@@ -323,8 +345,18 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, view: &SettingsView, window: Rect) 
             let sr = if view.sample_rate > 0.0 { format!("{:.0} Hz", view.sample_rate) } else { "-".into() };
             p.text(rx, ys[1], &sr, &value, Align::Right);
             let lat = if view.latency_ms > 0.0 { format!("{:.1} ms", view.latency_ms) } else { "-".into() };
-            p.text(rx, ys[2], &lat, &value, Align::Right);
-            p.text(x0, ys[3], "the system's default output is used", &small, Align::Left);
+            let lat = match (view.frames, view.sample_rate > 0.0) {
+                (f, true) if f > 0 => {
+                    format!("{lat} · buffer {f} frames, {:.1} ms", f as f64 / view.sample_rate * 1000.0)
+                }
+                _ => lat,
+            };
+            p.text(rx, ys[3], &lat, &value, Align::Right);
+            let warn = TextStyle::mono(11.5, if view.xruns > 0 { c.accent_warning } else { c.text_max });
+            p.text(rx, ys[4], &view.xruns.to_string(), &warn, Align::Right);
+            let prio = if view.realtime { "real-time priority" } else { "normal priority" };
+            p.text(rx, ys[5], &format!("{:.0}% · {prio}", view.load * 100.0), &value, Align::Right);
+            p.text(x0, ys[6], "the system's default output is used", &small, Align::Left);
         }
         Section::Keys => {
             let top = r.y0 + TITLE_H + 16.0;
@@ -363,6 +395,11 @@ mod tests {
             device: "out".into(),
             sample_rate: 48000.0,
             latency_ms: 5.0,
+            buffer: Some(1024),
+            frames: 1024,
+            xruns: 0,
+            load: 0.1,
+            realtime: false,
         }
     }
 
