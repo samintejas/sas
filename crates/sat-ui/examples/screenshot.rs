@@ -25,7 +25,9 @@
 //! `SAT_AUDIO=<words>` shows the "vox" audio clip's editor: `loop` swaps its audio for a generated two-bar
 //! drum loop at 96 bpm, `warp` turns warp on, `pin` adds a pin dragged a sixteenth late, `repitch` sets that mode, `slice` slices it to a new track and shows its notes.
 //! `SAT_ARRANGE=<words>` sets the arrangement: `sel` (clips selected), `range` (a time selection), `drag` (the
-//! selection dragged a track down), `loopoff` (the loop brace off), `section` (the verse selected), `rename` (it renamed).
+//! selection dragged a track down), `loopoff` (the loop brace off), `section` (the verse selected), `rename` (it renamed),
+//! `scrolled` (clips run past the timeline's left edge), `tall` (the 808 track and a lane resized on
+//! their own), `autoclip` (an automation clip of the cutoff lane in the launcher).
 
 use sat_doc::sat_time::Ticks;
 use sat_ui::arrange::{ArrangeState, TransportView};
@@ -367,6 +369,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if arrange_words.contains("loopoff") {
             demo.doc.loop_range.enabled = false;
+        }
+        // `scrolled`: the timeline scrolled so clips run past its left edge
+        if arrange_words.contains("scrolled") {
+            state.origin = if state.px_per_bar > 150.0 { bars(8) + Ticks(2880) } else { bars(5) + Ticks(1920) };
+        }
+        // `tall`: the 808 track and the first automation lane made taller on their own
+        if arrange_words.contains("tall") {
+            use sat_ui::arrange::RowSize;
+            if let Some(t) = demo.doc.tracks.values().find(|t| t.name == "808") {
+                state.sizes.insert(RowSize::Track(t.id), 150.0);
+            }
+            if let Some(l) = demo.doc.lanes.values().find(|l| matches!(l.target, sat_doc::ParamTarget::Module { .. })) {
+                state.sizes.insert(RowSize::Lane(l.id), 96.0);
+            }
+        }
+        // `autoclip`: the track with a module lane gets an automation clip of bars 1–8 in the launcher
+        if arrange_words.contains("autoclip") {
+            let lane = demo.doc.lanes.values().find(|l| matches!(l.target, sat_doc::ParamTarget::Module { .. }));
+            if let Some(sat_doc::ParamTarget::Module { module, .. }) = lane.map(|l| l.target.clone()) {
+                let track = demo.doc.grids[&demo.doc.modules[&module].grid].track;
+                if let Some((id, ops)) = ae::automation_clip_ops(&demo.doc, track, bars(0), bars(8), None) {
+                    let mut h = sat_doc::History::new(demo.doc.clone(), 4);
+                    h.apply("auto", ops).unwrap();
+                    demo.doc = h.doc().clone();
+                    state.selected_clip = Some(id);
+                    state.selected_track = Some(track);
+                    state.sizes.insert(sat_ui::arrange::RowSize::Track(track), 96.0);
+                }
+            }
         }
     }
     let view = match args.next().as_deref() {

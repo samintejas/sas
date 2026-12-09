@@ -1,6 +1,6 @@
 //! The arrange view: track headers on the left, the timeline on the right.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sat_doc::sat_time::{PPQ, Ticks};
 use sat_doc::*;
@@ -67,6 +67,22 @@ pub struct ArrangeState {
     pub track_h: f64,
     /// The clip launcher shows beside the timeline (session slots per track row).
     pub launcher: bool,
+    /// Rows resized one at a time (by dragging a header's bottom edge):
+    /// their own height, in px. Other rows use the defaults.
+    pub sizes: BTreeMap<RowSize, f64>,
+    /// Where the view was before each zoom jump (zoom to selection, fit):
+    /// origin and px per bar, the latest last.
+    pub zoom_back: Vec<(Ticks, f64)>,
+}
+
+/// A row that can be resized on its own: a track (its clip part) or an
+/// automation lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RowSize {
+    /// A track, group, return or master.
+    Track(TrackId),
+    /// An automation lane.
+    Lane(LaneId),
 }
 
 /// What a name being typed in the arrangement belongs to.
@@ -84,6 +100,90 @@ impl ArrangeState {
     /// The name being typed for `what`, with a caret, if it is being renamed.
     pub fn typing(&self, what: Rename) -> Option<String> {
         self.renaming.as_ref().filter(|(r, _)| *r == what).map(|(_, t)| format!("{t}|"))
+    }
+
+    /// The height of a row of `kind` (the clip part of a track's row).
+    pub fn height(&self, track: TrackId, kind: RowKind) -> f64 {
+        let (lo, hi) = size_range(kind);
+        let key = match kind {
+            RowKind::Lane(id) => RowSize::Lane(id),
+            _ => RowSize::Track(track),
+        };
+        let default = if kind == RowKind::Track { self.track_h } else { row_height(kind) };
+        self.sizes.get(&key).copied().unwrap_or(default).clamp(lo, hi)
+    }
+
+    /// Makes every row taller (`k` > 1) or shorter: the default track
+    /// height and every row sized on its own.
+    pub fn scale_heights(&mut self, k: f64) {
+        let (lo, hi) = TRACK_H_RANGE;
+        self.track_h = (self.track_h * k).clamp(lo, hi);
+        for h in self.sizes.values_mut() {
+            *h = (*h * k).clamp(MIN_ROW_H, hi);
+        }
+    }
+
+    /// Back to the default heights.
+    pub fn reset_heights(&mut self) {
+        self.track_h = TRACK_H;
+        self.sizes.clear();
+    }
+
+    /// Zooms the timeline to show `start..end` across `width` px, with a
+    /// little room either side; the view before is kept for [`Self::zoom_out_back`].
+    pub fn zoom_to(&mut self, start: Ticks, end: Ticks, width: f64) {
+        let len = (end.0 - start.0).max(PPQ) as f64;
+        let room = len * 0.04;
+        let ppb =
+            (width.max(40.0) * (PPQ * 4) as f64 / (len + 2.0 * room)).clamp(PX_PER_BAR_RANGE.0, PX_PER_BAR_RANGE.1);
+        let origin = Ticks((start.0 as f64 - room).max(0.0) as i64);
+        if (origin, ppb) == (self.origin, self.px_per_bar) {
+            return;
+        }
+        self.zoom_back.push((self.origin, self.px_per_bar));
+        if self.zoom_back.len() > 32 {
+            self.zoom_back.remove(0);
+        }
+        self.origin = origin;
+        self.px_per_bar = ppb;
+    }
+
+    /// Back to the view before the last zoom jump; false when there is none.
+    pub fn zoom_out_back(&mut self) -> bool {
+        let Some((o, z)) = self.zoom_back.pop() else { return false };
+        self.origin = o;
+        self.px_per_bar = z;
+        true
+    }
+
+    /// Zooms time by `k` (> 1 in) holding the tick at screen x `x` still,
+    /// in a timeline whose left edge is at `x0`.
+    pub fn zoom_at(&mut self, k: f64, x: f64, x0: f64) {
+        let dx = (x - x0).max(0.0);
+        let at = self.origin.0 as f64 + dx * (PPQ * 4) as f64 / self.px_per_bar;
+        self.px_per_bar = (self.px_per_bar * k).clamp(PX_PER_BAR_RANGE.0, PX_PER_BAR_RANGE.1);
+        self.origin = Ticks((at - dx * (PPQ * 4) as f64 / self.px_per_bar).max(0.0) as i64);
+    }
+}
+
+/// Where the song's music lies: from the start to the end of its last
+/// clip or section (at least four bars).
+pub fn song_span(doc: &Document) -> (Ticks, Ticks) {
+    let clips = doc.placements.values().map(|p| p.start.0 + p.length.0);
+    let sections = doc.sections.iter().map(|s| s.end().0);
+    let end = clips.chain(sections).max().unwrap_or(0).max(PPQ * 16);
+    (Ticks::ZERO, Ticks(end))
+}
+
+/// Smallest height of any row, in px.
+pub const MIN_ROW_H: f64 = 24.0;
+
+/// How short and how tall a row of `kind` can be made.
+pub fn size_range(kind: RowKind) -> (f64, f64) {
+    match kind {
+        RowKind::Track => TRACK_H_RANGE,
+        RowKind::Group => (30.0, TRACK_H_RANGE.1),
+        RowKind::Return | RowKind::Master | RowKind::Lane(_) => (MIN_ROW_H, TRACK_H_RANGE.1),
     }
 }
 
@@ -153,6 +253,8 @@ impl Default for ArrangeState {
             auto_box: None,
             track_h: TRACK_H,
             launcher: true,
+            sizes: BTreeMap::new(),
+            zoom_back: Vec::new(),
         }
     }
 }
@@ -204,6 +306,14 @@ impl Row {
     /// A track row too short for its instrument line: just the name line.
     pub fn compact(&self) -> bool {
         self.kind == RowKind::Track && self.clip_h < 40.0
+    }
+
+    /// The key its own height is kept under.
+    pub fn size(&self) -> RowSize {
+        match self.kind {
+            RowKind::Lane(id) => RowSize::Lane(id),
+            _ => RowSize::Track(self.track),
+        }
     }
 }
 
@@ -350,6 +460,9 @@ pub enum Hit {
     LoopStrip(LoopPart, Ticks),
     /// A slot or scene in the clip launcher beside the timeline.
     Session(SessionHit),
+    /// The bottom edge of a row's header: drag to make the row taller or
+    /// shorter (double-click: back to the default).
+    RowEdge(RowSize),
     /// Nothing.
     Nothing,
 }
@@ -428,6 +541,9 @@ pub const POINT_GRAB: f64 = 6.0;
 
 /// How close to a clip's edge a press trims it, in px.
 pub const EDGE_GRAB: f64 = 6.0;
+
+/// How close to a header's bottom edge a press resizes its row, in px.
+pub const ROW_EDGE_GRAB: f64 = 4.0;
 
 /// Where the toolbar's snap button is in an arrange tile at `bounds`.
 pub fn snap_button(bounds: Rect) -> Rect {
@@ -514,11 +630,7 @@ impl ArrangeLayout {
                 TrackKind::Master => RowKind::Master,
             };
             let lanes = if kind == RowKind::Track { take_lanes(doc, t) } else { 0 };
-            let clip_h = if kind == RowKind::Track {
-                st.track_h.clamp(TRACK_H_RANGE.0, TRACK_H_RANGE.1)
-            } else {
-                row_height(kind)
-            };
+            let clip_h = st.height(t, kind);
             let h = clip_h + if lanes > 0 { lanes as f64 * TAKE_H + 4.0 } else { 0.0 };
             rows.push(Row { track: t, kind, y, h, depth: depth(t), clip_h });
             y += h;
@@ -526,15 +638,9 @@ impl ArrangeLayout {
                 for l in crate::automation::track_lanes(doc, t) {
                     {
                         let k = RowKind::Lane(l.id);
-                        rows.push(Row {
-                            track: t,
-                            kind: k,
-                            y,
-                            h: row_height(k),
-                            depth: depth(t),
-                            clip_h: row_height(k),
-                        });
-                        y += row_height(k);
+                        let h = st.height(t, k);
+                        rows.push(Row { track: t, kind: k, y, h, depth: depth(t), clip_h: h });
+                        y += h;
                     }
                 }
             }
@@ -808,6 +914,11 @@ impl ArrangeLayout {
             let pos = crate::automation::pos_at(a.rect, pt.y);
             return Hit::AutoLane { track: a.track, lane: a.lane, tick: self.tick_at(pt.x), pos };
         }
+        if self.headers.contains(pt)
+            && let Some(r) = self.rows.iter().find(|r| (pt.y - (r.y + r.h)).abs() <= ROW_EDGE_GRAB)
+        {
+            return Hit::RowEdge(r.size());
+        }
         let Some(row) = self.rows.iter().find(|r| pt.y >= r.y && pt.y < r.y + r.h) else { return Hit::Nothing };
         if self.headers.contains(pt) {
             let hc = header_controls(row, self.headers);
@@ -1046,6 +1157,11 @@ pub fn draw(
             }
             draw_row(p, th, doc, st, session, l, row);
         }
+    });
+    // what lies on the timeline stays inside it: clips scrolled past its
+    // left edge never reach the headers or the launcher
+    let body = Rect::new(l.timeline.x0, l.timeline.y0, l.timeline.x1, b.y1);
+    p.clip(body, |p| {
         let tempo = doc.tempo_map().ok();
         for cb in &l.clips {
             match (&doc.clips.get(&cb.clip).and_then(|c| c.audio.as_ref()), &tempo) {
@@ -1135,19 +1251,24 @@ fn draw_row(
                     Align::Center,
                 );
                 draw_auto_button(p, th, doc, st, &hc, t);
-                // children summary: one bar per child track's placements
+                // children summary: one bar per child track's placements,
+                // thicker as the row grows
                 let kids: Vec<&Track> = t.children.iter().map(|k| &doc.tracks[k]).collect();
                 let n = kids.len().max(1) as f64;
                 let band = (row.h - 16.0) / n;
-                for (i, k) in kids.iter().enumerate() {
-                    let y = row.y + 8.0 + band * i as f64 + (band - 4.0) / 2.0;
-                    for pl in doc.placements.values() {
-                        if doc.clips.get(&pl.clip).is_some_and(|cl| cl.track == k.id) {
-                            let (x0, x1) = (l.x_of(pl.start), l.x_of(pl.start + pl.length));
-                            p.rrect(Rect::new(x0 + 1.0, y, x1 - 1.0, y + 4.0), 2.0, th.track(k.color.0).alpha(0.85));
+                let bar_h = (band - 3.0).clamp(3.0, 14.0);
+                p.clip(lane.intersect(l.timeline), |p| {
+                    for (i, k) in kids.iter().enumerate() {
+                        let y = row.y + 8.0 + band * i as f64 + (band - bar_h) / 2.0;
+                        for pl in doc.placements.values() {
+                            if doc.clips.get(&pl.clip).is_some_and(|cl| cl.track == k.id) {
+                                let (x0, x1) = (l.x_of(pl.start), l.x_of(pl.start + pl.length));
+                                let r = Rect::new(x0 + 1.0, y, x1 - 1.0, y + bar_h);
+                                p.rrect(r, 2.0, th.track(k.color.0).alpha(0.85));
+                            }
                         }
                     }
-                }
+                });
             } else {
                 let cy = if row.compact() { hr.y0 + row.clip_h / 2.0 } else { hr.y0 + 17.0 };
                 let name_w = hc.auto.map_or(hr.width(), |r| r.x0 - 6.0 - hr.x0 - indent);
@@ -1245,7 +1366,7 @@ fn draw_row(
                 );
             }
             if let Some(a) = l.autos.iter().find(|a| (a.rect.y0 - row.y).abs() < 0.5) {
-                draw_automation(p, th, doc, st, a);
+                p.clip(lane.intersect(l.timeline), |p| draw_automation(p, th, doc, st, a));
             }
             p.hline(hr.x0, lane.x1, hr.y1 - 1.0, c.border_subtle);
         }
@@ -1313,6 +1434,23 @@ fn draw_launcher(
                         let clip = doc.slots.get(&(*scene, row.track)).and_then(|id| doc.clips.get(id));
                         let slot = crate::session::Slot { track: row.track, clip, follows, blink };
                         crate::session::draw_slot(p, th, session, st.selected_clip, tr, &slot, cell);
+                        // a clip carrying automation shows its envelope: under
+                        // its name when the row is tall, faintly behind it when not
+                        if let Some(clip) = clip.filter(|c| !c.envelopes.is_empty()) {
+                            let x0 = cell.x0 + crate::session::PLAY_W.min(cell.height().max(16.0)) + 4.0;
+                            let tall = cell.height() >= 40.0;
+                            let y0 = if tall { cell.center().y + 8.0 } else { cell.y0 + 2.0 };
+                            let env = Rect::new(x0, y0, cell.x1 - 4.0, cell.y1 - 3.0);
+                            let len = clip.length.0.max(1) as f64;
+                            let ink = if session.playing.get(&row.track) == Some(&clip.id) {
+                                Rgba::hex(0x0b0b0b)
+                            } else {
+                                c.text_max.alpha(if tall { 1.0 } else { 0.45 })
+                            };
+                            p.clip(env, |p| {
+                                draw_envelopes(p, doc, clip, env, |ct| env.x0 + ct / len * env.width(), 0.0, len, ink)
+                            });
+                        }
                     }
                 }
                 RowKind::Group => {
@@ -1466,6 +1604,15 @@ fn draw_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState,
             p.vline(x, r.y0 + header_h, r.y1, col.alpha(0.35));
             k += len;
         }
+        // a tall clip says how long it is and how it loops
+        let tall = r.height() >= TALL_CLIP_H;
+        if tall && r.width() > 140.0 {
+            let bars = clip.length.0 as f64 / (PPQ * 4) as f64;
+            let len = if clip.length.0 % (PPQ * 4) == 0 { format!("{bars:.0} bar") } else { format!("{bars:.2} bar") };
+            let info = if clip.looped { format!("{len} · loop") } else { len };
+            let ink = c.on_accent_primary.alpha(0.7);
+            p.text(r.x1 - 6.0, r.y0 + header_h / 2.0, &info, &TextStyle::mono(10.0, ink), Align::Right);
+        }
         // note thumbnail
         let body = Rect::new(r.x0 + 2.0, r.y0 + header_h + 3.0, r.x1 - 2.0, r.y1 - 3.0);
         let feed = doc.inlet_cable(clip.id).map(|k| k.from.module);
@@ -1479,8 +1626,20 @@ fn draw_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState,
                 lo = lo.min(ps.first().copied().unwrap_or(lo));
                 hi = hi.max(ps.last().copied().unwrap_or(hi));
             }
+            // a narrow range sits in the middle of the clip, not at its foot
+            let pad = 6u8.saturating_sub(hi - lo);
+            lo = lo.saturating_sub(pad / 2);
+            hi = (hi + pad - pad / 2).min(127);
             let span = (hi - lo).max(6) as f64;
-            let nh = (body.height() / (span + 1.0)).clamp(1.5, 3.0);
+            // taller rows show the notes bigger, with their velocity
+            let nh = (body.height() / (span + 1.0)).clamp(1.5, if tall { 7.0 } else { 3.0 });
+            if tall {
+                // a faint line per octave (C) the clip spans
+                for pitch in (lo..=hi).filter(|p| p % 12 == 0) {
+                    let y = body.y1 - nh - (pitch - lo) as f64 / span * (body.height() - nh) + nh;
+                    p.hline(body.x0, body.x1, y, col.alpha(0.12));
+                }
+            }
             let mut k = 0;
             while k * len < pl.offset.0 + pl.length.0 {
                 // a reseeding generator plays a new phrase each time round
@@ -1496,7 +1655,8 @@ fn draw_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState,
                     let x0 = l.x_of(t0);
                     let x1 = l.x_of(t0 + n.len).max(x0 + 2.0);
                     let y = body.y1 - nh - (n.pitch.clamp(lo, hi) - lo) as f64 / span * (body.height() - nh);
-                    p.rect(Rect::new(x0, y, x1 - 0.5, y + nh), col.alpha(0.9));
+                    let a = if tall { 0.35 + 0.65 * n.velocity.clamp(0.0, 1.0) } else { 0.9 };
+                    p.rect(Rect::new(x0, y, x1 - 0.5, y + nh), col.alpha(a));
                 }
                 k += 1;
                 if !clip.looped {
@@ -1504,9 +1664,75 @@ fn draw_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState,
                 }
             }
         }
+        // the clip's own automation, once there is room for it
+        if (tall || notes.is_empty()) && !clip.envelopes.is_empty() {
+            draw_envelopes(
+                p,
+                doc,
+                clip,
+                body,
+                |ct| {
+                    let k = if clip.looped { ct } else { ct.min(clip.length.0 as f64) };
+                    l.x_of_f((pl.start.0 - pl.offset.0) as f64 + k)
+                },
+                pl.offset.0 as f64,
+                (pl.offset.0 + pl.length.0) as f64,
+                c.text_max,
+            );
+        }
     });
     p.rrect_stroke(r.inset(-0.5), 4.0, 1.0, col.alpha(0.7));
     draw_selection(p, th, st, cb);
+}
+
+/// A clip row this tall (px) shows more: the clip's length, notes with
+/// their velocity, octave lines and its automation.
+pub const TALL_CLIP_H: f64 = 84.0;
+
+/// Draws a clip's envelopes in `body`: each as a thin line, the first
+/// strongest. `x_of` places clip time (looped round as the clip loops),
+/// shown from clip time `from` to `to`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_envelopes(
+    p: &mut Painter<'_>,
+    doc: &Document,
+    clip: &Clip,
+    body: Rect,
+    x_of: impl Fn(f64) -> f64,
+    from: f64,
+    to: f64,
+    ink: Rgba,
+) {
+    let len = clip.length.0.max(1) as f64;
+    for (i, (target, pts)) in clip.envelopes.iter().enumerate().take(3) {
+        if pts.is_empty() {
+            continue;
+        }
+        let pos = |v: f32| crate::automation::pos_of(doc, target, v);
+        let y = |v: f32| crate::automation::y_of(body, pos(v));
+        let mut line = Vec::new();
+        // each loop pass of the clip repeats its envelope
+        let mut pass = (from / len).floor();
+        while pass * len < to {
+            let base = pass * len;
+            let first = pts[0];
+            let last = pts[pts.len() - 1];
+            line.push(Point::new(x_of(base.max(from)), y(first.value)));
+            for q in pts.iter() {
+                let ct = base + q.tick.0 as f64;
+                if ct >= from && ct <= to {
+                    line.push(Point::new(x_of(ct), y(q.value)));
+                }
+            }
+            line.push(Point::new(x_of((base + len).min(to)), y(last.value)));
+            if !clip.looped {
+                break;
+            }
+            pass += 1.0;
+        }
+        let a = if i == 0 { 0.85 } else { 0.4 };
+        p.polyline(&line, 1.2, ink.alpha(a));
+    }
 }
 
 /// The song sections in the ruler's section lane: coloured tabs with their

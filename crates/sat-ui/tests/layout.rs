@@ -786,3 +786,69 @@ mod chords {
         assert!(geometry(&d.doc, Some(pads), None, panel(), &ChordView::default()).is_none());
     }
 }
+
+#[test]
+fn one_row_can_be_resized_on_its_own_from_its_header_edge() {
+    use sat_ui::arrange::{RowSize, TRACK_H_RANGE};
+    let d = fixture();
+    let bounds = Rect::new(0.0, 0.0, 1400.0, 900.0);
+    let st = ArrangeState::default();
+    let l = ArrangeLayout::new(&d.doc, &st, bounds);
+    let row = *l.rows.iter().find(|r| r.kind == RowKind::Track).unwrap();
+    // the header's bottom edge grabs the row
+    let edge = Point::new(l.headers.x0 + 60.0, row.y + row.h - 1.0);
+    assert_eq!(l.hit(edge), Hit::RowEdge(RowSize::Track(row.track)));
+    // only that row grows; the rows under it move down
+    let mut tall = st.clone();
+    tall.sizes.insert(RowSize::Track(row.track), 150.0);
+    let l2 = ArrangeLayout::new(&d.doc, &tall, bounds);
+    let r2 = l2.rows.iter().find(|r| r.track == row.track && r.kind == RowKind::Track).unwrap();
+    assert_eq!(r2.clip_h, 150.0);
+    let others = |l: &ArrangeLayout| -> Vec<f64> {
+        l.rows.iter().filter(|r| r.kind == RowKind::Track && r.track != row.track).map(|r| r.clip_h).collect()
+    };
+    assert_eq!(others(&l), others(&l2));
+    // its clips fill the taller row
+    let cb = l2.clips.iter().find(|c| d.doc.clips[&c.clip].track == row.track).unwrap();
+    assert!(cb.rect.height() > 140.0);
+    // a size out of range is held to it
+    tall.sizes.insert(RowSize::Track(row.track), 9000.0);
+    assert_eq!(tall.height(row.track, RowKind::Track), TRACK_H_RANGE.1);
+    // growing everything scales the per-row sizes too; reset clears them
+    let mut all = ArrangeState::default();
+    all.sizes.insert(RowSize::Track(row.track), 100.0);
+    all.scale_heights(1.25);
+    assert_eq!(all.height(row.track, RowKind::Track), 125.0);
+    assert_eq!(all.track_h, sat_ui::arrange::TRACK_H * 1.25);
+    all.reset_heights();
+    assert!(all.sizes.is_empty());
+}
+
+#[test]
+fn zoom_to_a_range_fills_the_timeline_and_goes_back() {
+    let mut st = ArrangeState::default();
+    let before = (st.origin, st.px_per_bar);
+    st.zoom_to(bars(8), bars(12), 1000.0);
+    let l = ArrangeLayout::new(&fixture().doc, &st, Rect::new(0.0, 0.0, 1400.0, 700.0));
+    let w = l.timeline.width();
+    st.zoom_back.clear();
+    st.zoom_to(bars(8), bars(12), w);
+    let l = ArrangeLayout::new(&fixture().doc, &st, Rect::new(0.0, 0.0, 1400.0, 700.0));
+    // the range sits inside the timeline with a little room either side
+    assert!(l.x_of(bars(8)) > l.timeline.x0 && l.x_of(bars(8)) < l.timeline.x0 + w * 0.06);
+    assert!(l.x_of(bars(12)) < l.timeline.x1 && l.x_of(bars(12)) > l.timeline.x1 - w * 0.06);
+    assert!(st.zoom_out_back());
+    assert_ne!((st.origin, st.px_per_bar), (bars(8), 0.0));
+    let mut st = ArrangeState::default();
+    st.zoom_to(bars(0), bars(4), 1000.0);
+    assert!(st.zoom_out_back());
+    assert_eq!((st.origin, st.px_per_bar), before);
+    assert!(!st.zoom_out_back());
+    // zooming at a point holds the tick under it
+    let mut st = ArrangeState { origin: bars(2), ..Default::default() };
+    let x0 = 400.0;
+    let tick_at = |st: &ArrangeState, x: f64| st.origin.0 as f64 + (x - x0) * 3840.0 / st.px_per_bar;
+    let t = tick_at(&st, 700.0);
+    st.zoom_at(2.0, 700.0, x0);
+    assert!((tick_at(&st, 700.0) - t).abs() < 2.0);
+}

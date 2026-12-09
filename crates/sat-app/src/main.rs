@@ -65,7 +65,7 @@ use sat_doc::{
 use sat_engine::{Command, EngineHandle};
 use sat_modules::{Editor, PortKind};
 use sat_ui::area::{EditorType, MenuLayout, Slot};
-use sat_ui::arrange::{ArrangeLayout, ArrangeState, Hit, LoopPart, Rename, RowKind, TimeSel, TransportView};
+use sat_ui::arrange::{ArrangeLayout, ArrangeState, Hit, LoopPart, Rename, RowKind, RowSize, TimeSel, TransportView};
 use sat_ui::arrange_edit::{self, Span};
 use sat_ui::automation;
 use sat_ui::bank::{BankHit, BankLayout, BankView};
@@ -475,6 +475,9 @@ enum Target {
     AutoLane(LaneId),
     /// The File menu, with the recent projects it lists.
     File(Vec<PathBuf>),
+    /// A track's automation from `start` to `end`, for an automation clip
+    /// (in a scene's slot, if one was right-clicked).
+    Capture { track: TrackId, start: Ticks, end: Ticks, scene: Option<sat_doc::SceneId> },
 }
 
 /// A drag on a song section: its body (to move it and its music) or its
@@ -486,6 +489,16 @@ struct SectionDrag {
     edge: bool,
 }
 
+/// A drag that changes the arrangement's view, not the song.
+#[derive(Debug, Clone, Copy)]
+enum ViewDrag {
+    /// A header's bottom edge: the row's height when the drag began.
+    RowEdge { size: RowSize, h: f64, y: f64 },
+    /// The ruler's bar numbers: up and down zooms time around the tick
+    /// grabbed, sideways scrolls; a click without moving locates.
+    Ruler { press: Point, tick: f64, px_per_bar: f64, moved: bool },
+}
+
 /// A drag in the ruler's loop strip: the part grabbed, the loop as it was,
 /// and the snapped tick of the press.
 #[derive(Debug, Clone, Copy)]
@@ -494,6 +507,12 @@ struct LoopDrag {
     from: sat_doc::LoopRange,
     at: Ticks,
     press: Point,
+}
+
+/// The loop's range when the loop is on, else the whole song.
+fn loop_or_song(doc: &Document) -> (Ticks, Ticks) {
+    let lr = doc.loop_range;
+    if lr.enabled && lr.end > lr.start { (lr.start, lr.end) } else { sat_ui::arrange::song_span(doc) }
 }
 
 /// The comp with `take` over the segment of `a` holding clip time `at`.
@@ -644,6 +663,10 @@ struct App {
     sel_drag: Option<SelDrag>,
     /// The loop brace being dragged.
     loop_drag: Option<LoopDrag>,
+    /// A row being resized, or the ruler dragged to zoom.
+    view_drag: Option<ViewDrag>,
+    /// A header menu's automation capture (the menu's own target is the header).
+    capture_target: Option<Target>,
     /// A song section being dragged.
     section_drag: Option<SectionDrag>,
     /// An open right-click menu and what it was opened on.
@@ -754,6 +777,7 @@ impl App {
         self.clip_drag = None;
         self.sel_drag = None;
         self.loop_drag = None;
+        self.view_drag = None;
         self.section_drag = None;
         self.arrange.selected_section = None;
         self.arrange.renaming = None;
@@ -1377,6 +1401,11 @@ impl App {
         if let Some(d) = self.section_drag.take() {
             self.end_section_drag(d);
         }
+        if let Some(ViewDrag::Ruler { tick, moved: false, .. }) = self.view_drag {
+            let snapped = Ticks(((tick as i64) / 960) * 960).max(Ticks::ZERO);
+            self.playback.locate(snapped);
+        }
+        self.view_drag = None;
         if let Some(d) = self.loop_drag.take() {
             if d.part == LoopPart::Body && (self.cursor - d.press).hypot() < 3.0 {
                 let mut range = d.from;
@@ -2311,8 +2340,17 @@ impl App {
                 }
             }
             Hit::Ruler(t) => {
-                let snapped = Ticks((t.0 / 960) * 960).max(Ticks::ZERO);
-                self.playback.locate(snapped);
+                // a click locates (on release); a drag zooms and scrolls
+                let px_per_bar = self.arrange.px_per_bar;
+                self.view_drag = Some(ViewDrag::Ruler { press: pt, tick: t.0 as f64, px_per_bar, moved: false });
+            }
+            Hit::RowEdge(size) => {
+                let Some(row) = layout.rows.iter().find(|r| r.size() == size) else { return };
+                if double {
+                    self.arrange.sizes.remove(&size);
+                } else {
+                    self.view_drag = Some(ViewDrag::RowEdge { size, h: row.clip_h, y: pt.y });
+                }
             }
             Hit::Lane(_, at)
                 if layout.row_at(pt.y).is_some_and(|r| matches!(r.kind, RowKind::Track | RowKind::Group)) =>
@@ -2342,6 +2380,7 @@ impl App {
     /// pointer (selecting it first, as a left click would).
     fn right_press(&mut self) {
         let pt = self.cursor;
+        self.capture_target = None;
         if self.context.take().is_some() || self.palette.is_some() || self.settings.is_some() {
             return;
         }
@@ -2439,6 +2478,12 @@ impl App {
                     ctx::item("add a section here", "", Act::AddSection),
                     ctx::item("select all clips", "ctrl a", Act::SelectAll),
                 ];
+                let range = self.arrange.time_sel.as_ref().filter(|_| in_range && is_track).map(|r| (r.start, r.end));
+                if let Some((start, end)) = range {
+                    let mut rows = rows;
+                    rows.insert(7, time("automation to a launcher clip", "", Act::AutomationClip));
+                    return self.open_menu(rows, Target::Capture { track: t, start, end, scene: None }, pt);
+                }
                 (rows, Target::Lane(is_track.then_some(t), at))
             }
             Hit::Header(t) | Hit::AutoToggle(t) | Hit::Source(t, _) => {
@@ -2446,7 +2491,16 @@ impl App {
                 self.arrange.time_sel = None;
                 self.focus_track(t);
                 self.track_focus = true;
-                (header_menu(&doc, t), Target::Header(t))
+                let rows = header_menu(&doc, t);
+                if doc.tracks[&t].kind == TrackKind::Track {
+                    let mut rows = rows;
+                    let (start, end) = loop_or_song(&doc);
+                    rows.insert(14, ctx::item("automation to a launcher clip", "loop", Act::AutomationClip));
+                    // the header's other acts still go to the header
+                    self.capture_target = Some(Target::Capture { track: t, start, end, scene: None });
+                    return self.open_menu(rows, Target::Header(t), pt);
+                }
+                (rows, Target::Header(t))
             }
             Hit::Section { id, .. } => {
                 self.arrange.selected_section = Some(id);
@@ -2527,10 +2581,33 @@ impl App {
             Hit::SectionLane(at) | Hit::Ruler(at) | Hit::LoopStrip(_, at) => {
                 (vec![ctx::item("add a section here", "", Act::AddSection)], Target::Lane(None, at))
             }
+            Hit::Session(sat_ui::session::SessionHit::Stop(t))
+                if doc.tracks.get(&t).is_some_and(|x| x.kind == TrackKind::Track) =>
+            {
+                // an empty slot: an automation clip of the loop's automation
+                let scene = layout.scene_heads.iter().find(|(_, h)| (h.x0..h.x1).contains(&pt.x)).map(|(s, _)| *s);
+                let (start, end) = loop_or_song(&doc);
+                let rows = vec![ctx::item("new automation clip", "from the loop", Act::AutomationClip)];
+                (rows, Target::Capture { track: t, start, end, scene })
+            }
             _ => return,
         };
+        self.open_menu(rows, target, pt);
+    }
+
+    fn open_menu(&mut self, rows: Vec<ctx::Row>, target: Target, pt: Point) {
         let window = self.shell.map_or(Rect::ZERO, |sl| Rect::new(0.0, 0.0, sl.topbar.x1, sl.status.y1));
         self.context = Some((ContextMenu::new(rows, pt, window), target));
+    }
+
+    /// Makes an automation clip of `track`'s automation from `start` to
+    /// `end` in the launcher, and selects it.
+    fn capture_automation(&mut self, track: TrackId, start: Ticks, end: Ticks, scene: Option<sat_doc::SceneId>) {
+        let doc = self.history.doc();
+        let Some((id, ops)) = arrange_edit::automation_clip_ops(doc, track, start, end, scene) else { return };
+        self.edit("automation clip", ops);
+        self.select_clip(id);
+        self.panel = PanelView::Clip;
     }
 
     /// Runs `key` as if pressed with `mods` held.
@@ -2542,6 +2619,14 @@ impl App {
 
     /// Does what a right-click menu row says, on what the menu was opened on.
     fn run_act(&mut self, act: Act, target: Target) {
+        let capture = self.capture_target.take();
+        if act == Act::AutomationClip {
+            let target = if matches!(target, Target::Capture { .. }) { Some(target) } else { capture };
+            if let Some(Target::Capture { track, start, end, scene }) = target {
+                self.capture_automation(track, start, end, scene);
+            }
+            return;
+        }
         let ctrl = ModifiersState::CONTROL;
         let ch = |c: &str| Key::Character(c.into());
         let doc = self.history.doc().clone();
@@ -2943,6 +3028,39 @@ impl App {
     }
 
     /// Drags the loop brace: an edge, the whole brace, or a new loop.
+    /// Follows a row resize or a ruler zoom.
+    fn view_drag_to(&mut self) {
+        let Some(d) = self.view_drag else { return };
+        match d {
+            ViewDrag::RowEdge { size, h, y } => {
+                let kind = match size {
+                    RowSize::Lane(id) => RowKind::Lane(id),
+                    RowSize::Track(t) => match self.history.doc().tracks.get(&t).map(|t| t.kind) {
+                        Some(TrackKind::Group) => RowKind::Group,
+                        Some(TrackKind::Return) => RowKind::Return,
+                        Some(TrackKind::Master) => RowKind::Master,
+                        _ => RowKind::Track,
+                    },
+                };
+                let (lo, hi) = sat_ui::arrange::size_range(kind);
+                self.arrange.sizes.insert(size, (h + self.cursor.y - y).clamp(lo, hi));
+            }
+            ViewDrag::Ruler { press, tick, px_per_bar, moved } => {
+                let Some(l) = &self.layout else { return };
+                if !moved && (self.cursor - press).hypot() < 3.0 {
+                    return;
+                }
+                // drag down zooms in, up zooms out; the grabbed tick stays under the pointer
+                let (lo, hi) = sat_ui::arrange::PX_PER_BAR_RANGE;
+                let ppb = (px_per_bar * (0.012 * (self.cursor.y - press.y)).exp()).clamp(lo, hi);
+                let dx = (self.cursor.x - l.timeline.x0).max(0.0);
+                self.arrange.px_per_bar = ppb;
+                self.arrange.origin = Ticks((tick - dx * 3840.0 / ppb).max(0.0) as i64);
+                self.view_drag = Some(ViewDrag::Ruler { press, tick, px_per_bar, moved: true });
+            }
+        }
+    }
+
     fn loop_drag_to(&mut self) {
         let Some(d) = self.loop_drag else { return };
         let Some(l) = self.layout.as_ref() else { return };
@@ -3731,6 +3849,9 @@ impl App {
                     Some(Hit::ClipEdge { .. } | Hit::LoopStrip(LoopPart::Start | LoopPart::End, _)) => {
                         CursorIcon::EwResize
                     }
+                    _ if matches!(self.view_drag, Some(ViewDrag::RowEdge { .. })) => CursorIcon::RowResize,
+                    _ if matches!(self.view_drag, Some(ViewDrag::Ruler { moved: true, .. })) => CursorIcon::ZoomIn,
+                    Some(Hit::RowEdge(_)) => CursorIcon::RowResize,
                     _ => CursorIcon::Default,
                 }
             }
@@ -5027,6 +5148,56 @@ impl App {
     }
 
     /// Adds a scene after the last one.
+    /// Arrangement zoom keys (the main view focused): z zooms to the time
+    /// selection or the selected clips (or the whole song), shift z fits
+    /// the song, x goes back to the view before, = and - zoom in and out
+    /// around the playhead, alt = and alt - make every row taller or
+    /// shorter, alt 0 back to the default heights.
+    fn zoom_key(&mut self, key: &Key) -> bool {
+        let ctrl = self.mods.control_key() || self.mods.super_key();
+        if ctrl || self.panel_focus || self.view != MainView::Arrange {
+            return false;
+        }
+        let Key::Character(c) = key else { return false };
+        let Some(l) = self.layout.clone() else { return false };
+        let doc = self.history.doc();
+        let c = c.to_lowercase();
+        let alt = self.mods.alt_key();
+        match c.as_str() {
+            "=" | "+" | "≠" if alt => self.arrange.scale_heights(1.25),
+            "-" | "_" | "–" if alt => self.arrange.scale_heights(0.8),
+            "0" | "º" if alt => self.arrange.reset_heights(),
+            "=" | "+" => {
+                let x = l.x_of(self.playback.playhead()).clamp(l.timeline.x0, l.timeline.x1);
+                self.arrange.zoom_at(1.5, x, l.timeline.x0);
+            }
+            "-" => {
+                let x = l.x_of(self.playback.playhead()).clamp(l.timeline.x0, l.timeline.x1);
+                self.arrange.zoom_at(1.0 / 1.5, x, l.timeline.x0);
+            }
+            "z" if !alt => {
+                let range = self.arrange.time_sel.as_ref().filter(|t| t.is_range()).map(|t| (t.start, t.end));
+                let clips = self
+                    .arrange
+                    .selection
+                    .iter()
+                    .filter_map(|p| doc.placements.get(p))
+                    .map(|p| (p.start, p.start + p.length))
+                    .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+                let (start, end) = match range.or(clips) {
+                    Some(r) if !self.mods.shift_key() => r,
+                    _ => sat_ui::arrange::song_span(doc),
+                };
+                self.arrange.zoom_to(start, end, l.timeline.width());
+            }
+            "x" if !alt => {
+                self.arrange.zoom_out_back();
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn add_scene(&mut self) {
         let n = self.history.doc().scenes.len();
         let id = sat_doc::SceneId::new();
@@ -5200,7 +5371,12 @@ impl App {
             self.delete_track(t);
             return self.update_title();
         }
-        if self.rename_key(key) || self.section_key(key) || self.time_key(key) || self.arrange_key(key) {
+        if self.rename_key(key)
+            || self.section_key(key)
+            || self.time_key(key)
+            || self.zoom_key(key)
+            || self.arrange_key(key)
+        {
             return self.update_title();
         }
         if self.roll_key(key) {
@@ -5345,27 +5521,30 @@ impl App {
             return;
         }
         if self.mods.alt_key() {
-            // alt + wheel: taller or shorter tracks, the row under the pointer held still
-            let k = (1.0 + dy * 0.003).clamp(0.5, 2.0);
-            let (lo, hi) = sat_ui::arrange::TRACK_H_RANGE;
-            let old = self.arrange.track_h;
-            self.arrange.track_h = (old * k).clamp(lo, hi);
-            if let Some(l) = &self.layout {
+            // some systems turn shift + wheel sideways
+            let d = if dy == 0.0 { dx } else { dy };
+            let k = (1.0 + d * 0.003).clamp(0.5, 2.0);
+            let row = self.layout.as_ref().and_then(|l| l.row_at(self.cursor.y).copied());
+            if self.mods.shift_key() {
+                // alt + shift + wheel: just the row under the pointer
+                if let Some(r) = row {
+                    let (lo, hi) = sat_ui::arrange::size_range(r.kind);
+                    self.arrange.sizes.insert(r.size(), (r.clip_h * k).clamp(lo, hi));
+                }
+            } else if let Some(l) = &self.layout {
+                // alt + wheel: every row taller or shorter, the pointer's row held still
+                let old = self.arrange.track_h;
+                self.arrange.scale_heights(k);
                 let above = (self.cursor.y - l.timeline.y0 + self.arrange.scroll_y).max(0.0);
                 let r = self.arrange.track_h / old;
                 self.arrange.scroll_y = (self.arrange.scroll_y + above * (r - 1.0)).max(0.0);
             }
         } else if self.mods.control_key() || self.mods.super_key() {
             // ctrl + wheel: zoom time around the pointer
-            let k = (1.0 + dy * 0.0015).clamp(0.5, 2.0);
-            let (lo, hi) = sat_ui::arrange::PX_PER_BAR_RANGE;
-            let old = self.arrange.px_per_bar;
-            self.arrange.px_per_bar = (old * k).clamp(lo, hi);
+            let d = if dy == 0.0 { dx } else { dy };
+            let k = (1.0 + d * 0.0015).clamp(0.5, 2.0);
             if let Some(l) = &self.layout {
-                let at = l.tick_at_f(self.cursor.x.max(l.timeline.x0));
-                let dx = self.cursor.x.max(l.timeline.x0) - l.timeline.x0;
-                let ticks_per_px = 3840.0 / self.arrange.px_per_bar;
-                self.arrange.origin = Ticks((at - dx * ticks_per_px).max(0.0) as i64);
+                self.arrange.zoom_at(k, self.cursor.x.max(l.timeline.x0), l.timeline.x0);
             }
         } else if self.mods.shift_key() || dx.abs() > dy.abs() {
             let d = if self.mods.shift_key() { dy } else { dx };
@@ -5444,6 +5623,7 @@ impl ApplicationHandler for App {
                     || self.clip_drag.is_some()
                     || self.sel_drag.is_some()
                     || self.loop_drag.is_some()
+                    || self.view_drag.is_some()
                     || self.section_drag.is_some()
                     || self.auto_drag.is_some()
                     || self.step_drag.is_some()
@@ -5455,6 +5635,7 @@ impl ApplicationHandler for App {
                 self.clip_drag_to();
                 self.sel_drag_to();
                 self.loop_drag_to();
+                self.view_drag_to();
                 self.section_drag_to();
                 self.auto_drag_to();
                 self.update_cursor();
@@ -5723,6 +5904,8 @@ fn main() {
         clip_drag: None,
         sel_drag: None,
         loop_drag: None,
+        view_drag: None,
+        capture_target: None,
         section_drag: None,
         context: None,
         clipboard: Default::default(),
