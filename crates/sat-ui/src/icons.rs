@@ -68,6 +68,8 @@ pub enum Icon {
     Envelope,
     /// Back to the arrangement: an arrow returning onto timeline rows.
     BackToArrangement,
+    /// A metronome: a pyramid with its arm.
+    Metronome,
     /// A die showing five: randomize.
     Dice,
     /// A ring of hits (euclid).
@@ -96,6 +98,11 @@ pub fn draw(p: &mut Painter<'_>, icon: Icon, r: Rect, c: Rgba) {
         }
         Icon::Stop => p.rrect(Rect::new(cx - 0.45 * s, cy - 0.45 * s, cx + 0.45 * s, cy + 0.45 * s), 1.5, c),
         Icon::Record => p.circle(r.center(), 0.42 * s, c),
+        Icon::Metronome => {
+            p.polyline(&[pt(-0.25, -0.7), pt(0.25, -0.7), pt(0.55, 0.7), pt(-0.55, 0.7), pt(-0.25, -0.7)], w, c);
+            p.polyline(&[pt(0.0, 0.35), pt(0.45, -0.55)], w, c);
+            p.polyline(&[pt(-0.4, 0.35), pt(0.4, 0.35)], w, c);
+        }
         Icon::Loop => {
             p.polyline(&[pt(-0.7, 0.1), pt(-0.7, -0.35), pt(0.55, -0.35)], w, c);
             p.polyline(&[pt(0.3, -0.6), pt(0.6, -0.35), pt(0.3, -0.1)], w, c);

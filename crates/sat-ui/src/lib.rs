@@ -25,6 +25,7 @@ pub mod gfx;
 pub mod grid;
 pub mod icons;
 pub mod macros;
+pub mod midi_record;
 pub mod mixer;
 pub mod outliner;
 pub mod paint;

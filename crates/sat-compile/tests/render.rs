@@ -626,3 +626,22 @@ fn warped_audio_follows_the_tempo_and_its_pins() {
     let ac = AudioClip { warp: Some(bad), ..AudioClip::single(take) };
     assert!(h.clone().apply("bad", [Op::SetClipAudio { clip, audio: Some(ac) }]).is_err());
 }
+
+#[test]
+fn the_click_grid_follows_the_metre() {
+    let mut doc = Document::new(3);
+    doc.meter = im::vector![sat_doc::sat_time::MeterChange {
+        tick: Ticks::ZERO,
+        sig: sat_doc::sat_time::TimeSig { num: 3, den: 4 }
+    }];
+    let tempo = doc.tempo_map().unwrap();
+    let g = sat_compile::click_grid(&doc, &tempo, 48_000.0);
+    // 120 bpm: a beat every 24000 samples, three to the bar
+    assert_eq!(g.next_at(0), Some((0, true)));
+    assert_eq!(g.next_at(1), Some((24_000, false)));
+    assert_eq!(g.next_at(48_001), Some((72_000, true)));
+    // far past the laid-out bars it carries on
+    let far = 24_000 * 3 * 500;
+    assert_eq!(g.next_at(far), Some((far, true)));
+    assert_eq!(g.next_at(far + 1), Some((far + 24_000, false)));
+}
