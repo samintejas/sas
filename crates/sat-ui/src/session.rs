@@ -1,6 +1,6 @@
 //! The session: clips in slots, launched from the clip launcher beside the
-//! arrangement (a column per scene, a slot per track row). Launching is
-//! quantised to the next bar; a track that has launched a clip follows the
+//! arrangement (a column per scene, a slot per track row). Launching waits
+//! for the project's launch quantization (the next bar by default); a track that has launched a clip follows the
 //! session, overriding its arrangement clips (its automation still plays)
 //! until the set goes back to the arrangement.
 
@@ -84,14 +84,32 @@ impl SessionView {
     }
 }
 
-/// The tick a launch made at `playhead` waits for: the next bar line, kept
+/// The tick a launch made at `playhead` waits for: the next beat, bar or
+/// bar group line the project's launch quantization asks for (see
+/// [`LaunchQuant`]), kept
 /// inside the loop when it is on (a bar past the loop end is the loop start).
 pub fn launch_tick(doc: &Document, playhead: Ticks, playing: bool) -> Ticks {
-    if !playing {
+    if !playing || doc.launch_quant == LaunchQuant::None {
         return playhead;
     }
     let Ok(m) = doc.meter_map() else { return playhead };
-    let next = m.bar_start(m.bar_beat(playhead).bar + 1);
+    let bar = m.bar_beat(playhead).bar;
+    let next_bar = m.bar_start(bar + 1);
+    let every = |n: i64| m.bar_start((bar.div_euclid(n) + 1) * n);
+    let within = |g: i64| {
+        // the next beat or half bar, never past the bar line
+        let bs = m.bar_start(bar);
+        Ticks(bs.0 + ((playhead.0 - bs.0) / g + 1) * g).min(next_bar)
+    };
+    let next = match doc.launch_quant {
+        LaunchQuant::None => playhead,
+        LaunchQuant::Beat => within(sat_doc::sat_time::PPQ),
+        LaunchQuant::HalfBar => within((next_bar.0 - m.bar_start(bar).0) / 2),
+        LaunchQuant::Bar => next_bar,
+        LaunchQuant::Bars2 => every(2),
+        LaunchQuant::Bars4 => every(4),
+        LaunchQuant::Bars8 => every(8),
+    };
     let l = doc.loop_range;
     if l.enabled && playhead < l.end && next >= l.end { l.start } else { next }
 }
@@ -142,6 +160,8 @@ pub enum SessionHit {
     BackToArrangement,
     /// Add a scene.
     AddScene,
+    /// The launch quantization button: the next setting (shift: the one before).
+    Quant,
     /// Nothing.
     Nothing,
 }
@@ -246,10 +266,23 @@ pub fn draw_slot(
         }
         None => {
             p.rrect(cell, 1.0, c.bg_surface.alpha(0.45));
-            // empty slots stop the track
+            // empty slots stop the track: bright while it plays something
+            // to stop, blinking once a stop is queued (until it lands)
+            let stopping = view.queued.get(&track).filter(|(q, _)| q.is_none()).map(|(_, at)| *at);
+            let live = view.playing.contains_key(&track) || view.queued.get(&track).is_some_and(|(q, _)| q.is_some());
             let sq =
-                Rect::new(cell.center().x - 3.5, cell.center().y - 3.5, cell.center().x + 3.5, cell.center().y + 3.5);
-            p.rect(sq, if follows { c.text_secondary.alpha(0.7) } else { c.border_default });
+                Rect::new(cell.center().x - 4.0, cell.center().y - 4.0, cell.center().x + 4.0, cell.center().y + 4.0);
+            let col = match stopping {
+                Some(_) if blink => c.accent_primary,
+                Some(_) => c.text_max,
+                None if live => c.text_primary,
+                None if follows => c.text_secondary.alpha(0.7),
+                None => c.border_default,
+            };
+            if stopping.is_some() {
+                p.rrect_stroke(cell.inset(-0.5), 1.0, 1.0, if blink { c.accent_primary } else { c.border_default });
+            }
+            p.rect(sq, col);
         }
     }
 }
@@ -266,6 +299,33 @@ mod tests {
         assert_eq!(launch_tick(&doc, Ticks(10), false), Ticks(10), "stopped: now");
         doc.loop_range = LoopRange { start: bar, end: Ticks(bar.0 * 3), enabled: true };
         assert_eq!(launch_tick(&doc, Ticks(bar.0 * 2 + 5), true), bar, "wraps to the loop start");
+    }
+
+    #[test]
+    fn launch_quantization_picks_the_line_launches_wait_for() {
+        let mut doc = Document::new(1);
+        let bar = Ticks::quarters(4).0;
+        let at = Ticks(bar * 5 + 10); // early in bar 6
+        let wait = |doc: &Document| launch_tick(doc, at, true).0;
+        doc.launch_quant = LaunchQuant::None;
+        assert_eq!(wait(&doc), at.0);
+        doc.launch_quant = LaunchQuant::Beat;
+        assert_eq!(wait(&doc), bar * 5 + Ticks::QUARTER.0);
+        doc.launch_quant = LaunchQuant::HalfBar;
+        assert_eq!(wait(&doc), bar * 5 + bar / 2);
+        doc.launch_quant = LaunchQuant::Bar;
+        assert_eq!(wait(&doc), bar * 6);
+        doc.launch_quant = LaunchQuant::Bars2;
+        assert_eq!(wait(&doc), bar * 6);
+        doc.launch_quant = LaunchQuant::Bars4;
+        assert_eq!(wait(&doc), bar * 8);
+        doc.launch_quant = LaunchQuant::Bars8;
+        assert_eq!(wait(&doc), bar * 8);
+        // late in a bar, a beat never waits past the bar line
+        doc.launch_quant = LaunchQuant::Beat;
+        assert_eq!(launch_tick(&doc, Ticks(bar * 6 - 5), true).0, bar * 6);
+        assert_eq!(LaunchQuant::Bars8.next(false), LaunchQuant::None);
+        assert_eq!(LaunchQuant::None.next(true), LaunchQuant::Bars8);
     }
 
     #[test]

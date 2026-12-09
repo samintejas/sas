@@ -722,7 +722,7 @@ fn audio_clips_show_take_lanes_and_fade_handles() {
     let vox = d.doc.tracks.values().find(|t| t.name == "vox").unwrap().id;
     assert_eq!(sat_ui::arrange::take_lanes(&d.doc, vox), 3);
     let row = l.rows.iter().find(|r| r.track == vox).unwrap();
-    assert_eq!(row.h, 52.0 + 3.0 * sat_ui::arrange::TAKE_H + 4.0, "taller, for its take lanes");
+    assert_eq!(row.h, sat_ui::arrange::TRACK_H + 3.0 * sat_ui::arrange::TAKE_H + 4.0, "taller, for its take lanes");
     let verse = l.takes.iter().find(|k| k.take == 1 && k.origin == bars(4)).unwrap();
     // a point a bar into the clip on take 2's lane
     let x = l.x_of(bars(5));
