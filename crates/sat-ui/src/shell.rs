@@ -84,6 +84,8 @@ pub enum ViewButton {
 /// The top bar's other buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopButton {
+    /// The File menu: new, open, open recent, save, save as, export.
+    File,
     /// Show or hide the browser in the left sidebar.
     Browser,
     /// The audio engine: opens the audio settings.
@@ -96,6 +98,9 @@ pub enum TopButton {
     Settings,
 }
 
+/// Width of the top bar's file button.
+const FILE_W: f64 = 40.0;
+
 /// Height of a control in the control bar.
 const CTRL_H: f64 = 22.0;
 
@@ -106,7 +111,7 @@ fn ctrl(cy: f64, x0: f64, x1: f64) -> Rect {
 /// The control bar's tempo and metre fields.
 pub fn fields(topbar: Rect) -> (Rect, Rect) {
     let cy = topbar.center().y;
-    let x = topbar.x0 + 40.0;
+    let x = topbar.x0 + 40.0 + FILE_W + 4.0;
     (ctrl(cy, x, x + 74.0), ctrl(cy, x + 78.0, x + 124.0))
 }
 
@@ -118,12 +123,13 @@ pub fn transport_fields(topbar: Rect) -> (Rect, Rect) {
 }
 
 /// Where the top bar's other buttons are.
-pub fn top_buttons(topbar: Rect) -> [(TopButton, Rect); 5] {
+pub fn top_buttons(topbar: Rect) -> [(TopButton, Rect); 6] {
     let cy = topbar.center().y;
     let rx = topbar.x1 - 6.0;
     let metre = fields(topbar).1;
     [
-        (TopButton::Browser, ctrl(cy, topbar.x0 + 6.0, topbar.x0 + 32.0)),
+        (TopButton::File, ctrl(cy, topbar.x0 + 6.0, topbar.x0 + 6.0 + FILE_W)),
+        (TopButton::Browser, ctrl(cy, topbar.x0 + 10.0 + FILE_W, topbar.x0 + 36.0 + FILE_W)),
         (TopButton::Engine, ctrl(cy, metre.x1 + 4.0, metre.x1 + 30.0)),
         (TopButton::Undo, ctrl(cy, rx - 78.0, rx - 52.0)),
         (TopButton::Redo, ctrl(cy, rx - 52.0, rx - 26.0)),
@@ -177,7 +183,7 @@ pub type DragClip = (sat_doc::ClipId, vello::kurbo::Point, Option<(Rect, bool)>)
 /// The top bar's layout toggles: left sidebar, bottom panel.
 pub fn dock_buttons(topbar: Rect) -> [(DockButton, Rect); 2] {
     let cy = topbar.center().y;
-    let x1 = top_buttons(topbar)[2].1.x0 - 12.0;
+    let x1 = top_buttons(topbar)[3].1.x0 - 12.0;
     let mut k = 2.0;
     [DockButton::Left, DockButton::Panel].map(|b| {
         let x = x1 - k * 26.0;
@@ -254,6 +260,8 @@ pub struct Frame<'a> {
     pub browser: &'a crate::browser::BrowserView,
     /// The settings window, when open.
     pub settings: Option<&'a crate::settings::SettingsView>,
+    /// The File menu is open.
+    pub file_menu: bool,
     /// A clip dragged out of the bank: the clip, the pointer, and where it
     /// would land (and whether it can).
     pub drag_clip: Option<DragClip>,
@@ -448,7 +456,15 @@ fn topbar(p: &mut Painter<'_>, th: &Theme, f: &Frame<'_>, r: Rect) {
     let sep = |p: &mut Painter<'_>, x: f64| p.vline(x, cy - 8.0, cy + 8.0, c.border_default);
     let tops = top_buttons(r);
     let browsing = f.dock.side_open(Side::Left) && f.dock.side_shows(Side::Left) == EditorType::Browser;
-    bar_button(p, th, tops[0].1, Icon::Folder, browsing.then_some(c.accent_primary), hover(tops[0].1));
+    // the File menu
+    let fb = tops[0].1;
+    if hover(fb) || f.file_menu {
+        p.rect(fb, c.bg_control);
+    }
+    let fc = if f.file_menu { c.text_strong } else { c.text_secondary };
+    p.text(fb.center().x, cy, "file", &TextStyle::sans(11.0, fc), Align::Center);
+    p.vline(fb.x1 + 2.0, cy - 8.0, cy + 8.0, c.border_default);
+    bar_button(p, th, tops[1].1, Icon::Folder, browsing.then_some(c.accent_primary), hover(tops[1].1));
     // tempo and metre
     let t = &f.transport;
     let bpm = f.doc.tempo_map().map(|m| m.bpm_at(t.playhead)).unwrap_or(120.0);
@@ -456,8 +472,8 @@ fn topbar(p: &mut Painter<'_>, th: &Theme, f: &Frame<'_>, r: Rect) {
     let (tempo, metre) = fields(r);
     field(p, th, tempo, &format!("{bpm:.2}"), "bpm", false);
     field(p, th, metre, &format!("{} / {}", sig.num, sig.den), "", false);
-    bar_button(p, th, tops[1].1, Icon::Pulse, None, hover(tops[1].1));
-    sep(p, tops[1].1.x1 + 8.0);
+    bar_button(p, th, tops[2].1, Icon::Pulse, None, hover(tops[2].1));
+    sep(p, tops[2].1.x1 + 8.0);
     // transport: position, play, stop, record, loop, loop length
     let (pos, looplen) = transport_fields(r);
     field(p, th, pos, &format_pos(f.doc, t.playhead), "", t.playing);
@@ -526,8 +542,8 @@ fn topbar(p: &mut Painter<'_>, th: &Theme, f: &Frame<'_>, r: Rect) {
         }
         dock::draw_glyph(p, b, br.inset(-2.0), on, if on { c.text_strong } else { c.text_secondary });
     }
-    sep(p, tops[2].1.x0 - 6.0);
-    for (b, br) in &tops[2..] {
+    sep(p, tops[3].1.x0 - 6.0);
+    for (b, br) in &tops[3..] {
         let ic = match b {
             TopButton::Undo => Icon::Undo,
             TopButton::Redo => Icon::Redo,
