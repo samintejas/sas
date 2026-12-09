@@ -197,6 +197,8 @@ pub enum Op {
     SetLoop { range: LoopRange },
     /// Sets the project's key (root 0–11; scale indexes the scale list).
     SetKey { key: Key },
+    /// Sets how long launches in the clip launcher wait.
+    SetLaunchQuant { quant: LaunchQuant },
     /// Replaces the song sections (sorted by the reducer; they must not
     /// overlap and must have a length).
     SetSections { sections: Vector<Section> },
@@ -1060,6 +1062,10 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             }
             d.key = key;
             // sources may follow the key, so recompile
+            Structure
+        }
+        Op::SetLaunchQuant { quant } => {
+            d.launch_quant = quant;
             Structure
         }
         Op::SetSections { mut sections } => {
