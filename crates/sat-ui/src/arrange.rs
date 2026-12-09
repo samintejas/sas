@@ -501,6 +501,8 @@ pub struct ArrangeLayout {
     pub add_scene: Option<Rect>,
     /// The launcher's "stop all" button, in the ruler band.
     pub stop_all: Option<Rect>,
+    /// The launcher's launch quantization button, in the ruler band.
+    pub launch_q: Option<Rect>,
     origin: Ticks,
     px_per_tick: f64,
 }
@@ -556,7 +558,7 @@ pub fn snap_button(bounds: Rect) -> Rect {
 pub const SLOT_W: f64 = 92.0;
 
 /// Default height of the clip part of a track row.
-pub const TRACK_H: f64 = 52.0;
+pub const TRACK_H: f64 = 72.0;
 
 fn row_height(kind: RowKind) -> f64 {
     match kind {
@@ -663,6 +665,9 @@ impl ArrangeLayout {
                 Rect::new(x, top + RULER_H - 26.0, x + SLOT_W * 0.5 - 4.0, top + RULER_H - 4.0)
             }),
             stop_all: launcher.map(|l| Rect::new(l.x1 - 24.0, top + 3.0, l.x1 - 6.0, top + 15.0)),
+            launch_q: launcher
+                .filter(|l| l.width() > 200.0)
+                .map(|l| Rect::new(l.x0 + 96.0, top + 2.0, (l.x0 + 196.0).min(l.x1 - 32.0), top + 17.0)),
             scene_heads,
             origin: st.origin,
             px_per_tick,
@@ -840,6 +845,9 @@ impl ArrangeLayout {
         }
         if self.stop_all.is_some_and(|r| r.contains(pt)) {
             return Hit::Session(SessionHit::StopAll);
+        }
+        if self.launch_q.is_some_and(|r| r.contains(pt)) {
+            return Hit::Session(SessionHit::Quant);
         }
         if let (Some(l), Some(doc)) = (self.launcher, doc)
             && l.contains(pt)
@@ -1411,6 +1419,16 @@ fn draw_launcher(
                 Rect::new(a.center().x - 5.0, a.center().y - 5.0, a.center().x + 5.0, a.center().y + 5.0),
                 c.text_secondary,
             );
+        }
+        if let Some(q) = l.launch_q {
+            // how long launches wait; click for the next setting
+            p.rrect(q, 3.0, c.bg_control);
+            p.rrect_stroke(q.inset(-0.5), 3.0, 1.0, c.border_default);
+            let cy = q.center().y;
+            p.text(q.x0 + 6.0, cy, "launch", &TextStyle::mono(10.0, c.text_secondary), Align::Left);
+            let label = doc.launch_quant.label();
+            p.text(q.x1 - 16.0, cy, label, &TextStyle::mono(10.5, c.text_strong), Align::Right);
+            icons::draw(p, Icon::ChevronDown, Rect::new(q.x1 - 13.0, cy - 4.0, q.x1 - 5.0, cy + 4.0), c.text_secondary);
         }
         if let Some(s) = l.stop_all {
             let any = !session.playing.is_empty();

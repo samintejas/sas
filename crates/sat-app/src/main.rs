@@ -1388,6 +1388,10 @@ impl App {
             }
             SessionHit::BackToArrangement => return self.back_to_arrangement(),
             SessionHit::AddScene => return self.add_scene(),
+            SessionHit::Quant => {
+                let quant = doc.launch_quant.next(self.mods.shift_key());
+                return self.edit("launch quantization", vec![Op::SetLaunchQuant { quant }]);
+            }
             SessionHit::Nothing => return,
         };
         if let SessionHit::Launch(_, c) = hit {

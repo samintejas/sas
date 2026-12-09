@@ -834,6 +834,61 @@ impl Section {
     }
 }
 
+/// How long a launch in the clip launcher waits: for the next beat, half
+/// bar, bar or group of bars (counted from the song's start), or not at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchQuant {
+    /// Launches start at once.
+    None,
+    /// The next beat.
+    Beat,
+    /// The next half bar.
+    HalfBar,
+    /// The next bar.
+    #[default]
+    Bar,
+    /// The next 2-bar line.
+    Bars2,
+    /// The next 4-bar line.
+    Bars4,
+    /// The next 8-bar line.
+    Bars8,
+}
+
+impl LaunchQuant {
+    /// Every setting, shortest first.
+    pub const ALL: [LaunchQuant; 7] = [
+        LaunchQuant::None,
+        LaunchQuant::Beat,
+        LaunchQuant::HalfBar,
+        LaunchQuant::Bar,
+        LaunchQuant::Bars2,
+        LaunchQuant::Bars4,
+        LaunchQuant::Bars8,
+    ];
+
+    /// How it is shown.
+    pub fn label(self) -> &'static str {
+        match self {
+            LaunchQuant::None => "none",
+            LaunchQuant::Beat => "1/4",
+            LaunchQuant::HalfBar => "1/2",
+            LaunchQuant::Bar => "1 bar",
+            LaunchQuant::Bars2 => "2 bars",
+            LaunchQuant::Bars4 => "4 bars",
+            LaunchQuant::Bars8 => "8 bars",
+        }
+    }
+
+    /// The next longer setting, wrapping round (shorter with `back`).
+    pub fn next(self, back: bool) -> LaunchQuant {
+        let i = Self::ALL.iter().position(|q| *q == self).unwrap_or(3);
+        let n = Self::ALL.len();
+        Self::ALL[if back { (i + n - 1) % n } else { (i + 1) % n }]
+    }
+}
+
 /// Loop and punch state saved with the project.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LoopRange {
