@@ -38,6 +38,25 @@ pub fn lane_name(doc: &Document, target: &ParamTarget) -> String {
     crate::piano_roll::cc_name(doc, target)
 }
 
+/// A parameter's name with its track's in front ("lead · pan"), for
+/// places that list parameters from every track.
+pub fn full_name(doc: &Document, target: &ParamTarget) -> String {
+    let track = match target {
+        ParamTarget::Gain(t) | ParamTarget::Pan(t) => Some(*t),
+        ParamTarget::SendLevel { track, .. } => Some(*track),
+        ParamTarget::Macro { grid, .. } => doc.grids.get(grid).map(|g| g.track),
+        ParamTarget::Module { module, .. } => {
+            doc.modules.get(module).and_then(|m| doc.grids.get(&m.grid)).map(|g| g.track)
+        }
+        _ => None,
+    };
+    let name = lane_name(doc, target);
+    match track.and_then(|t| doc.tracks.get(&t)) {
+        Some(t) => format!("{} · {name}", t.name),
+        None => name,
+    }
+}
+
 /// The tension of a bend dragged `dy` px (up is positive) over a segment
 /// that rises (`rising`) or falls: dragging up bows the line up.
 pub fn bend_for(start: f32, dy: f64, rising: bool) -> f32 {

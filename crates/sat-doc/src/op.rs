@@ -199,6 +199,9 @@ pub enum Op {
     SetKey { key: Key },
     /// Sets how long launches in the clip launcher wait.
     SetLaunchQuant { quant: LaunchQuant },
+    /// Maps a controller knob to a value (dropping any other knob mapped to
+    /// it), or unmaps it with `None`.
+    MapMidi { cc: MidiCc, target: Option<ParamTarget> },
     /// Replaces the song sections (sorted by the reducer; they must not
     /// overlap and must have a length).
     SetSections { sections: Vector<Section> },
@@ -315,6 +318,7 @@ fn drop_grid(d: &mut Document, g: GridId) {
     for m in mods {
         drop_module(d, m);
     }
+    d.midi_map.retain(|_, t| !matches!(t, ParamTarget::Macro { grid, .. } if *grid == g));
     d.grids.remove(&g);
 }
 
@@ -322,6 +326,7 @@ fn drop_module(d: &mut Document, m: ModuleId) {
     d.cables.retain(|_, c| c.from.module != m && !matches!(&c.to, Endpoint::Port(p) if p.module == m));
     d.patterns.retain(|(pm, _), _| *pm != m);
     d.lanes.retain(|_, l| !matches!(&l.target, ParamTarget::Module { module, .. } if *module == m));
+    d.midi_map.retain(|_, t| !matches!(t, ParamTarget::Module { module, .. } if *module == m));
     let hit = |t: &ParamTarget| matches!(t, ParamTarget::Module { module, .. } if *module == m);
     d.clips.update_where(|c| c.snapshot.keys().any(hit), |c| c.snapshot.retain(|t, _| !hit(t)));
     // macros stop driving it
@@ -366,6 +371,11 @@ fn drop_track(d: &mut Document, id: TrackId) {
         d.lanes.values().filter(|l| target_mentions_track(&l.target, d, id)).map(|l| l.id).collect();
     for l in lanes_gone {
         d.lanes.remove(&l);
+    }
+    let knobs_gone: Vec<MidiCc> =
+        d.midi_map.iter().filter(|(_, t)| target_mentions_track(t, d, id)).map(|(k, _)| *k).collect();
+    for k in knobs_gone {
+        d.midi_map.remove(&k);
     }
     for g in t.source_grid.into_iter().chain(t.instrument_grid).chain(t.fx_grids.iter().copied()) {
         drop_grid(d, g);
@@ -1067,6 +1077,18 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
         Op::SetLaunchQuant { quant } => {
             d.launch_quant = quant;
             Structure
+        }
+        Op::MapMidi { cc, target } => {
+            match target {
+                Some(t) => {
+                    d.midi_map.retain(|_, v| *v != t);
+                    d.midi_map.insert(cc, t);
+                }
+                None => {
+                    d.midi_map.remove(&cc);
+                }
+            }
+            Cosmetic
         }
         Op::SetSections { mut sections } => {
             sections.sort_by(|a, b| a.start.cmp(&b.start));
