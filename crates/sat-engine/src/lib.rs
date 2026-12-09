@@ -17,6 +17,7 @@
 mod automation;
 mod fx;
 mod instrument;
+mod midi_in;
 mod monitor;
 mod onsets;
 mod player;
@@ -31,6 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 pub use automation::{AutoCurve, AutoPoint, Automation};
 pub use fx::{External, FX_PARAMS, Fx, FxKind, FxModule, MAX_FX, MAX_FX_REGS};
 pub use instrument::{Instrument, MAX_MODS, MAX_PARAMS, MAX_REGS, MAX_VOICES, NONE, Patch, VKind, VModule};
+pub use midi_in::{LiveTargets, MAX_LIVE_TARGETS, MidiIn};
 pub use monitor::{InputChannel, Monitor, MonitorMode};
 pub use onsets::{MIN_GAP_S, onsets};
 pub use player::{AudioPlayer, AudioSeg, GRAIN, WarpMap};
@@ -41,6 +43,8 @@ pub use sequencer::SessionClip;
 pub use synth::{NoteEvent, NoteExpr, Rolled, Synth, SynthParam, Wave};
 
 /// A message to the audio thread.
+// live targets travel inline: boxing them would free memory on the audio thread
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum Command {
     /// Replace the running schedule at the next block boundary.
@@ -115,6 +119,9 @@ pub enum Command {
         /// Start (true) or release (false).
         on: bool,
     },
+    /// The instruments notes from MIDI controllers play from now on
+    /// (see [`Engine::midi`]).
+    LiveTargets(LiveTargets),
 }
 
 /// Gate length of a live note: long enough to hold until released.
@@ -165,6 +172,8 @@ pub struct Engine {
     recording: bool,
     /// The input of the current block.
     input: Buf,
+    /// Notes from MIDI controllers.
+    live: Box<midi_in::LiveInput>,
     tel: Arc<Telemetry>,
 }
 
@@ -177,6 +186,7 @@ pub struct EngineHandle {
 
 impl EngineHandle {
     /// Queues a command. Gives it back if the ring is full.
+    #[allow(clippy::result_large_err)]
     pub fn send(&mut self, cmd: Command) -> Result<(), Command> {
         self.tx.push(cmd).map_err(|rtrb::PushError::Full(c)| c)
     }
@@ -212,6 +222,7 @@ pub fn engine(sched: Schedule, capacity: usize) -> (Engine, EngineHandle) {
         loop_range: None,
         recording: false,
         input: Buf { l: Vec::new(), r: Vec::new() },
+        live: Box::default(),
         tel: tel.clone(),
     };
     let n = e.sched.max_block();
@@ -269,6 +280,7 @@ impl Engine {
                 Command::Live { node, pitch, velocity, on } => {
                     self.sched.live(node, pitch, velocity, on);
                 }
+                Command::LiveTargets(t) => self.live.set_targets(t),
             }
         }
         if let Some(p) = self.pending_garbage.take()
@@ -339,6 +351,15 @@ impl Engine {
                 self.pos = s;
             }
         }
+    }
+
+    /// Plays a message from a MIDI controller on the live targets, from
+    /// the next frame processed. Call it between [`Engine::process`] calls
+    /// to place it inside a callback. Queued commands are applied first,
+    /// so a target change sent before the note is honoured.
+    pub fn midi(&mut self, m: MidiIn) {
+        self.handle_commands();
+        self.live.handle(&mut self.sched, m);
     }
 
     /// Current playhead.
@@ -438,5 +459,61 @@ mod live_tests {
         assert!(loud(&mut e) < 1e-3, "released");
         // a node that plays no notes ignores live notes
         assert!(!e.sched.live(NodeId(99), 60, 1.0, true));
+    }
+
+    fn two_synths() -> (Engine, EngineHandle, NodeId, NodeId) {
+        let mut b = ScheduleBuilder::new(48_000.0, 256);
+        let (a, c, out) = (NodeId(1), NodeId(2), NodeId(3));
+        b.node(a, NodeKind::Synth(Box::new(Synth::new(Vec::new(), Wave::Saw, 0.5))), vec![]);
+        b.node(c, NodeKind::Synth(Box::new(Synth::new(Vec::new(), Wave::Saw, 0.5))), vec![]);
+        b.node(out, NodeKind::Sum, vec![(a, 1.0), (c, 1.0)]);
+        let (e, h) = engine(b.build(out).unwrap(), 16);
+        (e, h, a, c)
+    }
+
+    fn settle(e: &mut Engine) -> f32 {
+        for _ in 0..40 {
+            loud(e);
+        }
+        loud(e)
+    }
+
+    fn note(pitch: u8, on: bool) -> MidiIn {
+        MidiIn::Note { pitch, velocity: 1.0, on }
+    }
+
+    #[test]
+    fn controller_notes_play_the_targets_and_follow_the_pedal() {
+        let (mut e, mut h, a, _) = two_synths();
+        // no targets: silence
+        e.midi(note(60, true));
+        assert_eq!(loud(&mut e), 0.0);
+        e.midi(note(60, false));
+        h.send(Command::LiveTargets(LiveTargets::new([a]))).unwrap();
+        e.midi(note(60, true));
+        assert!(settle(&mut e) > 0.05, "plays while held");
+        e.midi(MidiIn::Sustain(true));
+        e.midi(note(60, false));
+        assert!(settle(&mut e) > 0.05, "the pedal holds it");
+        e.midi(MidiIn::Sustain(false));
+        assert!(settle(&mut e) < 1e-3, "released with the pedal");
+        e.midi(note(62, true));
+        e.midi(note(64, true));
+        e.midi(MidiIn::AllOff);
+        assert!(settle(&mut e) < 1e-3, "all notes off");
+    }
+
+    #[test]
+    fn a_held_note_ends_where_it_started_after_the_targets_change() {
+        let (mut e, mut h, a, c) = two_synths();
+        h.send(Command::LiveTargets(LiveTargets::new([a]))).unwrap();
+        e.midi(note(60, true));
+        h.send(Command::LiveTargets(LiveTargets::new([c]))).unwrap();
+        e.midi(note(67, true));
+        assert!(settle(&mut e) > 0.05);
+        e.midi(note(60, false));
+        e.midi(note(67, false));
+        assert!(settle(&mut e) < 1e-3, "both released on their own synth");
+        assert_eq!(LiveTargets::new((0..40).map(NodeId)).nodes().len(), MAX_LIVE_TARGETS);
     }
 }

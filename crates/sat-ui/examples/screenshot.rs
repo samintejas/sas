@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let words = std::env::var("SAT_DOCK").unwrap_or_default();
     let has = |w: &str| words.split(',').any(|x| x.trim() == w);
-    // SAT_SETTINGS=interface|audio|editing|keys draws the settings window open
+    // SAT_SETTINGS=interface|audio|midi|editing|keys draws the settings window open
     let settings = std::env::var("SAT_SETTINGS").ok().map(|s| sat_ui::settings::SettingsView {
         section: sat_ui::settings::Section::ALL.into_iter().find(|x| x.label() == s).unwrap_or_default(),
         ui_scale: 0.9,
@@ -68,6 +68,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         xruns: 0,
         load: 0.06,
         realtime: true,
+        midi: vec![
+            sat_ui::settings::MidiPortView {
+                label: "Launchkey Mini MK3 MIDI 1".into(),
+                on: true,
+                open: true,
+                lit: true,
+                error: String::new(),
+            },
+            sat_ui::settings::MidiPortView { label: "Midi Through Port-0".into(), on: false, ..Default::default() },
+        ],
+        midi_error: String::new(),
+        midi_targets: vec!["lead".into()],
     });
     let dock = Dock {
         left_open: !has("noleft"),
@@ -485,6 +497,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         macro_folds: std::env::var("SAT_FOLDS").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
         pointer: vello::kurbo::Point::new(700.0, 300.0),
         status: "built-in output @ 48000 Hz",
+        midi: std::env::var("SAT_MIDI_LIT").ok().map(|v| v == "1"),
         ui_scale: scale_ui,
         panel,
         mixer_scroll: 0.0,

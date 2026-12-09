@@ -25,6 +25,8 @@ pub enum Section {
     Interface,
     /// The output device.
     Audio,
+    /// MIDI controllers.
+    Midi,
     /// Snapping and note lengths.
     Editing,
     /// The keyboard shortcuts.
@@ -33,13 +35,14 @@ pub enum Section {
 
 impl Section {
     /// Every section, in order.
-    pub const ALL: [Section; 4] = [Section::Interface, Section::Audio, Section::Editing, Section::Keys];
+    pub const ALL: [Section; 5] = [Section::Interface, Section::Audio, Section::Midi, Section::Editing, Section::Keys];
 
     /// Its name.
     pub fn label(self) -> &'static str {
         match self {
             Section::Interface => "interface",
             Section::Audio => "audio",
+            Section::Midi => "midi",
             Section::Editing => "editing",
             Section::Keys => "keys",
         }
@@ -49,8 +52,9 @@ impl Section {
         match self {
             Section::Interface => Icon::Panel,
             Section::Audio => Icon::Pulse,
+            Section::Midi => Icon::Keys,
             Section::Editing => Icon::Pencil,
-            Section::Keys => Icon::Keys,
+            Section::Keys => Icon::Lines,
         }
     }
 }
@@ -103,7 +107,31 @@ pub struct SettingsView {
     pub load: f32,
     /// The audio callback runs at real-time priority.
     pub realtime: bool,
+    /// The MIDI inputs.
+    pub midi: Vec<MidiPortView>,
+    /// Why there is no MIDI at all ("" when there is).
+    pub midi_error: String,
+    /// The tracks MIDI input plays right now, by name.
+    pub midi_targets: Vec<String>,
 }
+
+/// A MIDI input as the settings window shows it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MidiPortView {
+    /// Its name.
+    pub label: String,
+    /// Switched on.
+    pub on: bool,
+    /// Open and listening.
+    pub open: bool,
+    /// A message arrived just now.
+    pub lit: bool,
+    /// Why it could not be opened ("" if it could).
+    pub error: String,
+}
+
+/// MIDI inputs the window lists; more are not shown.
+pub const MAX_MIDI_ROWS: usize = 7;
 
 /// Audio buffer sizes offered, in frames (`None`: the device's default).
 pub const BUFFERS: [Option<u32>; 6] = [Some(128), Some(256), Some(512), Some(1024), Some(2048), None];
@@ -129,6 +157,8 @@ pub enum SettingsHit {
     StopReturns(bool),
     /// The audio buffer, in frames (`None`: the device's default).
     Buffer(Option<u32>),
+    /// Switch MIDI input `0` on or off.
+    MidiInput(usize, bool),
     /// The close button.
     Close,
     /// Somewhere in the window, on nothing.
@@ -206,6 +236,14 @@ impl SettingsLayout {
                 rows.push(("dropouts", "since the output opened", row(4)));
                 rows.push(("audio load", "", row(5)));
                 rows.push(("", "", row(6)));
+            }
+            Section::Midi => {
+                for (i, _) in view.midi.iter().enumerate().take(MAX_MIDI_ROWS) {
+                    rows.push(("", "", row(i)));
+                    for (on, r) in segments(x1, row(i), 46.0, &[true, false]) {
+                        controls.push((SettingsHit::MidiInput(i, on), r));
+                    }
+                }
             }
             Section::Editing => {
                 rows.push(("arrangement snap", "", row(0)));
@@ -286,6 +324,9 @@ fn label(view: &SettingsView, h: SettingsHit) -> (String, bool) {
         }
         SettingsHit::StopReturns(b) => ((if b { "back to start" } else { "stay" }).into(), view.stop_returns == b),
         SettingsHit::Buffer(b) => (b.map_or("auto".into(), |n| n.to_string()), view.buffer == b),
+        SettingsHit::MidiInput(i, on) => {
+            ((if on { "on" } else { "off" }).into(), view.midi.get(i).is_some_and(|m| m.on == on))
+        }
         _ => (String::new(), false),
     }
 }
@@ -358,6 +399,58 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, view: &SettingsView, window: Rect) 
             p.text(rx, ys[5], &format!("{:.0}% · {prio}", view.load * 100.0), &value, Align::Right);
             p.text(x0, ys[6], "the system's default output is used", &small, Align::Left);
         }
+        Section::Midi => {
+            let ys: Vec<f64> = l.rows.iter().map(|(_, _, y)| *y).collect();
+            for (m, y) in view.midi.iter().zip(&ys) {
+                // the activity light, then the name and what it is doing
+                let dot = Rect::new(x0, y - 4.0, x0 + 8.0, y + 4.0);
+                let lamp = if m.lit {
+                    c.accent_primary
+                } else if m.open {
+                    c.accent_primary.alpha(0.25)
+                } else {
+                    c.border_default
+                };
+                p.rrect(dot, 4.0, lamp);
+                let col = if m.on { c.text_strong } else { c.text_secondary };
+                p.text_fit(x0 + 18.0, y - 7.0, &m.label, &TextStyle::sans(12.0, col), 300.0);
+                let state = match (m.on, m.open, m.error.is_empty()) {
+                    (false, _, _) => "off".to_string(),
+                    (true, true, _) => "listening".to_string(),
+                    (true, false, true) => "opening…".to_string(),
+                    (true, false, false) => m.error.clone(),
+                };
+                let warn = m.on && !m.open && !m.error.is_empty();
+                let st = TextStyle::sans(11.0, if warn { c.accent_warning } else { c.text_secondary });
+                p.text_fit(x0 + 18.0, y + 8.0, &state, &st, 300.0);
+            }
+            let foot = r.y1 - 40.0;
+            let note = if !view.midi_error.is_empty() {
+                view.midi_error.clone()
+            } else if view.midi.is_empty() {
+                "no MIDI inputs: plug a controller in and it shows up here".to_string()
+            } else {
+                String::new()
+            };
+            if !note.is_empty() {
+                let at = ys.last().map_or(r.y0 + TITLE_H + 8.0 + ROW_H / 2.0, |y| y + ROW_H);
+                p.text_fit(x0, at, &note, &name, r.x1 - 24.0 - x0);
+            }
+            p.hline(x0, r.x1 - 24.0, foot - 14.0, c.border_subtle);
+            let now = if view.midi_targets.is_empty() {
+                "no track plays it now".to_string()
+            } else {
+                format!("now playing {}", view.midi_targets.join(", "))
+            };
+            p.text_fit(x0, foot - 2.0, &now, &name, r.x1 - 24.0 - x0);
+            p.text_fit(
+                x0,
+                foot + 15.0,
+                "the armed tracks play it, or the selected one when none is armed",
+                &small,
+                r.x1 - 24.0 - x0,
+            );
+        }
         Section::Keys => {
             let top = r.y0 + TITLE_H + 16.0;
             let col_w = (r.x1 - 24.0 - x0) / 2.0;
@@ -400,6 +493,12 @@ mod tests {
             xruns: 0,
             load: 0.1,
             realtime: false,
+            midi: vec![
+                MidiPortView { label: "keys".into(), on: true, open: true, lit: true, error: String::new() },
+                MidiPortView { label: "through".into(), on: false, ..Default::default() },
+            ],
+            midi_error: String::new(),
+            midi_targets: vec!["lead".into()],
         }
     }
 
@@ -418,5 +517,8 @@ mod tests {
         }
         let ui = SettingsLayout::new(&view(Section::Interface), window);
         assert!(ui.controls.iter().any(|(h, _)| *h == SettingsHit::Scale(1.25)));
+        let midi = SettingsLayout::new(&view(Section::Midi), window);
+        assert!(midi.controls.iter().any(|(h, _)| *h == SettingsHit::MidiInput(1, true)));
+        assert_eq!(midi.controls.len(), 4, "on and off per input");
     }
 }

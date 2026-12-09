@@ -2,6 +2,7 @@
 //! and drawing start, and the docked layout. A plain `key = value` file in
 //! the user's config folder, so it is easy to read and to reset by hand.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use sat_doc::sat_time::Ticks;
@@ -22,6 +23,8 @@ pub struct Prefs {
     pub stop_returns: bool,
     /// The audio callback's buffer in frames (`None`: the device's default).
     pub buffer: Option<u32>,
+    /// MIDI inputs switched on or off, by name (unlisted ones keep their default).
+    pub midi_inputs: BTreeMap<String, bool>,
     /// The docked layout.
     pub dock: Dock,
 }
@@ -43,6 +46,7 @@ impl Prefs {
             note_len: Ticks::sixteenths(1),
             stop_returns: true,
             buffer: crate::audio::DEFAULT_BUFFER,
+            midi_inputs: BTreeMap::new(),
             dock: Dock::default(),
         }
     }
@@ -76,6 +80,19 @@ impl Prefs {
                         p.buffer = Some(n.clamp(16, 8192))
                     }
                 }
+                // "on name | off name | …" (names may hold anything but '|')
+                "midi_inputs" => {
+                    p.midi_inputs = v
+                        .split('|')
+                        .filter_map(|e| {
+                            let e = e.trim();
+                            e.strip_prefix("on ")
+                                .map(|n| (n, true))
+                                .or_else(|| e.strip_prefix("off ").map(|n| (n, false)))
+                        })
+                        .map(|(n, on)| (n.trim().to_string(), on))
+                        .collect()
+                }
                 "left_open" => p.dock.left_open = flag.unwrap_or(p.dock.left_open),
                 "panel_open" => p.dock.panel_open = flag.unwrap_or(p.dock.panel_open),
                 "left_w" => p.dock.left_w = num.map_or(p.dock.left_w, |w| w.clamp(160.0, 900.0)),
@@ -93,7 +110,7 @@ impl Prefs {
         format!(
             "# sat settings\nui_scale = {:.2}\nsnap = {}\nnote_len = {}\nstop_returns = {}\naudio_buffer = {}\n\
              left_open = {}\nleft_w = {:.0}\nleft_shows = {}\n\
-             panel_open = {}\nroll_h = {:.0}\n",
+             panel_open = {}\nroll_h = {:.0}\nmidi_inputs = {}\n",
             self.ui_scale,
             self.snap.map_or("off".to_string(), |t| t.0.to_string()),
             self.note_len.0,
@@ -104,6 +121,12 @@ impl Prefs {
             d.left_shows.label(),
             d.panel_open,
             d.roll_h,
+            self.midi_inputs
+                .iter()
+                .filter(|(n, _)| !n.contains('|'))
+                .map(|(n, on)| format!("{} {n}", if *on { "on" } else { "off" }))
+                .collect::<Vec<_>>()
+                .join(" | "),
         )
     }
 
@@ -128,6 +151,7 @@ mod tests {
             note_len: Ticks(240),
             stop_returns: true,
             buffer: Some(1024),
+            midi_inputs: BTreeMap::new(),
             dock: Dock::default(),
         }
     }
@@ -142,6 +166,8 @@ mod tests {
         p.dock.left_shows = EditorType::Browser;
         p.dock.left_w = 300.0;
         p.dock.panel_open = false;
+        p.midi_inputs.insert("nanoKEY2:nanoKEY2 MIDI 1".into(), true);
+        p.midi_inputs.insert("Midi Through:Midi Through Port-0".into(), false);
         let back = Prefs::parse(&p.to_text(), defaults());
         assert_eq!(back, p);
         let odd = Prefs::parse("ui_scale = lots\nwhat = 3\nleft_shows = mixer\nnonsense", defaults());

@@ -16,6 +16,19 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use sat_engine::Engine;
 
 use crate::cushion::Cushion;
+use crate::midi::{self, Stamped};
+
+/// MIDI messages one callback places; more wait for the next one.
+const MAX_MIDI: usize = 256;
+/// MIDI timing resolution inside a callback, in frames.
+const MIDI_GRAIN: usize = 16;
+
+/// The MIDI input for the callback: the ring and the clock its messages
+/// are stamped against.
+pub type MidiFeed = (rtrb::Consumer<Stamped>, Instant);
+
+/// Where the callback picks up its engine (and MIDI) on its first run.
+type Slot = Arc<std::sync::Mutex<Option<(Engine, Option<MidiFeed>)>>>;
 
 /// Largest callback the input cushion reads in one go; bigger callbacks
 /// play without input.
@@ -145,7 +158,9 @@ fn buffer_size(want: Option<u32>, supported: &cpal::SupportedBufferSize) -> cpal
 /// frames (`None`: the device's default) and runs `engine` in it.
 /// `max_block` must not exceed what the engine's schedule was built for.
 /// If the device refuses the buffer, its default is used.
-pub fn start(engine: Engine, max_block: usize, buffer: Option<u32>) -> Result<Output, String> {
+/// MIDI messages from `midi` play on the engine's live targets, placed
+/// inside each buffer by when they arrived.
+pub fn start(engine: Engine, max_block: usize, buffer: Option<u32>, midi: Option<MidiFeed>) -> Result<Output, String> {
     let host = cpal::default_host();
     let dev = host.default_output_device().ok_or("no output device")?;
     let supported = dev.default_output_config().map_err(|e| e.to_string())?;
@@ -155,7 +170,7 @@ pub fn start(engine: Engine, max_block: usize, buffer: Option<u32>) -> Result<Ou
     let mut config: cpal::StreamConfig = supported.config();
     config.buffer_size = buffer_size(buffer, supported.buffer_size());
     // the engine comes back on failure, so the default can be tried with it
-    let slot = Arc::new(std::sync::Mutex::new(Some(engine)));
+    let slot = Arc::new(std::sync::Mutex::new(Some((engine, midi))));
     match open(&dev, config, max_block, &slot) {
         Ok(out) => Ok(out),
         Err(e) if config.buffer_size != cpal::BufferSize::Default => {
@@ -167,12 +182,7 @@ pub fn start(engine: Engine, max_block: usize, buffer: Option<u32>) -> Result<Ou
     }
 }
 
-fn open(
-    dev: &cpal::Device,
-    config: cpal::StreamConfig,
-    max_block: usize,
-    slot: &Arc<std::sync::Mutex<Option<Engine>>>,
-) -> Result<Output, String> {
+fn open(dev: &cpal::Device, config: cpal::StreamConfig, max_block: usize, slot: &Slot) -> Result<Output, String> {
     let channels = config.channels as usize;
     let sample_rate = config.sample_rate as f64;
     let name = dev.description().map(|d| d.to_string()).unwrap_or_else(|_| "output".into());
@@ -183,6 +193,8 @@ fn open(
     // engine stays in the slot
     let slot_cb = slot.clone();
     let mut engine: Option<Engine> = None;
+    let mut midi_in: Option<MidiFeed> = None;
+    let mut events = [(0usize, sat_engine::MidiIn::AllOff); MAX_MIDI];
     let mut promoted = false;
     // scratch buffers, allocated here so the callback never allocates
     let mut left = vec![0.0f32; max_block];
@@ -203,8 +215,10 @@ fn open(
                 }
                 if engine.is_none()
                     && let Ok(mut g) = slot_cb.try_lock()
+                    && let Some((e, m)) = g.take()
                 {
-                    engine = g.take();
+                    engine = Some(e);
+                    midi_in = m;
                 }
                 let Some(engine) = engine.as_mut() else {
                     data.fill(0.0);
@@ -223,9 +237,30 @@ fn open(
                     Some(i) if frames <= MAX_CALLBACK => cushion.fill(i, frames),
                     _ => 0,
                 };
+                // this callback's MIDI, each message at its place in the buffer
+                let mut n_ev = 0;
+                if let Some((rx, epoch)) = &mut midi_in {
+                    let now = t0.saturating_duration_since(*epoch).as_micros() as u64;
+                    while n_ev < MAX_MIDI
+                        && let Ok(m) = rx.pop()
+                    {
+                        events[n_ev] = (midi::offset(m.at_us, now, frames, sample_rate, MIDI_GRAIN), m.msg);
+                        n_ev += 1;
+                    }
+                    // arrival order is time order, so offsets only grow; keep it so
+                    for i in 1..n_ev {
+                        events[i].0 = events[i].0.max(events[i - 1].0);
+                    }
+                }
+                let mut ev = 0;
                 let mut done = 0;
                 while done < frames {
-                    let n = (frames - done).min(max_block);
+                    while ev < n_ev && events[ev].0 <= done {
+                        engine.midi(events[ev].1);
+                        ev += 1;
+                    }
+                    let until = if ev < n_ev { events[ev].0 } else { frames };
+                    let n = (until - done).min(max_block);
                     let k = got.saturating_sub(done).min(n);
                     let (il, ir) =
                         (&cushion.l[done.min(got)..done.min(got) + k], &cushion.r[done.min(got)..done.min(got) + k]);
@@ -283,9 +318,35 @@ mod tests {
         let m = NodeId(1);
         b.node(m, NodeKind::Monitor(Box::new(Monitor::new(MonitorMode::Off, InputChannel::Left))), vec![]);
         let (e, h) = sat_engine::engine(b.build(m).unwrap(), 8);
-        let out = start(e, 1024, Some(1024)).expect("output");
+        let out = start(e, 1024, Some(1024), None).expect("output");
         std::thread::sleep(std::time::Duration::from_millis(500));
         eprintln!("buffer {} xruns {} realtime {}", out.buffer, out.health.xruns(), out.health.realtime());
         assert!(h.telemetry().blocks() > 0, "the callback ran");
+    }
+
+    /// Notes from the MIDI ring sound on the live target through the real
+    /// callback (`cargo test -p sat-app -- --ignored`, needs an output device).
+    #[test]
+    #[ignore]
+    fn midi_notes_play_through_the_callback() {
+        use sat_engine::{Command, LiveTargets, MidiIn, NodeId, NodeKind, ScheduleBuilder, Synth, Wave};
+        let mut b = ScheduleBuilder::new(device_rate().unwrap_or(48_000.0), 1024);
+        let s = NodeId(1);
+        b.node(s, NodeKind::Synth(Box::new(Synth::new(Vec::new(), Wave::Saw, 0.5))), vec![]);
+        let (e, mut h) = sat_engine::engine(b.build(s).unwrap(), 8);
+        h.send(Command::LiveTargets(LiveTargets::new([s]))).unwrap();
+        let (mut tx, rx) = rtrb::RingBuffer::new(16);
+        let epoch = Instant::now();
+        let _out = start(e, 1024, Some(1024), Some((rx, epoch))).expect("output");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(h.telemetry().peaks().0, 0.0, "silent before a note");
+        let at_us = epoch.elapsed().as_micros() as u64;
+        tx.push(Stamped { at_us, msg: MidiIn::Note { pitch: 60, velocity: 1.0, on: true } }).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(h.telemetry().peaks().0 > 0.05, "the held note sounds");
+        let at_us = epoch.elapsed().as_micros() as u64;
+        tx.push(Stamped { at_us, msg: MidiIn::Note { pitch: 60, velocity: 0.0, on: false } }).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        assert!(h.telemetry().peaks().0 < 1e-3, "released");
     }
 }
