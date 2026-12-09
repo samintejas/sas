@@ -44,6 +44,14 @@ pub enum Action {
     Save,
     /// Freeze a track, or unfreeze it.
     Freeze(TrackId),
+    /// Delete a track (undoable).
+    DeleteTrack(TrackId),
+    /// Start a new project.
+    NewProject,
+    /// Open a project.
+    Open,
+    /// Save under a new name.
+    SaveAs,
 }
 
 /// One palette entry.
@@ -93,6 +101,9 @@ pub fn entries(doc: &Document) -> Vec<Entry> {
             let what = if tr.frozen.is_some() { "unfreeze" } else { "freeze" };
             out.push(Entry { label: format!("{name} · {what}"), hint: "ctrl f", action: Action::Freeze(t) });
         }
+        if tr.kind != TrackKind::Master {
+            out.push(Entry { label: format!("{name} · delete track"), hint: "del", action: Action::DeleteTrack(t) });
+        }
     }
     out.extend([
         Entry { label: "clip editor".into(), hint: "tab", action: Action::Panel(PanelView::Clip) },
@@ -114,6 +125,9 @@ pub fn entries(doc: &Document) -> Vec<Entry> {
         Entry { label: "undo".into(), hint: "ctrl z", action: Action::Undo },
         Entry { label: "redo".into(), hint: "ctrl shift z", action: Action::Redo },
         Entry { label: "save".into(), hint: "ctrl s", action: Action::Save },
+        Entry { label: "save as…".into(), hint: "ctrl shift s", action: Action::SaveAs },
+        Entry { label: "new project".into(), hint: "ctrl n", action: Action::NewProject },
+        Entry { label: "open project…".into(), hint: "ctrl o", action: Action::Open },
     ]);
     out
 }

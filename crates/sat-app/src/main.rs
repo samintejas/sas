@@ -32,7 +32,10 @@
 //! - m / s: mute / solo the selected track; ctrl+z / ctrl+shift+z: undo / redo
 //! - ctrl+o open (or drop a .sat folder on the window), ctrl+s save, ctrl+shift+s save as,
 //!   ctrl+n new, ctrl+q quit
-//! - ctrl+e export the song to WAV (with its tail); ctrl+shift+e export the loop range
+//! - the top bar's "file" button: new, open, open recent, save, save as, export
+//! - delete (or the right-click menu on a track header, mixer strip or outliner
+//!   row) deletes the selected track after its header was clicked; ctrl+z brings it back
+//! - ctrl+r export the song to WAV (with its tail); ctrl+shift+r export the loop range
 //! - wheel: scroll; shift+wheel: scroll time; ctrl+wheel: zoom
 //!
 //! `sat [project.sat]` opens a project bundle; without one it opens a demo.
@@ -46,6 +49,7 @@ mod input;
 mod plugins;
 mod prefs;
 mod project;
+mod recent;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -469,6 +473,8 @@ enum Target {
     Points(LaneId, Vec<usize>),
     /// A lane's empty space.
     AutoLane(LaneId),
+    /// The File menu, with the recent projects it lists.
+    File(Vec<PathBuf>),
 }
 
 /// A drag on a song section: its body (to move it and its music) or its
@@ -651,6 +657,14 @@ struct App {
     panel_focus: bool,
     /// The last press was in the clip bank (delete removes its selected clip).
     bank_focus: bool,
+    /// The clip last picked on each track, so selecting a track again
+    /// brings back the clip it showed.
+    last_clip: HashMap<TrackId, ClipId>,
+    /// A track (its header, mixer strip or outliner row) is what was picked
+    /// last, so Delete removes that track.
+    track_focus: bool,
+    /// Projects opened or saved lately, newest first.
+    recent: Vec<PathBuf>,
     /// The pointer shape shown, so it is only set when it changes.
     cursor_icon: winit::window::CursorIcon,
     /// Length of the last drawn or resized note.
@@ -711,6 +725,12 @@ impl App {
             selected_track: first.and_then(|c| doc.clips.get(&c)).map(|c| c.track),
             ..Default::default()
         };
+        self.last_clip.clear();
+        if let Some((c, t)) = first.and_then(|c| doc.clips.get(&c)).map(|x| (x.id, x.track)) {
+            self.last_clip.insert(t, c);
+        }
+        self.track_focus = false;
+        self.bank.selected = first;
         self.mixer_scroll = 0.0;
         self.levels.clear();
         self.roll = RollView {
@@ -862,12 +882,48 @@ impl App {
         match self.project.open(path, 0) {
             Ok(doc) => {
                 eprintln!("opened {}", path.display());
+                self.remember_recent(path);
                 self.playback.pool = load_sounds(path, &doc);
                 self.playback.hosts.set_bundle(Some(path));
                 self.load(doc);
             }
             Err(e) => eprintln!("cannot open {}: {e}", path.display()),
         }
+    }
+
+    /// Puts a project at the top of File → open recent.
+    fn remember_recent(&mut self, path: &Path) {
+        let p = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        recent::push(&mut self.recent, &p);
+        recent::save(&self.recent);
+    }
+
+    /// Opens the File menu under the top bar's file button.
+    fn open_file_menu(&mut self, button: vello::kurbo::Rect) {
+        let k = |pc: &'static str, mac: &'static str| if cfg!(target_os = "macos") { mac } else { pc };
+        let mut rows = vec![
+            ctx::item("new project", k("ctrl n", "cmd n"), Act::NewProject),
+            ctx::item("open…", k("ctrl o", "cmd o"), Act::OpenProject),
+            ctx::Row::Heading("open recent".into()),
+        ];
+        let list: Vec<PathBuf> = self.recent.iter().filter(|p| p.exists()).cloned().collect();
+        if list.is_empty() {
+            rows.push(ctx::off("no recent projects", ""));
+        }
+        for (i, p) in list.iter().enumerate() {
+            rows.push(ctx::item(project::name_of(p), "", Act::Pick(i as u16)));
+        }
+        rows.extend([
+            ctx::Row::Line,
+            ctx::item("save", k("ctrl s", "cmd s"), Act::SaveProject),
+            ctx::item("save as…", k("ctrl shift s", "cmd shift s"), Act::SaveAs),
+            ctx::Row::Line,
+            ctx::item("export song as wav…", k("ctrl r", "cmd r"), Act::ExportSong),
+            ctx::item("export loop as wav…", k("ctrl shift r", "cmd shift r"), Act::ExportLoop),
+        ]);
+        let (w, h) = self.window_size();
+        let at = Point::new(button.x0, button.y1 + 4.0);
+        self.context = Some((ContextMenu::new(rows, at, vello::kurbo::Rect::new(0.0, 0.0, w, h)), Target::File(list)));
     }
 
     fn new_project(&mut self) {
@@ -901,6 +957,7 @@ impl App {
                     eprintln!("plugin state not saved: {e}");
                 }
                 eprintln!("saved {}", p.display());
+                self.remember_recent(&p);
             }
             Err(e) => eprintln!("save failed: {e}"),
         }
@@ -1019,6 +1076,7 @@ impl App {
             bank: &self.bank,
             browser: &self.browser,
             settings: settings.as_ref(),
+            file_menu: matches!(self.context, Some((_, Target::File(_)))),
             drag_clip,
         };
         let mut scene = Scene::new();
@@ -1441,8 +1499,28 @@ impl App {
         self.session.clear();
     }
 
+    /// Selects `clip`, wherever it was clicked (arrangement, launcher, clip
+    /// bank, a grid's clip row). Like Live, one selection drives every view:
+    /// its track becomes the selected track (mixer strip, inspector, grids),
+    /// the bank and launcher highlight it, the bottom panel shows it in the
+    /// clip editor, and a grid on screen moves to its track.
     fn select_clip(&mut self, clip: ClipId) {
-        if self.arrange.selected_clip != Some(clip) {
+        self.set_clip(Some(clip));
+        let track = self.history.doc().clips.get(&clip).map(|c| c.track);
+        self.arrange.selected_track = track;
+        if let Some(t) = track {
+            self.last_clip.insert(t, clip);
+        }
+        self.track_focus = false;
+        self.panel = PanelView::Clip;
+        self.follow_clip();
+    }
+
+    /// Makes `clip` the edited clip without touching the track: resets the
+    /// editors' per-clip state when it changes and keeps the clip bank's
+    /// highlight and the arrangement's clip selection in step with it.
+    fn set_clip(&mut self, clip: Option<ClipId>) {
+        if self.arrange.selected_clip != clip {
             self.steps.page = 0;
             self.chords.selected = None;
             self.roll.selected.clear();
@@ -1450,9 +1528,79 @@ impl App {
             self.roll.zoom = None;
             self.roll.x0 = Ticks::ZERO;
         }
-        self.arrange.selected_clip = Some(clip);
-        self.arrange.selected_track = self.history.doc().clips.get(&clip).map(|c| c.track);
-        self.follow_clip();
+        self.arrange.selected_clip = clip;
+        self.bank.selected = clip;
+        // placements of another clip stay selected only alongside one of this clip
+        let doc = self.history.doc();
+        let of_clip = |p: &PlacementId| doc.placements.get(p).is_some_and(|p| Some(p.clip) == clip);
+        if !self.arrange.selection.iter().any(of_clip) {
+            self.arrange.selection.clear();
+        }
+    }
+
+    /// Makes `t` the selected track, as clicking its header, mixer strip,
+    /// outliner row or one of its grids does. The edited clip follows: if
+    /// it is on another track it becomes `t`'s clip (the one last picked
+    /// there, else the one playing in the launcher, else the one under the
+    /// playhead, else its first), or none when `t` has no clips. So the
+    /// clip editor, grids, mixer and inspector never show two tracks.
+    fn focus_track(&mut self, t: TrackId) {
+        self.arrange.selected_track = Some(t);
+        let doc = self.history.doc();
+        let on = self.arrange.selected_clip.and_then(|c| doc.clips.get(&c)).map(|c| c.track);
+        if on != Some(t) {
+            let next = self.clip_for_track(t);
+            self.set_clip(next);
+        }
+    }
+
+    /// The clip that selecting track `t` shows.
+    fn clip_for_track(&self, t: TrackId) -> Option<ClipId> {
+        let doc = self.history.doc();
+        let on_t = |c: &ClipId| doc.clips.get(c).is_some_and(|x| x.track == t);
+        if let Some(c) = self.last_clip.get(&t).filter(|c| on_t(c)) {
+            return Some(*c);
+        }
+        if let Some(c) = self.session.playing.get(&t).filter(|c| on_t(c)) {
+            return Some(*c);
+        }
+        let at = self.playback.playhead();
+        let mut placed: Vec<_> = doc.placements.values().filter(|p| on_t(&p.clip)).collect();
+        placed.sort_by_key(|p| p.start);
+        if let Some(p) = placed.iter().find(|p| p.start <= at && at < p.start + p.length) {
+            return Some(p.clip);
+        }
+        if let Some(p) = placed.first() {
+            return Some(p.clip);
+        }
+        doc.clips.iter().find(|(_, c)| c.track == t).map(|(id, _)| *id)
+    }
+
+    /// Drops selections that point at things an edit or undo removed.
+    fn fix_selection(&mut self) {
+        let doc = self.history.doc();
+        self.last_clip.retain(|t, c| doc.clips.get(c).is_some_and(|x| x.track == *t));
+        self.arrange.selection.retain(|p| doc.placements.contains_key(p));
+        if self.arrange.selected_track.is_some_and(|t| !doc.tracks.contains_key(&t)) {
+            self.arrange.selected_track = None;
+            self.track_focus = false;
+        }
+        if self.arrange.selected_clip.is_some_and(|c| !doc.clips.contains_key(&c)) {
+            self.arrange.selected_clip = None;
+        }
+        if self.bank.selected.is_some_and(|c| !doc.clips.contains_key(&c)) {
+            self.bank.selected = None;
+        }
+        if let MainView::Grid(g) = self.view
+            && !doc.grids.contains_key(&g)
+        {
+            self.view = MainView::Arrange;
+        }
+        if let MainView::Grid(g) = self.prev_view
+            && !doc.grids.contains_key(&g)
+        {
+            self.prev_view = MainView::Arrange;
+        }
     }
 
     /// The clip panel edits source `module` (a tab in its bar).
@@ -1959,6 +2107,8 @@ impl App {
             self.focus = s;
         }
         self.panel_focus = slot == Some(Slot::Panel);
+        // a press on a header, strip or outliner row sets it again
+        self.track_focus = false;
         let side = match slot {
             Some(Slot::Left) => Some(Side::Left),
             _ => None,
@@ -2013,6 +2163,10 @@ impl App {
                 None => {}
             }
             match shell::top_buttons(sl.topbar).into_iter().find(|(_, r)| r.contains(pt)).map(|(b, _)| b) {
+                Some(TopButton::File) => {
+                    let r = shell::top_buttons(sl.topbar)[0].1;
+                    return self.open_file_menu(r);
+                }
                 Some(TopButton::Browser) => return self.toggle_browser(),
                 Some(TopButton::Engine) => return self.settings = Some(Section::Audio),
                 Some(TopButton::Settings) => return self.settings = Some(Section::Interface),
@@ -2045,7 +2199,7 @@ impl App {
         {
             return self.back_to_arrangement();
         }
-        let Some(layout) = &self.layout else { return };
+        let Some(layout) = self.layout.clone() else { return };
         let hit = layout.hit_with(Some(self.history.doc()), pt);
         if !matches!(hit, Hit::AutoPoint { .. } | Hit::AutoLane { .. }) {
             self.arrange.auto_sel = None;
@@ -2140,7 +2294,12 @@ impl App {
             Hit::Source(t, part) => self.toggle_source(t, part),
             Hit::Header(t) if double && !self.on_group_chevron(t, pt) => self.open_track(t),
             Hit::Header(t) => {
-                self.arrange.selected_track = Some(t);
+                // a track header selects the track, not its clips (as in Live)
+                self.arrange.selection.clear();
+                self.arrange.time_sel = None;
+                self.arrange.selected_section = None;
+                self.focus_track(t);
+                self.track_focus = true;
                 let row = layout.rows.iter().find(|r| r.track == t);
                 let is_group = self.history.doc().tracks[&t].kind == TrackKind::Group;
                 // clicking a group's chevron area folds it
@@ -2162,8 +2321,9 @@ impl App {
                 let anchor = self.snap_tick(at);
                 let tracks = layout.tracks_between(self.history.doc(), pt.y, pt.y);
                 if let Some(r) = layout.row_at(pt.y).filter(|r| r.kind == RowKind::Track) {
-                    self.arrange.selected_track = Some(r.track);
+                    self.focus_track(r.track);
                 }
+                self.track_focus = false;
                 if !add {
                     self.arrange.selection.clear();
                 }
@@ -2186,6 +2346,27 @@ impl App {
             return;
         }
         self.commit_rename();
+        // a mixer strip or an outliner row: the track's menu
+        let on_track = match self.shell.and_then(|sl| sl.slot_at(pt)) {
+            Some(Slot::Panel) if self.panel == PanelView::Mixer => match self.mixer.as_ref().map(|m| m.hit(pt)) {
+                Some(MixHit::Strip(t)) => Some(t),
+                _ => None,
+            },
+            Some(Slot::Left) if self.dock.side_shows(Side::Left) == EditorType::Outliner => {
+                match self.outline_layout.as_ref().map(|l| l.hit(pt)) {
+                    Some(sat_ui::outliner::OutlineHit::Row(t)) => Some(t),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(t) = on_track {
+            self.select_track(t);
+            let (w, h) = self.window_size();
+            let rows = header_menu(self.history.doc(), t);
+            self.context = Some((ContextMenu::new(rows, pt, Rect::new(0.0, 0.0, w, h)), Target::Header(t)));
+            return;
+        }
         if self.view != MainView::Arrange || !self.shell.is_some_and(|sl| sl.arrange.contains(pt)) {
             return;
         }
@@ -2237,8 +2418,9 @@ impl App {
                         Some(TimeSel { start: anchor, end: anchor, tracks: layout.tracks_between(&doc, pt.y, pt.y) });
                 }
                 if is_track {
-                    self.arrange.selected_track = Some(t);
+                    self.focus_track(t);
                 }
+                self.track_focus = false;
                 let time =
                     |label, hint, act| if in_range { ctx::item(label, hint, act) } else { ctx::off(label, hint) };
                 let rows = vec![
@@ -2260,30 +2442,11 @@ impl App {
                 (rows, Target::Lane(is_track.then_some(t), at))
             }
             Hit::Header(t) | Hit::AutoToggle(t) | Hit::Source(t, _) => {
-                self.arrange.selected_track = Some(t);
-                let kind = doc.tracks[&t].kind;
-                let master = kind == TrackKind::Master;
-                let can =
-                    |b: bool, label, hint, act| if b { ctx::item(label, hint, act) } else { ctx::off(label, hint) };
-                let rows = vec![
-                    can(!master, "rename", "", Act::RenameTrack),
-                    can(!master, "colour", "", Act::ColorTrack),
-                    can(!master, "duplicate track", "", Act::DuplicateTrack),
-                    can(!master, "delete track", "", Act::DeleteTrack),
-                    ctx::Row::Line,
-                    ctx::item("add track below", "ctrl t", Act::AddTrack),
-                    ctx::item("add group", "", Act::AddGroup),
-                    ctx::item("add return", "", Act::AddReturn),
-                    ctx::Row::Line,
-                    can(sat_ui::tracks::move_by(&doc, t, false).is_some(), "move up", "", Act::MoveUp),
-                    can(sat_ui::tracks::move_by(&doc, t, true).is_some(), "move down", "", Act::MoveDown),
-                    ctx::Row::Line,
-                    can(matches!(kind, TrackKind::Track | TrackKind::Group), "show automation", "", Act::Automation),
-                    can(matches!(kind, TrackKind::Track | TrackKind::Group), "automate a parameter…", "", Act::AddLane),
-                    can(kind == TrackKind::Track, "freeze / unfreeze", "ctrl f", Act::Freeze),
-                    ctx::item("open its grids", "double-click", Act::OpenTrack),
-                ];
-                (rows, Target::Header(t))
+                self.arrange.selection.clear();
+                self.arrange.time_sel = None;
+                self.focus_track(t);
+                self.track_focus = true;
+                (header_menu(&doc, t), Target::Header(t))
             }
             Hit::Section { id, .. } => {
                 self.arrange.selected_section = Some(id);
@@ -2329,7 +2492,7 @@ impl App {
                     doc.lanes.get(&lane).map(|l| l.points.iter().copied().collect()).unwrap_or_default();
                 let track = layout.autos.iter().find(|a| a.lane == Some(lane)).map(|a| a.track);
                 if let Some(t) = track {
-                    self.arrange.selected_track = Some(t);
+                    self.focus_track(t);
                 }
                 let mut rows = Vec::new();
                 let target = match automation::segment_at(&pts, tick) {
@@ -2492,6 +2655,19 @@ impl App {
                     self.edit("section colour", vec![Op::SetSections { sections }]);
                 }
             }
+            Act::NewProject => self.new_project(),
+            Act::OpenProject => self.open(),
+            Act::SaveProject => self.save(false),
+            Act::SaveAs => self.save(true),
+            Act::ExportSong => self.export(export::Span::Song),
+            Act::ExportLoop => self.export(export::Span::Loop),
+            Act::Pick(n) if matches!(target, Target::File(_)) => {
+                if let Target::File(list) = target
+                    && let Some(p) = list.get(n as usize)
+                {
+                    self.open_path(p);
+                }
+            }
             Act::Pick(n) => {
                 if let Target::Lanes(t, picks) = target {
                     match picks.get(n as usize).cloned() {
@@ -2573,18 +2749,11 @@ impl App {
             Act::DuplicateTrack => {
                 if let Some((id, ops)) = sat_ui::tracks::duplicate_track(&doc, t) {
                     self.edit("duplicate track", ops);
-                    self.arrange.selected_track = Some(id);
+                    self.focus_track(id);
+                    self.track_focus = true;
                 }
             }
-            Act::DeleteTrack => {
-                self.edit("delete track", vec![Op::RemoveTrack { id: t }]);
-                let d = self.history.doc();
-                self.arrange.selection.retain(|p| d.placements.contains_key(p));
-                if self.arrange.selected_clip.is_some_and(|c| !d.clips.contains_key(&c)) {
-                    self.arrange.selected_clip = None;
-                }
-                self.arrange.selected_track = None;
-            }
+            Act::DeleteTrack => self.delete_track(t),
             Act::AddTrack => self.add_track_after(TrackKind::Track, Some(t)),
             Act::AddGroup => self.add_track_after(TrackKind::Group, Some(t)),
             Act::AddReturn => self.add_track(TrackKind::Return),
@@ -4099,7 +4268,7 @@ impl App {
             return;
         };
         self.show_grid(g);
-        self.arrange.selected_track = Some(t);
+        self.focus_track(t);
     }
 
     /// Shows grid `g`, remembering the view to go back to.
@@ -4127,7 +4296,8 @@ impl App {
 
     /// Selects `t`; a grid on screen follows to `t`'s grid of the same kind.
     fn select_track(&mut self, t: TrackId) {
-        self.arrange.selected_track = Some(t);
+        self.focus_track(t);
+        self.track_focus = true;
         if let Some(kind) = self.grid_kind() {
             self.open_grid(Some(t), kind);
         }
@@ -4166,6 +4336,43 @@ impl App {
             _ => GridKind::Fx,
         };
         self.open_grid(Some(t), kind);
+    }
+
+    /// Deletes track `t` (and what is in it, a group's tracks too) as one
+    /// undoable step, then selects the track that took its place, like Live.
+    fn delete_track(&mut self, t: TrackId) {
+        let doc = self.history.doc();
+        if doc.tracks.get(&t).is_none_or(|x| x.kind == TrackKind::Master) {
+            return;
+        }
+        let order: Vec<TrackId> =
+            doc.tracks_in_order().into_iter().filter(|x| doc.tracks[x].kind != TrackKind::Master).collect();
+        let at = order.iter().position(|x| *x == t).unwrap_or(0);
+        // a grid of the deleted track moves to the next track's grid of that kind
+        let grid_kind = match self.view {
+            MainView::Grid(g) => {
+                doc.grids.get(&g).filter(|g| g.track == t || doc.is_within(g.track, t)).map(|g| g.kind)
+            }
+            _ => None,
+        };
+        let name = doc.tracks[&t].name.clone();
+        self.edit(&format!("delete track {name}"), vec![Op::RemoveTrack { id: t }]);
+        self.fix_selection();
+        let doc = self.history.doc();
+        let left: Vec<TrackId> = order.into_iter().filter(|x| doc.tracks.contains_key(x)).collect();
+        let next = left.get(at).or(left.get(at.wrapping_sub(1))).or(left.last()).copied();
+        self.arrange.selected_track = None;
+        match next {
+            Some(n) => {
+                self.focus_track(n);
+                self.track_focus = true;
+            }
+            None => self.set_clip(None),
+        }
+        if let (Some(k), Some(n)) = (grid_kind, next) {
+            let has = grid::grid_kinds(self.history.doc(), n).iter().any(|(gk, _)| *gk == k);
+            self.open_grid(Some(n), if has { k } else { GridKind::Fx });
+        }
     }
 
     /// Plays `note` on `track`'s instrument, as a key would.
@@ -4579,6 +4786,10 @@ impl App {
             Action::Undo | Action::Redo => self.undo(a == Action::Redo),
             Action::Save => self.save(false),
             Action::Freeze(t) => self.toggle_freeze(t),
+            Action::DeleteTrack(t) => self.delete_track(t),
+            Action::NewProject => self.new_project(),
+            Action::Open => self.open(),
+            Action::SaveAs => self.save(true),
         }
         self.update_title();
     }
@@ -4810,7 +5021,8 @@ impl App {
         }
         ops.extend(sat_modules::fx::chain(fx, &[]));
         self.edit("add track", ops);
-        self.arrange.selected_track = Some(id);
+        self.focus_track(id);
+        self.track_focus = true;
         self.update_title();
     }
 
@@ -4904,6 +5116,7 @@ impl App {
         if did.is_some() {
             self.roll.selected.clear();
             self.playback.recompile(self.history.doc());
+            self.fix_selection();
         }
     }
 
@@ -4972,6 +5185,19 @@ impl App {
             && let Some(c) = self.bank.selected.take()
         {
             self.edit("delete clip", vec![Op::RemoveClip { id: c }]);
+            return self.update_title();
+        }
+        // Delete on a selected track (its header, mixer strip or outliner
+        // row was the last thing clicked) deletes the track; ctrl z brings it back
+        if self.track_focus
+            && !ctrl
+            && matches!(key, Key::Named(NamedKey::Delete | NamedKey::Backspace))
+            && self.arrange.renaming.is_none()
+            && self.arrange.selection.is_empty()
+            && self.arrange.time_sel.is_none()
+            && let Some(t) = self.arrange.selected_track
+        {
+            self.delete_track(t);
             return self.update_title();
         }
         if self.rename_key(key) || self.section_key(key) || self.time_key(key) || self.arrange_key(key) {
@@ -5312,6 +5538,31 @@ impl ApplicationHandler for App {
 
 /// The sounds of a project bundle; ones that cannot be read are reported
 /// and their samplers stay silent.
+/// The menu for a track (its header, mixer strip or outliner row).
+fn header_menu(doc: &Document, t: TrackId) -> Vec<ctx::Row> {
+    let kind = doc.tracks[&t].kind;
+    let master = kind == TrackKind::Master;
+    let can = |b: bool, label, hint, act| if b { ctx::item(label, hint, act) } else { ctx::off(label, hint) };
+    vec![
+        can(!master, "rename", "", Act::RenameTrack),
+        can(!master, "colour", "", Act::ColorTrack),
+        can(!master, "duplicate track", "", Act::DuplicateTrack),
+        can(!master, "delete track", "del", Act::DeleteTrack),
+        ctx::Row::Line,
+        ctx::item("add track below", "ctrl t", Act::AddTrack),
+        ctx::item("add group", "", Act::AddGroup),
+        ctx::item("add return", "", Act::AddReturn),
+        ctx::Row::Line,
+        can(sat_ui::tracks::move_by(doc, t, false).is_some(), "move up", "", Act::MoveUp),
+        can(sat_ui::tracks::move_by(doc, t, true).is_some(), "move down", "", Act::MoveDown),
+        ctx::Row::Line,
+        can(matches!(kind, TrackKind::Track | TrackKind::Group), "show automation", "", Act::Automation),
+        can(matches!(kind, TrackKind::Track | TrackKind::Group), "automate a parameter…", "", Act::AddLane),
+        can(kind == TrackKind::Track, "freeze / unfreeze", "ctrl f", Act::Freeze),
+        ctx::item("open its grids", "double-click", Act::OpenTrack),
+    ]
+}
+
 fn load_sounds(bundle: &Path, doc: &Document) -> sat_disk::Pool {
     let mut pool = sat_disk::Pool::new();
     for (name, e) in pool.load(bundle, doc) {
@@ -5478,6 +5729,9 @@ fn main() {
         auto_drag: None,
         panel_focus: false,
         bank_focus: false,
+        last_clip: HashMap::new(),
+        track_focus: false,
+        recent: recent::load(),
         cursor_icon: winit::window::CursorIcon::Default,
         note_len: prefs.note_len,
         stop_returns: prefs.stop_returns,
