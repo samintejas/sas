@@ -5,7 +5,7 @@
 
 use sat_doc::sat_time::Ticks;
 use sat_ui::arrange::{ArrangeState, TransportView};
-use sat_ui::demo::{bars, demo};
+use sat_ui::fixture::{bars, fixture};
 use sat_ui::gfx::Gpu;
 use sat_ui::mixer::Levels;
 use sat_ui::paint::{Fonts, color};
@@ -41,7 +41,7 @@ fn gpu() -> Option<Gpu> {
 #[test]
 fn renders_the_arrange_view() {
     let Some(mut gpu) = gpu() else { return };
-    let d = demo();
+    let d = fixture();
     let theme = sat_theme::Theme::dark();
     let state = ArrangeState { selected_clip: Some(d.selected), ..Default::default() };
     let playhead = bars(6) + Ticks::QUARTER;
@@ -113,13 +113,13 @@ fn renders_the_arrange_view() {
 #[test]
 fn renders_the_mixer() {
     let Some(mut gpu) = gpu() else { return };
-    let mut d = demo();
+    let mut d = fixture();
     let drums = d.doc.tracks.values().find(|t| t.name == "drums").unwrap().id;
     sat_doc::apply(&mut d.doc, sat_doc::Op::SetTrackFlag { id: drums, flag: sat_doc::TrackFlag::Mute, on: true })
         .unwrap();
     let theme = sat_theme::Theme::dark();
     let state = ArrangeState::default();
-    let levels = sat_ui::demo::levels(&d.doc);
+    let levels = sat_ui::fixture::levels(&d.doc);
     let frame = Frame {
         context: None,
         doc: &d.doc,

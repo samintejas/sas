@@ -3,11 +3,11 @@
 use sat_doc::sat_time::Ticks;
 use sat_doc::*;
 use sat_ui::arrange::{ArrangeLayout, ArrangeState, Hit, RowKind};
-use sat_ui::demo::{bars, demo};
+use sat_ui::fixture::{bars, fixture};
 use vello::kurbo::{Point, Rect};
 
-fn layout() -> (sat_ui::demo::Demo, ArrangeLayout) {
-    let d = demo();
+fn layout() -> (sat_ui::fixture::Demo, ArrangeLayout) {
+    let d = fixture();
     let l = ArrangeLayout::new(&d.doc, &ArrangeState::default(), Rect::new(0.0, 0.0, 1400.0, 700.0));
     (d, l)
 }
@@ -57,7 +57,7 @@ fn clicks_find_clips_headers_and_the_ruler() {
 
 #[test]
 fn collapsing_a_group_hides_its_children_and_their_clips() {
-    let d = demo();
+    let d = fixture();
     let group = d.doc.root[0];
     let mut st = ArrangeState::default();
     st.collapsed.insert(group);
@@ -69,7 +69,7 @@ fn collapsing_a_group_hides_its_children_and_their_clips() {
 
 #[test]
 fn zoom_and_scroll() {
-    let d = demo();
+    let d = fixture();
     let st = ArrangeState { origin: bars(4), px_per_bar: 200.0, ..Default::default() };
     let l = ArrangeLayout::new(&d.doc, &st, Rect::new(0.0, 0.0, 1400.0, 700.0));
     assert_eq!(l.x_of(bars(4)), l.timeline.x0);
@@ -80,7 +80,7 @@ fn zoom_and_scroll() {
 
 #[test]
 fn position_display() {
-    let d = demo();
+    let d = fixture();
     assert_eq!(sat_ui::shell::format_pos(&d.doc, Ticks::ZERO), "001.01.01");
     assert_eq!(sat_ui::shell::format_pos(&d.doc, bars(6) + Ticks::QUARTER + Ticks::sixteenths(1)), "007.02.02");
     let _ = TrackKind::Track;
@@ -107,7 +107,7 @@ fn headers_name_the_track_and_switch_its_source() {
 
 #[test]
 fn track_height_zoom_scales_rows_and_goes_compact() {
-    let d = demo();
+    let d = fixture();
     let tall = ArrangeState { track_h: 120.0, ..Default::default() };
     let l = ArrangeLayout::new(&d.doc, &tall, Rect::new(0.0, 0.0, 1400.0, 700.0));
     let row = l.rows.iter().find(|r| r.kind == RowKind::Track).unwrap();
@@ -127,7 +127,7 @@ fn track_height_zoom_scales_rows_and_goes_compact() {
 #[test]
 fn the_launcher_sits_between_headers_and_timeline_and_hits_slots() {
     use sat_ui::session::SessionHit;
-    let d = demo();
+    let d = fixture();
     let st = ArrangeState { launcher: true, ..Default::default() };
     let l = ArrangeLayout::new(&d.doc, &st, Rect::new(0.0, 0.0, 1400.0, 700.0));
     let lr = l.launcher.unwrap();
@@ -154,7 +154,7 @@ fn the_launcher_sits_between_headers_and_timeline_and_hits_slots() {
 
 mod mixer {
     use sat_doc::*;
-    use sat_ui::demo::demo;
+    use sat_ui::fixture::fixture;
     use sat_ui::mixer::{Knob, MixHit, MixerLayout, StripKind, returns};
     use vello::kurbo::{Point, Rect};
 
@@ -164,7 +164,7 @@ mod mixer {
 
     #[test]
     fn strips_follow_the_tree_with_returns_then_master_on_the_right() {
-        let d = demo();
+        let d = fixture();
         let l = MixerLayout::new(&d.doc, body(), 0.0);
         let kinds: Vec<StripKind> = l.strips.iter().map(|s| s.kind).collect();
         use StripKind::*;
@@ -187,7 +187,7 @@ mod mixer {
 
     #[test]
     fn tracks_arm_and_monitor_in_the_mixer() {
-        let d = demo();
+        let d = fixture();
         let l = MixerLayout::new(&d.doc, body(), 0.0);
         let vox = d.doc.tracks.values().find(|t| t.name == "vox").unwrap().id;
         let s = l.strip(vox).unwrap();
@@ -200,7 +200,7 @@ mod mixer {
 
     #[test]
     fn controls_hit_where_drawn() {
-        let d = demo();
+        let d = fixture();
         let l = MixerLayout::new(&d.doc, body(), 0.0);
         let s = &l.strips[1];
         let t = s.track;
@@ -217,7 +217,7 @@ mod mixer {
 
     #[test]
     fn scrolling_slides_strips_under_a_fixed_master() {
-        let mut d = demo();
+        let mut d = fixture();
         // enough tracks to overflow
         for i in 0..12 {
             let (_, op) = Op::add_track(format!("t{i}"), None, 0);
@@ -240,7 +240,7 @@ mod mixer {
 
 mod roll {
     use sat_doc::sat_time::Ticks;
-    use sat_ui::demo::demo;
+    use sat_ui::fixture::fixture;
     use sat_ui::piano_roll::{RollHit, RollLane, RollView, SNAPS, Tool, clip_notes, geometry, next_snap, snap_label};
     use vello::kurbo::{Point, Rect};
 
@@ -250,7 +250,7 @@ mod roll {
 
     #[test]
     fn notes_grid_velocity_and_buttons_hit_where_drawn() {
-        let d = demo();
+        let d = fixture();
         let g = geometry(&d.doc, Some(d.selected), panel(), &RollView::default()).unwrap();
         let (module, notes) = clip_notes(&d.doc, d.selected);
         assert_eq!(g.module, module);
@@ -276,7 +276,7 @@ mod roll {
 
     #[test]
     fn a_fixed_bottom_pitch_holds_the_rows_still() {
-        let d = demo();
+        let d = fixture();
         let view = RollView { lo: Some(30), ..Default::default() };
         let g = geometry(&d.doc, Some(d.selected), panel(), &view).unwrap();
         assert_eq!(g.layout.lo, 30);
@@ -287,7 +287,7 @@ mod roll {
 
     #[test]
     fn zooming_time_holds_the_tick_under_the_pointer() {
-        let d = demo();
+        let d = fixture();
         let g = geometry(&d.doc, Some(d.selected), panel(), &RollView::default()).unwrap();
         let l = &g.layout;
         assert!(l.fits());
@@ -303,7 +303,7 @@ mod roll {
 
     #[test]
     fn row_height_zoom_and_folding_to_the_key() {
-        let mut d = demo();
+        let mut d = fixture();
         let short = RollView { row_h: 8.0, lo: Some(40), ..Default::default() };
         let tall = RollView { row_h: 24.0, lo: Some(40), ..Default::default() };
         let a = geometry(&d.doc, Some(d.selected), panel(), &short).unwrap();
@@ -325,7 +325,7 @@ mod roll {
 
     #[test]
     fn the_key_chooser_hits_roots_and_scales() {
-        let d = demo();
+        let d = fixture();
         let open = RollView { key_menu: true, ..Default::default() };
         let g = geometry(&d.doc, Some(d.selected), panel(), &open).unwrap();
         let (_, notes) = clip_notes(&d.doc, d.selected);
@@ -341,7 +341,7 @@ mod roll {
 
     #[test]
     fn the_lane_under_the_notes_edits_velocity_or_a_clip_envelope() {
-        let d = demo();
+        let d = fixture();
         let c = d.doc.clips.values().find(|c| c.name == "bass c").unwrap();
         let (_, notes) = clip_notes(&d.doc, c.id);
         let g = geometry(&d.doc, Some(c.id), panel(), &RollView::default()).unwrap();
@@ -385,7 +385,7 @@ mod steps {
     use sat_doc::sat_time::Ticks;
     use sat_doc::*;
     use sat_modules::{Editor, drum};
-    use sat_ui::demo::demo;
+    use sat_ui::fixture::fixture;
     use sat_ui::steps::{PAGE, StepHit, StepView, geometry, source};
     use vello::kurbo::Rect;
 
@@ -399,14 +399,14 @@ mod steps {
 
     #[test]
     fn piano_roll_clips_get_no_step_editor() {
-        let d = demo();
+        let d = fixture();
         assert_eq!(source(&d.doc, d.selected).unwrap().1, Editor::PianoRoll);
         assert!(geometry(&d.doc, Some(d.selected), panel(), &StepView::default()).is_none());
     }
 
     #[test]
     fn drum_cells_pages_and_rows_hit_where_laid_out() {
-        let d = demo();
+        let d = fixture();
         let groove = clip(&d.doc, "groove");
         let g = geometry(&d.doc, Some(groove), panel(), &StepView::default()).unwrap();
         assert_eq!(g.editor, Editor::Drums);
@@ -435,7 +435,7 @@ mod steps {
 
     #[test]
     fn euclid_knobs_buttons_and_trigs_hit_where_laid_out() {
-        let d = demo();
+        let d = fixture();
         let eu = clip(&d.doc, "euclid");
         let g = geometry(&d.doc, Some(eu), panel(), &StepView::default()).unwrap();
         assert_eq!(g.editor, Editor::Euclid);
@@ -456,7 +456,7 @@ mod steps {
 }
 
 mod grid {
-    use sat_ui::demo::demo;
+    use sat_ui::fixture::fixture;
     use sat_ui::grid::{GridHit, GridView, free_pos, layout, to_pos, to_screen};
     use vello::kurbo::{Point, Rect, Vec2};
 
@@ -466,7 +466,7 @@ mod grid {
 
     #[test]
     fn cards_ports_inlets_and_wires_line_up() {
-        let d = demo();
+        let d = fixture();
         let track = d.doc.clips[&d.selected].track;
         let grid = d.doc.tracks[&track].source_grid.unwrap();
         let l = layout(&d.doc, grid, area(), &GridView::default()).unwrap();
@@ -501,7 +501,7 @@ mod grid {
 
     #[test]
     fn panning_moves_cards_and_positions_round_trip() {
-        let d = demo();
+        let d = fixture();
         let track = d.doc.clips[&d.selected].track;
         let grid = d.doc.tracks[&track].source_grid.unwrap();
         let v = GridView { scroll: Vec2::new(30.0, 10.0), ..Default::default() };
@@ -520,7 +520,7 @@ mod grid {
     #[test]
     fn fx_grids_show_the_chain_with_bypass_switches() {
         use sat_modules::fx;
-        let mut d = demo();
+        let mut d = fixture();
         let grid = d.doc.tracks[&d.doc.master].fx_grids[0];
         let l = layout(&d.doc, grid, area(), &GridView::default()).unwrap();
         assert_eq!(l.kind, sat_doc::GridKind::Fx);
@@ -546,7 +546,7 @@ mod grid {
     #[test]
     fn instrument_grids_wire_ports_to_ports() {
         use sat_modules::instrument as ins;
-        let d = demo();
+        let d = fixture();
         let track = d.doc.clips[&d.selected].track;
         let grid = d.doc.tracks[&track].instrument_grid.unwrap();
         let l = layout(&d.doc, grid, area(), &GridView::default()).unwrap();
@@ -589,13 +589,13 @@ mod grid {
 }
 
 mod macros {
-    use sat_ui::demo::demo;
+    use sat_ui::fixture::fixture;
     use sat_ui::macros::{MacroHit, Section, grids_for, layout};
     use vello::kurbo::Rect;
 
     #[test]
     fn the_page_shows_a_tracks_grids_and_its_fader() {
-        let d = demo();
+        let d = fixture();
         let track = d.doc.clips[&d.selected].track;
         let tr = &d.doc.tracks[&track];
         let side = Rect::new(1120.0, 44.0, 1436.0, 896.0);
@@ -664,7 +664,7 @@ fn audio_clips_show_take_lanes_and_fade_handles() {
 mod chords {
     use sat_modules::chords::Step;
     use sat_ui::chords::{ChordHit, ChordView, fit_height, geometry};
-    use sat_ui::demo::demo;
+    use sat_ui::fixture::fixture;
     use vello::kurbo::Rect;
 
     fn panel() -> Rect {
@@ -673,7 +673,7 @@ mod chords {
 
     #[test]
     fn pads_lane_and_tools_hit_where_laid_out() {
-        let d = demo();
+        let d = fixture();
         let clip = d.doc.clips.values().find(|c| c.name == "chords").unwrap().id;
         assert_eq!(sat_ui::steps::fit_height(&d.doc, clip), Some(fit_height()));
         let g = geometry(&d.doc, Some(clip), panel(), &ChordView::default()).unwrap();

@@ -301,7 +301,7 @@ mod tests {
 
     #[test]
     fn every_clip_has_a_card_and_hits_find_them() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         let l = BankLayout::new(&doc, &BankView::default(), Rect::new(0.0, 0.0, 264.0, 4000.0));
         assert_eq!(l.cols, 2, "two cards a line in a default sidebar");
         let cards: usize = l.rows.iter().map(|r| r.cards.len()).sum();
@@ -320,7 +320,7 @@ mod tests {
 
     #[test]
     fn uses_count_placements_and_slots() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         let c = doc.placements.values().next().unwrap().clip;
         assert!(uses(&doc, c).placements >= 1);
         assert_eq!(uses_label(Uses::default()), "unused");

@@ -1,5 +1,5 @@
-//! Instrument nodes: a voice patch that every voice runs, a drum rack, or
-//! a sampler.
+//! Instrument nodes: a voice patch that every voice runs, a drum rack, an
+//! 808 bass, or a sampler.
 //!
 //! A [`Patch`] is a list of modules in dependency order. Each module reads
 //! its inputs from, and writes its outputs to, a small per-voice register
@@ -12,6 +12,7 @@
 //! envelopes 0–1, lfos and random -1–1 (scaled by depth). A signal is "high"
 //! (for gates, triggers and logic) while it is above 0.
 
+use sat_dsp::bass808::{self, Bass808};
 use sat_dsp::drums::{self, Kit, Pad};
 use sat_dsp::{Adsr, AdsrParams, Mode, Noise, Osc, Shape, Svf, db_gain, midi_hz, pan_gains, scale};
 
@@ -209,6 +210,12 @@ enum Engine {
         lr: Box<[(f32, f32); MAX_VOICES]>,
     },
     Sampler(Sampler),
+    Bass {
+        voice: Bass808,
+        params: [f32; MAX_PARAMS],
+        /// Gain from the playing note's gain expression and pan.
+        lr: (f32, f32),
+    },
 }
 
 /// An instrument node: plays note events through a patch, the drum rack or the sampler.
@@ -282,6 +289,12 @@ impl Instrument {
         Instrument::with(events, Engine::Sampler(Sampler::new(sample, params)))
     }
 
+    /// The 808 bass. Parameters: level (dB), tune (semitones), decay (s),
+    /// glide (s), punch (semitones), drive (0–1), tone (Hz).
+    pub fn bass_808(events: Vec<NoteEvent>, params: [f32; MAX_PARAMS]) -> Instrument {
+        Instrument::with(events, Engine::Bass { voice: Bass808::default(), params, lr: (1.0, 1.0) })
+    }
+
     /// This drum rack playing `pads` (by note; notes past the end play
     /// nothing). Other instruments are unchanged.
     pub fn with_pads(mut self, map: &[Pad]) -> Instrument {
@@ -353,6 +366,13 @@ impl Instrument {
                 }
                 _ => false,
             },
+            Engine::Bass { params, .. } => match (slot, index as usize) {
+                (0, i) if i < 7 => {
+                    params[i] = v;
+                    true
+                }
+                _ => false,
+            },
         }
     }
 
@@ -378,6 +398,10 @@ impl Instrument {
             }
             (Engine::Sampler(s), Engine::Sampler(o)) if s.same_sound(o) => {
                 *s.voices = *o.voices;
+            }
+            (Engine::Bass { voice, lr, .. }, Engine::Bass { voice: v2, lr: l2, .. }) => {
+                *voice = *v2;
+                *lr = *l2;
             }
             _ => {}
         }
@@ -405,6 +429,7 @@ impl Instrument {
                 }
             }
             Engine::Sampler(s) => s.release_live(pitch),
+            Engine::Bass { voice, .. } => voice.release(),
             Engine::Drums { .. } => {}
         }
     }
@@ -419,6 +444,7 @@ fn release(engine: &mut Engine) {
             }
         }
         Engine::Sampler(s) => s.release_all(),
+        Engine::Bass { voice, .. } => voice.release(),
         Engine::Drums { .. } => {}
     }
 }
@@ -479,6 +505,11 @@ fn start(engine: &mut Engine, clock: &mut u64, e: &NoteEvent, sr: f32) {
             ages[slot] = clock;
         }
         Engine::Sampler(s) => s.start(e.pitch, rolled, e.len, clock, sr),
+        Engine::Bass { voice, lr, .. } => {
+            let (gl, gr) = sat_dsp::pan_gains(rolled.pan);
+            *lr = (gl * rolled.gain, gr * rolled.gain);
+            voice.note(e.pitch as f32, rolled.velocity, e.len);
+        }
     }
 }
 
@@ -517,6 +548,18 @@ impl Instrument {
                     (sl * *level, sr_ * *level)
                 }
                 Engine::Sampler(s) => s.next(sr),
+                Engine::Bass { voice, params, lr } => {
+                    let p = bass808::Params {
+                        tune: params[1],
+                        decay: params[2],
+                        glide: params[3],
+                        punch: params[4],
+                        drive: params[5],
+                        tone: params[6],
+                    };
+                    let y = voice.next(&p, sr) * db_gain(params[0]);
+                    (y * lr.0, y * lr.1)
+                }
             };
             out.l[off + k] += l;
             out.r[off + k] += r;

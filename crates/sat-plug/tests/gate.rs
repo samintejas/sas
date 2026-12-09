@@ -34,8 +34,8 @@ impl Plugins for Hosts {
 }
 
 /// The demo with the crash-test plugin (at 0 dB) on the keys track.
-fn demo_with_plugin() -> (sat_ui::demo::Demo, ModuleId) {
-    let mut d = sat_ui::demo::demo();
+fn demo_with_plugin() -> (sat_ui::fixture::Demo, ModuleId) {
+    let mut d = sat_ui::fixture::fixture();
     let keys = d.doc.tracks.values().find(|t| t.name == "keys").unwrap();
     let grid = *keys.fx_grids.front().unwrap();
     let (m, mut ops) = sat_modules::fx::insert(&d.doc, grid, sat_modules::fx::PLUGIN);

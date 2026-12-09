@@ -22,6 +22,10 @@ pub const COMP: &str = "comp";
 pub const DELAY: &str = "delay";
 /// Reverb.
 pub const REVERB: &str = "reverb";
+/// Lush hall reverb (feedback delay network).
+pub const HALL: &str = "hall";
+/// Ping-pong delay with a resonant filter on the echoes.
+pub const FILTER_DELAY: &str = "filter_delay";
 /// Saturation.
 pub const DRIVE: &str = "drive";
 /// Peak limiter.
@@ -59,7 +63,7 @@ pub const BYPASS: &str = "bypass";
 pub const BYPASS_INDEX: u8 = 7;
 
 /// Fx modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 20] = [
+pub const MODULES: [(&str, &str); 22] = [
     (FX_IN, "in"),
     (EQ, "eq"),
     (COMP, "comp"),
@@ -73,7 +77,9 @@ pub const MODULES: [(&str, &str); 20] = [
     (TREMOLO, "tremolo"),
     (RING_MOD, "ring mod"),
     (DELAY, "delay"),
+    (FILTER_DELAY, "filter delay"),
     (REVERB, "reverb"),
+    (HALL, "hall"),
     (UTILITY, "utility"),
     (LIMITER, "limiter"),
     (SPLIT, "split"),
@@ -102,8 +108,8 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
     match kind {
         FX_IN => &IN_PORTS,
         FX_OUT => &OUT_PORTS,
-        EQ | DELAY | REVERB | DRIVE | LIMITER | FX_FILTER | CHORUS | FLANGER | PHASER | TREMOLO | CRUSH | UTILITY
-        | PLUGIN => &THROUGH,
+        EQ | DELAY | REVERB | HALL | FILTER_DELAY | DRIVE | LIMITER | FX_FILTER | CHORUS | FLANGER | PHASER
+        | TREMOLO | CRUSH | UTILITY | PLUGIN => &THROUGH,
         COMP | GATE => &COMP_PORTS,
         RING_MOD => &RING_PORTS,
         SPLIT => &SPLIT_PORTS,
@@ -141,6 +147,24 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("decay", "decay", 0.2, 10.0, 2.4, Unit::Seconds),
         p("pre", "pre", 0.001, 0.25, 0.02, Unit::Seconds),
         p("lowcut", "lowcut", 20.0, 1000.0, 300.0, Unit::Hz),
+        p("mix", "mix", 0.0, 1.0, 0.3, Unit::Percent),
+    ];
+    const HALL_P: [ParamSpec; 7] = [
+        p("size", "size", 0.0, 1.0, 0.7, Unit::Percent),
+        p("decay", "decay", 0.3, 20.0, 3.5, Unit::Seconds),
+        p("pre", "pre", 0.0, 0.25, 0.025, Unit::Seconds),
+        p("damp", "damp", 500.0, 20_000.0, 6500.0, Unit::Hz),
+        p("mod", "mod", 0.0, 1.0, 0.5, Unit::Percent),
+        p("width", "width", 0.0, 1.0, 1.0, Unit::Percent),
+        p("mix", "mix", 0.0, 1.0, 0.3, Unit::Percent),
+    ];
+    const FILTER_DELAY_P: [ParamSpec; 7] = [
+        p("time", "time", 0.01, 2.0, 0.375, Unit::Seconds),
+        p("feedback", "feedback", 0.0, 1.1, 0.45, Unit::Percent),
+        p("mode", "mode", 0.0, 2.0, 1.0, Unit::Choice(&["lp", "bp", "hp"])),
+        p("cutoff", "cutoff", 20.0, 20_000.0, 1500.0, Unit::Hz),
+        p("res", "res", 0.0, 0.95, 0.3, Unit::Percent),
+        p("ping", "ping-pong", 0.0, 1.0, 1.0, Unit::Percent),
         p("mix", "mix", 0.0, 1.0, 0.3, Unit::Percent),
     ];
     const DRIVE_P: [ParamSpec; 5] = [
@@ -223,6 +247,8 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         COMP => &COMP_P,
         DELAY => &DELAY_P,
         REVERB => &REVERB_P,
+        HALL => &HALL_P,
+        FILTER_DELAY => &FILTER_DELAY_P,
         DRIVE => &DRIVE_P,
         LIMITER => &LIMITER_P,
         FX_FILTER => &FILTER_P,

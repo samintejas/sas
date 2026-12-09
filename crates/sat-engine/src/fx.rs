@@ -4,7 +4,8 @@
 
 use sat_dsp::db_gain;
 use sat_dsp::fx::{
-    Chorus, Comp, Crush, Delay, Drive, Eq, Filter, Flanger, Gate, Limiter, Phaser, Reverb, RingMod, Tremolo, Utility,
+    Chorus, Comp, Crush, Delay, Drive, Eq, Filter, FilterDelay, Flanger, Gate, Hall, Limiter, Phaser, Reverb, RingMod,
+    Tremolo, Utility,
 };
 
 use crate::instrument::NONE;
@@ -32,6 +33,10 @@ pub enum FxKind {
     Delay,
     /// Reverb.
     Reverb,
+    /// Lush hall reverb.
+    Hall,
+    /// Ping-pong delay with filtered echoes.
+    FilterDelay,
     /// Saturation.
     Drive,
     /// Peak limiter.
@@ -104,6 +109,8 @@ enum State {
     Comp(Comp),
     Delay(Box<Delay>),
     Reverb(Box<Reverb>),
+    Hall(Box<Hall>),
+    FilterDelay(Box<FilterDelay>),
     Drive(Box<Drive>),
     Limiter(Box<Limiter>),
     Filter(Box<Filter>),
@@ -140,6 +147,8 @@ impl State {
             FxKind::Comp => State::Comp(Comp::default()),
             FxKind::Delay => State::Delay(Box::new(Delay::new(sr))),
             FxKind::Reverb => State::Reverb(Box::new(Reverb::new(sr))),
+            FxKind::Hall => State::Hall(Box::new(Hall::new(sr))),
+            FxKind::FilterDelay => State::FilterDelay(Box::new(FilterDelay::new(sr))),
             FxKind::Drive => State::Drive(Box::default()),
             FxKind::Limiter => State::Limiter(Box::new(Limiter::new(sr))),
             FxKind::Filter => State::Filter(Box::default()),
@@ -335,6 +344,8 @@ impl Fx {
                             }
                             State::Delay(d) => d.process(l, rr, p, sr),
                             State::Reverb(v) => v.process(l, rr, p, sr),
+                            State::Hall(v) => v.process(l, rr, p, sr),
+                            State::FilterDelay(d) => d.process(l, rr, p, sr),
                             State::Drive(d) => d.process(l, rr, p, sr),
                             State::Limiter(x) => x.process(l, rr, p, sr),
                             State::Filter(f) => f.process(l, rr, p, sr),

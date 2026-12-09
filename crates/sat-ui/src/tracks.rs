@@ -238,7 +238,7 @@ mod tests {
 
     #[test]
     fn a_duplicated_track_plays_the_same_clips_through_the_same_patch() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         let t =
             *doc.clips.values().find(|c| sat_modules::editing_source(&doc, c.id).is_some()).map(|c| &c.track).unwrap();
         let (id, ops) = duplicate_track(&doc, t).unwrap();
@@ -274,7 +274,7 @@ mod tests {
 
     #[test]
     fn every_track_of_the_demo_duplicates() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         for t in doc.tracks.keys() {
             let Some((_, ops)) = duplicate_track(&doc, *t) else {
                 assert_eq!(doc.tracks[t].kind, TrackKind::Master);
@@ -287,7 +287,7 @@ mod tests {
 
     #[test]
     fn tracks_move_among_their_siblings_but_not_past_the_returns() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         let first = doc.root[0];
         assert!(move_by(&doc, first, false).is_none());
         assert_eq!(move_by(&doc, first, true), Some(Op::MoveTrack { id: first, parent: None, index: 1 }));

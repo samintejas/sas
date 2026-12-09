@@ -554,7 +554,7 @@ mod tests {
 
     #[test]
     fn fields_read_and_write_in_ms_and_db() {
-        let d = crate::demo::demo();
+        let d = crate::fixture::fixture();
         let vox = d.doc.clips.values().find(|c| c.name == "vox").unwrap().id;
         // 124 bpm: a sixteenth is about 121 ms
         let fin = value(&d.doc, vox, AudioField::FadeIn).unwrap();
@@ -585,7 +585,7 @@ mod tests {
 
     #[test]
     fn warp_turns_on_without_moving_anything_and_pins_come_and_go() {
-        let d = crate::demo::demo();
+        let d = crate::fixture::fixture();
         let vox = d.doc.clips.values().find(|c| c.name == "vox").unwrap().id;
         let a = with_warp(&d.doc, vox).unwrap();
         let w = a.warp.clone().unwrap();
