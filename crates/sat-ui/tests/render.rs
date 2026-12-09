@@ -51,7 +51,7 @@ fn renders_the_arrange_view() {
         doc: &d.doc,
         name: "test",
         arrange: &state,
-        transport: TransportView { playhead, playing: true, recording: false },
+        transport: TransportView { playhead, playing: true, recording: false, ..Default::default() },
         dock: Default::default(),
         macro_scroll: 0.0,
         focus: Default::default(),

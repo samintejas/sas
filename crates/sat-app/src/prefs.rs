@@ -23,6 +23,16 @@ pub struct Prefs {
     pub stop_returns: bool,
     /// The audio callback's buffer in frames (`None`: the device's default).
     pub buffer: Option<u32>,
+    /// The metronome clicks while playing.
+    pub metronome: bool,
+    /// Its level in dB.
+    pub click_db: i8,
+    /// Bars of count-in when recording from a stop.
+    pub count_in: u8,
+    /// Record quantize grid (`None`: as played).
+    pub rec_quantize: Option<Ticks>,
+    /// MIDI recording adds to the clips there instead of replacing them.
+    pub overdub: bool,
     /// MIDI inputs switched on or off, by name (unlisted ones keep their default).
     pub midi_inputs: BTreeMap<String, bool>,
     /// The docked layout.
@@ -46,6 +56,11 @@ impl Prefs {
             note_len: Ticks::sixteenths(1),
             stop_returns: true,
             buffer: crate::audio::DEFAULT_BUFFER,
+            metronome: false,
+            click_db: -6,
+            count_in: 1,
+            rec_quantize: None,
+            overdub: false,
             midi_inputs: BTreeMap::new(),
             dock: Dock::default(),
         }
@@ -80,6 +95,14 @@ impl Prefs {
                         p.buffer = Some(n.clamp(16, 8192))
                     }
                 }
+                "metronome" => p.metronome = flag.unwrap_or(p.metronome),
+                "click_db" => p.click_db = v.parse::<i8>().ok().map_or(p.click_db, |d| d.clamp(-40, 6)),
+                "count_in" => p.count_in = v.parse::<u8>().ok().map_or(p.count_in, |n| n.min(8)),
+                "rec_quantize" => {
+                    p.rec_quantize =
+                        if v == "off" { None } else { v.parse().ok().filter(|t| *t > 0).map(Ticks).or(p.rec_quantize) }
+                }
+                "overdub" => p.overdub = flag.unwrap_or(p.overdub),
                 // "on name | off name | …" (names may hold anything but '|')
                 "midi_inputs" => {
                     p.midi_inputs = v
@@ -110,7 +133,8 @@ impl Prefs {
         format!(
             "# sat settings\nui_scale = {:.2}\nsnap = {}\nnote_len = {}\nstop_returns = {}\naudio_buffer = {}\n\
              left_open = {}\nleft_w = {:.0}\nleft_shows = {}\n\
-             panel_open = {}\nroll_h = {:.0}\nmidi_inputs = {}\n",
+             panel_open = {}\nroll_h = {:.0}\nmidi_inputs = {}\n\
+             metronome = {}\nclick_db = {}\ncount_in = {}\nrec_quantize = {}\noverdub = {}\n",
             self.ui_scale,
             self.snap.map_or("off".to_string(), |t| t.0.to_string()),
             self.note_len.0,
@@ -127,6 +151,11 @@ impl Prefs {
                 .map(|(n, on)| format!("{} {n}", if *on { "on" } else { "off" }))
                 .collect::<Vec<_>>()
                 .join(" | "),
+            self.metronome,
+            self.click_db,
+            self.count_in,
+            self.rec_quantize.map_or("off".to_string(), |t| t.0.to_string()),
+            self.overdub,
         )
     }
 
@@ -151,6 +180,11 @@ mod tests {
             note_len: Ticks(240),
             stop_returns: true,
             buffer: Some(1024),
+            metronome: false,
+            click_db: -6,
+            count_in: 1,
+            rec_quantize: None,
+            overdub: false,
             midi_inputs: BTreeMap::new(),
             dock: Dock::default(),
         }
@@ -166,6 +200,11 @@ mod tests {
         p.dock.left_shows = EditorType::Browser;
         p.dock.left_w = 300.0;
         p.dock.panel_open = false;
+        p.metronome = true;
+        p.click_db = -12;
+        p.count_in = 2;
+        p.rec_quantize = Some(Ticks(240));
+        p.overdub = true;
         p.midi_inputs.insert("nanoKEY2:nanoKEY2 MIDI 1".into(), true);
         p.midi_inputs.insert("Midi Through:Midi Through Port-0".into(), false);
         let back = Prefs::parse(&p.to_text(), defaults());

@@ -864,6 +864,34 @@ pub fn song_end(doc: &Document) -> Ticks {
     doc.placements.values().map(|p| p.start + p.length).max().unwrap_or(Ticks::ZERO)
 }
 
+/// Bars of metronome laid out past the song's end (the grid then carries
+/// on at the last tempo and metre).
+const CLICK_BARS_PAST_END: i64 = 32;
+
+/// Where the metronome clicks: every beat of the metre, at the tempo map's
+/// samples, from the start to a while past the song's end.
+pub fn click_grid(doc: &Document, tempo: &sat_doc::sat_time::TempoMap, sample_rate: f64) -> sat_engine::ClickGrid {
+    let Ok(meter) = doc.meter_map() else { return sat_engine::ClickGrid::default() };
+    let end_bar = meter.bar_beat(song_end(doc).max(doc.loop_range.end)).bar + CLICK_BARS_PAST_END;
+    let mut beats = Vec::new();
+    let mut cur = tempo.cursor();
+    let (mut step, mut per_bar, mut last_in_bar) = (sample_rate / 2.0, 4, 0);
+    for bar in 0..=end_bar {
+        let start = meter.bar_start(bar);
+        let sig = meter.sig_at(start);
+        per_bar = sig.num.max(1) as u32;
+        for k in 0..per_bar {
+            let t = Ticks(start.0 + k as i64 * sig.beat_len().0);
+            beats.push((cur.tick_to_sample(t, sample_rate).round() as i64, k == 0));
+            last_in_bar = k;
+        }
+        let beat = sig.beat_len().0 as f64;
+        let at = Ticks(start.0 + per_bar as i64 * sig.beat_len().0);
+        step = beat / sat_doc::sat_time::PPQ as f64 * 60.0 / tempo.bpm_at(at) * sample_rate;
+    }
+    sat_engine::ClickGrid::new(beats, step, per_bar, last_in_bar)
+}
+
 /// How long a render may run past its end while effects ring out.
 pub const MAX_TAIL_SECS: f64 = 10.0;
 /// A tail ends once the output stays below this level for [`TAIL_QUIET_SECS`].
@@ -1024,6 +1052,9 @@ fn compile_inner(
     let tempo = doc.tempo_map().map_err(CompileError::Tempo)?;
     let audible = solo_audible(doc);
     let mut b = ScheduleBuilder::new(sample_rate, max_block);
+    if tap.is_none() {
+        b.clicks(click_grid(doc, &tempo, sample_rate));
+    }
     let mut params: HashMap<ParamTarget, (NodeId, Param, Conv)> = HashMap::new();
     let mut meters: HashMap<TrackId, Arc<Meter>> = HashMap::new();
     let mut players: HashMap<TrackId, NodeId> = HashMap::new();

@@ -119,7 +119,7 @@ pub fn fields(topbar: Rect) -> (Rect, Rect) {
 pub fn transport_fields(topbar: Rect) -> (Rect, Rect) {
     let cy = topbar.center().y;
     let m = topbar.center().x;
-    (ctrl(cy, m - 170.0, m - 72.0), ctrl(cy, m + 54.0, m + 116.0))
+    (ctrl(cy, m - 170.0, m - 72.0), ctrl(cy, m + 82.0, m + 144.0))
 }
 
 /// Where the top bar's other buttons are.
@@ -130,11 +130,17 @@ pub fn top_buttons(topbar: Rect) -> [(TopButton, Rect); 6] {
     [
         (TopButton::File, ctrl(cy, topbar.x0 + 6.0, topbar.x0 + 6.0 + FILE_W)),
         (TopButton::Browser, ctrl(cy, topbar.x0 + 10.0 + FILE_W, topbar.x0 + 36.0 + FILE_W)),
-        (TopButton::Engine, ctrl(cy, metre.x1 + 4.0, metre.x1 + 30.0)),
+        (TopButton::Engine, ctrl(cy, metre.x1 + 32.0, metre.x1 + 58.0)),
         (TopButton::Undo, ctrl(cy, rx - 78.0, rx - 52.0)),
         (TopButton::Redo, ctrl(cy, rx - 52.0, rx - 26.0)),
         (TopButton::Settings, ctrl(cy, rx - 26.0, rx)),
     ]
+}
+
+/// The metronome button, right after the metre field.
+pub fn metronome_button(topbar: Rect) -> Rect {
+    let metre = fields(topbar).1;
+    ctrl(topbar.center().y, metre.x1 + 4.0, metre.x1 + 30.0)
 }
 
 /// A transport button in the top bar.
@@ -146,12 +152,14 @@ pub enum TransportButton {
     Play,
     /// Record onto the armed tracks.
     Record,
+    /// MIDI recording adds to the clips there (on) or replaces them.
+    Overdub,
     /// Loop on or off.
     Loop,
 }
 
 /// Where the top bar's transport buttons are.
-pub fn transport_buttons(topbar: Rect) -> [(TransportButton, Rect); 4] {
+pub fn transport_buttons(topbar: Rect) -> [(TransportButton, Rect); 5] {
     use TransportButton::*;
     let cy = topbar.center().y;
     let m = topbar.center().x;
@@ -159,7 +167,8 @@ pub fn transport_buttons(topbar: Rect) -> [(TransportButton, Rect); 4] {
         (Stop, ctrl(cy, m - 38.0, m - 12.0)),
         (Play, ctrl(cy, m - 66.0, m - 40.0)),
         (Record, ctrl(cy, m - 10.0, m + 16.0)),
-        (Loop, ctrl(cy, m + 24.0, m + 50.0)),
+        (Overdub, ctrl(cy, m + 18.0, m + 44.0)),
+        (Loop, ctrl(cy, m + 52.0, m + 78.0)),
     ]
 }
 
@@ -475,17 +484,23 @@ fn topbar(p: &mut Painter<'_>, th: &Theme, f: &Frame<'_>, r: Rect) {
     let (tempo, metre) = fields(r);
     field(p, th, tempo, &format!("{bpm:.2}"), "bpm", false);
     field(p, th, metre, &format!("{} / {}", sig.num, sig.den), "", false);
+    let mb = metronome_button(r);
+    bar_button(p, th, mb, Icon::Metronome, f.transport.metronome.then_some(c.accent_primary), hover(mb));
     bar_button(p, th, tops[2].1, Icon::Pulse, None, hover(tops[2].1));
     sep(p, tops[2].1.x1 + 8.0);
     // transport: position, play, stop, record, loop, loop length
     let (pos, looplen) = transport_fields(r);
-    field(p, th, pos, &format_pos(f.doc, t.playhead), "", t.playing);
+    match t.count_in {
+        Some(n) => field(p, th, pos, &format!("count in {n}"), "", true),
+        None => field(p, th, pos, &format_pos(f.doc, t.playhead), "", t.playing),
+    }
     let lp = f.doc.loop_range;
     for (b, br) in transport_buttons(r) {
         let (ic, on) = match b {
             TransportButton::Play => (Icon::Play, t.playing.then_some(c.accent_success)),
             TransportButton::Stop => (Icon::Stop, None),
             TransportButton::Record => (Icon::Record, t.recording.then_some(c.accent_danger)),
+            TransportButton::Overdub => (Icon::Plus, t.overdub.then_some(c.accent_danger)),
             TransportButton::Loop => (Icon::Loop, lp.enabled.then_some(c.accent_primary)),
         };
         if b == TransportButton::Record && on.is_none() {

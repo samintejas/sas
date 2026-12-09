@@ -27,6 +27,8 @@ pub enum Section {
     Audio,
     /// MIDI controllers.
     Midi,
+    /// Metronome, count-in and how recording lands.
+    Record,
     /// Snapping and note lengths.
     Editing,
     /// The keyboard shortcuts.
@@ -35,7 +37,8 @@ pub enum Section {
 
 impl Section {
     /// Every section, in order.
-    pub const ALL: [Section; 5] = [Section::Interface, Section::Audio, Section::Midi, Section::Editing, Section::Keys];
+    pub const ALL: [Section; 6] =
+        [Section::Interface, Section::Audio, Section::Midi, Section::Record, Section::Editing, Section::Keys];
 
     /// Its name.
     pub fn label(self) -> &'static str {
@@ -43,6 +46,7 @@ impl Section {
             Section::Interface => "interface",
             Section::Audio => "audio",
             Section::Midi => "midi",
+            Section::Record => "record",
             Section::Editing => "editing",
             Section::Keys => "keys",
         }
@@ -53,6 +57,7 @@ impl Section {
             Section::Interface => Icon::Panel,
             Section::Audio => Icon::Pulse,
             Section::Midi => Icon::Keys,
+            Section::Record => Icon::Record,
             Section::Editing => Icon::Pencil,
             Section::Keys => Icon::Lines,
         }
@@ -113,6 +118,27 @@ pub struct SettingsView {
     pub midi_error: String,
     /// The tracks MIDI input plays right now, by name.
     pub midi_targets: Vec<String>,
+    /// The metronome clicks while playing.
+    pub metronome: bool,
+    /// Its level in dB.
+    pub click_db: i8,
+    /// Bars of count-in before recording from a stop.
+    pub count_in: u8,
+    /// Record quantize grid.
+    pub rec_quantize: Option<Ticks>,
+    /// MIDI recording adds to the clips there.
+    pub overdub: bool,
+}
+
+/// Metronome levels offered, in dB.
+pub const CLICK_LEVELS: [i8; 4] = [-18, -12, -6, 0];
+
+/// Count-in lengths offered, in bars (0: none).
+pub const COUNT_INS: [u8; 4] = [0, 1, 2, 4];
+
+/// Record quantize grids offered (`None`: as played).
+pub fn rec_grids() -> [(Option<Ticks>, &'static str); 4] {
+    [(None, "off"), (Some(Ticks(PPQ / 4)), "1/16"), (Some(Ticks(PPQ / 2)), "1/8"), (Some(Ticks(PPQ)), "1/4")]
 }
 
 /// A MIDI input as the settings window shows it.
@@ -159,6 +185,16 @@ pub enum SettingsHit {
     Buffer(Option<u32>),
     /// Switch MIDI input `0` on or off.
     MidiInput(usize, bool),
+    /// The metronome on or off.
+    Metronome(bool),
+    /// The metronome level in dB.
+    ClickDb(i8),
+    /// Bars of count-in.
+    CountIn(u8),
+    /// The record quantize grid.
+    RecQuantize(Option<Ticks>),
+    /// MIDI recording overdubs (true) or replaces.
+    Overdub(bool),
     /// The close button.
     Close,
     /// Somewhere in the window, on nothing.
@@ -245,6 +281,28 @@ impl SettingsLayout {
                     }
                 }
             }
+            Section::Record => {
+                rows.push(("metronome", "c · right-click its button for these", row(0)));
+                for (b, r) in segments(x1, row(0), 52.0, &[true, false]) {
+                    controls.push((SettingsHit::Metronome(b), r));
+                }
+                rows.push(("metronome level", "", row(1)));
+                for (d, r) in segments(x1, row(1), 52.0, &CLICK_LEVELS) {
+                    controls.push((SettingsHit::ClickDb(d), r));
+                }
+                rows.push(("count-in", "when recording from a stop", row(2)));
+                for (n, r) in segments(x1, row(2), 52.0, &COUNT_INS) {
+                    controls.push((SettingsHit::CountIn(n), r));
+                }
+                rows.push(("record quantize", "snaps the notes you play", row(3)));
+                for (q, r) in segments(x1, row(3), 52.0, &rec_grids().map(|(q, _)| q)) {
+                    controls.push((SettingsHit::RecQuantize(q), r));
+                }
+                rows.push(("midi recording", "the + next to record", row(4)));
+                for (b, r) in segments(x1, row(4), 80.0, &[false, true]) {
+                    controls.push((SettingsHit::Overdub(b), r));
+                }
+            }
             Section::Editing => {
                 rows.push(("arrangement snap", "", row(0)));
                 for (s, r) in segments(x1, row(0), 58.0, &snaps().map(|(s, _)| s)) {
@@ -280,9 +338,10 @@ impl SettingsLayout {
 }
 
 /// The shortcuts the keys section lists.
-pub const KEYS: [(&str, &str); 25] = [
+pub const KEYS: [(&str, &str); 26] = [
     ("space", "play / stop (shift: pause)"),
     ("r", "record"),
+    ("c", "metronome"),
     ("l", "loop on / off"),
     ("ctrl k", "command palette"),
     ("ctrl 1 … 5", "arrange, grids"),
@@ -324,6 +383,21 @@ fn label(view: &SettingsView, h: SettingsHit) -> (String, bool) {
         }
         SettingsHit::StopReturns(b) => ((if b { "back to start" } else { "stay" }).into(), view.stop_returns == b),
         SettingsHit::Buffer(b) => (b.map_or("auto".into(), |n| n.to_string()), view.buffer == b),
+        SettingsHit::Metronome(b) => ((if b { "on" } else { "off" }).into(), view.metronome == b),
+        SettingsHit::ClickDb(d) => (format!("{d} dB"), view.click_db == d),
+        SettingsHit::CountIn(n) => {
+            let l = match n {
+                0 => "off".to_string(),
+                1 => "1 bar".to_string(),
+                n => format!("{n} bars"),
+            };
+            (l, view.count_in == n)
+        }
+        SettingsHit::RecQuantize(q) => {
+            let l = rec_grids().iter().find(|(x, _)| *x == q).map_or("", |(_, l)| *l);
+            (l.into(), view.rec_quantize == q)
+        }
+        SettingsHit::Overdub(b) => ((if b { "overdub" } else { "replace" }).into(), view.overdub == b),
         SettingsHit::MidiInput(i, on) => {
             ((if on { "on" } else { "off" }).into(), view.midi.get(i).is_some_and(|m| m.on == on))
         }
@@ -499,6 +573,11 @@ mod tests {
             ],
             midi_error: String::new(),
             midi_targets: vec!["lead".into()],
+            metronome: false,
+            click_db: -6,
+            count_in: 1,
+            rec_quantize: None,
+            overdub: false,
         }
     }
 

@@ -80,6 +80,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ],
         midi_error: String::new(),
         midi_targets: vec!["lead".into()],
+        metronome: true,
+        click_db: -6,
+        count_in: 1,
+        rec_quantize: Some(sat_doc::sat_time::Ticks(sat_doc::sat_time::PPQ / 4)),
+        overdub: false,
     });
     let dock = Dock {
         left_open: !has("noleft"),
@@ -483,7 +488,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         doc: &demo.doc,
         name: "untitled set",
         arrange: &state,
-        transport: TransportView { playhead: Ticks(6 * 3840 + 960 + 240), playing: true, recording: false },
+        transport: TransportView {
+            playhead: Ticks(6 * 3840 + 960 + 240),
+            playing: true,
+            recording: false,
+            ..Default::default()
+        },
         dock,
         macro_scroll: 0.0,
         focus: sat_ui::area::Slot::Panel,

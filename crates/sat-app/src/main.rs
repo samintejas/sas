@@ -133,6 +133,8 @@ struct Playback {
     live_sent: Option<sat_engine::LiveTargets>,
     /// Whether the MIDI light was lit when last drawn.
     midi_lit_drawn: bool,
+    /// The metronome: on, and its level in dB.
+    click: (bool, i8),
 }
 
 impl Playback {
@@ -163,6 +165,7 @@ impl Playback {
             midi: midi::Midi::new(midi_inputs),
             live_sent: None,
             midi_lit_drawn: false,
+            click: (false, -6),
         };
         p.open_output(doc, buffer);
         p
@@ -181,6 +184,8 @@ impl Playback {
         let _ = handle.send(Command::SetLoop(self.compiled.loop_samples(doc)));
         let at = self.compiled.tempo.tick_to_secs(here.0 as f64) * self.compiled.schedule.sample_rate();
         let _ = handle.send(Command::Locate(at.round() as i64));
+        let (on, db) = self.click;
+        let _ = handle.send(Command::Metronome { on, level: sat_engine::db_to_gain(db as f32) });
         // the fresh engine has no live targets yet
         self.live_sent = None;
         let feed = (self.midi.attach(), self.midi.epoch());
@@ -295,6 +300,38 @@ impl Playback {
         }
     }
 
+    /// Switches the metronome and sets its level.
+    fn set_click(&mut self, on: bool, db: i8) {
+        self.click = (on, db);
+        self.send(Command::Metronome { on, level: sat_engine::db_to_gain(db as f32) });
+    }
+
+    /// Counts in `bars` bars at the playhead's tempo and metre, then plays.
+    fn count_in(&mut self, doc: &Document, bars: u8) {
+        let here = self.playhead();
+        let sr = self.compiled.schedule.sample_rate();
+        let sig = doc.meter_map().map(|m| m.sig_at(here)).unwrap_or(sat_doc::sat_time::TimeSig::FOUR_FOUR);
+        let step =
+            sig.beat_len().0 as f64 / sat_doc::sat_time::PPQ as f64 * 60.0 / self.compiled.tempo.bpm_at(here) * sr;
+        let per_bar = sig.num.max(1) as u32;
+        let len = (step * (per_bar * bars as u32) as f64).round() as i64;
+        self.play_start = here;
+        self.playing = true;
+        self.clock = Some((Instant::now(), here));
+        self.send(Command::CountIn { len, step, per_bar });
+    }
+
+    /// Beats of count-in still to go, while counting in.
+    fn counting_in(&self) -> Option<u32> {
+        let h = self.handle.as_ref()?;
+        let left = h.telemetry().count_in();
+        if left <= 0 {
+            return None;
+        }
+        let step = 60.0 / self.compiled.tempo.bpm_at(self.playhead()) * self.compiled.schedule.sample_rate();
+        Some((left as f64 / step).ceil().max(1.0) as u32)
+    }
+
     fn locate(&mut self, t: Ticks) {
         if self.playing {
             self.play_start = t;
@@ -398,8 +435,10 @@ enum GridDrag {
     PadNote { module: ModuleId, note: u8, from: Point, start: u8 },
 }
 
-/// A recording in progress: the input captured since record was pressed.
+/// A recording in progress: the input captured since record was pressed,
+/// and the notes played on controllers.
 struct Recording {
+    /// Tracks recording audio.
     tracks: Vec<TrackId>,
     /// Timeline seconds where it started.
     start: f64,
@@ -407,6 +446,20 @@ struct Recording {
     looping: Option<(f64, f64)>,
     l: Vec<f32>,
     r: Vec<f32>,
+    /// Input frames captured during the count-in, dropped at the end.
+    skip: usize,
+    /// Tracks recording notes.
+    midi_tracks: Vec<TrackId>,
+    /// The notes played so far, at the timeline ticks they were heard at.
+    played: Vec<sat_ui::midi_record::Played>,
+    /// Where recording (after any count-in) starts.
+    start_tick: Ticks,
+    /// The loop in ticks, if the transport loops.
+    loop_ticks: Option<(Ticks, Ticks)>,
+    /// The playhead went round the loop.
+    wrapped: bool,
+    /// The playhead at the last poll.
+    last_tick: Ticks,
 }
 
 /// A drag on an audio clip in the arrange view.
@@ -739,6 +792,12 @@ struct App {
     stop_returns: bool,
     /// The audio callback's buffer in frames (`None`: the device's default).
     buffer: Option<u32>,
+    /// Bars of count-in when recording from a stop.
+    count_in: u8,
+    /// Record quantize grid for MIDI.
+    rec_quantize: Option<Ticks>,
+    /// MIDI recording adds to the clips there instead of replacing them.
+    overdub: bool,
     last_click: Option<(Instant, Point)>,
     last_frame: Instant,
     /// The input, opened the first time something is recorded.
@@ -1116,6 +1175,9 @@ impl App {
                 playhead: self.playback.playhead(),
                 playing: self.playback.playing,
                 recording: self.rec.is_some(),
+                metronome: self.playback.click.0,
+                overdub: self.overdub,
+                count_in: self.playback.counting_in(),
             },
             dock: self.dock,
             macro_scroll: self.macro_scroll,
@@ -1249,7 +1311,9 @@ impl App {
     }
 
     /// Starts recording onto the armed tracks (arming the selected track if
-    /// none is), starting the transport if it is stopped.
+    /// none is), starting the transport if it is stopped, after a count-in
+    /// if one is set. Tracks with an instrument record the notes played on
+    /// controllers; the others record audio.
     fn start_recording(&mut self) {
         let doc = self.history.doc();
         let mut tracks: Vec<TrackId> = doc
@@ -1267,25 +1331,62 @@ impl App {
                 None => return eprintln!("record: arm a track first"),
             }
         }
-        self.input_failed = false;
-        if !self.ensure_input() {
-            return;
+        let doc = self.history.doc();
+        let (midi_tracks, tracks): (Vec<TrackId>, Vec<TrackId>) =
+            tracks.into_iter().partition(|t| sat_ui::midi_record::records_notes(doc, *t));
+        let audio = !tracks.is_empty();
+        if audio {
+            self.input_failed = false;
+            if !self.ensure_input() && midi_tracks.is_empty() {
+                return;
+            }
+            if let Some(i) = &mut self.input {
+                i.clear();
+            }
         }
-        if let Some(i) = &mut self.input {
-            i.clear();
-        }
+        let tracks = if self.input.is_some() { tracks } else { Vec::new() };
         // what was sung at a moment lines up with what was heard then
         let latency = self.input.as_ref().map_or(0.0, |i| i.latency())
             + self.playback.output.as_ref().map_or(0.0, |o| o.latency());
         let doc = self.history.doc();
         let tempo = &self.playback.compiled.tempo;
-        let start = tempo.tick_to_secs(self.playback.playhead().0 as f64) - latency;
+        let here = self.playback.playhead();
+        let start = tempo.tick_to_secs(here.0 as f64) - latency;
         let lr = doc.loop_range;
         let looping = lr.enabled.then(|| (tempo.tick_to_secs(lr.start.0 as f64), tempo.tick_to_secs(lr.end.0 as f64)));
-        self.rec = Some(Recording { tracks, start, looping, l: Vec::new(), r: Vec::new() });
+        let loop_ticks = (lr.enabled && lr.end > lr.start).then_some((lr.start, lr.end));
+        let count_in = if self.playback.playing { 0 } else { self.count_in };
+        // the input runs through the count-in: that much is dropped
+        let skip = match (&self.input, count_in) {
+            (Some(i), n) if n > 0 && audio => {
+                let sig = doc.meter_map().map(|m| m.sig_at(here)).unwrap_or(sat_doc::sat_time::TimeSig::FOUR_FOUR);
+                let beats = sig.num as f64 * n as f64 * sig.beat_len().0 as f64 / sat_doc::sat_time::PPQ as f64;
+                (beats * 60.0 / tempo.bpm_at(here) * i.rate as f64).round() as usize
+            }
+            _ => 0,
+        };
+        self.rec = Some(Recording {
+            tracks,
+            start,
+            looping,
+            l: Vec::new(),
+            r: Vec::new(),
+            skip,
+            midi_tracks,
+            played: Vec::new(),
+            start_tick: here,
+            loop_ticks,
+            wrapped: false,
+            last_tick: here,
+        });
         self.playback.send(Command::SetRecording(true));
         if !self.playback.playing {
-            self.playback.toggle();
+            if count_in > 0 {
+                let doc = self.history.doc().clone();
+                self.playback.count_in(&doc, count_in);
+            } else {
+                self.playback.toggle();
+            }
         }
     }
 
@@ -1315,20 +1416,84 @@ impl App {
         }
     }
 
-    /// Moves newly captured input into the recording.
+    /// Moves newly captured input and played notes into the recording.
     fn poll_recording(&mut self) {
-        if let (Some(rec), Some(i)) = (&mut self.rec, &mut self.input) {
+        let Some(rec) = &mut self.rec else { return };
+        if let Some(i) = &mut self.input {
             i.drain(&mut rec.l, &mut rec.r);
+        }
+        let pb = &mut self.playback;
+        let sr = pb.compiled.schedule.sample_rate();
+        // a note is heard one buffer after it is played, plus the output's own delay
+        let comp = pb.output.as_ref().map_or(0.0, |o| o.buffer as f64 + o.latency() * sr);
+        let tempo = &pb.compiled.tempo;
+        let here = match &pb.handle {
+            Some(h) => Ticks(tempo.sample_to_tick(h.telemetry().playhead() as f64, sr).round() as i64),
+            None => rec.last_tick,
+        };
+        if here < rec.last_tick && pb.counting_in().is_none() {
+            rec.wrapped = true;
+        }
+        rec.last_tick = here;
+        if let Some(h) = &mut pb.handle {
+            while let Some(heard) = h.heard() {
+                let raw = Ticks(tempo.sample_to_tick(heard.pos as f64, sr).round() as i64);
+                let mut at = Ticks(tempo.sample_to_tick(heard.pos as f64 - comp, sr).round() as i64);
+                if let Some((a, b)) = rec.loop_ticks
+                    && at < a
+                    && raw >= a
+                    && rec.wrapped
+                {
+                    at += b - a;
+                }
+                rec.played.push(sat_ui::midi_record::Played { at: at.max(Ticks::ZERO), msg: heard.msg });
+            }
         }
     }
 
     /// Ends a recording, turning it into takes.
     fn stop_recording(&mut self) {
         self.poll_recording();
-        let (Some(rec), Some(i)) = (self.rec.take(), &self.input) else { return };
+        let Some(mut rec) = self.rec.take() else { return };
         self.playback.send(Command::SetRecording(false));
-        let sample = sat_disk::Sample { rate: i.rate, l: rec.l, r: rec.r };
         let mut ops = Vec::new();
+        // notes onto the tracks that play them
+        let mut made = None;
+        if !rec.midi_tracks.is_empty() {
+            let looped = rec.wrapped.then_some(rec.loop_ticks).flatten();
+            let take = sat_ui::midi_record::Take {
+                played: std::mem::take(&mut rec.played),
+                start: rec.start_tick,
+                end: match looped {
+                    Some((_, b)) => b,
+                    None => rec.last_tick.max(rec.start_tick),
+                },
+                looping: looped,
+                quantize: self.rec_quantize,
+                overdub: self.overdub,
+            };
+            let mut batch = sat_ui::arrange_edit::Batch::new(self.history.doc());
+            for t in &rec.midi_tracks {
+                let (clip, track_ops) = sat_ui::midi_record::record_ops(batch.doc(), *t, &take);
+                if batch.push(track_ops) {
+                    made = made.or(clip);
+                }
+            }
+            ops.extend(batch.ops);
+        }
+        let Some(i) = &self.input else {
+            if !ops.is_empty() {
+                self.edit("record", ops);
+                if let Some(c) = made {
+                    self.select_clip(c);
+                }
+            }
+            return;
+        };
+        let skip = rec.skip.min(rec.l.len());
+        rec.l.drain(..skip);
+        rec.r.drain(..skip.min(rec.r.len()));
+        let sample = sat_disk::Sample { rate: i.rate, l: rec.l, r: rec.r };
         for t in &rec.tracks {
             // each track records the input its recorder takes
             let doc = self.history.doc();
@@ -1338,6 +1503,9 @@ impl App {
         }
         if !ops.is_empty() {
             self.edit("record", ops);
+            if let Some(c) = made {
+                self.select_clip(c);
+            }
         }
     }
 
@@ -2243,12 +2411,19 @@ impl App {
                 Some(TransportButton::Record) => {
                     return if self.rec.is_some() { self.stop_recording() } else { self.start_recording() };
                 }
+                Some(TransportButton::Overdub) => {
+                    self.overdub = !self.overdub;
+                    return self.prefs().save();
+                }
                 Some(TransportButton::Loop) => {
                     let mut range = self.history.doc().loop_range;
                     range.enabled = !range.enabled;
                     return self.edit("loop", vec![Op::SetLoop { range }]);
                 }
                 None => {}
+            }
+            if shell::metronome_button(sl.topbar).contains(pt) {
+                return self.toggle_metronome();
             }
             match shell::top_buttons(sl.topbar).into_iter().find(|(_, r)| r.contains(pt)).map(|(b, _)| b) {
                 Some(TopButton::File) => {
@@ -2444,6 +2619,13 @@ impl App {
             return;
         }
         self.commit_rename();
+        // the metronome button: its settings
+        if let Some(sl) = self.shell
+            && shell::metronome_button(sl.topbar).contains(pt)
+        {
+            self.settings = Some(Section::Record);
+            return;
+        }
         // a mixer strip or an outliner row: the track's menu
         let on_track = match self.shell.and_then(|sl| sl.slot_at(pt)) {
             Some(Slot::Panel) if self.panel == PanelView::Mixer => match self.mixer.as_ref().map(|m| m.hit(pt)) {
@@ -5031,6 +5213,11 @@ impl App {
                 })
                 .collect(),
             midi_error: self.playback.midi.error.clone().unwrap_or_default(),
+            metronome: self.playback.click.0,
+            click_db: self.playback.click.1,
+            count_in: self.count_in,
+            rec_quantize: self.rec_quantize,
+            overdub: self.overdub,
             midi_targets: {
                 let doc = self.history.doc();
                 live_tracks(doc, self.arrange.selected_track)
@@ -5053,6 +5240,11 @@ impl App {
             stop_returns: self.stop_returns,
             buffer: self.buffer,
             midi_inputs: self.playback.midi.choices().clone(),
+            metronome: self.playback.click.0,
+            click_db: self.playback.click.1,
+            count_in: self.count_in,
+            rec_quantize: self.rec_quantize,
+            overdub: self.overdub,
             dock,
         }
     }
@@ -5080,6 +5272,11 @@ impl App {
                 self.playback.open_output(self.history.doc(), b);
             }
             SettingsHit::MidiInput(i, on) => self.playback.midi.set_on(i, on),
+            SettingsHit::Metronome(on) => self.playback.set_click(on, self.playback.click.1),
+            SettingsHit::ClickDb(db) => self.playback.set_click(self.playback.click.0, db),
+            SettingsHit::CountIn(n) => self.count_in = n,
+            SettingsHit::RecQuantize(q) => self.rec_quantize = q,
+            SettingsHit::Overdub(b) => self.overdub = b,
             SettingsHit::Inside => return,
         }
         self.prefs().save();
@@ -5505,6 +5702,14 @@ impl App {
                 }
             }
             Key::Character(c) if !ctrl && c == "l" => self.toggle_loop(),
+            Key::Character(c) if !ctrl && c == "c" => self.toggle_metronome(),
+            Key::Character(c) if !ctrl && c == "r" => {
+                if self.rec.is_some() {
+                    self.stop_recording()
+                } else {
+                    self.start_recording()
+                }
+            }
             Key::Character(c) if !ctrl && (c == "m" || c == "s") => {
                 if let Some(t) = self.arrange.selected_track {
                     let kind = self.history.doc().tracks[&t].kind;
@@ -5656,6 +5861,12 @@ impl App {
         self.keep_unsaved();
         self.project.finish();
         el.exit();
+    }
+
+    fn toggle_metronome(&mut self) {
+        let (on, db) = self.playback.click;
+        self.playback.set_click(!on, db);
+        self.prefs().save();
     }
 
     /// Tells the engine which instruments MIDI controllers play, when that
@@ -6035,6 +6246,9 @@ fn main() {
         note_len: prefs.note_len,
         stop_returns: prefs.stop_returns,
         buffer: prefs.buffer,
+        count_in: prefs.count_in,
+        rec_quantize: prefs.rec_quantize,
+        overdub: prefs.overdub,
         last_click: None,
         last_frame: Instant::now(),
         input: None,
@@ -6043,6 +6257,7 @@ fn main() {
         quit: false,
     };
     let el = EventLoop::new().expect("event loop");
+    app.playback.set_click(prefs.metronome, prefs.click_db);
     let proxy = el.create_proxy();
     app.playback.midi.set_waker(move || {
         let _ = proxy.send_event(());

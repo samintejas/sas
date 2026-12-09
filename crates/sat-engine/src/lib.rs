@@ -17,6 +17,7 @@
 mod automation;
 mod fx;
 mod instrument;
+mod metronome;
 mod midi_in;
 mod monitor;
 mod onsets;
@@ -32,6 +33,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 pub use automation::{AutoCurve, AutoPoint, Automation};
 pub use fx::{External, FX_PARAMS, Fx, FxKind, FxModule, MAX_FX, MAX_FX_REGS};
 pub use instrument::{Instrument, MAX_MODS, MAX_PARAMS, MAX_REGS, MAX_VOICES, NONE, Patch, VKind, VModule};
+pub use metronome::ClickGrid;
 pub use midi_in::{LiveTargets, MAX_LIVE_TARGETS, MidiIn};
 pub use monitor::{InputChannel, Monitor, MonitorMode};
 pub use onsets::{MIN_GAP_S, onsets};
@@ -122,6 +124,34 @@ pub enum Command {
     /// The instruments notes from MIDI controllers play from now on
     /// (see [`Engine::midi`]).
     LiveTargets(LiveTargets),
+    /// The metronome on or off, and its level (linear).
+    Metronome {
+        /// Clicks while playing.
+        on: bool,
+        /// Linear level.
+        level: f32,
+    },
+    /// Counts in before playing: clicks for `len` samples (one every
+    /// `step`, `per_bar` to the bar), then the transport starts. Recording
+    /// can be switched on before it.
+    CountIn {
+        /// Samples to count.
+        len: i64,
+        /// Samples per beat.
+        step: f64,
+        /// Beats per bar.
+        per_bar: u32,
+    },
+}
+
+/// A message from a controller heard while recording, at the timeline
+/// sample it played at (before any latency compensation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Heard {
+    /// Timeline sample.
+    pub pos: i64,
+    /// The message.
+    pub msg: MidiIn,
 }
 
 /// Gate length of a live note: long enough to hold until released.
@@ -135,6 +165,7 @@ pub struct Telemetry {
     peak_l: AtomicU32,
     peak_r: AtomicU32,
     blocks: AtomicU32,
+    count_in: AtomicI64,
 }
 
 impl Telemetry {
@@ -157,6 +188,11 @@ impl Telemetry {
     pub fn blocks(&self) -> u32 {
         self.blocks.load(Ordering::Relaxed)
     }
+
+    /// Samples of count-in still to go (0: not counting in).
+    pub fn count_in(&self) -> i64 {
+        self.count_in.load(Ordering::Relaxed)
+    }
 }
 
 /// The audio-thread side. Call [`Engine::process`] from the device callback.
@@ -174,6 +210,15 @@ pub struct Engine {
     input: Buf,
     /// Notes from MIDI controllers.
     live: Box<midi_in::LiveInput>,
+    /// Controller messages heard while recording, for the control thread.
+    heard: rtrb::Producer<Heard>,
+    click: metronome::Click,
+    click_on: bool,
+    click_level: f32,
+    count_in: Option<metronome::CountIn>,
+    /// Clicks starting in the block being run: (offset, downbeat).
+    clicks: [(usize, bool); metronome::MAX_CLICKS],
+    n_clicks: usize,
     tel: Arc<Telemetry>,
 }
 
@@ -181,10 +226,16 @@ pub struct Engine {
 pub struct EngineHandle {
     tx: rtrb::Producer<Command>,
     garbage: rtrb::Consumer<Box<Schedule>>,
+    heard: rtrb::Consumer<Heard>,
     tel: Arc<Telemetry>,
 }
 
 impl EngineHandle {
+    /// The next controller message heard while recording, if any.
+    pub fn heard(&mut self) -> Option<Heard> {
+        self.heard.pop().ok()
+    }
+
     /// Queues a command. Gives it back if the ring is full.
     #[allow(clippy::result_large_err)]
     pub fn send(&mut self, cmd: Command) -> Result<(), Command> {
@@ -211,6 +262,7 @@ impl EngineHandle {
 pub fn engine(sched: Schedule, capacity: usize) -> (Engine, EngineHandle) {
     let (tx, rx) = rtrb::RingBuffer::new(capacity.max(1));
     let (gtx, grx) = rtrb::RingBuffer::new(16);
+    let (htx, hrx) = rtrb::RingBuffer::new(4096);
     let tel = Arc::new(Telemetry::default());
     let mut e = Engine {
         sched: Box::new(sched),
@@ -223,11 +275,18 @@ pub fn engine(sched: Schedule, capacity: usize) -> (Engine, EngineHandle) {
         recording: false,
         input: Buf { l: Vec::new(), r: Vec::new() },
         live: Box::default(),
+        heard: htx,
+        click: metronome::Click::default(),
+        click_on: false,
+        click_level: 0.5,
+        count_in: None,
+        clicks: [(0, false); metronome::MAX_CLICKS],
+        n_clicks: 0,
         tel: tel.clone(),
     };
     let n = e.sched.max_block();
     e.input = Buf { l: vec![0.0; n], r: vec![0.0; n] };
-    (e, EngineHandle { tx, garbage: grx, tel })
+    (e, EngineHandle { tx, garbage: grx, heard: hrx, tel })
 }
 
 impl Engine {
@@ -259,6 +318,7 @@ impl Engine {
                 Command::Play => self.playing = true,
                 Command::Stop => {
                     self.playing = false;
+                    self.count_in = None;
                     self.sched.all_notes_off();
                 }
                 Command::Locate(p) => {
@@ -281,6 +341,20 @@ impl Engine {
                     self.sched.live(node, pitch, velocity, on);
                 }
                 Command::LiveTargets(t) => self.live.set_targets(t),
+                Command::Metronome { on, level } => {
+                    self.click_on = on;
+                    self.click_level = level.clamp(0.0, 2.0);
+                }
+                Command::CountIn { len, step, per_bar } => {
+                    if !self.playing && len > 0 {
+                        self.count_in = Some(metronome::CountIn {
+                            left: len,
+                            done: 0,
+                            step: step.max(1.0),
+                            per_bar: per_bar.max(1),
+                        });
+                    }
+                }
             }
         }
         if let Some(p) = self.pending_garbage.take()
@@ -310,17 +384,28 @@ impl Engine {
                 *l = in_l.get(done + k).copied().unwrap_or(0.0);
                 *r = in_r.get(done + k).copied().unwrap_or(0.0);
             }
+            self.n_clicks = 0;
             self.run_block(n);
             let out = self.sched.output();
-            for k in 0..n {
-                let (l, r) = (out.l[k], out.r[k]);
-                left[done + k] = l;
-                right[done + k] = r;
-                pl = pl.max(l.abs());
-                pr = pr.max(r.abs());
+            left[done..done + n].copy_from_slice(&out.l[..n]);
+            right[done..done + n].copy_from_slice(&out.r[..n]);
+            // the metronome, after the master
+            let mut from = 0;
+            for i in 0..self.n_clicks {
+                let (at, accent) = self.clicks[i];
+                let at = at.min(n);
+                self.click.mix(&mut left[done + from..done + at], &mut right[done + from..done + at]);
+                self.click.start(accent, self.click_level, self.sched.sample_rate());
+                from = at;
+            }
+            self.click.mix(&mut left[done + from..done + n], &mut right[done + from..done + n]);
+            for k in done..done + n {
+                pl = pl.max(left[k].abs());
+                pr = pr.max(right[k].abs());
             }
             done += n;
         }
+        self.tel.count_in.store(self.count_in.map_or(0, |c| c.left), Ordering::Relaxed);
         self.tel.playhead.store(self.pos, Ordering::Relaxed);
         self.tel.playing.store(self.playing, Ordering::Relaxed);
         self.tel.peak_l.store(pl.to_bits(), Ordering::Relaxed);
@@ -330,11 +415,31 @@ impl Engine {
 
     /// Runs one block of `n` frames, splitting it where the loop wraps.
     fn run_block(&mut self, n: usize) {
+        let mut off = 0;
+        if let Some(mut c) = self.count_in {
+            let k = (c.left.min(n as i64)) as usize;
+            let mut beats = [(0, false); metronome::MAX_CLICKS];
+            let nb = c.beats(k as i64, &mut beats);
+            for b in &beats[..nb] {
+                self.push_click(b.0, b.1);
+            }
+            self.sched.run(0, k, None, &self.input, self.recording);
+            c.left -= k as i64;
+            c.done += k as i64;
+            off = k;
+            if c.left <= 0 {
+                self.count_in = None;
+                self.playing = true;
+            } else {
+                self.count_in = Some(c);
+            }
+        }
         if !self.playing {
-            self.sched.run(0, n, None, &self.input, self.recording);
+            if off < n {
+                self.sched.run(off, n - off, None, &self.input, self.recording);
+            }
             return;
         }
-        let mut off = 0;
         while off < n {
             let mut len = n - off;
             if let Some((_, e)) = self.loop_range
@@ -343,6 +448,15 @@ impl Engine {
                 len = len.min((e - self.pos) as usize);
             }
             self.sched.run(off, len, Some(self.pos), &self.input, self.recording);
+            if self.click_on {
+                let mut at = self.pos;
+                while let Some((s, accent)) = self.sched.click_grid().next_at(at)
+                    && s < self.pos + len as i64
+                {
+                    self.push_click(off + (s - self.pos) as usize, accent);
+                    at = s + 1;
+                }
+            }
             self.pos += len as i64;
             off += len;
             if let Some((s, e)) = self.loop_range
@@ -360,6 +474,17 @@ impl Engine {
     pub fn midi(&mut self, m: MidiIn) {
         self.handle_commands();
         self.live.handle(&mut self.sched, m);
+        if self.recording && (self.playing || self.count_in.is_some()) {
+            // a full ring means the control thread is not reading: drop it
+            let _ = self.heard.push(Heard { pos: self.pos, msg: m });
+        }
+    }
+
+    fn push_click(&mut self, at: usize, accent: bool) {
+        if self.n_clicks < metronome::MAX_CLICKS {
+            self.clicks[self.n_clicks] = (at, accent);
+            self.n_clicks += 1;
+        }
     }
 
     /// Current playhead.
@@ -515,5 +640,80 @@ mod live_tests {
         e.midi(note(67, false));
         assert!(settle(&mut e) < 1e-3, "both released on their own synth");
         assert_eq!(LiveTargets::new((0..40).map(NodeId)).nodes().len(), MAX_LIVE_TARGETS);
+    }
+}
+
+#[cfg(test)]
+mod metronome_tests {
+    use super::*;
+
+    /// A silent schedule clicking every 100 samples, 4 to the bar.
+    fn quiet() -> (Engine, EngineHandle) {
+        let mut b = ScheduleBuilder::new(48_000.0, 64);
+        let m = NodeId(1);
+        b.node(m, NodeKind::Synth(Box::new(Synth::new(Vec::new(), Wave::Saw, 0.5))), vec![]);
+        b.clicks(ClickGrid::new(vec![(0, true), (1000, false)], 1000.0, 4, 1));
+        engine(b.build(m).unwrap(), 16)
+    }
+
+    fn run(e: &mut Engine, n: usize) -> Vec<f32> {
+        let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+        e.process(&mut l, &mut r);
+        l
+    }
+
+    fn onsets(v: &[f32]) -> Vec<usize> {
+        // the first sample of each click (silence before it)
+        (0..v.len()).filter(|&i| v[i] != 0.0 && (i == 0 || v[i - 1] == 0.0)).collect()
+    }
+
+    #[test]
+    fn the_metronome_clicks_on_the_beats_only_when_on_and_playing() {
+        let (mut e, mut h) = quiet();
+        h.send(Command::Play).unwrap();
+        assert!(run(&mut e, 4000).iter().all(|x| *x == 0.0), "off: silent");
+        h.send(Command::Locate(0)).unwrap();
+        h.send(Command::Metronome { on: true, level: 0.5 }).unwrap();
+        let v = run(&mut e, 4300);
+        // a sine starts at zero: its first audible sample is one after the beat
+        let on: Vec<usize> = onsets(&v).into_iter().map(|i| i - 1).collect();
+        assert_eq!(on, vec![0, 1000, 2000, 3000, 4000]);
+        let peak = |a: usize| v[a..a + 200].iter().fold(0f32, |m, x| m.max(x.abs()));
+        assert!(peak(0) > peak(1000) * 1.3, "the downbeat is louder");
+        assert!(peak(4000) > peak(3000) * 1.3, "and the next bar's");
+        h.send(Command::Stop).unwrap();
+        run(&mut e, 2000);
+        assert!(run(&mut e, 4000).iter().all(|x| *x == 0.0), "stopped: silent");
+    }
+
+    #[test]
+    fn count_in_clicks_then_starts_the_transport() {
+        let (mut e, mut h) = quiet();
+        h.send(Command::SetRecording(true)).unwrap();
+        h.send(Command::CountIn { len: 2000, step: 500.0, per_bar: 4 }).unwrap();
+        let v = run(&mut e, 1500);
+        assert_eq!(onsets(&v).into_iter().map(|i| i - 1).collect::<Vec<_>>(), vec![0, 500, 1000]);
+        assert_eq!(e.position(), 0, "the playhead waits");
+        assert!(!e.tel.playing() && e.tel.count_in() == 500);
+        // a note played during the count-in is heard at the start
+        e.midi(MidiIn::Note { pitch: 60, velocity: 1.0, on: true });
+        assert_eq!(h.heard().map(|x| x.pos), Some(0));
+        run(&mut e, 1000);
+        assert_eq!(e.position(), 500, "started exactly at the end of the count-in");
+        assert!(e.tel.playing() && e.tel.count_in() == 0);
+        e.midi(MidiIn::Note { pitch: 60, velocity: 0.0, on: false });
+        assert_eq!(h.heard().map(|x| x.pos), Some(500));
+        // not recording: nothing is kept
+        h.send(Command::SetRecording(false)).unwrap();
+        run(&mut e, 64);
+        e.midi(MidiIn::Note { pitch: 62, velocity: 1.0, on: true });
+        assert_eq!(h.heard(), None);
+        // stop cancels a count-in
+        h.send(Command::Stop).unwrap();
+        h.send(Command::CountIn { len: 2000, step: 500.0, per_bar: 4 }).unwrap();
+        run(&mut e, 100);
+        h.send(Command::Stop).unwrap();
+        run(&mut e, 3000);
+        assert!(!e.tel.playing());
     }
 }

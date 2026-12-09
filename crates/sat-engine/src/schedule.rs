@@ -389,6 +389,7 @@ struct Pending {
 pub struct ScheduleBuilder {
     autos: Vec<ParamAuto>,
     nodes: Vec<Pending>,
+    clicks: crate::ClickGrid,
     sample_rate: f64,
     max_block: usize,
 }
@@ -396,7 +397,13 @@ pub struct ScheduleBuilder {
 impl ScheduleBuilder {
     /// A builder for a schedule at `sample_rate` processing at most `max_block` frames at once.
     pub fn new(sample_rate: f64, max_block: usize) -> ScheduleBuilder {
-        ScheduleBuilder { autos: Vec::new(), nodes: Vec::new(), sample_rate, max_block: max_block.max(1) }
+        ScheduleBuilder {
+            autos: Vec::new(),
+            nodes: Vec::new(),
+            clicks: crate::ClickGrid::default(),
+            sample_rate,
+            max_block: max_block.max(1),
+        }
     }
 
     /// The sample rate this schedule is built for.
@@ -413,6 +420,12 @@ impl ScheduleBuilder {
     /// Adds a parameter driven by clip lanes.
     pub fn param_auto(&mut self, a: ParamAuto) -> &mut Self {
         self.autos.push(a);
+        self
+    }
+
+    /// Where the metronome clicks.
+    pub fn clicks(&mut self, grid: crate::ClickGrid) -> &mut Self {
+        self.clicks = grid;
         self
     }
 
@@ -477,6 +490,7 @@ impl ScheduleBuilder {
             bufs,
             by_id,
             output: new_index[out_old],
+            clicks: self.clicks,
             sample_rate: self.sample_rate,
             max_block: self.max_block,
         })
@@ -594,11 +608,17 @@ pub struct Schedule {
     bufs: Vec<Buf>,
     by_id: Vec<(NodeId, u32)>,
     output: usize,
+    clicks: crate::ClickGrid,
     sample_rate: f64,
     max_block: usize,
 }
 
 impl Schedule {
+    /// Where the metronome clicks.
+    pub fn click_grid(&self) -> &crate::ClickGrid {
+        &self.clicks
+    }
+
     /// The sample rate it was built for.
     pub fn sample_rate(&self) -> f64 {
         self.sample_rate

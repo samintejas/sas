@@ -268,6 +268,12 @@ pub struct TransportView {
     pub playing: bool,
     /// Recording.
     pub recording: bool,
+    /// The metronome clicks.
+    pub metronome: bool,
+    /// MIDI recording adds to the clips there instead of replacing them.
+    pub overdub: bool,
+    /// Beats of count-in still to go, while counting in.
+    pub count_in: Option<u32>,
 }
 
 /// What a row in the arrange view shows.
