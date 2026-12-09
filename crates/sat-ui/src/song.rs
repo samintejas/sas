@@ -362,14 +362,14 @@ mod tests {
 
     #[test]
     fn the_demo_has_sections() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         assert_eq!(doc.sections.len(), 3);
         assert_eq!(section_at(&doc, Ticks(BAR * 5)).unwrap().name, "verse");
     }
 
     #[test]
     fn inserting_time_moves_everything_after_and_splits_across() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         let at = Ticks(BAR * 6);
         let len = Ticks(BAR * 2);
         let d = apply(&doc, insert_time(&doc, at, len));
@@ -385,7 +385,7 @@ mod tests {
 
     #[test]
     fn deleting_time_undoes_inserting_it() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         let (at, len) = (Ticks(BAR * 6), Ticks(BAR * 2));
         let d = apply(&doc, insert_time(&doc, at, len));
         let back = apply(&d, delete_time(&d, at, at + len));
@@ -407,7 +407,7 @@ mod tests {
 
     #[test]
     fn duplicating_a_section_repeats_its_music_and_pushes_the_rest_later() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         let verse = doc.sections[1].clone();
         let (copy, ops) = duplicate_section(&doc, verse.id).unwrap();
         let d = apply(&doc, ops);
@@ -426,7 +426,7 @@ mod tests {
 
     #[test]
     fn deleting_a_section_closes_the_gap() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         let verse = doc.sections[1].clone();
         let d = apply(&doc, delete_section(&doc, verse.id).unwrap());
         assert_eq!(d.sections.len(), 2);
@@ -436,7 +436,7 @@ mod tests {
 
     #[test]
     fn moving_a_section_swaps_it_with_its_neighbour() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         let intro = doc.sections[0].clone();
         let ops = move_section(&doc, intro.id, doc.sections[1].end()).unwrap();
         let d = apply(&doc, ops);
@@ -454,7 +454,7 @@ mod tests {
 
     #[test]
     fn sections_cannot_overlap() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         assert!(add_section(&doc, Ticks(BAR * 5), Ticks(BAR * 4)).is_none());
         let (_, ops) = add_section(&doc, Ticks(BAR * 16), Ticks(BAR * 8)).unwrap();
         let d = apply(&doc, ops);

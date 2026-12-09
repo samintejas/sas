@@ -1721,7 +1721,7 @@ mod tests {
 
     #[test]
     fn the_randomize_page_hits_its_sliders_and_button() {
-        let demo = crate::demo::demo();
+        let demo = crate::fixture::fixture();
         let r = Rect::new(0.0, 0.0, 1400.0, crate::dock::PANEL_H);
         let mut view = RollView::default();
         let g = geometry(&demo.doc, Some(demo.selected), None, r, &view).unwrap();

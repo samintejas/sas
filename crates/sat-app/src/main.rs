@@ -116,42 +116,94 @@ struct Playback {
     /// Where play last started (or was located to while playing): where
     /// stopping returns to.
     play_start: Ticks,
+    /// Dropouts already reported.
+    xruns_seen: u32,
 }
 
 impl Playback {
-    fn start(doc: &Document, pool: sat_disk::Pool, bundle: Option<&Path>) -> Playback {
+    fn start(doc: &Document, pool: sat_disk::Pool, bundle: Option<&Path>, buffer: Option<u32>) -> Playback {
         let rate = audio::device_rate().unwrap_or(FALLBACK_RATE);
         let mut hosts = plugins::Hosts::default();
         hosts.set_bundle(bundle);
         hosts.sync(doc, rate, MAX_BLOCK);
         let compiled =
             sat_compile::compile_with_plugins(doc, rate, MAX_BLOCK, pool.sounds(), &hosts).expect("project compiles");
-        let (engine, mut handle) = sat_engine::engine(compiled.schedule.clone(), 256);
-        let _ = handle.send(Command::SetLoop(compiled.loop_samples(doc)));
-        match audio::start(engine, MAX_BLOCK) {
-            Ok(out) => Playback {
-                status: format!("{} @ {} Hz", out.name, out.sample_rate),
-                handle: Some(handle),
-                compiled,
-                output: Some(out),
-                playing: false,
-                clock: None,
-                pool,
-                hosts,
-                play_start: Ticks::ZERO,
-            },
-            Err(e) => Playback {
-                status: format!("no audio ({e})"),
-                handle: None,
-                compiled,
-                output: None,
-                playing: false,
-                clock: None,
-                pool,
-                hosts,
-                play_start: Ticks::ZERO,
-            },
+        let mut p = Playback {
+            status: String::new(),
+            handle: None,
+            compiled,
+            output: None,
+            playing: false,
+            clock: None,
+            pool,
+            hosts,
+            play_start: Ticks::ZERO,
+            xruns_seen: 0,
+        };
+        p.open_output(doc, buffer);
+        p
+    }
+
+    /// (Re)opens the output with a callback of `buffer` frames, on a fresh
+    /// engine running `doc`. Playback stops.
+    fn open_output(&mut self, doc: &Document, buffer: Option<u32>) {
+        let here = self.playhead();
+        // the old stream stops before the device is opened again
+        self.output = None;
+        self.handle = None;
+        self.playing = false;
+        self.clock = None;
+        let (engine, mut handle) = sat_engine::engine(self.compiled.schedule.clone(), 256);
+        let _ = handle.send(Command::SetLoop(self.compiled.loop_samples(doc)));
+        let at = self.compiled.tempo.tick_to_secs(here.0 as f64) * self.compiled.schedule.sample_rate();
+        let _ = handle.send(Command::Locate(at.round() as i64));
+        match audio::start(engine, MAX_BLOCK, buffer) {
+            Ok(out) => {
+                self.handle = Some(handle);
+                self.output = Some(out);
+            }
+            Err(e) => {
+                self.status = format!("no audio ({e})");
+                self.clock = Some((Instant::now(), here));
+            }
         }
+        self.xruns_seen = 0;
+        self.update_status();
+    }
+
+    /// The status bar's audio text: device, rate, buffer and dropouts.
+    fn update_status(&mut self) {
+        let Some(out) = &self.output else { return };
+        let mut s = format!("{} @ {} Hz", out.name, out.sample_rate);
+        if out.buffer > 0 {
+            s += &format!(" · {} frames", out.buffer);
+        }
+        let x = out.health.xruns();
+        if x > 0 {
+            s += &format!(" · {x} dropout{}", if x == 1 { "" } else { "s" });
+        }
+        self.status = s;
+    }
+
+    /// Notices new dropouts: updates the status bar and logs them, at most
+    /// once per check. Returns whether the status changed.
+    fn check_health(&mut self) -> bool {
+        let Some(out) = &self.output else { return false };
+        let x = out.health.xruns();
+        if x == self.xruns_seen {
+            return false;
+        }
+        let peak = out.health.take_peak();
+        eprintln!(
+            "audio: {} dropout{} (total {x}; callback load peak {:.0}%{})",
+            x - self.xruns_seen,
+            if x - self.xruns_seen == 1 { "" } else { "s" },
+            peak * 100.0,
+            if out.health.realtime() { "" } else { ", normal priority" }
+        );
+        self.xruns_seen = x;
+        self.update_status();
+        true
     }
 
     fn send(&mut self, c: Command) {
@@ -582,6 +634,8 @@ struct App {
     note_len: sat_doc::sat_time::Ticks,
     /// Stopping returns the playhead to where play started.
     stop_returns: bool,
+    /// The audio callback's buffer in frames (`None`: the device's default).
+    buffer: Option<u32>,
     last_click: Option<(Instant, Point)>,
     last_frame: Instant,
     /// The input, opened the first time something is recorded.
@@ -4412,6 +4466,11 @@ impl App {
             device: out.map_or(String::new(), |o| o.name.clone()),
             sample_rate: out.map_or(0.0, |o| o.sample_rate),
             latency_ms: out.map_or(0.0, |o| o.latency() * 1000.0),
+            buffer: self.buffer,
+            frames: out.map_or(0, |o| o.buffer),
+            xruns: out.map_or(0, |o| o.health.xruns()),
+            load: out.map_or(0.0, |o| o.health.load()),
+            realtime: out.is_some_and(|o| o.health.realtime()),
         }
     }
 
@@ -4424,6 +4483,7 @@ impl App {
             snap: self.arrange.snap,
             note_len: self.note_len,
             stop_returns: self.stop_returns,
+            buffer: self.buffer,
             dock,
         }
     }
@@ -4440,6 +4500,16 @@ impl App {
             SettingsHit::Snap(s) => self.arrange.snap = s,
             SettingsHit::NoteLen(n) => self.note_len = n,
             SettingsHit::StopReturns(b) => self.stop_returns = b,
+            SettingsHit::Buffer(b) => {
+                // not mid-take: the input is reopened with the output
+                if b == self.buffer || self.rec.is_some() {
+                    return;
+                }
+                self.buffer = b;
+                self.input = None;
+                self.input_failed = false;
+                self.playback.open_output(self.history.doc(), b);
+            }
             SettingsHit::Inside => return,
         }
         self.prefs().save();
@@ -5033,6 +5103,11 @@ impl ApplicationHandler for App {
         if self.quit {
             return self.quit(el);
         }
+        if self.playback.check_health()
+            && let Some(g) = &self.gfx
+        {
+            g.window.request_redraw();
+        }
         let v = self.history.version();
         if self.drag.is_none() && self.project.autosave(self.history.doc(), self.playback.pool.sounds(), v, false) {
             self.update_title();
@@ -5136,20 +5211,15 @@ fn main() {
         }
         return;
     }
-    let playback = Playback::start(&doc, pool, args.project.as_deref());
+    let buffer = prefs::Prefs::load(prefs::Prefs::defaults()).buffer;
+    let playback = Playback::start(&doc, pool, args.project.as_deref(), buffer);
     let mut arrange = ArrangeState {
         selected_clip: selected,
         selected_track: selected.and_then(|c| doc.clips.get(&c)).map(|c| c.track),
         ..Default::default()
     };
     // the settings kept from the last run
-    let prefs = prefs::Prefs::load(prefs::Prefs {
-        ui_scale: UI_SCALE,
-        snap: arrange.snap,
-        note_len: Ticks::sixteenths(1),
-        stop_returns: true,
-        dock: Dock::default(),
-    });
+    let prefs = prefs::Prefs::load(prefs::Prefs { snap: arrange.snap, ..prefs::Prefs::defaults() });
     arrange.snap = prefs.snap;
     let mut app = App {
         project,
@@ -5227,6 +5297,7 @@ fn main() {
         cursor_icon: winit::window::CursorIcon::Default,
         note_len: prefs.note_len,
         stop_returns: prefs.stop_returns,
+        buffer: prefs.buffer,
         last_click: None,
         last_frame: Instant::now(),
         input: None,

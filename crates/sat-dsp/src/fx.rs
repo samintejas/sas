@@ -685,6 +685,230 @@ impl RingMod {
     }
 }
 
+/// Line lengths of the hall's feedback network, in ms at size 1 (mutually
+/// prime-ish so the echoes never line up).
+const HALL_LINES: [f32; 8] = [31.7, 37.9, 41.3, 47.9, 53.3, 59.9, 67.1, 73.7];
+/// Input diffusers, in ms.
+const HALL_DIFFUSE: [f32; 4] = [4.77, 3.59, 12.73, 9.29];
+/// Longest size multiplier.
+const HALL_MAX_SIZE: f32 = 2.0;
+/// Most modulation, in samples at 48 kHz.
+const HALL_MOD: f32 = 12.0;
+
+/// A lush stereo hall: four diffusing all-passes into an eight-line feedback
+/// delay network (Householder mixing) with damping and slowly drifting taps,
+/// so tails bloom without ringing. Params: size, decay (s), pre (s), damp
+/// (Hz), mod, width, mix.
+#[derive(Debug, Clone)]
+pub struct Hall {
+    lines: Vec<Vec<f32>>,
+    pos: [usize; 8],
+    damp: [f32; 8],
+    diff: [Vec<f32>; 2],
+    diff_pos: [[usize; 4]; 2],
+    pre: Vec<f32>,
+    pre_pos: usize,
+    lowcut: [Biquad; 2],
+    phase: f32,
+    size: f32,
+    sr: f32,
+}
+
+impl Hall {
+    /// Longest pre-delay in seconds.
+    pub const MAX_PRE: f32 = 0.25;
+
+    /// A hall for sample rate `sr`.
+    pub fn new(sr: f32) -> Hall {
+        let ms = |v: f32| (v * 0.001 * sr) as usize;
+        let lines = HALL_LINES
+            .iter()
+            .map(|l| vec![0.0; ms(l * HALL_MAX_SIZE) + (HALL_MOD * sr / 48_000.0) as usize + 4])
+            .collect();
+        let diff_len: usize = HALL_DIFFUSE.iter().map(|d| ms(*d * 1.13) + 2).sum();
+        Hall {
+            lines,
+            pos: [0; 8],
+            damp: [0.0; 8],
+            diff: [vec![0.0; diff_len], vec![0.0; diff_len]],
+            diff_pos: [[0; 4]; 2],
+            pre: vec![0.0; (Hall::MAX_PRE * sr) as usize + 2],
+            pre_pos: 0,
+            lowcut: Default::default(),
+            phase: 0.0,
+            size: -1.0,
+            sr,
+        }
+    }
+
+    /// Processes a block.
+    pub fn process(&mut self, l: &mut [f32], r: &mut [f32], p: &[f32], sr: f32) {
+        let want = 0.3 + p[0].clamp(0.0, 1.0) * (HALL_MAX_SIZE - 0.3);
+        if self.size < 0.0 {
+            self.size = want;
+        }
+        let decay = p[1].max(0.1);
+        let pre = p[2].clamp(0.0, Hall::MAX_PRE);
+        let damp_k = (-2.0 * PI * p[3].clamp(500.0, 20_000.0) / sr).exp();
+        let depth = p[4].clamp(0.0, 1.0) * HALL_MOD * sr / 48_000.0;
+        let width = p[5].clamp(0.0, 1.0);
+        let mix = p[6].clamp(0.0, 1.0);
+        for f in &mut self.lowcut {
+            f.high_pass(120.0, sr);
+        }
+        let n_pre = self.pre.len();
+        let pd = ((pre * sr) as usize).min(n_pre - 1);
+        let ms = |v: f32| v * 0.001 * self.sr;
+        // the size glides, so automating it never clicks
+        let glide = coef(0.2, sr);
+        let rate = 0.31 / sr;
+        for i in 0..l.len() {
+            self.size = want + glide * (self.size - want);
+            let dry = (l[i], r[i]);
+            // pre-delay (stereo packed: the buffer holds the mid only, the
+            // sides come from the diffusers' different lengths)
+            self.pre[self.pre_pos] = (dry.0 + dry.1) * 0.5;
+            let mid = self.pre[(self.pre_pos + n_pre - pd) % n_pre];
+            self.pre_pos = (self.pre_pos + 1) % n_pre;
+            let side = (dry.0 - dry.1) * 0.5;
+            let mut inp = [self.lowcut[0].process(mid + side), self.lowcut[1].process(mid - side)];
+            // diffusion: four all-passes per side, the right a little longer
+            for (ch, x) in inp.iter_mut().enumerate() {
+                let mut start = 0;
+                let stretch = if ch == 0 { 1.0 } else { 1.13 };
+                for (k, d) in HALL_DIFFUSE.iter().enumerate() {
+                    let len = (ms(*d * stretch) as usize).max(1);
+                    let room = (ms(*d * 1.13) as usize) + 2;
+                    let p = &mut self.diff_pos[ch][k];
+                    if *p >= len {
+                        *p = 0;
+                    }
+                    let buf = &mut self.diff[ch][start..start + room];
+                    let y = buf[*p];
+                    let v = flush(*x + y * 0.6);
+                    buf[*p] = v;
+                    *x = y - v * 0.6;
+                    *p += 1;
+                    start += room;
+                }
+            }
+            // read the lines at drifting taps
+            self.phase = (self.phase + rate).fract();
+            let mut taps = [0.0f32; 8];
+            for (k, line) in self.lines.iter().enumerate() {
+                let n = line.len();
+                let lfo = (self.phase * 2.0 * PI + k as f32 * 0.785).sin();
+                let d = (ms(HALL_LINES[k] * self.size) + depth * (1.0 + lfo)).clamp(1.0, (n - 3) as f32);
+                let kd = d.floor() as usize;
+                let frac = d - kd as f32;
+                let pos = self.pos[k];
+                let a = line[(pos + n - kd) % n];
+                let b = line[(pos + n - kd - 1) % n];
+                // damping, and the gain that falls 60 dB over `decay`
+                let g = 10f32.powf(-3.0 * d / (decay * sr)).min(0.995);
+                let y = a + (b - a) * frac;
+                self.damp[k] = flush(y * (1.0 - damp_k) + self.damp[k] * damp_k);
+                taps[k] = self.damp[k] * g;
+            }
+            // householder: each line gets every other line, energy kept
+            let sum: f32 = taps.iter().sum::<f32>() * (2.0 / 8.0);
+            for (k, line) in self.lines.iter_mut().enumerate() {
+                let n = line.len();
+                let feed = if k % 2 == 0 { inp[0] } else { inp[1] };
+                line[self.pos[k]] = flush(taps[k] - sum + feed * 0.35);
+                self.pos[k] = (self.pos[k] + 1) % n;
+            }
+            let wl = taps[0] - taps[2] + taps[4] + taps[6] * 0.7 - taps[1] * 0.3;
+            let wr = taps[1] - taps[3] + taps[5] + taps[7] * 0.7 - taps[0] * 0.3;
+            let (m, s) = ((wl + wr) * 0.5, (wl - wr) * 0.5 * width);
+            l[i] = dry.0 * (1.0 - mix) + (m + s) * mix;
+            r[i] = dry.1 * (1.0 - mix) + (m - s) * mix;
+        }
+    }
+}
+
+/// A ping-pong delay with a resonant filter on its echoes, so each repeat
+/// comes back darker (low-pass), thinner (high-pass) or as a narrow band.
+/// Params: time (s), feedback, mode (lp/bp/hp), cutoff (Hz), res, ping, mix.
+#[derive(Debug, Clone)]
+pub struct FilterDelay {
+    buf: [Vec<f32>; 2],
+    pos: usize,
+    time: f32,
+    cutoff: f32,
+    f: [Svf; 2],
+    dc: [Biquad; 2],
+}
+
+impl FilterDelay {
+    /// Longest delay time in seconds.
+    pub const MAX_SECS: f32 = 2.0;
+
+    /// A filter delay for sample rate `sr`.
+    pub fn new(sr: f32) -> FilterDelay {
+        let n = (FilterDelay::MAX_SECS * sr) as usize + 4;
+        FilterDelay {
+            buf: [vec![0.0; n], vec![0.0; n]],
+            pos: 0,
+            time: -1.0,
+            cutoff: -1.0,
+            f: Default::default(),
+            dc: Default::default(),
+        }
+    }
+
+    /// Processes a block.
+    pub fn process(&mut self, l: &mut [f32], r: &mut [f32], p: &[f32], sr: f32) {
+        let n = self.buf[0].len();
+        let want = (p[0].clamp(0.001, FilterDelay::MAX_SECS) * sr).min((n - 3) as f32);
+        let hz = p[3].clamp(20.0, 20_000.0);
+        if self.time < 0.0 {
+            self.time = want;
+            self.cutoff = hz;
+        }
+        let fb = p[1].clamp(0.0, 1.1);
+        let mode = Mode::from_index(p[2]);
+        let res = p[4].clamp(0.0, 0.95);
+        let ping = p[5].clamp(0.0, 1.0);
+        let mix = p[6].clamp(0.0, 1.0);
+        for d in &mut self.dc {
+            d.high_pass(20.0, sr);
+        }
+        let glide = coef(0.08, sr);
+        let sweep = coef(0.01, sr);
+        let (lc, hc) = (self.cutoff.ln(), hz.ln());
+        let mut c = lc;
+        for i in 0..l.len() {
+            self.time = want + glide * (self.time - want);
+            c = hc + sweep * (c - hc);
+            let cut = c.exp();
+            let d = self.time;
+            let k = d.floor() as usize;
+            let frac = d - k as f32;
+            let mut wet = [0.0f32; 2];
+            for (ch, w) in wet.iter_mut().enumerate() {
+                let b = &self.buf[ch];
+                let a = b[(self.pos + n - k) % n];
+                let c2 = b[(self.pos + n - k - 1) % n];
+                *w = self.f[ch].process(a + (c2 - a) * frac, cut, res, sr, mode);
+            }
+            // ping-pong: the input enters on the left, each side feeds the other
+            let mono = (l[i] + r[i]) * 0.5;
+            let ins = [l[i] * (1.0 - ping) + mono * ping, r[i] * (1.0 - ping)];
+            for ch in 0..2 {
+                let back = wet[ch] * (1.0 - ping) + wet[1 - ch] * ping;
+                // gentle saturation keeps high feedback musical
+                let v = self.dc[ch].process(ins[ch] + (back * fb).tanh());
+                self.buf[ch][self.pos] = flush(v);
+            }
+            self.pos = (self.pos + 1) % n;
+            l[i] = l[i] * (1.0 - mix) + wet[0] * mix;
+            r[i] = r[i] * (1.0 - mix) + wet[1] * mix;
+        }
+        self.cutoff = c.exp();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -848,5 +1072,42 @@ mod tests {
         m.process(&mut l, &mut r, None, &[100.0, 1.0], SR);
         let ups = l.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
         assert_eq!(ups, 10, "dc times a 100 hz sine");
+    }
+
+    #[test]
+    fn hall_blooms_and_fades_with_its_decay() {
+        let tail = |decay: f32| {
+            let mut h = Hall::new(SR);
+            let mut l = vec![0.0f32; 96_000];
+            l[0] = 1.0;
+            let mut r = l.clone();
+            h.process(&mut l, &mut r, &[0.6, decay, 0.0, 8000.0, 0.5, 1.0, 1.0], SR);
+            assert!(l.iter().chain(&r).all(|x| x.is_finite() && x.abs() < 1.0));
+            (rms(&l[4_800..24_000]), rms(&l[72_000..]), rms(&r[4_800..24_000]))
+        };
+        let (early, late, right) = tail(1.0);
+        assert!(early > 1e-3 && right > 1e-3, "{early} {right}");
+        assert!(late < early * 0.01, "a 1 s hall is gone by 1.5 s: {late}");
+        let (_, long_late, _) = tail(6.0);
+        assert!(long_late > late * 10.0, "{long_late}");
+    }
+
+    #[test]
+    fn filter_delay_ping_pongs_and_filters() {
+        let mut d = FilterDelay::new(SR);
+        let mut l = vec![0.0f32; 48_000];
+        l[0] = 1.0;
+        let mut r = vec![0.0f32; 48_000];
+        // 0.1 s, full ping-pong, wet only, low-pass open
+        d.process(&mut l, &mut r, &[0.1, 0.5, 0.0, 18_000.0, 0.0, 1.0, 1.0], SR);
+        let around = |v: &[f32], at: usize| v[at - 200..at + 200].iter().fold(0f32, |m, x| m.max(x.abs()));
+        assert!(around(&l, 4_800) > 0.2, "first echo left");
+        assert!(around(&r, 4_800) < 0.02, "not right");
+        assert!(around(&r, 9_600) > 0.05, "second echo right");
+        // a closed low-pass darkens the echoes
+        let mut d = FilterDelay::new(SR);
+        let (mut l, mut r) = (sine(5000.0, 48_000, 0.5), sine(5000.0, 48_000, 0.5));
+        d.process(&mut l, &mut r, &[0.05, 0.3, 0.0, 300.0, 0.0, 0.0, 1.0], SR);
+        assert!(rms(&l[24_000..]) < 0.02, "{}", rms(&l[24_000..]));
     }
 }

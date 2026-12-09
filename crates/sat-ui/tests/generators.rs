@@ -19,7 +19,7 @@ fn bar_pitches(notes: &[sat_compile::TimelineNote], start: Ticks, bar: i64) -> V
 
 #[test]
 fn a_reseeding_turing_plays_a_new_phrase_each_time_round() {
-    let d = sat_ui::demo::demo();
+    let d = sat_ui::fixture::fixture();
     let (_, _, p) = turing(&d.doc);
     let notes = sat_compile::placement_notes(&d.doc, &p);
     let bars: Vec<_> = (0..8).map(|b| bar_pitches(&notes, p.start, b)).collect();
@@ -33,7 +33,7 @@ fn a_reseeding_turing_plays_a_new_phrase_each_time_round() {
 
 #[test]
 fn without_reseed_the_phrase_repeats_and_a_new_clip_seed_changes_it() {
-    let d = sat_ui::demo::demo();
+    let d = sat_ui::fixture::fixture();
     let (m, c, p) = turing(&d.doc);
     let mut h = History::new(d.doc.clone(), 10);
     h.apply(
@@ -56,7 +56,7 @@ fn without_reseed_the_phrase_repeats_and_a_new_clip_seed_changes_it() {
 
 #[test]
 fn the_demo_phrase_is_the_same_every_run() {
-    let (a, b) = (sat_ui::demo::demo(), sat_ui::demo::demo());
+    let (a, b) = (sat_ui::fixture::fixture(), sat_ui::fixture::fixture());
     let (_, _, pa) = turing(&a.doc);
     let (_, _, pb) = turing(&b.doc);
     assert_eq!(sat_compile::placement_notes(&a.doc, &pa), sat_compile::placement_notes(&b.doc, &pb));

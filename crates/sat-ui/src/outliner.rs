@@ -224,7 +224,7 @@ mod tests {
 
     #[test]
     fn rows_follow_the_tree_and_fold() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         let r = Rect::new(0.0, 0.0, 300.0, 2000.0);
         let open = OutlineLayout::new(&doc, &BTreeSet::new(), 0.0, r);
         assert_eq!(open.rows.len(), doc.tracks.len(), "every track has a row");

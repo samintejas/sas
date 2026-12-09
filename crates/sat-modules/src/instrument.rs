@@ -2,7 +2,7 @@
 //! filter, envelope, vca, lfo, voice out, plus audio shapers and control
 //! utilities: ring mod, folder, cv mix, attenuverter, quantizer, sample and
 //! hold, slew, random, comparator, logic, clock divider) that every voice runs, a drum
-//! rack that maps each note to a drum sound (see [`crate::rack`]), or a sampler that plays a
+//! rack that maps each note to a drum sound (see [`crate::rack`]), an 808 bass, or a sampler that plays a
 //! sound from the audio pool repitched by note.
 //!
 //! Parameter order here is the order the engine reads them in.
@@ -31,6 +31,8 @@ pub const VOICE_OUT: &str = "voice_out";
 /// The drum rack: each note it maps plays a drum sound (see [`crate::rack`]).
 /// The key is the drum synth's it grew out of, so older projects open.
 pub const DRUM_RACK: &str = "drum_synth";
+/// A self-contained 808 bass: punchy sine, long tail, glide, drive.
+pub const BASS_808: &str = "bass_808";
 /// A self-contained sampler: plays its module's sound (see `Module::audio`).
 pub const SAMPLER: &str = "sampler";
 /// Control-voltage mixer: adds up to three signals (an adder).
@@ -69,7 +71,7 @@ const fn output(key: &'static str, kind: PortKind) -> PortSpec {
 const WAVES: &[&str] = &["sine", "tri", "saw", "square"];
 
 /// Instrument modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 22] = [
+pub const MODULES: [(&str, &str); 23] = [
     (NOTE_IN, "note in"),
     (VCO, "vco"),
     (NOISE, "noise"),
@@ -91,6 +93,7 @@ pub const MODULES: [(&str, &str); 22] = [
     (LOGIC, "logic"),
     (CLOCK_DIV, "clock div"),
     (DRUM_RACK, "drum rack"),
+    (BASS_808, "808"),
     (SAMPLER, "sampler"),
 ];
 
@@ -212,6 +215,15 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("tune", "tune", -12.0, 12.0, 0.0, Unit::Semis),
         p("decay", "decay", 0.25, 4.0, 1.0, Unit::Percent),
     ];
+    const BASS_808_P: [ParamSpec; 7] = [
+        p("level", "level", -60.0, 6.0, -4.0, Unit::Db),
+        p("tune", "tune", -24.0, 24.0, 0.0, Unit::Semis),
+        p("decay", "decay", 0.05, 6.0, 1.6, Unit::Seconds),
+        p("glide", "glide", 0.0, 0.5, 0.06, Unit::Seconds),
+        p("punch", "punch", 0.0, 24.0, 7.0, Unit::Semis),
+        p("drive", "drive", 0.0, 1.0, 0.3, Unit::Percent),
+        p("tone", "tone", 80.0, 16_000.0, 2400.0, Unit::Hz),
+    ];
     const SAMPLER_P: [ParamSpec; 9] = [
         p("level", "level", -60.0, 6.0, -6.0, Unit::Db),
         p("root", "root", 0.0, 127.0, 60.0, Unit::Note),
@@ -234,6 +246,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         LFO => &LFO_P,
         VOICE_OUT => &VOICE_OUT_P,
         DRUM_RACK => &DRUM_P,
+        BASS_808 => &BASS_808_P,
         SAMPLER => &SAMPLER_P,
         CV_MIX => &CV_MIX_P,
         ATTEN => &ATTEN_P,
@@ -261,7 +274,7 @@ pub fn label(doc: &sat_doc::Document, grid: sat_doc::GridId) -> Option<String> {
     if mods.iter().any(|m| m.kind == VOICE_OUT) {
         return Some("synth patch".into());
     }
-    if let Some(m) = mods.iter().find(|m| m.kind == DRUM_RACK) {
+    if let Some(m) = mods.iter().find(|m| m.kind == DRUM_RACK || m.kind == BASS_808) {
         return Some(m.name.clone());
     }
     if let Some(m) = mods.iter().find(|m| m.kind == SAMPLER) {

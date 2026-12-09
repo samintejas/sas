@@ -270,7 +270,7 @@ mod tests {
 
     #[test]
     fn queued_launches_play_on_their_bar() {
-        let d = crate::demo::demo();
+        let d = crate::fixture::fixture();
         let doc = &d.doc;
         let mut v = SessionView::default();
         let s1 = doc.scenes[0].id;

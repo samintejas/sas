@@ -492,7 +492,7 @@ mod tests {
     use super::*;
 
     fn clip(len: i64, looped: bool) -> Clip {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         let mut c = doc.clips.values().next().unwrap().clone();
         c.length = Ticks(len);
         c.looped = looped;
@@ -544,7 +544,7 @@ mod tests {
 
     #[test]
     fn removing_the_last_placement_keeps_the_clip() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         let p = doc.placements.values().next().unwrap();
         assert_eq!(remove_ops(&doc, p.id), vec![Op::RemovePlacement { id: p.id }]);
         let mut h = sat_doc::History::new(doc.clone(), 10);
@@ -554,7 +554,7 @@ mod tests {
 
     #[test]
     fn a_copy_is_a_new_clip_that_plays_the_same_notes() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         let p = *doc.placements.values().find(|p| doc.inlet_cable(p.clip).is_some()).unwrap();
         let to = Span { start: p.start + p.length, ..Span::of(&p) };
         let (id, pid, ops) = copy_ops(&doc, &p, to).unwrap();
@@ -584,7 +584,7 @@ mod tests {
 
     #[test]
     fn splitting_makes_two_clips_that_play_the_same_as_before() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         let p = notes_placement(&doc);
         let at = p.start + Ticks(PPQ);
         assert!(split_ops(&doc, &p, p.start).is_none());
@@ -603,7 +603,7 @@ mod tests {
 
     #[test]
     fn clearing_a_range_trims_and_keeps_both_ends() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         let p = notes_placement(&doc);
         let track = doc.clips[&p.clip].track;
         let tracks: BTreeSet<TrackId> = [track].into();
@@ -620,7 +620,7 @@ mod tests {
 
     #[test]
     fn copying_a_range_crops_at_its_edges() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         let p = notes_placement(&doc);
         let track = doc.clips[&p.clip].track;
         let tracks: BTreeSet<TrackId> = [track].into();
@@ -639,7 +639,7 @@ mod tests {
 
     #[test]
     fn a_notes_clip_moved_to_another_track_keeps_its_notes() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         let p = notes_placement(&doc);
         let from = doc.clips[&p.clip].track;
         let order = clip_tracks(&doc);
@@ -663,7 +663,7 @@ mod tests {
 
     #[test]
     fn an_audio_clip_moves_across_tracks() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         let p = *doc.placements.values().find(|p| doc.clips[&p.clip].audio.is_some()).unwrap();
         let from = doc.clips[&p.clip].track;
         let target = *clip_tracks(&doc).iter().find(|t| **t != from).unwrap();
@@ -678,7 +678,7 @@ mod tests {
 
     #[test]
     fn pasting_onto_another_track_shifts_every_item_down_together() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         let order = clip_tracks(&doc);
         let p = notes_placement(&doc);
         let from = doc.clips[&p.clip].track;
@@ -697,7 +697,7 @@ mod tests {
 
     #[test]
     fn a_dropped_clip_trims_what_is_under_it() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         let p = notes_placement(&doc);
         let track = doc.clips[&p.clip].track;
         // a copy dropped over the second half of p
@@ -715,7 +715,7 @@ mod tests {
 
     #[test]
     fn consolidating_keeps_every_note_where_it_played() {
-        let doc = crate::demo::demo().doc;
+        let doc = crate::fixture::fixture().doc;
         let p = notes_placement(&doc);
         let track = doc.clips[&p.clip].track;
         let ids: Vec<PlacementId> =

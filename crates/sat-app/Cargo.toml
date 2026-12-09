@@ -29,5 +29,8 @@ pollster.workspace = true
 rfd.workspace = true
 dirs.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+thread-priority.workspace = true
+
 [lints]
 workspace = true
