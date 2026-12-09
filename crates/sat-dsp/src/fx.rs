@@ -296,7 +296,7 @@ impl Reverb {
             for (k, base) in COMBS.iter().enumerate() {
                 let len = (((base + ch * SPREAD) as f32) * self.scale * stretch) as usize;
                 lens[ch][k] = len;
-                gains[ch][k] = 10f32.powf(-3.0 * len as f32 / (decay * sr)).min(0.98);
+                gains[ch][k] = (-3.0 * core::f32::consts::LOG2_10 * len as f32 / (decay * sr)).exp2().min(0.98);
             }
         }
         for i in 0..l.len() {
@@ -526,7 +526,7 @@ impl Phaser {
             for (ch, x) in [&mut l[i], &mut r[i]].into_iter().enumerate() {
                 let ph = self.phase + if ch == 1 { 0.25 } else { 0.0 };
                 // sweep three octaves around the centre at full depth
-                let hz = (freq * 2f32.powf(depth * 1.5 * (2.0 * PI * ph).sin())).clamp(20.0, sr * 0.45);
+                let hz = (freq * (depth * 1.5 * (2.0 * PI * ph).sin()).exp2()).clamp(20.0, sr * 0.45);
                 let t = (PI * hz / sr).tan();
                 let a = (t - 1.0) / (t + 1.0);
                 let mut y = *x + self.fb[ch] * fb;
@@ -805,7 +805,7 @@ impl Hall {
                 let a = line[(pos + n - kd) % n];
                 let b = line[(pos + n - kd - 1) % n];
                 // damping, and the gain that falls 60 dB over `decay`
-                let g = 10f32.powf(-3.0 * d / (decay * sr)).min(0.995);
+                let g = (-3.0 * core::f32::consts::LOG2_10 * d / (decay * sr)).exp2().min(0.995);
                 let y = a + (b - a) * frac;
                 self.damp[k] = flush(y * (1.0 - damp_k) + self.damp[k] * damp_k);
                 taps[k] = self.damp[k] * g;

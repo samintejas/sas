@@ -50,3 +50,12 @@ all = { level = "warn", priority = -1 }
 
 [profile.release]
 debug = 1
+
+# The audio thread runs this code: unoptimized it takes several times its
+# real-time budget, so even `cargo run` without --release drops out.
+[profile.dev.package.sat-engine]
+opt-level = 3
+[profile.dev.package.sat-dsp]
+opt-level = 3
+[profile.dev.package.sat-modules]
+opt-level = 3

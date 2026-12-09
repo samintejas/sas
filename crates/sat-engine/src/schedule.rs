@@ -326,7 +326,7 @@ impl Strip {
 
 /// Converts decibels to linear gain; -inf below -120 dB.
 pub fn db_to_gain(db: f32) -> f32 {
-    if db <= -120.0 { 0.0 } else { 10f32.powf(db / 20.0) }
+    if db <= -120.0 { 0.0 } else { (db * (core::f32::consts::LOG2_10 / 20.0)).exp2() }
 }
 
 /// What a node does after summing its inputs.

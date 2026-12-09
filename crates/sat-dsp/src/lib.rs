@@ -15,12 +15,13 @@ use core::f32::consts::{PI, TAU};
 
 /// The frequency of a (fractional) MIDI pitch.
 pub fn midi_hz(p: f32) -> f32 {
-    440.0 * 2f32.powf((p - 69.0) / 12.0)
+    440.0 * ((p - 69.0) / 12.0).exp2()
 }
 
 /// Decibels to linear gain.
 pub fn db_gain(db: f32) -> f32 {
-    10f32.powf(db / 20.0)
+    // 10^(db/20) as a power of two: exp2 is several times cheaper than powf
+    (db * (core::f32::consts::LOG2_10 / 20.0)).exp2()
 }
 
 /// Oscillator shapes.
@@ -123,24 +124,31 @@ impl Mode {
 pub struct Svf {
     ic1: f32,
     ic2: f32,
+    /// The cutoff, resonance and rate the coefficients below are for: they
+    /// are only worked out again (a `tan`) when one of these changes.
+    key: (f32, f32, f32),
+    coef: (f32, f32, f32, f32),
 }
 
 impl Svf {
     /// Filters one sample with cutoff `hz` and resonance `res` (0–1).
     pub fn process(&mut self, x: f32, hz: f32, res: f32, sr: f32, mode: Mode) -> f32 {
-        let hz = hz.clamp(10.0, sr * 0.45);
-        let g = (PI * hz / sr).tan();
-        let k = 2.0 - 1.98 * res.clamp(0.0, 1.0);
-        let a1 = 1.0 / (1.0 + g * (g + k));
-        let a2 = g * a1;
-        let a3 = g * a2;
+        if self.key != (hz, res, sr) || self.coef.0 == 0.0 {
+            self.key = (hz, res, sr);
+            let hz = hz.clamp(10.0, sr * 0.45);
+            let g = (PI * hz / sr).tan();
+            let k = 2.0 - 1.98 * res.clamp(0.0, 1.0);
+            let a1 = 1.0 / (1.0 + g * (g + k));
+            self.coef = (a1, g * a1, g * g * a1, k);
+        }
+        let (a1, a2, a3, k) = self.coef;
         let v3 = x - self.ic2;
         let v1 = a1 * self.ic1 + a2 * v3;
         let v2 = self.ic2 + a2 * self.ic1 + a3 * v3;
         self.ic1 = 2.0 * v1 - self.ic1;
         self.ic2 = 2.0 * v2 - self.ic2;
         if !self.ic1.is_finite() || !self.ic2.is_finite() {
-            *self = Svf::default();
+            (self.ic1, self.ic2) = (0.0, 0.0);
             return 0.0;
         }
         match mode {

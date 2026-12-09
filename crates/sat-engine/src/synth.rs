@@ -69,7 +69,7 @@ impl NoteExpr {
         Rolled {
             velocity: velocity.clamp(1.0 / 127.0, 1.0),
             pan: pan.clamp(-1.0, 1.0),
-            gain: if db == 0.0 { 1.0 } else { 10f32.powf(db / 20.0) },
+            gain: if db == 0.0 { 1.0 } else { (db * (core::f32::consts::LOG2_10 / 20.0)).exp2() },
         }
     }
 }
@@ -151,7 +151,7 @@ fn start(voices: &mut [Voice; VOICES], clock: &mut u64, e: &NoteEvent, sr: f64) 
 }
 
 fn pitch_to_hz(p: u8) -> f32 {
-    440.0 * 2f32.powf((p as f32 - 69.0) / 12.0)
+    440.0 * ((p as f32 - 69.0) / 12.0).exp2()
 }
 
 impl Synth {

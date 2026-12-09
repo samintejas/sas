@@ -121,6 +121,33 @@ struct ModState {
     /// The last input was high (for rising edges).
     hi: bool,
     hi2: bool,
+    /// The last results of `exp2`-based conversions (gains, pitches), so a
+    /// value that holds still costs nothing per sample.
+    memo: [Memo; 3],
+}
+
+/// One remembered conversion: worked out again only when its input moves.
+#[derive(Debug, Clone, Copy)]
+struct Memo {
+    x: f32,
+    y: f32,
+}
+
+impl Default for Memo {
+    fn default() -> Self {
+        Memo { x: f32::NAN, y: 0.0 }
+    }
+}
+
+impl Memo {
+    #[inline]
+    fn get(&mut self, x: f32, f: impl Fn(f32) -> f32) -> f32 {
+        if x != self.x {
+            self.x = x;
+            self.y = f(x);
+        }
+        self.y
+    }
 }
 
 /// Is a control signal high?
@@ -590,15 +617,17 @@ fn run_patch(patch: &Patch, voices: &mut [PVoice; MAX_VOICES], sr: f32) -> (f32,
                 VKind::Vco => {
                     let pitch = ins(0, v.pitch) + p[1] + p[2] / 100.0;
                     let pm = ins(1, 0.0) * p[3];
-                    (st.osc.next(Shape::from_index(p[0]), midi_hz(pitch) / sr, pm) * p[4], 0.0, 0.0)
+                    (st.osc.next(Shape::from_index(p[0]), st.memo[0].get(pitch, midi_hz) / sr, pm) * p[4], 0.0, 0.0)
                 }
                 VKind::Noise => (st.noise.sample() * p[0], 0.0, 0.0),
                 VKind::Mixer => {
-                    (ins(0, 0.0) * db_gain(p[0]) + ins(1, 0.0) * db_gain(p[1]) + ins(2, 0.0) * db_gain(p[2]), 0.0, 0.0)
+                    let [m0, m1, m2] = &mut st.memo;
+                    let g = (m0.get(p[0], db_gain), m1.get(p[1], db_gain), m2.get(p[2], db_gain));
+                    (ins(0, 0.0) * g.0 + ins(1, 0.0) * g.1 + ins(2, 0.0) * g.2, 0.0, 0.0)
                 }
                 VKind::Filter => {
                     let oct = ins(1, 0.0) * p[3] * 5.0 + (v.pitch - 60.0) / 12.0 * p[4];
-                    let hz = p[1] * 2f32.powf(oct);
+                    let hz = p[1] * st.memo[0].get(oct, f32::exp2);
                     (st.svf.process(ins(0, 0.0), hz, p[2], sr, Mode::from_index(p[0])), 0.0, 0.0)
                 }
                 VKind::Adsr => {
@@ -607,19 +636,19 @@ fn run_patch(patch: &Patch, voices: &mut [PVoice; MAX_VOICES], sr: f32) -> (f32,
                     alive |= !st.adsr.done();
                     (e, 0.0, 0.0)
                 }
-                VKind::Vca => (ins(0, 0.0) * ins(1, 1.0) * db_gain(p[0]), 0.0, 0.0),
+                VKind::Vca => (ins(0, 0.0) * ins(1, 1.0) * st.memo[0].get(p[0], db_gain), 0.0, 0.0),
                 VKind::Lfo => {
                     let sync = high(ins(1, 0.0));
                     if sync && !st.hi {
                         st.osc.phase = 0.0;
                     }
                     st.hi = sync;
-                    let hz = p[0] * 2f32.powf(ins(0, 0.0).clamp(-2.0, 2.0) * 4.0);
+                    let hz = p[0] * st.memo[0].get(ins(0, 0.0).clamp(-2.0, 2.0) * 4.0, f32::exp2);
                     let y = st.osc.next(Shape::from_index(p[1]), hz / sr, 0.0);
                     (y * p[2], (y + 1.0) * 0.5 * p[2], 0.0)
                 }
                 VKind::VoiceOut => {
-                    let s = ins(0, 0.0) * db_gain(p[0]) * v.fade.max(0.0) * v.gain;
+                    let s = ins(0, 0.0) * st.memo[0].get(p[0], db_gain) * v.fade.max(0.0) * v.gain;
                     let (gl, gr) = pan_gains((p[1] + v.pan).clamp(-1.0, 1.0));
                     l += s * gl;
                     r += s * gr;
