@@ -259,6 +259,11 @@ impl Default for ArrangeState {
     }
 }
 
+/// Whether an armed track's empty launcher slots record notes.
+fn session_records(doc: &Document, t: TrackId) -> bool {
+    doc.tracks.get(&t).is_some_and(|x| x.armed) && crate::midi_record::records_notes(doc, t)
+}
+
 /// Transport state the views show.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct TransportView {
@@ -870,6 +875,7 @@ impl ArrangeLayout {
                 RowKind::Track => match doc.slots.get(&(*scene, row.track)) {
                     Some(c) if pt.x < cell.x0 + crate::session::PLAY_W => SessionHit::Launch(row.track, *c),
                     Some(c) => SessionHit::Select(*c),
+                    None if session_records(doc, row.track) => SessionHit::Record(row.track, *scene),
                     None => SessionHit::Stop(row.track),
                 },
                 _ => SessionHit::Nothing,
@@ -1453,10 +1459,12 @@ fn draw_launcher(
             match row.kind {
                 RowKind::Track => {
                     let follows = session.following.contains(&row.track);
+                    let armed = session_records(doc, row.track);
                     for (i, (scene, _)) in l.scene_heads.iter().enumerate() {
                         let Some(cell) = l.slot_rect(row, i) else { continue };
                         let clip = doc.slots.get(&(*scene, row.track)).and_then(|id| doc.clips.get(id));
-                        let slot = crate::session::Slot { track: row.track, clip, follows, blink };
+                        let recording = session.recording.is_some_and(|(t, s, _)| t == row.track && s == *scene);
+                        let slot = crate::session::Slot { track: row.track, clip, follows, blink, armed, recording };
                         crate::session::draw_slot(p, th, session, st.selected_clip, tr, &slot, cell);
                         // a clip carrying automation shows its envelope: under
                         // its name when the row is tall, faintly behind it when not

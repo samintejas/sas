@@ -32,6 +32,10 @@ pub struct SessionView {
     pub auto: HashSet<TrackId>,
     /// When each playing clip started.
     pub started: HashMap<TrackId, Ticks>,
+    /// The slot being recorded into, and where recording starts.
+    pub recording: Option<(TrackId, SceneId, Ticks)>,
+    /// Tracks whose playing clip is being overdubbed.
+    pub overdub: HashSet<TrackId>,
 }
 
 impl SessionView {
@@ -81,6 +85,7 @@ impl SessionView {
         self.following.clear();
         self.auto.clear();
         self.started.clear();
+        self.overdub.clear();
     }
 }
 
@@ -154,6 +159,9 @@ pub enum SessionHit {
     Group(TrackId, SceneId),
     /// An empty slot or a stop button: stop that track (or group).
     Stop(TrackId),
+    /// An empty slot on an armed track (or the slot recording): record a
+    /// clip into it (or finish the one recording).
+    Record(TrackId, SceneId),
     /// Stop every clip.
     StopAll,
     /// Every track plays the arrangement again.
@@ -191,6 +199,10 @@ pub struct Slot<'d> {
     pub follows: bool,
     /// Blink phase for queued launches.
     pub blink: bool,
+    /// The track is armed to record notes: empty slots record.
+    pub armed: bool,
+    /// This slot is recording.
+    pub recording: bool,
 }
 
 /// Draws a session slot in `cell`: a clip with its launch triangle, play
@@ -232,6 +244,11 @@ pub fn draw_slot(
             };
             icons::draw(p, Icon::Play, tri, tcol);
             let ink = if playing { Rgba::hex(0x0b0b0b) } else { c.text_strong };
+            if playing && view.overdub.contains(&track) {
+                // overdubbing: the launch area turns red
+                p.rrect(play_r, 1.0, c.accent_danger.alpha(0.85));
+                icons::draw(p, Icon::Play, tri, c.text_max);
+            }
             // a clip carrying automation shows a small envelope at its right
             let env_w = if clip.envelopes.is_empty() { 0.0 } else { 16.0 };
             p.text_fit(
@@ -263,6 +280,29 @@ pub fn draw_slot(
             if sel {
                 p.rrect_stroke(cell.inset(-0.5), 1.0, 1.5, c.text_max);
             }
+        }
+        None if slot.recording => {
+            // recording: red, the dot blinking until recording starts
+            let start = view.recording.map_or(Ticks::ZERO, |(_, _, s)| s);
+            let waiting = transport.playhead < start || transport.count_in.is_some();
+            p.rrect(cell, 1.0, c.accent_danger.alpha(0.55));
+            let dot = Rect::new(cell.x0 + 6.0, cell.center().y - 5.0, cell.x0 + 16.0, cell.center().y + 5.0);
+            let lit = !waiting || blink;
+            icons::draw(p, Icon::Record, dot, if lit { c.text_max } else { c.accent_danger });
+            p.text_fit(
+                cell.x0 + 22.0,
+                cell.center().y,
+                if waiting { "waiting" } else { "recording" },
+                &TextStyle::mono(11.0, c.text_max),
+                cell.width() - 26.0,
+            );
+        }
+        None if slot.armed => {
+            // an armed track's empty slot records
+            p.rrect(cell, 1.0, c.bg_surface.alpha(0.45));
+            let r =
+                Rect::new(cell.center().x - 5.0, cell.center().y - 5.0, cell.center().x + 5.0, cell.center().y + 5.0);
+            icons::draw(p, Icon::Record, r, c.accent_danger.alpha(0.75));
         }
         None => {
             p.rrect(cell, 1.0, c.bg_surface.alpha(0.45));
