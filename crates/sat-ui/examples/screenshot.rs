@@ -516,6 +516,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         },
         settings: settings.as_ref(),
+        file_menu: false,
         drag_clip: None,
     };
     let t = std::time::Instant::now();

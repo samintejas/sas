@@ -10,6 +10,13 @@ use crate::paint::{Align, Painter, TextStyle};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(missing_docs)]
 pub enum Act {
+    // project
+    NewProject,
+    OpenProject,
+    SaveProject,
+    SaveAs,
+    ExportSong,
+    ExportLoop,
     // clips
     Split,
     Duplicate,

@@ -78,6 +78,7 @@ fn renders_the_arrange_view() {
         bank: &sat_ui::bank::BankView::default(),
         browser: &sat_ui::browser::BrowserView::default(),
         settings: None,
+        file_menu: false,
         drag_clip: None,
     };
     let (w, h) = (1280u32, 800u32);
@@ -152,6 +153,7 @@ fn renders_the_mixer() {
         bank: &sat_ui::bank::BankView::default(),
         browser: &sat_ui::browser::BrowserView::default(),
         settings: None,
+        file_menu: false,
         drag_clip: None,
     };
     let (w, h) = (1280u32, 800u32);
