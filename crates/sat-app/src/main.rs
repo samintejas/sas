@@ -46,6 +46,7 @@ mod audio;
 mod cushion;
 mod export;
 mod input;
+mod midi;
 mod plugins;
 mod prefs;
 mod project;
@@ -126,10 +127,22 @@ struct Playback {
     play_start: Ticks,
     /// Dropouts already reported.
     xruns_seen: u32,
+    /// MIDI controllers.
+    midi: midi::Midi,
+    /// The live targets the engine was last told.
+    live_sent: Option<sat_engine::LiveTargets>,
+    /// Whether the MIDI light was lit when last drawn.
+    midi_lit_drawn: bool,
 }
 
 impl Playback {
-    fn start(doc: &Document, pool: sat_disk::Pool, bundle: Option<&Path>, buffer: Option<u32>) -> Playback {
+    fn start(
+        doc: &Document,
+        pool: sat_disk::Pool,
+        bundle: Option<&Path>,
+        buffer: Option<u32>,
+        midi_inputs: std::collections::BTreeMap<String, bool>,
+    ) -> Playback {
         let rate = audio::device_rate().unwrap_or(FALLBACK_RATE);
         let mut hosts = plugins::Hosts::default();
         hosts.set_bundle(bundle);
@@ -147,6 +160,9 @@ impl Playback {
             hosts,
             play_start: Ticks::ZERO,
             xruns_seen: 0,
+            midi: midi::Midi::new(midi_inputs),
+            live_sent: None,
+            midi_lit_drawn: false,
         };
         p.open_output(doc, buffer);
         p
@@ -165,7 +181,10 @@ impl Playback {
         let _ = handle.send(Command::SetLoop(self.compiled.loop_samples(doc)));
         let at = self.compiled.tempo.tick_to_secs(here.0 as f64) * self.compiled.schedule.sample_rate();
         let _ = handle.send(Command::Locate(at.round() as i64));
-        match audio::start(engine, MAX_BLOCK, buffer) {
+        // the fresh engine has no live targets yet
+        self.live_sent = None;
+        let feed = (self.midi.attach(), self.midi.epoch());
+        match audio::start(engine, MAX_BLOCK, buffer, Some(feed)) {
             Ok(out) => {
                 self.handle = Some(handle);
                 self.output = Some(out);
@@ -530,6 +549,28 @@ fn monitored(doc: &Document) -> bool {
         sat_doc::Monitor::Auto => t.armed,
         sat_doc::Monitor::Off => false,
     })
+}
+
+/// The tracks notes from MIDI controllers play, as in Live: the armed
+/// tracks, or the selected track when none is armed, plus any track that
+/// always hears its input. A track whose monitoring is off hears nothing.
+fn live_tracks(doc: &Document, selected: Option<TrackId>) -> Vec<TrackId> {
+    let plays = |t: &&sat_doc::Track| t.kind == TrackKind::Track && t.monitor != sat_doc::Monitor::Off;
+    let mut out: Vec<TrackId> = doc
+        .tracks
+        .values()
+        .filter(plays)
+        .filter(|t| t.armed || t.monitor == sat_doc::Monitor::In)
+        .map(|t| t.id)
+        .collect();
+    let any_armed = doc.tracks.values().any(|t| t.armed && t.kind == TrackKind::Track);
+    if !any_armed
+        && let Some(t) = selected.and_then(|t| doc.tracks.get(&t)).filter(|t| plays(t))
+        && !out.contains(&t.id)
+    {
+        out.push(t.id);
+    }
+    out
 }
 
 /// Clip time snapped to the sixteenth it falls in.
@@ -1084,6 +1125,7 @@ impl App {
             macro_folds: self.macro_folds,
             pointer: self.cursor,
             status: &self.playback.status,
+            midi: self.playback.midi.listening().then(|| self.playback.midi.lit()),
             ui_scale: self.ui_scale,
             panel: self.panel,
             mixer_scroll: self.mixer_scroll,
@@ -4975,6 +5017,28 @@ impl App {
             xruns: out.map_or(0, |o| o.health.xruns()),
             load: out.map_or(0.0, |o| o.health.load()),
             realtime: out.is_some_and(|o| o.health.realtime()),
+            midi: self
+                .playback
+                .midi
+                .ports
+                .iter()
+                .map(|p| sat_ui::settings::MidiPortView {
+                    label: p.label.clone(),
+                    on: p.on,
+                    open: p.is_open(),
+                    lit: p.lit(),
+                    error: p.error.clone().unwrap_or_default(),
+                })
+                .collect(),
+            midi_error: self.playback.midi.error.clone().unwrap_or_default(),
+            midi_targets: {
+                let doc = self.history.doc();
+                live_tracks(doc, self.arrange.selected_track)
+                    .into_iter()
+                    .filter(|t| self.playback.compiled.player(*t).is_some())
+                    .map(|t| doc.tracks[&t].name.clone())
+                    .collect()
+            },
         }
     }
 
@@ -4988,6 +5052,7 @@ impl App {
             note_len: self.note_len,
             stop_returns: self.stop_returns,
             buffer: self.buffer,
+            midi_inputs: self.playback.midi.choices().clone(),
             dock,
         }
     }
@@ -5014,6 +5079,7 @@ impl App {
                 self.input_failed = false;
                 self.playback.open_output(self.history.doc(), b);
             }
+            SettingsHit::MidiInput(i, on) => self.playback.midi.set_on(i, on),
             SettingsHit::Inside => return,
         }
         self.prefs().save();
@@ -5592,6 +5658,19 @@ impl App {
         el.exit();
     }
 
+    /// Tells the engine which instruments MIDI controllers play, when that
+    /// changed (arming, monitoring, selection or a recompile).
+    fn sync_live(&mut self) {
+        let doc = self.history.doc();
+        let nodes =
+            live_tracks(doc, self.arrange.selected_track).into_iter().filter_map(|t| self.playback.compiled.player(t));
+        let targets = sat_engine::LiveTargets::new(nodes);
+        if self.playback.live_sent != Some(targets) && self.playback.handle.is_some() {
+            self.playback.send(Command::LiveTargets(targets));
+            self.playback.live_sent = Some(targets);
+        }
+    }
+
     fn metering(&self) -> bool {
         // a monitored input moves its meters even while stopped
         self.levels.values().any(|(l, r)| *l > 0.0 || *r > 0.0)
@@ -5722,11 +5801,15 @@ impl ApplicationHandler for App {
         if self.quit {
             return self.quit(el);
         }
-        if self.playback.check_health()
+        let midi_changed = self.playback.midi.poll();
+        let lit = self.playback.midi.lit();
+        let lights = midi_changed || lit != std::mem::replace(&mut self.playback.midi_lit_drawn, lit);
+        if (self.playback.check_health() || lights)
             && let Some(g) = &self.gfx
         {
             g.window.request_redraw();
         }
+        self.sync_live();
         let v = self.history.version();
         if self.drag.is_none() && self.project.autosave(self.history.doc(), self.playback.pool.sounds(), v, false) {
             self.update_title();
@@ -5738,10 +5821,13 @@ impl ApplicationHandler for App {
                 g.window.request_redraw();
             }
             el.set_control_flow(ControlFlow::WaitUntil(self.last_frame + Duration::from_millis(8)));
-        } else if let Some(at) = self.project.next_autosave(v) {
-            el.set_control_flow(ControlFlow::WaitUntil(at));
         } else {
-            el.set_control_flow(ControlFlow::Wait);
+            // wake for the next autosave, the MIDI port scan and the
+            // activity light going out
+            let midi = &self.playback.midi;
+            let light = midi.last_activity.map(|t| t + midi::LIGHT).filter(|t| *t > Instant::now());
+            let at = [self.project.next_autosave(v), Some(midi.next_wake()), light].into_iter().flatten().min();
+            el.set_control_flow(at.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
         }
     }
 }
@@ -5855,8 +5941,8 @@ fn main() {
         }
         return;
     }
-    let buffer = prefs::Prefs::load(prefs::Prefs::defaults()).buffer;
-    let playback = Playback::start(&doc, pool, args.project.as_deref(), buffer);
+    let saved = prefs::Prefs::load(prefs::Prefs::defaults());
+    let playback = Playback::start(&doc, pool, args.project.as_deref(), saved.buffer, saved.midi_inputs);
     let mut arrange = ArrangeState {
         selected_clip: selected,
         selected_track: selected.and_then(|c| doc.clips.get(&c)).map(|c| c.track),
@@ -5957,5 +6043,41 @@ fn main() {
         quit: false,
     };
     let el = EventLoop::new().expect("event loop");
+    let proxy = el.create_proxy();
+    app.playback.midi.set_waker(move || {
+        let _ = proxy.send_event(());
+    });
     el.run_app(&mut app).expect("run");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sat_doc::{Op, TrackFlag, apply};
+
+    #[test]
+    fn controllers_play_the_armed_tracks_or_else_the_selected_one() {
+        let mut doc = Document::new(1);
+        let (a, op) = Op::add_track("a", None, 0);
+        apply(&mut doc, op).unwrap();
+        let (b, op) = Op::add_track("b", None, 1);
+        apply(&mut doc, op).unwrap();
+        let (c, op) = Op::add_track("c", None, 2);
+        apply(&mut doc, op).unwrap();
+        assert_eq!(live_tracks(&doc, None), vec![]);
+        assert_eq!(live_tracks(&doc, Some(b)), vec![b], "nothing armed: the selected track");
+        apply(&mut doc, Op::SetTrackFlag { id: a, flag: TrackFlag::Arm, on: true }).unwrap();
+        assert_eq!(live_tracks(&doc, Some(b)), vec![a], "armed tracks win over the selection");
+        apply(&mut doc, Op::SetMonitor { id: c, monitor: sat_doc::Monitor::In }).unwrap();
+        let mut got = live_tracks(&doc, Some(b));
+        got.sort();
+        let mut want = vec![a, c];
+        want.sort();
+        assert_eq!(got, want, "a track that always hears its input plays too");
+        apply(&mut doc, Op::SetMonitor { id: a, monitor: sat_doc::Monitor::Off }).unwrap();
+        assert_eq!(live_tracks(&doc, Some(b)), vec![c], "monitoring off: silent even when armed");
+        apply(&mut doc, Op::SetTrackFlag { id: a, flag: TrackFlag::Arm, on: false }).unwrap();
+        apply(&mut doc, Op::SetMonitor { id: c, monitor: sat_doc::Monitor::Auto }).unwrap();
+        assert_eq!(live_tracks(&doc, Some(c)), vec![c]);
+    }
 }

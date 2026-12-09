@@ -224,6 +224,9 @@ pub struct Frame<'a> {
     pub pointer: Point,
     /// The audio device, for the status bar.
     pub status: &'a str,
+    /// MIDI input for the status bar's light: `None` when no input is
+    /// open, else whether a message just arrived.
+    pub midi: Option<bool>,
     /// The interface scale, for the status bar.
     pub ui_scale: f64,
     /// What the bottom panel shows.
@@ -796,6 +799,15 @@ fn status_bar(p: &mut Painter<'_>, th: &Theme, f: &Frame<'_>, sl: &ShellLayout) 
         let w = p.text(rx, cy, &t.name, &TextStyle::sans(11.0, c.text_strong), Align::Right);
         p.rect(Rect::new(rx - w - 14.0, cy - 4.0, rx - w - 6.0, cy + 4.0), th.track(t.color.0));
         rx -= w + 26.0;
+        p.vline(rx + 6.0, cy - 6.0, cy + 6.0, c.border_default);
+    }
+    // the MIDI light, as in Live's top right
+    if let Some(lit) = f.midi {
+        let col = if lit { c.accent_primary } else { c.text_secondary };
+        let w = p.text(rx, cy, "midi", &TextStyle::mono(10.0, col), Align::Right);
+        let dot = Rect::new(rx - w - 12.0, cy - 3.0, rx - w - 6.0, cy + 3.0);
+        p.rrect(dot, 3.0, if lit { c.accent_primary } else { c.border_default });
+        rx -= w + 22.0;
         p.vline(rx + 6.0, cy - 6.0, cy + 6.0, c.border_default);
     }
     let edited = if f.edited { " •" } else { "" };
