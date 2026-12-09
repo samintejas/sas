@@ -259,6 +259,11 @@ impl Default for ArrangeState {
     }
 }
 
+/// Whether an armed track's empty launcher slots record notes.
+fn session_records(doc: &Document, t: TrackId) -> bool {
+    doc.tracks.get(&t).is_some_and(|x| x.armed) && crate::midi_record::records_notes(doc, t)
+}
+
 /// Transport state the views show.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct TransportView {
@@ -881,6 +886,7 @@ impl ArrangeLayout {
                 RowKind::Track => match doc.slots.get(&(*scene, row.track)) {
                     Some(c) if pt.x < cell.x0 + crate::session::PLAY_W => SessionHit::Launch(row.track, *c),
                     Some(c) => SessionHit::Select(*c),
+                    None if session_records(doc, row.track) => SessionHit::Record(row.track, *scene),
                     None => SessionHit::Stop(row.track),
                 },
                 RowKind::Lane(id) if doc.tracks.get(&row.track).is_some_and(|t| t.kind.has_clips()) => {
@@ -1480,11 +1486,13 @@ fn draw_launcher(
             match row.kind {
                 RowKind::Track => {
                     let follows = session.following.contains(&row.track);
+                    let armed = session_records(doc, row.track);
                     for (i, (scene, _)) in l.scene_heads.iter().enumerate() {
                         let Some(cell) = l.slot_rect(row, i) else { continue };
                         let clip = doc.slots.get(&(*scene, row.track)).and_then(|id| doc.clips.get(id));
+                        let recording = session.recording.is_some_and(|(t, s, _)| t == row.track && s == *scene);
                         let col = crate::session::Col::Track(row.track);
-                        let slot = crate::session::Slot { col, clip, follows, blink };
+                        let slot = crate::session::Slot { col, clip, follows, blink, armed, recording };
                         crate::session::draw_slot(p, th, session, st.selected_clip, tr, &slot, cell);
                         // a clip carrying automation shows its envelope: under
                         // its name when the row is tall, faintly behind it when not
@@ -1512,7 +1520,8 @@ fn draw_launcher(
                         let Some(cell) = l.slot_rect(row, i) else { continue };
                         let clip = doc.auto_slots.get(&(*scene, lane.target.clone())).and_then(|id| doc.clips.get(id));
                         let col = crate::session::Col::Lane(&lane.target);
-                        let slot = crate::session::Slot { col, clip, follows: false, blink };
+                        let slot =
+                            crate::session::Slot { col, clip, follows: false, blink, armed: false, recording: false };
                         crate::session::draw_slot(p, th, session, st.selected_clip, tr, &slot, cell);
                         // the clip's curve, behind its name
                         if let Some(clip) = clip {

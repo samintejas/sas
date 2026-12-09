@@ -460,6 +460,68 @@ struct Recording {
     wrapped: bool,
     /// The playhead at the last poll.
     last_tick: Ticks,
+    /// The notes played so far on a straight timeline (loop wraps undone),
+    /// for launcher recordings.
+    lin: Vec<sat_ui::midi_record::Played>,
+    unwrap: sat_ui::midi_record::Unwrap,
+    head_unwrap: sat_ui::midi_record::Unwrap,
+    /// The playhead on that straight timeline.
+    lin_head: Ticks,
+    /// Recording into a launcher slot.
+    slot: Option<SlotRec>,
+    /// Launched clips being overdubbed: track, clip, where it started.
+    session_clips: Vec<(TrackId, ClipId, Ticks)>,
+}
+
+impl Recording {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        here: Ticks,
+        loop_ticks: Option<(Ticks, Ticks)>,
+        tracks: Vec<TrackId>,
+        start: f64,
+        looping: Option<(f64, f64)>,
+        skip: usize,
+        midi_tracks: Vec<TrackId>,
+        session_clips: Vec<(TrackId, ClipId, Ticks)>,
+    ) -> Recording {
+        let len = loop_ticks.map_or(Ticks::ZERO, |(a, b)| b - a);
+        let mut unwrap = sat_ui::midi_record::Unwrap::new(len);
+        let mut head_unwrap = sat_ui::midi_record::Unwrap::new(len);
+        unwrap.at(here);
+        let lin_head = head_unwrap.at(here);
+        Recording {
+            tracks,
+            start,
+            looping,
+            l: Vec::new(),
+            r: Vec::new(),
+            skip,
+            midi_tracks,
+            played: Vec::new(),
+            start_tick: here,
+            loop_ticks,
+            wrapped: false,
+            last_tick: here,
+            lin: Vec::new(),
+            unwrap,
+            head_unwrap,
+            lin_head,
+            slot: None,
+            session_clips,
+        }
+    }
+}
+
+/// A launcher slot being recorded into (positions on the straight timeline).
+struct SlotRec {
+    track: TrackId,
+    scene: sat_doc::SceneId,
+    start: Ticks,
+    /// Where it ends, once asked to.
+    end: Option<Ticks>,
+    /// The clip, once made (just before the end, so it plays on the beat).
+    made: Option<ClipId>,
 }
 
 /// A drag on an audio clip in the arrange view.
@@ -634,6 +696,15 @@ fn live_tracks(doc: &Document, selected: Option<TrackId>) -> Vec<TrackId> {
         out.push(t.id);
     }
     out
+}
+
+/// How far ahead of `here` the playhead reaches `next`, going round the
+/// loop if `next` is behind it.
+fn ahead(here: Ticks, next: Ticks, looping: Option<(Ticks, Ticks)>) -> Ticks {
+    match looping {
+        Some((a, b)) if next < here => (b - here) + (next - a),
+        _ => Ticks((next - here).0.max(0)),
+    }
 }
 
 /// Clip time snapped to the sixteenth it falls in.
@@ -1152,6 +1223,7 @@ impl App {
 
     fn redraw(&mut self) {
         self.poll_recording();
+        self.poll_slot();
         if self.input.is_none() && !self.input_failed && monitored(self.history.doc()) {
             self.ensure_input();
         }
@@ -1381,20 +1453,16 @@ impl App {
             }
             _ => 0,
         };
-        self.rec = Some(Recording {
-            tracks,
-            start,
-            looping,
-            l: Vec::new(),
-            r: Vec::new(),
-            skip,
-            midi_tracks,
-            played: Vec::new(),
-            start_tick: here,
-            loop_ticks,
-            wrapped: false,
-            last_tick: here,
-        });
+        // armed tracks playing a launched clip overdub into it
+        let (session_clips, midi_tracks): (Vec<TrackId>, Vec<TrackId>) = midi_tracks
+            .into_iter()
+            .partition(|t| self.session.following.contains(t) && self.session.playing.contains_key(t));
+        let session_clips: Vec<(TrackId, ClipId, Ticks)> = session_clips
+            .into_iter()
+            .filter_map(|t| Some((t, *self.session.playing.get(&t)?, *self.session.started.get(&t)?)))
+            .collect();
+        self.session.overdub = session_clips.iter().map(|(t, _, _)| *t).collect();
+        self.rec = Some(Recording::new(here, loop_ticks, tracks, start, looping, skip, midi_tracks, session_clips));
         self.playback.send(Command::SetRecording(true));
         if !self.playback.playing {
             if count_in > 0 {
@@ -1451,6 +1519,7 @@ impl App {
             rec.wrapped = true;
         }
         rec.last_tick = here;
+        rec.lin_head = rec.head_unwrap.at(here);
         if let Some(h) = &mut pb.handle {
             while let Some(heard) = h.heard() {
                 let raw = Ticks(tempo.sample_to_tick(heard.pos as f64, sr).round() as i64);
@@ -1462,6 +1531,8 @@ impl App {
                 {
                     at += b - a;
                 }
+                let lin = rec.unwrap.at(Ticks(tempo.sample_to_tick(heard.pos as f64 - comp, sr).round() as i64));
+                rec.lin.push(sat_ui::midi_record::Played { at: lin, msg: heard.msg });
                 rec.played.push(sat_ui::midi_record::Played { at: at.max(Ticks::ZERO), msg: heard.msg });
             }
         }
@@ -1472,7 +1543,23 @@ impl App {
         self.poll_recording();
         let Some(mut rec) = self.rec.take() else { return };
         self.playback.send(Command::SetRecording(false));
+        self.session.overdub.clear();
+        if let Some(slot) = rec.slot.take() {
+            return self.finish_slot(&rec, slot);
+        }
         let mut ops = Vec::new();
+        // notes over launched clips go into them
+        for (_, clip, started) in &rec.session_clips {
+            let doc = self.history.doc();
+            ops.extend(sat_ui::midi_record::overdub_clip_ops(
+                doc,
+                *clip,
+                *started,
+                &rec.lin,
+                rec.lin_head,
+                self.rec_quantize,
+            ));
+        }
         // notes onto the tracks that play them
         let mut made = None;
         if !rec.midi_tracks.is_empty() {
@@ -1521,6 +1608,140 @@ impl App {
             self.edit("record", ops);
             if let Some(c) = made {
                 self.select_clip(c);
+            }
+        }
+    }
+
+    /// A press on a launcher slot that records: starts recording into it,
+    /// or (on the slot recording) ends the recording at the next launch
+    /// line, where the new clip starts playing.
+    fn record_slot(&mut self, track: TrackId, scene: sat_doc::SceneId) {
+        let here = self.playback.playhead();
+        let doc = self.history.doc();
+        if let Some(rec) = &mut self.rec {
+            if let Some(slot) = &mut rec.slot
+                && slot.track == track
+                && slot.scene == scene
+            {
+                if slot.end.is_none() {
+                    let next = sat_ui::session::launch_tick(doc, here, self.playback.playing);
+                    rec.lin_head = rec.head_unwrap.at(here);
+                    let end = rec.lin_head + ahead(here, next, rec.loop_ticks);
+                    let bar = doc.meter_map().map_or(Ticks::quarters(4), |m| m.sig_at(here).bar_len());
+                    // asked to end before it began: one bar
+                    slot.end = Some(if end <= slot.start { slot.start + bar } else { end });
+                }
+                return;
+            }
+            self.stop_recording();
+        }
+        let doc = self.history.doc();
+        let playing = self.playback.playing;
+        let start_raw = sat_ui::session::launch_tick(doc, here, playing);
+        let lr = doc.loop_range;
+        let loop_ticks = (lr.enabled && lr.end > lr.start).then_some((lr.start, lr.end));
+        // the track's clip stops where recording starts
+        self.launch(vec![(track, None)], Vec::new());
+        let mut rec = Recording::new(here, loop_ticks, Vec::new(), 0.0, None, 0, Vec::new(), Vec::new());
+        let start = rec.lin_head + ahead(here, start_raw, loop_ticks);
+        rec.slot = Some(SlotRec { track, scene, start, end: None, made: None });
+        self.rec = Some(rec);
+        self.session.recording = Some((track, scene, start_raw));
+        self.playback.send(Command::SetRecording(true));
+        if !playing {
+            if self.count_in > 0 {
+                let doc = self.history.doc().clone();
+                self.playback.count_in(&doc, self.count_in);
+            } else {
+                self.playback.toggle();
+            }
+        }
+    }
+
+    /// Makes the recorded slot's clip just before its end, so it starts
+    /// playing on the line; the notes played up to the end are written once
+    /// they are all in.
+    fn poll_slot(&mut self) {
+        let Some(rec) = &self.rec else { return };
+        let Some(slot) = &rec.slot else { return };
+        let Some(end) = slot.end else { return };
+        let sr = self.playback.compiled.schedule.sample_rate();
+        let tempo = &self.playback.compiled.tempo;
+        // a quarter second ahead, and the notes' own delay after
+        let secs = |t: Ticks| tempo.tick_to_secs(t.0 as f64);
+        let head = secs(rec.lin_head);
+        let comp = self.playback.output.as_ref().map_or(0.0, |o| o.buffer as f64 / sr + o.latency());
+        if slot.made.is_none() && head >= secs(end) - 0.25 {
+            let (track, scene, start) = (slot.track, slot.scene, slot.start);
+            let notes = sat_ui::midi_record::slot_notes(&rec.lin, start, end, self.rec_quantize);
+            let doc = self.history.doc();
+            let Some((clip, ops)) = sat_ui::midi_record::slot_clip_ops(doc, track, scene, notes, end - start) else {
+                self.rec = None;
+                return;
+            };
+            self.history.begin_gesture("record clip");
+            self.edit("record clip", ops);
+            // it plays from the end, on the line
+            let here = self.playback.playhead();
+            let lin_here = self.rec.as_mut().map_or(here, |r| {
+                r.lin_head = r.head_unwrap.at(here);
+                r.lin_head
+            });
+            let mut at = here + (end - lin_here);
+            if let Some((a, b)) = self.rec.as_ref().and_then(|r| r.loop_ticks)
+                && at >= b
+            {
+                at = a + (at - b);
+            }
+            let sample = self.playback.compiled.sample(at);
+            if let Some(cmd) = self.playback.compiled.launch(track, Some(clip), sample) {
+                self.playback.send(cmd);
+                self.session.queued.insert(track, (Some(clip), at));
+            }
+            if let Some(slot) = self.rec.as_mut().and_then(|r| r.slot.as_mut()) {
+                slot.made = Some(clip);
+            }
+            self.select_clip(clip);
+            return;
+        }
+        if slot.made.is_some() && head >= secs(end) + comp + 0.05 {
+            self.stop_recording();
+        }
+    }
+
+    /// Ends a launcher recording: its clip gets every note played up to its
+    /// end (rounded up to whole bars when the transport stopped first).
+    fn finish_slot(&mut self, rec: &Recording, slot: SlotRec) {
+        self.session.recording = None;
+        let doc = self.history.doc();
+        let end = slot.end.unwrap_or_else(|| {
+            let bar = doc.meter_map().map_or(Ticks::quarters(4), |m| m.sig_at(slot.start).bar_len()).0.max(1);
+            let len = (rec.lin_head - slot.start).0.max(1);
+            slot.start + Ticks(((len + bar - 1) / bar) * bar)
+        });
+        let notes = sat_ui::midi_record::slot_notes(&rec.lin, slot.start, end, self.rec_quantize);
+        match slot.made {
+            Some(clip) => {
+                // the notes that came in since it was made
+                if let Some(m) = sat_modules::editing_source(doc, clip) {
+                    let now: Vec<sat_doc::Note> =
+                        doc.pattern(m, clip).map(|p| p.notes.iter().copied().collect()).unwrap_or_default();
+                    if now != notes {
+                        self.edit(
+                            "record clip",
+                            vec![Op::WritePattern { module: m, clip, notes: notes.into_iter().collect() }],
+                        );
+                    }
+                }
+                self.history.end_gesture();
+            }
+            None => {
+                if let Some((clip, ops)) =
+                    sat_ui::midi_record::slot_clip_ops(doc, slot.track, slot.scene, notes, end - slot.start)
+                {
+                    self.edit("record clip", ops);
+                    self.select_clip(clip);
+                }
             }
         }
     }
@@ -1718,6 +1939,7 @@ impl App {
                 columns.iter().map(|t| (*t, slot(scene, *t))).collect()
             }
             SessionHit::Stop(t) => sat_ui::session::tracks_of(doc, t).into_iter().map(|t| (t, None)).collect(),
+            SessionHit::Record(t, scene) => return self.record_slot(t, scene),
             SessionHit::StopAll => {
                 lanes = session.lanes.keys().chain(session.lane_queued.keys()).map(|x| (x.clone(), None)).collect();
                 lanes.sort();
@@ -2918,7 +3140,7 @@ impl App {
                 ];
                 (rows, Target::LaneRange { lane, start, end, scene: Some(scene) })
             }
-            Hit::Session(sat_ui::session::SessionHit::Stop(t))
+            Hit::Session(sat_ui::session::SessionHit::Stop(t) | sat_ui::session::SessionHit::Record(t, _))
                 if doc.tracks.get(&t).is_some_and(|x| x.kind == TrackKind::Track) =>
             {
                 // an empty slot: an automation clip of the loop's automation

@@ -259,6 +259,127 @@ pub fn record_ops(doc: &Document, track: TrackId, take: &Take) -> (Option<ClipId
     (Some(id), batch.ops)
 }
 
+/// Notes played a little before a launcher recording starts still land
+/// on its first beat (players often come in early).
+pub const EARLY: Ticks = Ticks(sat_doc::sat_time::PPQ / 8);
+
+/// The notes of a launcher recording from `start` to `end` (linear
+/// timeline ticks, the loop unwrapped), relative to `start` and quantized.
+pub fn slot_notes(played: &[Played], start: Ticks, end: Ticks, quantize: Option<Ticks>) -> Vec<Note> {
+    let mut out: Vec<Note> = notes(played, end, None)
+        .into_iter()
+        .filter(|n| n.start >= start - EARLY && n.start < end)
+        .map(|n| {
+            let s = n.start.max(start);
+            Note { start: s - start, len: n.len.min(end - s), ..n }
+        })
+        .collect();
+    if let Some(q) = quantize {
+        out = quantized(out, q).into_iter().map(|n| Note { start: n.start.min(end - start - MIN_NOTE), ..n }).collect();
+    }
+    out
+}
+
+/// A track's piano roll, and the op that adds one to its source grid if it
+/// has none.
+fn roll_for(doc: &Document, track: TrackId) -> Option<(ModuleId, Option<Op>)> {
+    if let Some(m) = track_roll(doc, track) {
+        return Some((m, None));
+    }
+    let g = doc.tracks.get(&track)?.source_grid?;
+    let y = doc.modules_on(g).map(|m| m.pos.1 + 160.0).fold(40.0f32, f32::max);
+    let (id, op) = sat_modules::add_module(doc, g, sat_modules::PIANO_ROLL, (40.0, y));
+    Some((id, Some(op)))
+}
+
+/// The ops for a new looping clip in launcher slot (`scene`, `track`),
+/// `len` long, holding `notes` (relative to its start); its id and the ops.
+pub fn slot_clip_ops(
+    doc: &Document,
+    track: TrackId,
+    scene: SceneId,
+    notes: Vec<Note>,
+    len: Ticks,
+) -> Option<(ClipId, Vec<Op>)> {
+    let tr = doc.tracks.get(&track).filter(|t| t.kind == TrackKind::Track)?;
+    let (roll, add) = roll_for(doc, track)?;
+    let id = ClipId::new();
+    let n = doc.clips_on(track).count();
+    let mut ops: Vec<Op> = add.into_iter().collect();
+    ops.extend([
+        Op::AddClip { id, track, name: format!("rec {}", n + 1), color: tr.color, length: len, looped: true, seed: 1 },
+        Op::Connect { id: CableId::new(), from: PortRef::new(roll, "notes"), to: Endpoint::Inlet(id) },
+        Op::WritePattern { module: roll, clip: id, notes: notes.into_iter().collect() },
+        Op::SetSlot { scene, track, clip: Some(id) },
+    ]);
+    Some((id, ops))
+}
+
+/// The op that adds `notes` played over a launched clip (linear ticks,
+/// the clip having started at `started`) into it, wrapped round its length.
+pub fn overdub_clip_ops(
+    doc: &Document,
+    clip: ClipId,
+    started: Ticks,
+    played: &[Played],
+    end: Ticks,
+    quantize: Option<Ticks>,
+) -> Vec<Op> {
+    let Some(c) = doc.clips.get(&clip) else { return Vec::new() };
+    let Some(m) = roll_of(doc, clip) else { return Vec::new() };
+    let len = c.length.0.max(1);
+    let mut add = notes(played, end, None);
+    if let Some(q) = quantize {
+        // on the clip's own grid
+        add = quantized(add.into_iter().map(|n| Note { start: n.start - started, ..n }).collect(), q)
+            .into_iter()
+            .map(|n| Note { start: n.start + started, ..n })
+            .collect();
+    }
+    if add.is_empty() {
+        return Vec::new();
+    }
+    let mut all: Vec<Note> = doc.pattern(m, clip).map(|p| p.notes.iter().copied().collect()).unwrap_or_default();
+    for n in add {
+        let rel = (n.start - started).0.rem_euclid(len);
+        all.push(Note { start: Ticks(rel), len: Ticks(n.len.0.min(len)), ..n });
+    }
+    all.sort_by_key(|n| (n.start, n.pitch));
+    vec![Op::WritePattern { module: m, clip, notes: all.into_iter().collect() }]
+}
+
+/// Turns loop-wrapped timeline positions back into a straight line: each
+/// time a position jumps back by more than half the loop, a loop length
+/// is added from then on.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Unwrap {
+    /// The loop's length (zero: no loop).
+    pub loop_len: Ticks,
+    off: i64,
+    prev: Option<i64>,
+}
+
+impl Unwrap {
+    /// For a loop `loop_len` long (zero: none).
+    pub fn new(loop_len: Ticks) -> Unwrap {
+        Unwrap { loop_len, off: 0, prev: None }
+    }
+
+    /// `t` on the straight line.
+    pub fn at(&mut self, t: Ticks) -> Ticks {
+        let l = self.loop_len.0;
+        if let Some(p) = self.prev
+            && l > 0
+            && t.0 + self.off < p - l / 2
+        {
+            self.off += l;
+        }
+        let v = t.0 + self.off;
+        self.prev = Some(self.prev.map_or(v, |p| p.max(v)));
+        Ticks(v)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,5 +509,45 @@ mod tests {
         let p = doc.placements.values().find(|p| p.clip == c).unwrap();
         assert_eq!((p.start.0, p.length.0), (BAR, BAR * 2));
         assert_eq!(clip_notes(&doc, c), vec![(0, 60), (0, 62)], "both passes, quantized");
+    }
+
+    #[test]
+    fn launcher_recordings_make_looping_slot_clips() {
+        let (mut doc, t) = doc_with_track();
+        let scene = SceneId::new();
+        apply(&mut doc, Op::AddScene { id: scene, name: "a".into(), index: 0 }).unwrap();
+        // one early note, one inside, one past the end
+        let played =
+            vec![on(BAR - 50, 60), off(BAR + 100, 60), on(BAR * 2, 62), off(BAR * 2 + 80, 62), on(BAR * 3 + 1, 64)];
+        let n = slot_notes(&played, Ticks(BAR), Ticks(BAR * 3), None);
+        assert_eq!(n.iter().map(|n| (n.start.0, n.pitch)).collect::<Vec<_>>(), vec![(0, 60), (BAR, 62)]);
+        let (c, ops) = slot_clip_ops(&doc, t, scene, n, Ticks(BAR * 2)).unwrap();
+        run(&mut doc, ops);
+        assert_eq!(doc.slots.get(&(scene, t)), Some(&c));
+        assert!(doc.clips[&c].looped);
+        assert_eq!(clip_notes(&doc, c), vec![(0, 60), (BAR, 62)]);
+        // overdub while it plays from bar 5: wraps round its two bars
+        let ops = overdub_clip_ops(
+            &doc,
+            c,
+            Ticks(BAR * 4),
+            &[on(BAR * 7 + 30, 67), off(BAR * 7 + 90, 67)],
+            Ticks(BAR * 8),
+            None,
+        );
+        run(&mut doc, ops);
+        assert_eq!(clip_notes(&doc, c), vec![(0, 60), (BAR, 62), (BAR + 30, 67)]);
+    }
+
+    #[test]
+    fn unwrap_straightens_loop_wraps() {
+        let mut u = Unwrap::new(Ticks(1000));
+        let got: Vec<i64> = [100, 900, 980, 20, 500, 990, 5].iter().map(|t| u.at(Ticks(*t)).0).collect();
+        assert_eq!(got, vec![100, 900, 980, 1020, 1500, 1990, 2005]);
+        // a note stamped a little earlier than the last one stays put
+        let mut u = Unwrap::new(Ticks(1000));
+        assert_eq!((u.at(Ticks(500)).0, u.at(Ticks(480)).0), (500, 480));
+        let mut none = Unwrap::new(Ticks::ZERO);
+        assert_eq!((none.at(Ticks(900)).0, none.at(Ticks(10)).0), (900, 10));
     }
 }
