@@ -602,17 +602,18 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
             PanelView::Clip => {
                 let clip = f.arrange.selected_clip;
                 let audio = clip.filter(|c| f.doc.clips.get(c).is_some_and(|c| c.audio.is_some()));
-                match clip.and_then(|c| steps::source(f.doc, c)).map(|(_, e)| e) {
+                let pick = f.arrange.panel_source;
+                match clip.and_then(|c| steps::source(f.doc, c, pick)).map(|(_, e)| e) {
                     _ if audio.is_some() => {
                         ae = audio.and_then(|c| crate::audio_edit::draw(p, th, f.doc, c, f.sounds, sl.panel))
                     }
                     Some(sat_modules::Editor::Euclid | sat_modules::Editor::Turing) => {
-                        sg = steps::draw(p, th, f.doc, clip, f.steps, &f.transport, sl.panel)
+                        sg = steps::draw(p, th, f.doc, clip, pick, f.steps, &f.transport, sl.panel)
                     }
                     Some(sat_modules::Editor::Chords) => {
-                        cg = crate::chords::draw(p, th, f.doc, clip, f.chords, &f.transport, sl.panel)
+                        cg = crate::chords::draw(p, th, f.doc, clip, pick, f.chords, &f.transport, sl.panel)
                     }
-                    _ => rl = piano_roll::draw(p, th, f.doc, clip, f.roll, &f.transport, sl.panel),
+                    _ => rl = piano_roll::draw(p, th, f.doc, clip, pick, f.roll, &f.transport, sl.panel),
                 }
             }
             PanelView::Mixer => {
@@ -813,6 +814,11 @@ pub fn editor_in(doc: &Document, view: MainView, panel: PanelView, d: &Dock, slo
 /// Which editor the bottom panel shows, for its height. Every editor
 /// shares one height (the user's): each stretches to fill it, so resizing
 /// the panel resizes them all together.
-pub fn panel_kind(_doc: &Document, _panel: PanelView, _clip: Option<sat_doc::ClipId>) -> dock::PanelKind {
+pub fn panel_kind(
+    _doc: &Document,
+    _panel: PanelView,
+    _clip: Option<sat_doc::ClipId>,
+    _pick: Option<sat_doc::ModuleId>,
+) -> dock::PanelKind {
     dock::PanelKind::Tall
 }

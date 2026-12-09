@@ -2,11 +2,20 @@
 //! editors that gain from room. The clip bank and the macros live in the
 //! sidebars (see [`crate::dock`]).
 
+use sat_doc::{ClipId, Document, ModuleId};
 use sat_theme::Theme;
 use vello::kurbo::Rect;
 
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Painter, TextStyle};
+
+/// The source module the clip panel edits for `clip`: `pick` (the source
+/// tab chosen last) when it is one of the clip's sources (see
+/// [`sat_modules::editing_sources`]), else the one that feeds the clip.
+pub fn panel_source(doc: &Document, clip: ClipId, pick: Option<ModuleId>) -> Option<ModuleId> {
+    pick.filter(|m| sat_modules::editing_sources(doc, clip).iter().any(|(id, _)| id == m))
+        .or_else(|| sat_modules::editing_source(doc, clip))
+}
 
 /// Height of the panel's header (the same as every area's).
 pub const TABS_H: f64 = crate::area::HEADER_H;

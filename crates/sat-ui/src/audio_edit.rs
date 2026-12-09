@@ -380,7 +380,7 @@ pub fn draw(
     r: Rect,
 ) -> Option<AudioEditLayout> {
     let c = &th.c;
-    let cl = clip_bar(p, th, doc, Some(clip), r)?;
+    let cl = clip_bar(p, th, doc, Some(clip), None, r)?;
     let a = cl.audio.as_ref()?;
     let tempo = doc.tempo_map().ok()?;
     let mut l = AudioEditLayout::new(r);

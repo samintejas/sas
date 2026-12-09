@@ -130,8 +130,8 @@ impl ChordGeom {
 }
 
 /// The chord builder feeding `clip`'s editor, if that is what it edits.
-pub fn builder(doc: &Document, clip: ClipId) -> Option<&Module> {
-    let m = doc.modules.get(&sat_modules::editing_source(doc, clip)?)?;
+pub fn builder(doc: &Document, clip: ClipId, pick: Option<ModuleId>) -> Option<&Module> {
+    let m = doc.modules.get(&crate::panel::panel_source(doc, clip, pick)?)?;
     (m.kind == chords::CHORD_BUILDER).then_some(m)
 }
 
@@ -159,9 +159,15 @@ fn tool_buttons(r: Rect, ty: f64) -> Vec<(ChordHit, Rect)> {
 }
 
 /// Lays out the editor at `r` (the whole bottom panel) for `clip`.
-pub fn geometry(doc: &Document, clip: Option<ClipId>, r: Rect, view: &ChordView) -> Option<ChordGeom> {
+pub fn geometry(
+    doc: &Document,
+    clip: Option<ClipId>,
+    pick: Option<ModuleId>,
+    r: Rect,
+    view: &ChordView,
+) -> Option<ChordGeom> {
     let clip = doc.clips.get(&clip?)?;
-    let m = builder(doc, clip.id)?;
+    let m = builder(doc, clip.id, pick)?;
     let p = chords::Params::in_doc(doc, m);
     let tools = Rect::new(r.x0, r.y0 + TABS_H, r.x1, r.y0 + TABS_H + TOOLS_H);
     let body = Rect::new(r.x0, tools.y1, r.x1, r.y1);
@@ -235,18 +241,20 @@ fn button(p: &mut Painter<'_>, th: &Theme, r: Rect, label: &str, on: bool) {
 }
 
 /// Draws the chord editor for the selected clip and returns its geometry.
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     p: &mut Painter<'_>,
     th: &Theme,
     doc: &Document,
     clip: Option<ClipId>,
+    pick: Option<ModuleId>,
     view: &ChordView,
     tr: &TransportView,
     r: Rect,
 ) -> Option<ChordGeom> {
     let c = &th.c;
-    let clip_ref = clip_bar(p, th, doc, clip, r)?;
-    let g = geometry(doc, clip, r, view)?;
+    let clip_ref = clip_bar(p, th, doc, clip, pick, r)?;
+    let g = geometry(doc, clip, pick, r, view)?;
     let m = &doc.modules[&g.module];
     let params = chords::Params::in_doc(doc, m);
     let key = params.key;

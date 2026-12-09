@@ -280,6 +280,49 @@ pub fn editing_source(doc: &Document, clip: ClipId) -> Option<ModuleId> {
     None
 }
 
+/// Is `kind` a note source with its own clip editor (piano roll, drum seq,
+/// euclid, turing, chord builder)?
+pub fn edits_notes(kind: &str) -> bool {
+    matches!(kind, PIANO_ROLL | DRUM_SEQ | EUCLID | TURING) || kind == chords::CHORD_BUILDER
+}
+
+/// Every source a clip's editor can switch to, in tab order, each with
+/// whether it is wired to the clip: first the sources that feed the clip
+/// (through note processors, every input in turn, so both sides of a merge
+/// show), then the other note sources on the clip's source grid, which play
+/// nothing for the clip until they are wired in.
+pub fn editing_sources(doc: &Document, clip: ClipId) -> Vec<(ModuleId, bool)> {
+    fn walk(doc: &Document, m: ModuleId, depth: usize, out: &mut Vec<(ModuleId, bool)>) {
+        let Some(kind) = doc.modules.get(&m).map(|m| m.kind.as_str()) else { return };
+        if !notefx::is_processor(kind) {
+            if !out.iter().any(|(id, _)| *id == m) {
+                out.push((m, true));
+            }
+            return;
+        }
+        if depth >= MAX_CHAIN {
+            return;
+        }
+        for port in notefx::ports(kind).iter().filter(|p| p.input) {
+            if let Some(up) = upstream(doc, m, port.key) {
+                walk(doc, up, depth + 1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(k) = doc.inlet_cable(clip) {
+        walk(doc, k.from.module, 0, &mut out);
+    }
+    let grid = doc.clips.get(&clip).and_then(|c| doc.tracks.get(&c.track)).and_then(|t| t.source_grid);
+    if let Some(g) = grid {
+        let mut rest: Vec<&Module> =
+            doc.modules_on(g).filter(|m| edits_notes(&m.kind) && !out.iter().any(|(id, _)| *id == m.id)).collect();
+        rest.sort_by(|a, b| a.pos.0.total_cmp(&b.pos.0).then(a.pos.1.total_cmp(&b.pos.1)).then(a.id.cmp(&b.id)));
+        out.extend(rest.into_iter().map(|m| (m.id, false)));
+    }
+    out
+}
+
 /// Longest chain of note processors followed.
 const MAX_CHAIN: usize = 32;
 
@@ -675,6 +718,27 @@ mod tests {
         assert_eq!(starts(&effective_notes(h.doc(), e, c)), vec![0, 4, 8, 12]);
         assert!(wire(h.doc(), e, c).is_empty(), "already wired");
         assert_eq!(h.doc().cables.len(), 1);
+    }
+
+    #[test]
+    fn every_source_of_a_clip_is_editable() {
+        let (mut h, roll, c) = setup(PIANO_ROLL);
+        let grid = h.doc().modules[&roll].grid;
+        let (eu, op) = add_module(h.doc(), grid, EUCLID, (200.0, 0.0));
+        h.apply("add", [op]).unwrap();
+        let (tu, op) = add_module(h.doc(), grid, TURING, (400.0, 0.0));
+        h.apply("add", [op]).unwrap();
+        // the roll feeds the clip; the others follow in grid order, unwired
+        assert_eq!(editing_sources(h.doc(), c), vec![(roll, true), (eu, false), (tu, false)]);
+        // roll and euclid merged into the clip: both wired, a first, then the rest
+        let (mg, op) = add_module(h.doc(), grid, notefx::MERGE_NOTES, (0.0, 200.0));
+        h.apply("add", [op]).unwrap();
+        let pr = |m, k: &str| PortRef::new(m, k);
+        h.apply("a", patch(h.doc(), &pr(eu, "notes"), &pr(mg, "a"), None).unwrap()).unwrap();
+        h.apply("b", patch(h.doc(), &pr(roll, "notes"), &pr(mg, "b"), None).unwrap()).unwrap();
+        h.apply("wire", wire(h.doc(), mg, c)).unwrap();
+        assert_eq!(editing_source(h.doc(), c), Some(eu));
+        assert_eq!(editing_sources(h.doc(), c), vec![(eu, true), (roll, true), (tu, false)]);
     }
 
     #[test]

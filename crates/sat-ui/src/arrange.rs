@@ -31,6 +31,9 @@ pub struct ArrangeState {
     pub scroll_y: f64,
     /// Selected clip, shown in the bottom panel.
     pub selected_clip: Option<ClipId>,
+    /// The source tab picked last in the clip panel: shown for any clip it
+    /// is a source of (see [`crate::panel::panel_source`]).
+    pub panel_source: Option<ModuleId>,
     /// Selected track.
     pub selected_track: Option<TrackId>,
     /// Collapsed groups.
@@ -134,6 +137,7 @@ impl Default for ArrangeState {
             px_per_bar: 76.0,
             scroll_y: 0.0,
             selected_clip: None,
+            panel_source: None,
             selected_track: None,
             collapsed: BTreeSet::new(),
             selection: BTreeSet::new(),

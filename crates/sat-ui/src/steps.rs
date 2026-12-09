@@ -315,10 +315,10 @@ impl StepGeom {
     }
 }
 
-/// The source module whose notes `clip`'s editor edits (see
-/// [`sat_modules::editing_source`]) and the editor it opens.
-pub fn source(doc: &Document, clip: ClipId) -> Option<(&Module, Editor)> {
-    let m = doc.modules.get(&sat_modules::editing_source(doc, clip)?)?;
+/// The source module whose notes `clip`'s editor edits (the source tab
+/// `pick`, see [`crate::panel::panel_source`]) and the editor it opens.
+pub fn source(doc: &Document, clip: ClipId, pick: Option<ModuleId>) -> Option<(&Module, Editor)> {
+    let m = doc.modules.get(&crate::panel::panel_source(doc, clip, pick)?)?;
     Some((m, sat_modules::editor_of(&m.kind)))
 }
 
@@ -348,9 +348,15 @@ pub fn lane_name(doc: &Document, track: TrackId, note: u8) -> String {
 }
 
 /// Lays out the step editor at `r` (the whole bottom panel) for `clip`.
-pub fn geometry(doc: &Document, clip: Option<ClipId>, r: Rect, view: &StepView) -> Option<StepGeom> {
+pub fn geometry(
+    doc: &Document,
+    clip: Option<ClipId>,
+    pick: Option<ModuleId>,
+    r: Rect,
+    view: &StepView,
+) -> Option<StepGeom> {
     let clip = doc.clips.get(&clip?)?;
-    let (m, editor) = source(doc, clip.id)?;
+    let (m, editor) = source(doc, clip.id, pick)?;
     let resolved = sat_modules::macros::resolved(doc, m);
     let lanes = if editor == Editor::Euclid { euclid::lanes(&resolved) } else { Vec::new() };
     let (rate, npages) = match editor {
@@ -531,18 +537,20 @@ struct Look {
 }
 
 /// Draws the step editor for the selected clip and returns its geometry.
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     p: &mut Painter<'_>,
     th: &Theme,
     doc: &Document,
     clip: Option<ClipId>,
+    pick: Option<ModuleId>,
     view: &StepView,
     tr: &TransportView,
     r: Rect,
 ) -> Option<StepGeom> {
     let c = &th.c;
-    let clip_ref = clip_bar(p, th, doc, clip, r)?;
-    let g = geometry(doc, clip, r, view)?;
+    let clip_ref = clip_bar(p, th, doc, clip, pick, r)?;
+    let g = geometry(doc, clip, pick, r, view)?;
     let m = &doc.modules[&g.module];
     let tools = Rect::new(r.x0, r.y0 + TABS_H, r.x1, r.y0 + TABS_H + TOOLS_H);
     let ty = tools.center().y;

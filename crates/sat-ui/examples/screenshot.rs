@@ -15,6 +15,7 @@
 //! folds inspector sections; `SAT_UI_SCALE` sets the interface scale (0.9).
 //! `SAT_LAUNCHER=0` hides the clip launcher beside the arrangement (shown, with the verse playing, by default);
 //! `SAT_TRACK_H` and `SAT_PX_PER_BAR` set the arrange zoom.
+//! `SAT_SOURCE=<module name>` picks that source's tab in the clip panel (the selected clip's).
 //! `SAT_KEY=<root>,<scale>` sets the project key (indexes into the scale
 //! lists); `SAT_ROLL=<words>` sets the piano roll: `fold`, `inkey`, `menu`
 //! (key chooser open), `zoom=<px per beat>`, `x0=<ticks>`, `row=<px>`, `gain` or `pan` (the lane under the notes shows that clip envelope),
@@ -228,7 +229,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if roll_has("rolled") || roll_has("ranges") {
         use sat_ui::randomize::NoteValue;
         let clip = demo.doc.clips[&demo.selected].clone();
-        let (module, notes) = sat_ui::piano_roll::clip_notes(&demo.doc, clip.id);
+        let (module, notes) = sat_ui::piano_roll::clip_notes(&demo.doc, clip.id, None);
         let e = if roll_has("rolled") {
             sat_ui::randomize::notes(&notes, &[], &random, Ticks(240), None, clip.length)
         } else {
@@ -332,6 +333,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         px_per_bar: std::env::var("SAT_PX_PER_BAR").ok().and_then(|v| v.parse().ok()).unwrap_or(76.0),
         ..Default::default()
     };
+    // SAT_SOURCE=<module name> picks that source's tab in the clip panel
+    if let Ok(name) = std::env::var("SAT_SOURCE") {
+        let sources = sat_modules::editing_sources(&demo.doc, demo.selected);
+        state.panel_source = sources.iter().map(|(m, _)| *m).find(|m| demo.doc.modules[m].name == name);
+    }
     // SAT_ARRANGE=<words>: `sel` selects every clip in bars 5–8, `range` draws a
     // time selection over bars 5–7 of the first three clip tracks, `drag`
     // shows the selection being dragged a track down, `loopoff` turns the loop off
@@ -399,7 +405,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(h) = std::env::var("SAT_PANEL_H").ok().and_then(|v| v.parse().ok()) {
         dock.roll_h = h;
     }
-    dock.panel_h = dock.target(shell::panel_kind(&demo.doc, panel, state.selected_clip));
+    dock.panel_h = dock.target(shell::panel_kind(&demo.doc, panel, state.selected_clip, state.panel_source));
     let frame = Frame {
         context: None,
         doc: &demo.doc,
