@@ -278,6 +278,11 @@ the budget the demo set takes, per callback size:
 | turing: drag a knob, click a step | change steps, change, low, range, scale, dens, rate, gate, vel or reseed; add or remove that step's note as a hand edit |
 | euclid: clear, bake, generative / fixed | drop the hand edits, fix generator and edits into plain steps, switch between them |
 | wheel, Shift+wheel, Ctrl+wheel | scroll tracks (or the mixer), scroll time, zoom |
+| arrange: Alt+wheel, Alt+Shift+wheel, drag a header's bottom edge (double-click resets) | every row taller or shorter, only the row under the pointer, resize that row (track or automation lane); tall clips show their length, velocity, octave lines and automation |
+| arrange: Alt+= / Alt+- / Alt+0 | every row taller, shorter, back to the default heights |
+| arrange: drag the ruler's bar numbers up or down (sideways scrolls), = / - | zoom time around the grabbed bar; zoom in or out around the playhead |
+| arrange: Z, Shift+Z, X | zoom to the time selection or selected clips, fit the whole song, back to the view before |
+| right-click a time selection, a track header or an empty launcher slot: automation to a launcher clip | the track's arrangement automation over the range (or the loop) becomes a looping clip in the launcher, edited in the piano roll's lane |
 
 Edits are autosaved every two minutes, and on quit or before opening another
 project, into the bundle's `backups/` folder (the last 10 are kept); a project

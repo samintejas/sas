@@ -43,6 +43,8 @@ pub enum Act {
     Freeze,
     Automation,
     OpenTrack,
+    /// The track's arrangement automation over a range, as a clip in the launcher.
+    AutomationClip,
     // sections
     RenameSection,
     DuplicateSection,

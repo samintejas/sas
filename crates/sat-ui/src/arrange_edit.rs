@@ -508,6 +508,113 @@ impl Clipboard {
     }
 }
 
+/// The value of `points` (sorted) at fractional tick `tick`, following each
+/// segment's curve; held before the first point and after the last.
+pub fn level_at(points: &[sat_doc::Breakpoint], tick: f64) -> Option<f32> {
+    let first = points.first()?;
+    if tick <= first.tick.0 as f64 {
+        return Some(first.value);
+    }
+    for w in points.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if tick < b.tick.0 as f64 {
+            let span = (b.tick.0 - a.tick.0).max(1) as f64;
+            let x = ((tick - a.tick.0 as f64) / span).clamp(0.0, 1.0);
+            let f = match a.curve {
+                sat_doc::Curve::Hold => 0.0,
+                sat_doc::Curve::Bend(t) => x.powf(2f64.powf(3.0 * t as f64)),
+                sat_doc::Curve::Linear => x,
+            };
+            return Some(a.value + (b.value - a.value) * f as f32);
+        }
+    }
+    points.last().map(|p| p.value)
+}
+
+/// `points` cut to `start..end` and moved to start at zero, with a point at
+/// each edge holding the value there.
+pub fn cut_points(points: &[sat_doc::Breakpoint], start: Ticks, end: Ticks) -> Vec<sat_doc::Breakpoint> {
+    let (Some(v0), Some(v1)) = (level_at(points, start.0 as f64), level_at(points, end.0 as f64)) else {
+        return Vec::new();
+    };
+    // the segment the cut starts in keeps its shape
+    let curve = points.iter().rev().find(|p| p.tick <= start).map_or(sat_doc::Curve::Linear, |p| p.curve);
+    let curve = if matches!(curve, sat_doc::Curve::Hold) { curve } else { sat_doc::Curve::Linear };
+    let mut out = vec![sat_doc::Breakpoint { tick: Ticks::ZERO, value: v0, curve }];
+    out.extend(
+        points
+            .iter()
+            .filter(|p| p.tick > start && p.tick < end)
+            .map(|p| sat_doc::Breakpoint { tick: p.tick - start, ..*p }),
+    );
+    out.push(sat_doc::Breakpoint { tick: end - start, value: v1, curve: sat_doc::Curve::Linear });
+    out
+}
+
+/// Ops for an automation clip on `track`: a looping clip holding the
+/// track's arrangement automation from `start` to `end` (every lane it
+/// shows, cut to the range), put in the clip launcher at `scene` or else
+/// the track's first empty slot (a new scene when none is free). It plays
+/// no notes; it is fed by the track's piano roll (one is added if it has
+/// none), so its envelopes are edited in the roll's lane like any clip's.
+/// The new clip's id and the ops.
+pub fn automation_clip_ops(
+    doc: &Document,
+    track: TrackId,
+    start: Ticks,
+    end: Ticks,
+    scene: Option<sat_doc::SceneId>,
+) -> Option<(ClipId, Vec<Op>)> {
+    let tr = doc.tracks.get(&track).filter(|t| t.kind == TrackKind::Track)?;
+    if end <= start {
+        return None;
+    }
+    let id = ClipId::new();
+    let n = doc.clips_on(track).filter(|c| c.name.starts_with("auto")).count();
+    let mut ops = vec![Op::AddClip {
+        id,
+        track,
+        name: if n == 0 { "auto".into() } else { format!("auto {}", n + 1) },
+        color: tr.color,
+        length: end - start,
+        looped: true,
+        seed: 1,
+    }];
+    if let Some(grid) = tr.source_grid {
+        let roll = doc.modules_on(grid).find(|m| m.kind == sat_modules::PIANO_ROLL).map(|m| m.id);
+        let home = match roll {
+            Some(m) => m,
+            None => {
+                let (m, op) = sat_modules::add_module(doc, grid, sat_modules::PIANO_ROLL, (40.0, 40.0));
+                ops.push(op);
+                m
+            }
+        };
+        ops.push(Op::Connect { id: CableId::new(), from: PortRef::new(home, "notes"), to: Endpoint::Inlet(id) });
+    }
+    for lane in crate::automation::track_lanes(doc, track) {
+        let pts: Vec<sat_doc::Breakpoint> = lane.points.iter().copied().collect();
+        let cut = cut_points(&pts, start, end);
+        if !cut.is_empty() {
+            ops.push(Op::SetClipEnvelope { clip: id, target: lane.target.clone(), points: cut.into() });
+        }
+    }
+    let scene = match scene.filter(|s| !doc.slots.contains_key(&(*s, track))) {
+        Some(s) => s,
+        None => match doc.scenes.iter().find(|s| !doc.slots.contains_key(&(s.id, track))) {
+            Some(s) => s.id,
+            None => {
+                let s = sat_doc::SceneId::new();
+                let k = doc.scenes.len();
+                ops.push(Op::AddScene { id: s, name: format!("scene {}", k + 1), index: k });
+                s
+            }
+        },
+    };
+    ops.push(Op::SetSlot { scene, track, clip: Some(id) });
+    Some((id, ops))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -748,5 +855,55 @@ mod tests {
         let d = h.doc();
         assert_eq!(d.placements.values().filter(|q| d.clips[&q.clip].track == track).count(), 1);
         assert_eq!(played_notes(d, &d.placements[&pid]).unwrap().len(), before);
+    }
+
+    #[test]
+    fn levels_follow_each_segments_curve() {
+        use sat_doc::{Breakpoint, Curve};
+        let bp = |t: i64, v: f32, curve: Curve| Breakpoint { tick: Ticks(t), value: v, curve };
+        let pts = [bp(0, 0.0, Curve::Linear), bp(100, 1.0, Curve::Hold), bp(200, 0.0, Curve::Linear)];
+        assert_eq!(level_at(&pts, -5.0), Some(0.0));
+        assert_eq!(level_at(&pts, 50.0), Some(0.5));
+        assert_eq!(level_at(&pts, 150.0), Some(1.0));
+        assert_eq!(level_at(&pts, 900.0), Some(0.0));
+        assert_eq!(level_at(&[], 0.0), None);
+        // a cut starts at zero with the values at its edges
+        let cut = cut_points(&pts, Ticks(50), Ticks(150));
+        assert_eq!(cut.iter().map(|p| (p.tick.0, p.value)).collect::<Vec<_>>(), vec![(0, 0.5), (50, 1.0), (100, 1.0)]);
+    }
+
+    #[test]
+    fn an_automation_clip_carries_the_tracks_lanes_into_a_free_slot() {
+        let doc = crate::fixture::fixture().doc;
+        // the track whose module cutoff has an arrangement lane
+        let lane = doc.lanes.values().find(|l| matches!(l.target, ParamTarget::Module { .. })).unwrap();
+        let ParamTarget::Module { module, .. } = &lane.target else { unreachable!() };
+        let track = doc.grids[&doc.modules[module].grid].track;
+        let (start, end) = (Ticks(PPQ * 4 * 4), Ticks(PPQ * 4 * 8));
+        let (id, ops) = automation_clip_ops(&doc, track, start, end, None).unwrap();
+        let mut h = sat_doc::History::new(doc.clone(), 10);
+        h.apply("auto", ops).unwrap();
+        let d = h.doc();
+        let c = &d.clips[&id];
+        assert_eq!((c.track, c.length, c.looped), (track, end - start, true));
+        assert!(c.envelopes.contains_key(&lane.target));
+        let pts = &c.envelopes[&lane.target];
+        let want = level_at(&lane.points.iter().copied().collect::<Vec<_>>(), start.0 as f64).unwrap();
+        assert_eq!(pts[0].value, want);
+        // it sits in the launcher and plays no notes
+        assert!(d.slots.values().any(|x| *x == id));
+        let src = d.inlet_cable(id).unwrap().from.module;
+        assert_eq!(d.modules[&src].kind, sat_modules::PIANO_ROLL);
+        assert!(sat_modules::effective_notes(d, src, id).is_empty());
+        // with every slot of the track taken, a scene is added for it
+        let mut d2 = d.clone();
+        let n = d2.scenes.len();
+        for _ in 0..n + 1 {
+            let (_, ops) = automation_clip_ops(&d2, track, start, end, None).unwrap();
+            let mut h = sat_doc::History::new(d2.clone(), 10);
+            h.apply("auto", ops).unwrap();
+            d2 = h.doc().clone();
+        }
+        assert!(d2.scenes.len() > n);
     }
 }
