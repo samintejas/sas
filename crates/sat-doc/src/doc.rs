@@ -60,6 +60,10 @@ pub struct Document {
     /// Song sections, sorted by start and never overlapping.
     #[serde(default, skip_serializing_if = "Vector::is_empty")]
     pub sections: Vector<Section>,
+    /// How long launches in the clip launcher wait (a bar in projects saved
+    /// before it existed).
+    #[serde(default)]
+    pub launch_quant: LaunchQuant,
 }
 
 impl Document {
@@ -112,6 +116,7 @@ impl Document {
             audio: OrdMap::new(),
             key: Key::default(),
             sections: Vector::new(),
+            launch_quant: LaunchQuant::Bar,
         }
     }
 

@@ -27,7 +27,8 @@
 //! `SAT_ARRANGE=<words>` sets the arrangement: `sel` (clips selected), `range` (a time selection), `drag` (the
 //! selection dragged a track down), `loopoff` (the loop brace off), `section` (the verse selected), `rename` (it renamed),
 //! `scrolled` (clips run past the timeline's left edge), `tall` (the 808 track and a lane resized on
-//! their own), `autoclip` (an automation clip of the cutoff lane in the launcher).
+//! their own), `autoclip` (an automation clip of the cutoff lane in the launcher), `stopq` (a stop queued on the
+//! 808 track, launches quantized to 4 bars).
 
 use sat_doc::sat_time::Ticks;
 use sat_ui::arrange::{ArrangeState, TransportView};
@@ -422,6 +423,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let brk = demo.doc.scenes[2].id;
         if let Some(((_, t), c)) = demo.doc.slots.iter().find(|((s, _), _)| *s == brk) {
             session.queued.insert(*t, (Some(*c), sat_ui::demo::bars(8)));
+        }
+    }
+    // SAT_ARRANGE=stopq: the 808 track has a stop queued for bar 9, and launches wait 4 bars
+    if launcher && arrange_words.contains("stopq") {
+        demo.doc.launch_quant = sat_doc::LaunchQuant::Bars4;
+        if let Some(t) = demo.doc.tracks.values().find(|t| t.name == "808") {
+            session.queued.insert(t.id, (None, sat_ui::demo::bars(8)));
         }
     }
     // SAT_PALETTE=<query> draws the command palette open with that query
