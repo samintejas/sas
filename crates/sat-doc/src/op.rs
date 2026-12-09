@@ -164,6 +164,9 @@ pub enum Op {
     WritePattern { module: ModuleId, clip: ClipId, notes: Vector<Note> },
     /// Replaces the hand-edit layer of a pattern.
     SetOverrides { module: ModuleId, clip: ClipId, overrides: Overrides },
+    /// Replaces the per-step lane edits of a pattern (creating the pattern);
+    /// plain steps are dropped and the rest sorted.
+    SetSteps { module: ModuleId, clip: ClipId, steps: Vector<Step> },
     /// Replaces the chord progression of a pattern (creating the pattern).
     WriteChords { module: ModuleId, clip: ClipId, chords: Vector<ChordSlot> },
 
@@ -917,6 +920,21 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             v.sort_by_key(|k| k.start);
             chords = Vector::from(v);
             d.patterns.entry((module, clip)).or_default().chords = chords;
+            Pattern { module, clip }
+        }
+        Op::SetSteps { module, clip, steps } => {
+            let m = d.modules.get(&module).ok_or_else(|| nf("module", module))?;
+            let c = d.clips.get(&clip).ok_or_else(|| nf("clip", clip))?;
+            if d.grids[&m.grid].kind != GridKind::Source || d.tracks[&c.track].source_grid != Some(m.grid) {
+                return Err(OpError::NotAllowed("patterns belong to source modules on the clip's track"));
+            }
+            if steps.iter().any(|s| !s.valid()) {
+                return Err(OpError::BadValue("step"));
+            }
+            let mut v: Vec<Step> = steps.iter().copied().filter(|s| !s.is_plain()).collect();
+            v.sort_by_key(|s| (s.lane, s.step));
+            v.dedup_by_key(|s| (s.lane, s.step));
+            d.patterns.entry((module, clip)).or_default().steps = Vector::from(v);
             Pattern { module, clip }
         }
         Op::SetOverrides { module, clip, overrides } => {

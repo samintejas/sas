@@ -606,7 +606,7 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
                     _ if audio.is_some() => {
                         ae = audio.and_then(|c| crate::audio_edit::draw(p, th, f.doc, c, f.sounds, sl.panel))
                     }
-                    Some(sat_modules::Editor::Drums | sat_modules::Editor::Euclid | sat_modules::Editor::Turing) => {
+                    Some(sat_modules::Editor::Euclid | sat_modules::Editor::Turing) => {
                         sg = steps::draw(p, th, f.doc, clip, f.steps, &f.transport, sl.panel)
                     }
                     Some(sat_modules::Editor::Chords) => {
@@ -810,20 +810,9 @@ pub fn editor_in(doc: &Document, view: MainView, panel: PanelView, d: &Dock, slo
     }
 }
 
-/// Which editor the bottom panel shows, for its height.
-pub fn panel_kind(doc: &Document, panel: PanelView, clip: Option<sat_doc::ClipId>) -> dock::PanelKind {
-    use dock::PanelKind;
-    match panel {
-        PanelView::Mixer => PanelKind::Tall,
-        PanelView::Clip => {
-            let Some(c) = clip.filter(|c| doc.clips.contains_key(c)) else { return PanelKind::Tall };
-            if doc.clips[&c].audio.is_some() {
-                PanelKind::Fixed(dock::AUDIO_H)
-            } else if let Some(h) = steps::fit_height(doc, c) {
-                PanelKind::Fixed(h)
-            } else {
-                PanelKind::Tall
-            }
-        }
-    }
+/// Which editor the bottom panel shows, for its height. Every editor
+/// shares one height (the user's): each stretches to fill it, so resizing
+/// the panel resizes them all together.
+pub fn panel_kind(_doc: &Document, _panel: PanelView, _clip: Option<sat_doc::ClipId>) -> dock::PanelKind {
+    dock::PanelKind::Tall
 }

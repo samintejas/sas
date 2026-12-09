@@ -1065,6 +1065,8 @@ pub fn demo() -> Demo {
     for op in b.ops {
         apply(&mut doc, op).expect("demo ops are valid");
     }
+    // built with the old drum sequencer: converted like an old project
+    sat_modules::upgrade::upgrade(&mut doc);
     Demo { doc, selected, sounds }
 }
 

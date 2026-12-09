@@ -390,6 +390,78 @@ pub struct Pattern {
     /// A chord progression (the chord builder's), sorted by start.
     #[serde(default, skip_serializing_if = "Vector::is_empty")]
     pub chords: Vector<ChordSlot>,
+    /// Per-step edits of a step sequencer's lanes (the euclid's), sorted by
+    /// lane then step.
+    #[serde(default, skip_serializing_if = "Vector::is_empty")]
+    pub steps: Vector<Step>,
+}
+
+/// One step of a sequencer lane, edited by hand for one clip: forced on or
+/// off, and how it plays. A step with nothing edited is not stored.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Step {
+    /// The lane.
+    pub lane: u16,
+    /// Step index from the start of the clip.
+    pub step: u32,
+    /// 1 forces the step on, −1 off, 0 leaves it to the generator.
+    pub force: i8,
+    /// Velocity, 0–1, in place of the generated one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub velocity: Option<f32>,
+    /// Probability of playing, 0–1.
+    pub chance: f32,
+    /// Hits in the step, 1–8 (a ratchet when more than 1).
+    pub ratchet: u8,
+    /// Play a quieter grace note just before the hit.
+    pub flam: bool,
+    /// Timing offset as a fraction of a step, −0.5 to 0.5.
+    pub nudge: f32,
+    /// Pan and gain, and the ranges rolled each time it plays.
+    #[serde(skip_serializing_if = "Expr::is_none")]
+    pub expr: Expr,
+}
+
+impl Default for Step {
+    fn default() -> Step {
+        Step {
+            lane: 0,
+            step: 0,
+            force: 0,
+            velocity: None,
+            chance: 1.0,
+            ratchet: 1,
+            flam: false,
+            nudge: 0.0,
+            expr: Expr::NONE,
+        }
+    }
+}
+
+impl Step {
+    /// Most hits in one step.
+    pub const MAX_RATCHET: u8 = 8;
+
+    /// An unedited step at (`lane`, `step`).
+    pub fn at(lane: u16, step: u32) -> Step {
+        Step { lane, step, ..Step::default() }
+    }
+
+    /// Nothing edited: the step plays as generated.
+    pub fn is_plain(&self) -> bool {
+        Step { lane: self.lane, step: self.step, ..Step::default() } == *self
+    }
+
+    /// Whether every value is in its range.
+    pub fn valid(&self) -> bool {
+        (-1..=1).contains(&self.force)
+            && self.velocity.is_none_or(|v| (0.0..=1.0).contains(&v))
+            && (0.0..=1.0).contains(&self.chance)
+            && (1..=Step::MAX_RATCHET).contains(&self.ratchet)
+            && (-0.5..=0.5).contains(&self.nudge)
+            && self.expr.valid()
+    }
 }
 
 /// One chord of a progression: where it sits in the clip and which chord it

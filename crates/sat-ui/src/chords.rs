@@ -135,7 +135,8 @@ pub fn builder(doc: &Document, clip: ClipId) -> Option<&Module> {
     (m.kind == chords::CHORD_BUILDER).then_some(m)
 }
 
-/// How tall the editor is when it shows everything.
+/// How tall the editor is when it shows everything at its smallest (it
+/// stretches to any taller panel).
 pub fn fit_height() -> f64 {
     TABS_H + TOOLS_H + FIT_BODY_H
 }
@@ -187,10 +188,12 @@ pub fn geometry(doc: &Document, clip: Option<ClipId>, r: Rect, view: &ChordView)
     }
     // pads
     let area = Rect::new(card.x1 + 12.0, body.y0 + 8.0, body.x1 - 12.0, body.y1 - 8.0);
-    let lane_top = area.y1 - LANE_H - 12.0;
+    // pads and lane grow with the panel; the lane takes a share of the room
+    let lane_h = ((area.height() - 42.0) * 0.28).clamp(LANE_H, 2.4 * LANE_H);
+    let lane_top = area.y1 - lane_h - 12.0;
     let rows = chords::pad_rows(p.key);
     let pads_h = (lane_top - 30.0 - area.y0).max(60.0);
-    let rh = (pads_h / 3.0).min(46.0);
+    let rh = (pads_h / 3.0).min(2.0 * 46.0);
     let px0 = area.x0 + ROW_LABEL_W;
     let pw = ((area.x1 - px0) - 6.0 * 6.0) / 7.0;
     for (ri, row) in rows.iter().enumerate() {
@@ -217,7 +220,7 @@ pub fn geometry(doc: &Document, clip: Option<ClipId>, r: Rect, view: &ChordView)
         x -= w + 4.0;
     }
     // the progression lane
-    g.lane = Rect::new(px0, lane_top, area.x1, lane_top + LANE_H);
+    g.lane = Rect::new(px0, lane_top, area.x1, lane_top + lane_h);
     let len = clip.length.0.max(1) as f64;
     let xt = |t: i64| g.lane.x0 + t as f64 / len * g.lane.width();
     for s in chords::progression(doc, m.id, clip.id) {

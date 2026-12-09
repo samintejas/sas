@@ -136,7 +136,9 @@ impl Project {
 
     /// Opens the bundle at `path`.
     pub fn open(&mut self, path: &Path, version: u64) -> Result<Document, file::FileError> {
-        let doc = file::load_bundle(path)?;
+        let mut doc = file::load_bundle(path)?;
+        // what this build no longer edits (the drum sequencer) is converted
+        sat_modules::upgrade::upgrade(&mut doc);
         self.path = Some(path.to_path_buf());
         self.name = name_of(path);
         self.saved = version;

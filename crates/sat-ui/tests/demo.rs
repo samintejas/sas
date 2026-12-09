@@ -57,10 +57,13 @@ fn the_demo_shows_off_the_toolbox() {
         sat_modules::instrument::BASS_808,
         sat_modules::instrument::DRUM_RACK,
         sat_modules::chords::CHORD_BUILDER,
-        sat_modules::DRUM_SEQ,
+        sat_modules::EUCLID,
     ] {
         assert!(kinds.contains(&k), "no {k}");
     }
+    // the drums are multi-lane euclids now (the old drum sequencer converted)
+    assert!(!kinds.contains(&sat_modules::DRUM_SEQ));
+    assert!(doc.modules.values().any(|m| m.kind == sat_modules::EUCLID && sat_modules::euclid::lane_count(m) > 4));
     // a sliced kit and sliced vocal chops
     assert_eq!(doc.modules.values().filter(|m| !m.slices.is_empty()).count(), 2);
     // a warped, comped vocal

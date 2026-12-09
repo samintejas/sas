@@ -156,6 +156,9 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
         if !pat.chords.is_empty() {
             ops.push(Op::WriteChords { module: *nm, clip: *nc, chords: pat.chords.clone() });
         }
+        if !pat.steps.is_empty() {
+            ops.push(Op::SetSteps { module: *nm, clip: *nc, steps: pat.steps.clone() });
+        }
     }
     for c in doc.clips_on(t) {
         let n = ids.clips[&c.id];

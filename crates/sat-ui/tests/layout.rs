@@ -382,12 +382,11 @@ mod roll {
 }
 
 mod steps {
-    use sat_doc::sat_time::Ticks;
     use sat_doc::*;
-    use sat_modules::{Editor, drum};
+    use sat_modules::{Editor, euclid};
     use sat_ui::fixture::fixture;
-    use sat_ui::steps::{PAGE, StepHit, StepView, geometry, source};
-    use vello::kurbo::Rect;
+    use sat_ui::steps::{PAGE, StepField, StepHit, StepView, geometry, lane_name, source};
+    use vello::kurbo::{Point, Rect};
 
     fn panel() -> Rect {
         Rect::new(4.0, 594.0, 1436.0, 896.0)
@@ -405,53 +404,89 @@ mod steps {
     }
 
     #[test]
-    fn drum_cells_pages_and_rows_hit_where_laid_out() {
+    fn converted_drum_lanes_hit_where_laid_out() {
         let d = fixture();
         let groove = clip(&d.doc, "groove");
         let g = geometry(&d.doc, Some(groove), panel(), &StepView::default()).unwrap();
-        assert_eq!(g.editor, Editor::Drums);
-        assert_eq!((g.steps, g.pages.len()), (32, 2), "two bars of sixteenths");
-        // one row per pad of the drums' rack, named after its sound
-        let notes = sat_modules::effective_notes(&d.doc, g.module, groove);
-        let rows = drum::rows(&d.doc, d.doc.clips[&groove].track, &notes);
-        assert_eq!(rows.iter().map(|r| r.pitch).collect::<Vec<_>>(), [36, 37, 38, 39, 40, 42, 45, 46, 49]);
-        assert_eq!((rows[0].name.as_str(), rows[4].name.as_str()), ("kick", "snare"));
-        assert_eq!(g.cells.len(), PAGE * rows.len());
-        let c = g.cells[PAGE + 5];
-        assert_eq!(c.pitch, 37);
-        assert_eq!(g.hit(c.rect.center()), StepHit::Cell { step: 5, pitch: 37 });
+        // the old drum sequencer is now a euclid: a lane per pad of the rack
+        assert_eq!(g.editor, Editor::Euclid);
+        assert_eq!(g.pages.len(), 2, "a page per bar");
+        let m = &d.doc.modules[&g.module];
+        let lanes = euclid::lanes(m);
+        assert_eq!(lanes.iter().map(|l| l.note).collect::<Vec<_>>(), [36, 37, 38, 39, 40, 42, 45, 46, 49]);
+        assert!(lanes.iter().all(|l| l.hits == 0), "plain step rows");
+        let track = d.doc.clips[&groove].track;
+        assert_eq!((lane_name(&d.doc, track, 36), lane_name(&d.doc, track, 40)), ("kick".into(), "snare".into()));
+        // the panel is short: the lanes scroll
+        assert!(g.max_scroll > 0.0);
+        let row = g.lane_row(1).unwrap();
+        assert_eq!(row.cells.len(), PAGE);
+        let (step, r) = row.cells[5];
+        assert_eq!(step, 5);
+        assert_eq!(g.hit(r.center()), StepHit::LaneCell { lane: 1, step: 5 });
+        assert_eq!(g.hit(row.fields[2].1.center()), StepHit::LaneField { lane: 1, key: "hits" });
+        assert_eq!(g.hit(row.mute.center()), StepHit::LaneMute(1));
+        assert_eq!(g.hit(row.remove.center()), StepHit::LaneRemove(1));
+        assert_eq!(g.hit(row.name.center()), StepHit::LaneName(1));
         assert_eq!(g.hit(g.pages[1].center()), StepHit::Page(1));
+        assert_eq!(g.hit(g.inspect[2].1.center()), StepHit::Inspect(StepField::Ratchet));
+        let (c, rings) = g.dial.clone().unwrap();
+        assert_eq!(rings.len(), 9);
+        assert_eq!(g.hit(Point::new(c.x, c.y - rings[0])), StepHit::Dial(Some(0)));
         // the second page shows steps 16..32, and an out-of-range page clamps
-        let g2 = geometry(&d.doc, Some(groove), panel(), &StepView { page: 7 }).unwrap();
+        let g2 = geometry(&d.doc, Some(groove), panel(), &StepView { page: 7, ..Default::default() }).unwrap();
         assert_eq!(g2.page, 1);
-        assert_eq!(g2.cells[0].step, 16);
-        assert_eq!(g2.tick_of(16), Ticks::sixteenths(16));
+        assert_eq!(g2.lane_row(0).unwrap().cells[0].0, 16);
         // cells never overlap and stay inside the panel
-        for w in g.cells.windows(2).filter(|w| w[0].pitch == w[1].pitch) {
-            assert!(w[0].rect.x1 < w[1].rect.x0);
+        for l in &g.lanes {
+            for w in l.cells.windows(2) {
+                assert!(w[0].1.x1 < w[1].1.x0);
+            }
+            assert!(l.cells.iter().all(|(_, c)| c.x1 <= panel().x1));
         }
-        assert!(g.cells.iter().all(|c| panel().contains(c.rect.origin()) && c.rect.y1 <= panel().y1));
+        // scrolled to the end, the last lane and the add button show
+        let end = StepView { scroll: 1e6, ..Default::default() };
+        let g3 = geometry(&d.doc, Some(groove), panel(), &end).unwrap();
+        assert!(g3.lane_row(8).unwrap().row.y1 <= g3.lanes_area.y1 + 0.5);
+        assert_eq!(g3.hit(g3.add_lane.unwrap().center()), StepHit::AddLane);
     }
 
     #[test]
-    fn euclid_knobs_buttons_and_trigs_hit_where_laid_out() {
+    fn lanes_and_dial_grow_with_the_panel() {
+        let d = fixture();
+        let groove = clip(&d.doc, "groove");
+        let tall = Rect::new(4.0, 300.0, 1436.0, 896.0);
+        let short = geometry(&d.doc, Some(groove), panel(), &StepView::default()).unwrap();
+        let big = geometry(&d.doc, Some(groove), tall, &StepView::default()).unwrap();
+        let h = |g: &sat_ui::steps::StepGeom| g.lanes[0].row.height();
+        assert!(h(&big) > h(&short));
+        assert_eq!(big.max_scroll, 0.0, "every lane fits");
+        assert_eq!(big.lanes.len(), 9);
+        assert!(big.dial.unwrap().1[0] > short.dial.unwrap().1[0]);
+    }
+
+    #[test]
+    fn euclid_lane_buttons_and_steps_hit_where_laid_out() {
         let d = fixture();
         let eu = clip(&d.doc, "euclid");
         let g = geometry(&d.doc, Some(eu), panel(), &StepView::default()).unwrap();
         assert_eq!(g.editor, Editor::Euclid);
-        assert_eq!((g.steps, g.cells.len()), (16, 16));
+        assert_eq!(g.lanes.len(), 1);
         assert!(g.pages.is_empty());
-        assert!(g.cells.iter().all(|c| c.pitch == 72));
-        let keys: Vec<&str> = g.knobs.iter().map(|k| k.0).collect();
-        assert_eq!(keys, ["steps", "hits", "rot", "acc", "note", "rate", "gate", "vel"]);
-        assert_eq!(g.hit(g.knobs[1].1.center()), StepHit::Knob("hits"));
+        let row = &g.lanes[0];
+        assert_eq!(row.cells.len(), 16);
+        let keys: Vec<&str> = row.fields.iter().map(|k| k.0).collect();
+        assert_eq!(keys, sat_ui::steps::FIELDS);
         assert_eq!(g.hit(g.bake.unwrap().center()), StepHit::Bake);
         assert_eq!(g.hit(g.clear.unwrap().center()), StepHit::Clear);
         assert_eq!(g.hit(g.mode.unwrap().center()), StepHit::Mode);
-        assert_eq!(g.hit(g.cells[9].rect.center()), StepHit::Cell { step: 9, pitch: 72 });
-        // the demo's hand edits: step 3 added, step 9 removed
+        assert_eq!(g.hit(row.cells[9].1.center()), StepHit::LaneCell { lane: 0, step: 9 });
+        // the fixture's hand edits (step 3 added, step 9 removed) became step edits
         let on: Vec<i64> = sat_modules::effective_notes(&d.doc, g.module, eu).iter().map(|n| n.start.0 / 240).collect();
         assert_eq!(on, vec![0, 2, 3, 5, 7, 12, 14]);
+        let p = d.doc.pattern(g.module, eu).unwrap();
+        assert_eq!(p.steps.len(), 2);
+        assert!(p.overrides.is_empty());
     }
 }
 
@@ -496,7 +531,7 @@ mod grid {
         assert_eq!(l.hit(Point::new(l.canvas.x1 - 40.0, l.canvas.y1 - 60.0)), GridHit::Canvas);
         // the menu lists the source modules
         let open = layout(&d.doc, grid, area(), &GridView { menu: true, ..Default::default() }).unwrap();
-        assert_eq!(open.hit(open.menu[2].1.center()), GridHit::MenuItem(sat_modules::EUCLID));
+        assert_eq!(open.hit(open.menu[1].1.center()), GridHit::MenuItem(sat_modules::EUCLID));
     }
 
     #[test]
@@ -675,7 +710,6 @@ mod chords {
     fn pads_lane_and_tools_hit_where_laid_out() {
         let d = fixture();
         let clip = d.doc.clips.values().find(|c| c.name == "chords").unwrap().id;
-        assert_eq!(sat_ui::steps::fit_height(&d.doc, clip), Some(fit_height()));
         let g = geometry(&d.doc, Some(clip), panel(), &ChordView::default()).unwrap();
         // seven triads, seven sevenths and seven borrowed chords
         assert_eq!(g.pads.len(), 21);

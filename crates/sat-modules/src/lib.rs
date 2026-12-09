@@ -20,6 +20,7 @@ pub mod notefx;
 pub mod rack;
 pub mod spec;
 pub mod turing;
+pub mod upgrade;
 
 pub use spec::{ParamSpec, Unit};
 
@@ -29,7 +30,8 @@ use sat_doc::*;
 
 /// Module kind of the piano roll.
 pub const PIANO_ROLL: &str = "piano_roll";
-/// Module kind of the drum sequencer.
+/// Module kind of the old drum sequencer, replaced by the euclid's lanes:
+/// projects that have one are converted when they load (see [`upgrade`]).
 pub const DRUM_SEQ: &str = "drum_seq";
 /// Module kind of the euclidean generator.
 pub const EUCLID: &str = "euclid";
@@ -103,10 +105,11 @@ pub fn params_of(kind: &str) -> &'static [ParamSpec] {
 
 /// The spec of one parameter of a module kind.
 pub fn spec(kind: &str, key: &str) -> Option<&'static ParamSpec> {
-    params_of(kind)
-        .iter()
-        .find(|p| p.key == key)
-        .or_else(|| if kind == instrument::DRUM_RACK { rack::spec(key) } else { None })
+    params_of(kind).iter().find(|p| p.key == key).or_else(|| match kind {
+        instrument::DRUM_RACK => rack::spec(key),
+        EUCLID => euclid::spec(key),
+        _ => None,
+    })
 }
 
 /// The modules that can be added to a grid of `kind`: kind and label.
@@ -120,9 +123,8 @@ pub fn catalogue(kind: GridKind) -> &'static [(&'static str, &'static str)] {
 
 /// Source modules that can be added to a source grid: kind and label. The
 /// note processors (see [`notefx`]) come after the sources.
-pub const SOURCES: [(&str, &str); 13] = [
+pub const SOURCES: [(&str, &str); 12] = [
     (PIANO_ROLL, "piano roll"),
-    (DRUM_SEQ, "drum seq"),
     (EUCLID, "euclid"),
     (TURING, "turing"),
     (chords::CHORD_BUILDER, "chord builder"),
@@ -228,9 +230,7 @@ pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableI
 pub enum Editor {
     /// Notes on a pitch-by-time grid.
     PianoRoll,
-    /// One row of steps per drum.
-    Drums,
-    /// Generator knobs over one row of steps.
+    /// The euclid's lanes: a row of steps per lane, with its settings.
     Euclid,
     /// The turing's knobs over its steps, each with its own pitch.
     Turing,
@@ -241,7 +241,6 @@ pub enum Editor {
 /// The editor for a module kind; unknown kinds open the piano roll.
 pub fn editor_of(kind: &str) -> Editor {
     match kind {
-        DRUM_SEQ => Editor::Drums,
         EUCLID => Editor::Euclid,
         TURING => Editor::Turing,
         chords::CHORD_BUILDER => Editor::Chords,
@@ -382,7 +381,11 @@ fn base_in(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64, depth: us
     }
     if generating(m) {
         return match m.kind.as_str() {
-            EUCLID => euclid::Params::of(&macros::resolved(doc, m)).generate(c.length),
+            EUCLID => {
+                let steps: Vec<sat_doc::Step> =
+                    doc.pattern(module, clip).map(|p| p.steps.iter().copied().collect()).unwrap_or_default();
+                euclid::generate(&macros::resolved(doc, m), &steps, c.length)
+            }
             TURING => {
                 let p = turing::Params::of(&macros::resolved(doc, m));
                 p.generate(c.length, seed_for(doc, module, clip, if p.reseed { cycle } else { 0 }))
@@ -713,7 +716,7 @@ mod tests {
 
     #[test]
     fn plain_patterns_toggle_in_place() {
-        let (mut h, m, c) = setup(DRUM_SEQ);
+        let (mut h, m, c) = setup(PIANO_ROLL);
         let kick = |s: i64| step_note(Ticks::sixteenths(s), Ticks(240), 36, 1.0);
         h.apply("a", toggle_step(h.doc(), m, c, kick(4))).unwrap();
         h.apply("b", toggle_step(h.doc(), m, c, kick(0))).unwrap();
@@ -722,8 +725,38 @@ mod tests {
         assert_eq!(starts(&effective_notes(h.doc(), m, c)), vec![0]);
         assert_eq!(edit_counts(h.doc(), m, c), (0, 0));
         assert!(!shapes_notes(h.doc(), &ParamTarget::Module { module: m, param: "x".into() }));
-        assert_eq!(editor_of(DRUM_SEQ), Editor::Drums);
+        assert_eq!(editor_of(DRUM_SEQ), Editor::PianoRoll, "converted on load");
         assert_eq!(editor_of("anything"), Editor::PianoRoll);
         assert_eq!(default_params(PIANO_ROLL), OrdMap::new());
+    }
+
+    #[test]
+    fn euclid_lanes_toggle_add_and_remove() {
+        let (mut h, m, c) = setup(EUCLID);
+        h.apply("lane", euclid::add_lane(h.doc(), m, 42, 0).unwrap()).unwrap();
+        h.apply("lane", euclid::add_lane(h.doc(), m, 38, 2).unwrap()).unwrap();
+        assert_eq!(euclid::lane_count(&h.doc().modules[&m]), 3);
+        // lane 1 is a blank row: click two steps in; lane 0 drops a hit
+        h.apply("on", euclid::toggle(h.doc(), m, c, 1, 2)).unwrap();
+        h.apply("on", euclid::toggle(h.doc(), m, c, 1, 3)).unwrap();
+        h.apply("off", euclid::toggle(h.doc(), m, c, 0, 4)).unwrap();
+        let hats: Vec<i64> =
+            effective_notes(h.doc(), m, c).iter().filter(|n| n.pitch == 42).map(|n| n.start.0 / 240).collect();
+        assert_eq!(hats, vec![2, 3]);
+        assert_eq!(euclid::edit_count(h.doc(), m, c), 3);
+        // toggling back lets the step go to the generator: no edit left
+        h.apply("on", euclid::toggle(h.doc(), m, c, 0, 4)).unwrap();
+        assert_eq!(euclid::edit_count(h.doc(), m, c), 2);
+        // removing lane 1 takes its edits; lane 2 moves up
+        h.apply("rm", euclid::remove_lane(h.doc(), m, 1)).unwrap();
+        let em = &h.doc().modules[&m];
+        assert_eq!(euclid::lane_count(em), 2);
+        assert_eq!(euclid::Params::lane(em, 1).note, 38);
+        assert_eq!(euclid::edit_count(h.doc(), m, c), 0);
+        assert!(euclid::remove_lane(h.doc(), m, 0).len() > 1);
+        h.apply("rm", euclid::remove_lane(h.doc(), m, 0)).unwrap();
+        assert!(euclid::remove_lane(h.doc(), m, 0).is_empty(), "the last lane stays");
+        // lane knobs reshape the notes
+        assert!(shapes_notes(h.doc(), &ParamTarget::Module { module: m, param: "l1.hits".into() }));
     }
 }

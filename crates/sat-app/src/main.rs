@@ -17,10 +17,14 @@
 //!   move them, drag their right edge to resize, drag in the velocity lane;
 //!   double-click deletes; the select tool drags a box; delete, arrows
 //!   (shift: octave), ctrl+a, escape; alt drags off the grid
-//! - drum seq: click a step to toggle it, shift-click cycles its velocity
-//!   (normal, accent, ghost); page buttons pick the bar shown
-//! - euclid: drag the knobs; click a trig to add or remove a hand edit over the
-//!   generator; clear drops the edits, bake fixes everything into steps
+//! - euclid: a row per lane; drag a lane's settings (note, steps, pulses,
+//!   rotation, accents, rate, velocity, swing, gate), click its dot to mute
+//!   it, + lane adds one, x removes it. Click a step to force it on or off,
+//!   drag it up or down for velocity, shift-click for a flam, alt-click to
+//!   ratchet; the dial card's fields set the selected step's velocity,
+//!   chance, ratchet, nudge and flam. The wheel over the dial turns the
+//!   selected lane's pulses (shift: rotation), elsewhere scrolls the lanes.
+//!   Clear drops the edits, bake fixes everything into steps
 //! - source grid (top bar button or "open source grid"): drag module headers to
 //!   move them, drag from a notes out to a clip's inlet to wire it, drag a wire
 //!   off an inlet to rewire or unplug it; + module, + clip; delete removes the
@@ -55,7 +59,7 @@ use sat_doc::{
     PlacementId, PortRef, TrackFlag, TrackId, TrackKind,
 };
 use sat_engine::{Command, EngineHandle};
-use sat_modules::{Editor, PortKind, drum};
+use sat_modules::{Editor, PortKind};
 use sat_ui::area::{EditorType, MenuLayout, Slot};
 use sat_ui::arrange::{ArrangeLayout, ArrangeState, Hit, LoopPart, Rename, RowKind, TimeSel, TransportView};
 use sat_ui::arrange_edit::{self, Span};
@@ -76,7 +80,7 @@ use sat_ui::roll_edit::{self, Edited};
 use sat_ui::session::{Part, SessionHit, SessionView};
 use sat_ui::settings::{Section, SettingsHit, SettingsLayout, SettingsView};
 use sat_ui::shell::{self, Frame, MainView, ShellLayout, TopButton, TransportButton, ViewButton};
-use sat_ui::steps::{StepGeom, StepHit, StepView};
+use sat_ui::steps::{StepField, StepGeom, StepHit, StepView};
 use vello::kurbo::{Point, Rect, Vec2};
 use vello::util::{RenderContext, RenderSurface};
 use vello::{AaConfig, RenderParams, Renderer, RendererOptions, Scene, wgpu};
@@ -301,6 +305,24 @@ enum Axis {
     /// Right raises the value.
     Horizontal { travel: f64 },
 }
+
+/// A euclid step being pressed: released in place it toggles (a cell) or
+/// steps on (a ratchet field); dragged up or down it sets `field`.
+#[derive(Debug, Clone, Copy)]
+struct StepDrag {
+    module: ModuleId,
+    clip: ClipId,
+    lane: usize,
+    step: usize,
+    field: StepField,
+    press: Point,
+    start: f64,
+    moved: bool,
+    cell: bool,
+}
+
+/// Pixels a step setting's drag travels from 0 to 1.
+const STEP_TRAVEL: f64 = 120.0;
 
 /// A fader or knob being dragged.
 #[derive(Debug, Clone)]
@@ -580,6 +602,7 @@ struct App {
     roll_drag: Option<RollDrag>,
     steps: StepView,
     step_geom: Option<StepGeom>,
+    step_drag: Option<StepDrag>,
     chords: sat_ui::chords::ChordView,
     chord_geom: Option<sat_ui::chords::ChordGeom>,
     /// A chord sounding live: the track and its pitches, and whether a key
@@ -1263,6 +1286,9 @@ impl App {
     fn end_drag(&mut self) {
         if self.drag.take().is_some() {
             self.history.end_gesture();
+        }
+        if let Some(d) = self.step_drag.take() {
+            self.end_step_drag(d);
         }
         if self.roll_drag.take().is_some() {
             self.roll.rubber = None;
@@ -3861,35 +3887,116 @@ impl App {
         let doc = self.history.doc();
         let Some(m) = doc.modules.get(&g.module) else { return };
         let (module, clip) = (g.module, g.clip);
+        let set = |param: String, value: f32| Op::SetValue { target: ParamTarget::Module { module, param }, value };
         match g.hit(pt) {
             StepHit::Cell { step, pitch } => {
                 let start = g.tick_of(step);
-                let ops = match g.editor {
-                    Editor::Euclid | Editor::Turing => {
-                        let Some(s) = sat_modules::gen_steps(doc, module, clip) else { return };
-                        let note = sat_modules::step_note(start, s.note_len, pitch, s.velocity);
-                        sat_modules::toggle_step(doc, module, clip, note)
-                    }
-                    _ => {
-                        let notes = sat_modules::effective_notes(doc, module, clip);
-                        let on = notes.iter().find(|n| n.start == start && n.pitch == pitch).copied();
-                        match on {
-                            // shift-click cycles an existing step's velocity
-                            Some(n) if self.mods.shift_key() => {
-                                let mut v: Vec<Note> = notes.clone();
-                                for x in v.iter_mut().filter(|x| x.start == start && x.pitch == pitch) {
-                                    x.velocity = drum::next_velocity(n.velocity);
-                                }
-                                vec![Op::WritePattern { module, clip, notes: im::Vector::from(v) }]
-                            }
-                            _ => {
-                                let note = sat_modules::step_note(start, g.rate, pitch, drum::VELOCITIES[0]);
-                                sat_modules::toggle_step(doc, module, clip, note)
-                            }
-                        }
-                    }
-                };
+                let Some(s) = sat_modules::gen_steps(doc, module, clip) else { return };
+                let note = sat_modules::step_note(start, s.note_len, pitch, s.velocity);
+                let ops = sat_modules::toggle_step(doc, module, clip, note);
                 self.edit("step", ops);
+            }
+            StepHit::LaneCell { lane, step } => {
+                self.steps.lane = lane;
+                self.steps.step = Some(step);
+                if !sat_modules::generating(m) {
+                    let ops = sat_modules::euclid::toggle(doc, module, clip, lane, step);
+                    return self.edit("step", ops);
+                }
+                let Some(st) = sat_modules::euclid::step_state(doc, module, clip, lane, step) else { return };
+                let on = |e: sat_doc::Step| sat_doc::Step { force: if st.generated { 0 } else { 1 }, ..e };
+                if self.mods.shift_key() {
+                    let e = on(sat_doc::Step { flam: !st.edit.flam, ..st.edit });
+                    return self.edit("flam", sat_modules::euclid::set_step(doc, module, clip, e));
+                }
+                if self.mods.alt_key() {
+                    let r = if st.on { st.edit.ratchet % 4 + 1 } else { 2 };
+                    let e = on(sat_doc::Step { ratchet: r, ..st.edit });
+                    return self.edit("ratchet", sat_modules::euclid::set_step(doc, module, clip, e));
+                }
+                let start = if st.on { st.velocity as f64 } else { 0.0 };
+                self.step_drag = Some(StepDrag {
+                    module,
+                    clip,
+                    lane,
+                    step,
+                    field: StepField::Velocity,
+                    press: pt,
+                    start,
+                    moved: false,
+                    cell: true,
+                });
+            }
+            StepHit::Inspect(field) => {
+                let Some(step) = self.steps.step.filter(|_| sat_modules::generating(m)) else { return };
+                let lane = g.lane;
+                let Some(st) = sat_modules::euclid::step_state(doc, module, clip, lane, step) else { return };
+                if double || field == StepField::Flam {
+                    let plain = sat_doc::Step::at(lane as u16, step as u32);
+                    let e = match field {
+                        StepField::Flam => sat_doc::Step { flam: !st.edit.flam, ..st.edit },
+                        StepField::Velocity => sat_doc::Step { velocity: None, ..st.edit },
+                        StepField::Chance => sat_doc::Step { chance: plain.chance, ..st.edit },
+                        StepField::Ratchet => sat_doc::Step { ratchet: 1, ..st.edit },
+                        StepField::Nudge => sat_doc::Step { nudge: 0.0, ..st.edit },
+                    };
+                    return self.edit(field.label(), sat_modules::euclid::set_step(doc, module, clip, e));
+                }
+                self.step_drag = Some(StepDrag {
+                    module,
+                    clip,
+                    lane,
+                    step,
+                    field,
+                    press: pt,
+                    start: field.pos(&st),
+                    moved: false,
+                    cell: false,
+                });
+            }
+            StepHit::LaneField { lane, key } => {
+                self.steps.lane = lane;
+                let target = ParamTarget::Module { module, param: sat_modules::euclid::key(lane, key) };
+                self.begin_drag(target, Axis::Vertical { travel: KNOB_TRAVEL }, double);
+            }
+            StepHit::LaneMute(lane) => {
+                let muted = sat_modules::euclid::Params::lane(m, lane).mute;
+                self.edit(
+                    "mute lane",
+                    vec![set(sat_modules::euclid::key(lane, "mute"), if muted { 0.0 } else { 1.0 })],
+                );
+            }
+            StepHit::LaneName(lane) | StepHit::Dial(Some(lane)) => {
+                if self.steps.lane != lane {
+                    self.steps.step = None;
+                }
+                self.steps.lane = lane;
+            }
+            StepHit::Dial(None) => {}
+            StepHit::LaneRemove(lane) => {
+                let ops = sat_modules::euclid::remove_lane(doc, module, lane);
+                if !ops.is_empty() {
+                    self.edit("remove lane", ops);
+                    if self.steps.lane >= lane && self.steps.lane > 0 {
+                        self.steps.lane -= 1;
+                    }
+                    self.steps.step = None;
+                }
+            }
+            StepHit::AddLane => {
+                let lanes = sat_modules::euclid::lanes(m);
+                let used: Vec<u8> = lanes.iter().map(|l| l.note).collect();
+                // the next drum rack pad no lane plays, else a step above the last lane
+                let track = doc.clips.get(&clip).map(|c| c.track);
+                let pad = track.and_then(|t| sat_modules::rack::of_track(doc, t)).and_then(|r| {
+                    sat_modules::rack::pads(doc, r).into_iter().map(|p| p.note).find(|n| !used.contains(n))
+                });
+                let note = pad.unwrap_or_else(|| lanes.last().map_or(48, |l| l.note.saturating_add(1).min(127)));
+                if let Some(ops) = sat_modules::euclid::add_lane(doc, module, note, 4) {
+                    self.edit("add lane", ops);
+                    self.steps.lane = lanes.len();
+                    self.steps.step = None;
+                }
             }
             StepHit::Page(i) => self.steps.page = i,
             StepHit::Knob(param) => {
@@ -3908,7 +4015,11 @@ impl App {
                 }
             }
             StepHit::Clear => {
-                let ops = sat_modules::clear_edits(doc, module, clip);
+                let ops = if g.editor == Editor::Euclid {
+                    sat_modules::euclid::clear(doc, module, clip)
+                } else {
+                    sat_modules::clear_edits(doc, module, clip)
+                };
                 if !ops.is_empty() {
                     self.edit("clear edits", ops);
                 }
@@ -3919,6 +4030,49 @@ impl App {
                 }
             }
             StepHit::Nothing => {}
+        }
+    }
+
+    /// A pressed euclid step or step setting follows the pointer up and down.
+    fn step_drag_to(&mut self) {
+        let Some(mut d) = self.step_drag else { return };
+        let dy = d.press.y - self.cursor.y;
+        if !d.moved {
+            if dy.abs() < 3.0 {
+                return;
+            }
+            d.moved = true;
+            self.history.begin_gesture(d.field.label());
+        }
+        self.step_drag = Some(d);
+        let doc = self.history.doc();
+        let Some(st) = sat_modules::euclid::step_state(doc, d.module, d.clip, d.lane, d.step) else { return };
+        let pos = d.start + dy / STEP_TRAVEL;
+        let mut e = d.field.set(st.edit, pos);
+        if d.cell {
+            // dragging a step's velocity plays it
+            e.force = if st.generated { 0 } else { 1 };
+        }
+        let ops = sat_modules::euclid::set_step(doc, d.module, d.clip, e);
+        if !ops.is_empty() {
+            self.edit(d.field.label(), ops);
+        }
+    }
+
+    fn end_step_drag(&mut self, d: StepDrag) {
+        if d.moved {
+            self.history.end_gesture();
+            return;
+        }
+        let doc = self.history.doc();
+        if d.cell {
+            let ops = sat_modules::euclid::toggle(doc, d.module, d.clip, d.lane, d.step);
+            self.edit("step", ops);
+        } else if d.field == StepField::Ratchet
+            && let Some(st) = sat_modules::euclid::step_state(doc, d.module, d.clip, d.lane, d.step)
+        {
+            let e = sat_doc::Step { ratchet: st.edit.ratchet % sat_doc::Step::MAX_RATCHET + 1, ..st.edit };
+            self.edit("ratchet", sat_modules::euclid::set_step(doc, d.module, d.clip, e));
         }
     }
 
@@ -4891,6 +5045,33 @@ impl App {
                 let d = if dx.abs() > dy.abs() { dx } else { dy };
                 let max = self.mixer.as_ref().map(|m| m.max_scroll).unwrap_or(0.0);
                 self.mixer_scroll = (self.mixer_scroll - d).clamp(0.0, max);
+            } else if let Some(g) = self.step_geom.clone().filter(|g| g.editor == Editor::Euclid) {
+                if matches!(g.hit(self.cursor), StepHit::Dial(_)) {
+                    // the wheel over the dial turns the selected lane's pulses (shift: rotation)
+                    let k = if self.mods.shift_key() { "rot" } else { "hits" };
+                    let param = sat_modules::euclid::key(g.lane, k);
+                    let doc = self.history.doc();
+                    let spec = sat_modules::spec(sat_modules::EUCLID, &param).unwrap();
+                    let v = sat_modules::macros::value(doc, g.module, &param).unwrap_or(spec.default);
+                    let d = if dy > 0.0 {
+                        1.0
+                    } else if dy < 0.0 {
+                        -1.0
+                    } else {
+                        0.0
+                    };
+                    let mut nv = spec.clamp(v + d);
+                    if k == "rot" {
+                        let steps = sat_modules::euclid::Params::lane(&doc.modules[&g.module], g.lane).steps as f32;
+                        nv = (v + d).rem_euclid(steps.max(1.0));
+                    }
+                    if nv != v {
+                        let target = ParamTarget::Module { module: g.module, param };
+                        self.edit(k, vec![Op::SetValue { target, value: nv }]);
+                    }
+                } else {
+                    self.steps.scroll = (self.steps.scroll - dy).clamp(0.0, g.max_scroll);
+                }
             } else if let Some(g) = self.roll_geom.clone() {
                 let l = &g.layout;
                 let zoom = self.mods.control_key() || self.mods.super_key();
@@ -5018,10 +5199,12 @@ impl ApplicationHandler for App {
                     || self.loop_drag.is_some()
                     || self.section_drag.is_some()
                     || self.auto_drag.is_some()
+                    || self.step_drag.is_some()
                     || self.bank_drag.is_some()
                     || self.dock_drag.is_some();
                 self.dock_drag_to();
                 self.drag_to();
+                self.step_drag_to();
                 self.clip_drag_to();
                 self.sel_drag_to();
                 self.loop_drag_to();
@@ -5243,6 +5426,7 @@ fn main() {
         roll_drag: None,
         steps: StepView::default(),
         step_geom: None,
+        step_drag: None,
         chords: sat_ui::chords::ChordView::default(),
         chord_geom: None,
         live_chord: None,

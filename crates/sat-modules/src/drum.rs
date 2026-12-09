@@ -1,6 +1,6 @@
-//! The drum sequencer: one row of steps per note. It only makes notes; the
-//! sound each note makes is mapped on the track's instrument grid (a drum
-//! rack's pads, see [`crate::rack`]), and its rows are named after them.
+//! The old drum sequencer's rows (one per note), kept to convert its clips
+//! into euclid lanes (see [`crate::upgrade`]): a drum rack's pads, named
+//! after their sounds, then any other pitch the notes use.
 
 use sat_doc::{Document, Note, TrackId};
 
