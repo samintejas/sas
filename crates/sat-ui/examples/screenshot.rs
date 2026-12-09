@@ -412,10 +412,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some((id, ops)) = ae::automation_clip_ops(&demo.doc, track, bars(0), bars(8), None) {
                     let mut h = sat_doc::History::new(demo.doc.clone(), 4);
                     h.apply("auto", ops).unwrap();
+                    // a gain riser of its own in the next scene, and the
+                    // cutoff lane's bars 13–16 as a clip placed there
+                    let gain = sat_doc::ParamTarget::Gain(track);
+                    let pt = |b: i64, value: f32, curve| sat_doc::Breakpoint { tick: bars(b), value, curve };
+                    let riser = vec![pt(0, -30.0, sat_doc::Curve::Bend(0.5)), pt(4, 0.0, sat_doc::Curve::Linear)];
+                    let scene = h.doc().scenes.get(2).map(|s| s.id);
+                    let (rid, ops) = ae::auto_clip_ops(h.doc(), &gain, bars(4), riser, scene).unwrap();
+                    h.apply("riser", ops).unwrap();
+                    if let Some((_, _, ops)) = ae::lane_to_clip_ops(h.doc(), lane.unwrap().id, bars(12), bars(16)) {
+                        h.apply("placed", ops).unwrap();
+                    }
                     demo.doc = h.doc().clone();
-                    state.selected_clip = Some(id);
+                    state.selected_clip = Some(if arrange_words.contains("riser") { rid } else { id });
                     state.selected_track = Some(track);
                     state.sizes.insert(sat_ui::arrange::RowSize::Track(track), 96.0);
+                    // scrolled down to the track and its lanes
+                    state.scroll_y = 300.0;
                 }
             }
         }
@@ -461,6 +474,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let brk = demo.doc.scenes[2].id;
         if let Some(((_, t), c)) = demo.doc.slots.iter().find(|((s, _), _)| *s == brk) {
             session.queued.insert(*t, (Some(*c), sat_ui::demo::bars(8)));
+        }
+    }
+    // SAT_ARRANGE=autoclip: the first automation clip plays in its lane, the riser waits for bar 9
+    if launcher && arrange_words.contains("autoclip") {
+        let auto: Vec<_> = demo.doc.auto_slots.iter().map(|((s, x), c)| (*s, x.clone(), *c)).collect();
+        for (scene, target, clip) in auto {
+            if matches!(target, sat_doc::ParamTarget::Gain(_)) {
+                session.lane_queued.insert(target, (Some(clip), sat_ui::demo::bars(8)));
+            } else if session.lanes.is_empty() || Some(scene) == demo.doc.scenes.front().map(|s| s.id) {
+                session.lanes.insert(target.clone(), clip);
+                session.lane_started.insert(target, sat_ui::demo::bars(4));
+            }
         }
     }
     // SAT_ARRANGE=stopq: the 808 track has a stop queued for bar 9, and launches wait 4 bars
@@ -541,6 +566,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         settings: settings.as_ref(),
         file_menu: false,
         drag_clip: None,
+        auto_point: None,
     };
     let t = std::time::Instant::now();
     shell::draw(&mut scene, &mut fonts, &theme, &frame, w, h);

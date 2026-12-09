@@ -520,6 +520,24 @@ pub struct Clip {
     /// the track's automation from the arrangement's lanes.
     #[serde(default, with = "entries", skip_serializing_if = "OrdMap::is_empty")]
     pub envelopes: OrdMap<ParamTarget, Vector<Breakpoint>>,
+    /// An automation clip: it plays no notes and drives this one
+    /// parameter (its points are its envelope for it). It sits in the
+    /// parameter's automation lane: launcher slots of its own under the
+    /// track, and placements drawn in the lane's row of the arrangement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto: Option<ParamTarget>,
+}
+
+impl Clip {
+    /// Whether it is an automation clip (see [`Clip::auto`]).
+    pub fn is_auto(&self) -> bool {
+        self.auto.is_some()
+    }
+
+    /// An automation clip's points, empty for any other clip.
+    pub fn auto_points(&self) -> Option<&Vector<Breakpoint>> {
+        self.envelopes.get(self.auto.as_ref()?)
+    }
 }
 
 /// The audio of a clip: takes of the same passage, and a comp that picks

@@ -693,10 +693,19 @@ impl ArrangeLayout {
             let Some(c) = doc.clips.get(&p.clip) else { continue };
             let track = match st.drag_rows {
                 0 => Some(c.track),
+                _ if c.is_auto() => Some(c.track),
                 n if st.selection.contains(&p.id) => crate::arrange_edit::track_offset(doc, c.track, n),
                 _ => Some(c.track),
             };
-            let Some(row) = layout.rows.iter().find(|r| Some(r.track) == track && r.kind == RowKind::Track) else {
+            // an automation clip sits in its parameter's lane
+            let lane = c.auto.as_ref().map(|x| crate::automation::lane_of(doc, x).map(|l| l.id));
+            let Some(row) = layout.rows.iter().find(|r| {
+                Some(r.track) == track
+                    && match lane {
+                        None => r.kind == RowKind::Track,
+                        Some(l) => l.is_some_and(|l| r.kind == RowKind::Lane(l)),
+                    }
+            }) else {
                 continue;
             };
             let x0 = layout.x_of(p.start);
@@ -704,9 +713,11 @@ impl ArrangeLayout {
             if x1 <= timeline.x0 || x0 >= timeline.x1 {
                 continue;
             }
-            let lanes = take_lanes(doc, row.track);
+            let lanes = if c.is_auto() { 0 } else { take_lanes(doc, row.track) };
             let bottom = if lanes > 0 { row.y + row.clip_h - 3.0 } else { row.y + row.h - 4.0 };
-            let rect = Rect::new(x0 + 1.0, row.y + 4.0, x1 - 1.0, bottom);
+            let top = if c.is_auto() { row.y + 2.0 } else { row.y + 4.0 };
+            let bottom = if c.is_auto() { row.y + row.h - 3.0 } else { bottom };
+            let rect = Rect::new(x0 + 1.0, top, x1 - 1.0, bottom);
             let fades = c.audio.as_ref().map(|a| {
                 // a fade ends where its length in clip time falls on the timeline
                 let fin = layout.x_of(p.start + a.fade_in - p.offset).clamp(rect.x0, rect.x1);
@@ -872,6 +883,16 @@ impl ArrangeLayout {
                     Some(c) => SessionHit::Select(*c),
                     None => SessionHit::Stop(row.track),
                 },
+                RowKind::Lane(id) if doc.tracks.get(&row.track).is_some_and(|t| t.kind.has_clips()) => {
+                    let Some(lane) = doc.lanes.get(&id) else { return Hit::Nothing };
+                    match doc.auto_slots.get(&(*scene, lane.target.clone())) {
+                        Some(c) if pt.x < cell.x0 + crate::session::PLAY_W.min(cell.height().max(16.0)) => {
+                            SessionHit::LaneLaunch(id, *c)
+                        }
+                        Some(c) => SessionHit::Select(*c),
+                        None => SessionHit::LaneStop(id, *scene),
+                    }
+                }
                 _ => SessionHit::Nothing,
             });
         }
@@ -1180,6 +1201,7 @@ pub fn draw(
         for cb in &l.clips {
             match (&doc.clips.get(&cb.clip).and_then(|c| c.audio.as_ref()), &tempo) {
                 (Some(a), Some(tempo)) => draw_audio_clip(p, th, doc, st, l, cb, a, tempo, sounds),
+                _ if doc.clips.get(&cb.clip).is_some_and(|c| c.is_auto()) => draw_auto_clip(p, th, doc, st, l, cb),
                 _ => draw_clip(p, th, doc, st, l, cb),
             }
         }
@@ -1189,9 +1211,14 @@ pub fn draw(
             }
         }
         draw_time_sel(p, th, st, l);
-        // a track playing the session greys out its arrangement clips
+        // a track playing the session greys out its arrangement clips, and
+        // a lane playing a launched automation clip its automation clips
+        let silenced = |cl: &Clip| match &cl.auto {
+            Some(x) => session.lanes.contains_key(x) || session.auto.contains(&cl.track),
+            None => session.following.contains(&cl.track),
+        };
         for cb in &l.clips {
-            if doc.clips.get(&cb.clip).is_some_and(|cl| session.following.contains(&cl.track)) {
+            if doc.clips.get(&cb.clip).is_some_and(silenced) {
                 p.rect(cb.rect, Rgba::new(10, 10, 10, 150));
             }
         }
@@ -1456,7 +1483,8 @@ fn draw_launcher(
                     for (i, (scene, _)) in l.scene_heads.iter().enumerate() {
                         let Some(cell) = l.slot_rect(row, i) else { continue };
                         let clip = doc.slots.get(&(*scene, row.track)).and_then(|id| doc.clips.get(id));
-                        let slot = crate::session::Slot { track: row.track, clip, follows, blink };
+                        let col = crate::session::Col::Track(row.track);
+                        let slot = crate::session::Slot { col, clip, follows, blink };
                         crate::session::draw_slot(p, th, session, st.selected_clip, tr, &slot, cell);
                         // a clip carrying automation shows its envelope: under
                         // its name when the row is tall, faintly behind it when not
@@ -1470,6 +1498,31 @@ fn draw_launcher(
                                 Rgba::hex(0x0b0b0b)
                             } else {
                                 c.text_max.alpha(if tall { 1.0 } else { 0.45 })
+                            };
+                            p.clip(env, |p| {
+                                draw_envelopes(p, doc, clip, env, |ct| env.x0 + ct / len * env.width(), 0.0, len, ink)
+                            });
+                        }
+                    }
+                }
+                RowKind::Lane(id) if doc.tracks.get(&row.track).is_some_and(|t| t.kind.has_clips()) => {
+                    let Some(lane) = doc.lanes.get(&id) else { continue };
+                    p.rect(strip, Rgba::new(0, 0, 0, 24));
+                    for (i, (scene, _)) in l.scene_heads.iter().enumerate() {
+                        let Some(cell) = l.slot_rect(row, i) else { continue };
+                        let clip = doc.auto_slots.get(&(*scene, lane.target.clone())).and_then(|id| doc.clips.get(id));
+                        let col = crate::session::Col::Lane(&lane.target);
+                        let slot = crate::session::Slot { col, clip, follows: false, blink };
+                        crate::session::draw_slot(p, th, session, st.selected_clip, tr, &slot, cell);
+                        // the clip's curve, behind its name
+                        if let Some(clip) = clip {
+                            let x0 = cell.x0 + crate::session::PLAY_W.min(cell.height().max(16.0)) + 3.0;
+                            let env = Rect::new(x0, cell.y0 + 3.0, cell.x1 - 3.0, cell.y1 - 3.0);
+                            let len = clip.length.0.max(1) as f64;
+                            let ink = if session.lanes.get(&lane.target) == Some(&clip.id) {
+                                Rgba::hex(0x0b0b0b)
+                            } else {
+                                c.text_max.alpha(0.55)
                             };
                             p.clip(env, |p| {
                                 draw_envelopes(p, doc, clip, env, |ct| env.x0 + ct / len * env.width(), 0.0, len, ink)
@@ -1706,6 +1759,45 @@ fn draw_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState,
         }
     });
     p.rrect_stroke(r.inset(-0.5), 4.0, 1.0, col.alpha(0.7));
+    draw_selection(p, th, st, cb);
+}
+
+/// Draws an automation clip placed in its lane's row: a tinted box with
+/// its curve across it (repeating as it loops) and its name in the corner.
+fn draw_auto_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState, l: &ArrangeLayout, cb: &ClipBox) {
+    let c = &th.c;
+    let Some(clip) = doc.clips.get(&cb.clip) else { return };
+    let Some(pl) = doc.placements.get(&cb.placement) else { return };
+    let col = th.track(clip.color.0);
+    let r = cb.rect;
+    p.rrect(r, 3.0, c.bg_base);
+    p.rrect(r, 3.0, col.alpha(0.30));
+    p.clip(r, |p| {
+        let len = clip.length.0.max(1);
+        let mut k = (pl.offset.0 / len + 1) * len;
+        while k < pl.offset.0 + pl.length.0 {
+            let x = l.x_of(pl.start + Ticks(k - pl.offset.0));
+            p.vline(x, r.y0, r.y1, col.alpha(0.45));
+            k += len;
+        }
+        let body = Rect::new(r.x0 + 1.0, r.y0 + 3.0, r.x1 - 1.0, r.y1 - 3.0);
+        draw_envelopes(
+            p,
+            doc,
+            clip,
+            body,
+            |ct| {
+                let k = if clip.looped { ct } else { ct.min(clip.length.0 as f64) };
+                l.x_of_f((pl.start.0 - pl.offset.0) as f64 + k)
+            },
+            pl.offset.0 as f64,
+            (pl.offset.0 + pl.length.0) as f64,
+            c.text_max,
+        );
+        let name = st.typing(Rename::Clip(clip.id)).unwrap_or_else(|| clip.name.clone());
+        p.text_fit(r.x0 + 5.0, r.y0 + 8.0, &name, &TextStyle::mono(10.0, c.text_strong), r.width() - 10.0);
+    });
+    p.rrect_stroke(r.inset(-0.5), 3.0, 1.0, col.alpha(0.9));
     draw_selection(p, th, st, cb);
 }
 

@@ -50,8 +50,12 @@ pub enum Act {
     Freeze,
     Automation,
     OpenTrack,
-    /// The track's arrangement automation over a range, as a clip in the launcher.
+    /// The track's arrangement automation over a range, as clips in the launcher.
     AutomationClip,
+    /// A new automation clip in an empty automation slot.
+    NewAutoClip,
+    /// A lane's automation over a range, as an automation clip.
+    LaneClip,
     // sections
     RenameSection,
     DuplicateSection,

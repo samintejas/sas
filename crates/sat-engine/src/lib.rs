@@ -39,7 +39,7 @@ pub use monitor::{InputChannel, Monitor, MonitorMode};
 pub use onsets::{MIN_GAP_S, onsets};
 pub use player::{AudioPlayer, AudioSeg, GRAIN, WarpMap};
 pub use sampler::{PlayMode, SLICE_BASE, Sample};
-pub use schedule::{AutoSpan, ClipAuto, ClipEnvelope, ParamAuto};
+pub use schedule::{AutoClips, AutoSpan, ClipAuto, ClipEnvelope, LaneLaunch, ParamAuto};
 pub use schedule::{Buf, Meter, NodeId, NodeKind, Param, Schedule, ScheduleBuilder, ScheduleError, Strip, db_to_gain};
 pub use sequencer::SessionClip;
 pub use synth::{NoteEvent, NoteExpr, Rolled, Synth, SynthParam, Wave};
@@ -94,6 +94,19 @@ pub enum Command {
         at: i64,
         /// The clip's envelopes take over the track's automation.
         takeover: bool,
+    },
+    /// Launch an automation clip (by key) in one of a track's automation
+    /// lanes (by its parameter's key) at a timeline sample, or stop the
+    /// lane's clip there with `None`.
+    LaunchLane {
+        /// The track's strip node.
+        node: NodeId,
+        /// The lane's key.
+        lane: u64,
+        /// The clip's key, or `None` to stop.
+        clip: Option<u64>,
+        /// When, in timeline samples.
+        at: i64,
     },
     /// Hands one of a track's nodes (instrument, audio player or strip) to
     /// the launcher from timeline sample `at`, or back to the arrangement.
@@ -332,6 +345,9 @@ impl Engine {
                 Command::BackToArrangement => self.sched.back_to_arrangement(),
                 Command::LaunchEnvelopes { node, clip, at, takeover } => {
                     self.sched.launch_envelopes(node, clip, at, takeover);
+                }
+                Command::LaunchLane { node, lane, clip, at } => {
+                    self.sched.launch_lane(node, lane, clip, at);
                 }
                 Command::Source { node, launcher, at } => {
                     self.sched.source(node, launcher, at);

@@ -64,6 +64,10 @@ pub struct Document {
     /// before it existed).
     #[serde(default)]
     pub launch_quant: LaunchQuant,
+    /// Automation clips in the launcher, keyed by (scene, parameter): each
+    /// automated parameter has a row of slots under its track.
+    #[serde(default, with = "entries", skip_serializing_if = "OrdMap::is_empty")]
+    pub auto_slots: OrdMap<(SceneId, ParamTarget), ClipId>,
 }
 
 impl Document {
@@ -117,6 +121,7 @@ impl Document {
             key: Key::default(),
             sections: Vector::new(),
             launch_quant: LaunchQuant::Bar,
+            auto_slots: OrdMap::new(),
         }
     }
 
@@ -169,9 +174,33 @@ impl Document {
         self.cables.values().filter(move |c| c.grid == grid)
     }
 
-    /// The clips on a track.
+    /// The note and audio clips on a track (not its automation clips).
     pub fn clips_on(&self, track: TrackId) -> impl Iterator<Item = &Clip> {
+        self.clips.values().filter(move |c| c.track == track && c.auto.is_none())
+    }
+
+    /// Every clip on a track, automation clips included.
+    pub fn all_clips_on(&self, track: TrackId) -> impl Iterator<Item = &Clip> {
         self.clips.values().filter(move |c| c.track == track)
+    }
+
+    /// The automation clips driving `target`.
+    pub fn auto_clips<'a>(&'a self, target: &'a ParamTarget) -> impl Iterator<Item = &'a Clip> + 'a {
+        self.clips.values().filter(move |c| c.auto.as_ref() == Some(target))
+    }
+
+    /// The track that owns an automatable parameter: a gain's or pan's
+    /// track, or the track of a macro's grid or a module's grid.
+    pub fn target_track(&self, target: &ParamTarget) -> Option<TrackId> {
+        match target {
+            ParamTarget::Gain(t) | ParamTarget::Pan(t) => Some(*t),
+            ParamTarget::Module { module, .. } => {
+                self.modules.get(module).and_then(|m| self.grids.get(&m.grid)).map(|g| g.track)
+            }
+            ParamTarget::Macro { grid, .. } => self.grids.get(grid).map(|g| g.track),
+            ParamTarget::SendLevel { track, .. } => Some(*track),
+            ParamTarget::Tempo => None,
+        }
     }
 
     /// The cable feeding a clip's dock inlet, if it is wired.

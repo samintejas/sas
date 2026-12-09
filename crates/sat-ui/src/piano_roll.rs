@@ -1154,7 +1154,9 @@ pub fn source_icon(kind: &str) -> Icon {
 /// [`sat_modules::editing_sources`]), so a piano roll and a euclid on the same
 /// grid can both be reached. `pick` is the tab chosen last.
 pub fn source_tabs(doc: &Document, clip: Option<ClipId>, pick: Option<ModuleId>, r: Rect) -> Vec<SourceTab> {
-    let Some(clip) = clip.and_then(|id| doc.clips.get(&id)).filter(|c| c.audio.is_none()) else { return Vec::new() };
+    let Some(clip) = clip.and_then(|id| doc.clips.get(&id)).filter(|c| c.audio.is_none() && !c.is_auto()) else {
+        return Vec::new();
+    };
     let shown = panel::panel_source(doc, clip.id, pick);
     let mut x = crate::area::pill_rect(r, crate::area::EditorType::Clip).x1 + 12.0;
     let (y0, y1) = (r.y0, r.y0 + TABS_H);
