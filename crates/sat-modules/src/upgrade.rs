@@ -1,0 +1,208 @@
+//! Converting old projects as they load.
+//!
+//! The drum sequencer is gone: each one becomes a euclid with a lane per row
+//! it showed (its track's drum rack pads, then any other pitch its clips
+//! play), no pulses, so every lane is a plain step row, and each clip's
+//! notes become forced steps with their velocity and chance. A note that
+//! does not sit on a step (off the grid, another length, with expressions)
+//! stays as a hand-added note, so the clip plays exactly as before.
+//!
+//! A single-lane euclid's old note edits that sit on its steps become step
+//! edits too.
+
+use im::Vector;
+use sat_doc::sat_time::Ticks;
+use sat_doc::{Document, ModuleId, Note, Overrides, Step};
+
+use crate::euclid::{self, Params};
+use crate::{DRUM_SEQ, EUCLID};
+
+/// The drum sequencer's step length.
+pub const DRUM_RATE: Ticks = Ticks(sat_doc::sat_time::PPQ / 4);
+/// The velocity a drum sequencer step was entered at.
+pub const DRUM_VEL: f32 = 0.8;
+
+/// Converts what this build no longer edits; returns how many modules
+/// changed.
+pub fn upgrade(doc: &mut Document) -> usize {
+    let ids: Vec<ModuleId> = doc.modules.values().filter(|m| m.kind == DRUM_SEQ).map(|m| m.id).collect();
+    let mut n = 0;
+    for id in ids {
+        drum_seq(doc, id);
+        n += 1;
+    }
+    let ids: Vec<ModuleId> = doc
+        .modules
+        .values()
+        .filter(|m| m.kind == EUCLID && euclid::lane_count(m) == 1)
+        .filter(|m| doc.patterns.iter().any(|((pm, _), p)| *pm == m.id && !p.overrides.is_empty()))
+        .map(|m| m.id)
+        .collect();
+    for id in ids {
+        n += usize::from(euclid_edits(doc, id));
+    }
+    n
+}
+
+fn drum_seq(doc: &mut Document, id: ModuleId) {
+    let m = doc.modules[&id].clone();
+    let track = doc.tracks.values().find(|t| t.source_grid == Some(m.grid)).map(|t| t.id);
+    let pads: Vec<(u8, String)> = match track.and_then(|t| crate::rack::of_track(doc, t)) {
+        Some(r) => crate::rack::pads(doc, r).iter().map(|p| (p.note, p.name().to_string())).collect(),
+        None => crate::drum::NOTES.iter().map(|n| (*n, euclid::note_name(*n))).collect(),
+    };
+    let all: Vec<Note> =
+        doc.patterns.iter().filter(|((pm, _), _)| *pm == id).flat_map(|(_, p)| p.notes.iter().copied()).collect();
+    let rows = crate::drum::rows_for(&pads, &all);
+    let mut params = im::OrdMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        for p in euclid::PARAMS.iter() {
+            let v = match p.key {
+                "note" => row.pitch as f32,
+                "hits" => 0.0,
+                "rate" => 1.0,
+                "gate" => 1.0,
+                "vel" => DRUM_VEL,
+                _ => p.default,
+            };
+            params.insert(euclid::key(i, p.key), v);
+        }
+    }
+    params.insert(euclid::LANES.to_string(), rows.len().max(1) as f32);
+    let mut nm = m;
+    nm.kind = EUCLID.into();
+    // named after what it is now ("drum seq 2" becomes "euclid 2")
+    if let Some(rest) = nm.name.strip_prefix("drum seq") {
+        nm.name = format!("{}{rest}", crate::label_of(EUCLID));
+    }
+    nm.params = params;
+    doc.modules.insert(id, nm);
+    let lanes = euclid::lanes(&doc.modules[&id]);
+    let clips: Vec<_> = doc.patterns.keys().filter(|(pm, _)| *pm == id).map(|(_, c)| *c).collect();
+    for clip in clips {
+        let len = doc.clips.get(&clip).map_or(Ticks(0), |c| c.length);
+        let p = doc.patterns.get_mut(&(id, clip)).unwrap();
+        let notes: Vec<Note> = p.notes.iter().copied().collect();
+        let (steps, added) = euclid::fit_notes(&lanes, &notes, len);
+        p.notes = Vector::new();
+        p.steps = Vector::from(steps);
+        p.overrides = Overrides { added: Vector::from(added), removed: Default::default() };
+    }
+}
+
+/// Moves a single-lane euclid's note edits that sit on its steps into step
+/// edits. True when anything moved.
+fn euclid_edits(doc: &mut Document, id: ModuleId) -> bool {
+    let l = Params::of(&doc.modules[&id]);
+    let cycle = l.cycle();
+    let clips: Vec<_> = doc.patterns.keys().filter(|(pm, _)| *pm == id).map(|(_, c)| *c).collect();
+    let mut moved = false;
+    for clip in clips {
+        let len = doc.clips.get(&clip).map_or(Ticks(0), |c| c.length);
+        let p = doc.patterns.get_mut(&(id, clip)).unwrap();
+        let mut steps: Vec<Step> = p.steps.iter().copied().collect();
+        let mut o = p.overrides.clone();
+        let step_of = |t: Ticks| (t.0 % l.rate.0 == 0 && t < len).then_some((t.0 / l.rate.0) as usize);
+        let generated = |k: usize| !cycle.is_empty() && cycle[k % cycle.len()].0;
+        o.added.retain(|n| {
+            let Some(k) = step_of(n.start) else { return true };
+            let fits = n.pitch == l.note && n.len.0 == l.note_len().0.min(len.0 - n.start.0) && l.swing == 0.0;
+            if fits {
+                steps.push(Step {
+                    force: if generated(k) { 0 } else { 1 },
+                    velocity: (n.velocity != l.vel).then_some(n.velocity),
+                    chance: n.chance,
+                    expr: n.expr,
+                    ..Step::at(0, k as u32)
+                });
+            }
+            !fits
+        });
+        let removed: Vec<(Ticks, u8)> = o.removed.iter().copied().collect();
+        for (t, pitch) in removed {
+            if let Some(k) = step_of(t)
+                && pitch == l.note
+                && generated(k)
+            {
+                o.removed.remove(&(t, pitch));
+                steps.push(Step { force: -1, ..Step::at(0, k as u32) });
+            }
+        }
+        if o != p.overrides {
+            moved = true;
+            steps.sort_by_key(|s| (s.lane, s.step));
+            steps.dedup_by_key(|s| (s.lane, s.step));
+            p.steps = Vector::from(steps);
+            p.overrides = o;
+        }
+    }
+    moved
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{default_params, effective_notes};
+    use sat_doc::*;
+
+    #[test]
+    fn drum_seq_clips_become_lanes_and_play_the_same() {
+        let mut d = Document::new(1);
+        let (track, op) = Op::add_track("drums", None, 0);
+        let Op::AddTrack { grids, .. } = &op else { unreachable!() };
+        let src = grids.source.unwrap();
+        apply(&mut d, op).unwrap();
+        let m = ModuleId::new();
+        let c = ClipId::new();
+        for op in [
+            Op::AddModule {
+                id: m,
+                grid: src,
+                kind: DRUM_SEQ.into(),
+                name: "drum seq".into(),
+                params: default_params(DRUM_SEQ),
+                pos: (0.0, 0.0),
+            },
+            Op::AddClip {
+                id: c,
+                track,
+                name: "c".into(),
+                color: Color(0),
+                length: Ticks::quarters(4),
+                looped: true,
+                seed: 0,
+            },
+            Op::Connect { id: CableId::new(), from: PortRef::new(m, "notes"), to: Endpoint::Inlet(c) },
+        ] {
+            apply(&mut d, op).unwrap();
+        }
+        let n = |s: i64, len: i64, pitch: u8, velocity: f32, chance: f32| Note {
+            start: Ticks(s),
+            len: Ticks(len),
+            pitch,
+            velocity,
+            chance,
+            expr: Expr::NONE,
+        };
+        let notes = vec![
+            n(0, 240, 36, 0.8, 1.0),
+            n(240, 240, 42, 0.45, 0.5),
+            n(960, 240, 38, 1.0, 1.0),
+            n(1000, 100, 38, 0.8, 1.0), // off the grid
+            n(1920, 240, 70, 0.8, 1.0), // a pitch no row has
+            n(3600, 240, 36, 0.8, 1.0),
+        ];
+        apply(&mut d, Op::WritePattern { module: m, clip: c, notes: Vector::from(notes) }).unwrap();
+        let before = effective_notes(&d, m, c);
+        assert_eq!(upgrade(&mut d), 1);
+        let em = &d.modules[&m];
+        assert_eq!(em.kind, EUCLID);
+        assert_eq!(euclid::lane_count(em), 9, "8 general midi rows and the extra pitch");
+        assert_eq!(effective_notes(&d, m, c), before);
+        let p = d.pattern(m, c).unwrap();
+        assert_eq!(p.steps.len(), 5);
+        assert_eq!(p.overrides.added.len(), 1);
+        assert_eq!(p.steps.iter().find(|s| s.step == 1).unwrap().velocity, Some(0.45));
+        assert_eq!(upgrade(&mut d), 0, "nothing left to convert");
+    }
+}

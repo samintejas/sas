@@ -1143,7 +1143,6 @@ pub struct SourceTab {
 pub fn source_icon(kind: &str) -> Icon {
     match sat_modules::editor_of(kind) {
         sat_modules::Editor::PianoRoll => Icon::Keys,
-        sat_modules::Editor::Drums => Icon::Steps,
         sat_modules::Editor::Euclid => Icon::Euclid,
         sat_modules::Editor::Turing => Icon::Pulse,
         sat_modules::Editor::Chords => Icon::Chord,

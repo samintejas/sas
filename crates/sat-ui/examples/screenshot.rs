@@ -8,8 +8,8 @@
 //! `SAT_GRID_MENU=1` draws a grid view with its add-module menu open.
 //! `SAT_DOCK=<words>` sets the docked areas: `noleft`, `right` (the inspector in the
 //! sidebar; `macros` also shows it), `collapsed`, `max` (panel maximized), `focus`
-//! (main view zoomed), `tall` (a 480 px panel). The panel is drawn at the
-//! height of the editor it shows (`tall` sets the piano roll's).
+//! (main view zoomed), `tall` (a 480 px panel). Every editor shares the panel's
+//! height (`tall`, or `SAT_PANEL_H=<px>`). `SAT_STEPS` sets the euclid editor (see below).
 //! `SAT_MENU=main|panel|left` draws that area's editor-type menu open.
 //! `SAT_DOCK=outliner` puts the outliner in the left sidebar; `SAT_FOLDS=<mask>`
 //! folds inspector sections; `SAT_UI_SCALE` sets the interface scale (0.9).
@@ -89,6 +89,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut demo = sat_ui::demo::demo();
     if let Some(c) = demo.doc.clips.values().find(|c| c.name == view) {
         demo.selected = c.id;
+    }
+    // SAT_STEPS=<words>: the euclid editor: lane=N, step=N, page=N, scroll=px; `edits` gives the
+    // selected clip's lanes swing, ratchets, flams, a chance and a euclid lane of five pulses
+    let mut step_view = StepView::default();
+    if let Ok(words) = std::env::var("SAT_STEPS") {
+        use sat_doc::*;
+        use sat_modules::euclid;
+        let num = |k: &str| {
+            words.split(',').find_map(|w| {
+                w.trim().strip_prefix(k).and_then(|v| v.strip_prefix('=')).and_then(|v| v.parse::<f64>().ok())
+            })
+        };
+        step_view.lane = num("lane").unwrap_or(0.0) as usize;
+        step_view.step = num("step").map(|v| v as usize);
+        step_view.page = num("page").unwrap_or(0.0) as usize;
+        step_view.scroll = num("scroll").unwrap_or(0.0);
+        if words.split(',').any(|w| w.trim() == "edits") {
+            let clip = demo.selected;
+            let module = sat_modules::editing_source(&demo.doc, clip).unwrap();
+            let mut h = History::new(demo.doc.clone(), 10);
+            let lane_of =
+                |d: &Document, note: u8| euclid::lanes(&d.modules[&module]).iter().position(|l| l.note == note);
+            let set = |param: String, value: f32| Op::SetValue { target: ParamTarget::Module { module, param }, value };
+            let edit = |h: &mut History, e: Step| {
+                let ops = euclid::set_step(h.doc(), module, clip, e);
+                h.apply("e", ops).unwrap();
+            };
+            if let Some(hat) = lane_of(h.doc(), 42) {
+                h.apply("swing", [set(euclid::key(hat, "swing"), 0.35)]).unwrap();
+                let hat = hat as u16;
+                edit(&mut h, Step { force: 1, ratchet: 3, ..Step::at(hat, 7) });
+                edit(&mut h, Step { force: 1, ratchet: 2, velocity: Some(0.6), ..Step::at(hat, 15) });
+                edit(&mut h, Step { force: 1, chance: 0.5, velocity: Some(0.5), ..Step::at(hat, 11) });
+            }
+            if let Some(sn) = lane_of(h.doc(), 40).or_else(|| lane_of(h.doc(), 38)) {
+                let sn = sn as u16;
+                edit(&mut h, Step { force: 1, flam: true, ..Step::at(sn, 12) });
+                edit(&mut h, Step { force: 1, velocity: Some(0.35), nudge: -0.2, ..Step::at(sn, 14) });
+            }
+            let ops = euclid::add_lane(h.doc(), module, 37, 5).unwrap();
+            h.apply("lane", ops).unwrap();
+            let n = euclid::lane_count(&h.doc().modules[&module]) - 1;
+            h.apply(
+                "rot",
+                [set(euclid::key(n, "rot"), 2.0), set(euclid::key(n, "rate"), 0.0), set(euclid::key(n, "vel"), 0.5)],
+            )
+            .unwrap();
+            demo.doc = h.doc().clone();
+        }
     }
     if let Ok(words) = std::env::var("SAT_AUDIO") {
         use sat_doc::*;
@@ -352,6 +401,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (w, h) = (1440.0 / scale_ui, 900.0 / scale_ui);
     let levels = sat_ui::demo::levels(&demo.doc);
     let mut dock = dock;
+    // SAT_PANEL_H=<px> sets the shared bottom panel height
+    if let Some(h) = std::env::var("SAT_PANEL_H").ok().and_then(|v| v.parse().ok()) {
+        dock.roll_h = h;
+    }
     dock.panel_h = dock.target(shell::panel_kind(&demo.doc, panel, state.selected_clip, state.panel_source));
     let frame = Frame {
         context: None,
@@ -378,7 +431,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         levels: &levels,
         edited: false,
         roll: &roll,
-        steps: &StepView::default(),
+        steps: &step_view,
         chords: &sat_ui::chords::ChordView {
             selected: std::env::var("SAT_CHORD_SEL").ok().and_then(|v| v.parse().ok()),
             held: std::env::var_os("SAT_CHORD_HELD").map(|_| sat_modules::chords::Step::Degree(5, 3)),

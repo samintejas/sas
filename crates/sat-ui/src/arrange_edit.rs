@@ -184,15 +184,16 @@ pub fn track_offset(doc: &Document, t: TrackId, rows: i32) -> Option<TrackId> {
 }
 
 /// The module on `track`'s source grid that a copied notes clip is written
-/// into: one of the same kind as `like`, else a piano roll, else a drum
-/// sequencer. `None` (with the op adding a piano roll) when it has none.
+/// into: one of the same kind as `like` (a piano roll or a generating
+/// euclid), else a piano roll, else a euclid. `None` (with the op adding a
+/// piano roll) when it has none.
 fn notes_home(doc: &Document, track: TrackId, like: Option<&str>) -> Option<(sat_doc::ModuleId, Option<Op>)> {
-    use sat_modules::{DRUM_SEQ, PIANO_ROLL};
+    use sat_modules::{EUCLID, PIANO_ROLL};
     let grid = doc.tracks.get(&track)?.source_grid?;
-    let mut kinds: Vec<&str> = like.into_iter().filter(|k| *k == PIANO_ROLL || *k == DRUM_SEQ).collect();
-    kinds.extend([PIANO_ROLL, DRUM_SEQ]);
+    let mut kinds: Vec<&str> = like.into_iter().filter(|k| *k == PIANO_ROLL || *k == EUCLID).collect();
+    kinds.extend([PIANO_ROLL, EUCLID]);
     for k in kinds {
-        if let Some(m) = doc.modules_on(grid).find(|m| m.kind == k) {
+        if let Some(m) = doc.modules_on(grid).find(|m| m.kind == k && (k != EUCLID || sat_modules::generating(m))) {
             return Some((m.id, None));
         }
     }
@@ -200,10 +201,30 @@ fn notes_home(doc: &Document, track: TrackId, like: Option<&str>) -> Option<(sat
     Some((id, Some(op)))
 }
 
+/// Ops that make `home` play `notes` for the new clip `clip`: a piano roll
+/// stores them, a euclid fits them onto its lanes' steps.
+fn write_home(doc: &Document, home: sat_doc::ModuleId, clip: ClipId, notes: Vec<sat_doc::Note>, len: Ticks) -> Vec<Op> {
+    match doc.modules.get(&home) {
+        Some(m) if m.kind == sat_modules::EUCLID => {
+            let lanes = sat_modules::euclid::lanes(&sat_modules::macros::resolved(doc, m));
+            let (steps, extra) = sat_modules::euclid::fit_notes(&lanes, &notes, len);
+            vec![
+                Op::SetSteps { module: home, clip, steps: steps.into() },
+                Op::SetOverrides {
+                    module: home,
+                    clip,
+                    overrides: sat_doc::Overrides { added: extra.into(), removed: Default::default() },
+                },
+            ]
+        }
+        _ => vec![Op::WritePattern { module: home, clip, notes: notes.into() }],
+    }
+}
+
 /// Ops that copy placement `p` onto `target` as a new clip playing `span`.
 /// On its own track this is [`copy_ops`]. On another track the copy keeps
 /// the clip's audio, or the notes it plays (written into the target's piano
-/// roll or drum sequencer, one added if it has neither), and its gain and
+/// roll or euclid, a piano roll added if it has neither), and its gain and
 /// pan envelopes, now for the target.
 pub fn track_copy_ops(
     doc: &Document,
@@ -234,7 +255,7 @@ pub fn track_copy_ops(
         let (home, add) = notes_home(doc, target, kind)?;
         ops.extend(add);
         ops.push(Op::Connect { id: CableId::new(), from: PortRef::new(home, "notes"), to: Endpoint::Inlet(id) });
-        ops.push(Op::WritePattern { module: home, clip: id, notes: notes.into() });
+        ops.extend(write_home(doc, home, id, notes, c.length));
     }
     for (t, points) in &c.envelopes {
         let to = match t {
@@ -327,7 +348,7 @@ pub fn consolidate_ops(doc: &Document, ids: &[PlacementId]) -> Option<(Placement
     }];
     ops.extend(add);
     ops.push(Op::Connect { id: CableId::new(), from: PortRef::new(home, "notes"), to: Endpoint::Inlet(id) });
-    ops.push(Op::WritePattern { module: home, clip: id, notes: notes.into() });
+    ops.extend(write_home(doc, home, id, notes, end - start));
     ops.extend(ps.iter().map(|p| Op::RemovePlacement { id: p.id }));
     let pid = PlacementId::new();
     ops.push(Op::AddPlacement { id: pid, clip: id, start, offset: Ticks::ZERO, length: end - start });

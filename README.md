@@ -13,8 +13,8 @@ repository follows the architecture doc's crate layout and build phases.
 Phase 1 (headless core) is done; its gate passes single-threaded (see below).
 Phase 2 (shell + arrange) is done: the app opens, plays, mixes and saves a
 project file end to end. Phase 3 (source grid) is done: notes are edited
-in the piano roll, the drum sequencer or the euclid generator (with hand edits
-over it) and heard while the set plays, and each track's source grid shows its
+in the piano roll or the euclid sequencer (any number of lanes, with hand
+edits over them; it replaced the drum sequencer) and heard while the set plays, and each track's source grid shows its
 modules and the clip dock, where cables decide which module feeds each clip.
 Note processors (transpose, scale, chord, arp, chance, velocity, merge) chain
 between a source and its clip: the clip plays the chain's output while its
@@ -232,7 +232,7 @@ the budget the demo set takes, per callback size:
 | drop a `.wav` on the window | load it into the shown instrument grid's (or the selected track's) sampler, adding a sampler if there is none |
 | click a clip, the ruler, a group's chevron | edit it in the piano roll, move the playhead, fold the group |
 | arrange: click, Shift- or Ctrl-click a clip | select it, add it to the selection or take it out |
-| arrange: drag a clip, drag its left or right edge | move the selection along the timeline and up or down to other tracks (a notes clip moved to another track takes its notes into that track's piano roll or drum sequencer; an audio clip takes its takes and comp), trim or extend it (a looping clip repeats, a one-shot stops at its ends); both snap to the toolbar's snap (1 bar, 1 beat, 1/16, off), Alt trims off the grid. A clip dropped over others trims or replaces what is under it |
+| arrange: drag a clip, drag its left or right edge | move the selection along the timeline and up or down to other tracks (a notes clip moved to another track takes its notes into that track's piano roll or euclid; an audio clip takes its takes and comp), trim or extend it (a looping clip repeats, a one-shot stops at its ends); both snap to the toolbar's snap (1 bar, 1 beat, 1/16, off), Alt trims off the grid. A clip dropped over others trims or replaces what is under it |
 | arrange: drag on empty timeline, click empty timeline | draw a time selection over the tracks you drag across (the clips in it are selected; Shift adds), set the insert point (and the playhead, when stopped) |
 | arrange: drag the loop brace at the top of the ruler | move an edge, move the whole loop, or drag outside it to draw a new loop; click the brace to turn the loop on or off |
 | arrange: Alt-drag a clip, Ctrl+D | drag copies (the originals stay), duplicate the selection (or the time selection) right after itself; a copy is a clip of its own playing the same notes or audio |
@@ -263,7 +263,7 @@ the budget the demo set takes, per callback size:
 | session: a clip's name, an empty slot or stop button, stop all, back to arrangement | select it, stop that track (or group), stop everything, play the arrangement again |
 | source grid: drag a module's header, drag a parameter row, drag the canvas or wheel | move the module, change the value, pan |
 | source grid: drag from a notes out to a clip's inlet, drag a wire off an inlet | wire that clip to the module (replacing its feed), rewire or unplug it |
-| source grid: + module, the dock's +, Delete, Esc | add a piano roll, drum seq or euclid; add a one-bar clip after the track's last one; remove the selected module; deselect |
+| source grid: + module, the dock's +, Delete, Esc | add a piano roll or euclid; add a one-bar clip after the track's last one; remove the selected module; deselect |
 | instrument grid: drag from an out to an in of the same colour, drag a cable off an in | patch them (replacing what fed that input; loops are refused), repatch or unplug it |
 | instrument grid: drag a parameter row, + module, Delete | change the sound while it plays, add a module, remove the selected module |
 | an audio clip's take lane: click, or drag along it | play that take over the comp segment under the click, or over the dragged range (snapped to sixteenths) |
@@ -272,8 +272,9 @@ the budget the demo set takes, per callback size:
 | inspector (right sidebar): drag a macro, learn, click an empty macro, open | play it; map the next touched parameter (in any grid or the euclid editor) to a free macro, click a macro to clear it; start learning; show that grid |
 | a parameter row with a macro badge (m1–m16) | drag it to play its macro |
 | fx grid: + module, the power icon, dragging between ports | add an effect just before out (an empty grid gets its in and out), bypass it, reroute (split, mix, side chain) |
-| drum seq: click a step, Shift-click it, the page buttons | toggle it, cycle its velocity (normal, accent, ghost), show another bar |
-| euclid: drag a knob, click a trig | change steps, hits, rotation, accents, note, rate, gate or velocity; add or remove a hand edit over the generator |
+| euclid: a lane's settings, its dot, + lane, x | drag note, steps, pulses, rotation, accents, rate, velocity, swing or gate; mute it; add a lane (the next drum rack pad); remove it. A lane with 0 pulses is a plain step row |
+| euclid: click a step, drag it up or down, Shift-click, Alt-click, the bar buttons | force it on or off, set its velocity, flam it, ratchet it (2, 3, 4 hits), show another bar |
+| euclid: the dial card's fields, wheel over the dial | set the selected step's velocity, chance, ratchet, nudge, flam (double-click resets); turn the selected lane's pulses (Shift: rotation) |
 | turing: drag a knob, click a step | change steps, change, low, range, scale, dens, rate, gate, vel or reseed; add or remove that step's note as a hand edit |
 | euclid: clear, bake, generative / fixed | drop the hand edits, fix generator and edits into plain steps, switch between them |
 | wheel, Shift+wheel, Ctrl+wheel | scroll tracks (or the mixer), scroll time, zoom |
