@@ -352,6 +352,22 @@ pub fn default_patch_ops(
     (ops, ids)
 }
 
+/// Whether a patch module's output swings both ways (-1 to 1, like an
+/// lfo or audio) rather than one way (0 to 1, like an envelope, a gate or
+/// velocity): how a modulation route reads it by default.
+pub fn bipolar_out(kind: &str, port: &str) -> bool {
+    !matches!(
+        (kind, port),
+        (ADSR, _)
+            | (LFO, "uni")
+            | (NOTE_IN, "gate" | "vel")
+            | (COMPARE, _)
+            | (LOGIC, _)
+            | (CLOCK_DIV, _)
+            | (QUANTIZE, "trig")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

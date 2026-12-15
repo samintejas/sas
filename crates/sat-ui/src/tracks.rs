@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use sat_doc::{
-    CableId, ClipId, Document, Endpoint, LaneId, ModuleId, NewZones, Op, ParamTarget, PlacementId, PortRef, TrackFlag,
-    TrackId, TrackKind, ZoneId,
+    CableId, ClipId, Document, Endpoint, LaneId, ModRoute, ModRouteId, ModuleId, NewZones, Op, ParamTarget,
+    PlacementId, PortRef, TrackFlag, TrackId, TrackKind, ZoneId,
 };
 
 /// Old ids to the copy's ids.
@@ -136,6 +136,23 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
                 Endpoint::Inlet(c) => Endpoint::Inlet(*ids.clips.get(c)?),
             };
             ops.push(Op::Connect { id: CableId::new(), from: ids.port(&k.from)?, to });
+        }
+        for r in doc.routes_on(*g) {
+            let nid = ModRouteId::new();
+            let route = ModRoute {
+                id: nid,
+                zone: ids.grids[g],
+                from: ids.port(&r.from)?,
+                module: *ids.modules.get(&r.module)?,
+                param: r.param.clone(),
+                depth: r.depth,
+                via: match &r.via {
+                    Some(v) => Some(ids.port(v)?),
+                    None => None,
+                },
+                polarity: r.polarity,
+            };
+            ops.push(Op::SetModRoute { id: nid, route: Some(route) });
         }
         let grid = &doc.zones[g];
         for (i, slot) in grid.slots.iter() {

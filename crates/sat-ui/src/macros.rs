@@ -64,6 +64,8 @@ pub enum MacroHit {
     Pan(TrackId),
     /// A section's heading: fold or unfold it (a [`Fold`] bit).
     Fold(u8),
+    /// The modulation section.
+    Mod(crate::mod_inspector::ModHit),
     /// Nothing.
     Nothing,
 }
@@ -106,6 +108,9 @@ pub struct MacroLayout {
     pub fader: Rect,
     /// The pan knob's cell.
     pub pan: Rect,
+    /// The modulation section, at the top while a patch knob or
+    /// modulation source is in focus.
+    pub mods: Option<crate::mod_inspector::ModSection>,
 }
 
 impl MacroLayout {
@@ -116,6 +121,9 @@ impl MacroLayout {
         }
         if !self.body.contains(pt) {
             return MacroHit::Nothing;
+        }
+        if let Some(h) = self.mods.as_ref().and_then(|m| m.hit(pt)) {
+            return MacroHit::Mod(h);
         }
         for s in &self.sections {
             if s.open.contains(pt) {
@@ -169,6 +177,19 @@ pub fn layout(
     scroll: f64,
     folds: u8,
 ) -> MacroLayout {
+    layout_with(doc, track, on_screen, None, r, scroll, folds)
+}
+
+/// [`layout`], with the modulation section for `focus` at the top.
+pub fn layout_with(
+    doc: &Document,
+    track: Option<TrackId>,
+    on_screen: Option<ZoneId>,
+    focus: Option<crate::mod_inspector::Focus>,
+    r: Rect,
+    scroll: f64,
+    folds: u8,
+) -> MacroLayout {
     let close = crate::dock::close_button(r);
     let cy = r.y0 + TABS_H / 2.0;
     let learn = Rect::new(close.x0 - 70.0, cy - 10.0, close.x0 - 6.0, cy + 10.0);
@@ -182,9 +203,12 @@ pub fn layout(
     let fold_of = |g: &ZoneId| doc.zones.get(g).map_or(0, |g| Fold::grid(g.kind));
     let sec_h = |g: &ZoneId| if folds & fold_of(g) != 0 { FOLDED_H } else { full_h };
     let track_h = if folds & Fold::TRACK != 0 { FOLDED_H } else { TRACK_H };
-    let content = 10.0 + track_h + grids.iter().map(|g| gap + sec_h(g)).sum::<f64>() + 10.0;
+    let mods_h = focus.map_or(0.0, |f| crate::mod_inspector::height(doc, f) + gap);
+    let content = 10.0 + mods_h + track_h + grids.iter().map(|g| gap + sec_h(g)).sum::<f64>() + 10.0;
     let max_scroll = (content - body.height()).max(0.0);
     let top = body.y0 + 10.0 - scroll.clamp(0.0, max_scroll);
+    let mods = focus.map(|f| crate::mod_inspector::layout(doc, f, inner.x0, inner.x1, top));
+    let top = top + mods_h;
     let track_card = Rect::new(inner.x0, top, inner.x1, top + track_h);
     let mut y = track_card.y1 + gap;
     let sections = grids
@@ -226,6 +250,7 @@ pub fn layout(
         track_card,
         fader,
         pan,
+        mods,
     }
 }
 
@@ -247,12 +272,13 @@ pub fn draw(
     track: Option<TrackId>,
     on_screen: Option<ZoneId>,
     learn: bool,
+    focus: Option<crate::mod_inspector::Focus>,
     scroll: f64,
     folds: u8,
     r: Rect,
 ) -> MacroLayout {
     let c = &th.c;
-    let l = layout(doc, track, on_screen, r, scroll, folds);
+    let l = layout_with(doc, track, on_screen, focus, r, scroll, folds);
     let tr = l.track.and_then(|t| doc.tracks.get(&t));
     let name = tr.map(|t| t.name.as_str()).unwrap_or("no track");
     let swatch = tr.map(|t| th.track(t.color.0));
@@ -273,7 +299,8 @@ pub fn draw(
     if l.max_scroll > 0.0 {
         let track = Rect::new(r.x1 - 4.0, l.body.y0 + 2.0, r.x1 - 2.0, l.body.y1 - 2.0);
         let frac = l.body.height() / (l.body.height() + l.max_scroll);
-        let at = (l.body.y0 + 10.0 - l.track_card.y0) / l.max_scroll;
+        let first = l.mods.as_ref().map_or(l.track_card.y0, |m| m.rect.y0);
+        let at = (l.body.y0 + 10.0 - first) / l.max_scroll;
         let h = (track.height() * frac).max(24.0);
         let y = track.y0 + (track.height() - h) * at.clamp(0.0, 1.0);
         p.rrect(Rect::new(track.x0, y, track.x1, y + h), 1.0, c.border_strong.alpha(0.6));
@@ -299,6 +326,9 @@ fn disclosure(p: &mut Painter<'_>, at: Point, folded: bool, col: Rgba) {
 
 fn draw_body(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &MacroLayout, learn: bool) {
     let c = &th.c;
+    if let Some(m) = &l.mods {
+        crate::mod_inspector::draw(p, th, doc, m);
+    }
     for s in &l.sections {
         let g = &doc.zones[&s.grid];
         let col = kind_color(g.kind);

@@ -48,6 +48,8 @@ ids! {
     ModuleId,
     /// A cable between two ports, or into a clip's dock inlet.
     CableId,
+    /// A modulation route: a module output driving a knob.
+    ModRouteId,
     /// A clip (a slot in a source grid's clip dock).
     ClipId,
     /// A clip placed on the arrangement timeline.

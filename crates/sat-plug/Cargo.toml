@@ -31,3 +31,5 @@ sat-doc.workspace = true
 sat-compile.workspace = true
 sat-modules.workspace = true
 sat-ui.workspace = true
+# the gate times the engine thread's own work, not time the machine took it away
+cpu-time = "1"

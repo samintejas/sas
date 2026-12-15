@@ -8,6 +8,13 @@
 //! `SAT_GRID_MENU=1` draws a grid view with its add-module menu open.
 //! `SAT_GRID_CLIPS=<n>` adds n clips to the selected clip's track (to fill the clip dock);
 //! `SAT_GRID_SCROLL=<px>` scrolls the clip dock.
+//! `SAT_FACES=instrument|fx|notes` fills the selected clip's instrument zone (fx zone for `fx`)
+//! with one of every module of that kind, to check their faces.
+//! `SAT_MOD=<words>` routes an lfo and the envelope onto the selected clip's patch filter cutoff
+//! (an lfo is added if there is none), with three voices sounding: `knob` puts the pointer on
+//! the cutoff, `src` selects the lfo; neither leaves the knobs at rest. `focus` puts the cutoff in the inspector (with `SAT_DOCK=right`), `list` opens the filter's
+//! mod list, `map` puts the lfo in mapping mode, `more` adds an lfo route to the amp level with
+//! the envelope as its via and one route read unipolar
 //! `SAT_DOCK=<words>` sets the docked areas: `noleft`, `right` (the inspector in the
 //! sidebar; `macros` also shows it), `collapsed`, `max` (panel maximized), `focus`
 //! (main view zoomed), `tall` (a 480 px panel). Every editor shares the panel's
@@ -463,6 +470,102 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         h.apply("clips", ops).unwrap();
         demo.doc = h.doc().clone();
     }
+    let (mut mod_knob, mut mod_src, mut live_mods) = (None, None, sat_ui::grid::LiveMods::new());
+    let mod_live = std::env::var_os("SAT_MOD").is_some();
+    let mut mod_open = Vec::new();
+    let mut mod_map = None;
+    let mut mod_focus = None;
+    if let Ok(words) = std::env::var("SAT_MOD") {
+        use sat_doc::{ModRoute, ModRouteId, Op, PortRef};
+        let track = demo.doc.clips[&demo.selected].track;
+        let zone = demo.doc.tracks[&track].instrument_zone.unwrap();
+        let find = |doc: &sat_doc::Document, kind: &str| doc.modules_on(zone).find(|m| m.kind == kind).map(|m| m.id);
+        let mut h = sat_doc::History::new(demo.doc.clone(), 4);
+        let lfo = match find(h.doc(), "lfo") {
+            Some(l) => l,
+            None => {
+                let (id, op) = sat_modules::add_module(h.doc(), zone, "lfo", sat_ui::grid::free_pos(h.doc(), zone));
+                h.apply("lfo", [op]).unwrap();
+                id
+            }
+        };
+        let filter = find(h.doc(), "filter").expect("a filter in the patch");
+        let mut ops = Vec::new();
+        for (from, depth) in
+            [(PortRef::new(lfo, "out"), 0.18), (PortRef::new(find(h.doc(), "adsr").unwrap(), "env"), 0.3)]
+        {
+            let id = ModRouteId::new();
+            let route = ModRoute::new(id, zone, from, filter, "cutoff", depth);
+            ops.push(Op::SetModRoute { id, route: Some(route) });
+        }
+        h.apply("mod", ops).unwrap();
+        demo.doc = h.doc().clone();
+        live_mods.insert((filter, "cutoff".to_string()), vec![0.71, 0.64, 0.79]);
+        if words.contains("more") {
+            let env = find(h.doc(), "adsr").unwrap();
+            let mut ops = Vec::new();
+            if let Some(amp) = find(h.doc(), "vca").or_else(|| find(h.doc(), "amp")) {
+                let id = ModRouteId::new();
+                let mut route = ModRoute::new(id, zone, PortRef::new(lfo, "out"), amp, "level", -0.3);
+                route.via = Some(PortRef::new(env, "env"));
+                ops.push(Op::SetModRoute { id, route: Some(route) });
+            }
+            let id = ModRouteId::new();
+            let mut route = ModRoute::new(id, zone, PortRef::new(lfo, "out"), filter, "res", 0.4);
+            route.polarity = sat_doc::Polarity::Uni;
+            ops.push(Op::SetModRoute { id, route: Some(route) });
+            h.apply("more", ops).unwrap();
+            demo.doc = h.doc().clone();
+        }
+        if words.contains("list") {
+            mod_open.push(filter);
+        }
+        if words.contains("map") {
+            mod_map = Some(PortRef::new(lfo, "out"));
+            mod_src = Some(lfo);
+        }
+        if words.contains("focus") {
+            mod_focus = Some((filter, "cutoff"));
+        }
+        if words.contains("knob") {
+            mod_knob = Some((filter, "cutoff"));
+        }
+        if words.contains("src") {
+            mod_src = Some(lfo);
+        }
+    }
+    if let Ok(which) = std::env::var("SAT_FACES") {
+        let track = demo.doc.clips[&demo.selected].track;
+        let t = &demo.doc.tracks[&track];
+        let zone = match which.as_str() {
+            "fx" => t.fx_zones[0],
+            "notes" => t.source_zone.unwrap(),
+            _ => t.instrument_zone.unwrap(),
+        };
+        let kinds: Vec<&str> = match which.as_str() {
+            "fx" => sat_modules::fx::MODULES.iter().map(|(k, _)| *k).collect(),
+            "notes" => sat_modules::notefx::MODULES.iter().map(|(k, _)| *k).collect(),
+            _ => sat_modules::instrument::MODULES.iter().map(|(k, _)| *k).collect(),
+        };
+        let mut h = sat_doc::History::new(demo.doc.clone(), 4);
+        let old: Vec<_> = h.doc().modules_on(zone).map(|m| sat_doc::Op::RemoveModule { id: m.id }).collect();
+        h.apply("clear", old).unwrap();
+        let (mut x, mut y, mut col_h) = (0.0f32, 0.0f32, 0.0f32);
+        for k in kinds {
+            let (_, op) = sat_modules::add_module(h.doc(), zone, k, (x, y));
+            h.apply("add", [op]).unwrap();
+            let m = h.doc().modules_on(zone).find(|m| m.pos == (x, y)).unwrap().clone();
+            let ch = sat_ui::grid::card_h(h.doc(), &m) as f32;
+            col_h = col_h.max(ch);
+            x += sat_ui::grid::card_w(&m) as f32 + 16.0;
+            if x > 900.0 {
+                x = 0.0;
+                y += col_h + 16.0;
+                col_h = 0.0;
+            }
+        }
+        demo.doc = h.doc().clone();
+    }
     let dock_scroll = std::env::var("SAT_GRID_SCROLL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
     let view = match args.next().as_deref() {
         Some("grid") => MainView::Grid(demo.doc.tracks[&demo.doc.clips[&demo.selected].track].source_zone.unwrap()),
@@ -550,6 +653,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         panel,
         mixer_scroll: 0.0,
         levels: &levels,
+        live_mods: &live_mods,
         edited: false,
         roll: &roll,
         steps: &step_view,
@@ -562,6 +666,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         grid: &sat_ui::grid::GridView {
             menu: std::env::var_os("SAT_GRID_MENU").is_some(),
             dock_scroll,
+            knob: mod_knob,
+            selected: mod_src,
+            open_mods: mod_open,
+            mapping: mod_map,
+            focus: mod_focus,
+            scroll: if mod_live { vello::kurbo::Vec2::new(170.0, 0.0) } else { Default::default() },
             ..Default::default()
         },
         learn: false,

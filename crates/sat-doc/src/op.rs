@@ -141,6 +141,8 @@ pub enum Op {
     SetValue { target: ParamTarget, value: f32 },
     /// Assigns (names and binds) or clears one of a grid's macros.
     SetMacroSlot { grid: ZoneId, index: u8, slot: Option<MacroSlot> },
+    /// Adds, changes or (with `None`) removes a modulation route.
+    SetModRoute { id: ModRouteId, route: Option<ModRoute> },
 
     // --- clips and patterns ---
     /// Adds a clip (a dock slot) to a track.
@@ -330,6 +332,8 @@ fn drop_grid(d: &mut Document, g: ZoneId) {
 }
 
 fn drop_module(d: &mut Document, m: ModuleId) {
+    d.mod_routes.retain(|_, r| r.from.module != m && r.module != m);
+    d.mod_routes.update_where(|r| r.via.as_ref().is_some_and(|v| v.module == m), |r| r.via = None);
     d.cables.retain(|_, c| c.from.module != m && !matches!(&c.to, Endpoint::Port(p) if p.module == m));
     d.patterns.retain(|(pm, _), _| *pm != m);
     d.lanes.retain(|_, l| !matches!(&l.target, ParamTarget::Module { module, .. } if *module == m));
@@ -761,6 +765,41 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                 }
                 None => {
                     g.slots.remove(&index);
+                }
+            }
+            Structure
+        }
+        Op::SetModRoute { id, route } => {
+            match route {
+                Some(r) => {
+                    if r.id != id {
+                        return Err(OpError::BadValue("route id"));
+                    }
+                    let from = d.modules.get(&r.from.module).ok_or_else(|| nf("module", r.from.module))?;
+                    let to = d.modules.get(&r.module).ok_or_else(|| nf("module", r.module))?;
+                    if from.zone != r.zone || to.zone != r.zone {
+                        return Err(OpError::NotAllowed("routes stay on one zone"));
+                    }
+                    if let Some(v) = &r.via {
+                        let via = d.modules.get(&v.module).ok_or_else(|| nf("module", v.module))?;
+                        if via.zone != r.zone {
+                            return Err(OpError::NotAllowed("routes stay on one zone"));
+                        }
+                    }
+                    finite(r.depth, "depth must be finite")?;
+                    if !(-1.0..=1.0).contains(&r.depth) {
+                        return Err(OpError::BadValue("depth is -1–1"));
+                    }
+                    if d.mod_routes
+                        .values()
+                        .any(|o| o.id != id && o.from == r.from && o.module == r.module && o.param == r.param)
+                    {
+                        return Err(OpError::NotAllowed("already routed"));
+                    }
+                    d.mod_routes.insert(id, r);
+                }
+                None => {
+                    d.mod_routes.remove(&id).ok_or_else(|| nf("route", id))?;
                 }
             }
             Structure

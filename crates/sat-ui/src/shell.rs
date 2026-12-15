@@ -250,6 +250,8 @@ pub struct Frame<'a> {
     pub mixer_scroll: f64,
     /// Meter levels per track.
     pub levels: &'a Levels,
+    /// Modulated knobs' live positions, for the patch view.
+    pub live_mods: &'a grid::LiveMods,
     /// Unsaved changes.
     pub edited: bool,
     /// Piano roll selection, tool and grid.
@@ -621,6 +623,7 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
                     f.sounds,
                     f.plugins,
                     f.levels,
+                    f.live_mods,
                     sl.arrange,
                 )
             });
@@ -697,8 +700,9 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
             EditorType::Inspector => {
                 let track = f.arrange.selected_track;
                 let (scroll, folds) = (f.macro_scroll, f.macro_folds);
+                let focus = crate::mod_inspector::focus(f.doc, f.grid, on_screen);
                 p.clip(r, |p| {
-                    mc = Some(crate::macros::draw(p, th, f.doc, track, on_screen, f.learn, scroll, folds, r))
+                    mc = Some(crate::macros::draw(p, th, f.doc, track, on_screen, f.learn, focus, scroll, folds, r))
                 });
             }
             EditorType::Browser => {
