@@ -412,8 +412,14 @@ pub fn with_room(doc: &Document, ops: Vec<Op>, placed: &BTreeSet<PlacementId>) -
     for id in placed {
         let d = batch.doc();
         let Some(p) = d.placements.get(id).copied() else { continue };
-        let Some(track) = d.clips.get(&p.clip).map(|c| c.track) else { continue };
-        let room = clear_range_except(d, &[track].into(), p.start, p.start + p.length, placed);
+        let Some((track, row)) = d.clips.get(&p.clip).map(|c| (c.track, c.auto.clone())) else { continue };
+        // only its own row makes room: the track's clips, or one lane's
+        // automation clips
+        let mut keep = placed.clone();
+        keep.extend(
+            d.placements.values().filter(|q| d.clips.get(&q.clip).is_some_and(|c| c.auto != row)).map(|q| q.id),
+        );
+        let room = clear_range_except(d, &[track].into(), p.start, p.start + p.length, &keep);
         batch.push(room);
     }
     batch.ops
@@ -551,13 +557,64 @@ pub fn cut_points(points: &[sat_doc::Breakpoint], start: Ticks, end: Ticks) -> V
     out
 }
 
-/// Ops for an automation clip on `track`: a looping clip holding the
-/// track's arrangement automation from `start` to `end` (every lane it
-/// shows, cut to the range), put in the clip launcher at `scene` or else
-/// the track's first empty slot (a new scene when none is free). It plays
-/// no notes; it is fed by the track's piano roll (one is added if it has
-/// none), so its envelopes are edited in the roll's lane like any clip's.
-/// The new clip's id and the ops.
+/// The name a new automation clip for `target` gets: the lane's name,
+/// numbered after the first.
+fn auto_clip_name(doc: &Document, target: &ParamTarget) -> String {
+    let base = crate::automation::lane_name(doc, target);
+    let base = base.rsplit(" · ").next().unwrap_or(&base).to_string();
+    let n = doc.auto_clips(target).count();
+    if n == 0 { base } else { format!("{base} {}", n + 1) }
+}
+
+/// Ops for a new automation clip driving `target` (gain, pan, a macro or a
+/// module parameter of a track): looping, `length` long, holding `points`
+/// (clip-relative). The parameter gets an automation lane if it has none,
+/// so the clip has a row to sit in. With `scene` the clip goes in the
+/// lane's launcher slot there. The new clip's id and the ops.
+pub fn auto_clip_ops(
+    doc: &Document,
+    target: &ParamTarget,
+    length: Ticks,
+    points: Vec<sat_doc::Breakpoint>,
+    scene: Option<sat_doc::SceneId>,
+) -> Option<(ClipId, Vec<Op>)> {
+    let track = doc.target_track(target)?;
+    let tr = doc.tracks.get(&track).filter(|t| t.kind == TrackKind::Track)?;
+    if length <= Ticks::ZERO
+        || !matches!(
+            target,
+            ParamTarget::Gain(_) | ParamTarget::Pan(_) | ParamTarget::Module { .. } | ParamTarget::Macro { .. }
+        )
+    {
+        return None;
+    }
+    let id = ClipId::new();
+    let mut ops = vec![
+        Op::AddClip { id, track, name: auto_clip_name(doc, target), color: tr.color, length, looped: true, seed: 1 },
+        Op::SetClipAuto { clip: id, target: Some(target.clone()) },
+    ];
+    let points: Vec<sat_doc::Breakpoint> = if points.is_empty() {
+        // a new clip starts flat at the parameter's value
+        let value = doc.base_value(target).unwrap_or(0.0);
+        vec![sat_doc::Breakpoint { tick: Ticks::ZERO, value, curve: sat_doc::Curve::Linear }]
+    } else {
+        points
+    };
+    ops.push(Op::SetClipEnvelope { clip: id, target: target.clone(), points: points.into() });
+    if crate::automation::lane_of(doc, target).is_none() {
+        ops.push(Op::AddLane { id: sat_doc::LaneId::new(), target: target.clone() });
+    }
+    if let Some(scene) = scene {
+        ops.push(Op::SetAutoSlot { scene, target: target.clone(), clip: Some(id) });
+    }
+    Some((id, ops))
+}
+
+/// Ops for automation clips of `track`'s arrangement automation from
+/// `start` to `end`: one looping clip per lane that has points, cut to the
+/// range, each in its own lane's launcher slot at `scene` (or the first
+/// scene where every one of those slots is free; a new scene when none
+/// is). The first new clip's id and the ops.
 pub fn automation_clip_ops(
     doc: &Document,
     track: TrackId,
@@ -565,54 +622,61 @@ pub fn automation_clip_ops(
     end: Ticks,
     scene: Option<sat_doc::SceneId>,
 ) -> Option<(ClipId, Vec<Op>)> {
-    let tr = doc.tracks.get(&track).filter(|t| t.kind == TrackKind::Track)?;
+    doc.tracks.get(&track).filter(|t| t.kind == TrackKind::Track)?;
     if end <= start {
         return None;
     }
-    let id = ClipId::new();
-    let n = doc.clips_on(track).filter(|c| c.name.starts_with("auto")).count();
-    let mut ops = vec![Op::AddClip {
-        id,
-        track,
-        name: if n == 0 { "auto".into() } else { format!("auto {}", n + 1) },
-        color: tr.color,
-        length: end - start,
-        looped: true,
-        seed: 1,
-    }];
-    if let Some(grid) = tr.source_grid {
-        let roll = doc.modules_on(grid).find(|m| m.kind == sat_modules::PIANO_ROLL).map(|m| m.id);
-        let home = match roll {
-            Some(m) => m,
-            None => {
-                let (m, op) = sat_modules::add_module(doc, grid, sat_modules::PIANO_ROLL, (40.0, 40.0));
-                ops.push(op);
-                m
-            }
-        };
-        ops.push(Op::Connect { id: CableId::new(), from: PortRef::new(home, "notes"), to: Endpoint::Inlet(id) });
+    let lanes: Vec<(ParamTarget, Vec<sat_doc::Breakpoint>)> = crate::automation::track_lanes(doc, track)
+        .into_iter()
+        .filter(|l| !l.points.is_empty())
+        .map(|l| (l.target.clone(), cut_points(&l.points.iter().copied().collect::<Vec<_>>(), start, end)))
+        .collect();
+    if lanes.is_empty() {
+        return None;
     }
-    for lane in crate::automation::track_lanes(doc, track) {
-        let pts: Vec<sat_doc::Breakpoint> = lane.points.iter().copied().collect();
-        let cut = cut_points(&pts, start, end);
-        if !cut.is_empty() {
-            ops.push(Op::SetClipEnvelope { clip: id, target: lane.target.clone(), points: cut.into() });
-        }
-    }
-    let scene = match scene.filter(|s| !doc.slots.contains_key(&(*s, track))) {
+    let free = |s: sat_doc::SceneId| lanes.iter().all(|(x, _)| !doc.auto_slots.contains_key(&(s, x.clone())));
+    let mut ops = Vec::new();
+    let scene = match scene.filter(|s| free(*s)).or_else(|| doc.scenes.iter().map(|s| s.id).find(|s| free(*s))) {
         Some(s) => s,
-        None => match doc.scenes.iter().find(|s| !doc.slots.contains_key(&(s.id, track))) {
-            Some(s) => s.id,
-            None => {
-                let s = sat_doc::SceneId::new();
-                let k = doc.scenes.len();
-                ops.push(Op::AddScene { id: s, name: format!("scene {}", k + 1), index: k });
-                s
-            }
-        },
+        None => {
+            let s = sat_doc::SceneId::new();
+            let k = doc.scenes.len();
+            ops.push(Op::AddScene { id: s, name: format!("scene {}", k + 1), index: k });
+            s
+        }
     };
-    ops.push(Op::SetSlot { scene, track, clip: Some(id) });
-    Some((id, ops))
+    let mut first = None;
+    let mut d = doc.clone();
+    for (target, points) in lanes {
+        let (id, more) = auto_clip_ops(&d, &target, end - start, points, Some(scene))?;
+        // later names count the clips made before them
+        for op in &more {
+            let _ = sat_doc::apply(&mut d, op.clone());
+        }
+        first.get_or_insert(id);
+        ops.extend(more);
+    }
+    Some((first?, ops))
+}
+
+/// Ops turning `lane`'s automation from `start` to `end` into an
+/// automation clip placed there (the lane's points stay: the clip plays
+/// over them). The clip, its placement and the ops.
+pub fn lane_to_clip_ops(
+    doc: &Document,
+    lane: sat_doc::LaneId,
+    start: Ticks,
+    end: Ticks,
+) -> Option<(ClipId, PlacementId, Vec<Op>)> {
+    let l = doc.lanes.get(&lane)?;
+    if end <= start {
+        return None;
+    }
+    let pts: Vec<sat_doc::Breakpoint> = l.points.iter().copied().collect();
+    let (id, mut ops) = auto_clip_ops(doc, &l.target, end - start, cut_points(&pts, start, end), None)?;
+    let pid = PlacementId::new();
+    ops.push(Op::AddPlacement { id: pid, clip: id, start, offset: Ticks::ZERO, length: end - start });
+    Some((id, pid, ops))
 }
 
 #[cfg(test)]
@@ -873,7 +937,7 @@ mod tests {
     }
 
     #[test]
-    fn an_automation_clip_carries_the_tracks_lanes_into_a_free_slot() {
+    fn automation_clips_carry_each_lane_into_its_own_slot() {
         let doc = crate::fixture::fixture().doc;
         // the track whose module cutoff has an arrangement lane
         let lane = doc.lanes.values().find(|l| matches!(l.target, ParamTarget::Module { .. })).unwrap();
@@ -886,16 +950,19 @@ mod tests {
         let d = h.doc();
         let c = &d.clips[&id];
         assert_eq!((c.track, c.length, c.looped), (track, end - start, true));
-        assert!(c.envelopes.contains_key(&lane.target));
-        let pts = &c.envelopes[&lane.target];
+        // one clip per lane, each an automation clip of its own lane
+        let lanes: Vec<_> =
+            crate::automation::track_lanes(&doc, track).into_iter().filter(|l| !l.points.is_empty()).collect();
+        for l in &lanes {
+            let clip = d.auto_clips(&l.target).next().expect("a clip per lane");
+            assert!(d.auto_slots.values().any(|x| *x == clip.id), "in its lane's slot");
+            assert!(d.inlet_cable(clip.id).is_none(), "plays no notes");
+            assert!(!d.clips_on(track).any(|x| x.id == clip.id), "not one of the track's note clips");
+        }
+        let pts = d.auto_clips(&lane.target).next().unwrap().auto_points().unwrap();
         let want = level_at(&lane.points.iter().copied().collect::<Vec<_>>(), start.0 as f64).unwrap();
         assert_eq!(pts[0].value, want);
-        // it sits in the launcher and plays no notes
-        assert!(d.slots.values().any(|x| *x == id));
-        let src = d.inlet_cable(id).unwrap().from.module;
-        assert_eq!(d.modules[&src].kind, sat_modules::PIANO_ROLL);
-        assert!(sat_modules::effective_notes(d, src, id).is_empty());
-        // with every slot of the track taken, a scene is added for it
+        // with every slot of the lane taken, a scene is added for it
         let mut d2 = d.clone();
         let n = d2.scenes.len();
         for _ in 0..n + 1 {
@@ -905,5 +972,24 @@ mod tests {
             d2 = h.doc().clone();
         }
         assert!(d2.scenes.len() > n);
+    }
+
+    #[test]
+    fn a_lane_range_becomes_a_placed_automation_clip() {
+        let doc = crate::fixture::fixture().doc;
+        let lane = doc.lanes.values().find(|l| matches!(l.target, ParamTarget::Module { .. })).unwrap();
+        let (start, end) = (Ticks(PPQ * 4), Ticks(PPQ * 4 * 3));
+        let (id, pid, ops) = lane_to_clip_ops(&doc, lane.id, start, end).unwrap();
+        let mut h = sat_doc::History::new(doc.clone(), 10);
+        h.apply("auto", ops).unwrap();
+        let d = h.doc();
+        assert_eq!(d.clips[&id].auto.as_ref(), Some(&lane.target));
+        assert_eq!((d.placements[&pid].start, d.placements[&pid].length), (start, end - start));
+        assert_eq!(d.lanes[&lane.id].points, lane.points, "the lane keeps its points");
+        // an empty new clip starts flat at the parameter's value
+        let (c2, ops) = auto_clip_ops(d, &lane.target, Ticks(PPQ * 4), Vec::new(), None).unwrap();
+        let mut h = sat_doc::History::new(d.clone(), 10);
+        h.apply("auto", ops).unwrap();
+        assert_eq!(h.doc().clips[&c2].auto_points().unwrap().len(), 1);
     }
 }

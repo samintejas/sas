@@ -108,7 +108,7 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
         }
     }
     // clips, before the cables that feed their inlets
-    for c in doc.clips_on(t) {
+    for c in doc.all_clips_on(t) {
         let n = ClipId::new();
         ids.clips.insert(c.id, n);
         ops.push(Op::AddClip {
@@ -122,6 +122,9 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
         });
         if c.audio.is_some() {
             ops.push(Op::SetClipAudio { clip: n, audio: c.audio.clone() });
+        }
+        if let Some(target) = c.auto.as_ref().and_then(|x| ids.target(x)) {
+            ops.push(Op::SetClipAuto { clip: n, target: Some(target) });
         }
     }
     for g in &grids {
@@ -160,7 +163,7 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
             ops.push(Op::SetSteps { module: *nm, clip: *nc, steps: pat.steps.clone() });
         }
     }
-    for c in doc.clips_on(t) {
+    for c in doc.all_clips_on(t) {
         let n = ids.clips[&c.id];
         for (target, points) in &c.envelopes {
             if let Some(target) = ids.target(target) {
@@ -190,6 +193,11 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
             && let Some(c) = ids.clips.get(clip)
         {
             ops.push(Op::SetSlot { scene: *scene, track: id, clip: Some(*c) });
+        }
+    }
+    for ((scene, target), clip) in doc.auto_slots.iter() {
+        if let (Some(c), Some(target)) = (ids.clips.get(clip), ids.target(target)) {
+            ops.push(Op::SetAutoSlot { scene: *scene, target, clip: Some(*c) });
         }
     }
     for l in doc.lanes.values() {

@@ -26,10 +26,10 @@ use std::sync::Arc;
 use sat_doc::sat_time::{PPQ, TempoMap, Ticks};
 use sat_doc::*;
 use sat_engine::{
-    AudioPlayer, AudioSeg, AutoCurve, AutoPoint, AutoSpan, Automation, ClipAuto, ClipEnvelope, Command, FX_PARAMS, Fx,
-    FxKind, FxModule, GRAIN, InputChannel, Instrument, MAX_FX, MAX_FX_REGS, MAX_MODS, MAX_PARAMS, MAX_REGS, Meter,
-    Monitor, MonitorMode, NONE, NodeId, NodeKind, NoteEvent, Param, ParamAuto, Patch, Sample, Schedule,
-    ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, VKind, VModule, WarpMap, Wave, db_to_gain,
+    AudioPlayer, AudioSeg, AutoClips, AutoCurve, AutoPoint, AutoSpan, Automation, ClipAuto, ClipEnvelope, Command,
+    FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel, Instrument, MAX_FX, MAX_FX_REGS, MAX_MODS, MAX_PARAMS,
+    MAX_REGS, Meter, Monitor, MonitorMode, NONE, NodeId, NodeKind, NoteEvent, Param, ParamAuto, Patch, Sample,
+    Schedule, ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, VKind, VModule, WarpMap, Wave, db_to_gain,
 };
 use sat_modules::instrument as ins;
 use sat_modules::rack;
@@ -101,6 +101,16 @@ pub enum SourcePart {
     Automation,
 }
 
+/// The engine's key for a parameter's automation lane (never 0).
+pub fn lane_key(target: &ParamTarget) -> u64 {
+    use std::hash::{Hash, Hasher};
+    // the default hasher's keys are fixed, so a key is the same in every
+    // schedule and launches survive recompiles
+    let mut h = std::hash::DefaultHasher::new();
+    target.hash(&mut h);
+    h.finish().max(1)
+}
+
 /// The engine's key for a clip.
 pub fn clip_key(clip: ClipId) -> u64 {
     clip.0.as_u128() as u64
@@ -120,6 +130,14 @@ impl Compiled {
     pub fn launch_envelopes(&self, track: TrackId, clip: Option<ClipId>, at: i64, takeover: bool) -> Option<Command> {
         let node = *self.strips.get(&track)?;
         Some(Command::LaunchEnvelopes { node, clip: clip.map(clip_key), at, takeover })
+    }
+
+    /// The command that launches automation clip `clip` in `target`'s lane
+    /// of the clip launcher (or stops the lane, with `None`) at timeline
+    /// sample `at`.
+    pub fn launch_lane(&self, target: &ParamTarget, track: TrackId, clip: Option<ClipId>, at: i64) -> Option<Command> {
+        let node = *self.strips.get(&track)?;
+        Some(Command::LaunchLane { node, lane: lane_key(target), clip: clip.map(clip_key), at })
     }
 
     /// The instrument node of `track`, if it plays notes.
@@ -312,6 +330,30 @@ fn clip_envelopes(doc: &Document, track: TrackId, tempo: &TempoMap, sr: f64) -> 
         .collect()
 }
 
+/// The lane keys of every parameter of `track` with automation clips.
+fn auto_lane_keys(doc: &Document, track: TrackId) -> Vec<u64> {
+    let mut keys: Vec<u64> = doc.all_clips_on(track).filter_map(|c| c.auto.as_ref()).map(lane_key).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+/// The automation clips for a strip's gain or pan, with their lane key.
+fn strip_auto(doc: &Document, target: &ParamTarget, tempo: &TempoMap, sr: f64) -> (u64, AutoClips) {
+    let at = |t: Ticks| tempo.tick_to_sample(t, sr).round() as i64;
+    let mut out = AutoClips::default();
+    for c in doc.auto_clips(target) {
+        let Some(auto) = c.auto_points().and_then(|p| points_automation(p, tempo, sr)) else { continue };
+        let k = out.clips.len();
+        out.clips.push(ClipAuto { key: clip_key(c.id), auto, len: at(c.length).max(1), looped: c.looped });
+        for p in doc.placements.values().filter(|p| p.clip == c.id) {
+            out.spans.push(AutoSpan { start: at(p.start), end: at(p.start + p.length), offset: at(p.offset), clip: k });
+        }
+    }
+    out.spans.sort_by_key(|s| s.start);
+    (lane_key(target), out)
+}
+
 /// Turns a lane value into an engine parameter's value.
 type ValueFn = Box<dyn Fn(f32) -> f32>;
 
@@ -336,7 +378,7 @@ fn clip_lanes(
     let mut out = Vec::new();
     for track in doc.tracks_in_order() {
         let Some(&strip) = strips.get(&track) else { continue };
-        let clips: Vec<&Clip> = doc.clips_on(track).collect();
+        let clips: Vec<&Clip> = doc.all_clips_on(track).collect();
         let owner = |t: &ParamTarget| {
             match t {
                 ParamTarget::Module { module, .. } => doc.modules.get(module).and_then(|m| doc.grids.get(&m.grid)),
@@ -407,7 +449,11 @@ fn clip_lanes(
                 if lanes.is_empty() && lane.is_none() {
                     continue;
                 }
-                out.push(ParamAuto::new(strip, node, param, conv(base), lanes, spans).with_lane(lane));
+                out.push(
+                    ParamAuto::new(strip, node, param, conv(base), lanes, spans)
+                        .with_lane(lane)
+                        .with_lane_key(lane_key(target)),
+                );
             }
         }
     }
@@ -1184,6 +1230,11 @@ fn compile_inner(
         )
         .with_pan_lane(lane_automation(doc, &ParamTarget::Pan(t), &tempo, sample_rate))
         .with_envelopes(clip_envelopes(doc, t, &tempo, sample_rate))
+        .with_auto_lanes(
+            auto_lane_keys(doc, t),
+            strip_auto(doc, &ParamTarget::Gain(t), &tempo, sample_rate),
+            strip_auto(doc, &ParamTarget::Pan(t), &tempo, sample_rate),
+        )
         .with_meter(meter);
         strips.insert(t, strip_id);
         b.node(strip_id, NodeKind::Strip(Box::new(strip)), pre.map(|p| vec![(p, 1.0)]).unwrap_or_default());
