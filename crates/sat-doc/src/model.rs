@@ -266,6 +266,16 @@ pub struct Cable {
     pub to: Endpoint,
 }
 
+/// A knob, fader or button on a MIDI controller: a control change number
+/// on a channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct MidiCc {
+    /// Channel, 0–15.
+    pub channel: u8,
+    /// Controller number, 0–127.
+    pub cc: u8,
+}
+
 /// Anything with a value that can be snapshotted, automated or modulated.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

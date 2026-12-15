@@ -481,3 +481,27 @@ fn removing_a_module_removes_the_automation_clips_driving_it() {
     f.h.apply("rm", [Op::RemoveModule { id: m }]).unwrap();
     assert!(!f.h.doc().clips.contains_key(&auto));
 }
+
+#[test]
+fn a_knob_maps_to_one_value_and_is_saved() {
+    let mut f = fixture();
+    let a = MidiCc { channel: 0, cc: 21 };
+    let b = MidiCc { channel: 0, cc: 22 };
+    let gain = ParamTarget::Gain(f.track);
+    let rate = ParamTarget::Module { module: f.seq, param: "rate".into() };
+    f.h.apply("learn", [Op::MapMidi { cc: a, target: Some(gain.clone()) }]).unwrap();
+    f.h.apply("learn", [Op::MapMidi { cc: b, target: Some(rate.clone()) }]).unwrap();
+    assert_eq!(f.h.doc().midi_map.len(), 2);
+    // learning the gain on another knob moves it there
+    f.h.apply("learn", [Op::MapMidi { cc: b, target: Some(gain.clone()) }]).unwrap();
+    assert_eq!(f.h.doc().midi_map.get(&b), Some(&gain));
+    assert!(!f.h.doc().midi_map.contains_key(&a));
+    f.h.apply("learn", [Op::MapMidi { cc: a, target: Some(rate) }]).unwrap();
+    let bytes = file::to_bytes(f.h.doc()).unwrap();
+    assert_eq!(file::from_bytes(&bytes).unwrap().midi_map, f.h.doc().midi_map);
+    // removing what a knob moves forgets the knob
+    f.h.apply("rm", [Op::RemoveModule { id: f.seq }]).unwrap();
+    assert!(!f.h.doc().midi_map.contains_key(&a));
+    f.h.apply("unmap", [Op::MapMidi { cc: b, target: None }]).unwrap();
+    assert!(f.h.doc().midi_map.is_empty());
+}

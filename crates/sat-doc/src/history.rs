@@ -89,6 +89,11 @@ impl History {
         }
     }
 
+    /// Whether a gesture is open.
+    pub fn in_gesture(&self) -> bool {
+        self.gesture.is_some()
+    }
+
     /// Closes the open gesture, recording one undo step if anything changed.
     pub fn end_gesture(&mut self) {
         if let Some(e) = self.gesture.take()

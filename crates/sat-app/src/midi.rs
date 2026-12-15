@@ -50,6 +50,40 @@ pub fn parse(bytes: &[u8]) -> Option<MidiIn> {
     }
 }
 
+/// A controller move (knob, fader) that is not one the engine plays:
+/// these go to the interface, which maps them onto parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cc {
+    /// 0–15.
+    pub channel: u8,
+    /// The controller number.
+    pub cc: u8,
+    /// 0–127.
+    pub value: u8,
+}
+
+/// Reads a control change the engine does not take (sustain and the
+/// all-off messages go to the engine instead).
+pub fn parse_cc(bytes: &[u8]) -> Option<Cc> {
+    let (&status, data) = bytes.split_first()?;
+    if status & 0xf0 != 0xb0 {
+        return None;
+    }
+    let cc = *data.first()? & 0x7f;
+    let value = *data.get(1)? & 0x7f;
+    match cc {
+        64 | 120 | 123 => None,
+        _ => Some(Cc { channel: status & 0x0f, cc, value }),
+    }
+}
+
+/// Controller moves waiting for the interface. Only MIDI threads and the
+/// interface touch it, so a mutex is fine.
+type CcQueue = Arc<Mutex<Vec<Cc>>>;
+/// Most moves kept between two interface frames (a fast knob sends a
+/// few hundred a second; older ones are dropped first).
+const CC_KEEP: usize = 512;
+
 /// A port's name without the ALSA client:port numbers at its end, which
 /// change when a device is plugged in again, so a choice sticks to the
 /// device.
@@ -145,6 +179,7 @@ pub struct Midi {
     /// The ports, in the order the system lists them.
     pub ports: Vec<Port>,
     tx: Sender,
+    ccs: CcQueue,
     waker: Waker,
     /// Switched ports, by stable name (kept for ports that are unplugged).
     choices: BTreeMap<String, bool>,
@@ -167,6 +202,7 @@ impl Midi {
             error,
             ports: Vec::new(),
             tx: Arc::new(Mutex::new(None)),
+            ccs: Arc::new(Mutex::new(Vec::new())),
             waker: Arc::new(OnceLock::new()),
             choices,
             test: std::env::var_os("SAT_MIDI_TEST").is_some_and(|v| !v.is_empty() && v != "0"),
@@ -193,6 +229,11 @@ impl Midi {
     /// idle interface notices it.
     pub fn set_waker(&self, wake: impl Fn() + Send + Sync + 'static) {
         let _ = self.waker.set(Box::new(wake));
+    }
+
+    /// The controller moves that arrived since the last call, oldest first.
+    pub fn take_ccs(&self) -> Vec<Cc> {
+        std::mem::take(&mut *self.ccs.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Whether the activity light is lit.
@@ -293,7 +334,13 @@ impl Midi {
                 continue;
             }
             let res = if p.name == TEST_PORT && self.test {
-                Ok(Conn::Test(test_keys(self.tx.clone(), self.waker.clone(), self.epoch, p.count.clone())))
+                Ok(Conn::Test(test_keys(
+                    self.tx.clone(),
+                    self.ccs.clone(),
+                    self.waker.clone(),
+                    self.epoch,
+                    p.count.clone(),
+                )))
             } else {
                 self.open_device(&p.name.clone(), p.count.clone())
             };
@@ -324,15 +371,19 @@ impl Midi {
             .into_iter()
             .find(|p| input.port_name(p).is_ok_and(|n| stable_name(&n) == name))
             .ok_or("unplugged")?;
-        let (tx, waker, epoch) = (self.tx.clone(), self.waker.clone(), self.epoch);
+        let (tx, ccs, waker, epoch) = (self.tx.clone(), self.ccs.clone(), self.waker.clone(), self.epoch);
         let conn = input
             .connect(
                 &port,
                 "sat in",
                 move |_, bytes, _| {
-                    let Some(msg) = parse(bytes) else { return };
-                    count.fetch_add(1, Ordering::Relaxed);
-                    send(&tx, &waker, epoch, msg);
+                    if let Some(msg) = parse(bytes) {
+                        count.fetch_add(1, Ordering::Relaxed);
+                        send(&tx, &waker, epoch, msg);
+                    } else if let Some(cc) = parse_cc(bytes) {
+                        count.fetch_add(1, Ordering::Relaxed);
+                        send_cc(&ccs, &waker, cc);
+                    }
                 },
                 (),
             )
@@ -352,8 +403,22 @@ fn send(tx: &Sender, waker: &Waker, epoch: Instant, msg: MidiIn) {
     }
 }
 
-/// The test input: a C minor arpeggio, a note every 250 ms.
-fn test_keys(tx: Sender, waker: Waker, epoch: Instant, count: Arc<AtomicU32>) -> Arc<AtomicBool> {
+fn send_cc(ccs: &CcQueue, waker: &Waker, cc: Cc) {
+    {
+        let mut q = ccs.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() >= CC_KEEP {
+            q.remove(0);
+        }
+        q.push(cc);
+    }
+    if let Some(wake) = waker.get() {
+        wake();
+    }
+}
+
+/// The test input: a C minor arpeggio, a note every 250 ms, and a knob
+/// (CC 1, channel 1) that sweeps up and down over four seconds.
+fn test_keys(tx: Sender, ccs: CcQueue, waker: Waker, epoch: Instant, count: Arc<AtomicU32>) -> Arc<AtomicBool> {
     let stop = Arc::new(AtomicBool::new(false));
     let s = stop.clone();
     std::thread::spawn(move || {
@@ -363,6 +428,9 @@ fn test_keys(tx: Sender, waker: Waker, epoch: Instant, count: Arc<AtomicU32>) ->
             let p = notes[i % notes.len()];
             send(&tx, &waker, epoch, MidiIn::Note { pitch: p, velocity: 0.8, on: true });
             count.fetch_add(1, Ordering::Relaxed);
+            let phase = (i % 16) as i32;
+            let value = (127 - (phase - 8).abs() * 127 / 8) as u8;
+            send_cc(&ccs, &waker, Cc { channel: 0, cc: 1, value });
             std::thread::sleep(Duration::from_millis(200));
             send(&tx, &waker, epoch, MidiIn::Note { pitch: p, velocity: 0.0, on: false });
             std::thread::sleep(Duration::from_millis(50));
@@ -397,6 +465,11 @@ mod tests {
         assert_eq!(parse(&[0xb2, 64, 10]), Some(MidiIn::Sustain(false)));
         assert_eq!(parse(&[0xb0, 123, 0]), Some(MidiIn::AllOff));
         assert_eq!(parse(&[0xb0, 1, 64]), None);
+        assert_eq!(parse_cc(&[0xb3, 1, 64]), Some(Cc { channel: 3, cc: 1, value: 64 }));
+        assert_eq!(parse_cc(&[0xb0, 64, 127]), None, "the pedal plays");
+        assert_eq!(parse_cc(&[0xb0, 123, 0]), None);
+        assert_eq!(parse_cc(&[0x90, 1, 64]), None);
+        assert_eq!(parse_cc(&[0xb0, 1]), None);
         assert_eq!(parse(&[0xe0, 0, 64]), None);
         assert_eq!(parse(&[0x90, 60]), None, "cut short");
         assert_eq!(parse(&[]), None);
@@ -439,6 +512,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(80));
         let first = rx.pop().expect("a note arrived");
         assert!(matches!(first.msg, MidiIn::Note { on: true, .. }));
+        assert_eq!(m.take_ccs().first().map(|c| c.cc), Some(1), "the knob turned");
         assert!(m.listening());
         m.set_on(i, false);
         assert!(!m.listening());

@@ -27,6 +27,8 @@ pub enum Section {
     Audio,
     /// MIDI controllers.
     Midi,
+    /// Controller knobs mapped to values (MIDI map mode).
+    Mappings,
     /// Metronome, count-in and how recording lands.
     Record,
     /// Snapping and note lengths.
@@ -37,8 +39,15 @@ pub enum Section {
 
 impl Section {
     /// Every section, in order.
-    pub const ALL: [Section; 6] =
-        [Section::Interface, Section::Audio, Section::Midi, Section::Record, Section::Editing, Section::Keys];
+    pub const ALL: [Section; 7] = [
+        Section::Interface,
+        Section::Audio,
+        Section::Midi,
+        Section::Mappings,
+        Section::Record,
+        Section::Editing,
+        Section::Keys,
+    ];
 
     /// Its name.
     pub fn label(self) -> &'static str {
@@ -46,6 +55,7 @@ impl Section {
             Section::Interface => "interface",
             Section::Audio => "audio",
             Section::Midi => "midi",
+            Section::Mappings => "mappings",
             Section::Record => "record",
             Section::Editing => "editing",
             Section::Keys => "keys",
@@ -57,6 +67,7 @@ impl Section {
             Section::Interface => Icon::Panel,
             Section::Audio => Icon::Pulse,
             Section::Midi => Icon::Keys,
+            Section::Mappings => Icon::Knob,
             Section::Record => Icon::Record,
             Section::Editing => Icon::Pencil,
             Section::Keys => Icon::Lines,
@@ -118,6 +129,8 @@ pub struct SettingsView {
     pub midi_error: String,
     /// The tracks MIDI input plays right now, by name.
     pub midi_targets: Vec<String>,
+    /// Mapped controller knobs: the knob ("cc 21 · ch 1") and what it moves.
+    pub mappings: Vec<(String, String)>,
     /// The metronome clicks while playing.
     pub metronome: bool,
     /// Its level in dB.
@@ -158,6 +171,8 @@ pub struct MidiPortView {
 
 /// MIDI inputs the window lists; more are not shown.
 pub const MAX_MIDI_ROWS: usize = 7;
+/// Mappings the window lists; more are counted below them.
+pub const MAX_MAP_ROWS: usize = 7;
 
 /// Audio buffer sizes offered, in frames (`None`: the device's default).
 pub const BUFFERS: [Option<u32>; 6] = [Some(128), Some(256), Some(512), Some(1024), Some(2048), None];
@@ -185,6 +200,8 @@ pub enum SettingsHit {
     Buffer(Option<u32>),
     /// Switch MIDI input `0` on or off.
     MidiInput(usize, bool),
+    /// Remove mapping `0`.
+    Unmap(usize),
     /// The metronome on or off.
     Metronome(bool),
     /// The metronome level in dB.
@@ -281,6 +298,12 @@ impl SettingsLayout {
                     }
                 }
             }
+            Section::Mappings => {
+                for i in 0..view.mappings.len().min(MAX_MAP_ROWS) {
+                    rows.push(("", "", row(i)));
+                    controls.push((SettingsHit::Unmap(i), Rect::new(x1 - 64.0, row(i) - 12.0, x1, row(i) + 12.0)));
+                }
+            }
             Section::Record => {
                 rows.push(("metronome", "c · right-click its button for these", row(0)));
                 for (b, r) in segments(x1, row(0), 52.0, &[true, false]) {
@@ -338,10 +361,11 @@ impl SettingsLayout {
 }
 
 /// The shortcuts the keys section lists.
-pub const KEYS: [(&str, &str); 26] = [
+pub const KEYS: [(&str, &str); 27] = [
     ("space", "play / stop (shift: pause)"),
     ("r", "record"),
     ("c", "metronome"),
+    ("ctrl m", "midi map mode"),
     ("l", "loop on / off"),
     ("ctrl k", "command palette"),
     ("ctrl 1 … 5", "arrange, grids"),
@@ -401,6 +425,7 @@ fn label(view: &SettingsView, h: SettingsHit) -> (String, bool) {
         SettingsHit::MidiInput(i, on) => {
             ((if on { "on" } else { "off" }).into(), view.midi.get(i).is_some_and(|m| m.on == on))
         }
+        SettingsHit::Unmap(_) => ("remove".into(), false),
         _ => (String::new(), false),
     }
 }
@@ -525,6 +550,29 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, view: &SettingsView, window: Rect) 
                 r.x1 - 24.0 - x0,
             );
         }
+        Section::Mappings => {
+            for ((knob, what), (_, _, y)) in view.mappings.iter().zip(&l.rows) {
+                p.text(x0, *y, knob, &value, Align::Left);
+                p.text_fit(x0 + 130.0, *y, what, &name, rx - 80.0 - (x0 + 130.0));
+            }
+            let more = view.mappings.len().saturating_sub(MAX_MAP_ROWS);
+            let foot = r.y1 - 40.0;
+            if view.mappings.is_empty() {
+                let y = r.y0 + TITLE_H + 8.0 + ROW_H / 2.0;
+                p.text_fit(x0, y, "no knobs mapped yet", &name, rx - x0);
+            } else if more > 0 {
+                p.text(x0, foot - 30.0, &format!("and {more} more"), &small, Align::Left);
+            }
+            p.hline(x0, rx, foot - 14.0, c.border_subtle);
+            p.text_fit(x0, foot - 2.0, "ctrl m or the midi button turns on map mode", &name, rx - x0);
+            p.text_fit(
+                x0,
+                foot + 15.0,
+                "click a knob, fader or macro, then move a control on your controller",
+                &small,
+                rx - x0,
+            );
+        }
         Section::Keys => {
             let top = r.y0 + TITLE_H + 16.0;
             let col_w = (r.x1 - 24.0 - x0) / 2.0;
@@ -573,6 +621,7 @@ mod tests {
             ],
             midi_error: String::new(),
             midi_targets: vec!["lead".into()],
+            mappings: vec![("cc 21 · ch 1".into(), "lead · cutoff".into())],
             metronome: false,
             click_db: -6,
             count_in: 1,

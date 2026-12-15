@@ -68,6 +68,9 @@ pub struct Document {
     /// automated parameter has a row of slots under its track.
     #[serde(default, with = "entries", skip_serializing_if = "OrdMap::is_empty")]
     pub auto_slots: OrdMap<(SceneId, ParamTarget), ClipId>,
+    /// Controller knobs mapped to the values they move (MIDI learn).
+    #[serde(default, with = "entries", skip_serializing_if = "OrdMap::is_empty")]
+    pub midi_map: OrdMap<MidiCc, ParamTarget>,
 }
 
 impl Document {
@@ -122,6 +125,7 @@ impl Document {
             sections: Vector::new(),
             launch_quant: LaunchQuant::Bar,
             auto_slots: OrdMap::new(),
+            midi_map: OrdMap::new(),
         }
     }
 
