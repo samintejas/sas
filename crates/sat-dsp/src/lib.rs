@@ -125,11 +125,28 @@ pub struct Svf {
     ic2: f32,
 }
 
+/// `tan(x)` for `0 <= x < 1.42` (a filter's warped cutoff), by a 7/6 Padé
+/// approximant: within a few parts in a billion, and much cheaper.
+pub fn fast_tan(x: f32) -> f32 {
+    let x2 = x * x;
+    x * (135135.0 - x2 * (17325.0 - x2 * (378.0 - x2))) / (135135.0 - x2 * (62370.0 - x2 * (3150.0 - 28.0 * x2)))
+}
+
 impl Svf {
+    /// The coefficient [`Svf::process_g`] takes for cutoff `hz`, worked out
+    /// with [`fast_tan`].
+    pub fn g(hz: f32, sr: f32) -> f32 {
+        fast_tan(PI * hz.clamp(10.0, sr * 0.45) / sr)
+    }
+
     /// Filters one sample with cutoff `hz` and resonance `res` (0–1).
     pub fn process(&mut self, x: f32, hz: f32, res: f32, sr: f32, mode: Mode) -> f32 {
         let hz = hz.clamp(10.0, sr * 0.45);
-        let g = (PI * hz / sr).tan();
+        self.process_g(x, (PI * hz / sr).tan(), res, mode)
+    }
+
+    /// [`Svf::process`] with the cutoff given as its coefficient (see [`Svf::g`]).
+    pub fn process_g(&mut self, x: f32, g: f32, res: f32, mode: Mode) -> f32 {
         let k = 2.0 - 1.98 * res.clamp(0.0, 1.0);
         let a1 = 1.0 / (1.0 + g * (g + k));
         let a2 = g * a1;
