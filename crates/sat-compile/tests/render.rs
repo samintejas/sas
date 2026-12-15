@@ -303,13 +303,25 @@ fn macros_drive_their_parameters() {
     s.h.apply("learn", ops).unwrap();
     let before = render(s.h.doc(), 24_000);
     let target = ParamTarget::Macro { zone: grid, index };
-    // a macro is a live value: one command per parameter it drives
+    // a macro is a live value: one command sets it as a modulation source,
+    // and the engine moves every parameter it drives
     let c = sat_compile::compile(s.h.doc(), SR, BLOCK).unwrap();
     let cmds = c.param_commands(&target, 0.1);
     assert_eq!(cmds.len(), 1);
-    let Command::SetParam { value, .. } = cmds[0] else { panic!() };
-    let spec = sat_modules::spec(ins::FILTER, "cutoff").unwrap();
-    assert!((value - spec.at(0.1)).abs() < 1e-3);
+    let Command::SetParam { param: sat_engine::Param::ModSource(_), value, .. } = cmds[0] else { panic!("{cmds:?}") };
+    assert_eq!(value, 0.1);
+    let live = {
+        let (mut e, mut h) = engine(c.schedule.clone(), 8);
+        for cmd in c.param_commands(&target, 0.1) {
+            h.send(cmd).unwrap();
+        }
+        h.send(Command::Play).unwrap();
+        let (mut l, mut r) = (vec![0.0f32; 24_000], vec![0.0f32; 24_000]);
+        for (a, b) in l.chunks_mut(BLOCK).zip(r.chunks_mut(BLOCK)) {
+            e.process(a, b);
+        }
+        (l, r)
+    };
     // the parameter itself no longer answers to its own knob
     let own = ParamTarget::Module { module: filter, param: "cutoff".into() };
     assert!(c.param_commands(&own, 5000.0).is_empty());
@@ -317,8 +329,24 @@ fn macros_drive_their_parameters() {
     s.h.apply("macro", [Op::SetValue { target: target.clone(), value: 0.1 }]).unwrap();
     let after = render(s.h.doc(), 24_000);
     assert_ne!(before, after);
+    assert_eq!(live, after, "moving the macro live sounds like compiling it at that value");
     s.h.apply("own", [Op::SetValue { target: own, value: 15_000.0 }]).unwrap();
     assert_eq!(render(s.h.doc(), 24_000), after, "the macro decides");
+    // an automation lane on the macro moves it, and so its parameters
+    s.h.apply("macro up", [Op::SetValue { target: target.clone(), value: 0.9 }]).unwrap();
+    assert_ne!(render(s.h.doc(), 24_000), after);
+    let lane = LaneId::new();
+    let flat = |t| Breakpoint { tick: Ticks::quarters(t), value: 0.1, curve: Curve::Hold };
+    s.h.apply(
+        "lane",
+        [
+            Op::AddLane { id: lane, target: target.clone() },
+            Op::SetLanePoints { id: lane, points: Vector::from(vec![flat(0), flat(64)]) },
+        ],
+    )
+    .unwrap();
+    assert_eq!(render(s.h.doc(), 24_000), after, "a flat lane at 0.1 plays the macro at 0.1");
+    s.h.apply("no lane", [Op::RemoveLane { id: lane }]).unwrap();
     // a macro on a generator reshapes the notes
     let src = s.h.doc().tracks[&s.bass].source_zone.unwrap();
     let (eu, op) = sat_modules::add_module(s.h.doc(), src, sat_modules::EUCLID, (0.0, 0.0));

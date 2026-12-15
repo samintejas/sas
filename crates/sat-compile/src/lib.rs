@@ -28,8 +28,9 @@ use sat_doc::*;
 use sat_engine::{
     AudioPlayer, AudioSeg, AutoClips, AutoCurve, AutoPoint, AutoSpan, Automation, ClipAuto, ClipEnvelope, Command,
     FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel, Instrument, MAX_FX, MAX_FX_REGS, MAX_MODS, MAX_PARAMS,
-    MAX_REGS, Meter, Monitor, MonitorMode, NONE, NodeId, NodeKind, NoteEvent, Param, ParamAuto, Patch, Sample,
-    Schedule, ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, VKind, VModule, WarpMap, Wave, db_to_gain,
+    MAX_REGS, Meter, ModCurve, Monitor, MonitorMode, NONE, NodeId, NodeKind, NoteEvent, Param, ParamAuto, ParamMod,
+    Patch, Sample, Schedule, ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, VKind, VModule, WarpMap, Wave,
+    db_to_gain,
 };
 use sat_modules::instrument as ins;
 use sat_modules::rack;
@@ -83,6 +84,8 @@ pub struct Compiled {
     /// What each assigned macro drives: (node, param, spec, bind).
     #[allow(clippy::type_complexity)]
     macros: HashMap<ParamTarget, Vec<(NodeId, Param, &'static sat_modules::ParamSpec, MacroBind)>>,
+    /// The engine's modulation source for each assigned macro.
+    mod_slots: HashMap<ParamTarget, u16>,
     meters: HashMap<TrackId, Arc<Meter>>,
     /// The instrument node of each track that can launch clips.
     players: HashMap<TrackId, NodeId>,
@@ -171,15 +174,8 @@ impl Compiled {
     /// one per driven parameter for a macro, none for a parameter a macro
     /// drives (its macro decides its value).
     pub fn param_commands(&self, target: &ParamTarget, value: f32) -> Vec<Command> {
-        if let Some(driven) = self.macros.get(target) {
-            return driven
-                .iter()
-                .map(|(node, param, spec, bind)| Command::SetParam {
-                    node: *node,
-                    param: *param,
-                    value: sat_modules::macros::value_at(spec, bind, value),
-                })
-                .collect();
+        if let Some(&slot) = self.mod_slots.get(target) {
+            return vec![Command::SetParam { node: self.output, param: Param::ModSource(slot), value }];
         }
         if matches!(target, ParamTarget::Module { .. }) && self.macros.values().flatten().any(|d| {
             matches!(target, ParamTarget::Module { module, param } if *module == d.3.module && *param == d.3.param)
@@ -368,6 +364,7 @@ fn clip_lanes(
     doc: &Document,
     params: &HashMap<ParamTarget, (NodeId, Param, Conv)>,
     macros: &MacroMap,
+    mod_slots: &HashMap<ParamTarget, u16>,
     strips: &HashMap<TrackId, NodeId>,
     tempo: &TempoMap,
     sr: f64,
@@ -399,15 +396,14 @@ fn clip_lanes(
         for target in targets {
             // every engine parameter the lane reaches, and how a value converts
             let driven: Vec<(NodeId, Param, ValueFn)> = match target {
-                ParamTarget::Macro { .. } => macros
+                // a macro's lane sets the macro, and the macro its parameters
+                ParamTarget::Macro { .. } => mod_slots
                     .get(target)
-                    .into_iter()
-                    .flatten()
-                    .map(|(node, param, spec, bind)| {
-                        let (spec, bind) = (*spec, bind.clone());
-                        let f: ValueFn = Box::new(move |v| sat_modules::macros::value_at(spec, &bind, v));
-                        (*node, *param, f)
+                    .map(|&slot| {
+                        let f: ValueFn = Box::new(|v| v);
+                        (strip, Param::ModSource(slot), f)
                     })
+                    .into_iter()
                     .collect(),
                 ParamTarget::Module { module, param } if !bound(*module, param) => params
                     .get(target)
@@ -1293,15 +1289,29 @@ fn compile_inner(
             }
         }
     }
+    // each assigned macro is a modulation source in the engine, and each
+    // parameter it drives sits at the bind's low end, moved by the macro
+    // across the bind's range
+    let mut mod_slots: HashMap<ParamTarget, u16> = HashMap::new();
+    let mut assigned: Vec<(&ParamTarget, &Vec<_>)> = macros.iter().collect();
+    assigned.sort_by(|a, b| a.0.cmp(b.0));
+    for (target, driven) in assigned {
+        let slot = b.mod_source(doc.base_value(target).unwrap_or(0.0));
+        mod_slots.insert(target.clone(), slot);
+        for (node, param, spec, bind) in driven {
+            let curve = ModCurve { min: spec.min, max: spec.max, log: spec.log(), whole: spec.whole() };
+            b.param_mod(ParamMod::new(*node, *param, bind.lo, curve).with_term(slot, bind.hi - bind.lo));
+        }
+    }
     let output = match tap {
         Some(_) => tapped.ok_or(CompileError::Silent)?,
         None => nid(doc.master, SALT_STRIP),
     };
-    for a in clip_lanes(doc, &params, &macros, &strips, &tempo, sample_rate) {
+    for a in clip_lanes(doc, &params, &macros, &mod_slots, &strips, &tempo, sample_rate) {
         b.param_auto(a);
     }
     let schedule = b.build(output).map_err(CompileError::Schedule)?;
-    Ok(Compiled { schedule, output, tempo, params, macros, meters, players, audio: audio_nodes, strips })
+    Ok(Compiled { schedule, output, tempo, params, macros, mod_slots, meters, players, audio: audio_nodes, strips })
 }
 
 #[cfg(test)]

@@ -64,11 +64,13 @@ pub fn note_name(p: u8) -> String {
 }
 
 impl ParamSpec {
-    fn whole(&self) -> bool {
+    /// Whole numbers only (choices, notes, semitones).
+    pub fn whole(&self) -> bool {
         matches!(self.unit, Unit::Int | Unit::Choice(_) | Unit::Note | Unit::Semis)
     }
 
-    fn log(&self) -> bool {
+    /// The knob maps exponentially (frequencies and times).
+    pub fn log(&self) -> bool {
         matches!(self.unit, Unit::Hz | Unit::Seconds) && self.min > 0.0
     }
 
