@@ -29,7 +29,7 @@ pub mod icons;
 pub mod macros;
 pub mod midi_record;
 pub mod mixer;
-pub mod mod_matrix;
+pub mod mod_inspector;
 pub mod outliner;
 pub mod paint;
 pub mod palette;

@@ -108,7 +108,6 @@ pub fn entries(doc: &Document) -> Vec<Entry> {
     out.extend([
         Entry { label: "clip editor".into(), hint: "tab", action: Action::Panel(PanelView::Clip) },
         Entry { label: "mixer".into(), hint: "tab", action: Action::Panel(PanelView::Mixer) },
-        Entry { label: "modulation matrix".into(), hint: "", action: Action::Panel(PanelView::Mods) },
         Entry {
             label: "clip bank · left sidebar".into(),
             hint: "ctrl b",
