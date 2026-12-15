@@ -72,7 +72,9 @@ fn no_thread_allocates_while_the_demo_plays_on_workers() {
     e.process(&mut l, &mut r);
     std::thread::sleep(std::time::Duration::from_millis(20));
     h.send(Command::Play).unwrap();
-    let blocks = (SR * 20.0 / BLOCK as f64) as usize;
+    // a few seconds each: the test harness itself allocates when it warns
+    // about a test running past a minute (slow debug builds on CI)
+    let blocks = (SR * 4.0 / BLOCK as f64) as usize;
     assert_eq!(counted(&mut e, blocks, &mut l, &mut r), 0, "playing");
     h.send(Command::Swap(next)).unwrap();
     h.send(Command::SetLoop(Some((0, (SR * 4.0) as i64)))).unwrap();
