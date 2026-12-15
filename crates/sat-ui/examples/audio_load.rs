@@ -3,7 +3,9 @@
 //! callback against its real-time budget, plus how many callbacks would
 //! have missed their deadline (an underrun on a real device).
 //!
-//! `cargo run --release -p sat-ui --example audio_load -- [callback frames] [rate]`
+//! `cargo run --release -p sat-ui --example audio_load -- [callback frames] [rate] [workers]`
+//!
+//! Workers are threads beside the audio thread (default: none).
 
 use std::time::Instant;
 
@@ -16,10 +18,13 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let frames: usize = args.next().and_then(|a| a.parse().ok()).unwrap_or(256);
     let rate: f64 = args.next().and_then(|a| a.parse().ok()).unwrap_or(48_000.0);
+    let workers: usize = args.next().and_then(|a| a.parse().ok()).unwrap_or(0);
     let d = sat_ui::demo::demo();
     let compiled = sat_compile::compile_with(&d.doc, rate, 1024, d.sounds.sounds()).expect("compiles");
     let end = compiled.tempo.tick_to_secs(sat_compile::song_end(&d.doc).0 as f64);
-    let (mut e, mut h) = engine(compiled.schedule, 16);
+    let tasks = compiled.schedule.tasks();
+    let (e, mut h) = engine(compiled.schedule, 16);
+    let mut e = e.with_workers(workers, || {});
     h.send(Command::Play).unwrap();
     let (mut l, mut r) = (vec![0.0f32; frames], vec![0.0f32; frames]);
     let budget = frames as f64 / rate;
@@ -43,6 +48,7 @@ fn main() {
     times.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let p99 = times[(n * 99 / 100).min(n - 1)];
     println!("demo set, {:.1} s @ {rate} Hz in {frames}-frame callbacks (budget {:.2} ms)", end, budget * 1e3);
+    println!("  {tasks} tasks on the audio thread + {} workers", e.workers());
     println!(
         "  average {:.0} µs ({:.1}%), p99 {:.0} µs ({:.0}%), worst {:.0} µs ({:.0}%)",
         avg * 1e6,

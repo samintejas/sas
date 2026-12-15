@@ -948,7 +948,8 @@ pub const TAIL_QUIET_SECS: f64 = 0.5;
 /// Renders `from..to` of `doc` offline at `sample_rate`, then up to
 /// [`MAX_TAIL_SECS`] more until the output falls silent if `tail`. It runs
 /// the engine exactly as playback does (with the loop off), so the result is
-/// what was heard, sample for sample.
+/// what was heard, sample for sample (on worker threads besides the
+/// calling one, which change nothing in the result).
 pub fn render_range(
     doc: &Document,
     sounds: &Sounds,
@@ -1013,7 +1014,9 @@ pub fn render_track_with(
 fn render_compiled(c: Compiled, sample_rate: f64, from: Ticks, to: Ticks, tail: bool) -> (Vec<f32>, Vec<f32>) {
     const BLOCK: usize = RENDER_BLOCK;
     let (start, end) = (c.sample(from), c.sample(to).max(c.sample(from)));
-    let (mut e, mut h) = sat_engine::engine(c.schedule, 4);
+    let (e, mut h) = sat_engine::engine(c.schedule, 4);
+    // on every core it is given: the result is the same on one
+    let mut e = e.with_workers(sat_engine::auto_workers(), || {});
     let _ = h.send(Command::Locate(start));
     let _ = h.send(Command::Play);
     let body = (end - start) as usize;

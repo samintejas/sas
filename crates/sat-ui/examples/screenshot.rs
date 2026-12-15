@@ -68,6 +68,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         xruns: 0,
         load: 0.06,
         realtime: true,
+        threads: None,
+        running_threads: 3,
         midi: vec![
             sat_ui::settings::MidiPortView {
                 label: "Launchkey Mini MK3 MIDI 1".into(),
