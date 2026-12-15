@@ -73,6 +73,9 @@ pub struct ArrangeState {
     /// Where the view was before each zoom jump (zoom to selection, fit):
     /// origin and px per bar, the latest last.
     pub zoom_back: Vec<(Ticks, f64)>,
+    /// The clip edge under the pointer (or being dragged): a placement and
+    /// whether it is the right edge. Drawn as a resize handle.
+    pub hover_edge: Option<(PlacementId, bool)>,
 }
 
 /// A row that can be resized on its own: a track (its clip part) or an
@@ -255,6 +258,7 @@ impl Default for ArrangeState {
             launcher: true,
             sizes: BTreeMap::new(),
             zoom_back: Vec::new(),
+            hover_edge: None,
         }
     }
 }
@@ -554,6 +558,9 @@ pub const POINT_GRAB: f64 = 6.0;
 
 /// How close to a clip's edge a press trims it, in px.
 pub const EDGE_GRAB: f64 = 6.0;
+
+/// How far outside a clip its edge still grabs, in px (where no other clip is).
+pub const EDGE_GRAB_OUT: f64 = 4.0;
 
 /// How close to a header's bottom edge a press resizes its row, in px.
 pub const ROW_EDGE_GRAB: f64 = 4.0;
@@ -942,6 +949,18 @@ impl ArrangeLayout {
                 return Hit::ClipEdge { placement: c.placement, clip: c.clip, right: true };
             }
             return Hit::Clip { placement: c.placement, clip: c.clip };
+        }
+        // just outside a clip, its edge still grabs (as the loop brace's do)
+        let outside = |c: &&ClipBox| pt.y >= c.rect.y0 && pt.y <= c.rect.y1;
+        if let Some(c) =
+            self.clips.iter().rev().filter(outside).find(|c| pt.x > c.rect.x1 && pt.x <= c.rect.x1 + EDGE_GRAB_OUT)
+        {
+            return Hit::ClipEdge { placement: c.placement, clip: c.clip, right: true };
+        }
+        if let Some(c) =
+            self.clips.iter().rev().filter(outside).find(|c| pt.x < c.rect.x0 && pt.x >= c.rect.x0 - EDGE_GRAB_OUT)
+        {
+            return Hit::ClipEdge { placement: c.placement, clip: c.clip, right: false };
         }
         if let Some(k) = self.takes.iter().rev().find(|k| k.rect.contains(pt)) {
             return Hit::Take { placement: k.placement, clip: k.clip, take: k.take, at: self.tick_at(pt.x) - k.origin };
@@ -1908,6 +1927,11 @@ fn draw_time_sel(p: &mut Painter<'_>, th: &Theme, st: &ArrangeState, l: &Arrange
 fn draw_selection(p: &mut Painter<'_>, th: &Theme, st: &ArrangeState, cb: &ClipBox) {
     let c = &th.c;
     let r = cb.rect;
+    if let Some((pl, right)) = st.hover_edge
+        && pl == cb.placement
+    {
+        draw_edge_handle(p, th, r, right);
+    }
     if st.selection.contains(&cb.placement) {
         p.rrect_stroke(r.inset(1.0), 4.0, 2.0, c.accent_primary);
         if r.width() > 24.0 {
@@ -1920,6 +1944,29 @@ fn draw_selection(p: &mut Painter<'_>, th: &Theme, st: &ArrangeState, cb: &ClipB
         let w = if st.selection.is_empty() { 2.0 } else { 1.0 };
         let a = if st.selection.is_empty() { 1.0 } else { 0.45 };
         p.rrect_stroke(r.inset(1.0), 4.0, w, c.accent_primary.alpha(a));
+    }
+}
+
+/// The resize handle shown on a clip edge under the pointer: a bright bar
+/// down the edge with a small double arrow, so the edge reads as draggable.
+fn draw_edge_handle(p: &mut Painter<'_>, th: &Theme, r: Rect, right: bool) {
+    let c = &th.c;
+    let x = if right { r.x1 - 3.0 } else { r.x0 };
+    p.rrect(Rect::new(x, r.y0 + 1.0, x + 3.0, r.y1 - 1.0), 1.5, c.accent_primary);
+    // a small tab beside the bar, holding the arrow, on the clip's side
+    let (tx0, tx1) = if right { (x - 13.0, x) } else { (x + 3.0, x + 16.0) };
+    if r.width() > 26.0 && r.height() > 16.0 {
+        let cy = r.center().y;
+        let tab = Rect::new(tx0, cy - 7.0, tx1, cy + 7.0);
+        p.rrect(tab, 3.0, c.accent_primary);
+        let (ax, ay) = (tab.center().x, cy);
+        let ink = c.bg_base;
+        p.line(Point::new(ax - 4.0, ay), Point::new(ax + 4.0, ay), 1.4, ink);
+        for s in [-1.0, 1.0] {
+            let tip = Point::new(ax + 4.0 * s, ay);
+            p.line(tip, Point::new(ax + 1.5 * s, ay - 2.5), 1.4, ink);
+            p.line(tip, Point::new(ax + 1.5 * s, ay + 2.5), 1.4, ink);
+        }
     }
 }
 

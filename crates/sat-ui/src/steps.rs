@@ -198,6 +198,8 @@ pub enum StepHit {
     Clear,
     /// Bake the generator and edits into fixed steps.
     Bake,
+    /// Make the clip a step longer (true) or shorter.
+    Length(bool),
     /// Nothing editable.
     Nothing,
 }
@@ -243,6 +245,8 @@ pub struct StepGeom {
     pub clear: Option<Rect>,
     /// Bake button.
     pub bake: Option<Rect>,
+    /// The euclid's clip length buttons (shorter, longer).
+    pub length: Option<(Rect, Rect)>,
 }
 
 impl StepGeom {
@@ -286,6 +290,14 @@ impl StepGeom {
         }
         if let Some(i) = self.pages.iter().position(|r| r.contains(pt)) {
             return StepHit::Page(i);
+        }
+        if let Some((shorter, longer)) = self.length {
+            if shorter.contains(pt) {
+                return StepHit::Length(false);
+            }
+            if longer.contains(pt) {
+                return StepHit::Length(true);
+            }
         }
         if let Some((k, _)) = self.knobs.iter().find(|(_, r)| r.contains(pt)) {
             return StepHit::Knob(k);
@@ -403,13 +415,19 @@ pub fn geometry(
         mode: None,
         clear: None,
         bake: None,
+        length: None,
     };
     g.mode = Some(Rect::new(r.x0 + 12.0, ty - 10.0, r.x0 + 180.0, ty + 10.0));
     let right = g.pages.first().map_or(r.x1 - 12.0, |p| p.x0 - 46.0);
     g.bake = Some(Rect::new(right - 46.0, ty - 10.0, right, ty + 10.0));
     g.clear = Some(Rect::new(right - 96.0, ty - 10.0, right - 52.0, ty + 10.0));
     match editor {
-        Editor::Euclid => lay_out_lanes(&mut g, &lanes, clip.length, body, view),
+        Editor::Euclid => {
+            let x = r.x0 + 180.0 + LENGTH_X + 96.0;
+            g.length =
+                Some((Rect::new(x, ty - 9.0, x + 18.0, ty + 9.0), Rect::new(x + 22.0, ty - 9.0, x + 40.0, ty + 9.0)));
+            lay_out_lanes(&mut g, &lanes, clip.length, body, view)
+        }
         Editor::Turing => {
             let first = page * PAGE;
             let n = (steps - first).min(PAGE);
@@ -516,6 +534,9 @@ fn button(p: &mut Painter<'_>, th: &Theme, r: Rect, label: &str, on: bool) {
     crate::area::button(p, th, r, label, on);
 }
 
+/// Where the euclid's length label starts, right of the mode switch.
+const LENGTH_X: f64 = 96.0;
+
 fn label(p: &mut Painter<'_>, th: &Theme, x: f64, y: f64, k: &str, v: &str) -> f64 {
     let w = p.text(x, y, k, &TextStyle::mono(11.0, th.c.text_secondary), Align::Left);
     w + 6.0 + p.text(x + w + 6.0, y, v, &TextStyle::mono(12.0, th.c.text_strong), Align::Left) + 18.0
@@ -602,7 +623,12 @@ pub fn draw(
             let lanes = euclid::lanes(&sat_modules::macros::resolved(doc, m));
             x += label(p, th, x, ty, "lanes", &lanes.len().to_string());
             let bars = clip_ref.length.0 as f64 / PAGE_TICKS.0 as f64;
-            label(p, th, x, ty, "length", &format!("{} bars", (bars * 100.0).round() / 100.0));
+            let lx = (mode.x1 + LENGTH_X).max(x);
+            label(p, th, lx, ty, "length", &format!("{} bars", (bars * 100.0).round() / 100.0));
+            if let Some((shorter, longer)) = g.length {
+                button(p, th, shorter, "−", false);
+                button(p, th, longer, "+", false);
+            }
             draw_lanes(p, th, doc, &g, clip_ref, &lanes, view, playhead, r);
         }
         Editor::Turing => {

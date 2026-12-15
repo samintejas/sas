@@ -2292,6 +2292,7 @@ impl App {
                 }
             }
             RollHit::Inspector(k) => self.roll.inspector = k,
+            RollHit::Length(longer) => self.step_clip_length(g.clip, longer),
             RollHit::Dice => {
                 self.roll.inspector = piano_roll::Inspector::Random;
                 self.randomize_roll();
@@ -4461,9 +4462,40 @@ impl App {
         true
     }
 
+    /// Makes `clip` a step longer or shorter (a bar, a beat below a bar).
+    fn step_clip_length(&mut self, clip: ClipId, longer: bool) {
+        let Some(len) = self.history.doc().clips.get(&clip).map(|c| c.length) else { return };
+        let length = sat_ui::piano_roll::stepped_length(len, longer);
+        if length != len {
+            let props = sat_doc::ClipProps { length: Some(length), ..Default::default() };
+            self.edit("clip length", vec![Op::UpdateClip { id: clip, props }]);
+        }
+    }
+
     /// The pointer shape for what is under it: a resize arrow on clip edges.
-    fn update_cursor(&mut self) {
+    /// Also marks the clip edge under the pointer, drawn as a resize handle;
+    /// true when that changed and the window needs drawing.
+    fn update_cursor(&mut self) -> bool {
         use winit::window::CursorIcon;
+        let edge = match &self.clip_drag {
+            Some(ClipDrag::Trim { placement, right, .. }) => Some((*placement, *right)),
+            Some(_) => None,
+            None if self.view == MainView::Arrange
+                && self.palette.is_none()
+                && self.loop_drag.is_none()
+                && self.sel_drag.is_none()
+                && self.view_drag.is_none()
+                && self.dock_drag.is_none() =>
+            {
+                match self.layout.as_ref().map(|l| l.hit_with(Some(self.history.doc()), self.cursor)) {
+                    Some(Hit::ClipEdge { placement, right, .. }) => Some((placement, right)),
+                    _ => None,
+                }
+            }
+            None => None,
+        };
+        let redraw = edge != self.arrange.hover_edge;
+        self.arrange.hover_edge = edge;
         let handle = self.dock_drag.or_else(|| {
             let busy = self.drag.is_some() || self.clip_drag.is_some() || self.bank_drag.is_some();
             self.shell.filter(|_| !busy && self.palette.is_none()).and_then(|sl| sl.handle_at(self.cursor))
@@ -4495,6 +4527,7 @@ impl App {
                 g.window.set_cursor(icon);
             }
         }
+        redraw
     }
 
     /// Whether `pt` is on group `t`'s fold chevron in the arrange headers.
@@ -4971,6 +5004,7 @@ impl App {
                     self.edit("bake", sat_modules::bake(doc, module, clip));
                 }
             }
+            StepHit::Length(longer) => self.step_clip_length(clip, longer),
             StepHit::Nothing => {}
         }
     }
@@ -6459,7 +6493,7 @@ impl ApplicationHandler for App {
                 self.view_drag_to();
                 self.section_drag_to();
                 self.auto_drag_to();
-                self.update_cursor();
+                dirty |= self.update_cursor();
                 self.audio_drag_to();
                 self.roll_drag_to();
                 self.grid_drag_to();

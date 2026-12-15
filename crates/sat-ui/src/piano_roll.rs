@@ -490,6 +490,8 @@ pub enum RollHit {
     Zoom(bool),
     /// Fit the clip in view.
     ZoomFit,
+    /// Make the clip a step longer (true) or shorter.
+    Length(bool),
     /// Roll the dice: randomize the selection (or every note) by the
     /// panel's amounts.
     Dice,
@@ -571,6 +573,32 @@ pub struct RollGeom {
     pub quant: Option<QuantPanel>,
     /// The randomize page, when the inspector shows it.
     pub random: Option<RandomPanel>,
+    /// The notes page's clip length buttons (shorter, longer), when the
+    /// inspector shows it.
+    pub length: Option<(Rect, Rect)>,
+}
+
+/// The clip length buttons (shorter, longer) on the length row of the
+/// inspector's notes page at `ins`.
+pub fn length_buttons(ins: Rect) -> (Rect, Rect) {
+    let y = ins.y0 + 44.0 + 2.0 * 26.0;
+    let x1 = ins.x1 - 10.0;
+    (Rect::new(x1 - 40.0, y - 9.0, x1 - 22.0, y + 9.0), Rect::new(x1 - 18.0, y - 9.0, x1, y + 9.0))
+}
+
+/// A clip length a step shorter or longer: a bar at a time, a beat at a
+/// time below a bar, never under a beat.
+pub fn stepped_length(len: Ticks, longer: bool) -> Ticks {
+    let (beat, bar) = (PPQ, PPQ * 4);
+    let l = len.0.max(beat);
+    let n = if longer {
+        let step = if l >= bar { bar } else { beat };
+        (l / step + 1) * step
+    } else {
+        let step = if l > bar { bar } else { beat };
+        ((l - 1) / step * step).max(beat)
+    };
+    Ticks(n)
 }
 
 /// A row of the randomize page.
@@ -830,6 +858,7 @@ pub fn geometry(
         ins_tabs: inspector_tabs(ins),
         random: (view.inspector == Inspector::Random).then(|| RandomPanel::new(ins, view.random_mode)),
         quant: (view.inspector == Inspector::Quantize).then(|| QuantPanel::new(ins)),
+        length: (view.inspector == Inspector::Notes).then(|| length_buttons(ins)),
         cc_menu: view
             .cc_menu
             .then(|| CcMenu::new(doc, clip.track, Rect::new(r.x0, tools_y0 + TOOLS_H, roll_right, r.y1))),
@@ -986,6 +1015,14 @@ impl RollGeom {
         }
         if let Some((k, _)) = self.ins_tabs.iter().find(|(_, r)| r.contains(pt)) {
             return RollHit::Inspector(*k);
+        }
+        if let Some((shorter, longer)) = self.length {
+            if shorter.contains(pt) {
+                return RollHit::Length(false);
+            }
+            if longer.contains(pt) {
+                return RollHit::Length(true);
+            }
         }
         if let Some(qp) = &self.quant {
             if qp.apply.contains(pt) {
@@ -1552,13 +1589,17 @@ fn draw_note_info(p: &mut Painter<'_>, th: &Theme, clip: &Clip, notes: &[Note], 
         ("seed", clip.seed.to_string()),
         ("snapshot", format!("{} values", clip.snapshot.len())),
     ];
+    let (shorter, longer) = length_buttons(ins);
     for (k, v) in rows {
         let row = Rect::new(ins.x0 + 8.0, y - 11.0, ins.x1 - 8.0, y + 11.0);
         p.rrect(row, 4.0, c.bg_field);
         p.text(row.x0 + 8.0, y, k, &TextStyle::mono(11.5, c.text_secondary), Align::Left);
-        p.text(row.x1 - 8.0, y, &v, &TextStyle::mono(11.5, c.text_strong), Align::Right);
+        let vx = if k == "length" { shorter.x0 - 6.0 } else { row.x1 - 8.0 };
+        p.text(vx, y, &v, &TextStyle::mono(11.5, c.text_strong), Align::Right);
         y += 26.0;
     }
+    crate::area::button(p, th, shorter, "−", false);
+    crate::area::button(p, th, longer, "+", false);
 }
 
 /// The inspector's quantize page: grid chips, sliders, which edges move
@@ -1770,5 +1811,18 @@ mod tests {
             }
             h => panic!("{h:?}"),
         }
+    }
+
+    #[test]
+    fn clip_length_steps_by_bars_and_beats() {
+        let (beat, bar) = (PPQ, PPQ * 4);
+        assert_eq!(stepped_length(Ticks(bar * 4), true), Ticks(bar * 5));
+        assert_eq!(stepped_length(Ticks(bar * 4), false), Ticks(bar * 3));
+        assert_eq!(stepped_length(Ticks(bar), false), Ticks(beat * 3));
+        assert_eq!(stepped_length(Ticks(beat * 3), true), Ticks(bar));
+        assert_eq!(stepped_length(Ticks(beat), false), Ticks(beat));
+        // off-grid lengths land on the grid
+        assert_eq!(stepped_length(Ticks(bar * 2 + beat), false), Ticks(bar * 2));
+        assert_eq!(stepped_length(Ticks(bar * 2 + beat), true), Ticks(bar * 3));
     }
 }

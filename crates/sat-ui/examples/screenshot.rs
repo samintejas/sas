@@ -30,7 +30,7 @@
 //! selection dragged a track down), `loopoff` (the loop brace off), `section` (the verse selected), `rename` (it renamed),
 //! `scrolled` (clips run past the timeline's left edge), `tall` (the 808 track and a lane resized on
 //! their own), `autoclip` (an automation clip of the cutoff lane in the launcher), `stopq` (a stop queued on the
-//! 808 track, launches quantized to 4 bars).
+//! 808 track, launches quantized to 4 bars), `edge` (the resize handle on a clip's left edge).
 
 use sat_doc::sat_time::Ticks;
 use sat_ui::arrange::{ArrangeState, TransportView};
@@ -376,6 +376,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             state.selection =
                 ae::placements_in(&demo.doc, &tracks, bars(4), bars(6)).into_iter().map(|p| p.id).collect();
             state.time_sel = Some(sat_ui::arrange::TimeSel { start: bars(4), end: bars(6), tracks });
+        }
+        // `edge`: the pointer over the left edge of the first clip at bar 9 (its resize handle shows)
+        if arrange_words.contains("edge") {
+            let all = ae::clip_tracks(&demo.doc).into_iter().collect();
+            state.hover_edge = ae::placements_in(&demo.doc, &all, bars(8), bars(9)).first().map(|p| (p.id, false));
         }
         if arrange_words.contains("drag") {
             state.drag_rows = 1;
