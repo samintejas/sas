@@ -271,6 +271,26 @@ pub struct Cable {
     pub to: Endpoint,
 }
 
+/// A modulation route: a module's output moves one of a knob's values (a
+/// cable into a knob). The knob's own value is the base; the route adds
+/// `depth` times the source, in knob positions (0–1), clamped to the knob's
+/// range. Several routes on one knob add up.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModRoute {
+    /// Its id.
+    pub id: ModRouteId,
+    /// The zone both modules are on.
+    pub zone: ZoneId,
+    /// The output that moves the knob.
+    pub from: PortRef,
+    /// The module whose knob moves.
+    pub module: ModuleId,
+    /// That knob's parameter key.
+    pub param: String,
+    /// Knob positions per unit of source, -1–1.
+    pub depth: f32,
+}
+
 /// A knob, fader or button on a MIDI controller: a control change number
 /// on a channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

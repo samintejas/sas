@@ -838,6 +838,26 @@ pub struct ModCurve {
 }
 
 impl ModCurve {
+    /// The value at knob position `pos`, unrounded (whole numbers still
+    /// round): for signal-rate modulation.
+    pub fn raw(&self, pos: f32) -> f32 {
+        let k = pos.clamp(0.0, 1.0);
+        let v = if self.log { self.min * (self.max / self.min).powf(k) } else { self.min + k * (self.max - self.min) };
+        if self.whole { v.round() } else { v }
+    }
+
+    /// The knob position of value `v`, 0 to 1.
+    pub fn pos(&self, v: f32) -> f32 {
+        let k = if self.log {
+            if self.min <= 0.0 || v <= 0.0 { 0.0 } else { (v / self.min).ln() / (self.max / self.min).ln() }
+        } else if self.max == self.min {
+            0.0
+        } else {
+            (v - self.min) / (self.max - self.min)
+        };
+        if k.is_finite() { k.clamp(0.0, 1.0) } else { 0.0 }
+    }
+
     /// The value at knob position `pos`, rounded as the document rounds it.
     pub fn at(&self, pos: f64) -> f32 {
         let k = pos.clamp(0.0, 1.0) as f32;

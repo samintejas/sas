@@ -44,7 +44,7 @@ fn old_patch() -> Patch {
     vca.params[0] = -6.0;
     let mut out = VModule::new(VKind::VoiceOut);
     out.ins[0] = 8;
-    Patch { mods: vec![note, vco1, vco2, mix, env, filt, vca, out] }
+    Patch { mods: vec![note, vco1, vco2, mix, env, filt, vca, out], ..Patch::default() }
 }
 
 fn notes(n: usize, frames: usize) -> Vec<NoteEvent> {

@@ -72,6 +72,9 @@ pub struct Document {
     /// Controller knobs mapped to the values they move (MIDI learn).
     #[serde(default, with = "entries", skip_serializing_if = "OrdMap::is_empty")]
     pub midi_map: OrdMap<MidiCc, ParamTarget>,
+    /// Modulation routes (module outputs driving knobs).
+    #[serde(default, skip_serializing_if = "OrdMap::is_empty")]
+    pub mod_routes: OrdMap<ModRouteId, ModRoute>,
 }
 
 impl Document {
@@ -127,6 +130,7 @@ impl Document {
             launch_quant: LaunchQuant::Bar,
             auto_slots: OrdMap::new(),
             midi_map: OrdMap::new(),
+            mod_routes: OrdMap::new(),
         }
     }
 
@@ -177,6 +181,16 @@ impl Document {
     /// The cables on a grid.
     pub fn cables_on(&self, grid: ZoneId) -> impl Iterator<Item = &Cable> {
         self.cables.values().filter(move |c| c.zone == grid)
+    }
+
+    /// The modulation routes on a zone.
+    pub fn routes_on(&self, zone: ZoneId) -> impl Iterator<Item = &ModRoute> {
+        self.mod_routes.values().filter(move |r| r.zone == zone)
+    }
+
+    /// The routes moving one knob.
+    pub fn routes_to<'a>(&'a self, module: ModuleId, param: &'a str) -> impl Iterator<Item = &'a ModRoute> {
+        self.mod_routes.values().filter(move |r| r.module == module && r.param == param)
     }
 
     /// The note and audio clips on a track (not its automation clips).

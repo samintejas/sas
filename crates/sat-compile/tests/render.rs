@@ -780,3 +780,45 @@ fn an_automation_clip_drives_a_module_parameter_from_its_lane() {
     assert!(c.launch_lane(&target, s.lead, Some(id), 0).is_some());
     assert_ne!(sat_compile::lane_key(&target), sat_compile::lane_key(&ParamTarget::Pan(s.lead)));
 }
+
+#[test]
+fn modulation_routes_move_knobs_in_the_voice_patch() {
+    use sat_modules::instrument as ins;
+    let mut s = song();
+    let grid = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    let (ops, ids) = ins::default_patch_ops(grid, &[]);
+    s.h.apply("patch", ops).unwrap();
+    let filter = ids[2];
+    let before = render(s.h.doc(), 24_000);
+    let (lfo, op) = sat_modules::add_module(s.h.doc(), grid, ins::LFO, (0.0, 0.0));
+    s.h.apply("lfo", [op]).unwrap();
+    assert_eq!(render(s.h.doc(), 24_000), before, "an lfo going nowhere changes nothing");
+    let id = ModRouteId::new();
+    let route = |depth| ModRoute {
+        id,
+        zone: grid,
+        from: PortRef::new(lfo, "out"),
+        module: filter,
+        param: "cutoff".into(),
+        depth,
+    };
+    // depth 0 sounds like no route (to rounding)
+    s.h.apply("route", [Op::SetModRoute { id, route: Some(route(0.0)) }]).unwrap();
+    let flat = render(s.h.doc(), 24_000);
+    let diff = flat.0.iter().zip(&before.0).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+    assert!(diff < 1e-3, "depth 0: {diff}");
+    // a real depth sweeps the cutoff
+    s.h.apply("depth", [Op::SetModRoute { id, route: Some(route(0.4)) }]).unwrap();
+    let swept = render(s.h.doc(), 24_000);
+    let diff = swept.0.iter().zip(&before.0).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+    assert!(diff > 0.01, "the lfo moves the cutoff: {diff}");
+    assert_eq!(render(s.h.doc(), 24_000), swept, "deterministic");
+    // the knob's own value is still the base under the modulation
+    let own = ParamTarget::Module { module: filter, param: "cutoff".into() };
+    s.h.apply("own", [Op::SetValue { target: own, value: 300.0 }]).unwrap();
+    assert_ne!(render(s.h.doc(), 24_000), swept);
+    s.h.undo();
+    // removing the route puts the patch back exactly
+    s.h.apply("unroute", [Op::SetModRoute { id, route: None }]).unwrap();
+    assert_eq!(render(s.h.doc(), 24_000), before);
+}

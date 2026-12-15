@@ -32,6 +32,10 @@ pub const MAX_PARAMS: usize = 10;
 pub const MAX_VOICES: usize = 16;
 /// An unconnected input.
 pub const NONE: u8 = u8::MAX;
+/// Most modulation routes in a patch.
+pub const MAX_ROUTES: usize = 16;
+/// Samples between modulation updates; values glide linearly in between.
+pub const MOD_TICK: u32 = 16;
 
 /// What a patch module does. Inputs, outputs and parameters are listed in
 /// the order they appear in [`VModule`].
@@ -148,6 +152,11 @@ struct PVoice {
     fade: f32,
     regs: [f32; MAX_REGS],
     st: [ModState; MAX_MODS],
+    /// Samples since the voice started, for the modulation tick.
+    tick: u32,
+    /// Each route group's value (at its first route) and its per-sample glide.
+    mv: [f32; MAX_ROUTES],
+    md: [f32; MAX_ROUTES],
 }
 
 impl Default for PVoice {
@@ -163,15 +172,39 @@ impl Default for PVoice {
             fade: 0.0,
             regs: [0.0; MAX_REGS],
             st: [ModState::default(); MAX_MODS],
+            tick: 0,
+            mv: [0.0; MAX_ROUTES],
+            md: [0.0; MAX_ROUTES],
         }
     }
 }
 
+/// A modulation route: a register (a module output) moving one parameter
+/// of a module, per voice. The parameter's own value is the base; routes on
+/// the same parameter add up in knob positions.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Route {
+    /// The module moved (its index in [`Patch::mods`]).
+    pub module: u8,
+    /// Its parameter index.
+    pub param: u8,
+    /// The source register.
+    pub src: u8,
+    /// Knob positions per unit of source.
+    pub depth: f32,
+    /// The parameter's knob curve.
+    pub curve: crate::ModCurve,
+}
+
 /// A voice patch.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Patch {
     /// Modules in dependency order (at most [`MAX_MODS`]).
     pub mods: Vec<VModule>,
+    /// Modulation routes, grouped by (module, parameter) (at most [`MAX_ROUTES`]).
+    pub routes: Vec<Route>,
+    /// Bit `i` is set when module `i` has routes (kept by [`Instrument::patch`]).
+    pub routed: u32,
 }
 
 impl Patch {
@@ -254,6 +287,16 @@ impl Instrument {
     /// registers past [`MAX_REGS`] are treated as unconnected).
     pub fn patch(events: Vec<NoteEvent>, mut patch: Patch) -> Instrument {
         patch.mods.truncate(MAX_MODS);
+        let n = patch.mods.len();
+        patch.routes.retain(|r| (r.module as usize) < n && (r.param as usize) < MAX_PARAMS && r.depth.is_finite());
+        patch.routes.sort_by_key(|r| (r.module, r.param));
+        patch.routes.truncate(MAX_ROUTES);
+        for r in &mut patch.routes {
+            if r.src != NONE && r.src as usize >= MAX_REGS {
+                r.src = NONE;
+            }
+        }
+        patch.routed = patch.routes.iter().fold(0, |b, r| b | 1 << r.module);
         for m in &mut patch.mods {
             for r in m.ins.iter_mut().chain(m.outs.iter_mut()) {
                 if *r != NONE && *r as usize >= MAX_REGS {
@@ -386,6 +429,11 @@ impl Instrument {
                     && patch.mods.iter().zip(&op.mods).all(|(a, b)| a.kind == b.kind && a.outs == b.outs) =>
             {
                 **voices = **ov;
+                if patch.routes != op.routes {
+                    for v in voices.iter_mut() {
+                        v.tick = 0;
+                    }
+                }
             }
             (
                 Engine::Drums { voices, on, ages, lr, .. },
@@ -470,6 +518,7 @@ fn start(engine: &mut Engine, clock: &mut u64, e: &NoteEvent, sr: f32) {
             v.gain = rolled.gain;
             v.age = clock;
             v.fade = if fresh { 0.0 } else { v.fade };
+            v.tick = 0;
             if fresh {
                 v.regs = [0.0; MAX_REGS];
                 for (i, s) in v.st.iter_mut().enumerate() {
@@ -567,6 +616,59 @@ impl Instrument {
     }
 }
 
+fn same_target(a: &Route, b: &Route) -> bool {
+    a.module == b.module && a.param == b.param
+}
+
+/// Each route group's new target: its parameter's knob position plus each
+/// route's depth times its source register. `jump` sets the value at once;
+/// otherwise it glides there over the next [`MOD_TICK`] samples. Whole
+/// number parameters always step.
+fn mod_targets(patch: &Patch, v: &mut PVoice, jump: bool) {
+    let routes = &patch.routes;
+    let mut j = 0;
+    while j < routes.len() {
+        let r = routes[j];
+        let base = patch.mods[r.module as usize].params[r.param as usize];
+        let mut pos = r.curve.pos(base);
+        let mut k = j;
+        while k < routes.len() && same_target(&routes[k], &r) {
+            pos += routes[k].depth * reg(&v.regs, routes[k].src, 0.0);
+            k += 1;
+        }
+        let to = r.curve.raw(pos);
+        if jump || r.curve.whole {
+            v.mv[j] = to;
+            v.md[j] = 0.0;
+        } else {
+            v.md[j] = (to - v.mv[j]) / MOD_TICK as f32;
+        }
+        j = k;
+    }
+}
+
+/// Before a voice's sample: its modulated values glide one sample on (on
+/// its first sample, which has no sources yet, they start at their bases).
+fn mod_before(patch: &Patch, v: &mut PVoice) {
+    if v.tick == 0 {
+        mod_targets(patch, v, true);
+    } else {
+        for (m, d) in v.mv.iter_mut().zip(&v.md).take(patch.routes.len()) {
+            *m += d;
+        }
+    }
+}
+
+/// After a voice's sample: every [`MOD_TICK`] samples the routes read
+/// their sources (as this sample left them) for new targets; the first
+/// sample's jump straight there.
+fn mod_after(patch: &Patch, v: &mut PVoice) {
+    if v.tick % MOD_TICK == 0 {
+        mod_targets(patch, v, v.tick == 0);
+    }
+    v.tick = v.tick.wrapping_add(1);
+}
+
 /// One sample of every active voice; returns the stereo sum.
 fn run_patch(patch: &Patch, voices: &mut [PVoice; MAX_VOICES], sr: f32) -> (f32, f32) {
     let env = patch.has_env();
@@ -580,9 +682,24 @@ fn run_patch(patch: &Patch, voices: &mut [PVoice; MAX_VOICES], sr: f32) -> (f32,
             v.fade -= 1.0 / (0.01 * sr);
         }
         let g = if gate { 1.0 } else { 0.0 };
+        let routed = !patch.routes.is_empty();
+        if routed {
+            mod_before(patch, v);
+        }
         let mut alive = false;
+        let mut pm: [f32; MAX_PARAMS];
         for (i, m) in patch.mods.iter().enumerate() {
-            let p = &m.params;
+            let p = if patch.routed & (1 << i) != 0 {
+                pm = m.params;
+                for (j, r) in patch.routes.iter().enumerate() {
+                    if r.module as usize == i && (j == 0 || !same_target(&patch.routes[j - 1], r)) {
+                        pm[r.param as usize] = v.mv[j];
+                    }
+                }
+                &pm
+            } else {
+                &m.params
+            };
             let st = &mut v.st[i];
             let ins = |j: usize, d: f32| reg(&v.regs, m.ins[j], d);
             let (o0, o1, o2) = match m.kind {
@@ -721,6 +838,9 @@ fn run_patch(patch: &Patch, voices: &mut [PVoice; MAX_VOICES], sr: f32) -> (f32,
                 }
             }
         }
+        if routed {
+            mod_after(patch, v);
+        }
         let done = if env { !gate && !alive } else { !gate && v.fade <= 0.0 };
         if done {
             v.active = false;
@@ -752,7 +872,7 @@ mod tests {
         vca.outs[0] = 5;
         let mut out = VModule::new(VKind::VoiceOut);
         out.ins[0] = 5;
-        Patch { mods: vec![note, vco, env, vca, out] }
+        Patch { mods: vec![note, vco, env, vca, out], ..Patch::default() }
     }
 
     fn render(i: &mut Instrument, frames: usize) -> Vec<f32> {
@@ -801,6 +921,46 @@ mod tests {
         assert!(v.iter().all(|x| x.abs() < 1e-4));
     }
 
+    #[test]
+    fn routes_move_knobs_per_voice_from_their_base() {
+        let ev = || vec![NoteEvent { at: 0, len: 9600, pitch: 57, velocity: 1.0, expr: crate::NoteExpr::NONE }];
+        let tune = crate::ModCurve { min: -24.0, max: 24.0, log: false, whole: false };
+        // the vco tuned up an octave by hand
+        let mut up = simple_patch();
+        up.mods[1].params[1] = 12.0;
+        let want = render(&mut Instrument::patch(ev(), up), 4096);
+        // the same octave from a constant source: base 0 (position 0.5) + 0.25 × 1
+        let mut p = simple_patch();
+        let mut one = VModule::new(VKind::CvMix);
+        one.outs[0] = 6;
+        one.params[3] = 1.0;
+        p.mods.insert(0, one);
+        p.routes.push(Route { module: 2, param: 1, src: 6, depth: 0.25, curve: tune });
+        let mut i = Instrument::patch(ev(), p);
+        let got = render(&mut i, 4096);
+        // (the voice's first sample plays at the base, so compare after it settles, by pitch)
+        let ups = |v: &[f32]| v.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        assert_eq!(ups(&want[1200..3600]), ups(&got[1200..3600]), "routed tune matches the hand-set one");
+        let diff = want[..1024].iter().zip(&got).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+        assert!(diff < 0.05, "and no glide in from the base: {diff}");
+        // the base still moves under the modulation: base +12 then +12 more
+        assert!(i.set_param(2, 1, 12.0));
+        let held = render(&mut i, 2400);
+        let ups = held.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        assert!((45..=48).contains(&ups), "880 Hz over 2560 samples: {ups}");
+        // a second route on the same knob adds up; no routes leave it alone
+        let mut p = simple_patch();
+        let mut one = VModule::new(VKind::CvMix);
+        one.outs[0] = 6;
+        one.params[3] = 1.0;
+        p.mods.insert(0, one);
+        p.routes.push(Route { module: 2, param: 1, src: 6, depth: 0.125, curve: tune });
+        p.routes.push(Route { module: 2, param: 1, src: 6, depth: 0.125, curve: tune });
+        let two = render(&mut Instrument::patch(ev(), p), 4096);
+        let diff = got.iter().zip(&two).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+        assert!(diff < 1e-4, "two routes add: {diff}");
+    }
+
     /// Plays one note of `pitch` held for a second through `mods`, with a
     /// voice out reading register `probe`; returns the left channel.
     fn probe(mut mods: Vec<VModule>, probe: u8, pitch: u8, frames: usize) -> Vec<f32> {
@@ -808,7 +968,7 @@ mod tests {
         out.ins[0] = probe;
         mods.push(out);
         let ev = vec![NoteEvent { at: 0, len: 48_000, pitch, velocity: 1.0, expr: crate::NoteExpr::NONE }];
-        render(&mut Instrument::patch(ev, Patch { mods }), frames)
+        render(&mut Instrument::patch(ev, Patch { mods, ..Patch::default() }), frames)
     }
 
     fn note_in() -> VModule {

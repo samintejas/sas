@@ -29,8 +29,8 @@ use sat_engine::{
     AudioPlayer, AudioSeg, AutoClips, AutoCurve, AutoPoint, AutoSpan, Automation, ClipAuto, ClipEnvelope, Command,
     FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel, Instrument, MAX_FX, MAX_FX_REGS, MAX_MODS, MAX_PARAMS,
     MAX_REGS, Meter, ModCurve, Monitor, MonitorMode, NONE, NodeId, NodeKind, NoteEvent, Param, ParamAuto, ParamMod,
-    Patch, Sample, Schedule, ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, VKind, VModule, WarpMap, Wave,
-    db_to_gain,
+    Patch, Route, Sample, Schedule, ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, VKind, VModule, WarpMap,
+    Wave, db_to_gain,
 };
 use sat_modules::instrument as ins;
 use sat_modules::rack;
@@ -589,6 +589,17 @@ fn graph(
             regs.insert((*a, *pa), r);
         }
     }
+    // modulation routes read their source outputs too
+    for r in doc.routes_on(grid) {
+        if let Some(a) = idx(r.from.module)
+            && order.contains(&a)
+            && !regs.contains_key(&(a, r.from.port.as_str()))
+            && regs.len() < max_regs
+        {
+            let n = regs.len() as u8;
+            regs.insert((a, r.from.port.as_str()), n);
+        }
+    }
     order
         .iter()
         .map(|&i| {
@@ -632,7 +643,26 @@ pub fn build_patch(doc: &Document, grid: ZoneId) -> Option<(Patch, Vec<ModuleId>
         out.push(vm);
         slots.push(m.id);
     }
-    Some((Patch { mods: out }, slots))
+    let mut routes = Vec::new();
+    for r in doc.routes_on(grid) {
+        let (Some(to), Some(from)) =
+            (slots.iter().position(|m| *m == r.module), slots.iter().position(|m| *m == r.from.module))
+        else {
+            continue;
+        };
+        let specs = sat_modules::params_of(&doc.modules[&r.module].kind);
+        let Some(param) = specs.iter().take(MAX_PARAMS).position(|s| s.key == r.param) else { continue };
+        let spec = &specs[param];
+        let outs = sat_modules::ports(&doc.modules[&r.from.module].kind);
+        let Some(port) = outs.iter().filter(|p| !p.input).position(|p| p.key == r.from.port) else { continue };
+        let src = out[from].outs.get(port).copied().unwrap_or(NONE);
+        if src == NONE {
+            continue;
+        }
+        let curve = ModCurve { min: spec.min, max: spec.max, log: spec.log(), whole: spec.whole() };
+        routes.push(Route { module: to as u8, param: param as u8, src, depth: r.depth, curve });
+    }
+    Some((Patch { mods: out, routes, routed: 0 }, slots))
 }
 
 fn fx_kind(kind: &str) -> Option<FxKind> {

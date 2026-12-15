@@ -505,3 +505,41 @@ fn a_knob_maps_to_one_value_and_is_saved() {
     f.h.apply("unmap", [Op::MapMidi { cc: b, target: None }]).unwrap();
     assert!(f.h.doc().midi_map.is_empty());
 }
+
+#[test]
+fn modulation_routes_stay_on_one_zone_and_go_with_their_modules() {
+    let mut f = fixture();
+    let ins = f.h.doc().tracks[&f.track].instrument_zone.unwrap();
+    let (lfo, vco) = (ModuleId::new(), ModuleId::new());
+    let add = |id, kind: &str, grid| Op::AddModule {
+        id,
+        grid,
+        kind: kind.into(),
+        name: kind.into(),
+        params: OrdMap::new(),
+        pos: (0.0, 0.0),
+    };
+    f.h.apply("mods", [add(lfo, "lfo", ins), add(vco, "vco", ins)]).unwrap();
+    let id = ModRouteId::new();
+    let route =
+        |zone, depth| ModRoute { id, zone, from: PortRef::new(lfo, "out"), module: vco, param: "tune".into(), depth };
+    assert!(f.h.apply("bad", [Op::SetModRoute { id, route: Some(route(f.src, 0.5)) }]).is_err());
+    assert!(f.h.apply("bad", [Op::SetModRoute { id, route: Some(route(ins, 1.5)) }]).is_err());
+    f.h.apply("route", [Op::SetModRoute { id, route: Some(route(ins, 0.5)) }]).unwrap();
+    // a second route from the same output to the same knob is refused
+    let twin = ModRouteId::new();
+    let dup = ModRoute { id: twin, ..route(ins, 0.2) };
+    assert!(f.h.apply("dup", [Op::SetModRoute { id: twin, route: Some(dup) }]).is_err());
+    // changing the depth keeps the id
+    f.h.apply("depth", [Op::SetModRoute { id, route: Some(route(ins, -0.25)) }]).unwrap();
+    assert_eq!(f.h.doc().routes_to(vco, "tune").map(|r| r.depth).collect::<Vec<_>>(), [-0.25]);
+    let back = file::from_bytes(&file::to_bytes(f.h.doc()).unwrap()).unwrap();
+    assert_eq!(back.mod_routes, f.h.doc().mod_routes);
+    // removing either end removes the route; undo brings it back
+    f.h.apply("rm", [Op::RemoveModule { id: lfo }]).unwrap();
+    assert!(f.h.doc().mod_routes.is_empty());
+    f.h.undo();
+    assert_eq!(f.h.doc().routes_on(ins).count(), 1);
+    f.h.apply("clear", [Op::SetModRoute { id, route: None }]).unwrap();
+    assert!(f.h.doc().mod_routes.is_empty());
+}
