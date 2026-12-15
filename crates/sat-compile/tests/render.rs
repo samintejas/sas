@@ -813,6 +813,21 @@ fn modulation_routes_move_knobs_in_the_voice_patch() {
     let diff = swept.0.iter().zip(&before.0).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
     assert!(diff > 0.01, "the lfo moves the cutoff: {diff}");
     assert_eq!(render(s.h.doc(), 24_000), swept, "deterministic");
+    // the voices publish where the knob is, for the UI to draw
+    let c = sat_compile::compile(s.h.doc(), SR, BLOCK).unwrap();
+    let (mut e, mut h) = engine(c.schedule.clone(), 0);
+    h.send(Command::Play).unwrap();
+    let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+    let mut seen = Vec::new();
+    for _ in 0..24_000 / BLOCK {
+        e.process(&mut l, &mut r);
+        seen.extend(c.live_mod(filter, "cutoff"));
+    }
+    assert!(!seen.is_empty(), "voices sounded");
+    assert!(seen.iter().all(|p| (0.0..=1.0).contains(p)));
+    let (lo, hi) = seen.iter().fold((1.0f32, 0.0f32), |(a, b), p| (a.min(*p), b.max(*p)));
+    assert!(hi - lo > 0.05, "and it moves: {lo}..{hi}");
+    assert!(c.live_mod(filter, "res").is_empty(), "unmodulated knobs have none");
     // the knob's own value is still the base under the modulation
     let own = ParamTarget::Module { module: filter, param: "cutoff".into() };
     s.h.apply("own", [Op::SetValue { target: own, value: 300.0 }]).unwrap();

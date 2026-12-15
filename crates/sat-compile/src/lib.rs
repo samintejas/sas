@@ -28,9 +28,9 @@ use sat_doc::*;
 use sat_engine::{
     AudioPlayer, AudioSeg, AutoClips, AutoCurve, AutoPoint, AutoSpan, Automation, ClipAuto, ClipEnvelope, Command,
     FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel, Instrument, MAX_FX, MAX_FX_REGS, MAX_MODS, MAX_PARAMS,
-    MAX_REGS, Meter, ModCurve, Monitor, MonitorMode, NONE, NodeId, NodeKind, NoteEvent, Param, ParamAuto, ParamMod,
-    Patch, Route, Sample, Schedule, ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, VKind, VModule, WarpMap,
-    Wave, db_to_gain,
+    MAX_REGS, Meter, ModCurve, ModTap, Monitor, MonitorMode, NONE, NodeId, NodeKind, NoteEvent, Param, ParamAuto,
+    ParamMod, Patch, Route, Sample, Schedule, ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, VKind, VModule,
+    WarpMap, Wave, db_to_gain,
 };
 use sat_modules::instrument as ins;
 use sat_modules::rack;
@@ -93,6 +93,8 @@ pub struct Compiled {
     audio: HashMap<TrackId, NodeId>,
     /// Each track's strip.
     strips: HashMap<TrackId, NodeId>,
+    /// Where each modulated knob's live positions show up: the tap and its row.
+    taps: HashMap<(ModuleId, String), (Arc<ModTap>, usize)>,
 }
 
 /// What a track takes from the launcher or the arrangement.
@@ -168,6 +170,11 @@ impl Compiled {
     /// The post-fader peak meter of a track's strip.
     pub fn meter(&self, track: TrackId) -> Option<&Arc<Meter>> {
         self.meters.get(&track)
+    }
+
+    /// A modulated knob's live positions (0–1), one per sounding voice.
+    pub fn live_mod(&self, module: ModuleId, param: &str) -> Vec<f32> {
+        self.taps.get(&(module, param.to_string())).map_or_else(Vec::new, |(t, row)| t.voices(*row).collect())
     }
 
     /// The engine commands for a value change: one for a plain parameter,
@@ -662,7 +669,11 @@ pub fn build_patch(doc: &Document, grid: ZoneId) -> Option<(Patch, Vec<ModuleId>
         let curve = ModCurve { min: spec.min, max: spec.max, log: spec.log(), whole: spec.whole() };
         routes.push(Route { module: to as u8, param: param as u8, src, depth: r.depth, curve });
     }
-    Some((Patch { mods: out, routes, routed: 0 }, slots))
+    // the engine runs them grouped by knob; the tap has a row per group
+    routes.sort_by_key(|r| (r.module, r.param));
+    routes.truncate(sat_engine::MAX_ROUTES);
+    let tap = (!routes.is_empty()).then(|| Arc::new(ModTap::default()));
+    Some((Patch { mods: out, routes, routed: 0, tap }, slots))
 }
 
 fn fx_kind(kind: &str) -> Option<FxKind> {
@@ -748,10 +759,20 @@ fn build_instrument(
     track: &Track,
     events: Vec<NoteEvent>,
     sounds: &Sounds,
+    taps: &mut HashMap<(ModuleId, String), (Arc<ModTap>, usize)>,
 ) -> Option<(NodeKind, Vec<(ParamTarget, Param)>)> {
     let g = track.instrument_zone?;
     if let Some((patch, slots)) = build_patch(doc, g) {
         let targets = module_targets(doc, &slots);
+        if let Some(tap) = &patch.tap {
+            let mut keys: Vec<(u8, u8)> = patch.routes.iter().map(|r| (r.module, r.param)).collect();
+            keys.dedup();
+            for (row, (m, p)) in keys.into_iter().enumerate() {
+                let id = slots[m as usize];
+                let key = sat_modules::params_of(&doc.modules[&id].kind)[p as usize].key;
+                taps.insert((id, key.to_string()), (tap.clone(), row));
+            }
+        }
         return Some((NodeKind::Instrument(Box::new(Instrument::patch(events, patch))), targets));
     }
     if let Some(m) = doc.modules_on(g).find(|m| m.kind == ins::DRUM_RACK) {
@@ -1132,6 +1153,7 @@ fn compile_inner(
     }
     let mut params: HashMap<ParamTarget, (NodeId, Param, Conv)> = HashMap::new();
     let mut meters: HashMap<TrackId, Arc<Meter>> = HashMap::new();
+    let mut taps = HashMap::new();
     let mut players: HashMap<TrackId, NodeId> = HashMap::new();
     let mut audio_nodes: HashMap<TrackId, NodeId> = HashMap::new();
     let mut strips: HashMap<TrackId, NodeId> = HashMap::new();
@@ -1171,7 +1193,7 @@ fn compile_inner(
                         });
                     }
                 }
-                let inst = build_instrument(doc, tr, events, sounds).map(|(kind, targets)| {
+                let inst = build_instrument(doc, tr, events, sounds, &mut taps).map(|(kind, targets)| {
                     let id = nid(t, SALT_SYNTH);
                     for (target, param) in targets {
                         params.insert(target, (id, param, Conv::Same));
@@ -1341,7 +1363,19 @@ fn compile_inner(
         b.param_auto(a);
     }
     let schedule = b.build(output).map_err(CompileError::Schedule)?;
-    Ok(Compiled { schedule, output, tempo, params, macros, mod_slots, meters, players, audio: audio_nodes, strips })
+    Ok(Compiled {
+        schedule,
+        output,
+        tempo,
+        params,
+        macros,
+        mod_slots,
+        meters,
+        players,
+        audio: audio_nodes,
+        strips,
+        taps,
+    })
 }
 
 #[cfg(test)]

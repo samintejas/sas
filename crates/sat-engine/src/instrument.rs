@@ -17,6 +17,7 @@ use sat_dsp::drums::{self, Kit, Pad};
 use sat_dsp::{Adsr, AdsrParams, Mode, Noise, Osc, Shape, Svf, db_gain, midi_hz, pan_gains, scale};
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::sampler::{Sample, Sampler};
 use crate::sequencer::{Cue, Sequencer, SessionClip};
@@ -196,6 +197,48 @@ pub struct Route {
     pub curve: crate::ModCurve,
 }
 
+/// Live knob positions of a patch's modulated parameters, per voice, for
+/// the UI to draw: one row per route group (routes sorted by module, then
+/// parameter), written on every modulation tick.
+#[derive(Debug)]
+pub struct ModTap {
+    pos: [[AtomicU32; MAX_VOICES]; MAX_ROUTES],
+}
+
+impl Default for ModTap {
+    fn default() -> Self {
+        ModTap { pos: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(f32::NAN.to_bits()))) }
+    }
+}
+
+impl PartialEq for ModTap {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl ModTap {
+    /// Group `group`'s knob position on each sounding voice.
+    pub fn voices(&self, group: usize) -> impl Iterator<Item = f32> + '_ {
+        self.pos
+            .get(group)
+            .into_iter()
+            .flatten()
+            .map(|a| f32::from_bits(a.load(Ordering::Relaxed)))
+            .filter(|v| !v.is_nan())
+    }
+
+    fn set(&self, group: usize, voice: usize, pos: f32) {
+        self.pos[group][voice].store(pos.to_bits(), Ordering::Relaxed);
+    }
+
+    fn clear(&self, voice: usize) {
+        for g in &self.pos {
+            g[voice].store(f32::NAN.to_bits(), Ordering::Relaxed);
+        }
+    }
+}
+
 /// A voice patch.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Patch {
@@ -205,6 +248,8 @@ pub struct Patch {
     pub routes: Vec<Route>,
     /// Bit `i` is set when module `i` has routes (kept by [`Instrument::patch`]).
     pub routed: u32,
+    /// Where the voices publish their modulated values, if anyone watches.
+    pub tap: Option<Arc<ModTap>>,
 }
 
 impl Patch {
@@ -624,9 +669,9 @@ fn same_target(a: &Route, b: &Route) -> bool {
 /// route's depth times its source register. `jump` sets the value at once;
 /// otherwise it glides there over the next [`MOD_TICK`] samples. Whole
 /// number parameters always step.
-fn mod_targets(patch: &Patch, v: &mut PVoice, jump: bool) {
+fn mod_targets(patch: &Patch, v: &mut PVoice, voice: usize, jump: bool) {
     let routes = &patch.routes;
-    let mut j = 0;
+    let (mut j, mut group) = (0, 0);
     while j < routes.len() {
         let r = routes[j];
         let base = patch.mods[r.module as usize].params[r.param as usize];
@@ -636,6 +681,10 @@ fn mod_targets(patch: &Patch, v: &mut PVoice, jump: bool) {
             pos += routes[k].depth * reg(&v.regs, routes[k].src, 0.0);
             k += 1;
         }
+        if let Some(t) = &patch.tap {
+            t.set(group, voice, pos.clamp(0.0, 1.0));
+        }
+        group += 1;
         let to = r.curve.raw(pos);
         if jump || r.curve.whole {
             v.mv[j] = to;
@@ -649,9 +698,9 @@ fn mod_targets(patch: &Patch, v: &mut PVoice, jump: bool) {
 
 /// Before a voice's sample: its modulated values glide one sample on (on
 /// its first sample, which has no sources yet, they start at their bases).
-fn mod_before(patch: &Patch, v: &mut PVoice) {
+fn mod_before(patch: &Patch, v: &mut PVoice, voice: usize) {
     if v.tick == 0 {
-        mod_targets(patch, v, true);
+        mod_targets(patch, v, voice, true);
     } else {
         for (m, d) in v.mv.iter_mut().zip(&v.md).take(patch.routes.len()) {
             *m += d;
@@ -662,9 +711,9 @@ fn mod_before(patch: &Patch, v: &mut PVoice) {
 /// After a voice's sample: every [`MOD_TICK`] samples the routes read
 /// their sources (as this sample left them) for new targets; the first
 /// sample's jump straight there.
-fn mod_after(patch: &Patch, v: &mut PVoice) {
+fn mod_after(patch: &Patch, v: &mut PVoice, voice: usize) {
     if v.tick % MOD_TICK == 0 {
-        mod_targets(patch, v, v.tick == 0);
+        mod_targets(patch, v, voice, v.tick == 0);
     }
     v.tick = v.tick.wrapping_add(1);
 }
@@ -673,7 +722,7 @@ fn mod_after(patch: &Patch, v: &mut PVoice) {
 fn run_patch(patch: &Patch, voices: &mut [PVoice; MAX_VOICES], sr: f32) -> (f32, f32) {
     let env = patch.has_env();
     let (mut l, mut r) = (0.0, 0.0);
-    for v in voices.iter_mut().filter(|v| v.active) {
+    for (vi, v) in voices.iter_mut().enumerate().filter(|(_, v)| v.active) {
         let gate = v.remaining >= 0;
         if gate {
             v.remaining -= 1;
@@ -684,7 +733,7 @@ fn run_patch(patch: &Patch, voices: &mut [PVoice; MAX_VOICES], sr: f32) -> (f32,
         let g = if gate { 1.0 } else { 0.0 };
         let routed = !patch.routes.is_empty();
         if routed {
-            mod_before(patch, v);
+            mod_before(patch, v, vi);
         }
         let mut alive = false;
         let mut pm: [f32; MAX_PARAMS];
@@ -839,11 +888,14 @@ fn run_patch(patch: &Patch, voices: &mut [PVoice; MAX_VOICES], sr: f32) -> (f32,
             }
         }
         if routed {
-            mod_after(patch, v);
+            mod_after(patch, v, vi);
         }
         let done = if env { !gate && !alive } else { !gate && v.fade <= 0.0 };
         if done {
             v.active = false;
+            if let Some(t) = &patch.tap {
+                t.clear(vi);
+            }
         }
     }
     (l, r)
