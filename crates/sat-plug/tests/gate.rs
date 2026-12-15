@@ -37,7 +37,7 @@ impl Plugins for Hosts {
 fn demo_with_plugin() -> (sat_ui::fixture::Demo, ModuleId) {
     let mut d = sat_ui::fixture::fixture();
     let keys = d.doc.tracks.values().find(|t| t.name == "keys").unwrap();
-    let grid = *keys.fx_grids.front().unwrap();
+    let grid = *keys.fx_zones.front().unwrap();
     let (m, mut ops) = sat_modules::fx::insert(&d.doc, grid, sat_modules::fx::PLUGIN);
     ops.push(Op::SetModulePlugin { module: m, plugin: Some("builtin:crash-test".into()) });
     // gain 0 dB (of -60..12), mode run, no leak

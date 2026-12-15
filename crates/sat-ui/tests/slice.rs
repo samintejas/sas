@@ -62,13 +62,13 @@ fn a_warped_clip_slices_into_notes_on_its_beats() {
     h.apply("slice", ops).unwrap();
     let d = h.doc();
     // a sampler with the sound and a slice per hit heard in the clip
-    let ins = d.tracks[&track].instrument_grid.unwrap();
+    let ins = d.tracks[&track].instrument_zone.unwrap();
     let smp = d.modules_on(ins).find(|m| m.kind == sat_modules::instrument::SAMPLER).unwrap();
     assert_eq!(smp.audio, Some(a));
     assert_eq!(smp.slices.len(), 4, "{:?}", smp.slices);
     // and notes on the beats, C1 up, placed where the audio clip is
     let c = d.clips.values().find(|c| c.track == track).unwrap();
-    let roll = d.modules_on(d.tracks[&track].source_grid.unwrap()).next().unwrap().id;
+    let roll = d.modules_on(d.tracks[&track].source_zone.unwrap()).next().unwrap().id;
     let notes = sat_modules::base_notes(d, roll, c.id);
     let starts: Vec<(i64, u8)> = notes.iter().map(|n| (n.start.0, n.pitch)).collect();
     assert_eq!(starts, vec![(0, 36), (960, 37), (1920, 38), (2880, 39)]);

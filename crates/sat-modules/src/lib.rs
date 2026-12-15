@@ -113,11 +113,11 @@ pub fn spec(kind: &str, key: &str) -> Option<&'static ParamSpec> {
 }
 
 /// The modules that can be added to a grid of `kind`: kind and label.
-pub fn catalogue(kind: GridKind) -> &'static [(&'static str, &'static str)] {
+pub fn catalogue(kind: ZoneKind) -> &'static [(&'static str, &'static str)] {
     match kind {
-        GridKind::Source => &SOURCES,
-        GridKind::Instrument => &instrument::MODULES,
-        GridKind::Fx => &fx::MODULES,
+        ZoneKind::Source => &SOURCES,
+        ZoneKind::Instrument => &instrument::MODULES,
+        ZoneKind::Fx => &fx::MODULES,
     }
 }
 
@@ -140,7 +140,7 @@ pub const SOURCES: [(&str, &str); 12] = [
 
 /// The recorder on a track's source grid, if it has one.
 pub fn recorder(doc: &Document, track: TrackId) -> Option<&Module> {
-    let g = doc.tracks.get(&track)?.source_grid?;
+    let g = doc.tracks.get(&track)?.source_zone?;
     doc.modules_on(g).find(|m| m.kind == RECORDER)
 }
 
@@ -156,7 +156,7 @@ pub fn label_of(kind: &str) -> &str {
 
 /// An op that adds a source module of `kind` to `grid` at `pos`, named after
 /// its kind and numbered when the grid already has one ("euclid 2").
-pub fn add_module(doc: &Document, grid: GridId, kind: &str, pos: (f32, f32)) -> (ModuleId, Op) {
+pub fn add_module(doc: &Document, grid: ZoneId, kind: &str, pos: (f32, f32)) -> (ModuleId, Op) {
     let label = label_of(kind);
     let taken: Vec<&str> = doc.modules_on(grid).map(|m| m.name.as_str()).collect();
     let name = if !taken.contains(&label) {
@@ -191,10 +191,10 @@ pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableI
     let (a, b) = (doc.modules.get(&from.module)?, doc.modules.get(&to.module)?);
     let out = ports(&a.kind).iter().find(|p| p.key == from.port && !p.input)?;
     let inp = ports(&b.kind).iter().find(|p| p.key == to.port && p.input)?;
-    if a.grid != b.grid || a.id == b.id || out.kind != inp.kind {
+    if a.zone != b.zone || a.id == b.id || out.kind != inp.kind {
         return None;
     }
-    let cables: Vec<&Cable> = doc.cables_on(a.grid).filter(|k| Some(k.id) != moving).collect();
+    let cables: Vec<&Cable> = doc.cables_on(a.zone).filter(|k| Some(k.id) != moving).collect();
     // a loop if `from` is downstream of `to`
     let mut seen = vec![to.module];
     let mut i = 0;
@@ -313,7 +313,7 @@ pub fn editing_sources(doc: &Document, clip: ClipId) -> Vec<(ModuleId, bool)> {
     if let Some(k) = doc.inlet_cable(clip) {
         walk(doc, k.from.module, 0, &mut out);
     }
-    let grid = doc.clips.get(&clip).and_then(|c| doc.tracks.get(&c.track)).and_then(|t| t.source_grid);
+    let grid = doc.clips.get(&clip).and_then(|c| doc.tracks.get(&c.track)).and_then(|t| t.source_zone);
     if let Some(g) = grid {
         let mut rest: Vec<&Module> =
             doc.modules_on(g).filter(|m| edits_notes(&m.kind) && !out.iter().any(|(id, _)| *id == m.id)).collect();
@@ -337,7 +337,7 @@ fn upstream(doc: &Document, module: ModuleId, port: &str) -> Option<ModuleId> {
 pub fn shapes_notes(doc: &Document, target: &ParamTarget) -> bool {
     match target {
         ParamTarget::Module { module, .. } => doc.modules.get(module).is_some_and(|m| makes_notes(&m.kind)),
-        ParamTarget::Macro { grid, index } => macros::drives_notes(doc, *grid, *index),
+        ParamTarget::Macro { zone: grid, index } => macros::drives_notes(doc, *grid, *index),
         _ => false,
     }
 }
@@ -593,7 +593,7 @@ mod tests {
         let mut doc = Document::new(1);
         let (t, op) = Op::add_track("t", None, 0);
         apply(&mut doc, op).unwrap();
-        let grid = doc.tracks[&t].instrument_grid.unwrap();
+        let grid = doc.tracks[&t].instrument_zone.unwrap();
         let (ops, ids) = ins::default_patch_ops(grid, &[]);
         for op in ops {
             apply(&mut doc, op).unwrap();
@@ -705,7 +705,7 @@ mod tests {
     #[test]
     fn modules_are_numbered_and_wiring_replaces_the_feed() {
         let (mut h, m, c) = setup(PIANO_ROLL);
-        let grid = h.doc().modules[&m].grid;
+        let grid = h.doc().modules[&m].zone;
         let (e, op) = add_module(h.doc(), grid, EUCLID, (200.0, 0.0));
         h.apply("add", [op]).unwrap();
         let (e2, op) = add_module(h.doc(), grid, EUCLID, (400.0, 0.0));
@@ -723,7 +723,7 @@ mod tests {
     #[test]
     fn every_source_of_a_clip_is_editable() {
         let (mut h, roll, c) = setup(PIANO_ROLL);
-        let grid = h.doc().modules[&roll].grid;
+        let grid = h.doc().modules[&roll].zone;
         let (eu, op) = add_module(h.doc(), grid, EUCLID, (200.0, 0.0));
         h.apply("add", [op]).unwrap();
         let (tu, op) = add_module(h.doc(), grid, TURING, (400.0, 0.0));
@@ -744,7 +744,7 @@ mod tests {
     #[test]
     fn note_processors_chain_between_a_source_and_its_clip() {
         let (mut h, roll, c) = setup(PIANO_ROLL);
-        let grid = h.doc().modules[&roll].grid;
+        let grid = h.doc().modules[&roll].zone;
         let note = step_note(Ticks::ZERO, Ticks::quarters(1), 60, 0.8);
         h.apply("note", toggle_step(h.doc(), roll, c, note)).unwrap();
         let (tr, op) = add_module(h.doc(), grid, notefx::TRANSPOSE, (0.0, 200.0));

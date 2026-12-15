@@ -265,7 +265,7 @@ mod tests {
         }
         Module {
             id: ModuleId::new(),
-            grid: sat_doc::GridId::new(),
+            zone: sat_doc::ZoneId::new(),
             kind: kind.into(),
             name: kind.into(),
             params,

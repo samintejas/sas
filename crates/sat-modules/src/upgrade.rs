@@ -46,7 +46,7 @@ pub fn upgrade(doc: &mut Document) -> usize {
 
 fn drum_seq(doc: &mut Document, id: ModuleId) {
     let m = doc.modules[&id].clone();
-    let track = doc.tracks.values().find(|t| t.source_grid == Some(m.grid)).map(|t| t.id);
+    let track = doc.tracks.values().find(|t| t.source_zone == Some(m.zone)).map(|t| t.id);
     let pads: Vec<(u8, String)> = match track.and_then(|t| crate::rack::of_track(doc, t)) {
         Some(r) => crate::rack::pads(doc, r).iter().map(|p| (p.note, p.name().to_string())).collect(),
         None => crate::drum::NOTES.iter().map(|n| (*n, euclid::note_name(*n))).collect(),

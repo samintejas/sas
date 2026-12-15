@@ -44,9 +44,9 @@ pub fn full_name(doc: &Document, target: &ParamTarget) -> String {
     let track = match target {
         ParamTarget::Gain(t) | ParamTarget::Pan(t) => Some(*t),
         ParamTarget::SendLevel { track, .. } => Some(*track),
-        ParamTarget::Macro { grid, .. } => doc.grids.get(grid).map(|g| g.track),
+        ParamTarget::Macro { zone: grid, .. } => doc.zones.get(grid).map(|g| g.track),
         ParamTarget::Module { module, .. } => {
-            doc.modules.get(module).and_then(|m| doc.grids.get(&m.grid)).map(|g| g.track)
+            doc.modules.get(module).and_then(|m| doc.zones.get(&m.zone)).map(|g| g.track)
         }
         _ => None,
     };

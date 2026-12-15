@@ -4,14 +4,14 @@
 use std::collections::HashMap;
 
 use sat_doc::{
-    CableId, ClipId, Document, Endpoint, GridId, LaneId, ModuleId, NewGrids, Op, ParamTarget, PlacementId, PortRef,
-    TrackFlag, TrackId, TrackKind,
+    CableId, ClipId, Document, Endpoint, LaneId, ModuleId, NewZones, Op, ParamTarget, PlacementId, PortRef, TrackFlag,
+    TrackId, TrackKind, ZoneId,
 };
 
 /// Old ids to the copy's ids.
 #[derive(Default)]
 struct Ids {
-    grids: HashMap<GridId, GridId>,
+    grids: HashMap<ZoneId, ZoneId>,
     modules: HashMap<ModuleId, ModuleId>,
     clips: HashMap<ClipId, ClipId>,
     track: Option<(TrackId, TrackId)>,
@@ -24,7 +24,9 @@ impl Ids {
             ParamTarget::Module { module, param } => {
                 ParamTarget::Module { module: *self.modules.get(module)?, param: param.clone() }
             }
-            ParamTarget::Macro { grid, index } => ParamTarget::Macro { grid: *self.grids.get(grid)?, index: *index },
+            ParamTarget::Macro { zone: grid, index } => {
+                ParamTarget::Macro { zone: *self.grids.get(grid)?, index: *index }
+            }
             ParamTarget::Gain(x) if *x == from => ParamTarget::Gain(to),
             ParamTarget::Pan(x) if *x == from => ParamTarget::Pan(to),
             ParamTarget::SendLevel { track, target } if *track == from => {
@@ -58,16 +60,16 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
     let (parent, index) = position(doc, t)?;
     let id = TrackId::new();
     let mut ids = Ids { track: Some((t, id)), ..Default::default() };
-    let fresh = |g: Option<GridId>, ids: &mut Ids| {
+    let fresh = |g: Option<ZoneId>, ids: &mut Ids| {
         g.map(|g| {
-            let n = GridId::new();
+            let n = ZoneId::new();
             ids.grids.insert(g, n);
             n
         })
     };
-    let source = fresh(tr.source_grid, &mut ids);
-    let instrument = fresh(tr.instrument_grid, &mut ids);
-    let fx = fresh(tr.fx_grids.front().copied(), &mut ids)?;
+    let source = fresh(tr.source_zone, &mut ids);
+    let instrument = fresh(tr.instrument_zone, &mut ids);
+    let fx = fresh(tr.fx_zones.front().copied(), &mut ids)?;
     let mut ops = vec![Op::AddTrack {
         id,
         kind: tr.kind,
@@ -75,15 +77,15 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
         color: tr.color,
         parent,
         index: index + 1,
-        grids: NewGrids { source, instrument, fx },
+        grids: NewZones { source, instrument, fx },
     }];
-    for (i, g) in tr.fx_grids.iter().enumerate().skip(1) {
-        let n = GridId::new();
+    for (i, g) in tr.fx_zones.iter().enumerate().skip(1) {
+        let n = ZoneId::new();
         ids.grids.insert(*g, n);
-        ops.push(Op::AddFxGrid { id: n, track: id, index: i });
+        ops.push(Op::AddFxZone { id: n, track: id, index: i });
     }
     // modules, then their sounds, slices and plugins
-    let grids: Vec<GridId> = ids.grids.keys().copied().collect();
+    let grids: Vec<ZoneId> = ids.grids.keys().copied().collect();
     for g in &grids {
         for m in doc.modules_on(*g) {
             let n = ModuleId::new();
@@ -135,7 +137,7 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
             };
             ops.push(Op::Connect { id: CableId::new(), from: ids.port(&k.from)?, to });
         }
-        let grid = &doc.grids[g];
+        let grid = &doc.zones[g];
         for (i, slot) in grid.slots.iter() {
             let mut slot = slot.clone();
             for b in slot.binds.iter_mut() {
@@ -145,7 +147,7 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
         }
         for (i, v) in grid.macros.iter().enumerate() {
             if *v != 0.0 {
-                ops.push(Op::SetValue { target: ParamTarget::Macro { grid: ids.grids[g], index: i as u8 }, value: *v });
+                ops.push(Op::SetValue { target: ParamTarget::Macro { zone: ids.grids[g], index: i as u8 }, value: *v });
             }
         }
     }
@@ -258,10 +260,10 @@ mod tests {
         let d = h.doc();
         let (a, b) = (&d.tracks[&t], &d.tracks[&id]);
         assert_eq!(position(d, id).unwrap().1, position(d, t).unwrap().1 + 1);
-        let count = |g: Option<GridId>| g.map_or(0, |g| d.modules_on(g).count());
-        assert_eq!(count(a.instrument_grid), count(b.instrument_grid));
-        assert_eq!(count(a.source_grid), count(b.source_grid));
-        assert_eq!(d.cables_on(a.instrument_grid.unwrap()).count(), d.cables_on(b.instrument_grid.unwrap()).count());
+        let count = |g: Option<ZoneId>| g.map_or(0, |g| d.modules_on(g).count());
+        assert_eq!(count(a.instrument_zone), count(b.instrument_zone));
+        assert_eq!(count(a.source_zone), count(b.source_zone));
+        assert_eq!(d.cables_on(a.instrument_zone.unwrap()).count(), d.cables_on(b.instrument_zone.unwrap()).count());
         let placed = |track: TrackId| {
             let mut v: Vec<_> = d
                 .placements

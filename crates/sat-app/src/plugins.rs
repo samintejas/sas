@@ -250,7 +250,7 @@ mod tests {
     fn doc_with_plugin() -> (Document, ModuleId) {
         let mut doc = sat_ui::fixture::fixture().doc;
         let keys = doc.tracks.values().find(|t| t.name == "keys").unwrap();
-        let grid = *keys.fx_grids.front().unwrap();
+        let grid = *keys.fx_zones.front().unwrap();
         let (m, mut ops) = sat_modules::fx::insert(&doc, grid, sat_modules::fx::PLUGIN);
         ops.push(Op::SetModulePlugin { module: m, plugin: Some("builtin:crash-test".into()) });
         for op in ops {

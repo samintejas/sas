@@ -24,7 +24,7 @@ pub const CELL_W8: f64 = 62.0;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Section {
     /// The grid.
-    pub grid: GridId,
+    pub grid: ZoneId,
     /// The section's card.
     pub rect: Rect,
     /// The "open" button (shows the grid).
@@ -53,9 +53,9 @@ impl Section {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MacroHit {
     /// A macro's knob.
-    Knob(GridId, u8),
+    Knob(ZoneId, u8),
     /// A section's open button.
-    Open(GridId),
+    Open(ZoneId),
     /// The learn button.
     Learn,
     /// The track's fader.
@@ -75,11 +75,11 @@ impl Fold {
     /// The track card.
     pub const TRACK: u8 = 1;
     /// A grid kind's section.
-    pub fn grid(kind: GridKind) -> u8 {
+    pub fn grid(kind: ZoneKind) -> u8 {
         match kind {
-            GridKind::Source => 2,
-            GridKind::Instrument => 4,
-            GridKind::Fx => 8,
+            ZoneKind::Source => 2,
+            ZoneKind::Instrument => 4,
+            ZoneKind::Fx => 8,
         }
     }
 }
@@ -150,13 +150,13 @@ impl MacroLayout {
 
 /// The grids whose macros the page shows: the fx grid on screen if there is
 /// one, else the track's source and instrument grids, else its fx grid.
-pub fn grids_for(doc: &Document, track: Option<TrackId>, on_screen: Option<GridId>) -> Vec<GridId> {
-    if let Some(g) = on_screen.filter(|g| doc.grids.get(g).is_some_and(|g| g.kind == GridKind::Fx)) {
+pub fn grids_for(doc: &Document, track: Option<TrackId>, on_screen: Option<ZoneId>) -> Vec<ZoneId> {
+    if let Some(g) = on_screen.filter(|g| doc.zones.get(g).is_some_and(|g| g.kind == ZoneKind::Fx)) {
         return vec![g];
     }
     let Some(t) = track.and_then(|t| doc.tracks.get(&t)) else { return Vec::new() };
-    let v: Vec<GridId> = t.source_grid.into_iter().chain(t.instrument_grid).collect();
-    if v.is_empty() { t.fx_grids.front().copied().into_iter().collect() } else { v }
+    let v: Vec<ZoneId> = t.source_zone.into_iter().chain(t.instrument_zone).collect();
+    if v.is_empty() { t.fx_zones.front().copied().into_iter().collect() } else { v }
 }
 
 /// Lays out the inspector in the sidebar `r`, scrolled down by `scroll`.
@@ -164,7 +164,7 @@ pub fn grids_for(doc: &Document, track: Option<TrackId>, on_screen: Option<GridI
 pub fn layout(
     doc: &Document,
     track: Option<TrackId>,
-    on_screen: Option<GridId>,
+    on_screen: Option<ZoneId>,
     r: Rect,
     scroll: f64,
     folds: u8,
@@ -179,8 +179,8 @@ pub fn layout(
     let cols = if (inner.width() - 20.0) / 8.0 >= CELL_W8 { 8 } else { 4 };
     let rows = MACROS / cols;
     let full_h = 44.0 + rows as f64 * CELL_H + 6.0;
-    let fold_of = |g: &GridId| doc.grids.get(g).map_or(0, |g| Fold::grid(g.kind));
-    let sec_h = |g: &GridId| if folds & fold_of(g) != 0 { FOLDED_H } else { full_h };
+    let fold_of = |g: &ZoneId| doc.zones.get(g).map_or(0, |g| Fold::grid(g.kind));
+    let sec_h = |g: &ZoneId| if folds & fold_of(g) != 0 { FOLDED_H } else { full_h };
     let track_h = if folds & Fold::TRACK != 0 { FOLDED_H } else { TRACK_H };
     let content = 10.0 + track_h + grids.iter().map(|g| gap + sec_h(g)).sum::<f64>() + 10.0;
     let max_scroll = (content - body.height()).max(0.0);
@@ -230,11 +230,11 @@ pub fn layout(
 }
 
 /// The colour of a grid kind's macros.
-pub fn kind_color(kind: GridKind) -> Rgba {
+pub fn kind_color(kind: ZoneKind) -> Rgba {
     match kind {
-        GridKind::Source => Rgba::hex(0xf0b14a),
-        GridKind::Instrument => Rgba::hex(0x3b8bd2),
-        GridKind::Fx => Rgba::hex(0x8a78f0),
+        ZoneKind::Source => Rgba::hex(0xf0b14a),
+        ZoneKind::Instrument => Rgba::hex(0x3b8bd2),
+        ZoneKind::Fx => Rgba::hex(0x8a78f0),
     }
 }
 
@@ -245,7 +245,7 @@ pub fn draw(
     th: &Theme,
     doc: &Document,
     track: Option<TrackId>,
-    on_screen: Option<GridId>,
+    on_screen: Option<ZoneId>,
     learn: bool,
     scroll: f64,
     folds: u8,
@@ -300,20 +300,20 @@ fn disclosure(p: &mut Painter<'_>, at: Point, folded: bool, col: Rgba) {
 fn draw_body(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &MacroLayout, learn: bool) {
     let c = &th.c;
     for s in &l.sections {
-        let g = &doc.grids[&s.grid];
+        let g = &doc.zones[&s.grid];
         let col = kind_color(g.kind);
         p.rect(s.rect, c.bg_base);
         p.rect_stroke_px(s.rect, c.border_subtle);
         let hy = s.rect.y0 + 22.0;
         disclosure(p, Point::new(s.rect.x0 + 16.0, hy), s.folded, col);
         let title = match g.kind {
-            GridKind::Source => "source",
-            GridKind::Instrument => "instrument",
-            GridKind::Fx => "fx",
+            ZoneKind::Source => "source",
+            ZoneKind::Instrument => "instrument",
+            ZoneKind::Fx => "fx",
         };
         let w = p.text(s.rect.x0 + 28.0, hy, title, &TextStyle::mono(12.0, c.text_max).medium(), Align::Left);
         let what = match g.kind {
-            GridKind::Instrument => sat_modules::instrument::label(doc, s.grid).unwrap_or_else(|| "empty".into()),
+            ZoneKind::Instrument => sat_modules::instrument::label(doc, s.grid).unwrap_or_else(|| "empty".into()),
             _ => doc.tracks.get(&g.track).map(|t| t.name.clone()).unwrap_or_default(),
         };
         let count = format!("{}/16", g.slots.len());

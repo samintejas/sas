@@ -4,7 +4,7 @@
 //! click selects an item, a double-click (or its +) adds it to the selected
 //! track, into the grid where it belongs, and opens that grid.
 
-use sat_doc::{GridKind, TrackKind};
+use sat_doc::{TrackKind, ZoneKind};
 use sat_theme::Theme;
 use vello::kurbo::{Point, Rect, Vec2};
 
@@ -54,19 +54,19 @@ impl Category {
     pub fn goes_to(self) -> &'static str {
         match self {
             Category::Tracks => "the project",
-            Category::Sources | Category::NoteFx => "source grid",
+            Category::Sources | Category::NoteFx => "source zone",
             Category::Instruments => "instrument",
             Category::Effects => "fx chain",
         }
     }
 
     /// The grid its items go into (none for tracks).
-    pub fn grid(self) -> Option<GridKind> {
+    pub fn grid(self) -> Option<ZoneKind> {
         match self {
             Category::Tracks => None,
-            Category::Sources | Category::NoteFx => Some(GridKind::Source),
-            Category::Instruments => Some(GridKind::Instrument),
-            Category::Effects => Some(GridKind::Fx),
+            Category::Sources | Category::NoteFx => Some(ZoneKind::Source),
+            Category::Instruments => Some(ZoneKind::Instrument),
+            Category::Effects => Some(ZoneKind::Fx),
         }
     }
 

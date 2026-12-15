@@ -420,7 +420,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if arrange_words.contains("autoclip") {
             let lane = demo.doc.lanes.values().find(|l| matches!(l.target, sat_doc::ParamTarget::Module { .. }));
             if let Some(sat_doc::ParamTarget::Module { module, .. }) = lane.map(|l| l.target.clone()) {
-                let track = demo.doc.grids[&demo.doc.modules[&module].grid].track;
+                let track = demo.doc.zones[&demo.doc.modules[&module].zone].track;
                 if let Some((id, ops)) = ae::automation_clip_ops(&demo.doc, track, bars(0), bars(8), None) {
                     let mut h = sat_doc::History::new(demo.doc.clone(), 4);
                     h.apply("auto", ops).unwrap();
@@ -465,10 +465,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let dock_scroll = std::env::var("SAT_GRID_SCROLL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
     let view = match args.next().as_deref() {
-        Some("grid") => MainView::Grid(demo.doc.tracks[&demo.doc.clips[&demo.selected].track].source_grid.unwrap()),
-        Some("fx") => MainView::Grid(demo.doc.tracks[&demo.doc.clips[&demo.selected].track].fx_grids[0]),
+        Some("grid") => MainView::Grid(demo.doc.tracks[&demo.doc.clips[&demo.selected].track].source_zone.unwrap()),
+        Some("fx") => MainView::Grid(demo.doc.tracks[&demo.doc.clips[&demo.selected].track].fx_zones[0]),
         Some("instrument") => {
-            MainView::Grid(demo.doc.tracks[&demo.doc.clips[&demo.selected].track].instrument_grid.unwrap())
+            MainView::Grid(demo.doc.tracks[&demo.doc.clips[&demo.selected].track].instrument_zone.unwrap())
         }
         _ => MainView::Arrange,
     };

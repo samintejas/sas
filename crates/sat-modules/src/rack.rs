@@ -177,7 +177,7 @@ pub fn default_pads() -> impl Iterator<Item = (String, f32)> {
 /// General MIDI sound (what it plays).
 pub fn pads(doc: &Document, m: &Module) -> Vec<Pad> {
     if !mapped(m) {
-        let mut notes: Vec<u8> = KIT.iter().map(|(n, _)| *n).chain(played(doc, m.grid)).collect();
+        let mut notes: Vec<u8> = KIT.iter().map(|(n, _)| *n).chain(played(doc, m.zone)).collect();
         notes.sort_unstable();
         notes.dedup();
         return notes.into_iter().map(|n| Pad::new(n, Kind::of(n).index())).collect();
@@ -201,8 +201,8 @@ pub fn pads(doc: &Document, m: &Module) -> Vec<Pad> {
 }
 
 /// The pitches the clips of the track playing instrument grid `grid` use.
-fn played(doc: &Document, grid: GridId) -> Vec<u8> {
-    let Some(t) = doc.tracks.values().find(|t| t.instrument_grid == Some(grid)) else { return Vec::new() };
+fn played(doc: &Document, grid: ZoneId) -> Vec<u8> {
+    let Some(t) = doc.tracks.values().find(|t| t.instrument_zone == Some(grid)) else { return Vec::new() };
     doc.clips_on(t.id)
         .filter_map(|c| crate::editing_source(doc, c.id).map(|s| (s, c.id)))
         .flat_map(|(s, c)| crate::effective_notes(doc, s, c))
@@ -225,7 +225,7 @@ pub fn engine_map(doc: &Document, m: &Module) -> Vec<DspPad> {
 
 /// The rack on the instrument grid of `track`, if any.
 pub fn of_track(doc: &Document, track: TrackId) -> Option<&Module> {
-    let g = doc.tracks.get(&track)?.instrument_grid?;
+    let g = doc.tracks.get(&track)?.instrument_zone?;
     doc.modules_on(g).find(|m| is_rack(m))
 }
 

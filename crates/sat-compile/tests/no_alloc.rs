@@ -79,8 +79,8 @@ fn sixty_four_tracks_do_not_allocate() {
 fn instrument_patches_drums_and_samplers_do_not_allocate() {
     use sat_modules::instrument as ins;
     let mut s = song();
-    let grid = s.h.doc().tracks[&s.bass].instrument_grid.unwrap();
-    let dgrid = s.h.doc().tracks[&s.drums].instrument_grid.unwrap();
+    let grid = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    let dgrid = s.h.doc().tracks[&s.drums].instrument_zone.unwrap();
     let (mut ops, ids) = ins::default_patch_ops(grid, &[]);
     ops.push(Op::AddModule {
         id: ModuleId::new(),
@@ -92,7 +92,7 @@ fn instrument_patches_drums_and_samplers_do_not_allocate() {
     });
     s.h.apply("patch", ops).unwrap();
     // a looping sampler on the lead
-    let lgrid = s.h.doc().tracks[&s.lead].instrument_grid.unwrap();
+    let lgrid = s.h.doc().tracks[&s.lead].instrument_zone.unwrap();
     let (smp, op) = sat_modules::add_module(s.h.doc(), lgrid, ins::SAMPLER, (0.0, 0.0));
     let audio = AudioId::new();
     let file = AudioFile { id: audio, name: "s".into(), file: "s.wav".into(), rate: 44_100, channels: 1, frames: 4410 };
@@ -134,7 +134,7 @@ fn instrument_patches_drums_and_samplers_do_not_allocate() {
     // the lead monitors its input
     s.h.apply("monitor", [Op::SetMonitor { id: s.lead, monitor: Monitor::In }]).unwrap();
     // and a full fx chain on the bass
-    let fx_grid = s.h.doc().tracks[&s.bass].fx_grids[0];
+    let fx_grid = s.h.doc().tracks[&s.bass].fx_zones[0];
     use sat_modules::fx;
     for k in [fx::EQ, fx::COMP, fx::DRIVE, fx::FX_FILTER, fx::DELAY, fx::REVERB, fx::LIMITER] {
         let (_, ops) = fx::insert(s.h.doc(), fx_grid, k);

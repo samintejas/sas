@@ -167,7 +167,7 @@ fn strip_meters_follow_the_signal() {
 fn euclid_sources_play_their_steps_and_hand_edits() {
     let mut s = song();
     let d = s.h.doc();
-    let grid = d.tracks[&s.bass].source_grid.unwrap();
+    let grid = d.tracks[&s.bass].source_zone.unwrap();
     let old = d.inlet_cable(s.bass_clip).unwrap().id;
     let before = render(d, 24_000);
     let eu = ModuleId::new();
@@ -215,8 +215,8 @@ fn instrument_grids_play_patches_and_drums() {
     let mut s = song();
     let d = s.h.doc();
     let before = render(d, 24_000);
-    let grid = d.tracks[&s.bass].instrument_grid.unwrap();
-    let dgrid = d.tracks[&s.drums].instrument_grid.unwrap();
+    let grid = d.tracks[&s.bass].instrument_zone.unwrap();
+    let dgrid = d.tracks[&s.drums].instrument_zone.unwrap();
     let (mut ops, ids) = ins::default_patch_ops(grid, &[(ins::FILTER, "cutoff", 900.0)]);
     let drum = ModuleId::new();
     ops.push(Op::AddModule {
@@ -255,17 +255,17 @@ fn fx_grids_process_tracks_and_returns() {
     let mut s = song();
     let before = render(s.h.doc(), 48_000);
     // a grid with only a module and no in/out passes audio through
-    let lead_fx = s.h.doc().tracks[&s.lead].fx_grids[0];
+    let lead_fx = s.h.doc().tracks[&s.lead].fx_zones[0];
     let (_, op) = sat_modules::add_module(s.h.doc(), lead_fx, fx::DRIVE, (0.0, 0.0));
     s.h.apply("lonely drive", [op]).unwrap();
     assert!(sat_compile::build_fx(s.h.doc(), lead_fx).is_none());
     assert_eq!(render(s.h.doc(), 48_000), before, "no in and out: passes through");
     // a reverb on the return, a limiter on the master
-    let ret_fx = s.h.doc().tracks[&s.ret].fx_grids[0];
+    let ret_fx = s.h.doc().tracks[&s.ret].fx_zones[0];
     let (verb, mut ops) = fx::insert(s.h.doc(), ret_fx, fx::REVERB);
     ops.push(Op::SetValue { target: ParamTarget::Module { module: verb, param: "mix".into() }, value: 1.0 });
     s.h.apply("reverb", ops).unwrap();
-    let master_fx = s.h.doc().tracks[&s.h.doc().master].fx_grids[0];
+    let master_fx = s.h.doc().tracks[&s.h.doc().master].fx_zones[0];
     let (lim, ops) = fx::insert(s.h.doc(), master_fx, fx::LIMITER);
     s.h.apply("limiter", ops).unwrap();
     let ceiling = ParamTarget::Module { module: lim, param: "ceiling".into() };
@@ -295,14 +295,14 @@ fn fx_grids_process_tracks_and_returns() {
 fn macros_drive_their_parameters() {
     use sat_modules::{instrument as ins, macros};
     let mut s = song();
-    let grid = s.h.doc().tracks[&s.bass].instrument_grid.unwrap();
+    let grid = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
     let (ops, ids) = ins::default_patch_ops(grid, &[]);
     s.h.apply("patch", ops).unwrap();
     let filter = ids[2];
     let (index, ops) = macros::learn(s.h.doc(), filter, "cutoff").unwrap();
     s.h.apply("learn", ops).unwrap();
     let before = render(s.h.doc(), 24_000);
-    let target = ParamTarget::Macro { grid, index };
+    let target = ParamTarget::Macro { zone: grid, index };
     // a macro is a live value: one command per parameter it drives
     let c = sat_compile::compile(s.h.doc(), SR, BLOCK).unwrap();
     let cmds = c.param_commands(&target, 0.1);
@@ -320,13 +320,13 @@ fn macros_drive_their_parameters() {
     s.h.apply("own", [Op::SetValue { target: own, value: 15_000.0 }]).unwrap();
     assert_eq!(render(s.h.doc(), 24_000), after, "the macro decides");
     // a macro on a generator reshapes the notes
-    let src = s.h.doc().tracks[&s.bass].source_grid.unwrap();
+    let src = s.h.doc().tracks[&s.bass].source_zone.unwrap();
     let (eu, op) = sat_modules::add_module(s.h.doc(), src, sat_modules::EUCLID, (0.0, 0.0));
     s.h.apply("eu", [op]).unwrap();
     s.h.apply("wire", sat_modules::wire(s.h.doc(), eu, s.bass_clip)).unwrap();
     let (j, ops) = macros::learn(s.h.doc(), eu, "hits").unwrap();
     s.h.apply("learn hits", ops).unwrap();
-    let hits = ParamTarget::Macro { grid: src, index: j };
+    let hits = ParamTarget::Macro { zone: src, index: j };
     assert!(sat_modules::shapes_notes(s.h.doc(), &hits));
     let n = |s: &Song| sat_modules::effective_notes(s.h.doc(), eu, s.bass_clip).len();
     let few = n(&s);
@@ -339,7 +339,7 @@ fn samplers_play_pool_sounds_and_go_silent_without_one() {
     use sat_modules::instrument as ins;
     use std::sync::Arc;
     let mut s = song();
-    let grid = s.h.doc().tracks[&s.bass].instrument_grid.unwrap();
+    let grid = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
     let (smp, op) = sat_modules::add_module(s.h.doc(), grid, ins::SAMPLER, (0.0, 0.0));
     let audio = AudioId::new();
     let file =
@@ -721,7 +721,7 @@ fn an_automation_clip_drives_a_module_parameter_from_its_lane() {
     let (module, param) = d
         .modules
         .values()
-        .filter(|m| d.grids.get(&m.grid).is_some_and(|g| g.track == s.lead))
+        .filter(|m| d.zones.get(&m.zone).is_some_and(|g| g.track == s.lead))
         .find_map(|m| m.params.keys().next().map(|k| (m.id, k.clone())))
         .expect("the lead has a module with a parameter");
     let target = ParamTarget::Module { module, param };

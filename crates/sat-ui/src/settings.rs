@@ -381,7 +381,7 @@ pub const KEYS: [(&str, &str); 27] = [
     ("ctrl m", "midi map mode"),
     ("l", "loop on / off"),
     ("ctrl k", "command palette"),
-    ("ctrl 1 … 5", "arrange, grids"),
+    ("ctrl 1 … 5", "arrange, patch zones"),
     ("[  ]", "previous / next track"),
     ("tab", "clip editor / mixer"),
     ("ctrl j", "show / hide the panel"),

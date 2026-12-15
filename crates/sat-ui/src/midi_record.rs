@@ -127,14 +127,14 @@ fn roll_of(doc: &Document, clip: ClipId) -> Option<ModuleId> {
 /// The piano roll on a track's source grid that new recorded clips are
 /// wired to, if it has one.
 pub fn track_roll(doc: &Document, track: TrackId) -> Option<ModuleId> {
-    let g = doc.tracks.get(&track)?.source_grid?;
+    let g = doc.tracks.get(&track)?.source_zone?;
     doc.modules_on(g).find(|m| m.kind == sat_modules::PIANO_ROLL).map(|m| m.id)
 }
 
 /// Whether `track` records notes rather than audio: a track with an
 /// instrument and no audio recorder.
 pub fn records_notes(doc: &Document, track: TrackId) -> bool {
-    doc.tracks.get(&track).is_some_and(|t| t.kind == TrackKind::Track && t.instrument_grid.is_some())
+    doc.tracks.get(&track).is_some_and(|t| t.kind == TrackKind::Track && t.instrument_zone.is_some())
         && sat_modules::recorder(doc, track).is_none()
 }
 
@@ -160,7 +160,7 @@ pub fn record_ops(doc: &Document, track: TrackId, take: &Take) -> (Option<ClipId
     }
     let mut ops = Vec::new();
     // the piano roll new clips are wired to, added to the source grid if missing
-    let roll = match (track_roll(doc, track), tr.source_grid) {
+    let roll = match (track_roll(doc, track), tr.source_zone) {
         (Some(m), _) => m,
         (None, Some(g)) => {
             let y = doc.modules_on(g).map(|m| m.pos.1 + 160.0).fold(40.0f32, f32::max);
@@ -286,7 +286,7 @@ fn roll_for(doc: &Document, track: TrackId) -> Option<(ModuleId, Option<Op>)> {
     if let Some(m) = track_roll(doc, track) {
         return Some((m, None));
     }
-    let g = doc.tracks.get(&track)?.source_grid?;
+    let g = doc.tracks.get(&track)?.source_zone?;
     let y = doc.modules_on(g).map(|m| m.pos.1 + 160.0).fold(40.0f32, f32::max);
     let (id, op) = sat_modules::add_module(doc, g, sat_modules::PIANO_ROLL, (40.0, y));
     Some((id, Some(op)))

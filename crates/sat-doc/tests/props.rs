@@ -75,7 +75,7 @@ fn concretise(d: &Document, a: &Act) -> Option<Op> {
     let tracks: Vec<TrackId> = d.tracks.values().filter(|t| t.kind == TrackKind::Track).map(|t| t.id).collect();
     let groups: Vec<TrackId> = d.tracks.values().filter(|t| t.kind == TrackKind::Group).map(|t| t.id).collect();
     let returns: Vec<TrackId> = d.tracks.values().filter(|t| t.kind == TrackKind::Return).map(|t| t.id).collect();
-    let grids: Vec<GridId> = d.grids.keys().copied().collect();
+    let grids: Vec<ZoneId> = d.zones.keys().copied().collect();
     let modules: Vec<ModuleId> = d.modules.keys().copied().collect();
     let clips: Vec<ClipId> = d.clips.keys().copied().collect();
     let cables: Vec<CableId> = d.cables.keys().copied().collect();
@@ -89,7 +89,7 @@ fn concretise(d: &Document, a: &Act) -> Option<Op> {
         Act::AddModule(g) => Op::AddModule {
             id: ModuleId::new(),
             grid: if g % 2 == 0 {
-                let srcs: Vec<GridId> = d.grids.values().filter(|x| x.kind == GridKind::Source).map(|x| x.id).collect();
+                let srcs: Vec<ZoneId> = d.zones.values().filter(|x| x.kind == ZoneKind::Source).map(|x| x.id).collect();
                 pick(&srcs, *g / 2).or_else(|| pick(&grids, *g))?
             } else {
                 pick(&grids, *g)?
@@ -102,7 +102,7 @@ fn concretise(d: &Document, a: &Act) -> Option<Op> {
         Act::RemoveModule(i) => Op::RemoveModule { id: pick(&modules, *i)? },
         Act::Connect(a, b) => {
             let from = pick(&modules, *a)?;
-            let g = d.modules[&from].grid;
+            let g = d.modules[&from].zone;
             let peers: Vec<ModuleId> = d.modules_on(g).map(|m| m.id).collect();
             Op::Connect {
                 id: CableId::new(),
@@ -112,7 +112,7 @@ fn concretise(d: &Document, a: &Act) -> Option<Op> {
         }
         Act::ConnectInlet(a, b) => {
             let clip = pick(&clips, *b)?;
-            let src = d.tracks[&d.clips[&clip].track].source_grid?;
+            let src = d.tracks[&d.clips[&clip].track].source_zone?;
             let on: Vec<ModuleId> = d.modules_on(src).map(|m| m.id).collect();
             Op::Connect { id: CableId::new(), from: PortRef::new(pick(&on, *a)?, "notes"), to: Endpoint::Inlet(clip) }
         }
@@ -133,7 +133,7 @@ fn concretise(d: &Document, a: &Act) -> Option<Op> {
         Act::WritePattern(m, c, notes) => Op::WritePattern {
             clip: pick(&clips, *c)?,
             module: {
-                let src = d.tracks[&d.clips[&pick(&clips, *c)?].track].source_grid?;
+                let src = d.tracks[&d.clips[&pick(&clips, *c)?].track].source_zone?;
                 let on: Vec<ModuleId> = d.modules_on(src).map(|m| m.id).collect();
                 pick(&on, *m)?
             },
@@ -153,7 +153,7 @@ fn concretise(d: &Document, a: &Act) -> Option<Op> {
             Op::SetValue { target: ParamTarget::Gain(pick(&all_tracks, *t)?), value: *v as f32 / 4.0 }
         }
         Act::SetMacro(g, i, v) => {
-            Op::SetValue { target: ParamTarget::Macro { grid: pick(&grids, *g)?, index: *i }, value: *v as f32 / 255.0 }
+            Op::SetValue { target: ParamTarget::Macro { zone: pick(&grids, *g)?, index: *i }, value: *v as f32 / 255.0 }
         }
         Act::AddSend(t, r) => {
             Op::AddSend { track: pick(&all_tracks, *t)?, target: pick(&returns, *r)?, level_db: -6.0, pre_fader: false }
@@ -188,13 +188,13 @@ fn check_invariants(d: &Document) {
     assert_eq!(order.len(), d.tracks.len());
     for t in d.tracks.values() {
         assert!(d.children_of(t.parent).contains(&t.id) || t.kind == TrackKind::Master);
-        for g in t.source_grid.iter().chain(t.instrument_grid.iter()).chain(t.fx_grids.iter()) {
-            assert_eq!(d.grids[g].track, t.id);
+        for g in t.source_zone.iter().chain(t.instrument_zone.iter()).chain(t.fx_zones.iter()) {
+            assert_eq!(d.zones[g].track, t.id);
         }
     }
     // no dangling references
     for m in d.modules.values() {
-        assert!(d.grids.contains_key(&m.grid));
+        assert!(d.zones.contains_key(&m.zone));
     }
     for c in d.cables.values() {
         assert!(d.modules.contains_key(&c.from.module));

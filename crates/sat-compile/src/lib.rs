@@ -381,8 +381,8 @@ fn clip_lanes(
         let clips: Vec<&Clip> = doc.all_clips_on(track).collect();
         let owner = |t: &ParamTarget| {
             match t {
-                ParamTarget::Module { module, .. } => doc.modules.get(module).and_then(|m| doc.grids.get(&m.grid)),
-                ParamTarget::Macro { grid, .. } => doc.grids.get(grid),
+                ParamTarget::Module { module, .. } => doc.modules.get(module).and_then(|m| doc.zones.get(&m.zone)),
+                ParamTarget::Macro { zone: grid, .. } => doc.zones.get(grid),
                 _ => None,
             }
             .map(|g| g.track)
@@ -550,7 +550,7 @@ fn param_values(doc: &Document, m: &Module) -> [f32; MAX_PARAMS] {
 #[allow(clippy::type_complexity)]
 fn graph(
     doc: &Document,
-    grid: GridId,
+    grid: ZoneId,
     keep: impl Fn(&str) -> bool,
     max_mods: usize,
     max_regs: usize,
@@ -618,7 +618,7 @@ fn graph(
 
 /// Builds a voice patch from the patch modules on `grid`, in dependency
 /// order (modules caught in a cycle are left out), with each module's slot.
-pub fn build_patch(doc: &Document, grid: GridId) -> Option<(Patch, Vec<ModuleId>)> {
+pub fn build_patch(doc: &Document, grid: ZoneId) -> Option<(Patch, Vec<ModuleId>)> {
     if !doc.modules_on(grid).any(|m| m.kind == ins::VOICE_OUT) {
         return None;
     }
@@ -671,7 +671,7 @@ fn fx_kind(kind: &str) -> Option<FxKind> {
 /// Builds the fx chain of `grid`, in dependency order, with each module's
 /// slot. `None` (audio passes through) unless the grid has both an `in` and
 /// an `out`.
-pub fn build_fx(doc: &Document, grid: GridId) -> Option<(Vec<FxModule>, Vec<ModuleId>)> {
+pub fn build_fx(doc: &Document, grid: ZoneId) -> Option<(Vec<FxModule>, Vec<ModuleId>)> {
     use sat_modules::fx as f;
     let has = |k: &str| doc.modules_on(grid).any(|m| m.kind == k);
     if !has(f::FX_IN) || !has(f::FX_OUT) {
@@ -723,7 +723,7 @@ fn build_instrument(
     events: Vec<NoteEvent>,
     sounds: &Sounds,
 ) -> Option<(NodeKind, Vec<(ParamTarget, Param)>)> {
-    let g = track.instrument_grid?;
+    let g = track.instrument_zone?;
     if let Some((patch, slots)) = build_patch(doc, g) {
         let targets = module_targets(doc, &slots);
         return Some((NodeKind::Instrument(Box::new(Instrument::patch(events, patch))), targets));
@@ -1200,7 +1200,7 @@ fn compile_inner(
             TrackKind::Group | TrackKind::Return | TrackKind::Master => Some(nid(t, SALT_BUS)),
         };
         // the fx grid, between the track's sound and its strip
-        let fx = if frozen.is_some() { None } else { tr.fx_grids.front().and_then(|g| build_fx(doc, *g)) };
+        let fx = if frozen.is_some() { None } else { tr.fx_zones.front().and_then(|g| build_fx(doc, *g)) };
         let pre = match (pre, fx) {
             (Some(src), Some((chain, slots))) => {
                 let id = nid(t, SALT_FX);
@@ -1277,13 +1277,13 @@ fn compile_inner(
     }
     // macros fan out to the parameters they drive
     let mut macros: HashMap<ParamTarget, Vec<_>> = HashMap::new();
-    for g in doc.grids.values() {
+    for g in doc.zones.values() {
         for (i, slot) in g.slots.iter() {
             for b in slot.binds.iter() {
                 let target = ParamTarget::Module { module: b.module, param: b.param.clone() };
                 let spec = doc.modules.get(&b.module).and_then(|m| sat_modules::spec(&m.kind, &b.param));
                 if let (Some((node, param, _)), Some(spec)) = (params.get(&target), spec) {
-                    macros.entry(ParamTarget::Macro { grid: g.id, index: *i }).or_default().push((
+                    macros.entry(ParamTarget::Macro { zone: g.id, index: *i }).or_default().push((
                         *node,
                         *param,
                         spec,

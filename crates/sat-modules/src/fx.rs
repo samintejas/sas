@@ -5,7 +5,7 @@
 //! Parameter order here is the order the engine reads them in; every effect
 //! also has a `bypass` switch, read as engine parameter [`BYPASS_INDEX`].
 
-use sat_doc::{CableId, Document, Endpoint, GridId, ModuleId, Op, PortRef};
+use sat_doc::{CableId, Document, Endpoint, ModuleId, Op, PortRef, ZoneId};
 
 use crate::spec::{ParamSpec, Unit, p};
 use crate::{PortKind, PortSpec};
@@ -288,7 +288,7 @@ const STEP: f32 = 196.0;
 /// Ops that add an fx module of `kind` to `grid` and wire it into the chain
 /// just before `out`. An empty grid first gets its `in` and `out`. Returns
 /// the new module's id.
-pub fn insert(doc: &Document, grid: GridId, kind: &str) -> (ModuleId, Vec<Op>) {
+pub fn insert(doc: &Document, grid: ZoneId, kind: &str) -> (ModuleId, Vec<Op>) {
     let mut ops = Vec::new();
     let add = |ops: &mut Vec<Op>, kind: &str, pos: (f32, f32)| -> ModuleId {
         let id = ModuleId::new();
@@ -346,7 +346,7 @@ pub fn insert(doc: &Document, grid: GridId, kind: &str) -> (ModuleId, Vec<Op>) {
 /// Ops that fill an empty fx `grid` with `in`, then `effects` (kind and
 /// parameter overrides) in series, then `out`, laid out left to right.
 #[allow(clippy::type_complexity)]
-pub fn chain(grid: GridId, effects: &[(&str, &[(&str, f32)])]) -> Vec<Op> {
+pub fn chain(grid: ZoneId, effects: &[(&str, &[(&str, f32)])]) -> Vec<Op> {
     let mut ops = Vec::new();
     let mut prev: Option<ModuleId> = None;
     let all =
@@ -382,7 +382,7 @@ mod tests {
     use super::*;
     use sat_doc::{TrackKind, apply};
 
-    fn names(doc: &Document, grid: GridId) -> Vec<(String, String)> {
+    fn names(doc: &Document, grid: ZoneId) -> Vec<(String, String)> {
         let n = |id: ModuleId| doc.modules[&id].name.clone();
         let mut v: Vec<_> = doc
             .cables_on(grid)
@@ -398,7 +398,7 @@ mod tests {
     #[test]
     fn chains_wire_in_series() {
         let mut doc = Document::new(1);
-        let grid = doc.tracks[&doc.master].fx_grids[0];
+        let grid = doc.tracks[&doc.master].fx_zones[0];
         for op in chain(grid, &[(COMP, &[("ratio", 2.0)]), (LIMITER, &[])]) {
             apply(&mut doc, op).unwrap();
         }
@@ -413,7 +413,7 @@ mod tests {
         let mut doc = Document::new(1);
         let (t, op) = Op::add_bus(TrackKind::Return, "hall", None, 0);
         apply(&mut doc, op).unwrap();
-        let grid = doc.tracks[&t].fx_grids[0];
+        let grid = doc.tracks[&t].fx_zones[0];
         let (eq, ops) = insert(&doc, grid, EQ);
         for op in ops {
             apply(&mut doc, op).unwrap();

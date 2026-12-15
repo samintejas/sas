@@ -82,7 +82,7 @@ pub fn record(
     for &t in tracks {
         let Some(track) = doc.tracks.get(&t).filter(|tr| tr.kind == TrackKind::Track) else { continue };
         // the track's recorder, added to its source grid if it has none
-        let recorder = match (sat_modules::recorder(doc, t), track.source_grid) {
+        let recorder = match (sat_modules::recorder(doc, t), track.source_zone) {
             (Some(m), _) => Some(m.id),
             (None, Some(g)) => {
                 let y = doc.modules_on(g).map(|m| m.pos.1 + 160.0).fold(40.0f32, f32::max);

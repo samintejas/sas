@@ -84,7 +84,7 @@ impl B {
         color: u8,
         parent: Option<TrackId>,
         src: Option<(&str, &str)>,
-    ) -> (TrackId, ModuleId, GridId) {
+    ) -> (TrackId, ModuleId, ZoneId) {
         let (id, op) = Op::add_track(name, parent, 99);
         let Op::AddTrack { grids, .. } = &op else { unreachable!() };
         let (sgrid, ins) = (grids.source.unwrap(), grids.instrument.unwrap());
@@ -105,7 +105,7 @@ impl B {
     }
 
     /// Adds a module of `kind` with `tweaks` to `grid`.
-    fn module(&mut self, grid: GridId, kind: &str, pos: (f32, f32), tweaks: &[(&str, f32)]) -> ModuleId {
+    fn module(&mut self, grid: ZoneId, kind: &str, pos: (f32, f32), tweaks: &[(&str, f32)]) -> ModuleId {
         let id = ModuleId::new();
         let mut params = sat_modules::default_params(kind);
         for (k, v) in tweaks {
@@ -117,7 +117,7 @@ impl B {
     }
 
     /// Builds `patch` on `grid`; returns its modules' ids in order.
-    fn patch(&mut self, grid: GridId, (mods, cables): Patch) -> Vec<ModuleId> {
+    fn patch(&mut self, grid: ZoneId, (mods, cables): Patch) -> Vec<ModuleId> {
         let ids: Vec<ModuleId> = mods.iter().map(|(k, pos, t)| self.module(grid, k, *pos, t)).collect();
         for (a, pa, b, pb) in cables {
             self.ops.push(Op::Connect {
@@ -135,14 +135,14 @@ impl B {
     }
 
     /// The fx grid of a track added by these ops.
-    fn fx_grid(&self, doc: &Document, track: TrackId) -> GridId {
+    fn fx_grid(&self, doc: &Document, track: TrackId) -> ZoneId {
         self.ops
             .iter()
             .find_map(|op| match op {
                 Op::AddTrack { id, grids, .. } if *id == track => Some(grids.fx),
                 _ => None,
             })
-            .unwrap_or_else(|| doc.tracks[&track].fx_grids[0])
+            .unwrap_or_else(|| doc.tracks[&track].fx_zones[0])
     }
 
     /// Fills a track's fx grid with `effects` in series; returns their ids.
@@ -164,7 +164,7 @@ impl B {
     }
 
     /// The first module of `kind` added to `grid`, with its parameters.
-    fn module_on(&self, grid: GridId, kind: &str) -> (ModuleId, OrdMap<String, f32>) {
+    fn module_on(&self, grid: ZoneId, kind: &str) -> (ModuleId, OrdMap<String, f32>) {
         self.ops
             .iter()
             .find_map(|op| match op {
@@ -178,7 +178,7 @@ impl B {
 
     /// Assigns macro `index` of `grid`: `name`, driving (module kind,
     /// parameter, knob range) on that grid, set where the first one sits now.
-    fn macro_slot(&mut self, grid: GridId, index: u8, name: &str, binds: &[(&str, &str, f32, f32)]) {
+    fn macro_slot(&mut self, grid: ZoneId, index: u8, name: &str, binds: &[(&str, &str, f32, f32)]) {
         let mut value = 0.0;
         let mut out = Vector::new();
         for (k, (kind, param, lo, hi)) in binds.iter().enumerate() {
@@ -191,7 +191,7 @@ impl B {
             out.push_back(MacroBind { module, param: param.to_string(), lo: *lo, hi: *hi });
         }
         self.ops.push(Op::SetMacroSlot { grid, index, slot: Some(MacroSlot { name: name.into(), binds: out }) });
-        self.ops.push(Op::SetValue { target: ParamTarget::Macro { grid, index }, value });
+        self.ops.push(Op::SetValue { target: ParamTarget::Macro { zone: grid, index }, value });
     }
 
     /// A clip of `len_bars` fed by `seq` playing `notes`, placed at each
