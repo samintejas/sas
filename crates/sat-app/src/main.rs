@@ -135,6 +135,8 @@ struct Playback {
     midi_lit_drawn: bool,
     /// The metronome: on, and its level in dB.
     click: (bool, i8),
+    /// Threads the engine runs on, the audio thread included (`None`: auto).
+    threads: Option<u8>,
 }
 
 impl Playback {
@@ -143,6 +145,7 @@ impl Playback {
         pool: sat_disk::Pool,
         bundle: Option<&Path>,
         buffer: Option<u32>,
+        threads: Option<u8>,
         midi_inputs: std::collections::BTreeMap<String, bool>,
     ) -> Playback {
         let rate = audio::device_rate().unwrap_or(FALLBACK_RATE);
@@ -166,6 +169,7 @@ impl Playback {
             live_sent: None,
             midi_lit_drawn: false,
             click: (false, -6),
+            threads,
         };
         p.open_output(doc, buffer);
         p
@@ -181,6 +185,11 @@ impl Playback {
         self.playing = false;
         self.clock = None;
         let (engine, mut handle) = sat_engine::engine(self.compiled.schedule.clone(), 256);
+        // workers run tracks beside the callback, at its priority
+        let workers = sat_engine::workers_for(self.threads.map(usize::from));
+        let engine = engine.with_workers(workers, || {
+            audio::promote();
+        });
         let _ = handle.send(Command::SetLoop(self.compiled.loop_samples(doc)));
         let at = self.compiled.tempo.tick_to_secs(here.0 as f64) * self.compiled.schedule.sample_rate();
         let _ = handle.send(Command::Locate(at.round() as i64));
@@ -5811,6 +5820,8 @@ impl App {
             xruns: out.map_or(0, |o| o.health.xruns()),
             load: out.map_or(0.0, |o| o.health.load()),
             realtime: out.is_some_and(|o| o.health.realtime()),
+            threads: self.playback.threads,
+            running_threads: out.map_or(0, |o| o.threads),
             midi: self
                 .playback
                 .midi
@@ -5863,6 +5874,7 @@ impl App {
             note_len: self.note_len,
             stop_returns: self.stop_returns,
             buffer: self.buffer,
+            threads: self.playback.threads,
             midi_inputs: self.playback.midi.choices().clone(),
             metronome: self.playback.click.0,
             click_db: self.playback.click.1,
@@ -5894,6 +5906,15 @@ impl App {
                 self.input = None;
                 self.input_failed = false;
                 self.playback.open_output(self.history.doc(), b);
+            }
+            SettingsHit::Threads(t) => {
+                if t == self.playback.threads || self.rec.is_some() {
+                    return;
+                }
+                self.playback.threads = t;
+                self.input = None;
+                self.input_failed = false;
+                self.playback.open_output(self.history.doc(), self.buffer);
             }
             SettingsHit::MidiInput(i, on) => self.playback.midi.set_on(i, on),
             SettingsHit::Unmap(i) => {
@@ -6798,7 +6819,7 @@ fn main() {
         return;
     }
     let saved = prefs::Prefs::load(prefs::Prefs::defaults());
-    let playback = Playback::start(&doc, pool, args.project.as_deref(), saved.buffer, saved.midi_inputs);
+    let playback = Playback::start(&doc, pool, args.project.as_deref(), saved.buffer, saved.threads, saved.midi_inputs);
     let mut arrange = ArrangeState {
         selected_clip: selected,
         selected_track: selected.and_then(|c| doc.clips.get(&c)).map(|c| c.track),

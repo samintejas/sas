@@ -84,7 +84,7 @@ impl Health {
 /// that is SCHED_FIFO, which needs an rtprio limit (the `audio` or
 /// `pipewire` group on most distributions); without it the thread keeps
 /// its normal priority. Elsewhere the audio API already does this.
-fn promote() -> bool {
+pub fn promote() -> bool {
     #[cfg(target_os = "linux")]
     {
         use thread_priority::{
@@ -122,6 +122,8 @@ pub struct Output {
     pub buffer: u32,
     /// Dropouts, load and priority.
     pub health: Arc<Health>,
+    /// Threads the engine runs on, the callback's included.
+    pub threads: usize,
 }
 
 impl Output {
@@ -169,9 +171,10 @@ pub fn start(engine: Engine, max_block: usize, buffer: Option<u32>, midi: Option
     }
     let mut config: cpal::StreamConfig = supported.config();
     config.buffer_size = buffer_size(buffer, supported.buffer_size());
+    let threads = engine.workers() + 1;
     // the engine comes back on failure, so the default can be tried with it
     let slot = Arc::new(std::sync::Mutex::new(Some((engine, midi))));
-    match open(&dev, config, max_block, &slot) {
+    let out = match open(&dev, config, max_block, &slot) {
         Ok(out) => Ok(out),
         Err(e) if config.buffer_size != cpal::BufferSize::Default => {
             eprintln!("audio: buffer {:?} refused ({e}); using the device default", config.buffer_size);
@@ -179,7 +182,8 @@ pub fn start(engine: Engine, max_block: usize, buffer: Option<u32>, midi: Option
             open(&dev, config, max_block, &slot)
         }
         Err(e) => Err(e),
-    }
+    };
+    out.map(|o| Output { threads, ..o })
 }
 
 fn open(dev: &cpal::Device, config: cpal::StreamConfig, max_block: usize, slot: &Slot) -> Result<Output, String> {
@@ -291,7 +295,7 @@ fn open(dev: &cpal::Device, config: cpal::StreamConfig, max_block: usize, slot: 
         .map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;
     let buffer = stream.buffer_size().unwrap_or(0);
-    Ok(Output { _stream: stream, sample_rate, name, monitor, latency_us, buffer, health })
+    Ok(Output { _stream: stream, sample_rate, name, monitor, latency_us, buffer, health, threads: 1 })
 }
 
 #[cfg(test)]

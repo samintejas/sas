@@ -1,9 +1,10 @@
 //! The flat, pre-compiled processing schedule.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, PoisonError};
 
 use crate::automation::Automation;
+use crate::parallel::{Graph, Job, MIN_PARALLEL_LEN, Pool};
 use crate::synth::{Synth, SynthParam};
 
 /// A stereo peak meter a strip writes on the audio thread and the UI reads.
@@ -73,7 +74,7 @@ pub struct Buf {
 }
 
 impl Buf {
-    fn new(n: usize) -> Buf {
+    pub(crate) fn new(n: usize) -> Buf {
         Buf { l: vec![0.0; n], r: vec![0.0; n] }
     }
 }
@@ -113,6 +114,18 @@ pub struct Input {
     pub(crate) src: usize,
     /// Linear gain.
     pub(crate) gain: Smooth,
+}
+
+impl Input {
+    /// Adds `src` times the (ramping) gain into `out`.
+    pub(crate) fn mix(&mut self, out: &mut Buf, src: &Buf, off: usize, len: usize) {
+        let (mut g, d) = self.gain.ramp(len);
+        for k in off..off + len {
+            g += d;
+            out.l[k] += src.l[k] * g;
+            out.r[k] += src.r[k] * g;
+        }
+    }
 }
 
 /// How far automated gain moves toward its target each sample (about a
@@ -507,6 +520,22 @@ pub struct Node {
     pub(crate) inputs: Vec<Input>,
 }
 
+impl Node {
+    /// Processes the summed inputs in `out` for one job.
+    pub(crate) fn process(&mut self, out: &mut Buf, input: &Buf, job: Job, sr: f64) {
+        let Job { off, len, pos, recording } = job;
+        match &mut self.kind {
+            NodeKind::Sum => {}
+            NodeKind::Strip(s) => s.process(out, off, len, pos),
+            NodeKind::Synth(s) => s.process(out, off, len, pos, sr),
+            NodeKind::Instrument(s) => s.process(out, off, len, pos, sr),
+            NodeKind::Fx(s) => s.process(out, off, len),
+            NodeKind::Audio(s) => s.process(out, off, len, pos, sr),
+            NodeKind::Monitor(s) => s.process(out, input, off, len, pos.is_some(), recording),
+        }
+    }
+}
+
 /// Why a schedule could not be built.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScheduleError {
@@ -615,6 +644,19 @@ impl ScheduleBuilder {
         if order.len() != n {
             return Err(ScheduleError::Cycle);
         }
+        // group the dependency order into tasks for the worker threads
+        let mut kahn_index = vec![0usize; n];
+        for (k, &old) in order.iter().enumerate() {
+            kahn_index[old] = k;
+        }
+        let kahn_inputs: Vec<Vec<usize>> = order
+            .iter()
+            .map(|&old| {
+                self.nodes[old].inputs.iter().map(|(src, _)| kahn_index[find(*src).expect("checked")]).collect()
+            })
+            .collect();
+        let (planned, tasks) = crate::parallel::plan(&kahn_inputs);
+        let order: Vec<usize> = planned.iter().map(|&k| order[k]).collect();
         let mut new_index = vec![0usize; n];
         for (new, &old) in order.iter().enumerate() {
             new_index[old] = new;
@@ -634,11 +676,9 @@ impl ScheduleBuilder {
             .collect();
         let mut by_id: Vec<(NodeId, u32)> = nodes.iter().enumerate().map(|(i, n)| (n.id, i as u32)).collect();
         by_id.sort();
-        let bufs = (0..n).map(|_| Buf::new(self.max_block)).collect();
         Ok(Schedule {
             autos: self.autos,
-            nodes,
-            bufs,
+            graph: Arc::new(Graph::new(nodes, tasks, self.max_block, self.sample_rate)),
             by_id,
             output: new_index[out_old],
             clicks: self.clicks,
@@ -759,11 +799,11 @@ impl ParamAuto {
 
 /// A compiled, ready-to-run schedule. Built off the audio thread; running it
 /// never allocates.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Schedule {
     autos: Vec<ParamAuto>,
-    nodes: Vec<Node>,
-    bufs: Vec<Buf>,
+    /// Nodes and buffers, shared with worker threads during a job.
+    graph: Arc<Graph>,
     by_id: Vec<(NodeId, u32)>,
     output: usize,
     clicks: crate::ClickGrid,
@@ -771,7 +811,48 @@ pub struct Schedule {
     max_block: usize,
 }
 
+impl Clone for Schedule {
+    /// A copy with its own nodes and state (the graph is not shared).
+    fn clone(&self) -> Schedule {
+        Schedule {
+            autos: self.autos.clone(),
+            graph: Arc::new((*self.graph).clone()),
+            by_id: self.by_id.clone(),
+            output: self.output,
+            clicks: self.clicks.clone(),
+            sample_rate: self.sample_rate,
+            max_block: self.max_block,
+        }
+    }
+}
+
 impl Schedule {
+    /// The graph, exclusively: between jobs only this schedule holds it.
+    fn graph_mut(&mut self) -> &mut Graph {
+        Arc::get_mut(&mut self.graph).expect("no job holds the graph between blocks")
+    }
+
+    /// Node `i`, exclusively.
+    fn node_mut(&mut self, i: usize) -> &mut Node {
+        self.graph_mut().nodes[i].get_mut().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Every node, exclusively.
+    fn nodes_mut(&mut self) -> impl Iterator<Item = &mut Node> {
+        self.graph_mut().nodes.iter_mut().map(|m| m.get_mut().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Number of tasks (chains of nodes run in one go) worker threads
+    /// share out.
+    pub fn tasks(&self) -> usize {
+        self.graph.tasks.len()
+    }
+
+    /// Where the device input of the next run goes.
+    pub(crate) fn input_mut(&mut self) -> &mut Buf {
+        self.graph_mut().input.get_mut().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Where the metronome clicks.
     pub fn click_grid(&self) -> &crate::ClickGrid {
         &self.clicks
@@ -789,17 +870,17 @@ impl Schedule {
 
     /// Number of nodes.
     pub fn len(&self) -> usize {
-        self.nodes.len()
+        self.graph.nodes.len()
     }
 
     /// Whether it has no nodes.
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+        self.graph.nodes.is_empty()
     }
 
     /// Node ids in processing order.
     pub fn order(&self) -> impl Iterator<Item = NodeId> + '_ {
-        self.nodes.iter().map(|n| n.id)
+        self.graph.nodes.iter().map(|n| n.lock().unwrap_or_else(PoisonError::into_inner).id)
     }
 
     fn index_of(&self, id: NodeId) -> Option<usize> {
@@ -809,7 +890,7 @@ impl Schedule {
     /// Sets a parameter. Returns false if the node or parameter does not exist.
     pub fn set_param(&mut self, id: NodeId, p: Param, v: f32) -> bool {
         let Some(i) = self.index_of(id) else { return false };
-        let node = &mut self.nodes[i];
+        let node = self.node_mut(i);
         match (&mut node.kind, p) {
             (_, Param::InputGain(k)) => match node.inputs.get_mut(k as usize) {
                 Some(inp) => inp.gain.set(v),
@@ -837,7 +918,7 @@ impl Schedule {
                 core::cmp::Ordering::Less => a += 1,
                 core::cmp::Ordering::Greater => b += 1,
                 core::cmp::Ordering::Equal => {
-                    let (n, o) = (&mut self.nodes[ia.1 as usize], &mut old.nodes[ib.1 as usize]);
+                    let (n, o) = (self.node_mut(ia.1 as usize), old.node_mut(ib.1 as usize));
                     match (&mut n.kind, &mut o.kind) {
                         (NodeKind::Synth(n), NodeKind::Synth(o)) => n.adopt(o),
                         (NodeKind::Instrument(n), NodeKind::Instrument(o)) => n.adopt(o),
@@ -869,7 +950,7 @@ impl Schedule {
     /// timeline sample `at`. Returns false if the node plays no such clip.
     pub fn launch(&mut self, id: NodeId, clip: Option<u64>, at: i64) -> bool {
         let Some(i) = self.index_of(id) else { return false };
-        match &mut self.nodes[i].kind {
+        match &mut self.node_mut(i).kind {
             NodeKind::Synth(s) => s.seq_mut().launch(clip, at),
             NodeKind::Instrument(s) => s.seq_mut().launch(clip, at),
             _ => false,
@@ -880,7 +961,7 @@ impl Schedule {
     /// node `id` for timeline sample `at`; see [`Strip::launch_lane`].
     pub fn launch_lane(&mut self, id: NodeId, lane: u64, clip: Option<u64>, at: i64) -> bool {
         let Some(i) = self.index_of(id) else { return false };
-        match &mut self.nodes[i].kind {
+        match &mut self.node_mut(i).kind {
             NodeKind::Strip(s) => s.launch_lane(lane, clip, at),
             _ => false,
         }
@@ -891,7 +972,7 @@ impl Schedule {
     /// node is not a strip.
     pub fn launch_envelopes(&mut self, id: NodeId, clip: Option<u64>, at: i64, takeover: bool) -> bool {
         let Some(i) = self.index_of(id) else { return false };
-        match &mut self.nodes[i].kind {
+        match &mut self.node_mut(i).kind {
             NodeKind::Strip(s) => s.launch(clip, at, takeover),
             _ => return false,
         }
@@ -905,8 +986,7 @@ impl Schedule {
     /// arrangement automation. Returns false if the node is not one of those.
     pub fn source(&mut self, id: NodeId, launcher: bool, at: i64) -> bool {
         let Some(i) = self.index_of(id) else { return false };
-        let n = &mut self.nodes[i];
-        match &mut n.kind {
+        match &mut self.node_mut(i).kind {
             NodeKind::Synth(s) if launcher => {
                 if !s.seq_mut().following() {
                     s.seq_mut().launch(None, at);
@@ -940,7 +1020,7 @@ impl Schedule {
     pub fn live(&mut self, id: NodeId, pitch: u8, velocity: f32, on: bool) -> bool {
         let sr = self.sample_rate;
         let Some(i) = self.index_of(id) else { return false };
-        match &mut self.nodes[i].kind {
+        match &mut self.node_mut(i).kind {
             NodeKind::Synth(s) => s.live(pitch, velocity, on, sr),
             NodeKind::Instrument(s) => s.live(pitch, velocity, on, sr),
             _ => return false,
@@ -950,7 +1030,7 @@ impl Schedule {
 
     /// Hands every track back to the arrangement.
     pub(crate) fn back_to_arrangement(&mut self) {
-        for n in &mut self.nodes {
+        for n in self.nodes_mut() {
             match &mut n.kind {
                 NodeKind::Audio(a) => a.back_to_arrangement(),
                 NodeKind::Strip(s) => s.back_to_arrangement(),
@@ -972,7 +1052,7 @@ impl Schedule {
     }
 
     pub(crate) fn all_notes_off(&mut self) {
-        for n in &mut self.nodes {
+        for n in self.nodes_mut() {
             match &mut n.kind {
                 NodeKind::Synth(s) => s.release_all(),
                 NodeKind::Instrument(s) => s.release_all(),
@@ -981,13 +1061,16 @@ impl Schedule {
         }
     }
 
-    /// Runs every node for `len` frames written at `off` in the buffers.
-    /// `pos` is the timeline sample at `off` when playing; `input` holds the
-    /// device input at the same offsets.
-    pub(crate) fn run(&mut self, off: usize, len: usize, pos: Option<i64>, input: &Buf, recording: bool) {
+    /// Runs every node for `len` frames written at `off` in the buffers,
+    /// with the worker threads of `pool` if there are any. `pos` is the
+    /// timeline sample at `off` when playing; [`Schedule::input_mut`] holds
+    /// the device input at the same offsets.
+    pub(crate) fn run(&mut self, off: usize, len: usize, pos: Option<i64>, recording: bool, pool: Option<&mut Pool>) {
         debug_assert!(off + len <= self.max_block);
+        // workers help only where there are tasks to share
+        let mut pool = pool.filter(|p| p.workers() > 0 && self.graph.tasks.len() > 1);
         let Some(p0) = pos.filter(|_| !self.autos.is_empty()) else {
-            return self.run_nodes(off, len, pos, input, recording);
+            return self.run_nodes(Job { off, len, pos, recording }, pool);
         };
         // lane-driven parameters change on a fixed grid of the timeline, so a
         // render comes out the same whatever the block sizes
@@ -996,36 +1079,15 @@ impl Schedule {
             let p = p0 + k as i64;
             let n = ((AUTO_STEP - p.rem_euclid(AUTO_STEP)) as usize).min(len - k);
             self.run_autos(p);
-            self.run_nodes(off + k, n, Some(p), input, recording);
+            self.run_nodes(Job { off: off + k, len: n, pos: Some(p), recording }, pool.as_deref_mut());
             k += n;
         }
     }
 
-    fn run_nodes(&mut self, off: usize, len: usize, pos: Option<i64>, input: &Buf, recording: bool) {
-        for i in 0..self.nodes.len() {
-            let (before, rest) = self.bufs.split_at_mut(i);
-            let out = &mut rest[0];
-            out.l[off..off + len].fill(0.0);
-            out.r[off..off + len].fill(0.0);
-            let node = &mut self.nodes[i];
-            for inp in &mut node.inputs {
-                let src = &before[inp.src];
-                let (mut g, d) = inp.gain.ramp(len);
-                for k in off..off + len {
-                    g += d;
-                    out.l[k] += src.l[k] * g;
-                    out.r[k] += src.r[k] * g;
-                }
-            }
-            match &mut node.kind {
-                NodeKind::Sum => {}
-                NodeKind::Strip(s) => s.process(out, off, len, pos),
-                NodeKind::Synth(s) => s.process(out, off, len, pos, self.sample_rate),
-                NodeKind::Instrument(s) => s.process(out, off, len, pos, self.sample_rate),
-                NodeKind::Fx(s) => s.process(out, off, len),
-                NodeKind::Audio(s) => s.process(out, off, len, pos, self.sample_rate),
-                NodeKind::Monitor(s) => s.process(out, input, off, len, pos.is_some(), recording),
-            }
+    fn run_nodes(&mut self, job: Job, pool: Option<&mut Pool>) {
+        match pool {
+            Some(pool) if job.len >= MIN_PARALLEL_LEN => pool.run(&self.graph, job),
+            _ => self.graph_mut().run_serial(job),
         }
     }
 
@@ -1040,7 +1102,7 @@ impl Schedule {
         // taken out so parameters can be set while reading them (no allocation)
         let mut autos = std::mem::take(&mut self.autos);
         for a in &mut autos {
-            let (launched, launcher, lane) = match self.index_of(a.strip).map(|i| &self.nodes[i].kind) {
+            let (launched, launcher, lane) = match self.index_of(a.strip).map(|i| &self.node_mut(i).kind) {
                 Some(NodeKind::Strip(s)) => (s.launched_clip(pos), s.launcher, s.lane_clip(a.lane_key, pos)),
                 _ => (None, false, None),
             };
@@ -1060,8 +1122,9 @@ impl Schedule {
     }
 
     /// The output buffer.
-    pub(crate) fn output(&self) -> &Buf {
-        &self.bufs[self.output]
+    pub(crate) fn output(&mut self) -> &Buf {
+        let o = self.output;
+        self.graph_mut().bufs[o].get_mut().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

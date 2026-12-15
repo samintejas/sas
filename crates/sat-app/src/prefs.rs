@@ -23,6 +23,9 @@ pub struct Prefs {
     pub stop_returns: bool,
     /// The audio callback's buffer in frames (`None`: the device's default).
     pub buffer: Option<u32>,
+    /// Threads the engine runs on, the audio thread included (`None`:
+    /// chosen from the cores there are).
+    pub threads: Option<u8>,
     /// The metronome clicks while playing.
     pub metronome: bool,
     /// Its level in dB.
@@ -56,6 +59,7 @@ impl Prefs {
             note_len: Ticks::sixteenths(1),
             stop_returns: true,
             buffer: crate::audio::DEFAULT_BUFFER,
+            threads: None,
             metronome: false,
             click_db: -6,
             count_in: 1,
@@ -95,6 +99,13 @@ impl Prefs {
                         p.buffer = Some(n.clamp(16, 8192))
                     }
                 }
+                "engine_threads" => {
+                    if v == "auto" {
+                        p.threads = None
+                    } else if let Ok(n) = v.parse::<u8>() {
+                        p.threads = Some(n.clamp(1, sat_engine::MAX_WORKERS as u8 + 1))
+                    }
+                }
                 "metronome" => p.metronome = flag.unwrap_or(p.metronome),
                 "click_db" => p.click_db = v.parse::<i8>().ok().map_or(p.click_db, |d| d.clamp(-40, 6)),
                 "count_in" => p.count_in = v.parse::<u8>().ok().map_or(p.count_in, |n| n.min(8)),
@@ -131,7 +142,7 @@ impl Prefs {
     pub fn to_text(&self) -> String {
         let d = &self.dock;
         format!(
-            "# sat settings\nui_scale = {:.2}\nsnap = {}\nnote_len = {}\nstop_returns = {}\naudio_buffer = {}\n\
+            "# sat settings\nui_scale = {:.2}\nsnap = {}\nnote_len = {}\nstop_returns = {}\naudio_buffer = {}\nengine_threads = {}\n\
              left_open = {}\nleft_w = {:.0}\nleft_shows = {}\n\
              panel_open = {}\nroll_h = {:.0}\nmidi_inputs = {}\n\
              metronome = {}\nclick_db = {}\ncount_in = {}\nrec_quantize = {}\noverdub = {}\n",
@@ -140,6 +151,7 @@ impl Prefs {
             self.note_len.0,
             self.stop_returns,
             self.buffer.map_or("default".to_string(), |n| n.to_string()),
+            self.threads.map_or("auto".to_string(), |n| n.to_string()),
             d.left_open,
             d.left_w,
             d.left_shows.label(),
@@ -180,6 +192,7 @@ mod tests {
             note_len: Ticks(240),
             stop_returns: true,
             buffer: Some(1024),
+            threads: None,
             metronome: false,
             click_db: -6,
             count_in: 1,
@@ -197,6 +210,7 @@ mod tests {
         p.snap = None;
         p.stop_returns = false;
         p.buffer = None;
+        p.threads = Some(2);
         p.dock.left_shows = EditorType::Browser;
         p.dock.left_w = 300.0;
         p.dock.panel_open = false;

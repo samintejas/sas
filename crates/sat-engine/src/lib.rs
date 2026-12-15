@@ -1,7 +1,10 @@
 //! The sat real-time engine.
 //!
-//! The engine runs a pre-compiled, flat [`Schedule`] of nodes. On the audio
-//! thread it never allocates, locks or makes system calls:
+//! The engine runs a pre-compiled, flat [`Schedule`] of nodes, on the audio
+//! thread alone or with worker threads ([`Engine::with_workers`]) that take
+//! whole tracks at a time, with the same result sample for sample. On the
+//! audio thread it never allocates, blocks on a lock or makes system calls
+//! (apart from waking a parked worker, which never blocks):
 //!
 //! - commands arrive through an `rtrb` single-producer ring ([`EngineHandle::send`]);
 //! - a new schedule is built off-thread and swapped in at a block boundary,
@@ -21,6 +24,7 @@ mod metronome;
 mod midi_in;
 mod monitor;
 mod onsets;
+mod parallel;
 mod player;
 mod sampler;
 mod schedule;
@@ -37,6 +41,7 @@ pub use metronome::ClickGrid;
 pub use midi_in::{LiveTargets, MAX_LIVE_TARGETS, MidiIn};
 pub use monitor::{InputChannel, Monitor, MonitorMode};
 pub use onsets::{MIN_GAP_S, onsets};
+pub use parallel::{MAX_WORKERS, auto_workers, workers_for};
 pub use player::{AudioPlayer, AudioSeg, GRAIN, WarpMap};
 pub use sampler::{PlayMode, SLICE_BASE, Sample};
 pub use schedule::{AutoClips, AutoSpan, ClipAuto, ClipEnvelope, LaneLaunch, ParamAuto};
@@ -219,8 +224,8 @@ pub struct Engine {
     pos: i64,
     loop_range: Option<(i64, i64)>,
     recording: bool,
-    /// The input of the current block.
-    input: Buf,
+    /// Worker threads that run tasks alongside the audio thread.
+    pool: Option<parallel::Pool>,
     /// Notes from MIDI controllers.
     live: Box<midi_in::LiveInput>,
     /// Controller messages heard while recording, for the control thread.
@@ -277,7 +282,7 @@ pub fn engine(sched: Schedule, capacity: usize) -> (Engine, EngineHandle) {
     let (gtx, grx) = rtrb::RingBuffer::new(16);
     let (htx, hrx) = rtrb::RingBuffer::new(4096);
     let tel = Arc::new(Telemetry::default());
-    let mut e = Engine {
+    let e = Engine {
         sched: Box::new(sched),
         rx,
         garbage: gtx,
@@ -286,7 +291,7 @@ pub fn engine(sched: Schedule, capacity: usize) -> (Engine, EngineHandle) {
         pos: 0,
         loop_range: None,
         recording: false,
-        input: Buf { l: Vec::new(), r: Vec::new() },
+        pool: None,
         live: Box::default(),
         heard: htx,
         click: metronome::Click::default(),
@@ -297,12 +302,29 @@ pub fn engine(sched: Schedule, capacity: usize) -> (Engine, EngineHandle) {
         n_clicks: 0,
         tel: tel.clone(),
     };
-    let n = e.sched.max_block();
-    e.input = Buf { l: vec![0.0; n], r: vec![0.0; n] };
     (e, EngineHandle { tx, garbage: grx, heard: hrx, tel })
 }
 
 impl Engine {
+    /// Runs the schedule on `n` worker threads besides the audio thread
+    /// (at most [`MAX_WORKERS`]; 0 runs everything on the audio thread).
+    /// Each worker calls `setup` once when it starts, to raise its
+    /// priority to the audio thread's: a worker that is preempted halfway
+    /// through a track holds up the tracks that read it. Call it before
+    /// handing the engine to the audio thread: it spawns threads.
+    pub fn with_workers(mut self, n: usize, setup: impl Fn() + Send + Sync + 'static) -> Engine {
+        self.pool = None;
+        if n > 0 {
+            self.pool = Some(parallel::Pool::new(n, Arc::new(setup)));
+        }
+        self
+    }
+
+    /// Worker threads running beside the audio thread.
+    pub fn workers(&self) -> usize {
+        self.pool.as_ref().map_or(0, |p| p.workers())
+    }
+
     fn retire(&mut self, old: Box<Schedule>) {
         if let Some(p) = self.pending_garbage.take()
             && let Err(rtrb::PushError::Full(p)) = self.garbage.push(p)
@@ -391,12 +413,13 @@ impl Engine {
     pub fn process_with_input(&mut self, in_l: &[f32], in_r: &[f32], left: &mut [f32], right: &mut [f32]) {
         debug_assert_eq!(left.len(), right.len());
         self.handle_commands();
-        let max = self.sched.max_block().min(self.input.l.len());
+        let max = self.sched.max_block();
         let mut done = 0;
         let (mut pl, mut pr) = (0f32, 0f32);
         while done < left.len() {
             let n = (left.len() - done).min(max);
-            for (k, (l, r)) in self.input.l[..n].iter_mut().zip(&mut self.input.r[..n]).enumerate() {
+            let input = self.sched.input_mut();
+            for (k, (l, r)) in input.l[..n].iter_mut().zip(&mut input.r[..n]).enumerate() {
                 *l = in_l.get(done + k).copied().unwrap_or(0.0);
                 *r = in_r.get(done + k).copied().unwrap_or(0.0);
             }
@@ -439,7 +462,7 @@ impl Engine {
             for b in &beats[..nb] {
                 self.push_click(b.0, b.1);
             }
-            self.sched.run(0, k, None, &self.input, self.recording);
+            self.sched.run(0, k, None, self.recording, self.pool.as_mut());
             c.left -= k as i64;
             c.done += k as i64;
             off = k;
@@ -452,7 +475,7 @@ impl Engine {
         }
         if !self.playing {
             if off < n {
-                self.sched.run(off, n - off, None, &self.input, self.recording);
+                self.sched.run(off, n - off, None, self.recording, self.pool.as_mut());
             }
             return;
         }
@@ -463,7 +486,7 @@ impl Engine {
             {
                 len = len.min((e - self.pos) as usize);
             }
-            self.sched.run(off, len, Some(self.pos), &self.input, self.recording);
+            self.sched.run(off, len, Some(self.pos), self.recording, self.pool.as_mut());
             if self.click_on {
                 let mut at = self.pos;
                 while let Some((s, accent)) = self.sched.click_grid().next_at(at)

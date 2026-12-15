@@ -123,6 +123,10 @@ pub struct SettingsView {
     pub load: f32,
     /// The audio callback runs at real-time priority.
     pub realtime: bool,
+    /// Threads the engine runs on, the audio thread included (`None`: auto).
+    pub threads: Option<u8>,
+    /// Threads it runs on now (0: no output).
+    pub running_threads: usize,
     /// The MIDI inputs.
     pub midi: Vec<MidiPortView>,
     /// Why there is no MIDI at all ("" when there is).
@@ -177,6 +181,9 @@ pub const MAX_MAP_ROWS: usize = 7;
 /// Audio buffer sizes offered, in frames (`None`: the device's default).
 pub const BUFFERS: [Option<u32>; 6] = [Some(128), Some(256), Some(512), Some(1024), Some(2048), None];
 
+/// Engine thread counts offered, the audio thread included (`None`: auto).
+pub const THREADS: [Option<u8>; 5] = [Some(1), Some(2), Some(4), Some(8), None];
+
 /// What is under a point in the settings window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SettingsHit {
@@ -198,6 +205,8 @@ pub enum SettingsHit {
     StopReturns(bool),
     /// The audio buffer, in frames (`None`: the device's default).
     Buffer(Option<u32>),
+    /// Threads the engine runs on (`None`: auto).
+    Threads(Option<u8>),
     /// Switch MIDI input `0` on or off.
     MidiInput(usize, bool),
     /// Remove mapping `0`.
@@ -288,7 +297,11 @@ impl SettingsLayout {
                 rows.push(("output latency", "", row(3)));
                 rows.push(("dropouts", "since the output opened", row(4)));
                 rows.push(("audio load", "", row(5)));
-                rows.push(("", "", row(6)));
+                rows.push(("engine threads", "tracks share out across cores", row(6)));
+                for (t, r) in segments(x1, row(6), 52.0, &THREADS) {
+                    controls.push((SettingsHit::Threads(t), r));
+                }
+                rows.push(("", "", row(7)));
             }
             Section::Midi => {
                 for (i, _) in view.midi.iter().enumerate().take(MAX_MIDI_ROWS) {
@@ -407,6 +420,7 @@ fn label(view: &SettingsView, h: SettingsHit) -> (String, bool) {
         }
         SettingsHit::StopReturns(b) => ((if b { "back to start" } else { "stay" }).into(), view.stop_returns == b),
         SettingsHit::Buffer(b) => (b.map_or("auto".into(), |n| n.to_string()), view.buffer == b),
+        SettingsHit::Threads(t) => (t.map_or("auto".into(), |n| n.to_string()), view.threads == t),
         SettingsHit::Metronome(b) => ((if b { "on" } else { "off" }).into(), view.metronome == b),
         SettingsHit::ClickDb(d) => (format!("{d} dB"), view.click_db == d),
         SettingsHit::CountIn(n) => {
@@ -495,8 +509,12 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, view: &SettingsView, window: Rect) 
             let warn = TextStyle::mono(11.5, if view.xruns > 0 { c.accent_warning } else { c.text_max });
             p.text(rx, ys[4], &view.xruns.to_string(), &warn, Align::Right);
             let prio = if view.realtime { "real-time priority" } else { "normal priority" };
-            p.text(rx, ys[5], &format!("{:.0}% · {prio}", view.load * 100.0), &value, Align::Right);
-            p.text(x0, ys[6], "the system's default output is used", &small, Align::Left);
+            let load = match view.running_threads {
+                0 | 1 => format!("{:.0}% · {prio}", view.load * 100.0),
+                n => format!("{:.0}% · {prio} · {n} threads", view.load * 100.0),
+            };
+            p.text(rx, ys[5], &load, &value, Align::Right);
+            p.text(x0, ys[7], "the system's default output is used", &small, Align::Left);
         }
         Section::Midi => {
             let ys: Vec<f64> = l.rows.iter().map(|(_, _, y)| *y).collect();
@@ -615,6 +633,8 @@ mod tests {
             xruns: 0,
             load: 0.1,
             realtime: false,
+            threads: None,
+            running_threads: 3,
             midi: vec![
                 MidiPortView { label: "keys".into(), on: true, open: true, lit: true, error: String::new() },
                 MidiPortView { label: "through".into(), on: false, ..Default::default() },
