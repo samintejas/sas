@@ -708,8 +708,11 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &GridView) -> Option<
     let mut cards: Vec<Card> = doc.modules_on(grid).map(|m| card(doc, m, canvas, view.scroll)).collect();
     for c in &mut cards {
         for k in c.face.iter().filter(|k| k.ctl == crate::face::Ctl::Knob) {
-            for (i, r) in shown_routes(doc, view, c.module, k.key) {
-                c.rings.push((r.id, k.key, k.center(), crate::face::ring_r(i)));
+            // one ring per knob: the selected source's route, else the first
+            let shown = shown_routes(doc, view, c.module, k.key);
+            let pick = shown.iter().find(|(_, r)| view.selected == Some(r.from.module)).or(shown.first());
+            if let Some((_, r)) = pick {
+                c.rings.push((r.id, k.key, k.center(), crate::face::ring_r(0)));
             }
         }
         for (k, pr) in &c.params {
@@ -1450,6 +1453,30 @@ pub fn draw(
         let all = Rect::new(l.canvas.x0, l.canvas.y0, if source { l.dock.x1 } else { l.canvas.x1 }, l.canvas.y1);
         p.rrect_stroke(all.inset(-1.0), 2.0, 2.0, fc.alpha(0.7));
     }
+    // modulation routes: thin cables from the source's output to the knob
+    // they move, over the cards; brighter for the selected source or the
+    // knob under the pointer
+    p.clip(l.canvas, |p| {
+        for r in doc.routes_on(l.grid) {
+            let Some(from) = l.card(r.from.module).and_then(|c| c.outs.iter().find(|(k, _)| *k == r.from.port)) else {
+                continue;
+            };
+            let Some(tc) = l.card(r.module) else { continue };
+            let to = match tc.face.iter().find(|k| k.key == r.param) {
+                Some(k) if k.ctl == crate::face::Ctl::Knob => k.center() - Vec2::new(crate::face::KNOB_R + 1.0, 0.0),
+                Some(k) => Point::new(k.rect.x0, k.rect.center().y),
+                None => match tc.params.iter().find(|(k, _)| *k == Some(r.param.as_str())) {
+                    Some((_, pr)) => Point::new(pr.x0, pr.center().y),
+                    None => continue,
+                },
+            };
+            let hot =
+                view.selected == Some(r.from.module) || view.knob.is_some_and(|(m, k)| m == r.module && k == r.param);
+            let col = owner_color(th, r.from.module);
+            p.cable(from.1, to, if hot { 1.8 } else { 1.2 }, col.alpha(if hot { 0.9 } else { 0.4 }), true);
+            p.circle(to, if hot { 2.5 } else { 2.0 }, col.alpha(if hot { 1.0 } else { 0.6 }));
+        }
+    });
     // port dots over the cards
     p.clip(l.canvas, |p| {
         for card in &l.cards {

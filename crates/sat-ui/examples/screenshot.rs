@@ -637,7 +637,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             dock_scroll,
             knob: mod_knob,
             selected: mod_src,
-            scroll: if mod_live { vello::kurbo::Vec2::new(560.0, 0.0) } else { Default::default() },
+            scroll: if mod_live { vello::kurbo::Vec2::new(170.0, 0.0) } else { Default::default() },
             ..Default::default()
         },
         learn: false,

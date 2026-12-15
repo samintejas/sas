@@ -296,29 +296,41 @@ fn draw_knob(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, k: &Cont
     p.arc(ctr, KNOB_R, angle(from), ARC_SWEEP * (at - from), 2.5, col);
     // the pointer
     p.line(on_arc(ctr, 2.5, at), on_arc(ctr, KNOB_R - 5.0, at), 2.0, c.text_max);
-    // modulation: rings for the routes that show, a dot at rest
+    // modulation: one ring when it shows (the selected source's span, or
+    // all sources' together), one live dot; a small dot at rest
     let mut live_pos = None;
     let all: Vec<_> = cx.doc.routes_to(m.id, k.key).collect();
     if let Some(first) = all.first() {
         let shown = shown_routes(cx.doc, cx.view, m.id, k.key);
-        if shown.is_empty() {
+        let own = shown.iter().find(|(_, r)| cx.view.selected == Some(r.from.module));
+        let routes: Vec<_> = match own {
+            Some((_, r)) => vec![*r],
+            None => shown.iter().map(|(_, r)| *r).collect(),
+        };
+        if routes.is_empty() {
             p.circle(Point::new(ctr.x + KNOB_R + 3.0, ctr.y - KNOB_R + 1.0), 2.0, owner_color(th, first.from.module));
         } else {
-            let voices = cx.live.get(&(m.id, k.key.to_string()));
-            for (i, r) in shown {
-                let rr = ring_r(i);
-                let col = owner_color(th, r.from.module);
-                p.arc(ctr, rr, ARC_START, ARC_SWEEP, RING_W, col.alpha(0.14));
+            // how far the sources together can push the knob down and up
+            let (mut lo, mut hi) = (0.0f64, 0.0f64);
+            for r in &routes {
                 let d = r.depth as f64;
-                let bip = crate::grid::bipolar(cx.doc, &r.from);
-                let (a, z) = if bip { (at - d.abs(), at + d.abs()) } else { (at, at + d) };
-                let (a, z) = (a.clamp(0.0, 1.0), z.clamp(0.0, 1.0));
-                p.arc(ctr, rr, angle(a.min(z)), ARC_SWEEP * (a.max(z) - a.min(z)).max(0.01), RING_W, col.alpha(0.9));
-                for v in voices.into_iter().flatten() {
-                    p.circle(on_arc(ctr, rr, *v as f64), 2.0, c.text_max);
+                if crate::grid::bipolar(cx.doc, &r.from) {
+                    lo -= d.abs();
+                    hi += d.abs();
+                } else if d < 0.0 {
+                    lo += d;
+                } else {
+                    hi += d;
                 }
             }
-            live_pos = voices.and_then(|v| v.first().copied()).map(|pos| (pos, owner_color(th, first.from.module)));
+            let col = owner_color(th, routes[0].from.module);
+            let rr = ring_r(0);
+            let (a, z) = ((at + lo).clamp(0.0, 1.0), (at + hi).clamp(0.0, 1.0));
+            p.arc(ctr, rr, angle(a), ARC_SWEEP * (z - a).max(0.01), RING_W, col.alpha(0.85));
+            if let Some(v) = cx.live.get(&(m.id, k.key.to_string())).and_then(|v| v.first()) {
+                p.circle(on_arc(ctr, rr, *v as f64), 2.2, c.text_max);
+                live_pos = Some((*v, col));
+            }
         }
     }
     // value under the knob (live while modulated and shown)
