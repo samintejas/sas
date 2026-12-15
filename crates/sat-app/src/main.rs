@@ -60,8 +60,8 @@ use std::time::{Duration, Instant};
 use sat_compile::{Compiled, SourcePart};
 use sat_doc::sat_time::Ticks;
 use sat_doc::{
-    Breakpoint, CableId, ClipId, Curve, Document, Endpoint, History, LaneId, ModuleId, Note, Op, ParamTarget,
-    PlacementId, PortRef, TrackFlag, TrackId, TrackKind, ZoneKind,
+    Breakpoint, CableId, ClipId, Curve, Document, Endpoint, History, LaneId, ModRoute, ModRouteId, ModuleId, Note, Op,
+    ParamTarget, PlacementId, PortRef, TrackFlag, TrackId, TrackKind, ZoneKind,
 };
 use sat_engine::{Command, EngineHandle};
 use sat_modules::{Editor, PortKind};
@@ -442,6 +442,9 @@ enum GridDrag {
     Pan { from: Point, start: Vec2 },
     /// Moving a drum rack pad to another note: up is higher.
     PadNote { module: ModuleId, note: u8, from: Point, start: u8 },
+    /// Setting a modulation route's depth by its band: right is more, a
+    /// row's width is the whole range.
+    Depth { route: ModRouteId, from: Point, start: f32, travel: f64 },
 }
 
 /// A recording in progress: the input captured since record was pressed,
@@ -1265,6 +1268,22 @@ impl App {
         }
     }
 
+    /// Live positions of the modulated knobs on the patch zone showing.
+    fn live_mods(&self) -> grid::LiveMods {
+        let MainView::Grid(g) = self.view else { return grid::LiveMods::new() };
+        let doc = self.history.doc();
+        let mut out = grid::LiveMods::new();
+        for r in doc.routes_on(g) {
+            if let std::collections::hash_map::Entry::Vacant(e) = out.entry((r.module, r.param.clone())) {
+                let v = self.playback.compiled.live_mod(r.module, &r.param);
+                if !v.is_empty() {
+                    e.insert(v);
+                }
+            }
+        }
+        out
+    }
+
     fn redraw(&mut self) {
         self.poll_recording();
         self.poll_slot();
@@ -1277,6 +1296,7 @@ impl App {
             .filter(|(_, from)| (self.cursor - *from).hypot() > 4.0)
             .map(|(c, _)| (c, self.cursor, self.drop_target(c).map(|(r, ok, _)| (r, ok))));
         let settings = self.settings.map(|s| self.settings_view(s));
+        let live_mods = self.live_mods();
         let Some(g) = &mut self.gfx else { return };
         let size = g.window.inner_size();
         if size.width == 0 || size.height == 0 {
@@ -1323,6 +1343,7 @@ impl App {
             panel: self.panel,
             mixer_scroll: self.mixer_scroll,
             levels: &self.levels,
+            live_mods: &live_mods,
             edited: self.project.edited(self.history.version()),
             roll: &self.roll,
             steps: &self.steps,
@@ -3061,6 +3082,13 @@ impl App {
             self.context = Some((ContextMenu::new(rows, pt, Rect::new(0.0, 0.0, w, h)), Target::Header(t)));
             return;
         }
+        // a modulation band in the patch view: remove the route
+        if matches!(self.view, MainView::Grid(_))
+            && let Some(GridHit::ModDepth(id)) = self.grid_layout.as_ref().map(|l| l.hit(pt))
+        {
+            self.edit("remove modulation", vec![Op::SetModRoute { id, route: None }]);
+            return;
+        }
         if self.view != MainView::Arrange || !self.shell.is_some_and(|sl| sl.arrange.contains(pt)) {
             return;
         }
@@ -4611,8 +4639,27 @@ impl App {
             }
             None => None,
         };
-        let redraw = edge != self.arrange.hover_edge;
+        let mut redraw = edge != self.arrange.hover_edge;
         self.arrange.hover_edge = edge;
+        // the knob under the pointer shows its modulation (held while it is dragged)
+        let holding = self.drag.is_some() || matches!(self.grid_drag, Some(GridDrag::Depth { .. }));
+        if matches!(self.view, MainView::Grid(_)) && !holding {
+            let doc = self.history.doc();
+            let knob = match self.grid_layout.as_ref().map(|l| l.hit(self.cursor)) {
+                Some(GridHit::Param(m, k)) => Some((m, k)),
+                Some(GridHit::ModDepth(r)) => self.grid_layout.as_ref().and_then(|l| {
+                    let r = doc.mod_routes.get(&r)?;
+                    l.card(r.module)?
+                        .params
+                        .iter()
+                        .find_map(|(k, _)| k.filter(|k| *k == r.param))
+                        .map(|k| (r.module, k))
+                }),
+                _ => None,
+            };
+            redraw |= knob != self.grid.knob;
+            self.grid.knob = knob;
+        }
         let handle = self.dock_drag.or_else(|| {
             let busy = self.drag.is_some() || self.clip_drag.is_some() || self.bank_drag.is_some();
             self.shell.filter(|_| !busy && self.palette.is_none()).and_then(|sl| sl.handle_at(self.cursor))
@@ -5370,6 +5417,18 @@ impl App {
                 self.begin_drag(target, Axis::Horizontal { travel }, double);
             }
             GridHit::Module(id) => self.grid.selected = Some(id),
+            GridHit::ModDepth(route) => {
+                let Some(r) = self.history.doc().mod_routes.get(&route).cloned() else { return };
+                let travel = l.card(r.module).and_then(|c| c.params.first()).map_or(150.0, |(_, r)| r.width());
+                if double {
+                    // back to the default depth
+                    let r = ModRoute { depth: grid::DEFAULT_DEPTH, ..r.clone() };
+                    self.edit("modulation depth", vec![Op::SetModRoute { id: route, route: Some(r) }]);
+                    return;
+                }
+                self.history.begin_gesture("modulation depth");
+                self.grid_drag = Some(GridDrag::Depth { route, from: pt, start: r.depth, travel });
+            }
             GridHit::AddPad(id) => {
                 self.grid.selected = Some(id);
                 if let Some((_, ops)) = sat_modules::rack::add_pad(self.history.doc(), id) {
@@ -5636,6 +5695,17 @@ impl App {
                 let s = start - (pt - from);
                 self.grid.scroll = Vec2::new(s.x.max(0.0), s.y.max(0.0));
             }
+            GridDrag::Depth { route, from, start, travel } => {
+                let fine = if self.mods.shift_key() { 0.1 } else { 1.0 };
+                let depth = (start as f64 + (pt.x - from.x) / travel * fine).clamp(-1.0, 1.0) as f32;
+                let depth = (depth * 1000.0).round() / 1000.0;
+                if let Some(r) = self.history.doc().mod_routes.get(&route)
+                    && r.depth != depth
+                {
+                    let r = ModRoute { depth, ..r.clone() };
+                    self.edit("modulation depth", vec![Op::SetModRoute { id: route, route: Some(r) }]);
+                }
+            }
             GridDrag::PadNote { module, note, from, start } => {
                 // eight pixels a semitone
                 let to = (start as f64 + ((from.y - pt.y) / 8.0).round()).clamp(0.0, 127.0) as u8;
@@ -5652,8 +5722,33 @@ impl App {
 
     fn end_grid_drag(&mut self, d: GridDrag) {
         self.grid.wire = None;
+        // a new cable dropped on a knob of the patch modulates it
+        if let GridDrag::Wire { from, detach: None, .. } = &d
+            && let Some(l) = self.grid_layout.as_ref()
+            && l.kind == ZoneKind::Instrument
+            && let GridHit::Param(module, key) = l.hit(self.cursor)
+            && module != from.module
+        {
+            let doc = self.history.doc();
+            if doc.routes_to(module, key).any(|r| r.from == *from) {
+                self.grid.knob = Some((module, key));
+                return;
+            }
+            let id = ModRouteId::new();
+            let route = ModRoute {
+                id,
+                zone: l.grid,
+                from: from.clone(),
+                module,
+                param: key.into(),
+                depth: grid::DEFAULT_DEPTH,
+            };
+            self.edit("modulate", vec![Op::SetModRoute { id, route: Some(route) }]);
+            self.grid.knob = Some((module, key));
+            return;
+        }
         match d {
-            GridDrag::Module { .. } | GridDrag::PadNote { .. } => self.history.end_gesture(),
+            GridDrag::Module { .. } | GridDrag::PadNote { .. } | GridDrag::Depth { .. } => self.history.end_gesture(),
             // patching between ports (on a source grid: into a note processor's input)
             GridDrag::Wire { from, detach, .. }
                 if self

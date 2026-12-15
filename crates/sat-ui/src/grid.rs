@@ -67,7 +67,12 @@ pub struct GridView {
     pub dock_scroll: f64,
     /// How far the track list is scrolled, in px.
     pub tracks_scroll: f64,
+    /// The knob under the pointer (or being dragged): its modulation shows.
+    pub knob: Option<(ModuleId, &'static str)>,
 }
+
+/// Modulated knobs' live positions (0–1), one per sounding voice.
+pub type LiveMods = std::collections::HashMap<(ModuleId, String), Vec<f32>>;
 
 /// A module card's geometry.
 #[derive(Debug, Clone, PartialEq)]
@@ -92,6 +97,9 @@ pub struct Card {
     pub pads: Vec<PadRow>,
     /// A drum rack's add-pad button.
     pub add_pad: Option<Rect>,
+    /// Modulation bands showing on parameter rows: the route, the row's
+    /// key, and the band (drag for depth, right-click to remove).
+    pub mods: Vec<(ModRouteId, &'static str, Rect)>,
 }
 
 /// One pad of a drum rack's card: the note it maps and what it plays.
@@ -181,6 +189,9 @@ pub enum GridHit {
     PadRemove(ModuleId, u8),
     /// A drum rack's add-pad button.
     AddPad(ModuleId),
+    /// A modulation band on a parameter row (drag for depth, right-click
+    /// to remove).
+    ModDepth(ModRouteId),
     /// Elsewhere on a module.
     Module(ModuleId),
     /// A clip's inlet.
@@ -366,7 +377,8 @@ pub fn card_h(doc: &Document, m: &Module) -> f64 {
     } else {
         4.0
     };
-    HEADER_H + PORT_H * ports + preview + PARAM_H * rows_of(m).len() as f64 + pads_h(doc, m) + 10.0
+    let rows: f64 = rows_of(m).iter().map(|k| row_h(doc, m.id, *k)).sum();
+    HEADER_H + PORT_H * ports + preview + rows + pads_h(doc, m) + 10.0
 }
 
 /// A card's width.
@@ -395,6 +407,108 @@ pub fn free_pos(doc: &Document, grid: ZoneId) -> (f32, f32) {
     }
     let y = doc.modules_on(grid).map(|m| m.pos.1 + card_h(doc, m) as f32 + 24.0).fold(0.0f32, f32::max);
     (0.0, y)
+}
+
+/// The depth a new modulation route starts at.
+pub const DEFAULT_DEPTH: f32 = 0.25;
+
+/// Height of a modulation band, and the step between stacked bands.
+const BAND_H: f64 = 4.0;
+const BAND_STEP: f64 = 6.0;
+
+/// Most modulation bands a row has room for.
+const MAX_BANDS: usize = 3;
+
+/// A parameter row's height: a modulated knob keeps room under its value
+/// for a band per route (up to [`MAX_BANDS`]), so showing them never moves
+/// the card.
+fn row_h(doc: &Document, module: ModuleId, key: Option<&str>) -> f64 {
+    let n = key.map_or(0, |k| doc.routes_to(module, k).count().min(MAX_BANDS));
+    PARAM_H + if n > 0 { BAND_STEP * n as f64 + 2.0 } else { 0.0 }
+}
+
+/// The top part of parameter row `row`: its fill, name and value.
+pub fn value_rect(row: Rect) -> Rect {
+    Rect::new(row.x0, row.y0, row.x1, row.y0 + PARAM_H - 2.0)
+}
+
+/// The `i`th modulation band of parameter row `row`, stacked down under
+/// its value.
+fn band_rect(row: Rect, i: usize) -> Rect {
+    let y0 = row.y0 + PARAM_H + 1.0 + BAND_STEP * i as f64;
+    Rect::new(row.x0, y0, row.x1, y0 + BAND_H)
+}
+
+/// The routes on knob `(module, key)` whose detail shows: all of them while
+/// the pointer is on the knob, else those from the selected module. At rest
+/// a modulated knob shows only a dot.
+pub fn shown_routes<'a>(
+    doc: &'a Document,
+    view: &GridView,
+    module: ModuleId,
+    key: &'a str,
+) -> Vec<(usize, &'a ModRoute)> {
+    let on_knob = view.knob.is_some_and(|(m, k)| m == module && k == key);
+    doc.routes_to(module, key)
+        .take(MAX_BANDS)
+        .enumerate()
+        .filter(|(_, r)| on_knob || view.selected == Some(r.from.module))
+        .collect()
+}
+
+/// A modulation source's colour: one of the track colours, picked by the
+/// source module so it stays the same wherever it shows.
+pub fn owner_color(th: &Theme, source: ModuleId) -> Rgba {
+    th.track((source.0.as_u128() % 7) as u8 + 1)
+}
+
+/// Swings both ways around the knob (an lfo's main output, random values),
+/// rather than one way from it.
+fn bipolar(doc: &Document, from: &PortRef) -> bool {
+    let kind = doc.modules.get(&from.module).map_or("", |m| m.kind.as_str());
+    matches!((kind, from.port.as_str()), ("lfo", "out") | ("random", _) | ("cv_mix", _) | ("atten", _))
+}
+
+/// Draws a parameter row's modulation: Serum style, each shown route is a
+/// coloured band from the knob's base to where its depth takes it (both
+/// ways for a bipolar source) with the live value riding it as a dot per
+/// voice; at rest a modulated row gets one small dot in its first source's
+/// colour. Returns the live position to show as the row's value, if any.
+#[allow(clippy::too_many_arguments)]
+fn draw_mods(
+    p: &mut Painter<'_>,
+    th: &Theme,
+    doc: &Document,
+    view: &GridView,
+    live: &LiveMods,
+    module: ModuleId,
+    key: &str,
+    row: Rect,
+    base: f64,
+) -> Option<f32> {
+    let first = doc.routes_to(module, key).next()?;
+    let shown = shown_routes(doc, view, module, key);
+    if shown.is_empty() {
+        p.circle(Point::new(row.x0 + 4.0, band_rect(row, 0).center().y), 2.0, owner_color(th, first.from.module));
+        return None;
+    }
+    let voices = live.get(&(module, key.to_string()));
+    let x = |pos: f64| row.x0 + 3.0 + (row.width() - 6.0) * pos.clamp(0.0, 1.0);
+    for (i, r) in shown {
+        let b = band_rect(row, i);
+        let col = owner_color(th, r.from.module);
+        p.rrect(b, 1.5, col.alpha(0.14));
+        let d = r.depth as f64;
+        let (a, z) = if bipolar(doc, &r.from) { (base - d.abs(), base + d.abs()) } else { (base, base + d) };
+        let (a, z) = (x(a.min(z)), x(a.max(z)));
+        p.rrect(Rect::new(a, b.y0, z.max(a + 1.5), b.y1), 1.5, col.alpha(0.85));
+        // the knob's base on the band
+        p.rect(Rect::new(x(base) - 0.5, b.y0 - 1.0, x(base) + 0.5, b.y1 + 1.0), th.c.text_strong.alpha(0.7));
+        for v in voices.into_iter().flatten() {
+            p.circle(Point::new(x(*v as f64), b.center().y), 2.2, th.c.text_max);
+        }
+    }
+    voices.and_then(|v| v.first().copied())
 }
 
 fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2) -> Card {
@@ -429,8 +543,9 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2) -> Card {
     let params = rows_of(m)
         .into_iter()
         .map(|k| {
-            let r = Rect::new(rect.x0 + 8.0, y + 1.0, rect.x1 - 8.0, y + PARAM_H - 1.0);
-            y += PARAM_H;
+            let h = row_h(doc, m.id, k);
+            let r = Rect::new(rect.x0 + 8.0, y + 1.0, rect.x1 - 8.0, y + h - 1.0);
+            y += h;
             (k, r)
         })
         .collect();
@@ -454,7 +569,7 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2) -> Card {
         let cx = rect.center().x;
         add_pad = Some(Rect::new(cx - 11.0, y + 2.0, cx + 11.0, y + PAD_ROW_H - 2.0));
     }
-    Card { module: m.id, rect, header, power, outs, ins, preview, params, pads, add_pad }
+    Card { module: m.id, rect, header, power, outs, ins, preview, params, pads, add_pad, mods: Vec::new() }
 }
 
 /// The editor type of a grid kind, for its area header.
@@ -552,7 +667,15 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &GridView) -> Option<
     let clip_count = if source { doc.clips_on(track).count() } else { 0 };
     let dock_max = (6.0 + clip_count as f64 * (ROW_H + 6.0) - dock_list.height()).max(0.0);
     let dscroll = view.dock_scroll.clamp(0.0, dock_max);
-    let cards: Vec<Card> = doc.modules_on(grid).map(|m| card(doc, m, canvas, view.scroll)).collect();
+    let mut cards: Vec<Card> = doc.modules_on(grid).map(|m| card(doc, m, canvas, view.scroll)).collect();
+    for c in &mut cards {
+        for (k, pr) in &c.params {
+            let Some(key) = k else { continue };
+            for (i, r) in shown_routes(doc, view, c.module, key) {
+                c.mods.push((r.id, key, band_rect(*pr, i)));
+            }
+        }
+    }
     let rows: Vec<DockRow> = doc
         .clips_on(track)
         .filter(|_| source)
@@ -676,6 +799,9 @@ impl GridLayout {
             }
             if c.header.contains(pt) {
                 return GridHit::Header(c.module);
+            }
+            if let Some((id, _, _)) = c.mods.iter().find(|(_, _, r)| r.inset((0.0, 1.5)).contains(pt)) {
+                return GridHit::ModDepth(*id);
             }
             if let Some((Some(k), _)) = c.params.iter().find(|(_, r)| r.contains(pt)) {
                 return GridHit::Param(c.module, k);
@@ -948,6 +1074,7 @@ pub fn draw(
     sounds: &sat_disk::Pool,
     plugins: &PluginViews,
     levels: &crate::mixer::Levels,
+    live: &LiveMods,
     r: Rect,
 ) -> Option<GridLayout> {
     let l = layout(doc, grid, r, view)?;
@@ -1155,7 +1282,9 @@ pub fn draw(
                 icons::draw(p, Icon::Plus, add.inset(-5.0), c.text_strong);
             }
             // parameters
-            for (k, pr) in &card.params {
+            for (k, full) in &card.params {
+                let full = *full;
+                let pr = &value_rect(full);
                 p.rrect(*pr, 3.0, c.bg_field);
                 match k {
                     Some(key) => {
@@ -1192,11 +1321,22 @@ pub fn draw(
                                 Align::Center,
                             );
                         }
+                        // modulation over the base, and the live value while it plays
+                        let now = draw_mods(p, th, doc, view, live, m.id, key, full, spec.pos(v) as f64);
+                        let (shown, vcol) = match now {
+                            Some(pos) => (
+                                spec.at(pos as f64),
+                                doc.routes_to(m.id, key)
+                                    .next()
+                                    .map_or(c.text_strong, |r| owner_color(th, r.from.module)),
+                            ),
+                            None => (v, c.text_strong),
+                        };
                         p.text(
                             pr.x1 - 6.0,
                             pr.center().y,
-                            &spec.show(v),
-                            &TextStyle::mono(11.0, c.text_strong),
+                            &spec.show(shown),
+                            &TextStyle::mono(11.0, vcol),
                             Align::Right,
                         );
                     }
@@ -1256,7 +1396,12 @@ pub fn draw(
         for card in &l.cards {
             let kind = |k: &str| port_kind(doc, card.module, k);
             for (k, at) in &card.outs {
-                port_dot(p, th, *at, port_color(th, kind(k)), l.wires.iter().any(|w| w.from == *at));
+                // an output that modulates knobs counts as patched, with a ring in its colour
+                let routed = doc.mod_routes.values().any(|r| r.from.module == card.module && r.from.port == *k);
+                port_dot(p, th, *at, port_color(th, kind(k)), routed || l.wires.iter().any(|w| w.from == *at));
+                if routed && view.selected == Some(card.module) {
+                    p.circle_stroke(*at, 7.5, 1.5, owner_color(th, card.module));
+                }
             }
             for (k, at) in &card.ins {
                 port_dot(p, th, *at, port_color(th, kind(k)), l.wires.iter().any(|w| w.to == *at));
