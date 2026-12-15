@@ -8,6 +8,8 @@
 //! `SAT_GRID_MENU=1` draws a grid view with its add-module menu open.
 //! `SAT_GRID_CLIPS=<n>` adds n clips to the selected clip's track (to fill the clip dock);
 //! `SAT_GRID_SCROLL=<px>` scrolls the clip dock.
+//! `SAT_FACES=instrument|fx|notes` fills the selected clip's instrument zone (fx zone for `fx`)
+//! with one of every module of that kind, to check their faces.
 //! `SAT_MOD=<words>` routes an lfo and the envelope onto the selected clip's patch filter cutoff
 //! (an lfo is added if there is none), with three voices sounding: `knob` puts the pointer on
 //! the cutoff, `src` selects the lfo; neither leaves the knobs at rest.
@@ -500,6 +502,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if words.contains("src") {
             mod_src = Some(lfo);
         }
+    }
+    if let Ok(which) = std::env::var("SAT_FACES") {
+        let track = demo.doc.clips[&demo.selected].track;
+        let t = &demo.doc.tracks[&track];
+        let zone = match which.as_str() {
+            "fx" => t.fx_zones[0],
+            "notes" => t.source_zone.unwrap(),
+            _ => t.instrument_zone.unwrap(),
+        };
+        let kinds: Vec<&str> = match which.as_str() {
+            "fx" => sat_modules::fx::MODULES.iter().map(|(k, _)| *k).collect(),
+            "notes" => sat_modules::notefx::MODULES.iter().map(|(k, _)| *k).collect(),
+            _ => sat_modules::instrument::MODULES.iter().map(|(k, _)| *k).collect(),
+        };
+        let mut h = sat_doc::History::new(demo.doc.clone(), 4);
+        let old: Vec<_> = h.doc().modules_on(zone).map(|m| sat_doc::Op::RemoveModule { id: m.id }).collect();
+        h.apply("clear", old).unwrap();
+        let (mut x, mut y, mut col_h) = (0.0f32, 0.0f32, 0.0f32);
+        for k in kinds {
+            let (_, op) = sat_modules::add_module(h.doc(), zone, k, (x, y));
+            h.apply("add", [op]).unwrap();
+            let m = h.doc().modules_on(zone).find(|m| m.pos == (x, y)).unwrap().clone();
+            let ch = sat_ui::grid::card_h(h.doc(), &m) as f32;
+            col_h = col_h.max(ch);
+            x += sat_ui::grid::card_w(&m) as f32 + 16.0;
+            if x > 900.0 {
+                x = 0.0;
+                y += col_h + 16.0;
+                col_h = 0.0;
+            }
+        }
+        demo.doc = h.doc().clone();
     }
     let dock_scroll = std::env::var("SAT_GRID_SCROLL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
     let view = match args.next().as_deref() {

@@ -614,6 +614,8 @@ enum AutoDrag {
 enum Target {
     /// The selected clips.
     Clips,
+    /// A module's dropdown: its choices.
+    Choice(ModuleId, &'static str),
     /// Empty timeline on a track (or over the time selection).
     Lane(Option<TrackId>, Ticks),
     /// A track header.
@@ -3497,6 +3499,12 @@ impl App {
                     self.open_path(p);
                 }
             }
+            Act::Pick(n) if matches!(target, Target::Choice(..)) => {
+                if let Target::Choice(module, key) = target {
+                    let target = ParamTarget::Module { module, param: key.into() };
+                    self.edit("choose", vec![Op::SetValue { target, value: n as f32 }]);
+                }
+            }
             Act::Pick(n) => {
                 if let Target::Lanes(t, picks) = target {
                     match picks.get(n as usize).cloned() {
@@ -4649,10 +4657,11 @@ impl App {
                 Some(GridHit::Param(m, k)) => Some((m, k)),
                 Some(GridHit::ModDepth(r)) => self.grid_layout.as_ref().and_then(|l| {
                     let r = doc.mod_routes.get(&r)?;
-                    l.card(r.module)?
-                        .params
+                    let c = l.card(r.module)?;
+                    c.params
                         .iter()
                         .find_map(|(k, _)| k.filter(|k| *k == r.param))
+                        .or_else(|| c.face.iter().find(|k| k.key == r.param).map(|k| k.key))
                         .map(|k| (r.module, k))
                 }),
                 _ => None,
@@ -5412,9 +5421,77 @@ impl App {
             }
             GridHit::Param(id, key) => {
                 self.grid.selected = Some(id);
-                let travel = l.card(id).and_then(|c| c.params.first()).map_or(150.0, |(_, r)| r.width());
                 let target = ParamTarget::Module { module: id, param: key.into() };
-                self.begin_drag(target, Axis::Horizontal { travel }, double);
+                let knob = l.card(id).is_some_and(|c| sat_ui::face::is_knob(&c.face, key));
+                let axis = if knob {
+                    Axis::Vertical { travel: 160.0 }
+                } else {
+                    Axis::Horizontal {
+                        travel: l.card(id).and_then(|c| c.params.first()).map_or(150.0, |(_, r)| r.width()),
+                    }
+                };
+                self.begin_drag(target, axis, double);
+            }
+            GridHit::Choice(id, key) => {
+                self.grid.selected = Some(id);
+                let doc = self.history.doc();
+                let n = match sat_modules::spec(&doc.modules[&id].kind, key).map(|s| s.unit) {
+                    Some(sat_modules::Unit::Choice(names)) => names.len(),
+                    _ => return,
+                };
+                let Some(k) = l.card(id).and_then(|c| c.face.iter().find(|k| k.key == key)) else { return };
+                let target = ParamTarget::Module { module: id, param: key.into() };
+                let value = k.choice_at(pt, n) as f32;
+                if doc.base_value(&target) != Some(value) {
+                    self.edit("choose", vec![Op::SetValue { target, value }]);
+                }
+            }
+            GridHit::Dropdown(id, key) => {
+                self.grid.selected = Some(id);
+                let doc = self.history.doc();
+                let Some(spec) = sat_modules::spec(&doc.modules[&id].kind, key) else { return };
+                let sat_modules::Unit::Choice(names) = spec.unit else { return };
+                let now =
+                    doc.base_value(&ParamTarget::Module { module: id, param: key.into() }).unwrap_or(spec.default);
+                let rows = names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| {
+                        let label = if i == now.round() as usize { format!("{n}  ✓") } else { n.to_string() };
+                        ctx::item(label, "", ctx::Act::Pick(i as u16))
+                    })
+                    .collect();
+                let at = l
+                    .card(id)
+                    .and_then(|c| c.face.iter().find(|k| k.key == key))
+                    .map_or(pt, |k| Point::new(k.rect.x0, k.rect.y1 + 2.0));
+                let window = self.shell.map_or(Rect::ZERO, |sl| Rect::new(0.0, 0.0, sl.topbar.x1, sl.status.y1));
+                self.context = Some((ContextMenu::new(rows, at, window), Target::Choice(id, key)));
+            }
+            GridHit::Graph(id) => {
+                self.grid.selected = Some(id);
+                let doc = self.history.doc();
+                let Some(m) = doc.modules.get(&id) else { return };
+                let Some(g) =
+                    l.card(id).and_then(|c| c.face.iter().find(|k| matches!(k.ctl, sat_ui::face::Ctl::Graph(_))))
+                else {
+                    return;
+                };
+                let near = sat_ui::face::handles(doc, m, g)
+                    .into_iter()
+                    .map(|(k, v, at)| ((at - pt).hypot(), k, v))
+                    .filter(|(d, ..)| *d <= 10.0)
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                if let Some((_, key, vertical)) = near {
+                    let target = ParamTarget::Module { module: id, param: key.into() };
+                    let axis = if vertical {
+                        Axis::Vertical { travel: g.rect.height() - 12.0 }
+                    } else {
+                        Axis::Horizontal { travel: g.rect.width() }
+                    };
+                    self.grid.knob = Some((id, key));
+                    self.begin_drag(target, axis, double);
+                }
             }
             GridHit::Module(id) => self.grid.selected = Some(id),
             GridHit::ModDepth(route) => {

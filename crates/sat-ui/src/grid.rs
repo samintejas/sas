@@ -100,6 +100,12 @@ pub struct Card {
     /// Modulation bands showing on parameter rows: the route, the row's
     /// key, and the band (drag for depth, right-click to remove).
     pub mods: Vec<(ModRouteId, &'static str, Rect)>,
+    /// The module's face: knobs, toggles, dropdowns and displays (empty
+    /// for modules that keep parameter rows).
+    pub face: Vec<crate::face::Control>,
+    /// Modulation rings showing around knobs: the route, the knob's centre
+    /// and the ring's radius (drag for depth, right-click to remove).
+    pub rings: Vec<(ModRouteId, &'static str, Point, f64)>,
 }
 
 /// One pad of a drum rack's card: the note it maps and what it plays.
@@ -192,6 +198,13 @@ pub enum GridHit {
     /// A modulation band on a parameter row (drag for depth, right-click
     /// to remove).
     ModDepth(ModRouteId),
+    /// A row of toggles (which one is under the pointer is up to the
+    /// document: see [`crate::face::Control::choice_at`]).
+    Choice(ModuleId, &'static str),
+    /// A dropdown.
+    Dropdown(ModuleId, &'static str),
+    /// A display (see [`crate::face::handles`] for what it drags).
+    Graph(ModuleId),
     /// Elsewhere on a module.
     Module(ModuleId),
     /// A clip's inlet.
@@ -377,7 +390,11 @@ pub fn card_h(doc: &Document, m: &Module) -> f64 {
     } else {
         4.0
     };
-    let rows: f64 = rows_of(m).iter().map(|k| row_h(doc, m.id, *k)).sum();
+    let rows: f64 = if crate::face::has_face(&m.kind) {
+        crate::face::height(&m.kind)
+    } else {
+        rows_of(m).iter().map(|k| row_h(doc, m.id, *k)).sum()
+    };
     HEADER_H + PORT_H * ports + preview + rows + pads_h(doc, m) + 10.0
 }
 
@@ -464,7 +481,7 @@ pub fn owner_color(th: &Theme, source: ModuleId) -> Rgba {
 
 /// Swings both ways around the knob (an lfo's main output, random values),
 /// rather than one way from it.
-fn bipolar(doc: &Document, from: &PortRef) -> bool {
+pub(crate) fn bipolar(doc: &Document, from: &PortRef) -> bool {
     let kind = doc.modules.get(&from.module).map_or("", |m| m.kind.as_str());
     matches!((kind, from.port.as_str()), ("lfo", "out") | ("random", _) | ("cv_mix", _) | ("atten", _))
 }
@@ -540,7 +557,14 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2) -> Card {
         y += 4.0;
         None
     };
-    let params = rows_of(m)
+    let face = if crate::face::has_face(&m.kind) {
+        let f = crate::face::layout(&m.kind, rect.x0 + 8.0, rect.x1 - 8.0, y);
+        y += crate::face::height(&m.kind);
+        f
+    } else {
+        Vec::new()
+    };
+    let params = if !face.is_empty() { Vec::new() } else { rows_of(m) }
         .into_iter()
         .map(|k| {
             let h = row_h(doc, m.id, k);
@@ -569,7 +593,21 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2) -> Card {
         let cx = rect.center().x;
         add_pad = Some(Rect::new(cx - 11.0, y + 2.0, cx + 11.0, y + PAD_ROW_H - 2.0));
     }
-    Card { module: m.id, rect, header, power, outs, ins, preview, params, pads, add_pad, mods: Vec::new() }
+    Card {
+        module: m.id,
+        rect,
+        header,
+        power,
+        outs,
+        ins,
+        preview,
+        params,
+        pads,
+        add_pad,
+        mods: Vec::new(),
+        face,
+        rings: Vec::new(),
+    }
 }
 
 /// The editor type of a grid kind, for its area header.
@@ -669,6 +707,11 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &GridView) -> Option<
     let dscroll = view.dock_scroll.clamp(0.0, dock_max);
     let mut cards: Vec<Card> = doc.modules_on(grid).map(|m| card(doc, m, canvas, view.scroll)).collect();
     for c in &mut cards {
+        for k in c.face.iter().filter(|k| k.ctl == crate::face::Ctl::Knob) {
+            for (i, r) in shown_routes(doc, view, c.module, k.key) {
+                c.rings.push((r.id, k.key, k.center(), crate::face::ring_r(i)));
+            }
+        }
         for (k, pr) in &c.params {
             let Some(key) = k else { continue };
             for (i, r) in shown_routes(doc, view, c.module, key) {
@@ -799,6 +842,18 @@ impl GridLayout {
             }
             if c.header.contains(pt) {
                 return GridHit::Header(c.module);
+            }
+            if let Some((id, ..)) = c.rings.iter().find(|(_, _, ctr, r)| ((pt - *ctr).hypot() - r).abs() <= 3.0) {
+                return GridHit::ModDepth(*id);
+            }
+            if let Some(k) = c.face.iter().find(|k| k.rect.contains(pt)) {
+                use crate::face::Ctl;
+                return match k.ctl {
+                    Ctl::Knob => GridHit::Param(c.module, k.key),
+                    Ctl::Seg(_) => GridHit::Choice(c.module, k.key),
+                    Ctl::Drop => GridHit::Dropdown(c.module, k.key),
+                    Ctl::Graph(_) => GridHit::Graph(c.module),
+                };
             }
             if let Some((id, _, _)) = c.mods.iter().find(|(_, _, r)| r.inset((0.0, 1.5)).contains(pt)) {
                 return GridHit::ModDepth(*id);
@@ -1280,6 +1335,10 @@ pub fn draw(
             if let Some(add) = card.add_pad {
                 p.rrect(add, 4.0, c.bg_control);
                 icons::draw(p, Icon::Plus, add.inset(-5.0), c.text_strong);
+            }
+            if !card.face.is_empty() {
+                let cx = crate::face::Ctx { doc, view, live, macro_color: crate::macros::kind_color(l.kind) };
+                crate::face::draw(p, th, &cx, m, &card.face);
             }
             // parameters
             for (k, full) in &card.params {

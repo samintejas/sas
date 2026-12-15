@@ -644,14 +644,23 @@ mod grid {
         let kind = |k: &str| l.cards.iter().find(|c| d.doc.modules[&c.module].kind == k).unwrap();
         let filter = kind(ins::FILTER);
         assert!(filter.preview.is_none());
-        assert_eq!(filter.params.len(), 5);
+        // a face: type toggles, the response, then knobs
+        assert!(filter.params.is_empty());
+        assert_eq!(filter.face.len(), 6);
+        use sat_ui::face::Ctl;
+        let ctl = |k: &str| *filter.face.iter().find(|c| c.key == k).unwrap();
+        assert_eq!(ctl("mode").ctl, Ctl::Seg(sat_ui::face::Glyphs::Filter));
+        assert!(filter.face.iter().any(|c| matches!(c.ctl, Ctl::Graph(_))));
         let (key, at) = filter.ins[1];
         assert_eq!(key, "cutoff");
         assert_eq!(at.x, filter.rect.x0, "inputs on the left");
         assert_eq!(l.hit(at), GridHit::In(filter.module, "cutoff"));
         assert_eq!(l.input_near(Point::new(at.x - 10.0, at.y + 4.0)), Some((filter.module, "cutoff")));
         assert_eq!(l.input_near(l.canvas.center() + Vec2::new(0.0, 200.0)), None);
-        assert_eq!(l.hit(filter.params[1].1.center()), GridHit::Param(filter.module, "cutoff"));
+        assert_eq!(l.hit(ctl("cutoff").center()), GridHit::Param(filter.module, "cutoff"));
+        assert_eq!(l.hit(ctl("mode").rect.center()), GridHit::Choice(filter.module, "mode"));
+        let graph = filter.face.iter().find(|c| matches!(c.ctl, Ctl::Graph(_))).unwrap();
+        assert_eq!(l.hit(graph.rect.center()), GridHit::Graph(filter.module));
         assert_eq!(l.hit(filter.outs[0].1), GridHit::Out(filter.module, "out"));
         // the menu lists instrument modules
         let open = layout(&d.doc, grid, area(), &GridView { menu: true, ..Default::default() }).unwrap();
