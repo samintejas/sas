@@ -62,6 +62,9 @@ pub enum Param {
         /// Parameter index.
         index: u8,
     },
+    /// A modulation source's value (a macro), read by every [`ParamMod`]
+    /// with a term on it. Reaches the schedule whatever the node.
+    ModSource(u16),
 }
 
 /// A stereo buffer.
@@ -568,6 +571,8 @@ struct Pending {
 /// Collects nodes in any order; [`ScheduleBuilder::build`] sorts them.
 pub struct ScheduleBuilder {
     autos: Vec<ParamAuto>,
+    mods: Vec<ParamMod>,
+    sources: Vec<f32>,
     nodes: Vec<Pending>,
     clicks: crate::ClickGrid,
     sample_rate: f64,
@@ -579,6 +584,8 @@ impl ScheduleBuilder {
     pub fn new(sample_rate: f64, max_block: usize) -> ScheduleBuilder {
         ScheduleBuilder {
             autos: Vec::new(),
+            mods: Vec::new(),
+            sources: Vec::new(),
             nodes: Vec::new(),
             clicks: crate::ClickGrid::default(),
             sample_rate,
@@ -600,6 +607,19 @@ impl ScheduleBuilder {
     /// Adds a parameter driven by clip lanes.
     pub fn param_auto(&mut self, a: ParamAuto) -> &mut Self {
         self.autos.push(a);
+        self
+    }
+
+    /// Adds a modulation source (a macro) with its current value, and
+    /// returns its index for [`Param::ModSource`] and [`ParamMod::with_term`].
+    pub fn mod_source(&mut self, value: f32) -> u16 {
+        self.sources.push(value);
+        (self.sources.len() - 1) as u16
+    }
+
+    /// Adds a modulated parameter.
+    pub fn param_mod(&mut self, m: ParamMod) -> &mut Self {
+        self.mods.push(m);
         self
     }
 
@@ -678,6 +698,9 @@ impl ScheduleBuilder {
         by_id.sort();
         Ok(Schedule {
             autos: self.autos,
+            mods: self.mods,
+            sources: self.sources,
+            mods_dirty: true,
             graph: Arc::new(Graph::new(nodes, tasks, self.max_block, self.sample_rate)),
             by_id,
             output: new_index[out_old],
@@ -797,11 +820,93 @@ impl ParamAuto {
     }
 }
 
+/// Most modulation terms on one parameter.
+pub const MOD_TERMS: usize = 8;
+
+/// How a knob position (0 to 1) maps to a parameter's value, the way the
+/// document's parameter specs map it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModCurve {
+    /// Value at position 0.
+    pub min: f32,
+    /// Value at position 1.
+    pub max: f32,
+    /// Exponential (frequencies and times) rather than linear.
+    pub log: bool,
+    /// Whole numbers only (choices, notes, semitones).
+    pub whole: bool,
+}
+
+impl ModCurve {
+    /// The value at knob position `pos`, rounded as the document rounds it.
+    pub fn at(&self, pos: f64) -> f32 {
+        let k = pos.clamp(0.0, 1.0) as f32;
+        let v = if self.log { self.min * (self.max / self.min).powf(k) } else { self.min + k * (self.max - self.min) };
+        if self.whole {
+            v.round()
+        } else if self.log {
+            let mag = 10f32.powf(v.abs().log10().floor() - 2.0);
+            (v / mag).round() * mag
+        } else {
+            (v * 100.0).round() / 100.0
+        }
+    }
+}
+
+/// A node parameter whose value is its base knob position plus the sum of
+/// its modulation terms (each a source times a depth), mapped through its
+/// curve. Set on the automation grid, whenever a source has changed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParamMod {
+    /// The node and parameter driven.
+    pub node: NodeId,
+    /// See `node`.
+    pub param: Param,
+    /// Base knob position, 0 to 1.
+    pub base: f32,
+    /// Position to value.
+    pub curve: ModCurve,
+    terms: [(u16, f32); MOD_TERMS],
+    n: usize,
+    last: Option<f32>,
+}
+
+impl ParamMod {
+    /// A parameter at knob position `base` with no modulation yet.
+    pub fn new(node: NodeId, param: Param, base: f32, curve: ModCurve) -> ParamMod {
+        ParamMod { node, param, base, curve, terms: [(0, 0.0); MOD_TERMS], n: 0, last: None }
+    }
+
+    /// The same, with source `source` moving it by `depth` (knob travel per
+    /// unit of source); terms past [`MOD_TERMS`] are dropped.
+    pub fn with_term(mut self, source: u16, depth: f32) -> ParamMod {
+        if self.n < MOD_TERMS {
+            self.terms[self.n] = (source, depth);
+            self.n += 1;
+        }
+        self
+    }
+
+    /// Its value with `sources` as they stand.
+    pub fn value(&self, sources: &[f32]) -> f32 {
+        let mut pos = self.base;
+        for &(s, d) in &self.terms[..self.n] {
+            pos += d * sources.get(s as usize).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        }
+        self.curve.at(pos as f64)
+    }
+}
+
 /// A compiled, ready-to-run schedule. Built off the audio thread; running it
 /// never allocates.
 #[derive(Debug)]
 pub struct Schedule {
     autos: Vec<ParamAuto>,
+    mods: Vec<ParamMod>,
+    /// Modulation source values, by index.
+    sources: Vec<f32>,
+    /// A source changed since the modulated parameters were last set.
+    mods_dirty: bool,
     /// Nodes and buffers, shared with worker threads during a job.
     graph: Arc<Graph>,
     by_id: Vec<(NodeId, u32)>,
@@ -816,6 +921,9 @@ impl Clone for Schedule {
     fn clone(&self) -> Schedule {
         Schedule {
             autos: self.autos.clone(),
+            mods: self.mods.clone(),
+            sources: self.sources.clone(),
+            mods_dirty: self.mods_dirty,
             graph: Arc::new((*self.graph).clone()),
             by_id: self.by_id.clone(),
             output: self.output,
@@ -889,6 +997,18 @@ impl Schedule {
 
     /// Sets a parameter. Returns false if the node or parameter does not exist.
     pub fn set_param(&mut self, id: NodeId, p: Param, v: f32) -> bool {
+        if let Param::ModSource(s) = p {
+            return match self.sources.get_mut(s as usize) {
+                Some(x) => {
+                    if *x != v {
+                        *x = v;
+                        self.mods_dirty = true;
+                    }
+                    true
+                }
+                None => false,
+            };
+        }
         let Some(i) = self.index_of(id) else { return false };
         let node = self.node_mut(i);
         match (&mut node.kind, p) {
@@ -1069,7 +1189,8 @@ impl Schedule {
         debug_assert!(off + len <= self.max_block);
         // workers help only where there are tasks to share
         let mut pool = pool.filter(|p| p.workers() > 0 && self.graph.tasks.len() > 1);
-        let Some(p0) = pos.filter(|_| !self.autos.is_empty()) else {
+        let Some(p0) = pos.filter(|_| !self.autos.is_empty() || !self.mods.is_empty()) else {
+            self.run_mods();
             return self.run_nodes(Job { off, len, pos, recording }, pool);
         };
         // lane-driven parameters change on a fixed grid of the timeline, so a
@@ -1079,6 +1200,7 @@ impl Schedule {
             let p = p0 + k as i64;
             let n = ((AUTO_STEP - p.rem_euclid(AUTO_STEP)) as usize).min(len - k);
             self.run_autos(p);
+            self.run_mods();
             self.run_nodes(Job { off: off + k, len: n, pos: Some(p), recording }, pool.as_deref_mut());
             k += n;
         }
@@ -1121,6 +1243,24 @@ impl Schedule {
         self.autos = autos;
     }
 
+    /// Sets every modulated parameter whose value changed, if a source has
+    /// changed since the last call.
+    fn run_mods(&mut self) {
+        if !self.mods_dirty || self.mods.is_empty() {
+            return;
+        }
+        self.mods_dirty = false;
+        let mut mods = std::mem::take(&mut self.mods);
+        for m in &mut mods {
+            let v = m.value(&self.sources);
+            if m.last != Some(v) {
+                self.set_param(m.node, m.param, v);
+                m.last = Some(v);
+            }
+        }
+        self.mods = mods;
+    }
+
     /// The output buffer.
     pub(crate) fn output(&mut self) -> &Buf {
         let o = self.output;
@@ -1131,6 +1271,20 @@ impl Schedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modulated_parameters_sum_their_terms_in_knob_space() {
+        let hz = ModCurve { min: 20.0, max: 20_000.0, log: true, whole: false };
+        let m = ParamMod::new(NodeId(1), Param::GainDb, 0.25, hz).with_term(0, 0.5).with_term(1, -0.25);
+        // 0.25 + 0.5 x 0.5 - 0.25 x 0 = 0.5: the middle of a log knob
+        assert_eq!(m.value(&[0.5, 0.0]), 632.0);
+        // sources clamp to 0..1 (0.25 + 0.5 x 1 = 0.75), and so does the knob
+        assert_eq!(m.value(&[9.0, 0.0]), m.value(&[1.0, 0.0]));
+        assert_eq!(m.value(&[0.0, 1.0]), 20.0);
+        assert_eq!(ParamMod::new(NodeId(1), Param::GainDb, 0.75, hz).with_term(0, 1.0).value(&[1.0]), 20_000.0);
+        let semis = ModCurve { min: -24.0, max: 24.0, log: false, whole: true };
+        assert_eq!(ParamMod::new(NodeId(1), Param::GainDb, 0.5, semis).with_term(0, 0.1).value(&[1.0]), 5.0);
+    }
 
     #[test]
     fn meter_keeps_the_highest_peak_until_taken() {

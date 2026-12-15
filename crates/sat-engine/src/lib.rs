@@ -44,7 +44,7 @@ pub use onsets::{MIN_GAP_S, onsets};
 pub use parallel::{MAX_WORKERS, auto_workers, workers_for};
 pub use player::{AudioPlayer, AudioSeg, GRAIN, WarpMap};
 pub use sampler::{PlayMode, SLICE_BASE, Sample};
-pub use schedule::{AutoClips, AutoSpan, ClipAuto, ClipEnvelope, LaneLaunch, ParamAuto};
+pub use schedule::{AutoClips, AutoSpan, ClipAuto, ClipEnvelope, LaneLaunch, MOD_TERMS, ModCurve, ParamAuto, ParamMod};
 pub use schedule::{Buf, Meter, NodeId, NodeKind, Param, Schedule, ScheduleBuilder, ScheduleError, Strip, db_to_gain};
 pub use sequencer::SessionClip;
 pub use synth::{NoteEvent, NoteExpr, Rolled, Synth, SynthParam, Wave};
