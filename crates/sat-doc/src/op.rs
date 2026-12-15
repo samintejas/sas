@@ -46,15 +46,15 @@ pub enum TrackFlag {
     Arm,
 }
 
-/// Grid ids for a new track. Tracks need all three; groups and returns only `fx`.
+/// Zone ids for a new track. Tracks need all three; groups and returns only `fx`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct NewGrids {
+pub struct NewZones {
     /// Source grid (tracks only).
-    pub source: Option<GridId>,
+    pub source: Option<ZoneId>,
     /// Instrument grid (tracks only).
-    pub instrument: Option<GridId>,
+    pub instrument: Option<ZoneId>,
     /// The first fx grid.
-    pub fx: GridId,
+    pub fx: ZoneId,
 }
 
 /// A clip's editable properties; `None` leaves a field as it is.
@@ -89,7 +89,7 @@ pub enum Op {
         color: Color,
         parent: Option<TrackId>,
         index: usize,
-        grids: NewGrids,
+        grids: NewZones,
     },
     /// Removes a track node, everything under it, and everything that refers to it.
     RemoveTrack { id: TrackId },
@@ -112,11 +112,11 @@ pub enum Op {
 
     // --- grids and modules ---
     /// Adds an fx grid to a node at `index` in its fx chain (clamped).
-    AddFxGrid { id: GridId, track: TrackId, index: usize },
+    AddFxZone { id: ZoneId, track: TrackId, index: usize },
     /// Removes an fx grid and its modules and cables.
-    RemoveFxGrid { id: GridId },
+    RemoveFxZone { id: ZoneId },
     /// Adds a module to a grid.
-    AddModule { id: ModuleId, grid: GridId, kind: String, name: String, params: OrdMap<String, f32>, pos: (f32, f32) },
+    AddModule { id: ModuleId, grid: ZoneId, kind: String, name: String, params: OrdMap<String, f32>, pos: (f32, f32) },
     /// Removes a module, its cables and its patterns.
     RemoveModule { id: ModuleId },
     /// Moves a module on the canvas.
@@ -140,7 +140,7 @@ pub enum Op {
     /// Sets the base value of a parameter, macro, fader, pan or send level.
     SetValue { target: ParamTarget, value: f32 },
     /// Assigns (names and binds) or clears one of a grid's macros.
-    SetMacroSlot { grid: GridId, index: u8, slot: Option<MacroSlot> },
+    SetMacroSlot { grid: ZoneId, index: u8, slot: Option<MacroSlot> },
 
     // --- clips and patterns ---
     /// Adds a clip (a dock slot) to a track.
@@ -295,8 +295,8 @@ fn check_parent(d: &Document, parent: Option<TrackId>) -> Result<(), OpError> {
     Ok(())
 }
 
-fn check_grid_free(d: &Document, id: GridId) -> Result<(), OpError> {
-    if d.grids.contains_key(&id) { Err(exists("grid", id)) } else { Ok(()) }
+fn check_grid_free(d: &Document, id: ZoneId) -> Result<(), OpError> {
+    if d.zones.contains_key(&id) { Err(exists("grid", id)) } else { Ok(()) }
 }
 
 fn sort_notes(notes: &mut Vector<Note>) {
@@ -320,13 +320,13 @@ fn check_note(n: &Note) -> Result<(), OpError> {
 }
 
 /// Removes a grid and everything on it.
-fn drop_grid(d: &mut Document, g: GridId) {
+fn drop_grid(d: &mut Document, g: ZoneId) {
     let mods: Vec<ModuleId> = d.modules_on(g).map(|m| m.id).collect();
     for m in mods {
         drop_module(d, m);
     }
-    d.midi_map.retain(|_, t| !matches!(t, ParamTarget::Macro { grid, .. } if *grid == g));
-    d.grids.remove(&g);
+    d.midi_map.retain(|_, t| !matches!(t, ParamTarget::Macro { zone: grid, .. } if *grid == g));
+    d.zones.remove(&g);
 }
 
 fn drop_module(d: &mut Document, m: ModuleId) {
@@ -339,7 +339,7 @@ fn drop_module(d: &mut Document, m: ModuleId) {
     drop_auto_clips(d, hit);
     // macros stop driving it
     let drives = |s: &MacroSlot| s.binds.iter().any(|b| b.module == m);
-    d.grids.update_where(
+    d.zones.update_where(
         |g| g.slots.values().any(drives),
         |g| g.slots.update_where(drives, |s| s.binds.retain(|b| b.module != m)),
     );
@@ -377,9 +377,9 @@ fn target_mentions_track(t: &ParamTarget, d: &Document, track: TrackId) -> bool 
     match t {
         ParamTarget::Gain(x) | ParamTarget::Pan(x) => *x == track,
         ParamTarget::SendLevel { track: a, target: b } => *a == track || *b == track,
-        ParamTarget::Macro { grid, .. } => d.grids.get(grid).is_none_or(|g| g.track == track),
+        ParamTarget::Macro { zone: grid, .. } => d.zones.get(grid).is_none_or(|g| g.track == track),
         ParamTarget::Module { module, .. } => {
-            d.modules.get(module).is_none_or(|m| d.grids.get(&m.grid).is_none_or(|g| g.track == track))
+            d.modules.get(module).is_none_or(|m| d.zones.get(&m.zone).is_none_or(|g| g.track == track))
         }
         ParamTarget::Tempo => false,
     }
@@ -404,7 +404,7 @@ fn drop_track(d: &mut Document, id: TrackId) {
     for k in knobs_gone {
         d.midi_map.remove(&k);
     }
-    for g in t.source_grid.into_iter().chain(t.instrument_grid).chain(t.fx_grids.iter().copied()) {
+    for g in t.source_zone.into_iter().chain(t.instrument_zone).chain(t.fx_zones.iter().copied()) {
         drop_grid(d, g);
     }
     d.slots.retain(|(_, tr), _| *tr != id);
@@ -445,10 +445,10 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                 (false, None, None) => (None, None),
                 (false, _, _) => return Err(OpError::NotAllowed("only tracks have source and instrument grids")),
             };
-            let mut new_grids = vec![(grids.fx, GridKind::Fx)];
+            let mut new_grids = vec![(grids.fx, ZoneKind::Fx)];
             if let (Some(s), Some(i)) = (src, ins) {
-                new_grids.push((s, GridKind::Source));
-                new_grids.push((i, GridKind::Instrument));
+                new_grids.push((s, ZoneKind::Source));
+                new_grids.push((i, ZoneKind::Instrument));
             }
             for (i, (g, _)) in new_grids.iter().enumerate() {
                 check_grid_free(d, *g)?;
@@ -457,7 +457,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                 }
             }
             for (g, k) in new_grids {
-                d.grids.insert(g, Grid::new(g, id, k));
+                d.zones.insert(g, Zone::new(g, id, k));
             }
             d.tracks.insert(
                 id,
@@ -470,9 +470,9 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     color,
                     mixer: Mixer::default(),
                     sends: Vector::new(),
-                    source_grid: src,
-                    instrument_grid: ins,
-                    fx_grids: Vector::unit(grids.fx),
+                    source_zone: src,
+                    instrument_zone: ins,
+                    fx_zones: Vector::unit(grids.fx),
                     armed: false,
                     monitor: if kind.has_clips() { Monitor::Auto } else { Monitor::Off },
                     frozen: None,
@@ -580,22 +580,22 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             d.lanes.retain(|_, l| l.target != ParamTarget::SendLevel { track: from, target });
             Structure
         }
-        Op::AddFxGrid { id, track: t, index } => {
+        Op::AddFxZone { id, track: t, index } => {
             track(d, t)?;
             check_grid_free(d, id)?;
-            d.grids.insert(id, Grid::new(id, t, GridKind::Fx));
-            insert_at(&mut d.tracks.get_mut(&t).unwrap().fx_grids, index, id);
+            d.zones.insert(id, Zone::new(id, t, ZoneKind::Fx));
+            insert_at(&mut d.tracks.get_mut(&t).unwrap().fx_zones, index, id);
             Structure
         }
-        Op::RemoveFxGrid { id } => {
-            let g = d.grids.get(&id).ok_or_else(|| nf("grid", id))?;
-            if g.kind != GridKind::Fx {
+        Op::RemoveFxZone { id } => {
+            let g = d.zones.get(&id).ok_or_else(|| nf("grid", id))?;
+            if g.kind != ZoneKind::Fx {
                 return Err(OpError::NotAllowed("only fx grids can be removed"));
             }
             let t = g.track;
-            remove_from(&mut d.tracks.get_mut(&t).unwrap().fx_grids, &id);
-            d.lanes.retain(|_, l| !matches!(l.target, ParamTarget::Macro { grid, .. } if grid == id));
-            let hit = |k: &ParamTarget| matches!(k, ParamTarget::Macro { grid, .. } if *grid == id);
+            remove_from(&mut d.tracks.get_mut(&t).unwrap().fx_zones, &id);
+            d.lanes.retain(|_, l| !matches!(l.target, ParamTarget::Macro { zone: grid, .. } if grid == id));
+            let hit = |k: &ParamTarget| matches!(k, ParamTarget::Macro { zone: grid, .. } if *grid == id);
             d.clips.update_where(|c| c.snapshot.keys().any(hit), |c| c.snapshot.retain(|k, _| !hit(k)));
             drop_auto_clips(d, hit);
             drop_grid(d, id);
@@ -605,7 +605,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             if d.modules.contains_key(&id) {
                 return Err(exists("module", id));
             }
-            if !d.grids.contains_key(&grid) {
+            if !d.zones.contains_key(&grid) {
                 return Err(nf("grid", grid));
             }
             for v in params.values() {
@@ -613,7 +613,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             }
             d.modules.insert(
                 id,
-                Module { id, grid, kind, name, params, pos, audio: None, plugin: None, slices: Vector::new() },
+                Module { id, zone: grid, kind, name, params, pos, audio: None, plugin: None, slices: Vector::new() },
             );
             Structure
         }
@@ -681,10 +681,10 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             if d.cables.contains_key(&id) {
                 return Err(exists("cable", id));
             }
-            let grid = d.modules.get(&from.module).ok_or_else(|| nf("module", from.module))?.grid;
+            let grid = d.modules.get(&from.module).ok_or_else(|| nf("module", from.module))?.zone;
             match &to {
                 Endpoint::Port(p) => {
-                    let g2 = d.modules.get(&p.module).ok_or_else(|| nf("module", p.module))?.grid;
+                    let g2 = d.modules.get(&p.module).ok_or_else(|| nf("module", p.module))?.zone;
                     if g2 != grid {
                         return Err(OpError::NotAllowed("cables stay on one grid"));
                     }
@@ -694,7 +694,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                 }
                 Endpoint::Inlet(c) => {
                     let clip = d.clips.get(c).ok_or_else(|| nf("clip", c))?;
-                    if d.tracks[&clip.track].source_grid != Some(grid) {
+                    if d.tracks[&clip.track].source_zone != Some(grid) {
                         return Err(OpError::NotAllowed("inlets are on the clip's own source grid"));
                     }
                     if d.inlet_cable(*c).is_some() {
@@ -708,7 +708,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             if d.cables.values().any(|c| c.from == from && c.to == to) {
                 return Err(OpError::NotAllowed("already connected"));
             }
-            d.cables.insert(id, Cable { id, grid, from, to });
+            d.cables.insert(id, Cable { id, zone: grid, from, to });
             Structure
         }
         Op::Disconnect { id } => {
@@ -722,8 +722,8 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     let m = d.modules.get_mut(module).ok_or_else(|| nf("module", module))?;
                     m.params.insert(param.clone(), value);
                 }
-                ParamTarget::Macro { grid, index } => {
-                    let g = d.grids.get_mut(grid).ok_or_else(|| nf("grid", grid))?;
+                ParamTarget::Macro { zone: grid, index } => {
+                    let g = d.zones.get_mut(grid).ok_or_else(|| nf("grid", grid))?;
                     *g.macros.get_mut(*index as usize).ok_or(OpError::BadValue("macro index"))? = value;
                 }
                 ParamTarget::Gain(t) => d.tracks.get_mut(t).ok_or_else(|| nf("track", t))?.mixer.gain_db = value,
@@ -744,7 +744,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             if let Some(s) = &slot {
                 for b in s.binds.iter() {
                     let m = d.modules.get(&b.module).ok_or_else(|| nf("module", b.module))?;
-                    if m.grid != grid {
+                    if m.zone != grid {
                         return Err(OpError::NotAllowed("macros drive modules on their own grid"));
                     }
                     finite(b.lo, "macro range must be finite")?;
@@ -754,7 +754,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     }
                 }
             }
-            let g = d.grids.get_mut(&grid).ok_or_else(|| nf("grid", grid))?;
+            let g = d.zones.get_mut(&grid).ok_or_else(|| nf("grid", grid))?;
             match slot {
                 Some(s) => {
                     g.slots.insert(index, s);
@@ -836,7 +836,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     if d.cables.contains_key(&cid) {
                         return Err(exists("cable", cid));
                     }
-                    d.cables.insert(cid, Cable { id: cid, grid: f.grid, from: f.from, to: Endpoint::Inlet(id) });
+                    d.cables.insert(cid, Cable { id: cid, zone: f.zone, from: f.from, to: Endpoint::Inlet(id) });
                 }
                 (Some(_), None) => return Err(OpError::NotAllowed("a wired clip's copy needs a cable id")),
                 (None, _) => {}
@@ -920,7 +920,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
         Op::WritePattern { module, clip, mut notes } => {
             let m = d.modules.get(&module).ok_or_else(|| nf("module", module))?;
             let c = d.clips.get(&clip).ok_or_else(|| nf("clip", clip))?;
-            if d.grids[&m.grid].kind != GridKind::Source || d.tracks[&c.track].source_grid != Some(m.grid) {
+            if d.zones[&m.zone].kind != ZoneKind::Source || d.tracks[&c.track].source_zone != Some(m.zone) {
                 return Err(OpError::NotAllowed("patterns belong to source modules on the clip's track"));
             }
             for n in notes.iter() {
@@ -938,7 +938,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
         Op::WriteChords { module, clip, mut chords } => {
             let m = d.modules.get(&module).ok_or_else(|| nf("module", module))?;
             let c = d.clips.get(&clip).ok_or_else(|| nf("clip", clip))?;
-            if d.grids[&m.grid].kind != GridKind::Source || d.tracks[&c.track].source_grid != Some(m.grid) {
+            if d.zones[&m.zone].kind != ZoneKind::Source || d.tracks[&c.track].source_zone != Some(m.zone) {
                 return Err(OpError::NotAllowed("patterns belong to source modules on the clip's track"));
             }
             for k in chords.iter() {
@@ -961,7 +961,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
         Op::SetSteps { module, clip, steps } => {
             let m = d.modules.get(&module).ok_or_else(|| nf("module", module))?;
             let c = d.clips.get(&clip).ok_or_else(|| nf("clip", clip))?;
-            if d.grids[&m.grid].kind != GridKind::Source || d.tracks[&c.track].source_grid != Some(m.grid) {
+            if d.zones[&m.zone].kind != ZoneKind::Source || d.tracks[&c.track].source_zone != Some(m.zone) {
                 return Err(OpError::NotAllowed("patterns belong to source modules on the clip's track"));
             }
             if steps.iter().any(|s| !s.valid()) {
@@ -1178,14 +1178,14 @@ impl Op {
     /// Adds a track with fresh ids for it and its grids.
     pub fn add_track(name: impl Into<String>, parent: Option<TrackId>, index: usize) -> (TrackId, Op) {
         let id = TrackId::new();
-        let grids = NewGrids { source: Some(GridId::new()), instrument: Some(GridId::new()), fx: GridId::new() };
+        let grids = NewZones { source: Some(ZoneId::new()), instrument: Some(ZoneId::new()), fx: ZoneId::new() };
         (id, Op::AddTrack { id, kind: TrackKind::Track, name: name.into(), color: Color(0), parent, index, grids })
     }
 
     /// Adds a group or return with fresh ids.
     pub fn add_bus(kind: TrackKind, name: impl Into<String>, parent: Option<TrackId>, index: usize) -> (TrackId, Op) {
         let id = TrackId::new();
-        let grids = NewGrids { source: None, instrument: None, fx: GridId::new() };
+        let grids = NewZones { source: None, instrument: None, fx: ZoneId::new() };
         (id, Op::AddTrack { id, kind, name: name.into(), color: Color(0), parent, index, grids })
     }
 }

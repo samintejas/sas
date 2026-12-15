@@ -29,8 +29,9 @@ pub struct Document {
     pub root: Vector<TrackId>,
     /// All track nodes.
     pub tracks: OrdMap<TrackId, Track>,
-    /// All grids.
-    pub grids: OrdMap<GridId, Grid>,
+    /// All zones (a track patch's source, instrument and fx parts).
+    #[serde(alias = "grids")]
+    pub zones: OrdMap<ZoneId, Zone>,
     /// All modules.
     pub modules: OrdMap<ModuleId, Module>,
     /// All cables.
@@ -76,11 +77,11 @@ pub struct Document {
 impl Document {
     /// An empty project: master with one fx grid, a tempo lane at 120 bpm, 4/4.
     pub fn new(seed: u64) -> Document {
-        Document::with_ids(seed, TrackId::new(), GridId::new(), LaneId::new())
+        Document::with_ids(seed, TrackId::new(), ZoneId::new(), LaneId::new())
     }
 
     /// Like [`Document::new`] with fixed ids, for tests and reproducible files.
-    pub fn with_ids(seed: u64, master: TrackId, master_fx: GridId, tempo_lane: LaneId) -> Document {
+    pub fn with_ids(seed: u64, master: TrackId, master_fx: ZoneId, tempo_lane: LaneId) -> Document {
         let master_track = Track {
             id: master,
             name: "master".into(),
@@ -90,14 +91,14 @@ impl Document {
             color: Color(0),
             mixer: Mixer::default(),
             sends: Vector::new(),
-            source_grid: None,
-            instrument_grid: None,
-            fx_grids: Vector::unit(master_fx),
+            source_zone: None,
+            instrument_zone: None,
+            fx_zones: Vector::unit(master_fx),
             armed: false,
             monitor: Monitor::Off,
             frozen: None,
         };
-        let fx = Grid::new(master_fx, master, GridKind::Fx);
+        let fx = Zone::new(master_fx, master, ZoneKind::Fx);
         let tempo = Lane {
             id: tempo_lane,
             target: ParamTarget::Tempo,
@@ -110,7 +111,7 @@ impl Document {
             meter: Vector::unit(MeterChange { tick: Ticks::ZERO, sig: TimeSig::FOUR_FOUR }),
             root: Vector::new(),
             tracks: OrdMap::unit(master, master_track),
-            grids: OrdMap::unit(master_fx, fx),
+            zones: OrdMap::unit(master_fx, fx),
             modules: OrdMap::new(),
             cables: OrdMap::new(),
             clips: OrdMap::new(),
@@ -169,13 +170,13 @@ impl Document {
     }
 
     /// The modules on a grid.
-    pub fn modules_on(&self, grid: GridId) -> impl Iterator<Item = &Module> {
-        self.modules.values().filter(move |m| m.grid == grid)
+    pub fn modules_on(&self, grid: ZoneId) -> impl Iterator<Item = &Module> {
+        self.modules.values().filter(move |m| m.zone == grid)
     }
 
     /// The cables on a grid.
-    pub fn cables_on(&self, grid: GridId) -> impl Iterator<Item = &Cable> {
-        self.cables.values().filter(move |c| c.grid == grid)
+    pub fn cables_on(&self, grid: ZoneId) -> impl Iterator<Item = &Cable> {
+        self.cables.values().filter(move |c| c.zone == grid)
     }
 
     /// The note and audio clips on a track (not its automation clips).
@@ -199,9 +200,9 @@ impl Document {
         match target {
             ParamTarget::Gain(t) | ParamTarget::Pan(t) => Some(*t),
             ParamTarget::Module { module, .. } => {
-                self.modules.get(module).and_then(|m| self.grids.get(&m.grid)).map(|g| g.track)
+                self.modules.get(module).and_then(|m| self.zones.get(&m.zone)).map(|g| g.track)
             }
-            ParamTarget::Macro { grid, .. } => self.grids.get(grid).map(|g| g.track),
+            ParamTarget::Macro { zone: grid, .. } => self.zones.get(grid).map(|g| g.track),
             ParamTarget::SendLevel { track, .. } => Some(*track),
             ParamTarget::Tempo => None,
         }
@@ -221,7 +222,7 @@ impl Document {
     pub fn base_value(&self, target: &ParamTarget) -> Option<f32> {
         match target {
             ParamTarget::Module { module, param } => self.modules.get(module)?.params.get(param).copied(),
-            ParamTarget::Macro { grid, index } => self.grids.get(grid)?.macros.get(*index as usize).copied(),
+            ParamTarget::Macro { zone: grid, index } => self.zones.get(grid)?.macros.get(*index as usize).copied(),
             ParamTarget::Gain(t) => Some(self.tracks.get(t)?.mixer.gain_db),
             ParamTarget::Pan(t) => Some(self.tracks.get(t)?.mixer.pan),
             ParamTarget::SendLevel { track, target } => {

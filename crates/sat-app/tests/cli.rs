@@ -39,7 +39,7 @@ fn demo_bundle(dir: &std::path::Path, gain_db: Option<f32>) -> std::path::PathBu
     let mut d = sat_ui::fixture::fixture();
     if let Some(db) = gain_db {
         let keys = d.doc.tracks.values().find(|t| t.name == "keys").unwrap();
-        let grid = *keys.fx_grids.front().unwrap();
+        let grid = *keys.fx_zones.front().unwrap();
         let (m, mut ops) = sat_modules::fx::insert(&d.doc, grid, sat_modules::fx::PLUGIN);
         ops.push(Op::SetModulePlugin { module: m, plugin: Some("builtin:crash-test".into()) });
         for (k, v) in [("p1", (db + 60.0) / 72.0), ("p2", 0.0), ("p3", 0.0)] {

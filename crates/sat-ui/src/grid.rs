@@ -145,7 +145,7 @@ pub enum GridHit {
     /// The next track's grid of the same kind.
     NextTrack,
     /// Another of the same track's grids.
-    Kind(GridKind),
+    Kind(ZoneKind),
     /// A track in the track list: show its grid.
     Track(TrackId),
     /// A track's mute button in the track list.
@@ -201,9 +201,9 @@ pub struct GridLayout {
     /// The track that owns the grid.
     pub track: TrackId,
     /// The grid.
-    pub grid: GridId,
+    pub grid: ZoneId,
     /// Source, instrument or fx.
-    pub kind: GridKind,
+    pub kind: ZoneKind,
     /// Breadcrumb bar.
     pub bar: Rect,
     /// Back button.
@@ -213,7 +213,7 @@ pub struct GridLayout {
     /// Next-track button.
     pub next: Rect,
     /// Tabs for the track's grids: source, instrument, fx (those it has).
-    pub kinds: Vec<(GridKind, Rect)>,
+    pub kinds: Vec<(ZoneKind, Rect)>,
     /// Add-module button.
     pub add_module: Rect,
     /// Add-module menu items, when open.
@@ -332,12 +332,12 @@ fn listed_tracks(doc: &Document) -> Vec<TrackId> {
 }
 
 /// The grids `track` has, in tab order: source, instrument, fx.
-pub fn grid_kinds(doc: &Document, track: TrackId) -> Vec<(GridKind, GridId)> {
+pub fn grid_kinds(doc: &Document, track: TrackId) -> Vec<(ZoneKind, ZoneId)> {
     let Some(t) = doc.tracks.get(&track) else { return Vec::new() };
     [
-        (GridKind::Source, t.source_grid),
-        (GridKind::Instrument, t.instrument_grid),
-        (GridKind::Fx, t.fx_grids.front().copied()),
+        (ZoneKind::Source, t.source_zone),
+        (ZoneKind::Instrument, t.instrument_zone),
+        (ZoneKind::Fx, t.fx_zones.front().copied()),
     ]
     .into_iter()
     .filter_map(|(k, g)| Some((k, g?)))
@@ -388,8 +388,8 @@ const PAD_HEAD_H: f64 = 14.0;
 /// A free spot for a new module. On a source grid: at the left edge, below
 /// the lowest card (cables run to the dock on the right, so new cards stay out
 /// of their way). Elsewhere: along the top, right of the rightmost card.
-pub fn free_pos(doc: &Document, grid: GridId) -> (f32, f32) {
-    if doc.grids.get(&grid).is_some_and(|g| g.kind != GridKind::Source) {
+pub fn free_pos(doc: &Document, grid: ZoneId) -> (f32, f32) {
+    if doc.zones.get(&grid).is_some_and(|g| g.kind != ZoneKind::Source) {
         let x = doc.modules_on(grid).map(|m| m.pos.0 + card_w(m) as f32 + 24.0).fold(0.0f32, f32::max);
         return (x, 0.0);
     }
@@ -458,19 +458,19 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2) -> Card {
 }
 
 /// The editor type of a grid kind, for its area header.
-pub fn editor_type(kind: GridKind) -> crate::area::EditorType {
+pub fn editor_type(kind: ZoneKind) -> crate::area::EditorType {
     match kind {
-        GridKind::Source => crate::area::EditorType::SourceGrid,
-        GridKind::Instrument => crate::area::EditorType::InstrumentGrid,
-        GridKind::Fx => crate::area::EditorType::FxGrid,
+        ZoneKind::Source => crate::area::EditorType::SourceGrid,
+        ZoneKind::Instrument => crate::area::EditorType::InstrumentGrid,
+        ZoneKind::Fx => crate::area::EditorType::FxGrid,
     }
 }
 
 /// Lays out `grid` inside `r`.
-pub fn layout(doc: &Document, grid: GridId, r: Rect, view: &GridView) -> Option<GridLayout> {
-    let g = doc.grids.get(&grid)?;
+pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &GridView) -> Option<GridLayout> {
+    let g = doc.zones.get(&grid)?;
     let (track, kind) = (g.track, g.kind);
-    let source = kind == GridKind::Source;
+    let source = kind == ZoneKind::Source;
     let bar = Rect::new(r.x0, r.y0, r.x1, r.y0 + BAR_H);
     let cy = bar.center().y;
     let pill = crate::area::pill_rect(r, editor_type(kind));
@@ -482,9 +482,9 @@ pub fn layout(doc: &Document, grid: GridId, r: Rect, view: &GridView) -> Option<
         .into_iter()
         .map(|(k, _)| {
             let w = match k {
-                GridKind::Source => 72.0,
-                GridKind::Instrument => 100.0,
-                GridKind::Fx => 44.0,
+                ZoneKind::Source => 72.0,
+                ZoneKind::Instrument => 100.0,
+                ZoneKind::Fx => 44.0,
             };
             let r = Rect::new(kx, cy - 11.0, kx + w, cy + 11.0);
             kx += w;
@@ -698,10 +698,10 @@ impl GridLayout {
                 }
                 return GridHit::Module(c.module);
             }
-            if self.kind == GridKind::Instrument && c.preview.is_some_and(|r| r.contains(pt)) {
+            if self.kind == ZoneKind::Instrument && c.preview.is_some_and(|r| r.contains(pt)) {
                 return GridHit::Sound(c.module);
             }
-            if self.kind == GridKind::Fx && c.preview.is_some_and(|r| r.contains(pt)) {
+            if self.kind == ZoneKind::Fx && c.preview.is_some_and(|r| r.contains(pt)) {
                 return GridHit::Plugin(c.module);
             }
             return GridHit::Module(c.module);
@@ -911,7 +911,7 @@ fn draw_sound(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, sound
     let r = sat_modules::macros::resolved(doc, m);
     let at = |key: &str| r.params.get(key).copied().unwrap_or(0.0) as f64;
     let (start, looped) = (at("start"), at("mode").round() as i32 == 2);
-    let col = th.track(doc.tracks.get(&doc.grids[&m.grid].track).map_or(0, |t| t.color.0));
+    let col = th.track(doc.tracks.get(&doc.zones[&m.zone].track).map_or(0, |t| t.color.0));
     for (i, (lo, hi)) in peaks.iter().enumerate() {
         let x = wave.x0 + i as f64;
         let a = if (i as f64) < start * peaks.len() as f64 { 0.35 } else { 0.9 };
@@ -942,7 +942,7 @@ pub fn draw(
     p: &mut Painter<'_>,
     th: &Theme,
     doc: &Document,
-    grid: GridId,
+    grid: ZoneId,
     view: &GridView,
     selected_clip: Option<ClipId>,
     sounds: &sat_disk::Pool,
@@ -957,10 +957,10 @@ pub fn draw(
     let focus = focus(doc, &l, selected_clip).and_then(|id| doc.clips.get(&id));
     let fcol = focus.map(|cl| th.track(cl.color.0));
     let chain = match focus {
-        Some(cl) if l.kind == GridKind::Source => clip_chain(doc, cl.id),
+        Some(cl) if l.kind == ZoneKind::Source => clip_chain(doc, cl.id),
         _ => Vec::new(),
     };
-    let source = l.kind == GridKind::Source;
+    let source = l.kind == ZoneKind::Source;
     let tr = &doc.tracks[&l.track];
     let tcol = th.track(tr.color.0);
     // canvas
@@ -1233,7 +1233,7 @@ pub fn draw(
             p.text(
                 at.x,
                 at.y,
-                if l.kind == GridKind::Fx {
+                if l.kind == ZoneKind::Fx {
                     "no effects: audio passes straight through · + module adds one"
                 } else {
                     "no modules · + module adds one"
@@ -1289,9 +1289,9 @@ pub fn draw(
             p.rrect(r.inset(-2.0), 4.0, c.bg_raised);
         }
         let title = match k {
-            GridKind::Source => "source",
-            GridKind::Instrument => "instrument",
-            GridKind::Fx => "fx",
+            ZoneKind::Source => "source",
+            ZoneKind::Instrument => "instrument",
+            ZoneKind::Fx => "fx",
         };
         let col = if on { c.text_max } else { c.text_secondary };
         p.text(r.center().x, cy, title, &TextStyle::mono(12.0, col), Align::Center);

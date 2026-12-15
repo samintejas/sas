@@ -411,7 +411,7 @@ mod steps {
         let mut d = fixture();
         let clip = d.selected;
         let track = d.doc.clips[&clip].track;
-        let grid = d.doc.tracks[&track].source_grid.unwrap();
+        let grid = d.doc.tracks[&track].source_zone.unwrap();
         // a euclid beside the clip's piano roll, not wired to it
         let roll = sat_modules::editing_source(&d.doc, clip).unwrap();
         let eu = ModuleId::new();
@@ -549,7 +549,7 @@ mod grid {
     fn cards_ports_inlets_and_wires_line_up() {
         let d = fixture();
         let track = d.doc.clips[&d.selected].track;
-        let grid = d.doc.tracks[&track].source_grid.unwrap();
+        let grid = d.doc.tracks[&track].source_zone.unwrap();
         let l = layout(&d.doc, grid, area(), &GridView::default()).unwrap();
         assert_eq!(l.cards.len(), 2, "piano roll and an unwired euclid");
         assert_eq!(l.rows.len(), 3);
@@ -584,7 +584,7 @@ mod grid {
     fn panning_moves_cards_and_positions_round_trip() {
         let d = fixture();
         let track = d.doc.clips[&d.selected].track;
-        let grid = d.doc.tracks[&track].source_grid.unwrap();
+        let grid = d.doc.tracks[&track].source_zone.unwrap();
         let v = GridView { scroll: Vec2::new(30.0, 10.0), ..Default::default() };
         let a = layout(&d.doc, grid, area(), &GridView::default()).unwrap();
         let b = layout(&d.doc, grid, area(), &v).unwrap();
@@ -595,16 +595,16 @@ mod grid {
         let low = d.doc.modules_on(grid).map(|m| m.pos.1 + sat_ui::grid::card_h(&d.doc, m) as f32).fold(0.0, f32::max);
         assert!(x == 0.0 && y > low, "below the lowest card");
         // an unknown grid has no grid view
-        assert!(layout(&d.doc, sat_doc::GridId::new(), area(), &GridView::default()).is_none());
+        assert!(layout(&d.doc, sat_doc::ZoneId::new(), area(), &GridView::default()).is_none());
     }
 
     #[test]
     fn fx_grids_show_the_chain_with_bypass_switches() {
         use sat_modules::fx;
         let mut d = fixture();
-        let grid = d.doc.tracks[&d.doc.master].fx_grids[0];
+        let grid = d.doc.tracks[&d.doc.master].fx_zones[0];
         let l = layout(&d.doc, grid, area(), &GridView::default()).unwrap();
-        assert_eq!(l.kind, sat_doc::GridKind::Fx);
+        assert_eq!(l.kind, sat_doc::ZoneKind::Fx);
         assert_eq!(l.cards.len(), 4, "in, comp, limiter, out");
         assert_eq!(l.wires.len(), 3);
         let card = |k: &str| l.cards.iter().find(|c| d.doc.modules[&c.module].kind == k).unwrap().clone();
@@ -629,9 +629,9 @@ mod grid {
         use sat_modules::instrument as ins;
         let d = fixture();
         let track = d.doc.clips[&d.selected].track;
-        let grid = d.doc.tracks[&track].instrument_grid.unwrap();
+        let grid = d.doc.tracks[&track].instrument_zone.unwrap();
         let l = layout(&d.doc, grid, area(), &GridView::default()).unwrap();
-        assert_eq!(l.kind, sat_doc::GridKind::Instrument);
+        assert_eq!(l.kind, sat_doc::ZoneKind::Instrument);
         assert!(l.rows.is_empty() && l.dock.is_zero_area(), "no clip dock");
         assert_eq!(l.canvas.x1, area().x1, "the canvas takes the full width");
         assert_eq!(l.cards.len(), 6, "the default voice patch");
@@ -682,7 +682,7 @@ mod macros {
         let side = Rect::new(1120.0, 44.0, 1436.0, 896.0);
         let l = layout(&d.doc, Some(track), None, side, 0.0, 0);
         let grids: Vec<_> = l.sections.iter().map(|s| s.grid).collect();
-        assert_eq!(grids, vec![tr.source_grid.unwrap(), tr.instrument_grid.unwrap()]);
+        assert_eq!(grids, vec![tr.source_zone.unwrap(), tr.instrument_zone.unwrap()]);
         let ins = &l.sections[1];
         assert_eq!(ins.knobs.len(), 16);
         let (i, cell) = ins.knobs[2];
@@ -701,17 +701,17 @@ mod macros {
         let wide = layout(&d.doc, Some(track), None, Rect::new(0.0, 44.0, 640.0, 896.0), 0.0, 0);
         assert_eq!(wide.sections[0].knobs[7].1.y0, wide.sections[0].knobs[0].1.y0);
         // a folded section keeps only its heading, which unfolds it
-        let src = sat_ui::macros::Fold::grid(sat_doc::GridKind::Source);
+        let src = sat_ui::macros::Fold::grid(sat_doc::ZoneKind::Source);
         let folded = layout(&d.doc, Some(track), None, side, 0.0, src);
         assert!(folded.sections[0].knobs.is_empty());
         assert_eq!(folded.sections[0].rect.height(), sat_ui::macros::FOLDED_H);
         assert_eq!(folded.hit(folded.sections[0].rect.center()), MacroHit::Fold(src));
         assert!(folded.sections[1].rect.y0 < l.sections[1].rect.y0, "the next section moves up");
         // with an fx grid on screen, the page shows that grid; a bus shows its fx grid
-        let fx = tr.fx_grids[0];
+        let fx = tr.fx_zones[0];
         assert_eq!(grids_for(&d.doc, Some(track), Some(fx)), vec![fx]);
         let master = &d.doc.tracks[&d.doc.master];
-        assert_eq!(grids_for(&d.doc, Some(d.doc.master), None), vec![master.fx_grids[0]]);
+        assert_eq!(grids_for(&d.doc, Some(d.doc.master), None), vec![master.fx_zones[0]]);
         assert!(grids_for(&d.doc, None, None).is_empty());
     }
 }

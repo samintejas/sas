@@ -52,14 +52,14 @@ impl B {
     }
 
     /// The fx grid of a track added by these ops (or the master's).
-    fn fx_grid(&self, doc: &Document, track: TrackId) -> GridId {
+    fn fx_grid(&self, doc: &Document, track: TrackId) -> ZoneId {
         self.ops
             .iter()
             .find_map(|op| match op {
                 Op::AddTrack { id, grids, .. } if *id == track => Some(grids.fx),
                 _ => None,
             })
-            .unwrap_or_else(|| doc.tracks[&track].fx_grids[0])
+            .unwrap_or_else(|| doc.tracks[&track].fx_zones[0])
     }
 
     /// Fills a track's fx grid with `effects` in series.
@@ -70,7 +70,7 @@ impl B {
     }
 
     /// The instrument grid of a track added by these ops.
-    fn ins_grid(&self, track: TrackId) -> GridId {
+    fn ins_grid(&self, track: TrackId) -> ZoneId {
         self.ops
             .iter()
             .find_map(|op| match op {
@@ -81,7 +81,7 @@ impl B {
     }
 
     /// The first module of `kind` added to `grid`, with its parameters.
-    fn module_on(&self, grid: GridId, kind: &str) -> (ModuleId, OrdMap<String, f32>) {
+    fn module_on(&self, grid: ZoneId, kind: &str) -> (ModuleId, OrdMap<String, f32>) {
         self.ops
             .iter()
             .find_map(|op| match op {
@@ -95,7 +95,7 @@ impl B {
 
     /// Assigns macro `index` of `grid`: `name`, driving (module kind,
     /// parameter, knob range) on that grid, set where the first one sits now.
-    fn macro_slot(&mut self, grid: GridId, index: u8, name: &str, binds: &[(&str, &str, f32, f32)]) {
+    fn macro_slot(&mut self, grid: ZoneId, index: u8, name: &str, binds: &[(&str, &str, f32, f32)]) {
         let mut value = 0.0;
         let mut out = Vector::new();
         for (k, (kind, param, lo, hi)) in binds.iter().enumerate() {
@@ -108,7 +108,7 @@ impl B {
             out.push_back(MacroBind { module, param: param.to_string(), lo: *lo, hi: *hi });
         }
         self.ops.push(Op::SetMacroSlot { grid, index, slot: Some(MacroSlot { name: name.into(), binds: out }) });
-        self.ops.push(Op::SetValue { target: ParamTarget::Macro { grid, index }, value });
+        self.ops.push(Op::SetValue { target: ParamTarget::Macro { zone: grid, index }, value });
     }
 
     /// A fixed id, the same every run.
@@ -118,7 +118,7 @@ impl B {
     }
 
     /// The grid a module was added to.
-    fn grid_of(&self, module: ModuleId) -> GridId {
+    fn grid_of(&self, module: ModuleId) -> ZoneId {
         self.ops
             .iter()
             .find_map(|op| match op {
@@ -607,7 +607,7 @@ pub fn fixture() -> Demo {
     }
     // the bass filter opens across the verse and snaps shut for the break
     let filter =
-        doc.tracks[&bass].instrument_grid.and_then(|g| doc.modules_on(g).find(|m| m.kind == FILTER).map(|m| m.id));
+        doc.tracks[&bass].instrument_zone.and_then(|g| doc.modules_on(g).find(|m| m.kind == FILTER).map(|m| m.id));
     if let Some(module) = filter {
         let lane = LaneId::new();
         let pt = |bar: i64, value: f32, curve| Breakpoint { tick: bars(bar), value, curve };

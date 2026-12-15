@@ -269,7 +269,7 @@ pub fn is_instrument(kind: &str) -> bool {
 /// How an instrument grid reads in a track header: "synth patch" for a voice
 /// patch, the drum rack's name, the sampler's sound, or the first module's
 /// name (in the order the compiler picks an instrument).
-pub fn label(doc: &sat_doc::Document, grid: sat_doc::GridId) -> Option<String> {
+pub fn label(doc: &sat_doc::Document, grid: sat_doc::ZoneId) -> Option<String> {
     let mods: Vec<&sat_doc::Module> = doc.modules_on(grid).collect();
     if mods.iter().any(|m| m.kind == VOICE_OUT) {
         return Some("synth patch".into());
@@ -316,7 +316,7 @@ pub fn default_patch() -> (Vec<(&'static str, (f32, f32))>, Vec<(usize, &'static
 /// matching (kind, parameter) pairs. Returns the ops and the new module ids,
 /// in [`default_patch`] order.
 pub fn default_patch_ops(
-    grid: sat_doc::GridId,
+    grid: sat_doc::ZoneId,
     overrides: &[(&str, &str, f32)],
 ) -> (Vec<sat_doc::Op>, Vec<sat_doc::ModuleId>) {
     use sat_doc::{CableId, Endpoint, ModuleId, Op, PortRef};

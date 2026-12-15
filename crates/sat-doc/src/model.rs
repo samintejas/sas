@@ -97,12 +97,15 @@ pub struct Track {
     pub mixer: Mixer,
     /// Sends to returns.
     pub sends: Vector<Send>,
-    /// The source grid (tracks only).
-    pub source_grid: Option<GridId>,
-    /// The instrument grid (tracks only).
-    pub instrument_grid: Option<GridId>,
-    /// Fx grids in signal order.
-    pub fx_grids: Vector<GridId>,
+    /// The source zone of its patch (tracks only).
+    #[serde(alias = "source_grid")]
+    pub source_zone: Option<ZoneId>,
+    /// The instrument zone of its patch (tracks only).
+    #[serde(alias = "instrument_grid")]
+    pub instrument_zone: Option<ZoneId>,
+    /// Fx zones in signal order.
+    #[serde(alias = "fx_grids")]
+    pub fx_zones: Vector<ZoneId>,
     /// Armed for recording.
     pub armed: bool,
     /// Input monitoring.
@@ -124,7 +127,7 @@ pub struct Frozen {
 /// The three kinds of grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum GridKind {
+pub enum ZoneKind {
     /// Note and audio sources, ending in the clip dock.
     Source,
     /// Turns notes into audio.
@@ -138,13 +141,13 @@ pub const MACROS: usize = 16;
 
 /// A patching surface: modules, cables and 16 macros.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Grid {
+pub struct Zone {
     /// Its id.
-    pub id: GridId,
+    pub id: ZoneId,
     /// The track that owns it.
     pub track: TrackId,
     /// Source, instrument or fx.
-    pub kind: GridKind,
+    pub kind: ZoneKind,
     /// Macro values, normalised 0–1.
     pub macros: [f32; MACROS],
     /// What each assigned macro is called and drives, by index.
@@ -152,10 +155,10 @@ pub struct Grid {
     pub slots: OrdMap<u8, MacroSlot>,
 }
 
-impl Grid {
+impl Zone {
     /// A grid with every macro at 0 and none assigned.
-    pub fn new(id: GridId, track: TrackId, kind: GridKind) -> Grid {
-        Grid { id, track, kind, macros: [0.0; MACROS], slots: OrdMap::new() }
+    pub fn new(id: ZoneId, track: TrackId, kind: ZoneKind) -> Zone {
+        Zone { id, track, kind, macros: [0.0; MACROS], slots: OrdMap::new() }
     }
 }
 
@@ -187,8 +190,9 @@ pub struct MacroBind {
 pub struct Module {
     /// Its id.
     pub id: ModuleId,
-    /// The grid it sits on.
-    pub grid: GridId,
+    /// The zone it sits in.
+    #[serde(alias = "grid")]
+    pub zone: ZoneId,
     /// Module type key, such as `"euclid"` or `"piano_roll"`.
     pub kind: String,
     /// Display name.
@@ -258,8 +262,9 @@ pub enum Endpoint {
 pub struct Cable {
     /// Its id.
     pub id: CableId,
-    /// The grid it is on.
-    pub grid: GridId,
+    /// The zone it is in.
+    #[serde(alias = "grid")]
+    pub zone: ZoneId,
     /// The output port it leaves.
     pub from: PortRef,
     /// Where it arrives.
@@ -287,10 +292,11 @@ pub enum ParamTarget {
         /// Parameter key.
         param: String,
     },
-    /// One of a grid's 16 macros.
+    /// One of a zone's 16 macros.
     Macro {
-        /// The grid.
-        grid: GridId,
+        /// The zone.
+        #[serde(alias = "grid")]
+        zone: ZoneId,
         /// 0–15.
         index: u8,
     },

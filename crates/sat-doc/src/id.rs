@@ -43,7 +43,7 @@ ids! {
     /// A track, group, return or master.
     TrackId,
     /// A source, instrument or fx grid.
-    GridId,
+    ZoneId,
     /// A module in a grid.
     ModuleId,
     /// A cable between two ports, or into a clip's dock inlet.

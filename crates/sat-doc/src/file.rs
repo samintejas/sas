@@ -18,7 +18,7 @@ use serde_json::Value;
 use crate::doc::Document;
 
 /// The schema version this build writes.
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
 const FORMAT: &str = "sat-project";
 const ZSTD_LEVEL: i32 = 3;
 
@@ -85,9 +85,37 @@ pub fn from_bytes(bytes: &[u8]) -> Result<Document, FileError> {
 }
 
 /// Upgrades a document from schema `from` to `from + 1`.
-fn migrate(from: u32, _doc: Value) -> Result<Value, String> {
-    // Schema 1 is the first; add a match arm here for each new schema.
-    Err(format!("no migration from schema {from}"))
+fn migrate(from: u32, mut doc: Value) -> Result<Value, String> {
+    match from {
+        // 1 -> 2: grids became the zones of a track's patch.
+        1 => {
+            rename_grid_keys(&mut doc);
+            Ok(doc)
+        }
+        _ => Err(format!("no migration from schema {from}")),
+    }
+}
+
+/// Renames every grid key of schema 1 to its zone name, at any depth.
+fn rename_grid_keys(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            for (old, new) in [
+                ("grids", "zones"),
+                ("grid", "zone"),
+                ("source_grid", "source_zone"),
+                ("instrument_grid", "instrument_zone"),
+                ("fx_grids", "fx_zones"),
+            ] {
+                if let Some(x) = map.remove(old) {
+                    map.insert(new.to_string(), x);
+                }
+            }
+            map.values_mut().for_each(rename_grid_keys);
+        }
+        Value::Array(a) => a.iter_mut().for_each(rename_grid_keys),
+        _ => {}
+    }
 }
 
 /// Writes `file` atomically: to a temporary name, then renamed over.

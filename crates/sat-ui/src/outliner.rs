@@ -145,7 +145,7 @@ fn what(doc: &Document, t: &Track) -> String {
         TrackKind::Return => "return".into(),
         TrackKind::Master => "master".into(),
         TrackKind::Track => t
-            .instrument_grid
+            .instrument_zone
             .and_then(|g| sat_modules::instrument::label(doc, g))
             .unwrap_or_else(|| if t.frozen.is_some() { "frozen".into() } else { "audio".into() }),
     }

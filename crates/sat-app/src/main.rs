@@ -60,8 +60,8 @@ use std::time::{Duration, Instant};
 use sat_compile::{Compiled, SourcePart};
 use sat_doc::sat_time::Ticks;
 use sat_doc::{
-    Breakpoint, CableId, ClipId, Curve, Document, Endpoint, GridKind, History, LaneId, ModuleId, Note, Op, ParamTarget,
-    PlacementId, PortRef, TrackFlag, TrackId, TrackKind,
+    Breakpoint, CableId, ClipId, Curve, Document, Endpoint, History, LaneId, ModuleId, Note, Op, ParamTarget,
+    PlacementId, PortRef, TrackFlag, TrackId, TrackKind, ZoneKind,
 };
 use sat_engine::{Command, EngineHandle};
 use sat_modules::{Editor, PortKind};
@@ -760,7 +760,7 @@ fn mappable(doc: &Document, target: &ParamTarget) -> bool {
         ParamTarget::SendLevel { track, target } => {
             doc.tracks.get(track).is_some_and(|t| t.sends.iter().any(|s| s.target == *target))
         }
-        ParamTarget::Macro { grid, .. } => doc.grids.contains_key(grid),
+        ParamTarget::Macro { zone: grid, .. } => doc.zones.contains_key(grid),
         ParamTarget::Module { .. } => module_spec(doc, target).is_some(),
         _ => false,
     }
@@ -1039,8 +1039,8 @@ impl App {
     fn drop_sound(&mut self, path: &Path) {
         let doc = self.history.doc();
         let grid = match self.view {
-            MainView::Grid(g) if doc.grids.get(&g).is_some_and(|g| g.kind == GridKind::Instrument) => Some(g),
-            _ => self.arrange.selected_track.and_then(|t| doc.tracks.get(&t)).and_then(|t| t.instrument_grid),
+            MainView::Grid(g) if doc.zones.get(&g).is_some_and(|g| g.kind == ZoneKind::Instrument) => Some(g),
+            _ => self.arrange.selected_track.and_then(|t| doc.tracks.get(&t)).and_then(|t| t.instrument_zone),
         };
         let Some(grid) = grid else {
             eprintln!("select a track to drop a sound on");
@@ -1050,14 +1050,14 @@ impl App {
             .grid
             .selected
             .filter(|id| {
-                doc.modules.get(id).is_some_and(|m| m.grid == grid && m.kind == sat_modules::instrument::SAMPLER)
+                doc.modules.get(id).is_some_and(|m| m.zone == grid && m.kind == sat_modules::instrument::SAMPLER)
             })
             .or_else(|| doc.modules_on(grid).find(|m| m.kind == sat_modules::instrument::SAMPLER).map(|m| m.id));
         self.load_sound(target, grid, path);
     }
 
     /// Imports a WAV and sets it on sampler `module`, or on a new sampler on `grid`.
-    fn load_sound(&mut self, module: Option<ModuleId>, grid: sat_doc::GridId, path: &Path) {
+    fn load_sound(&mut self, module: Option<ModuleId>, grid: sat_doc::ZoneId, path: &Path) {
         let file = match self.playback.pool.import(path) {
             Ok(f) => f,
             Err(e) => return eprintln!("cannot load {}: {e}", path.display()),
@@ -1861,7 +1861,7 @@ impl App {
             // macro-driven parameter is mapped through its macro)
             let target = match &target {
                 ParamTarget::Module { module, param } => match sat_modules::macros::bound(doc, *module, param) {
-                    Some((index, _)) => ParamTarget::Macro { grid: doc.modules[module].grid, index },
+                    Some((index, _)) => ParamTarget::Macro { zone: doc.modules[module].zone, index },
                     None => target,
                 },
                 _ => target,
@@ -1881,8 +1881,8 @@ impl App {
             }
             // a macro-driven parameter is played through its macro
             if let Some((index, _)) = sat_modules::macros::bound(doc, *module, param) {
-                let grid = doc.modules[module].grid;
-                return self.begin_drag(ParamTarget::Macro { grid, index }, axis, double);
+                let grid = doc.modules[module].zone;
+                return self.begin_drag(ParamTarget::Macro { zone: grid, index }, axis, double);
             }
         }
         // a send knob with no send yet creates one, silent, then drags it
@@ -2251,12 +2251,12 @@ impl App {
             self.bank.selected = None;
         }
         if let MainView::Grid(g) = self.view
-            && !doc.grids.contains_key(&g)
+            && !doc.zones.contains_key(&g)
         {
             self.view = MainView::Arrange;
         }
         if let MainView::Grid(g) = self.prev_view
-            && !doc.grids.contains_key(&g)
+            && !doc.zones.contains_key(&g)
         {
             self.prev_view = MainView::Arrange;
         }
@@ -2280,13 +2280,13 @@ impl App {
         let Some(track) = self.arrange.selected_clip.and_then(|c| doc.clips.get(&c)).map(|c| c.track) else {
             return;
         };
-        let Some(here) = doc.grids.get(&g) else { return };
+        let Some(here) = doc.zones.get(&g) else { return };
         if here.track == track {
             return;
         }
         let kinds = grid::grid_kinds(doc, track);
         let kind =
-            [here.kind, GridKind::Instrument, GridKind::Fx].into_iter().find(|k| kinds.iter().any(|(gk, _)| gk == k));
+            [here.kind, ZoneKind::Instrument, ZoneKind::Fx].into_iter().find(|k| kinds.iter().any(|(gk, _)| gk == k));
         if let Some(k) = kind {
             self.open_grid(Some(track), k);
         }
@@ -2848,9 +2848,9 @@ impl App {
             }
             match shell::view_buttons(sl.topbar).into_iter().find(|(_, r)| r.contains(pt)).map(|(b, _)| b) {
                 Some(ViewButton::Arrange) => self.view = MainView::Arrange,
-                Some(ViewButton::SourceGrid) => self.open_grid(self.arrange.selected_track, GridKind::Source),
-                Some(ViewButton::Instrument) => self.open_grid(self.arrange.selected_track, GridKind::Instrument),
-                Some(ViewButton::Fx) => self.open_grid(self.arrange.selected_track, GridKind::Fx),
+                Some(ViewButton::SourceGrid) => self.open_grid(self.arrange.selected_track, ZoneKind::Source),
+                Some(ViewButton::Instrument) => self.open_grid(self.arrange.selected_track, ZoneKind::Instrument),
+                Some(ViewButton::Fx) => self.open_grid(self.arrange.selected_track, ZoneKind::Fx),
                 _ if shell::search_box(sl.topbar).contains(pt) => self.palette = Some(PaletteView::default()),
                 _ => {
                     if let Some((b, _)) = shell::dock_buttons(sl.topbar).into_iter().find(|(_, r)| r.contains(pt)) {
@@ -4216,7 +4216,7 @@ impl App {
     fn new_clip_ops(&self, track: TrackId, length: Ticks) -> Option<(ClipId, Vec<Op>)> {
         let doc = self.history.doc();
         let tr = doc.tracks.get(&track).filter(|t| t.kind == TrackKind::Track)?;
-        let feed = tr.source_grid.and_then(|g| {
+        let feed = tr.source_zone.and_then(|g| {
             doc.modules_on(g).find(|m| sat_modules::ports(&m.kind).iter().any(|p| p.key == "notes" && !p.input))
         });
         let id = ClipId::new();
@@ -4685,7 +4685,7 @@ impl App {
             }
             if piano_roll::open_grid_button(sl.panel).contains(pt) {
                 let track = self.arrange.selected_clip.and_then(|c| self.history.doc().clips.get(&c)).map(|c| c.track);
-                return self.open_grid(track, GridKind::Source);
+                return self.open_grid(track, ZoneKind::Source);
             }
             if let Some(l) = self.auto_layout.clone() {
                 self.press_auto_edit(l, pt, double);
@@ -4789,16 +4789,24 @@ impl App {
         match l.hit(pt) {
             MacroHit::Learn => self.learn = !self.learn,
             MacroHit::Knob(grid, index) => {
-                let assigned = self.history.doc().grids.get(&grid).is_some_and(|g| g.slots.contains_key(&index));
+                let assigned = self.history.doc().zones.get(&grid).is_some_and(|g| g.slots.contains_key(&index));
                 if self.midi_map.is_some() {
-                    self.begin_drag(ParamTarget::Macro { grid, index }, Axis::Vertical { travel: KNOB_TRAVEL }, false);
+                    self.begin_drag(
+                        ParamTarget::Macro { zone: grid, index },
+                        Axis::Vertical { travel: KNOB_TRAVEL },
+                        false,
+                    );
                 } else if !assigned {
                     // an empty macro: learn maps the next touched parameter to one
                     self.learn = true;
                 } else if self.learn {
                     self.edit("clear macro", vec![Op::SetMacroSlot { grid, index, slot: None }]);
                 } else {
-                    self.begin_drag(ParamTarget::Macro { grid, index }, Axis::Vertical { travel: KNOB_TRAVEL }, double);
+                    self.begin_drag(
+                        ParamTarget::Macro { zone: grid, index },
+                        Axis::Vertical { travel: KNOB_TRAVEL },
+                        double,
+                    );
                 }
             }
             MacroHit::Open(grid) => self.show_grid(grid),
@@ -5172,7 +5180,7 @@ impl App {
     }
 
     /// Shows `track`'s grid of `kind`, if it has one.
-    fn open_grid(&mut self, track: Option<TrackId>, kind: GridKind) {
+    fn open_grid(&mut self, track: Option<TrackId>, kind: ZoneKind) {
         let Some(t) = track else { return };
         let Some((_, g)) = grid::grid_kinds(self.history.doc(), t).into_iter().find(|(k, _)| *k == kind) else {
             return;
@@ -5182,7 +5190,7 @@ impl App {
     }
 
     /// Shows grid `g`, remembering the view to go back to.
-    fn show_grid(&mut self, g: sat_doc::GridId) {
+    fn show_grid(&mut self, g: sat_doc::ZoneId) {
         if !matches!(self.view, MainView::Grid(_)) {
             self.prev_view = self.view;
         }
@@ -5200,9 +5208,9 @@ impl App {
     }
 
     /// The kind of grid on screen, if one is.
-    fn grid_kind(&self) -> Option<GridKind> {
+    fn grid_kind(&self) -> Option<ZoneKind> {
         let MainView::Grid(g) = self.view else { return None };
-        self.history.doc().grids.get(&g).map(|g| g.kind)
+        self.history.doc().zones.get(&g).map(|g| g.kind)
     }
 
     /// Selects `t`; a grid on screen follows to `t`'s grid of the same kind.
@@ -5243,8 +5251,8 @@ impl App {
     /// The grid a double-click on a track opens: a track's instrument, a bus's fx.
     fn open_track(&mut self, t: TrackId) {
         let kind = match self.history.doc().tracks.get(&t).map(|t| t.kind) {
-            Some(TrackKind::Track) => GridKind::Instrument,
-            _ => GridKind::Fx,
+            Some(TrackKind::Track) => ZoneKind::Instrument,
+            _ => ZoneKind::Fx,
         };
         self.open_grid(Some(t), kind);
     }
@@ -5262,7 +5270,7 @@ impl App {
         // a grid of the deleted track moves to the next track's grid of that kind
         let grid_kind = match self.view {
             MainView::Grid(g) => {
-                doc.grids.get(&g).filter(|g| g.track == t || doc.is_within(g.track, t)).map(|g| g.kind)
+                doc.zones.get(&g).filter(|g| g.track == t || doc.is_within(g.track, t)).map(|g| g.kind)
             }
             _ => None,
         };
@@ -5282,7 +5290,7 @@ impl App {
         }
         if let (Some(k), Some(n)) = (grid_kind, next) {
             let has = grid::grid_kinds(self.history.doc(), n).iter().any(|(gk, _)| *gk == k);
-            self.open_grid(Some(n), if has { k } else { GridKind::Fx });
+            self.open_grid(Some(n), if has { k } else { ZoneKind::Fx });
         }
     }
 
@@ -5310,14 +5318,14 @@ impl App {
             GridHit::Track(t) => {
                 // the same kind of grid if the track has one, else its fx
                 let has = grid::grid_kinds(self.history.doc(), t).iter().any(|(k, _)| *k == l.kind);
-                self.open_grid(Some(t), if has { l.kind } else { GridKind::Fx });
+                self.open_grid(Some(t), if has { l.kind } else { ZoneKind::Fx });
             }
             GridHit::TrackMute(t) => self.toggle_flag(t, TrackFlag::Mute),
             GridHit::TrackSolo(t) => self.toggle_flag(t, TrackFlag::Solo),
             GridHit::AddModule => self.grid.menu = !self.grid.menu,
             GridHit::MenuItem(kind) => {
                 let doc = self.history.doc();
-                let (id, ops) = if l.kind == GridKind::Fx {
+                let (id, ops) = if l.kind == ZoneKind::Fx {
                     // effects go into the chain, just before out
                     sat_modules::fx::insert(doc, l.grid, kind)
                 } else {
@@ -5651,7 +5659,7 @@ impl App {
                 if self
                     .grid_layout
                     .as_ref()
-                    .is_some_and(|l| l.kind != GridKind::Source || l.input_near(self.cursor).is_some()) =>
+                    .is_some_and(|l| l.kind != ZoneKind::Source || l.input_near(self.cursor).is_some()) =>
             {
                 let target = self.grid_layout.as_ref().and_then(|l| l.input_near(self.cursor));
                 let doc = self.history.doc();
@@ -6044,7 +6052,7 @@ impl App {
         let Some(t) = self.arrange.selected_track else { return };
         let doc = self.history.doc();
         let Some((_, g)) = grid::grid_kinds(doc, t).into_iter().find(|(k, _)| *k == gk) else { return };
-        let (id, ops) = if gk == GridKind::Fx {
+        let (id, ops) = if gk == ZoneKind::Fx {
             sat_modules::fx::insert(doc, g, kind)
         } else {
             let pos = grid::free_pos(doc, g);
@@ -6193,9 +6201,9 @@ impl App {
         let track = self.arrange.selected_track;
         match (slot, ty) {
             (Slot::Main, EditorType::Arrange) => self.view = MainView::Arrange,
-            (Slot::Main, EditorType::SourceGrid) => self.open_grid(track, GridKind::Source),
-            (Slot::Main, EditorType::InstrumentGrid) => self.open_grid(track, GridKind::Instrument),
-            (Slot::Main, EditorType::FxGrid) => self.open_grid(track, GridKind::Fx),
+            (Slot::Main, EditorType::SourceGrid) => self.open_grid(track, ZoneKind::Source),
+            (Slot::Main, EditorType::InstrumentGrid) => self.open_grid(track, ZoneKind::Instrument),
+            (Slot::Main, EditorType::FxGrid) => self.open_grid(track, ZoneKind::Fx),
             (Slot::Panel, EditorType::Mixer) => {
                 self.panel = PanelView::Mixer;
                 self.dock.open_panel();
@@ -6370,9 +6378,9 @@ impl App {
             }
             Key::Character(c) if ctrl && matches!(c.as_str(), "1" | "2" | "3" | "4" | "5") => match c.as_str() {
                 "1" | "2" => self.view = MainView::Arrange,
-                "3" => self.open_grid(self.arrange.selected_track, GridKind::Source),
-                "4" => self.open_grid(self.arrange.selected_track, GridKind::Instrument),
-                _ => self.open_grid(self.arrange.selected_track, GridKind::Fx),
+                "3" => self.open_grid(self.arrange.selected_track, ZoneKind::Source),
+                "4" => self.open_grid(self.arrange.selected_track, ZoneKind::Instrument),
+                _ => self.open_grid(self.arrange.selected_track, ZoneKind::Fx),
             },
             Key::Character(c) if !ctrl && (c == "[" || c == "]") => self.step_track(c == "]"),
             Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) if self.mods.alt_key() => {
@@ -6766,7 +6774,7 @@ fn header_menu(doc: &Document, t: TrackId) -> Vec<ctx::Row> {
         can(matches!(kind, TrackKind::Track | TrackKind::Group), "show automation", "", Act::Automation),
         can(matches!(kind, TrackKind::Track | TrackKind::Group), "automate a parameter…", "", Act::AddLane),
         can(kind == TrackKind::Track, "freeze / unfreeze", "ctrl f", Act::Freeze),
-        ctx::item("open its grids", "double-click", Act::OpenTrack),
+        ctx::item("open its patch", "double-click", Act::OpenTrack),
     ]
 }
 

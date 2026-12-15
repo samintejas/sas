@@ -7,7 +7,7 @@ use sat_doc::*;
 struct Fx {
     h: History,
     track: TrackId,
-    src: GridId,
+    src: ZoneId,
     seq: ModuleId,
     clip: ClipId,
     cable: CableId,
@@ -30,7 +30,7 @@ fn fixture() -> Fx {
     let mut h = History::new(Document::new(7), 100);
     let (track, op) = Op::add_track("bass", None, 0);
     h.apply("add track", [op]).unwrap();
-    let src = h.doc().tracks[&track].source_grid.unwrap();
+    let src = h.doc().tracks[&track].source_zone.unwrap();
     let seq = ModuleId::new();
     let clip = ClipId::new();
     let cable = CableId::new();
@@ -66,11 +66,11 @@ fn fixture() -> Fx {
 fn a_track_owns_source_instrument_and_fx_grids() {
     let f = fixture();
     let t = &f.h.doc().tracks[&f.track];
-    let kinds: Vec<GridKind> = [t.source_grid.unwrap(), t.instrument_grid.unwrap(), t.fx_grids[0]]
+    let kinds: Vec<ZoneKind> = [t.source_zone.unwrap(), t.instrument_zone.unwrap(), t.fx_zones[0]]
         .iter()
-        .map(|g| f.h.doc().grids[g].kind)
+        .map(|g| f.h.doc().zones[g].kind)
         .collect();
-    assert_eq!(kinds, [GridKind::Source, GridKind::Instrument, GridKind::Fx]);
+    assert_eq!(kinds, [ZoneKind::Source, ZoneKind::Instrument, ZoneKind::Fx]);
 }
 
 #[test]
@@ -163,7 +163,7 @@ fn groups_nest_and_cannot_contain_themselves() {
     // removing the outer group removes everything under it
     h.apply("rm", [Op::RemoveTrack { id: g1 }]).unwrap();
     assert_eq!(h.doc().tracks.len(), 1);
-    assert_eq!(h.doc().grids.len(), 1);
+    assert_eq!(h.doc().zones.len(), 1);
 }
 
 #[test]
@@ -201,13 +201,13 @@ fn snapshot_lives_in_the_clip() {
     let grid = f.src;
     f.h.apply(
         "snap",
-        [Op::SetSnapshot { clip: f.clip, target: ParamTarget::Macro { grid, index: 2 }, value: Some(0.25) }],
+        [Op::SetSnapshot { clip: f.clip, target: ParamTarget::Macro { zone: grid, index: 2 }, value: Some(0.25) }],
     )
     .unwrap();
-    assert_eq!(f.h.doc().clips[&f.clip].snapshot[&ParamTarget::Macro { grid, index: 2 }], 0.25);
+    assert_eq!(f.h.doc().clips[&f.clip].snapshot[&ParamTarget::Macro { zone: grid, index: 2 }], 0.25);
     let err = f.h.apply(
         "bad",
-        [Op::SetSnapshot { clip: f.clip, target: ParamTarget::Macro { grid, index: 2 }, value: Some(2.0) }],
+        [Op::SetSnapshot { clip: f.clip, target: ParamTarget::Macro { zone: grid, index: 2 }, value: Some(2.0) }],
     );
     assert!(err.is_err());
 }
@@ -244,13 +244,13 @@ fn clips_carry_envelopes_for_their_own_tracks_gain_and_pan() {
     f.h.apply("clear", [Op::SetClipEnvelope { clip: f.clip, target: pan, points: Vector::new() }]).unwrap();
     assert!(f.h.doc().clips[&f.clip].envelopes.is_empty());
     // its own grids' macros and module parameters too (CC lanes); not another track's
-    let grid = f.h.doc().tracks[&f.track].source_grid.unwrap();
-    let mac = ParamTarget::Macro { grid, index: 0 };
+    let grid = f.h.doc().tracks[&f.track].source_zone.unwrap();
+    let mac = ParamTarget::Macro { zone: grid, index: 0 };
     f.h.apply("cc", [Op::SetClipEnvelope { clip: f.clip, target: mac, points: Vector::from(vec![pt(0, 0.5)]) }])
         .unwrap();
     let (other, op) = Op::add_track("keys", None, 1);
     f.h.apply("add track", [op]).unwrap();
-    let theirs = ParamTarget::Macro { grid: f.h.doc().tracks[&other].source_grid.unwrap(), index: 0 };
+    let theirs = ParamTarget::Macro { zone: f.h.doc().tracks[&other].source_zone.unwrap(), index: 0 };
     assert!(
         f.h.apply(
             "bad",
@@ -353,7 +353,7 @@ fn zstd_bytes(v: &serde_json::Value) -> Vec<u8> {
 #[test]
 fn macros_bind_parameters_on_their_own_grid() {
     let mut f = fixture();
-    let ins = f.h.doc().tracks[&f.track].instrument_grid.unwrap();
+    let ins = f.h.doc().tracks[&f.track].instrument_zone.unwrap();
     let synth = ModuleId::new();
     let add = Op::AddModule {
         id: synth,
@@ -374,17 +374,17 @@ fn macros_bind_parameters_on_their_own_grid() {
     let index = f.h.apply("bad", [Op::SetMacroSlot { grid: ins, index: 16, slot: slot(bind(synth, 0.0, 1.0)) }]);
     assert!(index.is_err());
     f.h.apply("map", [Op::SetMacroSlot { grid: ins, index: 2, slot: slot(bind(synth, 0.25, 0.75)) }]).unwrap();
-    assert_eq!(f.h.doc().grids[&ins].slots[&2].name, "pitch");
+    assert_eq!(f.h.doc().zones[&ins].slots[&2].name, "pitch");
     // saved and loaded
     let back = file::from_bytes(&file::to_bytes(f.h.doc()).unwrap()).unwrap();
-    assert_eq!(back.grids[&ins].slots, f.h.doc().grids[&ins].slots);
+    assert_eq!(back.zones[&ins].slots, f.h.doc().zones[&ins].slots);
     // removing the module leaves the macro with nothing to drive; undo brings it back
     f.h.apply("rm", [Op::RemoveModule { id: synth }]).unwrap();
-    assert!(f.h.doc().grids[&ins].slots[&2].binds.is_empty());
+    assert!(f.h.doc().zones[&ins].slots[&2].binds.is_empty());
     f.h.undo();
-    assert_eq!(f.h.doc().grids[&ins].slots[&2].binds.len(), 1);
+    assert_eq!(f.h.doc().zones[&ins].slots[&2].binds.len(), 1);
     f.h.apply("clear", [Op::SetMacroSlot { grid: ins, index: 2, slot: None }]).unwrap();
-    assert!(f.h.doc().grids[&ins].slots.is_empty());
+    assert!(f.h.doc().zones[&ins].slots.is_empty());
 }
 
 #[test]
@@ -455,7 +455,7 @@ fn projects_saved_before_automation_clips_still_load() {
 #[test]
 fn removing_a_module_removes_the_automation_clips_driving_it() {
     let mut f = fixture();
-    let ins = f.h.doc().tracks[&f.track].instrument_grid.unwrap();
+    let ins = f.h.doc().tracks[&f.track].instrument_zone.unwrap();
     let m = ModuleId::new();
     let target = ParamTarget::Module { module: m, param: "cutoff".into() };
     let auto = ClipId::new();

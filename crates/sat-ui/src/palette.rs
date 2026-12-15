@@ -2,7 +2,7 @@
 //! such as "bass fx", and press enter. It reaches every view and every
 //! track's grids from anywhere.
 
-use sat_doc::{Document, GridKind, TrackId, TrackKind};
+use sat_doc::{Document, TrackId, TrackKind, ZoneKind};
 use sat_theme::Theme;
 use vello::kurbo::{Point, Rect};
 
@@ -21,7 +21,7 @@ pub enum Action {
     /// Show the arrangement.
     Arrange,
     /// Show one of a track's grids.
-    Grid(TrackId, GridKind),
+    Grid(TrackId, ZoneKind),
     /// Select a track.
     Select(TrackId),
     /// Show a bottom panel page.
@@ -74,11 +74,11 @@ pub struct PaletteView {
     pub index: usize,
 }
 
-fn kind_name(k: GridKind) -> &'static str {
+fn kind_name(k: ZoneKind) -> &'static str {
     match k {
-        GridKind::Source => "source grid",
-        GridKind::Instrument => "instrument",
-        GridKind::Fx => "fx",
+        ZoneKind::Source => "source zone",
+        ZoneKind::Instrument => "instrument",
+        ZoneKind::Fx => "fx",
     }
 }
 
@@ -90,9 +90,9 @@ pub fn entries(doc: &Document) -> Vec<Entry> {
         let name = if tr.kind == TrackKind::Master { "master".to_string() } else { tr.name.clone() };
         for (k, _) in crate::grid::grid_kinds(doc, t) {
             let hint = match k {
-                GridKind::Source => "ctrl 3",
-                GridKind::Instrument => "ctrl 4",
-                GridKind::Fx => "ctrl 5",
+                ZoneKind::Source => "ctrl 3",
+                ZoneKind::Instrument => "ctrl 4",
+                ZoneKind::Fx => "ctrl 5",
             };
             out.push(Entry { label: format!("{name} · {}", kind_name(k)), hint, action: Action::Grid(t, k) });
         }
@@ -217,7 +217,7 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, doc: &Document, v: &PaletteView, ar
     let fy = l.rect.y0 + 24.0;
     icons::draw(p, Icon::Search, Rect::new(l.rect.x0 + 14.0, fy - 6.0, l.rect.x0 + 26.0, fy + 6.0), c.text_secondary);
     let (text, col) = if v.query.is_empty() {
-        ("open a track's grid, a view or a command…", c.text_secondary)
+        ("open a track's patch, a view or a command…", c.text_secondary)
     } else {
         (v.query.as_str(), c.text_max)
     };
@@ -259,7 +259,7 @@ mod tests {
         let doc = crate::fixture::fixture().doc;
         let found = matches(&doc, "bass fx");
         let first = found.first().expect("a match");
-        let Action::Grid(t, GridKind::Fx) = first.action else { panic!("{first:?}") };
+        let Action::Grid(t, ZoneKind::Fx) = first.action else { panic!("{first:?}") };
         assert!(doc.tracks[&t].name.to_lowercase().contains("bass"));
         assert!(matches(&doc, "zzzz").is_empty());
         assert_eq!(matches(&doc, "").len(), entries(&doc).len());

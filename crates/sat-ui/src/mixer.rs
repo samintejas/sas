@@ -77,7 +77,7 @@ pub struct StripLayout {
     /// Input monitoring button: in, auto, off (tracks only).
     pub monitor: Option<Rect>,
     /// Buttons that open the track's grids (source, instrument, fx: those it has).
-    pub grids: Vec<(GridKind, Rect)>,
+    pub grids: Vec<(ZoneKind, Rect)>,
 }
 
 impl StripLayout {
@@ -114,7 +114,7 @@ pub enum MixHit {
     /// An input monitoring button: steps through in, auto and off.
     Monitor(TrackId),
     /// A button that opens one of the track's grids.
-    Grid(TrackId, GridKind),
+    Grid(TrackId, ZoneKind),
     /// Elsewhere on a strip.
     Strip(TrackId),
     /// Nothing.
@@ -174,13 +174,13 @@ fn strip_layout(doc: &Document, t: TrackId, kind: StripKind, rect: Rect, rets: &
     let gy = ky + KNOB + 20.0;
     let kinds = crate::grid::grid_kinds(doc, t);
     let gw = inner.width() / 3.0;
-    let grids: Vec<(GridKind, Rect)> = kinds
+    let grids: Vec<(ZoneKind, Rect)> = kinds
         .iter()
         .map(|(k, _)| {
             let i = match k {
-                GridKind::Source => 0.0,
-                GridKind::Instrument => 1.0,
-                GridKind::Fx => 2.0,
+                ZoneKind::Source => 0.0,
+                ZoneKind::Instrument => 1.0,
+                ZoneKind::Fx => 2.0,
             };
             (*k, Rect::new(inner.x0 + gw * i + 1.0, gy, inner.x0 + gw * (i + 1.0) - 1.0, gy + 16.0))
         })
@@ -423,9 +423,9 @@ fn draw_strip(
         p.rrect(*gr, 3.0, c.bg_control);
         p.rrect_stroke(gr.inset(-0.5), 3.0, 1.0, c.border_default);
         let label = match k {
-            GridKind::Source => "src",
-            GridKind::Instrument => "ins",
-            GridKind::Fx => "fx",
+            ZoneKind::Source => "src",
+            ZoneKind::Instrument => "ins",
+            ZoneKind::Fx => "fx",
         };
         p.text(gr.center().x, gr.center().y, label, &TextStyle::mono(10.0, c.text_primary), Align::Center);
     }

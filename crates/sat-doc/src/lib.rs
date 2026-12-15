@@ -29,7 +29,7 @@ pub use doc::{DEFAULT_BPM, Document};
 pub use history::{History, Transaction};
 pub use id::*;
 pub use model::*;
-pub use op::{Change, ClipProps, NewGrids, Op, OpError, TrackFlag, apply};
+pub use op::{Change, ClipProps, NewZones, Op, OpError, TrackFlag, apply};
 
 /// Re-exported so users of this crate name time the same way.
 pub use sat_time;

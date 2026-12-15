@@ -729,14 +729,14 @@ pub fn to_piano_roll(
     doc.clips.get(&clip)?;
     let notes = crate::effective_notes(doc, module, clip);
     let free = doc
-        .modules_on(m.grid)
+        .modules_on(m.zone)
         .find(|r| r.kind == crate::PIANO_ROLL && doc.pattern(r.id, clip).is_none_or(|p| p.notes.is_empty()))
         .map(|r| r.id);
     let mut ops = Vec::new();
     let roll = match free {
         Some(r) => r,
         None => {
-            let (id, op) = crate::add_module(doc, m.grid, crate::PIANO_ROLL, (m.pos.0, m.pos.1 + 220.0));
+            let (id, op) = crate::add_module(doc, m.zone, crate::PIANO_ROLL, (m.pos.0, m.pos.1 + 220.0));
             ops.push(op);
             id
         }

@@ -33,10 +33,10 @@ fn add_track(ops: &mut Vec<Op>, n: u128, name: &str, parent: Option<TrackId>) ->
         color: Color(n as u8),
         parent,
         index: 99,
-        grids: NewGrids {
-            source: Some(GridId::from_u128(id(0x1000 + n * 10 + 1))),
-            instrument: Some(GridId::from_u128(id(0x1000 + n * 10 + 2))),
-            fx: GridId::from_u128(id(0x1000 + n * 10 + 3)),
+        grids: NewZones {
+            source: Some(ZoneId::from_u128(id(0x1000 + n * 10 + 1))),
+            instrument: Some(ZoneId::from_u128(id(0x1000 + n * 10 + 2))),
+            fx: ZoneId::from_u128(id(0x1000 + n * 10 + 3)),
         },
     });
     t
@@ -61,7 +61,7 @@ fn instrument(
     ops.extend([
         Op::AddModule {
             id: synth,
-            grid: GridId::from_u128(id(0x1000 + n * 10 + 2)),
+            grid: ZoneId::from_u128(id(0x1000 + n * 10 + 2)),
             kind: sat_compile::TEST_SYNTH.into(),
             name: "synth".into(),
             params: OrdMap::from(vec![("wave".to_string(), wave), ("level".to_string(), 0.3)]),
@@ -69,7 +69,7 @@ fn instrument(
         },
         Op::AddModule {
             id: seq,
-            grid: GridId::from_u128(id(0x1000 + n * 10 + 1)),
+            grid: ZoneId::from_u128(id(0x1000 + n * 10 + 1)),
             kind: "piano_roll".into(),
             name: "roll".into(),
             params: OrdMap::new(),
@@ -107,7 +107,7 @@ pub fn note(start16: i64, len16: i64, pitch: u8, velocity: f32) -> Note {
 /// Two bars at 120 bpm: drums and bass in a group, a lead with a send to a
 /// return, gain automation on the lead.
 pub fn song() -> Song {
-    let doc = Document::with_ids(1234, TrackId::from_u128(id(1)), GridId::from_u128(id(2)), LaneId::from_u128(id(3)));
+    let doc = Document::with_ids(1234, TrackId::from_u128(id(1)), ZoneId::from_u128(id(2)), LaneId::from_u128(id(3)));
     let mut h = History::new(doc, 100);
     let mut ops = Vec::new();
     let group = TrackId::from_u128(id(4));
@@ -118,7 +118,7 @@ pub fn song() -> Song {
         color: Color(2),
         parent: None,
         index: 0,
-        grids: NewGrids { source: None, instrument: None, fx: GridId::from_u128(id(5)) },
+        grids: NewZones { source: None, instrument: None, fx: ZoneId::from_u128(id(5)) },
     });
     let ret = TrackId::from_u128(id(6));
     ops.push(Op::AddTrack {
@@ -128,7 +128,7 @@ pub fn song() -> Song {
         color: Color(3),
         parent: None,
         index: 99,
-        grids: NewGrids { source: None, instrument: None, fx: GridId::from_u128(id(7)) },
+        grids: NewZones { source: None, instrument: None, fx: ZoneId::from_u128(id(7)) },
     });
     let drums = add_track(&mut ops, 2, "drums", Some(group));
     let bass = add_track(&mut ops, 3, "bass", Some(group));

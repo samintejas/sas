@@ -912,12 +912,12 @@ pub struct CcMenu {
 /// for, as (target or heading, label), in picker order.
 pub fn cc_targets(doc: &Document, track: TrackId) -> Vec<(Option<ParamTarget>, String)> {
     let Some(tr) = doc.tracks.get(&track) else { return Vec::new() };
-    let grids: Vec<GridId> = tr.instrument_grid.into_iter().chain(tr.fx_grids.iter().copied()).collect();
+    let grids: Vec<ZoneId> = tr.instrument_zone.into_iter().chain(tr.fx_zones.iter().copied()).collect();
     let mut out = Vec::new();
     let macros: Vec<(ParamTarget, String)> = grids
         .iter()
-        .filter_map(|g| doc.grids.get(g))
-        .flat_map(|g| g.slots.iter().map(move |(i, s)| (ParamTarget::Macro { grid: g.id, index: *i }, s.name.clone())))
+        .filter_map(|g| doc.zones.get(g))
+        .flat_map(|g| g.slots.iter().map(move |(i, s)| (ParamTarget::Macro { zone: g.id, index: *i }, s.name.clone())))
         .collect();
     if !macros.is_empty() {
         out.push((None, "macros".to_string()));
@@ -943,8 +943,8 @@ pub fn cc_targets(doc: &Document, track: TrackId) -> Vec<(Option<ParamTarget>, S
 /// What a CC lane is called: "macro name" or "module · param".
 pub fn cc_name(doc: &Document, target: &ParamTarget) -> String {
     match target {
-        ParamTarget::Macro { grid, index } => doc
-            .grids
+        ParamTarget::Macro { zone: grid, index } => doc
+            .zones
             .get(grid)
             .and_then(|g| g.slots.get(index))
             .map_or_else(|| format!("macro {}", index + 1), |s| s.name.clone()),

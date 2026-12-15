@@ -1057,7 +1057,7 @@ pub fn header_controls(row: &Row, headers: Rect) -> HeaderControls {
 fn track_label(doc: &Document, t: &Track) -> String {
     match t.kind {
         TrackKind::Track => {
-            let ins = t.instrument_grid.and_then(|g| sat_modules::instrument::label(doc, g));
+            let ins = t.instrument_zone.and_then(|g| sat_modules::instrument::label(doc, g));
             let ins = ins.unwrap_or_else(|| "empty".into());
             if t.frozen.is_some() { format!("frozen · {ins}") } else { ins }
         }

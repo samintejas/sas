@@ -66,12 +66,12 @@ fn with_level_lane(points: &[(i64, f32, bool)]) -> (sat_ui::fixture::Demo, sat_d
     use sat_doc::{Breakpoint, Curve, Op, ParamTarget};
     let mut d = fixture();
     let clip = d.doc.clips.values().find(|c| c.name == "bass b").unwrap().clone();
-    let grid = d.doc.tracks[&clip.track].instrument_grid.unwrap();
+    let grid = d.doc.tracks[&clip.track].instrument_zone.unwrap();
     let vo = d
         .doc
         .modules
         .values()
-        .find(|m| m.grid == grid && m.kind == sat_modules::instrument::VOICE_OUT)
+        .find(|m| m.zone == grid && m.kind == sat_modules::instrument::VOICE_OUT)
         .expect("a voice out")
         .id;
     let pts: Vec<Breakpoint> = points
@@ -129,9 +129,9 @@ fn an_arrangement_lane_drives_a_module_parameter_where_no_clip_lane_plays() {
     let lane = |db: Option<f32>| {
         let mut d = fixture();
         let clip = d.doc.clips.values().find(|c| c.name == "bass b").unwrap().clone();
-        let grid = d.doc.tracks[&clip.track].instrument_grid.unwrap();
+        let grid = d.doc.tracks[&clip.track].instrument_zone.unwrap();
         let vo =
-            d.doc.modules.values().find(|m| m.grid == grid && m.kind == sat_modules::instrument::VOICE_OUT).unwrap().id;
+            d.doc.modules.values().find(|m| m.zone == grid && m.kind == sat_modules::instrument::VOICE_OUT).unwrap().id;
         if let Some(db) = db {
             let id = LaneId::new();
             let target = ParamTarget::Module { module: vo, param: "level".into() };

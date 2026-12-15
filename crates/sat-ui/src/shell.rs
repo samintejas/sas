@@ -2,7 +2,7 @@
 //! (bottom panel, left and right sidebars; see [`crate::dock`]).
 
 use sat_doc::sat_time::{PPQ, Ticks};
-use sat_doc::{Document, GridId, GridKind};
+use sat_doc::{Document, ZoneId, ZoneKind};
 use sat_theme::{Rgba, Theme};
 use vello::Scene;
 use vello::kurbo::{Point, Rect};
@@ -65,7 +65,7 @@ pub enum MainView {
     #[default]
     Arrange,
     /// One of a track's grids.
-    Grid(GridId),
+    Grid(ZoneId),
 }
 
 /// The view buttons in the top bar.
@@ -538,9 +538,9 @@ fn topbar(p: &mut Painter<'_>, th: &Theme, f: &Frame<'_>, r: Rect) {
     p.text(search.x1 - 7.0, cy, k, &TextStyle::mono(10.0, c.text_secondary), Align::Right);
     let active = match f.view {
         MainView::Arrange => ViewButton::Arrange,
-        MainView::Grid(g) => match f.doc.grids.get(&g).map(|g| g.kind) {
-            Some(GridKind::Instrument) => ViewButton::Instrument,
-            Some(GridKind::Fx) => ViewButton::Fx,
+        MainView::Grid(g) => match f.doc.zones.get(&g).map(|g| g.kind) {
+            Some(ZoneKind::Instrument) => ViewButton::Instrument,
+            Some(ZoneKind::Fx) => ViewButton::Fx,
             _ => ViewButton::SourceGrid,
         },
     };
@@ -803,7 +803,9 @@ fn hint(ty: EditorType) -> &'static str {
         EditorType::Clip => {
             "click to draw · drag to move, edges to resize · double-click deletes · ctrl wheel: zoom · alt wheel: row height · shift wheel: scroll"
         }
-        EditorType::Mixer => "drag faders and knobs · shift: fine · double-click resets · src / ins / fx open grids",
+        EditorType::Mixer => {
+            "drag faders and knobs · shift: fine · double-click resets · src / ins / fx open patch zones"
+        }
         EditorType::Bank => "drag a clip onto its lane or a slot · double-click places it at the playhead · + new clip",
         EditorType::Inspector => "drag a macro · learn maps the next touched parameter · click a heading to fold it",
         EditorType::Outliner => "click selects · double-click opens the track · chevrons fold groups · m / s",
@@ -883,7 +885,7 @@ fn status_bar(p: &mut Painter<'_>, th: &Theme, f: &Frame<'_>, sl: &ShellLayout) 
 pub fn main_editor(doc: &Document, view: MainView) -> EditorType {
     match view {
         MainView::Arrange => EditorType::Arrange,
-        MainView::Grid(g) => doc.grids.get(&g).map_or(EditorType::SourceGrid, |g| grid::editor_type(g.kind)),
+        MainView::Grid(g) => doc.zones.get(&g).map_or(EditorType::SourceGrid, |g| grid::editor_type(g.kind)),
     }
 }
 

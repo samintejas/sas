@@ -189,7 +189,7 @@ pub fn track_offset(doc: &Document, t: TrackId, rows: i32) -> Option<TrackId> {
 /// piano roll) when it has none.
 fn notes_home(doc: &Document, track: TrackId, like: Option<&str>) -> Option<(sat_doc::ModuleId, Option<Op>)> {
     use sat_modules::{EUCLID, PIANO_ROLL};
-    let grid = doc.tracks.get(&track)?.source_grid?;
+    let grid = doc.tracks.get(&track)?.source_zone?;
     let mut kinds: Vec<&str> = like.into_iter().filter(|k| *k == PIANO_ROLL || *k == EUCLID).collect();
     kinds.extend([PIANO_ROLL, EUCLID]);
     for k in kinds {
@@ -835,7 +835,7 @@ mod tests {
         let p = notes_placement(&doc);
         let from = doc.clips[&p.clip].track;
         let order = clip_tracks(&doc);
-        let target = *order.iter().find(|t| **t != from && doc.tracks[*t].source_grid.is_some()).unwrap();
+        let target = *order.iter().find(|t| **t != from && doc.tracks[*t].source_zone.is_some()).unwrap();
         let before = notes_of(&doc, p.clip);
         let (pid, ops) = move_ops(&doc, &p, target, Span::of(&p)).unwrap();
         let mut h = sat_doc::History::new(doc.clone(), 10);
@@ -942,7 +942,7 @@ mod tests {
         // the track whose module cutoff has an arrangement lane
         let lane = doc.lanes.values().find(|l| matches!(l.target, ParamTarget::Module { .. })).unwrap();
         let ParamTarget::Module { module, .. } = &lane.target else { unreachable!() };
-        let track = doc.grids[&doc.modules[module].grid].track;
+        let track = doc.zones[&doc.modules[module].zone].track;
         let (start, end) = (Ticks(PPQ * 4 * 4), Ticks(PPQ * 4 * 8));
         let (id, ops) = automation_clip_ops(&doc, track, start, end, None).unwrap();
         let mut h = sat_doc::History::new(doc.clone(), 10);

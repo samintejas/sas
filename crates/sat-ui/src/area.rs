@@ -62,9 +62,9 @@ impl EditorType {
     pub fn label(self) -> &'static str {
         match self {
             EditorType::Arrange => "arrange",
-            EditorType::SourceGrid => "source grid",
+            EditorType::SourceGrid => "source zone",
             EditorType::InstrumentGrid => "instrument",
-            EditorType::FxGrid => "fx grid",
+            EditorType::FxGrid => "fx zone",
             EditorType::Clip => "clip",
             EditorType::Mixer => "mixer",
             EditorType::Bank => "clip bank",
