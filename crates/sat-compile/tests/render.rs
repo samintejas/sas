@@ -794,14 +794,7 @@ fn modulation_routes_move_knobs_in_the_voice_patch() {
     s.h.apply("lfo", [op]).unwrap();
     assert_eq!(render(s.h.doc(), 24_000), before, "an lfo going nowhere changes nothing");
     let id = ModRouteId::new();
-    let route = |depth| ModRoute {
-        id,
-        zone: grid,
-        from: PortRef::new(lfo, "out"),
-        module: filter,
-        param: "cutoff".into(),
-        depth,
-    };
+    let route = |depth| ModRoute::new(id, grid, PortRef::new(lfo, "out"), filter, "cutoff", depth);
     // depth 0 sounds like no route (to rounding)
     s.h.apply("route", [Op::SetModRoute { id, route: Some(route(0.0)) }]).unwrap();
     let flat = render(s.h.doc(), 24_000);
@@ -828,6 +821,25 @@ fn modulation_routes_move_knobs_in_the_voice_patch() {
     let (lo, hi) = seen.iter().fold((1.0f32, 0.0f32), |(a, b), p| (a.min(*p), b.max(*p)));
     assert!(hi - lo > 0.05, "and it moves: {lo}..{hi}");
     assert!(c.live_mod(filter, "res").is_empty(), "unmodulated knobs have none");
+    // a via scales the route (the envelope fades the sweep in and out), and
+    // reading the lfo one way moves the cutoff only up from its base
+    let env = s.h.doc().modules_on(grid).find(|m| m.kind == ins::ADSR).unwrap().id;
+    let with = |r: ModRoute| [Op::SetModRoute { id, route: Some(r) }];
+    s.h.apply("via", with(ModRoute { via: Some(PortRef::new(env, "env")), ..route(0.4) })).unwrap();
+    let via = render(s.h.doc(), 24_000);
+    assert_ne!(via, swept);
+    s.h.apply("uni", with(ModRoute { polarity: Polarity::Uni, ..route(0.4) })).unwrap();
+    let uni = render(s.h.doc(), 24_000);
+    assert_ne!(uni, swept);
+    assert_ne!(uni, via);
+    // a via that is always 0 leaves the knob alone
+    let (gate, op) = sat_modules::add_module(s.h.doc(), grid, ins::COMPARE, (0.0, 300.0));
+    s.h.apply("cmp", [op]).unwrap();
+    s.h.apply("off via", with(ModRoute { via: Some(PortRef::new(gate, "gt")), ..route(0.4) })).unwrap();
+    let silent = render(s.h.doc(), 24_000);
+    let diff = silent.0.iter().zip(&before.0).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+    assert!(diff < 1e-3, "a via at 0 means no modulation: {diff}");
+    s.h.apply("back", with(route(0.4))).unwrap();
     // the knob's own value is still the base under the modulation
     let own = ParamTarget::Module { module: filter, param: "cutoff".into() };
     s.h.apply("own", [Op::SetValue { target: own, value: 300.0 }]).unwrap();

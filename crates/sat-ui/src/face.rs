@@ -314,7 +314,7 @@ fn draw_knob(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, k: &Cont
             let (mut lo, mut hi) = (0.0f64, 0.0f64);
             for r in &routes {
                 let d = r.depth as f64;
-                if crate::grid::bipolar(cx.doc, &r.from) {
+                if crate::grid::bipolar(cx.doc, r) {
                     lo -= d.abs();
                     hi += d.abs();
                 } else if d < 0.0 {

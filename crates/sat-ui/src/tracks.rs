@@ -146,6 +146,11 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
                 module: *ids.modules.get(&r.module)?,
                 param: r.param.clone(),
                 depth: r.depth,
+                via: match &r.via {
+                    Some(v) => Some(ids.port(v)?),
+                    None => None,
+                },
+                polarity: r.polarity,
             };
             ops.push(Op::SetModRoute { id: nid, route: Some(route) });
         }

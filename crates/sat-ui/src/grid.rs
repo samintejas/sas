@@ -481,9 +481,15 @@ pub fn owner_color(th: &Theme, source: ModuleId) -> Rgba {
 
 /// Swings both ways around the knob (an lfo's main output, random values),
 /// rather than one way from it.
-pub(crate) fn bipolar(doc: &Document, from: &PortRef) -> bool {
-    let kind = doc.modules.get(&from.module).map_or("", |m| m.kind.as_str());
-    matches!((kind, from.port.as_str()), ("lfo", "out") | ("random", _) | ("cv_mix", _) | ("atten", _))
+pub(crate) fn bipolar(doc: &Document, r: &ModRoute) -> bool {
+    match r.polarity {
+        Polarity::Uni => false,
+        Polarity::Bi => true,
+        Polarity::Auto => {
+            let kind = doc.modules.get(&r.from.module).map_or("", |m| m.kind.as_str());
+            sat_modules::instrument::bipolar_out(kind, &r.from.port)
+        }
+    }
 }
 
 /// Draws a parameter row's modulation: Serum style, each shown route is a
@@ -516,7 +522,7 @@ fn draw_mods(
         let col = owner_color(th, r.from.module);
         p.rrect(b, 1.5, col.alpha(0.14));
         let d = r.depth as f64;
-        let (a, z) = if bipolar(doc, &r.from) { (base - d.abs(), base + d.abs()) } else { (base, base + d) };
+        let (a, z) = if bipolar(doc, r) { (base - d.abs(), base + d.abs()) } else { (base, base + d) };
         let (a, z) = (x(a.min(z)), x(a.max(z)));
         p.rrect(Rect::new(a, b.y0, z.max(a + 1.5), b.y1), 1.5, col.alpha(0.85));
         // the knob's base on the band

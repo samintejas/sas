@@ -596,15 +596,15 @@ fn graph(
             regs.insert((*a, *pa), r);
         }
     }
-    // modulation routes read their source outputs too
-    for r in doc.routes_on(grid) {
-        if let Some(a) = idx(r.from.module)
+    // modulation routes read their source (and via) outputs too
+    for port in doc.routes_on(grid).flat_map(|r| std::iter::once(&r.from).chain(r.via.as_ref())) {
+        if let Some(a) = idx(port.module)
             && order.contains(&a)
-            && !regs.contains_key(&(a, r.from.port.as_str()))
+            && !regs.contains_key(&(a, port.port.as_str()))
             && regs.len() < max_regs
         {
             let n = regs.len() as u8;
-            regs.insert((a, r.from.port.as_str()), n);
+            regs.insert((a, port.port.as_str()), n);
         }
     }
     order
@@ -652,22 +652,38 @@ pub fn build_patch(doc: &Document, grid: ZoneId) -> Option<(Patch, Vec<ModuleId>
     }
     let mut routes = Vec::new();
     for r in doc.routes_on(grid) {
-        let (Some(to), Some(from)) =
-            (slots.iter().position(|m| *m == r.module), slots.iter().position(|m| *m == r.from.module))
-        else {
-            continue;
-        };
+        let Some(to) = slots.iter().position(|m| *m == r.module) else { continue };
         let specs = sat_modules::params_of(&doc.modules[&r.module].kind);
         let Some(param) = specs.iter().take(MAX_PARAMS).position(|s| s.key == r.param) else { continue };
         let spec = &specs[param];
-        let outs = sat_modules::ports(&doc.modules[&r.from.module].kind);
-        let Some(port) = outs.iter().filter(|p| !p.input).position(|p| p.key == r.from.port) else { continue };
-        let src = out[from].outs.get(port).copied().unwrap_or(NONE);
+        // the register an output landed in
+        let reg_of = |p: &sat_doc::PortRef| -> u8 {
+            let Some(i) = slots.iter().position(|m| *m == p.module) else { return NONE };
+            let outs = sat_modules::ports(&doc.modules[&p.module].kind);
+            outs.iter()
+                .filter(|q| !q.input)
+                .position(|q| q.key == p.port)
+                .and_then(|k| out[i].outs.get(k).copied())
+                .unwrap_or(NONE)
+        };
+        let src = reg_of(&r.from);
         if src == NONE {
             continue;
         }
         let curve = ModCurve { min: spec.min, max: spec.max, log: spec.log(), whole: spec.whole() };
-        routes.push(Route { module: to as u8, param: param as u8, src, depth: r.depth, curve });
+        let natural = sat_modules::instrument::bipolar_out(&doc.modules[&r.from.module].kind, &r.from.port);
+        let want = match r.polarity {
+            Polarity::Auto => natural,
+            Polarity::Uni => false,
+            Polarity::Bi => true,
+        };
+        let (scale, offset) = match (natural, want) {
+            (true, false) => (0.5, 0.5),
+            (false, true) => (2.0, -1.0),
+            _ => (1.0, 0.0),
+        };
+        let via = r.via.as_ref().map_or(NONE, reg_of);
+        routes.push(Route { module: to as u8, param: param as u8, src, depth: r.depth, curve, scale, offset, via });
     }
     // the engine runs them grouped by knob; the tap has a row per group
     routes.sort_by_key(|r| (r.module, r.param));

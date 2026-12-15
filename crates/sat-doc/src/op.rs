@@ -333,6 +333,7 @@ fn drop_grid(d: &mut Document, g: ZoneId) {
 
 fn drop_module(d: &mut Document, m: ModuleId) {
     d.mod_routes.retain(|_, r| r.from.module != m && r.module != m);
+    d.mod_routes.update_where(|r| r.via.as_ref().is_some_and(|v| v.module == m), |r| r.via = None);
     d.cables.retain(|_, c| c.from.module != m && !matches!(&c.to, Endpoint::Port(p) if p.module == m));
     d.patterns.retain(|(pm, _), _| *pm != m);
     d.lanes.retain(|_, l| !matches!(&l.target, ParamTarget::Module { module, .. } if *module == m));
@@ -778,6 +779,12 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     let to = d.modules.get(&r.module).ok_or_else(|| nf("module", r.module))?;
                     if from.zone != r.zone || to.zone != r.zone {
                         return Err(OpError::NotAllowed("routes stay on one zone"));
+                    }
+                    if let Some(v) = &r.via {
+                        let via = d.modules.get(&v.module).ok_or_else(|| nf("module", v.module))?;
+                        if via.zone != r.zone {
+                            return Err(OpError::NotAllowed("routes stay on one zone"));
+                        }
                     }
                     finite(r.depth, "depth must be finite")?;
                     if !(-1.0..=1.0).contains(&r.depth) {

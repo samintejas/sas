@@ -5812,14 +5812,7 @@ impl App {
                 return;
             }
             let id = ModRouteId::new();
-            let route = ModRoute {
-                id,
-                zone: l.grid,
-                from: from.clone(),
-                module,
-                param: key.into(),
-                depth: grid::DEFAULT_DEPTH,
-            };
+            let route = ModRoute::new(id, l.grid, from.clone(), module, key, grid::DEFAULT_DEPTH);
             self.edit("modulate", vec![Op::SetModRoute { id, route: Some(route) }]);
             self.grid.knob = Some((module, key));
             return;

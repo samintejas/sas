@@ -490,7 +490,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             [(PortRef::new(lfo, "out"), 0.18), (PortRef::new(find(h.doc(), "adsr").unwrap(), "env"), 0.3)]
         {
             let id = ModRouteId::new();
-            let route = ModRoute { id, zone, from, module: filter, param: "cutoff".into(), depth };
+            let route = ModRoute::new(id, zone, from, filter, "cutoff", depth);
             ops.push(Op::SetModRoute { id, route: Some(route) });
         }
         h.apply("mod", ops).unwrap();

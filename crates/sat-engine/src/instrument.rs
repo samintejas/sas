@@ -195,6 +195,20 @@ pub struct Route {
     pub depth: f32,
     /// The parameter's knob curve.
     pub curve: crate::ModCurve,
+    /// The source is read as `source × scale + offset` (to make a one-way
+    /// source swing both ways, or the other way round).
+    pub scale: f32,
+    /// See `scale`.
+    pub offset: f32,
+    /// A register that scales the term ([`NONE`] for none).
+    pub via: u8,
+}
+
+impl Route {
+    /// A route reading its source as it comes, with no via.
+    pub fn new(module: u8, param: u8, src: u8, depth: f32, curve: crate::ModCurve) -> Route {
+        Route { module, param, src, depth, curve, scale: 1.0, offset: 0.0, via: NONE }
+    }
 }
 
 /// Live knob positions of a patch's modulated parameters, per voice, for
@@ -337,8 +351,10 @@ impl Instrument {
         patch.routes.sort_by_key(|r| (r.module, r.param));
         patch.routes.truncate(MAX_ROUTES);
         for r in &mut patch.routes {
-            if r.src != NONE && r.src as usize >= MAX_REGS {
-                r.src = NONE;
+            for x in [&mut r.src, &mut r.via] {
+                if *x != NONE && *x as usize >= MAX_REGS {
+                    *x = NONE;
+                }
             }
         }
         patch.routed = patch.routes.iter().fold(0, |b, r| b | 1 << r.module);
@@ -678,7 +694,9 @@ fn mod_targets(patch: &Patch, v: &mut PVoice, voice: usize, jump: bool) {
         let mut pos = r.curve.pos(base);
         let mut k = j;
         while k < routes.len() && same_target(&routes[k], &r) {
-            pos += routes[k].depth * reg(&v.regs, routes[k].src, 0.0);
+            let q = &routes[k];
+            let x = reg(&v.regs, q.src, 0.0) * q.scale + q.offset;
+            pos += q.depth * x * reg(&v.regs, q.via, 1.0);
             k += 1;
         }
         if let Some(t) = &patch.tap {
@@ -987,7 +1005,7 @@ mod tests {
         one.outs[0] = 6;
         one.params[3] = 1.0;
         p.mods.insert(0, one);
-        p.routes.push(Route { module: 2, param: 1, src: 6, depth: 0.25, curve: tune });
+        p.routes.push(Route::new(2, 1, 6, 0.25, tune));
         let mut i = Instrument::patch(ev(), p);
         let got = render(&mut i, 4096);
         // (the voice's first sample plays at the base, so compare after it settles, by pitch)
@@ -1006,8 +1024,8 @@ mod tests {
         one.outs[0] = 6;
         one.params[3] = 1.0;
         p.mods.insert(0, one);
-        p.routes.push(Route { module: 2, param: 1, src: 6, depth: 0.125, curve: tune });
-        p.routes.push(Route { module: 2, param: 1, src: 6, depth: 0.125, curve: tune });
+        p.routes.push(Route::new(2, 1, 6, 0.125, tune));
+        p.routes.push(Route::new(2, 1, 6, 0.125, tune));
         let two = render(&mut Instrument::patch(ev(), p), 4096);
         let diff = got.iter().zip(&two).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
         assert!(diff < 1e-4, "two routes add: {diff}");

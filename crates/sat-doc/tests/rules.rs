@@ -521,8 +521,7 @@ fn modulation_routes_stay_on_one_zone_and_go_with_their_modules() {
     };
     f.h.apply("mods", [add(lfo, "lfo", ins), add(vco, "vco", ins)]).unwrap();
     let id = ModRouteId::new();
-    let route =
-        |zone, depth| ModRoute { id, zone, from: PortRef::new(lfo, "out"), module: vco, param: "tune".into(), depth };
+    let route = |zone, depth| ModRoute::new(id, zone, PortRef::new(lfo, "out"), vco, "tune", depth);
     assert!(f.h.apply("bad", [Op::SetModRoute { id, route: Some(route(f.src, 0.5)) }]).is_err());
     assert!(f.h.apply("bad", [Op::SetModRoute { id, route: Some(route(ins, 1.5)) }]).is_err());
     f.h.apply("route", [Op::SetModRoute { id, route: Some(route(ins, 0.5)) }]).unwrap();

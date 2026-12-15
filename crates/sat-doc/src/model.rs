@@ -289,6 +289,47 @@ pub struct ModRoute {
     pub param: String,
     /// Knob positions per unit of source, -1–1.
     pub depth: f32,
+    /// Another output that scales this one (a mod wheel, velocity, a
+    /// second lfo): the knob moves by depth × source × via.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<PortRef>,
+    /// How the source is read: as it comes, or made one-way or both-ways.
+    #[serde(default, skip_serializing_if = "Polarity::is_auto")]
+    pub polarity: Polarity,
+}
+
+impl ModRoute {
+    /// A route read as its source comes, with no via.
+    pub fn new(
+        id: ModRouteId,
+        zone: ZoneId,
+        from: PortRef,
+        module: ModuleId,
+        param: impl Into<String>,
+        depth: f32,
+    ) -> ModRoute {
+        ModRoute { id, zone, from, module, param: param.into(), depth, via: None, polarity: Polarity::Auto }
+    }
+}
+
+/// How a modulation route reads its source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Polarity {
+    /// As the source puts it out (an lfo swings both ways, an envelope one way).
+    #[default]
+    Auto,
+    /// One way, 0 to 1: the knob moves from its base towards depth.
+    Uni,
+    /// Both ways, -1 to 1: the knob swings around its base.
+    Bi,
+}
+
+impl Polarity {
+    /// The default, left out of saved files.
+    pub fn is_auto(&self) -> bool {
+        *self == Polarity::Auto
+    }
 }
 
 /// A knob, fader or button on a MIDI controller: a control change number
