@@ -89,7 +89,7 @@ impl Clone for Graph {
         let lock = |m: &Mutex<Node>| m.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let read = |b: &RwLock<Buf>| RwLock::new(b.read().unwrap_or_else(PoisonError::into_inner).clone());
         Graph {
-            nodes: self.nodes.iter().map(|m| Mutex::new(lock(m))).collect(),
+            nodes: self.nodes.iter().map(|m| primed(lock(m))).collect(),
             bufs: self.bufs.iter().map(read).collect(),
             input: read(&self.input),
             tasks: self.tasks.clone(),
@@ -113,7 +113,7 @@ impl Graph {
         let bufs = nodes.iter().map(|_| RwLock::new(Buf::new(max_block))).collect();
         Graph {
             done: tasks.iter().map(|_| AtomicU64::new(0)).collect(),
-            nodes: nodes.into_iter().map(Mutex::new).collect(),
+            nodes: nodes.into_iter().map(primed).collect(),
             bufs,
             input: RwLock::new(Buf::new(max_block)),
             tasks: tasks.into(),
@@ -169,6 +169,14 @@ impl Graph {
             self.done[t].store(gen_, Ordering::Release);
         }
     }
+}
+
+/// A node's cell, locked once here: on some platforms (macOS) a mutex
+/// allocates its OS lock on first use, which must not happen in a job.
+fn primed(n: Node) -> Mutex<Node> {
+    let m = Mutex::new(n);
+    drop(m.lock());
+    m
 }
 
 fn clear(out: &mut Buf, job: Job) {
