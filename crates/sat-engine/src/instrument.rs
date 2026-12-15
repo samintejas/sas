@@ -1088,8 +1088,8 @@ fn run_voice(patch: &Patch, plan: &Plan, v: &mut PVoice, vi: usize, sc: &mut Scr
                         *m += d;
                     }
                 }
-                for j in 0..patch.routes.len() {
-                    sc.pv[j][k] = v.mv[j];
+                for (row, m) in sc.pv.iter_mut().zip(&v.mv).take(patch.routes.len()) {
+                    row[k] = *m;
                 }
             }
         }
@@ -1222,8 +1222,8 @@ fn run_module(
             let pm = at0(1, 0.0) * p[3];
             let (shape, inc) = (Shape::from_index(p[0]), midi_hz(pitch) / sr);
             if m.outs[0] != NONE {
-                for k in s0..s1 {
-                    sc.regs[m.outs[0] as usize][k] = st.osc.next(shape, inc, pm) * p[4];
+                for y in &mut sc.regs[m.outs[0] as usize][s0..s1] {
+                    *y = st.osc.next(shape, inc, pm) * p[4];
                 }
             } else {
                 for _ in s0..s1 {
