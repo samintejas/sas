@@ -1,6 +1,6 @@
-//! Throwaway benchmark for the modular redesign: today's per-sample,
-//! per-voice patch runner against a block-based poly runner prototype on
-//! the same synth patch (2 saws, mixer, adsr, filter with envelope and key
+//! Benchmark for the modular redesign: the engine's patch runner (a block
+//! at a time per voice since PR 4, bit-identical to the old per-sample
+//! runner) against a hand-written block prototype on the same synth patch (2 saws, mixer, adsr, filter with envelope and key
 //! tracking, vca, voice out).
 //!
 //! `cargo run --release -p sat-engine --example poly_bench [seconds]`
@@ -169,7 +169,7 @@ fn main() {
     let secs: f64 = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(20.0);
     let frames = (secs * SR as f64) as usize / BLOCK * BLOCK;
     println!("{secs} s of audio, {VOICES}-voice patch, block {BLOCK}");
-    println!("{:>8} {:>12} {:>12} {:>8}", "voices", "old % rt", "new % rt", "speedup");
+    println!("{:>8} {:>12} {:>12} {:>8}", "voices", "engine % rt", "proto % rt", "ratio");
     for n in [1, 2, 4, 8] {
         // best of 3 to skip warm-up noise
         let old = (0..3).map(|_| run_old(n, frames)).fold(f64::MAX, f64::min);
