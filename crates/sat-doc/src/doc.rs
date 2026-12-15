@@ -188,6 +188,11 @@ impl Document {
         self.mod_routes.values().filter(move |r| r.zone == zone)
     }
 
+    /// The routes moving any knob of a module.
+    pub fn routes_to_module(&self, module: ModuleId) -> impl Iterator<Item = &ModRoute> {
+        self.mod_routes.values().filter(move |r| r.module == module)
+    }
+
     /// The routes moving one knob.
     pub fn routes_to<'a>(&'a self, module: ModuleId, param: &'a str) -> impl Iterator<Item = &'a ModRoute> {
         self.mod_routes.values().filter(move |r| r.module == module && r.param == param)

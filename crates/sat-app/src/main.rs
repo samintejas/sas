@@ -444,7 +444,9 @@ enum GridDrag {
     PadNote { module: ModuleId, note: u8, from: Point, start: u8 },
     /// Setting a modulation route's depth by its band: right is more, a
     /// row's width is the whole range.
-    Depth { route: ModRouteId, from: Point, start: f32, travel: f64 },
+    /// `up`: dragging up is more (a knob in mapping mode); `fresh`: the
+    /// route was made by this drag, and goes again if it ends at zero.
+    Depth { route: ModRouteId, from: Point, start: f32, travel: f64, up: bool, fresh: bool },
 }
 
 /// A recording in progress: the input captured since record was pressed,
@@ -616,6 +618,13 @@ enum Target {
     Clips,
     /// A module's dropdown: its choices.
     Choice(ModuleId, &'static str),
+    /// A new modulation's source (then [`Target::ModKnob`]): for one
+    /// module's knobs, or any on the zone.
+    ModSource { zone: sat_doc::ZoneId, module: Option<ModuleId>, sources: Vec<PortRef> },
+    /// A new modulation's knob, for `source`.
+    ModKnob { zone: sat_doc::ZoneId, source: PortRef, knobs: Vec<(ModuleId, &'static str)> },
+    /// What scales a route ("via"): none, or one of these outputs.
+    Via(ModRouteId, Vec<PortRef>),
     /// Empty timeline on a track (or over the time selection).
     Lane(Option<TrackId>, Ticks),
     /// A track header.
@@ -825,6 +834,9 @@ struct App {
     /// The inspector's folded sections.
     macro_folds: u8,
     mixer_scroll: f64,
+    /// The modulation matrix's scroll and sort, and where it was drawn.
+    matrix: sat_ui::mod_matrix::MatrixView,
+    matrix_layout: Option<sat_ui::mod_matrix::MatrixLayout>,
     levels: Levels,
     playback: Playback,
     ctx: RenderContext,
@@ -1344,6 +1356,7 @@ impl App {
             ui_scale: self.ui_scale,
             panel: self.panel,
             mixer_scroll: self.mixer_scroll,
+            matrix: self.matrix,
             levels: &self.levels,
             live_mods: &live_mods,
             edited: self.project.edited(self.history.version()),
@@ -1375,6 +1388,10 @@ impl App {
             self.mixer_scroll = self.mixer_scroll.min(m.max_scroll);
         }
         self.mixer = drawn.mixer;
+        if let Some(m) = &drawn.matrix {
+            self.matrix.scroll = self.matrix.scroll.min(m.max_scroll);
+        }
+        self.matrix_layout = drawn.matrix;
         if self.roll.lo.is_none()
             && let Some(g) = &drawn.roll
         {
@@ -3505,6 +3522,37 @@ impl App {
                     self.edit("choose", vec![Op::SetValue { target, value: n as f32 }]);
                 }
             }
+            Act::Pick(n) if matches!(target, Target::ModSource { .. }) => {
+                if let Target::ModSource { zone, module, sources } = target
+                    && let Some(src) = sources.get(n as usize)
+                {
+                    self.pick_mod_knob(zone, module, src.clone());
+                }
+            }
+            Act::Pick(n) if matches!(target, Target::ModKnob { .. }) => {
+                if let Target::ModKnob { zone, source, knobs } = target
+                    && let Some((module, key)) = knobs.get(n as usize).copied()
+                {
+                    let doc = self.history.doc();
+                    if !doc.routes_to(module, key).any(|r| r.from == source) {
+                        let id = ModRouteId::new();
+                        let route = ModRoute::new(id, zone, source, module, key, grid::DEFAULT_DEPTH);
+                        self.edit("modulate", vec![Op::SetModRoute { id, route: Some(route) }]);
+                    }
+                    self.grid.knob = Some((module, key));
+                }
+            }
+            Act::Pick(n) if matches!(target, Target::Via(..)) => {
+                if let Target::Via(id, outs) = target
+                    && let Some(r) = self.history.doc().mod_routes.get(&id)
+                {
+                    let via = if n == 0 { None } else { outs.get(n as usize - 1).cloned() };
+                    if r.via != via {
+                        let r = ModRoute { via, ..r.clone() };
+                        self.edit("modulation via", vec![Op::SetModRoute { id, route: Some(r) }]);
+                    }
+                }
+            }
             Act::Pick(n) => {
                 if let Target::Lanes(t, picks) = target {
                     match picks.get(n as usize).cloned() {
@@ -4806,6 +4854,9 @@ impl App {
             }
             return self.press_roll(pt, double);
         }
+        if self.panel == PanelView::Mods {
+            return self.press_matrix(pt, double);
+        }
         let Some(m) = &self.mixer else { return };
         match m.hit(pt) {
             MixHit::Fader(t) => {
@@ -5360,6 +5411,101 @@ impl App {
         }
     }
 
+    /// A press on the modulation matrix.
+    fn press_matrix(&mut self, pt: Point, double: bool) {
+        use sat_ui::mod_matrix::MatrixHit;
+        let Some(l) = self.matrix_layout.clone() else { return };
+        let doc = self.history.doc();
+        let set = |r: &ModRoute| vec![Op::SetModRoute { id: r.id, route: Some(r.clone()) }];
+        match l.hit(pt) {
+            MatrixHit::Sort(s) => self.matrix.sort = s,
+            MatrixHit::Add => {
+                if let Some(z) = l.zone {
+                    self.pick_mod_source(z, None, pt);
+                }
+            }
+            MatrixHit::Remove(id) => self.edit("remove modulation", vec![Op::SetModRoute { id, route: None }]),
+            MatrixHit::Polarity(id, polarity) => {
+                if let Some(r) = doc.mod_routes.get(&id).filter(|r| r.polarity != polarity) {
+                    let ops = set(&ModRoute { polarity, ..r.clone() });
+                    self.edit("modulation polarity", ops);
+                }
+            }
+            MatrixHit::Depth(id) => {
+                let Some(r) = doc.mod_routes.get(&id).cloned() else { return };
+                if double {
+                    self.edit("modulation depth", set(&ModRoute { depth: grid::DEFAULT_DEPTH, ..r }));
+                    return;
+                }
+                let travel = l.rows.iter().find(|w| w.route == id).map_or(80.0, |w| (w.depth.width() - 44.0) / 2.0);
+                let key = doc.modules.get(&r.module).and_then(|m| sat_modules::spec(&m.kind, &r.param)).map(|s| s.key);
+                self.grid.knob = key.map(|k| (r.module, k));
+                self.history.begin_gesture("modulation depth");
+                self.grid_drag =
+                    Some(GridDrag::Depth { route: id, from: pt, start: r.depth, travel, up: false, fresh: false });
+            }
+            MatrixHit::Via(id) => {
+                let Some(r) = doc.mod_routes.get(&id) else { return };
+                let outs: Vec<PortRef> =
+                    grid::mod_sources(doc, r.zone, None).into_iter().filter(|o| *o != r.from).collect();
+                let mut rows =
+                    vec![ctx::item(if r.via.is_none() { "none  \u{2713}" } else { "none" }, "", Act::Pick(0))];
+                for (i, o) in outs.iter().enumerate() {
+                    let name = grid::source_name(doc, o);
+                    let name = if r.via.as_ref() == Some(o) { format!("{name}  \u{2713}") } else { name };
+                    rows.push(ctx::item(name, "", Act::Pick(i as u16 + 1)));
+                }
+                let at = l.rows.iter().find(|w| w.route == id).map_or(pt, |w| Point::new(w.via.x0, w.via.y1 + 2.0));
+                self.open_menu(rows, Target::Via(id, outs), at);
+            }
+            MatrixHit::Row(id) => {
+                // shows the route on the canvas: its source selected
+                if let Some(r) = doc.mod_routes.get(&id) {
+                    self.grid.selected = Some(r.from.module);
+                }
+            }
+            MatrixHit::None => {}
+        }
+    }
+
+    /// Opens the menu of outputs that can modulate `module`'s knobs (or any
+    /// knob on `zone`).
+    fn pick_mod_source(&mut self, zone: sat_doc::ZoneId, module: Option<ModuleId>, at: Point) {
+        let doc = self.history.doc();
+        let sources = grid::mod_sources(doc, zone, module);
+        let mut rows = vec![ctx::Row::Heading("modulate from".into())];
+        if sources.is_empty() {
+            rows.push(ctx::off("no lfo, envelope or other source here", ""));
+        }
+        for (i, s) in sources.iter().enumerate() {
+            rows.push(ctx::item(grid::source_name(doc, s), "", ctx::Act::Pick(i as u16)));
+        }
+        self.open_menu(rows, Target::ModSource { zone, module, sources }, at);
+    }
+
+    /// Opens the menu of knobs `source` could move: `module`'s, or every
+    /// module's on `zone`.
+    fn pick_mod_knob(&mut self, zone: sat_doc::ZoneId, module: Option<ModuleId>, source: PortRef) {
+        let doc = self.history.doc();
+        let mut knobs = Vec::new();
+        let mut rows = vec![ctx::Row::Heading(format!("{} moves", grid::source_name(doc, &source)))];
+        for m in doc.modules_on(zone).filter(|m| m.id != source.module && module.is_none_or(|t| t == m.id)) {
+            if m.kind == sat_modules::instrument::VOICE_OUT {
+                continue;
+            }
+            for key in grid::mod_knobs(&m.kind) {
+                let label = sat_modules::spec(&m.kind, key).map_or(key, |s| s.label);
+                let done = doc.routes_to(m.id, key).any(|r| r.from == source);
+                let text = if module.is_some() { label.to_string() } else { format!("{} \u{b7} {label}", m.name) };
+                let text = if done { format!("{text}  \u{2713}") } else { text };
+                rows.push(ctx::item(text, "", ctx::Act::Pick(knobs.len() as u16)));
+                knobs.push((m.id, key));
+            }
+        }
+        let at = self.cursor;
+        self.open_menu(rows, Target::ModKnob { zone, source, knobs }, at);
+    }
+
     fn press_grid(&mut self, pt: Point, double: bool) {
         let Some(l) = self.grid_layout.clone() else { return };
         let hit = l.hit(pt);
@@ -5418,6 +5564,27 @@ impl App {
                 } else {
                     self.grid.selected = Some(id);
                 }
+            }
+            GridHit::Param(id, key)
+                if l.kind == ZoneKind::Instrument
+                    && self.grid.mapping.as_ref().is_some_and(|s| s.module != id)
+                    && l.card(id).is_some_and(|c| sat_ui::face::is_knob(&c.face, key)) =>
+            {
+                // mapping mode: the drag sets how far the source moves this knob
+                let Some(src) = self.grid.mapping.clone() else { return };
+                self.grid.knob = Some((id, key));
+                let had = self.history.doc().routes_to(id, key).find(|r| r.from == src).map(|r| (r.id, r.depth));
+                self.history.begin_gesture("modulation depth");
+                let (route, start, fresh) = match had {
+                    Some((rid, d)) => (rid, d, false),
+                    None => {
+                        let rid = ModRouteId::new();
+                        let r = ModRoute::new(rid, l.grid, src, id, key, 0.0);
+                        self.edit("modulate", vec![Op::SetModRoute { id: rid, route: Some(r) }]);
+                        (rid, 0.0, true)
+                    }
+                };
+                self.grid_drag = Some(GridDrag::Depth { route, from: pt, start, travel: 160.0, up: true, fresh });
             }
             GridHit::Param(id, key) => {
                 self.grid.selected = Some(id);
@@ -5504,7 +5671,35 @@ impl App {
                     return;
                 }
                 self.history.begin_gesture("modulation depth");
-                self.grid_drag = Some(GridDrag::Depth { route, from: pt, start: r.depth, travel });
+                self.grid_drag =
+                    Some(GridDrag::Depth { route, from: pt, start: r.depth, travel, up: false, fresh: false });
+            }
+            GridHit::ModChip(id) => {
+                self.grid.selected = Some(id);
+                if let Some(i) = self.grid.open_mods.iter().position(|m| *m == id) {
+                    self.grid.open_mods.remove(i);
+                } else if self.history.doc().routes_to_module(id).next().is_some() {
+                    self.grid.open_mods.push(id);
+                } else {
+                    // nothing to list yet: straight to adding one
+                    self.grid.open_mods.push(id);
+                    self.pick_mod_source(l.grid, Some(id), pt);
+                }
+            }
+            GridHit::ModAdd(id) => self.pick_mod_source(l.grid, Some(id), pt),
+            GridHit::ModRemove(route) => {
+                self.edit("remove modulation", vec![Op::SetModRoute { id: route, route: None }]);
+            }
+            GridHit::Map(id) => {
+                let doc = self.history.doc();
+                let first = doc
+                    .modules
+                    .get(&id)
+                    .and_then(|m| sat_modules::ports(&m.kind).iter().find(|p| !p.input && p.kind == PortKind::Mod))
+                    .map(|p| PortRef::new(id, p.key));
+                self.grid.selected = Some(id);
+                self.grid.mapping =
+                    if self.grid.mapping.as_ref().is_some_and(|s| s.module == id) { None } else { first };
             }
             GridHit::AddPad(id) => {
                 self.grid.selected = Some(id);
@@ -5772,9 +5967,10 @@ impl App {
                 let s = start - (pt - from);
                 self.grid.scroll = Vec2::new(s.x.max(0.0), s.y.max(0.0));
             }
-            GridDrag::Depth { route, from, start, travel } => {
+            GridDrag::Depth { route, from, start, travel, up, .. } => {
                 let fine = if self.mods.shift_key() { 0.1 } else { 1.0 };
-                let depth = (start as f64 + (pt.x - from.x) / travel * fine).clamp(-1.0, 1.0) as f32;
+                let moved = if up { from.y - pt.y } else { pt.x - from.x };
+                let depth = (start as f64 + moved / travel * fine).clamp(-1.0, 1.0) as f32;
                 let depth = (depth * 1000.0).round() / 1000.0;
                 if let Some(r) = self.history.doc().mod_routes.get(&route)
                     && r.depth != depth
@@ -5818,6 +6014,13 @@ impl App {
             return;
         }
         match d {
+            GridDrag::Depth { route, fresh: true, .. }
+                if self.history.doc().mod_routes.get(&route).is_some_and(|r| r.depth == 0.0) =>
+            {
+                // a click in mapping mode that didn't move: no route after all
+                self.edit("modulate", vec![Op::SetModRoute { id: route, route: None }]);
+                self.history.end_gesture();
+            }
             GridDrag::Module { .. } | GridDrag::PadNote { .. } | GridDrag::Depth { .. } => self.history.end_gesture(),
             // patching between ports (on a source grid: into a note processor's input)
             GridDrag::Wire { from, detach, .. }
@@ -5908,6 +6111,10 @@ impl App {
             Key::Named(NamedKey::Delete | NamedKey::Backspace) => {
                 let Some(id) = self.grid.selected.take() else { return false };
                 self.edit("remove module", vec![Op::RemoveModule { id }]);
+                true
+            }
+            Key::Named(NamedKey::Escape) if self.grid.mapping.is_some() => {
+                self.grid.mapping = None;
                 true
             }
             Key::Named(NamedKey::Escape) if self.grid.menu || self.grid.selected.is_some() => {
@@ -6373,6 +6580,10 @@ impl App {
                 self.panel = PanelView::Mixer;
                 self.dock.open_panel();
             }
+            (Slot::Panel, EditorType::Mods) => {
+                self.panel = PanelView::Mods;
+                self.dock.open_panel();
+            }
             (Slot::Panel, _) => {
                 self.panel = PanelView::Clip;
                 self.dock.open_panel();
@@ -6537,7 +6748,11 @@ impl App {
             Key::Named(NamedKey::Tab) => {
                 // clip and mixer; a collapsed panel opens
                 if self.shell.is_some_and(|sl| sl.panel_open()) {
-                    self.panel = if self.panel == PanelView::Clip { PanelView::Mixer } else { PanelView::Clip };
+                    self.panel = match self.panel {
+                        PanelView::Clip => PanelView::Mixer,
+                        PanelView::Mixer => PanelView::Mods,
+                        PanelView::Mods => PanelView::Clip,
+                    };
                 }
                 self.dock.open_panel();
             }
@@ -6630,7 +6845,10 @@ impl App {
         if let Some(sl) = self.shell
             && sl.panel.contains(self.cursor)
         {
-            if self.panel == PanelView::Mixer {
+            if self.panel == PanelView::Mods {
+                let max = self.matrix_layout.as_ref().map_or(0.0, |m| m.max_scroll);
+                self.matrix.scroll = (self.matrix.scroll - dy).clamp(0.0, max);
+            } else if self.panel == PanelView::Mixer {
                 let d = if dx.abs() > dy.abs() { dx } else { dy };
                 let max = self.mixer.as_ref().map(|m| m.max_scroll).unwrap_or(0.0);
                 self.mixer_scroll = (self.mixer_scroll - d).clamp(0.0, max);
@@ -7051,6 +7269,8 @@ fn main() {
         outline_layout: None,
         macro_folds: 0,
         mixer_scroll: 0.0,
+        matrix: Default::default(),
+        matrix_layout: None,
         levels: HashMap::new(),
         playback,
         ctx: RenderContext::new(),

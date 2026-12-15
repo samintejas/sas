@@ -28,6 +28,8 @@ pub enum PanelView {
     Clip,
     /// The mixer.
     Mixer,
+    /// The selected track's modulation matrix.
+    Mods,
 }
 
 impl PanelView {
@@ -36,6 +38,7 @@ impl PanelView {
         match self {
             PanelView::Clip => crate::area::EditorType::Clip,
             PanelView::Mixer => crate::area::EditorType::Mixer,
+            PanelView::Mods => crate::area::EditorType::Mods,
         }
     }
 }

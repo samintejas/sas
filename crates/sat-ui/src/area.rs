@@ -47,6 +47,8 @@ pub enum EditorType {
     Clip,
     /// The mixer.
     Mixer,
+    /// The selected track's modulation matrix.
+    Mods,
     /// The clip bank.
     Bank,
     /// The selected track's macros, fader and pan.
@@ -67,6 +69,7 @@ impl EditorType {
             EditorType::FxGrid => "fx zone",
             EditorType::Clip => "clip",
             EditorType::Mixer => "mixer",
+            EditorType::Mods => "mods",
             EditorType::Bank => "clip bank",
             EditorType::Inspector => "inspector",
             EditorType::Outliner => "outliner",
@@ -83,6 +86,7 @@ impl EditorType {
             EditorType::FxGrid => Icon::Sliders,
             EditorType::Clip => Icon::Keys,
             EditorType::Mixer => Icon::Sliders,
+            EditorType::Mods => Icon::Pulse,
             EditorType::Bank => Icon::Cards,
             EditorType::Inspector => Icon::Knob,
             EditorType::Outliner => Icon::Tree,
@@ -97,7 +101,7 @@ impl EditorType {
             EditorType::SourceGrid => "ctrl 3",
             EditorType::InstrumentGrid => "ctrl 4",
             EditorType::FxGrid => "ctrl 5",
-            EditorType::Clip | EditorType::Mixer => "tab",
+            EditorType::Clip | EditorType::Mixer | EditorType::Mods => "tab",
             EditorType::Bank | EditorType::Inspector | EditorType::Outliner | EditorType::Browser => "",
         }
     }
@@ -107,7 +111,7 @@ impl EditorType {
         use EditorType::*;
         match slot {
             Slot::Main => &[Arrange, SourceGrid, InstrumentGrid, FxGrid],
-            Slot::Panel => &[Clip, Mixer],
+            Slot::Panel => &[Clip, Mixer, Mods],
             Slot::Left => &[Browser, Bank, Outliner, Inspector],
         }
     }
@@ -312,7 +316,10 @@ mod tests {
         let window = Rect::new(0.0, 0.0, 1440.0, 900.0);
         let pill = pill_rect(Rect::new(4.0, 600.0, 1000.0, 896.0), EditorType::Clip);
         let m = MenuLayout::new(Slot::Panel, pill, window);
-        assert_eq!(m.items.iter().map(|(t, _)| *t).collect::<Vec<_>>(), vec![EditorType::Clip, EditorType::Mixer]);
+        assert_eq!(
+            m.items.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+            vec![EditorType::Clip, EditorType::Mixer, EditorType::Mods]
+        );
         assert_eq!(m.hit(m.items[1].1.center()), Some(EditorType::Mixer));
         // near the bottom it opens upwards
         let low = MenuLayout::new(Slot::Main, Rect::new(10.0, 870.0, 100.0, 896.0), window);

@@ -248,6 +248,8 @@ pub struct Frame<'a> {
     pub panel: PanelView,
     /// Horizontal scroll of the mixer.
     pub mixer_scroll: f64,
+    /// The modulation matrix's scroll and sort.
+    pub matrix: crate::mod_matrix::MatrixView,
     /// Meter levels per track.
     pub levels: &'a Levels,
     /// Modulated knobs' live positions, for the patch view.
@@ -300,6 +302,8 @@ pub struct Drawn {
     pub arrange: ArrangeLayout,
     /// The mixer, when the panel shows it.
     pub mixer: Option<MixerLayout>,
+    /// The modulation matrix, when the panel shows it.
+    pub matrix: Option<crate::mod_matrix::MatrixLayout>,
     /// The clip panel, when it shows a clip.
     pub roll: Option<RollGeom>,
     /// The audio clip editor, when the selected clip is an audio clip.
@@ -639,6 +643,7 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
         crate::area::finish(&mut p, th, sl.arrange);
     }
     let mut ml = None;
+    let mut mx = None;
     let mut rl = None;
     let mut ae = None;
     let mut au = None;
@@ -689,6 +694,10 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
             }
             PanelView::Mixer => {
                 ml = Some(mixer::draw(p, th, f.doc, f.arrange.selected_track, f.levels, f.mixer_scroll, sl.panel))
+            }
+            PanelView::Mods => {
+                let t = f.arrange.selected_track;
+                mx = Some(crate::mod_matrix::draw(p, th, f.doc, t, &f.matrix, f.grid, sl.panel))
             }
         });
         p.clip(sl.panel, |p| dock::draw_panel_buttons(p, th, sl.panel, &f.dock));
@@ -748,6 +757,7 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
         shell: sl,
         arrange: al,
         mixer: ml,
+        matrix: mx,
         roll: rl,
         audio: ae,
         auto: au,
@@ -809,6 +819,9 @@ fn hint(ty: EditorType) -> &'static str {
         EditorType::Mixer => {
             "drag faders and knobs · shift: fine · double-click resets · src / ins / fx open patch zones"
         }
+        EditorType::Mods => {
+            "drag depth · shift: fine · double-click resets · via scales by another output · click a head to sort"
+        }
         EditorType::Bank => "drag a clip onto its lane or a slot · double-click places it at the playhead · + new clip",
         EditorType::Inspector => "drag a macro · learn maps the next touched parameter · click a heading to fold it",
         EditorType::Outliner => "click selects · double-click opens the track · chevrons fold groups · m / s",
@@ -818,11 +831,15 @@ fn hint(ty: EditorType) -> &'static str {
 
 /// The status bar's detail-view selector at its right end, as in Live:
 /// what the bottom panel shows.
-pub fn status_tabs(sl: &ShellLayout) -> [(PanelView, Rect); 2] {
+pub fn status_tabs(sl: &ShellLayout) -> [(PanelView, Rect); 3] {
     let r = sl.status;
     let (y0, y1) = (r.y0 + 3.0, r.y1 - 3.0);
     let x1 = r.x1 - 6.0;
-    [(PanelView::Clip, Rect::new(x1 - 112.0, y0, x1 - 56.0, y1)), (PanelView::Mixer, Rect::new(x1 - 56.0, y0, x1, y1))]
+    [
+        (PanelView::Clip, Rect::new(x1 - 168.0, y0, x1 - 112.0, y1)),
+        (PanelView::Mixer, Rect::new(x1 - 112.0, y0, x1 - 56.0, y1)),
+        (PanelView::Mods, Rect::new(x1 - 56.0, y0, x1, y1)),
+    ]
 }
 
 /// Draws the status bar: hints for the area under the pointer, then the

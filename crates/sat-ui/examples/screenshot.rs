@@ -12,7 +12,9 @@
 //! with one of every module of that kind, to check their faces.
 //! `SAT_MOD=<words>` routes an lfo and the envelope onto the selected clip's patch filter cutoff
 //! (an lfo is added if there is none), with three voices sounding: `knob` puts the pointer on
-//! the cutoff, `src` selects the lfo; neither leaves the knobs at rest.
+//! the cutoff, `src` selects the lfo; neither leaves the knobs at rest. `list` opens the filter's
+//! mod list, `map` puts the lfo in mapping mode, `more` adds an lfo route to the amp level with
+//! the envelope as its via and one route read unipolar (the `mods` panel lists them).
 //! `SAT_DOCK=<words>` sets the docked areas: `noleft`, `right` (the inspector in the
 //! sidebar; `macros` also shows it), `collapsed`, `max` (panel maximized), `focus`
 //! (main view zoomed), `tall` (a 480 px panel). Every editor shares the panel's
@@ -54,6 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let view = args.next().unwrap_or_default();
     let panel = match view.as_str() {
         "mixer" => PanelView::Mixer,
+        "mods" => PanelView::Mods,
         _ => PanelView::Clip,
     };
     let words = std::env::var("SAT_DOCK").unwrap_or_default();
@@ -470,6 +473,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let (mut mod_knob, mut mod_src, mut live_mods) = (None, None, sat_ui::grid::LiveMods::new());
     let mod_live = std::env::var_os("SAT_MOD").is_some();
+    let mut mod_open = Vec::new();
+    let mut mod_map = None;
     if let Ok(words) = std::env::var("SAT_MOD") {
         use sat_doc::{ModRoute, ModRouteId, Op, PortRef};
         let track = demo.doc.clips[&demo.selected].track;
@@ -496,6 +501,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         h.apply("mod", ops).unwrap();
         demo.doc = h.doc().clone();
         live_mods.insert((filter, "cutoff".to_string()), vec![0.71, 0.64, 0.79]);
+        if words.contains("more") {
+            let env = find(h.doc(), "adsr").unwrap();
+            let mut ops = Vec::new();
+            if let Some(amp) = find(h.doc(), "vca").or_else(|| find(h.doc(), "amp")) {
+                let id = ModRouteId::new();
+                let mut route = ModRoute::new(id, zone, PortRef::new(lfo, "out"), amp, "level", -0.3);
+                route.via = Some(PortRef::new(env, "env"));
+                ops.push(Op::SetModRoute { id, route: Some(route) });
+            }
+            let id = ModRouteId::new();
+            let mut route = ModRoute::new(id, zone, PortRef::new(lfo, "out"), filter, "res", 0.4);
+            route.polarity = sat_doc::Polarity::Uni;
+            ops.push(Op::SetModRoute { id, route: Some(route) });
+            h.apply("more", ops).unwrap();
+            demo.doc = h.doc().clone();
+        }
+        if words.contains("list") {
+            mod_open.push(filter);
+        }
+        if words.contains("map") {
+            mod_map = Some(PortRef::new(lfo, "out"));
+            mod_src = Some(lfo);
+        }
         if words.contains("knob") {
             mod_knob = Some((filter, "cutoff"));
         }
@@ -621,6 +649,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui_scale: scale_ui,
         panel,
         mixer_scroll: 0.0,
+        matrix: Default::default(),
         levels: &levels,
         live_mods: &live_mods,
         edited: false,
@@ -637,6 +666,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             dock_scroll,
             knob: mod_knob,
             selected: mod_src,
+            open_mods: mod_open,
+            mapping: mod_map,
             scroll: if mod_live { vello::kurbo::Vec2::new(170.0, 0.0) } else { Default::default() },
             ..Default::default()
         },

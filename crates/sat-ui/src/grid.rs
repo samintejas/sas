@@ -69,6 +69,10 @@ pub struct GridView {
     pub tracks_scroll: f64,
     /// The knob under the pointer (or being dragged): its modulation shows.
     pub knob: Option<(ModuleId, &'static str)>,
+    /// Modules whose mod list is open.
+    pub open_mods: Vec<ModuleId>,
+    /// Mapping mode: wiggling a knob sets how far this output moves it.
+    pub mapping: Option<PortRef>,
 }
 
 /// Modulated knobs' live positions (0–1), one per sounding voice.
@@ -106,7 +110,31 @@ pub struct Card {
     /// Modulation rings showing around knobs: the route, the knob's centre
     /// and the ring's radius (drag for depth, right-click to remove).
     pub rings: Vec<(ModRouteId, &'static str, Point, f64)>,
+    /// The mod list's chip ("2 mods", or "+ mod" on a selected module).
+    pub mod_chip: Option<Rect>,
+    /// The open mod list's rows, then its add button.
+    pub mod_rows: Vec<ModRow>,
+    /// The open mod list's add button.
+    pub mod_add: Option<Rect>,
+    /// The map button, on modules whose outputs can modulate.
+    pub map: Option<Rect>,
 }
+
+/// One row of a card's mod list: a route into one of the module's knobs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModRow {
+    /// The route.
+    pub route: ModRouteId,
+    /// The whole row.
+    pub rect: Rect,
+    /// Its depth bar (drag sideways).
+    pub depth: Rect,
+    /// Its remove button.
+    pub remove: Rect,
+}
+
+/// Height of a mod list's chip and of its rows.
+pub const MOD_ROW_H: f64 = 20.0;
 
 /// One pad of a drum rack's card: the note it maps and what it plays.
 #[derive(Debug, Clone, PartialEq)]
@@ -205,6 +233,14 @@ pub enum GridHit {
     Dropdown(ModuleId, &'static str),
     /// A display (see [`crate::face::handles`] for what it drags).
     Graph(ModuleId),
+    /// A card's mod chip: opens or closes its mod list.
+    ModChip(ModuleId),
+    /// A mod list row's remove button.
+    ModRemove(ModRouteId),
+    /// A mod list's add button.
+    ModAdd(ModuleId),
+    /// A module's map button (mapping mode).
+    Map(ModuleId),
     /// Elsewhere on a module.
     Module(ModuleId),
     /// A clip's inlet.
@@ -481,7 +517,7 @@ pub fn owner_color(th: &Theme, source: ModuleId) -> Rgba {
 
 /// Swings both ways around the knob (an lfo's main output, random values),
 /// rather than one way from it.
-pub(crate) fn bipolar(doc: &Document, r: &ModRoute) -> bool {
+pub fn bipolar(doc: &Document, r: &ModRoute) -> bool {
     match r.polarity {
         Polarity::Uni => false,
         Polarity::Bi => true,
@@ -532,6 +568,146 @@ fn draw_mods(
         }
     }
     voices.and_then(|v| v.first().copied())
+}
+
+/// Whether a module has outputs that can modulate knobs (a patch module
+/// with a control output).
+pub fn can_map(doc: &Document, m: &Module) -> bool {
+    m.kind != sat_modules::instrument::VOICE_OUT
+        && sat_modules::ports(&m.kind).iter().any(|p| !p.input && p.kind == PortKind::Mod)
+        && doc.zones.get(&m.zone).is_some_and(|z| z.kind == ZoneKind::Instrument)
+}
+
+/// A card's mod list: a chip when the module has routes in (or is
+/// selected), and when open, a row per route and an add button. The card
+/// grows to hold them. Also the map button on modulation sources.
+fn mod_list(doc: &Document, view: &GridView, c: &mut Card) {
+    let Some(m) = doc.modules.get(&c.module) else { return };
+    if can_map(doc, m) {
+        let right = c.power.map_or(c.rect.x1 - 8.0, |pw| pw.x0 - 4.0);
+        let hy = c.header.center().y;
+        c.map = Some(Rect::new(right - 34.0, hy - 8.0, right, hy + 8.0));
+    }
+    let n = doc.routes_to_module(c.module).count();
+    let selected = view.selected == Some(c.module);
+    if !crate::face::has_face(&m.kind) || (n == 0 && !selected) {
+        return;
+    }
+    let mut y = c.rect.y1 - 6.0;
+    let chip = Rect::new(c.rect.x0 + 8.0, y, c.rect.x1 - 8.0, y + MOD_ROW_H);
+    c.mod_chip = Some(chip);
+    y += MOD_ROW_H + 2.0;
+    if view.open_mods.contains(&c.module) {
+        for r in doc.routes_to_module(c.module) {
+            let row = Rect::new(c.rect.x0 + 8.0, y, c.rect.x1 - 8.0, y + MOD_ROW_H);
+            let remove = Rect::new(row.x1 - 16.0, row.y0, row.x1, row.y1);
+            let depth = Rect::new(remove.x0 - 30.0, row.y0 + 7.0, remove.x0 - 4.0, row.y1 - 7.0);
+            c.mod_rows.push(ModRow { route: r.id, rect: row, depth, remove });
+            y += MOD_ROW_H;
+        }
+        c.mod_add = Some(Rect::new(c.rect.x0 + 8.0, y, c.rect.x1 - 8.0, y + MOD_ROW_H));
+        y += MOD_ROW_H;
+    }
+    c.rect.y1 = y + 6.0;
+}
+
+/// Draws a card's map button, mod chip and open mod list.
+fn draw_mod_list(p: &mut Painter<'_>, th: &Theme, doc: &Document, view: &GridView, card: &Card) {
+    let c = &th.c;
+    if let Some(b) = card.map {
+        let on = view.mapping.as_ref().is_some_and(|s| s.module == card.module);
+        let col = owner_color(th, card.module);
+        p.rrect(b, 3.0, if on { col.alpha(0.85) } else { c.bg_control });
+        let tc = if on { c.bg_surface } else { col };
+        p.text(b.center().x, b.center().y, "map", &TextStyle::mono(10.0, tc).medium(), Align::Center);
+    }
+    // mapping mode: every knob it could move gets a ring in the source's colour
+    if let Some(src) = view.mapping.as_ref().filter(|s| s.module != card.module) {
+        let col = owner_color(th, src.module);
+        for k in card.face.iter().filter(|k| k.ctl == crate::face::Ctl::Knob) {
+            p.circle_stroke(k.center(), crate::face::KNOB_R + 5.0, 1.5, col.alpha(0.85));
+        }
+    }
+    let Some(chip) = card.mod_chip else { return };
+    let n = doc.routes_to_module(card.module).count();
+    let open = view.open_mods.contains(&card.module);
+    p.rrect(chip, 3.0, if open { c.bg_control } else { c.bg_field });
+    let label = match n {
+        0 => "+ mod".to_string(),
+        1 => "1 mod".to_string(),
+        n => format!("{n} mods"),
+    };
+    let cy = chip.center().y;
+    let mut x = chip.x0 + 6.0;
+    // a dot per source, in its colour
+    let mut seen = Vec::new();
+    for r in doc.routes_to_module(card.module) {
+        if !seen.contains(&r.from.module) && seen.len() < 4 {
+            seen.push(r.from.module);
+            p.circle(Point::new(x + 2.5, cy), 2.5, owner_color(th, r.from.module));
+            x += 7.0;
+        }
+    }
+    if !seen.is_empty() {
+        x += 3.0;
+    }
+    p.text(x, cy, &label, &TextStyle::mono(10.5, c.text_secondary), Align::Left);
+    let chev = if open { Icon::ChevronUp } else { Icon::ChevronDown };
+    icons::draw(p, chev, Rect::new(chip.x1 - 16.0, cy - 6.0, chip.x1 - 4.0, cy + 6.0), c.text_secondary);
+    let Some(m) = doc.modules.get(&card.module) else { return };
+    for row in &card.mod_rows {
+        let Some(r) = doc.mod_routes.get(&row.route) else { continue };
+        let col = owner_color(th, r.from.module);
+        let ry = row.rect.center().y;
+        p.circle(Point::new(row.rect.x0 + 6.0, ry), 2.5, col);
+        let knob = sat_modules::spec(&m.kind, &r.param).map_or(r.param.as_str(), |s| s.label);
+        let text = format!("{} \u{2192} {}", source_name(doc, &r.from), knob);
+        let tw = row.depth.x0 - row.rect.x0 - 18.0;
+        p.text_fit(row.rect.x0 + 13.0, ry, &text, &TextStyle::mono(10.5, c.text_strong), tw);
+        // depth bar: from the middle, right for positive
+        let d = row.depth;
+        p.rrect(d, 2.0, c.bg_field);
+        let mid = d.center().x;
+        let to = mid + r.depth as f64 * d.width() / 2.0;
+        p.rrect(Rect::new(mid.min(to), d.y0, mid.max(to).max(mid.min(to) + 1.0), d.y1), 2.0, col.alpha(0.85));
+        p.rect(Rect::new(mid - 0.5, d.y0 - 1.5, mid + 0.5, d.y1 + 1.5), c.text_secondary.alpha(0.6));
+        icons::draw(p, Icon::Close, row.remove.inset(-3.0), c.text_secondary);
+    }
+    if let Some(add) = card.mod_add {
+        let ay = add.center().y;
+        icons::draw(p, Icon::Plus, Rect::new(add.x0 + 1.0, ay - 5.0, add.x0 + 11.0, ay + 5.0), c.text_secondary);
+        p.text(add.x0 + 15.0, ay, "add", &TextStyle::mono(10.5, c.text_secondary), Align::Left);
+    }
+}
+
+/// The outputs on a zone that can modulate a knob of `target` (every
+/// control output of the zone's other modulation sources).
+pub fn mod_sources(doc: &Document, zone: ZoneId, target: Option<ModuleId>) -> Vec<PortRef> {
+    doc.modules_on(zone)
+        .filter(|m| Some(m.id) != target && can_map(doc, m))
+        .flat_map(|m| {
+            sat_modules::ports(&m.kind)
+                .iter()
+                .filter(|p| !p.input && p.kind == PortKind::Mod)
+                .map(move |p| PortRef::new(m.id, p.key))
+        })
+        .collect()
+}
+
+/// The knobs of a module a route can move (continuous parameters).
+pub fn mod_knobs(kind: &str) -> Vec<&'static str> {
+    sat_modules::params_of(kind)
+        .iter()
+        .filter(|s| !matches!(s.unit, sat_modules::Unit::Choice(_)))
+        .map(|s| s.key)
+        .collect()
+}
+
+/// A short name for a route's source: "lfo" or "lfo uni".
+pub fn source_name(doc: &Document, p: &PortRef) -> String {
+    let Some(m) = doc.modules.get(&p.module) else { return "?".into() };
+    let first_out = sat_modules::ports(&m.kind).iter().find(|q| !q.input).map(|q| q.key);
+    if first_out == Some(p.port.as_str()) { m.name.clone() } else { format!("{} {}", m.name, p.port) }
 }
 
 fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2) -> Card {
@@ -613,6 +789,10 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2) -> Card {
         mods: Vec::new(),
         face,
         rings: Vec::new(),
+        mod_chip: None,
+        mod_rows: Vec::new(),
+        mod_add: None,
+        map: None,
     }
 }
 
@@ -712,6 +892,11 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &GridView) -> Option<
     let dock_max = (6.0 + clip_count as f64 * (ROW_H + 6.0) - dock_list.height()).max(0.0);
     let dscroll = view.dock_scroll.clamp(0.0, dock_max);
     let mut cards: Vec<Card> = doc.modules_on(grid).map(|m| card(doc, m, canvas, view.scroll)).collect();
+    if kind == ZoneKind::Instrument {
+        for c in &mut cards {
+            mod_list(doc, view, c);
+        }
+    }
     for c in &mut cards {
         for k in c.face.iter().filter(|k| k.ctl == crate::face::Ctl::Knob) {
             // one ring per knob: the selected source's route, else the first
@@ -845,6 +1030,21 @@ impl GridLayout {
             }
             if !c.rect.contains(pt) {
                 continue;
+            }
+            if c.map.is_some_and(|r| r.contains(pt)) {
+                return GridHit::Map(c.module);
+            }
+            if c.mod_chip.is_some_and(|r| r.contains(pt)) {
+                return GridHit::ModChip(c.module);
+            }
+            if c.mod_add.is_some_and(|r| r.contains(pt)) {
+                return GridHit::ModAdd(c.module);
+            }
+            if let Some(row) = c.mod_rows.iter().find(|r| r.rect.contains(pt)) {
+                if row.remove.contains(pt) {
+                    return GridHit::ModRemove(row.route);
+                }
+                return GridHit::ModDepth(row.route);
             }
             if c.power.is_some_and(|r| r.contains(pt)) {
                 return GridHit::Bypass(c.module);
@@ -1349,6 +1549,7 @@ pub fn draw(
                 let cx = crate::face::Ctx { doc, view, live, macro_color: crate::macros::kind_color(l.kind) };
                 crate::face::draw(p, th, &cx, m, &card.face);
             }
+            draw_mod_list(p, th, doc, view, card);
             // parameters
             for (k, full) in &card.params {
                 let full = *full;
