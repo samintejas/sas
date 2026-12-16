@@ -1511,7 +1511,8 @@ fn draw_launcher(
                         let clip = doc.slots.get(&(*scene, row.track)).and_then(|id| doc.clips.get(id));
                         let recording = session.recording.is_some_and(|(t, s, _)| t == row.track && s == *scene);
                         let col = crate::session::Col::Track(row.track);
-                        let slot = crate::session::Slot { col, clip, follows, blink, armed, recording };
+                        let live = clip.is_some_and(|c| sat_modules::live::clip_is_live(doc, c.id));
+                        let slot = crate::session::Slot { col, clip, follows, blink, armed, recording, live };
                         crate::session::draw_slot(p, th, session, st.selected_clip, tr, &slot, cell);
                         // a clip carrying automation shows its envelope: under
                         // its name when the row is tall, faintly behind it when not
@@ -1539,8 +1540,15 @@ fn draw_launcher(
                         let Some(cell) = l.slot_rect(row, i) else { continue };
                         let clip = doc.auto_slots.get(&(*scene, lane.target.clone())).and_then(|id| doc.clips.get(id));
                         let col = crate::session::Col::Lane(&lane.target);
-                        let slot =
-                            crate::session::Slot { col, clip, follows: false, blink, armed: false, recording: false };
+                        let slot = crate::session::Slot {
+                            col,
+                            clip,
+                            follows: false,
+                            blink,
+                            armed: false,
+                            recording: false,
+                            live: false,
+                        };
                         crate::session::draw_slot(p, th, session, st.selected_clip, tr, &slot, cell);
                         // the clip's curve, behind its name
                         if let Some(clip) = clip {

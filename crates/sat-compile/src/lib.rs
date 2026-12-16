@@ -252,6 +252,9 @@ pub struct TimelineNote {
     pub expr: sat_doc::Expr,
     /// The source module that made it.
     pub source: ModuleId,
+    /// For a live source's note, the settings of the track's live knobs it
+    /// plays at (see [`sat_engine::LiveKnob`]); 0 plays always.
+    pub live: u64,
 }
 
 /// The engine's form of a note's expressions.
@@ -280,7 +283,16 @@ pub fn placement_notes(doc: &Document, p: &Placement) -> Vec<TimelineNote> {
 pub fn placement_notes_of(doc: &Document, p: &Placement, module: ModuleId) -> Vec<TimelineNote> {
     let Some(clip) = doc.clips.get(&p.clip) else { return Vec::new() };
     let reseeds = sat_modules::reseeds(doc, module);
-    let mut notes = sat_modules::effective_notes(doc, module, clip.id);
+    let space = sat_modules::live::space(doc, clip.track);
+    let live = space.plays_live(doc, module);
+    let notes_at = |cycle: u64| -> Vec<(Note, u64)> {
+        if live {
+            live_notes(doc, &space, module, clip.id, cycle)
+        } else {
+            sat_modules::effective_notes_at(doc, module, clip.id, cycle).into_iter().map(|n| (n, 0)).collect()
+        }
+    };
+    let mut notes = notes_at(0);
     let len = clip.length.0;
     let (win_start, win_end) = (p.offset.0, p.offset.0 + p.length.0);
     let cycles = if clip.looped { ((win_end + len - 1) / len).max(1) } else { 1 };
@@ -288,9 +300,9 @@ pub fn placement_notes_of(doc: &Document, p: &Placement, module: ModuleId) -> Ve
     let mut out = Vec::new();
     for k in 0..cycles {
         if reseeds && k > 0 {
-            notes = sat_modules::effective_notes_at(doc, module, clip.id, k as u64);
+            notes = notes_at(k as u64);
         }
-        for (i, n) in notes.iter().enumerate() {
+        for (i, (n, mask)) in notes.iter().enumerate() {
             if n.start.0 >= len {
                 continue;
             }
@@ -314,9 +326,44 @@ pub fn placement_notes_of(doc: &Document, p: &Placement, module: ModuleId) -> Ve
                 velocity: n.velocity,
                 expr: n.expr,
                 source: module,
+                live: *mask,
             });
         }
     }
+    out
+}
+
+/// Every note `module` plays in `clip` at any setting of the track's live
+/// knobs, each with the settings it plays at (0 when it plays at all).
+fn live_notes(
+    doc: &Document,
+    space: &sat_modules::live::Space,
+    module: ModuleId,
+    clip: ClipId,
+    cycle: u64,
+) -> Vec<(Note, u64)> {
+    let mut out: Vec<(Note, u64)> = Vec::new();
+    let mut index: HashMap<(i64, i64, u8, u32), usize> = HashMap::new();
+    for i in 0..space.total.min(64) {
+        let d = space.at(doc, i);
+        for n in sat_modules::effective_notes_at(&d, module, clip, cycle) {
+            let key = (n.start.0, n.len.0, n.pitch, n.velocity.to_bits());
+            match index.get(&key) {
+                Some(&j) => out[j].1 |= 1 << i,
+                None => {
+                    index.insert(key, out.len());
+                    out.push((n, 1 << i));
+                }
+            }
+        }
+    }
+    let all = if space.total >= 64 { u64::MAX } else { (1u64 << space.total) - 1 };
+    for (_, m) in &mut out {
+        if *m == all {
+            *m = 0;
+        }
+    }
+    out.sort_by(|a, b| a.0.start.cmp(&b.0.start).then(a.0.pitch.cmp(&b.0.pitch)));
     out
 }
 
@@ -739,13 +786,14 @@ fn polarity(doc: &Document, r: &sat_doc::ModRoute) -> (f32, f32) {
 }
 
 fn build_patch_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<(Patch, Vec<ModuleId>)> {
-    build_patch_ending(doc, grid, link, ins::VOICE_OUT)
+    build_patch_ending(doc, grid, link, Some(ins::VOICE_OUT))
 }
 
 /// The patch modules of `grid` as one patch, if `grid` has an `end` module
-/// (a voice out for a voice patch, a CV to Notes for a control patch).
-fn build_patch_ending(doc: &Document, grid: ZoneId, link: &Link, end: &str) -> Option<(Patch, Vec<ModuleId>)> {
-    if !doc.modules_on(grid).any(|m| m.kind == end) {
+/// (a voice out for a voice patch, a CV to Notes for a control patch), or
+/// any case with no `end`.
+fn build_patch_ending(doc: &Document, grid: ZoneId, link: &Link, end: Option<&str>) -> Option<(Patch, Vec<ModuleId>)> {
+    if end.is_some_and(|end| !doc.modules_on(grid).any(|m| m.kind == end)) {
         return None;
     }
     let mut out = Vec::new();
@@ -967,12 +1015,13 @@ fn build_instrument(
                 taps.insert((id, key.to_string()), (tap.clone(), row));
             }
         }
-        return Some((NodeKind::Instrument(Box::new(Instrument::patch(events, patch))), targets));
+        let i = control(doc, track.id, g, link, Instrument::patch(events, patch));
+        return Some((NodeKind::Instrument(Box::new(i)), targets));
     }
     if let Some(m) = doc.modules_on(g).find(|m| m.kind == ins::DRUM_RACK) {
         let v = param_values(doc, m);
         let i = Instrument::drums(events, v[0], v[1], v[2]).with_pads(&rack::engine_map(doc, m));
-        let i = control(doc, g, link, i);
+        let i = control(doc, track.id, g, link, i);
         let mut targets = module_targets(doc, &[m.id]);
         // every pad's parts play live, mapped or not
         for note in 0..128u8 {
@@ -1003,7 +1052,7 @@ fn build_instrument(
                 (i, keys(doc, m, &feeds))
             })
             .collect();
-        let i = control(doc, g, link, Instrument::layered(events, layers));
+        let i = control(doc, track.id, g, link, Instrument::layered(events, layers));
         let ids: Vec<ModuleId> = natives.iter().map(|m| m.id).collect();
         let targets = module_targets(doc, &ids);
         return Some((NodeKind::Instrument(Box::new(i)), targets));
@@ -1043,18 +1092,45 @@ fn keys(doc: &Document, m: &Module, feeds: &[ModuleId]) -> Keys {
 }
 
 /// `i`, also played by the CV to Notes module of `grid`'s patch modules
-/// (if there is one).
-fn control(doc: &Document, grid: ZoneId, link: &Link, i: Instrument) -> Instrument {
-    match build_patch_ending(doc, grid, link, ins::CV_TO_NOTES) {
-        Some((mut patch, _)) => {
-            // nothing reads a control patch's live knob values
-            patch.tap = None;
-            patch.exports.clear();
-            patch.taps = None;
-            i.with_control(patch)
-        }
-        None => i,
-    }
+/// (if there is one), and with the track's live knobs moved by them (see
+/// [`sat_modules::live`]).
+fn control(doc: &Document, track: TrackId, grid: ZoneId, link: &Link, i: Instrument) -> Instrument {
+    let space = sat_modules::live::space(doc, track);
+    let end = (!space.is_live()).then_some(ins::CV_TO_NOTES);
+    // the outputs moving live knobs need registers, as exports do
+    let mut exports = link.exports.clone();
+    exports.extend(space.knobs.iter().filter_map(|k| doc.mod_routes.get(&k.route)).map(|r| r.from.clone()));
+    let link = Link { exports, taps: None, lanes: link.lanes.clone() };
+    let Some((mut patch, slots)) = build_patch_ending(doc, grid, &link, end) else { return i };
+    // nothing reads a control patch's live knob values
+    patch.tap = None;
+    patch.exports.clear();
+    patch.taps = None;
+    let knobs = space
+        .knobs
+        .iter()
+        .map(|k| sat_engine::LiveKnob {
+            reg: doc.mod_routes.get(&k.route).map_or(NONE, |r| out_reg(doc, &patch, &slots, &r.from)),
+            base: k.base,
+            depth: k.depth,
+            scale: k.scale,
+            offset: k.offset,
+            edges: k.edges.clone(),
+            stride: k.stride as u8,
+        })
+        .collect();
+    i.with_knobs(knobs).with_control(patch)
+}
+
+/// The register output `p` lands in, in a patch built from `slots`.
+fn out_reg(doc: &Document, patch: &Patch, slots: &[ModuleId], p: &sat_doc::PortRef) -> u8 {
+    let Some(i) = slots.iter().position(|m| *m == p.module) else { return NONE };
+    sat_modules::ports(&doc.modules[&p.module].kind)
+        .iter()
+        .filter(|q| !q.input)
+        .position(|q| q.key == p.port)
+        .and_then(|k| patch.mods[i].outs.get(k).copied())
+        .unwrap_or(NONE)
 }
 
 /// A track's clips as session clips: one cycle of each, from its start.
@@ -1089,6 +1165,7 @@ fn session_clips(
                         expr: note_expr(&n.expr),
                         lane: lane as u8,
                         feed: feed_of(feeds, n.source),
+                        live: n.live,
                     })
                 })
                 .collect();
@@ -1449,6 +1526,7 @@ fn compile_inner(
                                 expr: note_expr(&n.expr),
                                 lane: lane as u8,
                                 feed: feed_of(&feeds, n.source),
+                                live: n.live,
                             });
                         }
                     }

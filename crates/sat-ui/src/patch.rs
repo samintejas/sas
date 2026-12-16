@@ -1473,7 +1473,7 @@ pub fn draw(
             p.rrect(Rect::new(r.x0 + 10.0, hy - 5.0, r.x0 + 20.0, hy + 5.0), 2.0, zc);
             p.text(r.x0 + 28.0, hy, &m.name, &TextStyle::mono(12.0, c.text_max).medium(), Align::Left);
             let kind = sat_modules::label_of(&m.kind);
-            let right = card.power.or(card.plays).map_or(r.x1 - 10.0, |pw| pw.x0 - 4.0);
+            let right = card.map.or(card.power).or(card.plays).map_or(r.x1 - 10.0, |pw| pw.x0 - 6.0);
             if kind != m.name {
                 p.text(right, hy, kind, &TextStyle::mono(10.5, c.text_secondary), Align::Right);
             }

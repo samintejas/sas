@@ -299,6 +299,7 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed: 0,
+            live: 0,
         }];
         let mut i = Instrument::sampler(ev, Some(sine()), params(0.0));
         let v = render(&mut i, 48_000);
@@ -317,6 +318,7 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed: 0,
+            live: 0,
         }];
         let mut one = Instrument::sampler(short, Some(sine()), params(1.0));
         let v = render(&mut one, 60_000);
@@ -334,6 +336,7 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed: 0,
+            live: 0,
         }];
         let mut lp = Instrument::sampler(long, Some(sine()), p);
         let v = render(&mut lp, 100_000);
@@ -353,6 +356,7 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed: 0,
+            live: 0,
         }];
         let mut p = params(0.0);
         p[7] = 1.0;
@@ -366,7 +370,16 @@ mod tests {
         assert!(v.iter().all(|x| x.abs() < 1e-4));
         // no sound loaded: silent, no panic
         let mut none = Instrument::sampler(
-            vec![NoteEvent { at: 0, len: 10, pitch: 60, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0, feed: 0 }],
+            vec![NoteEvent {
+                at: 0,
+                len: 10,
+                pitch: 60,
+                velocity: 1.0,
+                expr: crate::NoteExpr::NONE,
+                lane: 0,
+                feed: 0,
+                live: 0,
+            }],
             None,
             p,
         );
@@ -386,6 +399,7 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed: 0,
+            live: 0,
         };
         // slice 2 at 0, slice 0 later, and a note past the last slice that stays silent
         let ev = vec![note(0, SLICE_BASE + 2), note(20_000, SLICE_BASE), note(40_000, SLICE_BASE + 9)];

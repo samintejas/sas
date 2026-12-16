@@ -441,8 +441,58 @@ pub struct Instrument {
     clock: u64,
     engine: Engine,
     lanes: Lanes,
-    /// A control patch playing the instrument through CV to Notes.
+    /// A control patch playing the instrument through CV to Notes, and
+    /// moving the live knobs.
     ctl: Option<Box<Control>>,
+    /// The track's live knobs (see [`LiveKnob`]).
+    knobs: Box<[LiveKnob]>,
+    /// Their setting, as last read: a live note plays if its bit is set.
+    setting: u8,
+}
+
+/// A knob of the track's note generators moved by a cable from its
+/// control patch (a live source). The compiler works out each note the
+/// generator could play, at each setting the knob can reach, and marks the
+/// note with the settings that play it ([`NoteEvent::live`]); the
+/// instrument reads the knob when a note starts and plays the note only at
+/// a setting that plays it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveKnob {
+    /// The control patch's register moving it.
+    pub reg: u8,
+    /// The knob's own position, 0–1.
+    pub base: f32,
+    /// Knob positions per unit of source.
+    pub depth: f32,
+    /// The source is read as `source × scale + offset`.
+    pub scale: f32,
+    /// See `scale`.
+    pub offset: f32,
+    /// Knob positions between its levels, rising: the level is how many
+    /// are at or below the position.
+    pub edges: Vec<f32>,
+    /// Setting = Σ level × stride.
+    pub stride: u8,
+}
+
+impl LiveKnob {
+    /// The knob's level for source value `v`.
+    pub fn level(&self, v: f32) -> usize {
+        let pos = (self.base + self.depth * (v * self.scale + self.offset)).clamp(0.0, 1.0);
+        self.edges.iter().take_while(|e| pos >= **e).count()
+    }
+}
+
+/// The setting of `knobs` with control registers read from `ctl`.
+fn setting(knobs: &[LiveKnob], ctl: Option<&Control>) -> u8 {
+    let Some(c) = ctl else { return 0 };
+    let s: usize = knobs.iter().map(|k| k.level(reg_at(&c.sc, k.reg, c.last, 0.0)) * k.stride as usize).sum();
+    s.min(63) as u8
+}
+
+/// Does a live note play at `setting`?
+fn plays(e: &NoteEvent, setting: u8) -> bool {
+    e.live == 0 || (e.live >> setting) & 1 == 1
 }
 
 /// Most notes a control patch plays in one block.
@@ -470,26 +520,31 @@ pub struct Control {
     /// This block's notes: (sample, pitch, on).
     events: [(u32, u8, bool); CTL_EVENTS],
     n: usize,
+    /// The last sample of the last stretch run (where registers are read).
+    last: usize,
 }
 
 impl Control {
-    fn new(patch: Patch) -> Option<Control> {
-        let m = *patch.mods.iter().find(|m| m.kind == VKind::CvToNotes)?;
+    /// A control patch; one without a CV to Notes module plays no notes
+    /// (it only moves live knobs).
+    fn new(patch: Patch) -> Control {
+        let m = patch.mods.iter().find(|m| m.kind == VKind::CvToNotes).copied();
         let voice = PVoice { active: true, remaining: crate::LIVE_HOLD, ..PVoice::default() };
-        Some(Control {
+        Control {
             plan: Plan::of(&patch),
             patch,
             voice,
             sc: Box::default(),
-            pitch: m.ins[0],
-            gate: m.ins[1],
-            vel: m.params[0].clamp(0.0, 1.0),
-            note: m.params[1],
+            pitch: m.map_or(NONE, |m| m.ins[0]),
+            gate: m.map_or(NONE, |m| m.ins[1]),
+            vel: m.map_or(1.0, |m| m.params[0].clamp(0.0, 1.0)),
+            note: m.map_or(60.0, |m| m.params[1]),
             was: false,
             held: None,
             events: [(0, 0, false); CTL_EVENTS],
             n: 0,
-        })
+            last: 0,
+        }
     }
 
     /// Runs `len` samples and lists the notes they play.
@@ -502,6 +557,7 @@ impl Control {
             self.voice.remaining = crate::LIVE_HOLD;
             run_voice(&self.patch, &self.plan, &mut self.voice, 0, &mut self.sc, sr, n);
             self.voice.active = true;
+            self.last = n - 1;
             for k in 0..n {
                 let gate = high(reg_at(&self.sc, self.gate, k, 0.0));
                 if gate == self.was {
@@ -614,7 +670,15 @@ fn reg(r: &[f32; MAX_REGS], i: u8, default: f32) -> f32 {
 
 impl Instrument {
     fn with(events: Vec<NoteEvent>, engine: Engine) -> Instrument {
-        Instrument { seq: Sequencer::new(events), clock: 0, engine, lanes: Lanes::default(), ctl: None }
+        Instrument {
+            seq: Sequencer::new(events),
+            clock: 0,
+            engine,
+            lanes: Lanes::default(),
+            ctl: None,
+            knobs: Box::default(),
+            setting: 0,
+        }
     }
 
     /// The same instrument with session clips it can launch.
@@ -640,10 +704,19 @@ impl Instrument {
     }
 
     /// The same instrument also played by a control patch's CV to Notes
-    /// module (see [`Control`]); a patch without one is ignored.
+    /// module (see [`Control`]), whose registers can move `knobs` (see
+    /// [`LiveKnob`]). A patch with neither plays nothing and is dropped.
     pub fn with_control(mut self, mut patch: Patch) -> Instrument {
         sanitize(&mut patch);
-        self.ctl = Control::new(patch).map(Box::new);
+        let c = Control::new(patch);
+        self.ctl = (c.gate != NONE || !self.knobs.is_empty()).then(|| Box::new(c));
+        self
+    }
+
+    /// The same instrument with live knobs, moved by the control patch
+    /// given after (see [`Instrument::with_control`]).
+    pub fn with_knobs(mut self, knobs: Vec<LiveKnob>) -> Instrument {
+        self.knobs = knobs.into_boxed_slice();
         self
     }
 }
@@ -776,6 +849,7 @@ impl Instrument {
 
     pub(crate) fn adopt(&mut self, old: &Instrument) {
         self.clock = old.clock;
+        self.setting = old.setting;
         self.seq.adopt(&old.seq);
         if let (Some(c), Some(o)) = (self.ctl.as_deref_mut(), old.ctl.as_deref()) {
             c.adopt(o);
@@ -903,7 +977,16 @@ fn adopt(engine: &mut Engine, old: &Engine) {
 
 /// Starts (`on`) or releases a note held until released.
 fn play_live(engine: &mut Engine, clock: &mut u64, pitch: u8, velocity: f32, on: bool, sr: f32, feed: u8) {
-    let e = NoteEvent { at: 0, len: crate::LIVE_HOLD, pitch, velocity, expr: crate::NoteExpr::NONE, lane: 0, feed };
+    let e = NoteEvent {
+        at: 0,
+        len: crate::LIVE_HOLD,
+        pitch,
+        velocity,
+        expr: crate::NoteExpr::NONE,
+        lane: 0,
+        feed,
+        live: 0,
+    };
     if on {
         start(engine, clock, &e, sr);
         return;
@@ -1051,10 +1134,16 @@ impl Instrument {
         refresh(&mut self.engine, sr);
         // a patch runs a block at a time between the notes that start in
         // it (and the control lane notes that end in it)
+        // live knobs are read where the last block left them
+        self.setting = setting(&self.knobs, self.ctl.as_deref());
         if let Engine::Patch(voices) = &self.engine
             && voices.0.blockwise()
         {
-            let Instrument { seq, clock, engine, lanes, .. } = self;
+            let Instrument { seq, clock, engine, lanes, ctl, setting, .. } = self;
+            let setting = *setting;
+            if let (Some(c), Some(_)) = (ctl.as_deref_mut(), pos) {
+                c.run(sr, len, &lanes.now);
+            }
             let Engine::Patch(voices) = engine else { unreachable!() };
             let bank = &*voices.0;
             let mut from = 0;
@@ -1082,6 +1171,7 @@ impl Instrument {
                             bank.set_cv(&lanes.now);
                             touched = true;
                         }
+                        Cue::Start(ev) if !plays(ev, setting) => {}
                         Cue::Start(ev) if ev.lane > 0 => {
                             lanes.start(ev, t);
                             bank.set_cv(&lanes.now);
@@ -1103,7 +1193,8 @@ impl Instrument {
         // the drum rack, the sampler, the 808 and a patch with feedback run
         // a stretch at a time too, between the notes that start in it (and
         // those its control patch plays)
-        let Instrument { seq, clock, engine, lanes, ctl } = self;
+        let Instrument { seq, clock, engine, lanes, ctl, setting, .. } = self;
+        let setting = *setting;
         if let (Some(c), Some(_)) = (ctl.as_deref_mut(), pos) {
             c.run(sr, len, &lanes.now);
         }
@@ -1144,6 +1235,7 @@ impl Instrument {
                         set_cv(engine, &lanes.now);
                         touched = true;
                     }
+                    Cue::Start(e) if !plays(e, setting) => {}
                     Cue::Start(e) if e.lane > 0 => {
                         lanes.start(e, t);
                         set_cv(engine, &lanes.now);
@@ -2375,6 +2467,7 @@ mod tests {
                 },
                 lane: 0,
                 feed: 0,
+                live: 0,
             })
             .collect()
     }
@@ -2511,6 +2604,7 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed: 0,
+            live: 0,
         }];
         let mut i = Instrument::patch(ev, simple_patch());
         let v = render(&mut i, 48_000);
@@ -2537,6 +2631,7 @@ mod tests {
                 expr: crate::NoteExpr::NONE,
                 lane: 0,
                 feed: 0,
+                live: 0,
             })
             .collect();
         let mut i = Instrument::patch(ev, simple_patch());
@@ -2563,6 +2658,7 @@ mod tests {
                 expr: crate::NoteExpr::NONE,
                 lane: 0,
                 feed: 0,
+                live: 0,
             }]
         };
         let tune = crate::ModCurve { min: -24.0, max: 24.0, log: false, whole: false };
@@ -2608,8 +2704,16 @@ mod tests {
         let mut out = VModule::new(VKind::VoiceOut);
         out.ins[0] = probe;
         mods.push(out);
-        let ev =
-            vec![NoteEvent { at: 0, len: 48_000, pitch, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0, feed: 0 }];
+        let ev = vec![NoteEvent {
+            at: 0,
+            len: 48_000,
+            pitch,
+            velocity: 1.0,
+            expr: crate::NoteExpr::NONE,
+            lane: 0,
+            feed: 0,
+            live: 0,
+        }];
         render(&mut Instrument::patch(ev, Patch { mods, ..Patch::default() }), frames)
     }
 
@@ -2752,9 +2856,36 @@ mod tests {
     #[test]
     fn drums_sound_and_hats_choke() {
         let ev = vec![
-            NoteEvent { at: 0, len: 10, pitch: 36, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0, feed: 0 },
-            NoteEvent { at: 0, len: 10, pitch: 46, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0, feed: 0 },
-            NoteEvent { at: 2000, len: 10, pitch: 42, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0, feed: 0 },
+            NoteEvent {
+                at: 0,
+                len: 10,
+                pitch: 36,
+                velocity: 1.0,
+                expr: crate::NoteExpr::NONE,
+                lane: 0,
+                feed: 0,
+                live: 0,
+            },
+            NoteEvent {
+                at: 0,
+                len: 10,
+                pitch: 46,
+                velocity: 1.0,
+                expr: crate::NoteExpr::NONE,
+                lane: 0,
+                feed: 0,
+                live: 0,
+            },
+            NoteEvent {
+                at: 2000,
+                len: 10,
+                pitch: 42,
+                velocity: 1.0,
+                expr: crate::NoteExpr::NONE,
+                lane: 0,
+                feed: 0,
+                live: 0,
+            },
         ];
         let mut i = Instrument::drums(ev, 0.0, 0.0, 1.0);
         let v = render(&mut i, 4096);
@@ -2796,6 +2927,27 @@ mod tests {
     }
 
     #[test]
+    fn live_notes_play_at_their_settings_only() {
+        let k =
+            LiveKnob { reg: NONE, base: 0.0, depth: 1.0, scale: 1.0, offset: 0.0, edges: vec![0.25, 0.75], stride: 1 };
+        assert_eq!((k.level(0.0), k.level(0.5), k.level(0.9)), (0, 1, 2));
+        let e = |live| NoteEvent {
+            at: 0,
+            len: 10,
+            pitch: 60,
+            velocity: 1.0,
+            expr: crate::NoteExpr::NONE,
+            lane: 0,
+            feed: 0,
+            live,
+        };
+        assert!(plays(&e(0), 5), "an ordinary note always plays");
+        assert!(plays(&e(0b010), 1) && !plays(&e(0b010), 0) && !plays(&e(0b010), 2));
+        // no control patch: the knobs sit at their own setting
+        assert_eq!(setting(&[k], None), 0);
+    }
+
+    #[test]
     fn layers_play_their_keys_and_feeds() {
         let p = [-4.0, 0.0, 1.6, 0.06, 7.0, 0.3, 2400.0, 0.0, 0.0, 0.0];
         let note = |at, pitch, feed| NoteEvent {
@@ -2806,6 +2958,7 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed,
+            live: 0,
         };
         let ev = || vec![note(0, 36, 0), note(9600, 48, 1)];
         let bass = || Instrument::bass_808(Vec::new(), p);
@@ -2832,7 +2985,16 @@ mod tests {
     #[test]
     fn a_drum_rack_plays_only_its_pads() {
         let ev = |p| {
-            vec![NoteEvent { at: 0, len: 10, pitch: p, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0, feed: 0 }]
+            vec![NoteEvent {
+                at: 0,
+                len: 10,
+                pitch: p,
+                velocity: 1.0,
+                expr: crate::NoteExpr::NONE,
+                lane: 0,
+                feed: 0,
+                live: 0,
+            }]
         };
         let peak = |x: &[f32]| x.iter().fold(0f32, |m, y| m.max(y.abs()));
         let mut map = vec![Pad::default(); 128];
@@ -2857,7 +3019,16 @@ mod tests {
         // the same kick eight times with a wide velocity range: the hits differ
         let wide = crate::NoteExpr { vel_range: 0.5, ..crate::NoteExpr::NONE };
         let ev: Vec<NoteEvent> = (0..8)
-            .map(|k| NoteEvent { at: k * 4800, len: 10, pitch: 36, velocity: 0.5, expr: wide, lane: 0, feed: 0 })
+            .map(|k| NoteEvent {
+                at: k * 4800,
+                len: 10,
+                pitch: 36,
+                velocity: 0.5,
+                expr: wide,
+                lane: 0,
+                feed: 0,
+                live: 0,
+            })
             .collect();
         let mut i = Instrument::drums(ev, 0.0, 0.0, 1.0);
         let v = render(&mut i, 8 * 4800);
@@ -2867,13 +3038,22 @@ mod tests {
         assert!(hi > lo * 1.2, "{peaks:?}");
         // a fresh render rolls the same way
         let ev2: Vec<NoteEvent> = (0..8)
-            .map(|k| NoteEvent { at: k * 4800, len: 10, pitch: 36, velocity: 0.5, expr: wide, lane: 0, feed: 0 })
+            .map(|k| NoteEvent {
+                at: k * 4800,
+                len: 10,
+                pitch: 36,
+                velocity: 0.5,
+                expr: wide,
+                lane: 0,
+                feed: 0,
+                live: 0,
+            })
             .collect();
         assert_eq!(render(&mut Instrument::drums(ev2, 0.0, 0.0, 1.0), 8 * 4800), v);
         // hard left: the right side is silent
         let left = crate::NoteExpr { pan: -1.0, ..crate::NoteExpr::NONE };
         let mut i = Instrument::drums(
-            vec![NoteEvent { at: 0, len: 10, pitch: 36, velocity: 1.0, expr: left, lane: 0, feed: 0 }],
+            vec![NoteEvent { at: 0, len: 10, pitch: 36, velocity: 1.0, expr: left, lane: 0, feed: 0, live: 0 }],
             0.0,
             0.0,
             1.0,

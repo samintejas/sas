@@ -15,6 +15,7 @@ pub mod drum;
 pub mod euclid;
 pub mod fx;
 pub mod instrument;
+pub mod live;
 pub mod macros;
 pub mod notefx;
 pub mod preset;
@@ -323,7 +324,13 @@ pub fn route_zone(doc: &Document, from: &PortRef, module: ModuleId) -> Option<Zo
         ZoneKind::Source => to.kind == ZoneKind::Instrument,
         ZoneKind::Fx => false,
     };
-    (reaches && out.kind == PortKind::Mod && a.id != b.id && doc.forward(a.zone, b.zone)).then_some(b.zone)
+    // an instrument zone's modulation moves its track's note generators
+    // live (see [`live`])
+    let live = zone.kind == ZoneKind::Instrument
+        && to.kind == ZoneKind::Source
+        && zone.track == to.track
+        && is_generator(&b.kind);
+    (out.kind == PortKind::Mod && a.id != b.id && ((reaches && doc.forward(a.zone, b.zone)) || live)).then_some(b.zone)
 }
 
 /// Which editor the bottom panel opens for a source module.

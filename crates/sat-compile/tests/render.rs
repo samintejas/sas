@@ -1056,3 +1056,53 @@ fn a_note_split_sends_each_range_to_its_own_808() {
     let c = compile(s.h.doc(), SR, BLOCK).unwrap();
     assert!(c.param_command(&ParamTarget::Module { module: b, param: "decay".into() }, 0.5).is_some());
 }
+
+#[test]
+fn an_lfo_on_euclid_pulses_plays_the_clip_live() {
+    use sat_modules::instrument as ins;
+    let mut s = song();
+    let doc = s.h.doc();
+    let (g, src) = (doc.tracks[&s.bass].instrument_zone.unwrap(), doc.tracks[&s.bass].source_zone.unwrap());
+    let roll = sat_modules::feeds(doc, s.bass)[0];
+    let (bass, op) = sat_modules::add_module(doc, g, ins::BASS_808, (0.0, 0.0));
+    s.h.apply("808", [op]).unwrap();
+    let (euclid, op) = sat_modules::add_module(s.h.doc(), src, sat_modules::EUCLID, (0.0, 200.0));
+    s.h.apply("euclid", [op]).unwrap();
+    let mut ops = sat_modules::play_ops(s.h.doc(), s.bass, euclid, s.bass_clip);
+    ops.push(Op::SetClipSource { clip: s.bass_clip, module: roll, on: false });
+    s.h.apply("play euclid", ops).unwrap();
+    let ops = sat_modules::patch(s.h.doc(), &PortRef::new(euclid, "notes"), &PortRef::new(bass, "notes"), None);
+    s.h.apply("notes", ops.unwrap()).unwrap();
+    let plain = render(s.h.doc(), 96_000);
+    assert!(rms(&plain.0) > 0.01);
+    // a slow square lfo on the pulses knob
+    let (lfo, op) = sat_modules::add_module(s.h.doc(), g, ins::LFO, (0.0, 300.0));
+    s.h.apply("lfo", [op]).unwrap();
+    let set = |m, k: &str, v| Op::SetValue { target: ParamTarget::Module { module: m, param: k.into() }, value: v };
+    s.h.apply("square", [set(lfo, "rate", 0.5), set(lfo, "wave", 3.0)]).unwrap();
+    let from = PortRef::new(lfo, "uni");
+    assert_eq!(sat_modules::route_zone(s.h.doc(), &from, euclid), Some(src), "a cable reaches a generator's knob");
+    let id = ModRouteId::new();
+    let route =
+        |depth| Op::SetModRoute { id, route: Some(ModRoute::new(id, src, from.clone(), euclid, "hits", depth)) };
+    // at no depth nothing changes
+    s.h.apply("route", [route(0.0)]).unwrap();
+    assert_eq!(render(s.h.doc(), 96_000), plain);
+    assert!(
+        !sat_modules::live::clip_is_live(s.h.doc(), s.bass_clip) || {
+            let p = s.h.doc().placements.values().find(|p| p.clip == s.bass_clip).unwrap();
+            placement_notes(s.h.doc(), p).iter().all(|n| n.live == 0)
+        }
+    );
+    // a quarter turn: 4 to 20 pulses, picked as each note starts
+    s.h.apply("depth", [route(0.25)]).unwrap();
+    assert!(sat_modules::live::clip_is_live(s.h.doc(), s.bass_clip));
+    let space = sat_modules::live::space(s.h.doc(), s.bass);
+    assert_eq!(space.knobs[0].values.len(), 17);
+    let p = *s.h.doc().placements.values().find(|p| p.clip == s.bass_clip).unwrap();
+    let notes = placement_notes(s.h.doc(), &p);
+    assert!(notes.iter().any(|n| n.live != 0), "notes only some settings play");
+    let live = render(s.h.doc(), 96_000);
+    assert_ne!(live, plain, "the lfo moves the pulses");
+    assert_eq!(live, render(s.h.doc(), 96_000), "deterministic");
+}

@@ -214,6 +214,9 @@ pub fn draw_card(p: &mut Painter<'_>, th: &Theme, doc: &Document, clip: ClipId, 
             &TextStyle::sans(11.0, c.on_accent_primary).medium(),
             r.width() - 28.0,
         );
+        if sat_modules::live::clip_is_live(doc, clip) {
+            crate::session::live_badge(p, th, r.x1 - 4.0, r.y0 + 8.0, true);
+        }
         // a thumbnail of its notes, or its takes
         let body = Rect::new(r.x0 + 4.0, r.y0 + 19.0, r.x1 - 4.0, r.y1 - 13.0);
         if let Some(a) = &cl.audio {

@@ -20,6 +20,7 @@
 //! cutoff and whose cv drives the lfo's rate
 //! `SAT_CVNOTES=1` adds an lfo and a random into a CV to Notes that plays the selected clip's drum rack (or other
 //! note-taking instrument).
+//! `SAT_LIVE=1` plays the selected clip from a new euclid whose pulses an lfo moves (a live source).
 //! `SAT_LAYERS=1` gives the selected clip's sampler two more samplers of the same sound, and a note split
 //! sending each its own range of the track's source.
 //! `SAT_PRESET=name|menu` picks the selected clip's track's instrument modules for a preset and shows the name box
@@ -615,6 +616,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 h.apply("cable", ops).unwrap();
             }
         }
+        demo.doc = h.doc().clone();
+    }
+    if std::env::var_os("SAT_LIVE").is_some() {
+        use sat_doc::{ModRoute, ModRouteId, Op, ParamTarget, PortRef};
+        use sat_modules::instrument as ins;
+        let clip = demo.selected;
+        let track = demo.doc.clips[&clip].track;
+        let (src, zone) = {
+            let t = &demo.doc.tracks[&track];
+            (t.source_zone.unwrap(), t.instrument_zone.unwrap())
+        };
+        let mut h = sat_doc::History::new(demo.doc.clone(), 4);
+        let entry = sat_modules::note_entry(h.doc(), track).expect("an instrument that takes notes");
+        let old = sat_modules::clip_sources(h.doc(), clip);
+        let (x0, y0) = h.doc().modules[&entry].pos;
+        // a euclid plays the clip, an lfo moves its pulses
+        let at = old.first().map_or((0.0, 0.0), |m| h.doc().modules[m].pos);
+        let (euclid, op) = sat_modules::add_module(h.doc(), src, sat_modules::EUCLID, (at.0, at.1 + 240.0));
+        h.apply("euclid", [op]).unwrap();
+        let mut ops = sat_modules::play_ops(h.doc(), track, euclid, clip);
+        ops.extend(old.into_iter().map(|m| Op::SetClipSource { clip, module: m, on: false }));
+        h.apply("play", ops).unwrap();
+        if let Some(ops) =
+            sat_modules::patch(h.doc(), &PortRef::new(euclid, "notes"), &PortRef::new(entry, "notes"), None)
+        {
+            h.apply("cable", ops).unwrap();
+        }
+        let (lfo, op) = sat_modules::add_module(h.doc(), zone, ins::LFO, (x0, y0 + 330.0));
+        h.apply("lfo", [op]).unwrap();
+        let set =
+            |m, p: &str, value| Op::SetValue { target: ParamTarget::Module { module: m, param: p.into() }, value };
+        h.apply("knobs", [set(lfo, "rate", 0.25), set(euclid, "hits", 5.0)]).unwrap();
+        let id = ModRouteId::new();
+        let route = ModRoute::new(id, src, PortRef::new(lfo, "uni"), euclid, "hits", 0.15);
+        h.apply("route", [Op::SetModRoute { id, route: Some(route) }]).unwrap();
         demo.doc = h.doc().clone();
     }
     if std::env::var_os("SAT_LAYERS").is_some() {

@@ -22,6 +22,9 @@ pub struct NoteEvent {
     /// Which of the track's note sources played it (0–30), for layers
     /// that listen to some sources only; see [`crate::ANY_FEED`].
     pub feed: u8,
+    /// For a live source's note: the settings of the track's live knobs at
+    /// which it plays, one bit each (see [`crate::LiveKnob`]); 0 plays always.
+    pub live: u64,
 }
 
 /// A note's pan and gain, and the random ranges around its velocity, pan
@@ -211,6 +214,7 @@ impl Synth {
                 expr: NoteExpr::NONE,
                 lane: 0,
                 feed: crate::ANY_FEED,
+                live: 0,
             };
             start(&mut self.voices, &mut self.clock, &e, sr);
         } else {
