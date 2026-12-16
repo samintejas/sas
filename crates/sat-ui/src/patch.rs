@@ -66,6 +66,10 @@ pub struct PatchView {
     pub folded: u8,
     /// Canvas zoom (0 means 1, unzoomed).
     pub zoom: f64,
+    /// Modules picked together (shift-click), to save as a preset.
+    pub picked: Vec<ModuleId>,
+    /// The name being typed for a new preset.
+    pub naming: Option<String>,
 }
 
 /// The canvas zoom range.
@@ -408,6 +412,8 @@ pub struct PatchLayout {
     pub add_module: Rect,
     /// Add-module menu items, when open.
     pub menu: Vec<(&'static str, Rect)>,
+    /// The preset name box, while one is typed.
+    pub naming: Option<Rect>,
     /// Module canvas, on screen.
     pub canvas: Rect,
     /// The canvas zoom.
@@ -1015,16 +1021,13 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
         let items: Vec<&(&str, &str)> =
             grid_kinds(doc, track).into_iter().flat_map(|(z, _)| sat_modules::catalogue(z).iter()).collect();
         let cols = items.len().div_ceil(per);
-        items
-            .into_iter()
-            .enumerate()
-            .map(|(i, (k, _))| {
-                let (col, row) = (i / per, i % per);
-                let y = add_module.y1 + 6.0 + row as f64 * 28.0;
-                let x1 = add_module.x1 - (cols - 1 - col) as f64 * 164.0;
-                (*k, Rect::new(x1 - 160.0, y, x1, y + 28.0))
-            })
-            .collect()
+        let row_at = |i: usize| {
+            let (col, row) = (i / per, i % per);
+            let y = add_module.y1 + 6.0 + row as f64 * 28.0;
+            let x1 = add_module.x1 - (cols - 1 - col) as f64 * 164.0;
+            Rect::new(x1 - 160.0, y, x1, y + 28.0)
+        };
+        items.into_iter().enumerate().map(|(i, (k, _))| (*k, row_at(i))).collect()
     } else {
         Vec::new()
     };
@@ -1117,6 +1120,10 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
         regions,
         add_module,
         menu,
+        naming: view.naming.as_ref().map(|_| {
+            let cx = (r.x0 + r.x1) / 2.0;
+            Rect::new(cx - 160.0, r.y1 - 56.0, cx + 160.0, r.y1 - 20.0)
+        }),
         canvas,
         zoom,
         world,
@@ -1459,7 +1466,7 @@ pub fn draw(
     zoomed(p, &l, |p| {
         for card in &l.cards {
             let m = &doc.modules[&card.module];
-            let sel = view.selected == Some(m.id);
+            let sel = view.selected == Some(m.id) || view.picked.contains(&m.id);
             let mine = chain.contains(&m.id);
             let r = card.rect;
             p.rrect(r, 6.0, c.bg_surface);
@@ -1812,6 +1819,13 @@ pub fn draw(
                 Align::Left,
             );
         }
+    }
+    if let (Some(r), Some(name)) = (l.naming, view.naming.as_ref()) {
+        p.rrect(r, 6.0, c.bg_surface);
+        p.rrect_stroke(r.inset(-0.5), 6.0, 1.0, c.accent_primary);
+        let cy = r.center().y;
+        p.text(r.x0 + 12.0, cy, "preset", &TextStyle::mono(11.0, c.text_secondary), Align::Left);
+        p.text(r.x0 + 70.0, cy, &format!("{name}|"), &TextStyle::mono(13.0, c.text_strong), Align::Left);
     }
     Some(l)
 }

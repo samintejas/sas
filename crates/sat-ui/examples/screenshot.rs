@@ -20,8 +20,10 @@
 //! cutoff and whose cv drives the lfo's rate
 //! `SAT_CVNOTES=1` adds an lfo and a random into a CV to Notes that plays the selected clip's drum rack (or other
 //! note-taking instrument).
-//! `SAT_LAYERS=1` gives the selected clip's sampler two more samplers of the same sound on their own key
-//! ranges, each cabled from the track's source.
+//! `SAT_LAYERS=1` gives the selected clip's sampler two more samplers of the same sound, and a key split
+//! sending each its own range of the track's source.
+//! `SAT_PRESET=name|menu` picks the selected clip's track's instrument modules for a preset and shows the name box
+//! (`name`), or lists three saved presets in the browser (`menu`, with `SAT_DOCK=browser`).
 //! `SAT_DOCK=<words>` sets the docked areas: `noleft`, `right` (the inspector in the
 //! sidebar; `macros` also shows it), `collapsed`, `max` (panel maximized), `focus`
 //! (main view zoomed), `tall` (a 480 px panel). Every editor shares the panel's
@@ -479,6 +481,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let (mut mod_knob, mut mod_src, mut live_mods) = (None, None, sat_ui::patch::LiveMods::new());
     let mod_live = std::env::var_os("SAT_MOD").is_some();
+    let preset_word = std::env::var("SAT_PRESET").ok();
     let mut mod_open = Vec::new();
     let mut mod_map = None;
     let mut mod_focus = None;
@@ -645,20 +648,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             all.push(id);
         }
         let set = |m, k: &str, v| Op::SetValue { target: ParamTarget::Module { module: m, param: k.into() }, value: v };
-        h.apply(
-            "ranges",
-            [
-                set(all[0], ins::KEY_LO, 60.0),
-                set(all[0], ins::KEY_HI, 71.0),
-                set(all[1], ins::KEY_HI, 59.0),
-                set(all[1], "tune", -12.0),
-                set(all[2], ins::KEY_LO, 72.0),
-                set(all[2], "tune", 7.0),
-            ],
-        )
-        .unwrap();
-        for m in all {
-            if let Some(ops) = sat_modules::patch(h.doc(), &PortRef::new(src, "notes"), &PortRef::new(m, "notes"), None)
+        h.apply("tunes", [set(all[1], "tune", -12.0), set(all[2], "tune", 7.0)]).unwrap();
+        // one key split sends a range to each sampler
+        let (split, op) = sat_modules::add_module(h.doc(), zone, ins::KEY_SPLIT, (x0, y0));
+        h.apply("split", [op]).unwrap();
+        let moves: Vec<Op> = all
+            .iter()
+            .map(|m| {
+                let p = h.doc().modules[m].pos;
+                Op::MoveModule { id: *m, pos: (p.0 + 280.0, p.1) }
+            })
+            .collect();
+        h.apply("move", moves).unwrap();
+        let ranges = [(60.0, 71.0), (0.0, 59.0), (72.0, 127.0)];
+        let mut ops = Vec::new();
+        for (i, (lo, hi)) in ranges.iter().enumerate() {
+            ops.push(set(split, &format!("lo{}", i + 1), *lo));
+            ops.push(set(split, &format!("hi{}", i + 1), *hi));
+        }
+        h.apply("ranges", ops).unwrap();
+        if let Some(ops) = sat_modules::patch(h.doc(), &PortRef::new(src, "notes"), &PortRef::new(split, "notes"), None)
+        {
+            h.apply("cable", ops).unwrap();
+        }
+        for (i, m) in all.into_iter().enumerate() {
+            let out = (i + 1).to_string();
+            if let Some(ops) = sat_modules::patch(h.doc(), &PortRef::new(split, &out), &PortRef::new(m, "notes"), None)
             {
                 h.apply("cable", ops).unwrap();
             }
@@ -817,6 +832,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
             folded,
             zoom: zoom.unwrap_or(1.0),
+            picked: if preset_word.as_deref() == Some("name") {
+                let track = demo.doc.clips[&demo.selected].track;
+                let zone = demo.doc.tracks[&track].instrument_zone.unwrap();
+                demo.doc.modules_on(zone).map(|m| m.id).collect()
+            } else {
+                Vec::new()
+            },
+            naming: (preset_word.as_deref() == Some("name")).then(|| "wobble bass".to_string()),
             ..Default::default()
         },
         learn: false,
@@ -829,6 +852,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             query: std::env::var("SAT_BROWSER_QUERY").unwrap_or_default(),
             typing: std::env::var_os("SAT_BROWSER_QUERY").is_some(),
             selected: Some(sat_ui::browser::SYNTH_TRACK),
+            presets: if preset_word.as_deref() == Some("menu") {
+                vec!["chop kit".into(), "drum split".into(), "wobble bass".into()]
+            } else {
+                Vec::new()
+            },
+            selected_preset: (preset_word.as_deref() == Some("menu")).then_some(2),
             ..Default::default()
         },
         settings: settings.as_ref(),

@@ -2726,6 +2726,8 @@ dependencies = [
  "im",
  "sat-doc",
  "sat-dsp",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

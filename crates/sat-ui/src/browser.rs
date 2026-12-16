@@ -32,12 +32,20 @@ pub enum Category {
     Instruments,
     /// Effects for the fx chain.
     Effects,
+    /// Saved presets: groups of modules, or whole patches.
+    Presets,
 }
 
 impl Category {
     /// Every category, in order.
-    pub const ALL: [Category; 5] =
-        [Category::Tracks, Category::Sources, Category::NoteFx, Category::Instruments, Category::Effects];
+    pub const ALL: [Category; 6] = [
+        Category::Tracks,
+        Category::Presets,
+        Category::Sources,
+        Category::NoteFx,
+        Category::Instruments,
+        Category::Effects,
+    ];
 
     /// Its name.
     pub fn label(self) -> &'static str {
@@ -47,6 +55,7 @@ impl Category {
             Category::NoteFx => "note fx",
             Category::Instruments => "instruments",
             Category::Effects => "effects",
+            Category::Presets => "presets",
         }
     }
 
@@ -57,13 +66,14 @@ impl Category {
             Category::Sources | Category::NoteFx => "source zone",
             Category::Instruments => "instrument",
             Category::Effects => "fx chain",
+            Category::Presets => "the track",
         }
     }
 
     /// The grid its items go into (none for tracks).
     pub fn grid(self) -> Option<ZoneKind> {
         match self {
-            Category::Tracks => None,
+            Category::Tracks | Category::Presets => None,
             Category::Sources | Category::NoteFx => Some(ZoneKind::Source),
             Category::Instruments => Some(ZoneKind::Instrument),
             Category::Effects => Some(ZoneKind::Fx),
@@ -81,6 +91,7 @@ impl Category {
             Category::NoteFx => 4,
             Category::Instruments => 1,
             Category::Effects => 2,
+            Category::Presets => 3,
         }
     }
 
@@ -101,6 +112,8 @@ impl Category {
             Category::Effects => {
                 fx::MODULES.iter().filter(|(k, _)| *k != fx::FX_IN && *k != fx::FX_OUT).copied().collect()
             }
+            // the app's saved presets: see [`BrowserView::presets`]
+            Category::Presets => Vec::new(),
         }
     }
 }
@@ -136,6 +149,10 @@ pub struct BrowserView {
     pub selected: Option<&'static str>,
     /// Vertical scroll.
     pub scroll: f64,
+    /// Saved presets' names.
+    pub presets: Vec<String>,
+    /// The selected preset.
+    pub selected_preset: Option<usize>,
 }
 
 impl BrowserView {
@@ -163,6 +180,10 @@ pub enum BrowserHit {
     Item(Category, &'static str),
     /// An item's +: add it.
     Add(Category, &'static str),
+    /// A preset: select it (a double-click adds it).
+    Preset(usize),
+    /// A preset's +: add it to the selected track.
+    AddPreset(usize),
     /// Nothing.
     Nothing,
 }
@@ -176,6 +197,9 @@ pub struct ItemRow {
     pub kind: &'static str,
     /// Its label.
     pub label: &'static str,
+    /// The preset it is (by index into [`BrowserView::presets`]), for the
+    /// presets category, whose label is the preset's name.
+    pub preset: Option<usize>,
     /// The row.
     pub rect: Rect,
     /// Its + button.
@@ -214,18 +238,26 @@ impl BrowserLayout {
         let x0 = body.x0 + 6.0;
         let x1 = body.x1 - 6.0;
         for cat in Category::ALL {
-            let found: Vec<_> = cat.items().into_iter().filter(|(_, l)| matches(&q, l, cat)).collect();
+            let found: Vec<(&'static str, &'static str, Option<usize>)> = if cat == Category::Presets {
+                let q = &q;
+                (0..view.presets.len())
+                    .filter(|i| matches(q, &view.presets[*i].to_lowercase(), cat))
+                    .map(|i| ("", "", Some(i)))
+                    .collect()
+            } else {
+                cat.items().into_iter().filter(|(_, l)| matches(&q, l, cat)).map(|(k, l)| (k, l, None)).collect()
+            };
             if found.is_empty() {
                 continue;
             }
             heads.push((cat, Rect::new(x0, at, x1, at + HEAD_H), found.len()));
             at += HEAD_H;
             if !view.is_folded(cat) {
-                for (kind, label) in found {
+                for (kind, label, preset) in found {
                     let rect = Rect::new(x0, at, x1, at + ROW_H);
                     let cy = rect.center().y;
                     let add = Rect::new(x1 - 24.0, cy - 9.0, x1 - 4.0, cy + 9.0);
-                    items.push(ItemRow { cat, kind, label, rect, add });
+                    items.push(ItemRow { cat, kind, label, preset, rect, add });
                     at += ROW_H;
                 }
             }
@@ -265,6 +297,8 @@ impl BrowserLayout {
             return BrowserHit::Fold(*c);
         }
         match self.items.iter().find(|i| i.rect.contains(pt)) {
+            Some(ItemRow { preset: Some(n), add, .. }) if add.contains(pt) => BrowserHit::AddPreset(*n),
+            Some(ItemRow { preset: Some(n), .. }) => BrowserHit::Preset(*n),
             Some(i) if i.add.contains(pt) => BrowserHit::Add(i.cat, i.kind),
             Some(i) => BrowserHit::Item(i.cat, i.kind),
             None => BrowserHit::Nothing,
@@ -319,7 +353,10 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, view: &BrowserView, track: Option<&
             p.text(h.x1 - 6.0, hy, &n.to_string(), &TextStyle::mono(10.5, c.text_secondary), Align::Right);
         }
         for it in &l.items {
-            let sel = view.selected == Some(it.kind);
+            let sel = match it.preset {
+                Some(n) => view.selected_preset == Some(n),
+                None => view.selected == Some(it.kind),
+            };
             if sel {
                 p.rrect(it.rect, area::WIDGET_R, c.accent_primary_subtle);
             }
@@ -333,7 +370,8 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, view: &BrowserView, track: Option<&
                 p.rect(Rect::new(ix + 0.5, iy - 4.5, ix + 9.5, iy - 1.5), dot);
             }
             let col = if sel { c.text_max } else { c.text_primary };
-            p.text_fit(ix + 18.0, iy, it.label, &TextStyle::sans(12.0, col), it.add.x0 - ix - 24.0);
+            let label = it.preset.and_then(|n| view.presets.get(n)).map_or(it.label, |n| n.as_str());
+            p.text_fit(ix + 18.0, iy, label, &TextStyle::sans(12.0, col), it.add.x0 - ix - 24.0);
             if sel {
                 area::icon_button(p, th, it.add, Icon::Plus);
             } else {
@@ -357,7 +395,7 @@ mod tests {
         let r = Rect::new(0.0, 0.0, 280.0, 3000.0);
         let mut v = BrowserView::default();
         let l = BrowserLayout::new(&v, r);
-        assert_eq!(l.heads.len(), Category::ALL.len());
+        assert_eq!(l.heads.len(), Category::ALL.len() - 1, "no presets saved: no heading");
         let total: usize = Category::ALL.iter().map(|c| c.items().len()).sum();
         assert_eq!(l.items.len(), total);
         assert!(!l.items.iter().any(|i| i.kind == sat_modules::fx::FX_IN), "chain ends are not offered");
@@ -376,5 +414,12 @@ mod tests {
         assert_eq!(found.items[0].label, "reverb");
         v.query = "effects".into();
         assert!(BrowserLayout::new(&v, r).items.len() > 5, "a category name matches its items");
+        // saved presets get their own category, found by name
+        v.query = "wob".into();
+        v.presets = vec!["chop kit".into(), "wobble bass".into()];
+        let p = BrowserLayout::new(&v, r);
+        assert_eq!(p.items.len(), 1);
+        assert_eq!(p.hit(&v, p.items[0].rect.center()), BrowserHit::Preset(1));
+        assert_eq!(p.hit(&v, p.items[0].add.center()), BrowserHit::AddPreset(1));
     }
 }

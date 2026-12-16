@@ -49,6 +49,7 @@ mod input;
 mod midi;
 mod plugins;
 mod prefs;
+mod presets;
 mod project;
 mod recent;
 
@@ -644,6 +645,8 @@ enum Target {
     /// A track's automation from `start` to `end`, for an automation clip
     /// (in a scene's slot, if one was right-clicked).
     Capture { track: TrackId, start: Ticks, end: Ticks, scene: Option<sat_doc::SceneId> },
+    /// A module in the patch view (on a track).
+    PatchModule(ModuleId, TrackId),
     /// A lane's automation from `start` to `end`: an automation clip placed
     /// there, or (with a scene) put in the lane's slot in that scene.
     LaneRange { lane: LaneId, start: Ticks, end: Ticks, scene: Option<sat_doc::SceneId> },
@@ -929,6 +932,10 @@ struct App {
     track_focus: bool,
     /// Projects opened or saved lately, newest first.
     recent: Vec<PathBuf>,
+    /// Saved presets, by name (their names are in the add menu).
+    presets: Vec<sat_modules::preset::Preset>,
+    /// The modules the preset being named will hold.
+    preset_ids: Vec<ModuleId>,
     /// The pointer shape shown, so it is only set when it changes.
     cursor_icon: winit::window::CursorIcon,
     /// Length of the last drawn or resized note.
@@ -3096,6 +3103,22 @@ impl App {
             self.edit("remove modulation", vec![Op::SetModRoute { id, route: None }]);
             return;
         }
+        // a module in the patch view: save it (or the picked ones, or the
+        // whole patch) as a preset
+        if matches!(self.view, MainView::Grid(_))
+            && let Some(l) = self.grid_layout.as_ref()
+            && let Some(id) = l.cards.iter().find(|c| c.rect.contains(l.to_world(pt))).map(|c| c.module)
+        {
+            let track = l.track;
+            let n = if self.grid.picked.contains(&id) { self.grid.picked.len() } else { 1 };
+            let label = if n > 1 { format!("save {n} modules as preset") } else { "save as preset".to_string() };
+            let rows = vec![
+                ctx::item(label, "", Act::SavePreset),
+                ctx::item("save patch as preset", "", Act::SavePatchPreset),
+            ];
+            self.open_menu(rows, Target::PatchModule(id, track), pt);
+            return;
+        }
         if self.view != MainView::Arrange || !self.shell.is_some_and(|sl| sl.arrange.contains(pt)) {
             return;
         }
@@ -3491,6 +3514,17 @@ impl App {
                     self.edit("section colour", vec![Op::SetSections { sections }]);
                 }
             }
+            Act::SavePreset => {
+                if let Target::PatchModule(id, _) = target {
+                    let ids = if self.grid.picked.contains(&id) { self.grid.picked.clone() } else { vec![id] };
+                    self.name_preset(ids);
+                }
+            }
+            Act::SavePatchPreset => {
+                if let Target::PatchModule(_, track) = target {
+                    self.name_preset(sat_modules::preset::track_modules(&doc, track));
+                }
+            }
             Act::NewProject => self.new_project(),
             Act::OpenProject => self.open(),
             Act::SaveProject => self.save(false),
@@ -3761,6 +3795,74 @@ impl App {
         if let Some(ops) = ops {
             self.edit("rename", ops);
         }
+    }
+
+    /// Keys while a preset is being named: type, Backspace, Enter saves,
+    /// Esc cancels.
+    fn preset_key(&mut self, key: &Key) -> bool {
+        let Some(text) = self.grid.naming.as_mut() else { return false };
+        match key {
+            Key::Named(NamedKey::Enter) => self.save_preset(),
+            Key::Named(NamedKey::Escape) => self.grid.naming = None,
+            Key::Named(NamedKey::Backspace) => {
+                text.pop();
+            }
+            Key::Named(NamedKey::Space) => text.push(' '),
+            Key::Character(c) if !(self.mods.control_key() || self.mods.super_key()) && text.chars().count() < 40 => {
+                text.push_str(c);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Starts naming a preset of `ids`.
+    fn name_preset(&mut self, ids: Vec<ModuleId>) {
+        if ids.is_empty() {
+            return;
+        }
+        let doc = self.history.doc();
+        let name = match ids.as_slice() {
+            [one] => doc.modules.get(one).map_or_else(String::new, |m| m.name.clone()),
+            _ => doc.modules.get(&ids[0]).and_then(|m| self.track_of_zone(m.zone)).map_or_else(
+                || "patch".to_string(),
+                |t| doc.tracks.get(&t).map_or_else(|| "patch".to_string(), |t| t.name.clone()),
+            ),
+        };
+        self.preset_ids = ids;
+        self.grid.naming = Some(name);
+        self.grid.menu = false;
+    }
+
+    /// Saves the preset being named, and lists it.
+    fn save_preset(&mut self) {
+        let Some(name) = self.grid.naming.take() else { return };
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let p = sat_modules::preset::capture(self.history.doc(), &self.preset_ids, &name);
+        if let Err(e) = presets::save(&p) {
+            eprintln!("preset {name}: {e}");
+            return;
+        }
+        self.load_presets();
+    }
+
+    /// Reads the saved presets again.
+    fn load_presets(&mut self) {
+        self.presets = presets::load();
+        self.browser.presets = self.presets.iter().map(|p| p.name.clone()).collect();
+        self.browser.selected_preset = None;
+    }
+
+    /// The track a zone belongs to.
+    fn track_of_zone(&self, zone: sat_doc::ZoneId) -> Option<TrackId> {
+        let doc = self.history.doc();
+        doc.tracks
+            .values()
+            .find(|t| t.source_zone == Some(zone) || t.instrument_zone == Some(zone) || t.fx_zones.contains(&zone))
+            .map(|t| t.id)
     }
 
     /// Keys while a section is being renamed: type, Backspace, Enter, Esc.
@@ -5713,6 +5815,7 @@ impl App {
             }
             PatchHit::AddModule => self.grid.menu = !self.grid.menu,
             PatchHit::MenuItem(kind) => {
+                self.grid.picked.clear();
                 let doc = self.history.doc();
                 // the module goes in its own zone of the track
                 let zk = patch::module_zone(kind);
@@ -5731,7 +5834,22 @@ impl App {
                 self.grid.selected = Some(id);
                 self.grid.menu = false;
             }
+            PatchHit::Header(id) if self.mods.shift_key() => {
+                // shift-click picks modules together
+                if let Some(i) = self.grid.picked.iter().position(|m| *m == id) {
+                    self.grid.picked.remove(i);
+                } else {
+                    if let Some(s) = self.grid.selected.filter(|s| *s != id && !self.grid.picked.contains(s)) {
+                        self.grid.picked.push(s);
+                    }
+                    self.grid.picked.push(id);
+                }
+                self.grid.selected = Some(id);
+            }
             PatchHit::Header(id) => {
+                if !self.grid.picked.contains(&id) {
+                    self.grid.picked.clear();
+                }
                 self.grid.selected = Some(id);
                 if let Some(start) = self.history.doc().modules.get(&id).map(|m| m.pos) {
                     self.history.begin_gesture("move module");
@@ -5977,6 +6095,7 @@ impl App {
             PatchHit::Minimap => {}
             PatchHit::Canvas => {
                 self.grid.selected = None;
+                self.grid.picked.clear();
                 self.grid_drag = Some(PatchDrag::Pan { from: pt, start: self.grid.scroll });
             }
             PatchHit::Nothing => {}
@@ -6560,8 +6679,34 @@ impl App {
                 self.browser.selected = Some(kind);
                 self.add_from_browser(c, kind);
             }
+            BrowserHit::Preset(n) if double => self.add_preset(n),
+            BrowserHit::Preset(n) => {
+                self.browser.selected = None;
+                self.browser.selected_preset = Some(n);
+            }
+            BrowserHit::AddPreset(n) => {
+                self.browser.selected_preset = Some(n);
+                self.add_preset(n);
+            }
             BrowserHit::Nothing => {}
         }
+    }
+
+    /// Adds saved preset `n` to the selected track, each module in its own
+    /// zone, and shows the patch with the new modules picked.
+    fn add_preset(&mut self, n: usize) {
+        let (Some(p), Some(t)) = (self.presets.get(n).cloned(), self.arrange.selected_track) else { return };
+        let doc = self.history.doc();
+        let (made, ops) = sat_modules::preset::place(doc, t, &p, |zone| patch::free_pos(doc, zone));
+        let Some(first) = made.first().copied() else { return };
+        let zone = doc.modules.get(&first).map(|m| m.zone);
+        self.edit("add preset", ops);
+        if let Some(z) = zone {
+            self.show_grid(z);
+        }
+        self.grid.selected = Some(first);
+        self.grid.picked = made;
+        self.update_title();
     }
 
     /// Keys while the browser's search field has them; true if used.
@@ -6908,7 +7053,8 @@ impl App {
             self.delete_track(t);
             return self.update_title();
         }
-        if self.rename_key(key)
+        if self.preset_key(key)
+            || self.rename_key(key)
             || self.section_key(key)
             || self.time_key(key)
             || self.zoom_key(key)
@@ -7492,7 +7638,10 @@ fn main() {
         session: SessionView::default(),
         bank: BankView::default(),
         bank_layout: None,
-        browser: BrowserView::default(),
+        browser: BrowserView {
+            presets: presets::load().into_iter().map(|p| p.name).collect(),
+            ..BrowserView::default()
+        },
         browser_layout: None,
         settings: None,
         settings_layout: None,
@@ -7521,6 +7670,8 @@ fn main() {
         last_clip: HashMap::new(),
         track_focus: false,
         recent: recent::load(),
+        presets: presets::load(),
+        preset_ids: Vec::new(),
         cursor_icon: winit::window::CursorIcon::Default,
         note_len: prefs.note_len,
         stop_returns: prefs.stop_returns,

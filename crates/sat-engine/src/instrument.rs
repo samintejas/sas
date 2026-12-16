@@ -386,25 +386,44 @@ struct Layer {
     keys: Keys,
 }
 
-/// Which notes a layer plays: pitches `lo..=hi` from the sources whose
-/// bits are set in `feeds` (see [`NoteEvent::feed`]).
+/// Which notes a layer plays: for each source (see [`NoteEvent::feed`]),
+/// bit `p` set plays pitch `p`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Keys {
-    /// Lowest pitch played.
-    pub lo: u8,
-    /// Highest pitch played.
-    pub hi: u8,
-    /// Bit `n` set: plays notes of feed `n`.
-    pub feeds: u32,
+    /// Pitches played, by feed.
+    pub by_feed: [u128; 32],
 }
 
 impl Keys {
     /// Every note from every source.
-    pub const ALL: Keys = Keys { lo: 0, hi: 127, feeds: u32::MAX };
+    pub const ALL: Keys = Keys { by_feed: [u128::MAX; 32] };
+    /// Nothing.
+    pub const NONE: Keys = Keys { by_feed: [0; 32] };
+
+    /// Pitches `lo..=hi` of the feeds whose bits are set in `feeds`.
+    pub fn range(lo: u8, hi: u8, feeds: u32) -> Keys {
+        let m = pitch_range(lo, hi);
+        Keys { by_feed: std::array::from_fn(|f| if feeds >> f & 1 == 1 { m } else { 0 }) }
+    }
 
     fn plays(&self, e: &NoteEvent) -> bool {
-        (self.lo..=self.hi).contains(&e.pitch) && (e.feed == ANY_FEED || self.feeds >> e.feed.min(31) & 1 == 1)
+        let bit = 1u128 << e.pitch.min(127);
+        if e.feed == ANY_FEED {
+            self.by_feed.iter().any(|m| m & bit != 0)
+        } else {
+            self.by_feed[(e.feed as usize).min(31)] & bit != 0
+        }
     }
+}
+
+/// Bits `lo..=hi` (pitches).
+pub fn pitch_range(lo: u8, hi: u8) -> u128 {
+    let (lo, hi) = (lo.min(127), hi.min(127));
+    if lo > hi {
+        return 0;
+    }
+    let top = if hi == 127 { u128::MAX } else { (1u128 << (hi + 1)) - 1 };
+    top & !((1u128 << lo) - 1)
 }
 
 /// Most instruments layered on one track.
@@ -2795,11 +2814,11 @@ mod tests {
         let plain = render(&mut Instrument::bass_808(ev(), p), 19_200);
         assert_eq!(render(&mut Instrument::layered(ev(), vec![(bass(), Keys::ALL)]), 19_200), plain);
         // a key range: only the low note
-        let low = Keys { lo: 0, hi: 40, ..Keys::ALL };
+        let low = Keys::range(0, 40, u32::MAX);
         let v = render(&mut Instrument::layered(ev(), vec![(bass(), low)]), 19_200);
         assert!(peak(&v[..4800]) > 0.1 && peak(&v[12_000..]) < 1e-3);
         // a feed: only the second source's note
-        let second = Keys { feeds: 0b10, ..Keys::ALL };
+        let second = Keys::range(0, 127, 0b10);
         let v = render(&mut Instrument::layered(ev(), vec![(bass(), second)]), 19_200);
         assert_eq!(peak(&v[..9600]), 0.0);
         assert!(peak(&v[9600..]) > 0.1);

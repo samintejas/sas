@@ -38,7 +38,7 @@ pub use automation::{AutoCurve, AutoPoint, Automation};
 pub use fx::{External, FX_PARAMS, Fx, FxKind, FxModule, MAX_FX, MAX_FX_REGS};
 pub use instrument::{
     ANY_FEED, CV_FEED, Instrument, Keys, MAX_EXPORTS, MAX_LANES, MAX_LAYERS, MAX_MODS, MAX_OUTS, MAX_PARAMS, MAX_REGS,
-    MAX_ROUTES, MAX_VOICES, MOD_TICK, ModTap, NONE, Patch, Route, Taps, VKind, VModule,
+    MAX_ROUTES, MAX_VOICES, MOD_TICK, ModTap, NONE, Patch, Route, Taps, VKind, VModule, pitch_range,
 };
 pub use metronome::ClickGrid;
 pub use midi_in::{LiveTargets, MAX_LIVE_TARGETS, MidiIn};
