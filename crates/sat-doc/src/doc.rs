@@ -183,6 +183,20 @@ impl Document {
         self.cables.values().filter(move |c| c.zone == grid)
     }
 
+    /// Whether a signal may run from zone `from` to zone `to`: within one
+    /// zone, or forward from a track's instrument zone to its fx zone
+    /// (backward cables wait for the one-block delay).
+    pub fn forward(&self, from: ZoneId, to: ZoneId) -> bool {
+        if from == to {
+            return true;
+        }
+        let (Some(a), Some(b)) = (self.zones.get(&from), self.zones.get(&to)) else { return false };
+        a.track == b.track
+            && a.kind == ZoneKind::Instrument
+            && b.kind == ZoneKind::Fx
+            && self.tracks.get(&a.track).is_some_and(|t| t.fx_zones.front() == Some(&to))
+    }
+
     /// The modulation routes on a zone.
     pub fn routes_on(&self, zone: ZoneId) -> impl Iterator<Item = &ModRoute> {
         self.mod_routes.values().filter(move |r| r.zone == zone)

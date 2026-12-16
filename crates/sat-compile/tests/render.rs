@@ -849,3 +849,68 @@ fn modulation_routes_move_knobs_in_the_voice_patch() {
     s.h.apply("unroute", [Op::SetModRoute { id, route: None }]).unwrap();
     assert_eq!(render(s.h.doc(), 24_000), before);
 }
+
+#[test]
+fn instrument_signals_reach_the_tracks_fx() {
+    use sat_modules::{fx, instrument as ins};
+    let mut s = song();
+    let inst = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    let fxz = s.h.doc().tracks[&s.bass].fx_zones[0];
+    let (ops, ids) = ins::default_patch_ops(inst, &[]);
+    s.h.apply("patch", ops).unwrap();
+    let (lfo, op) = sat_modules::add_module(s.h.doc(), inst, ins::LFO, (0.0, 400.0));
+    s.h.apply("lfo", [op]).unwrap();
+    let (filt, ops) = fx::insert(s.h.doc(), fxz, fx::FX_FILTER);
+    s.h.apply("filter", ops).unwrap();
+    let cutoff = ParamTarget::Module { module: filt, param: "cutoff".into() };
+    s.h.apply("low", [Op::SetValue { target: cutoff, value: 600.0 }]).unwrap();
+    let before = render(s.h.doc(), 24_000);
+    // the instrument's lfo moves the fx filter's cutoff
+    let id = ModRouteId::new();
+    let route = ModRoute::new(id, fxz, PortRef::new(lfo, "out"), filt, "cutoff", 0.5);
+    s.h.apply("route", [Op::SetModRoute { id, route: Some(route) }]).unwrap();
+    let swept = render(s.h.doc(), 24_000);
+    let diff = swept.0.iter().zip(&before.0).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+    assert!(diff > 0.01, "the lfo sweeps the fx cutoff: {diff}");
+    assert_eq!(render(s.h.doc(), 24_000), swept, "deterministic");
+    // a copied schedule reads its own copy of the patch's signals
+    let c = compile(s.h.doc(), SR, BLOCK).unwrap();
+    let copy = c.schedule.clone();
+    assert_eq!(sat_engine::render(copy, 0, 24_000, BLOCK), swept);
+    // the fx knob publishes where it is
+    let (mut e, mut h) = engine(c.schedule.clone(), 0);
+    h.send(Command::Play).unwrap();
+    let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+    let mut seen = Vec::new();
+    for _ in 0..24_000 / BLOCK {
+        e.process(&mut l, &mut r);
+        seen.extend(c.live_mod(filt, "cutoff"));
+    }
+    let (lo, hi) = seen.iter().fold((1.0f32, 0.0f32), |(a, b), p| (a.min(*p), b.max(*p)));
+    assert!(hi - lo > 0.05, "the fx knob moves: {lo}..{hi}");
+    s.h.apply("unroute", [Op::SetModRoute { id, route: None }]).unwrap();
+    assert_eq!(render(s.h.doc(), 24_000), before, "removing the route puts it back");
+    // the oscillator, cabled across, is the ring mod's carrier
+    let (ring, ops) = fx::insert(s.h.doc(), fxz, fx::RING_MOD);
+    s.h.apply("ring", ops).unwrap();
+    let plain = render(s.h.doc(), 24_000);
+    let ops = sat_modules::patch(s.h.doc(), &PortRef::new(ids[1], "out"), &PortRef::new(ring, "carrier"), None)
+        .expect("instrument to fx is forward");
+    s.h.apply("carrier", ops).unwrap();
+    let carried = render(s.h.doc(), 24_000);
+    assert_ne!(carried, plain, "the carrier comes from the voices");
+    assert!(rms(&carried.0) > 1e-4);
+    // backward (fx into the instrument) waits for the one-block delay
+    let back = sat_modules::patch(s.h.doc(), &PortRef::new(ring, "out"), &PortRef::new(ids[2], "in"), None);
+    assert!(back.is_none());
+    let bad = Op::Connect {
+        id: CableId::new(),
+        from: PortRef::new(ring, "out"),
+        to: Endpoint::Port(PortRef::new(ids[3], "in")),
+    };
+    assert!(s.h.apply("back", [bad]).is_err());
+    // an fx-zone source can't move an instrument knob either
+    let id = ModRouteId::new();
+    let r = ModRoute::new(id, inst, PortRef::new(ring, "out"), ids[2], "cutoff", 0.5);
+    assert!(s.h.apply("back route", [Op::SetModRoute { id, route: Some(r) }]).is_err());
+}

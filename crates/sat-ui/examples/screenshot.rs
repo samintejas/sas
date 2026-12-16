@@ -15,7 +15,8 @@
 //! (an lfo is added if there is none), with three voices sounding: `knob` puts the pointer on
 //! the cutoff, `src` selects the lfo; neither leaves the knobs at rest. `focus` puts the cutoff in the inspector (with `SAT_DOCK=right`), `list` opens the filter's
 //! mod list, `map` puts the lfo in mapping mode, `more` adds an lfo route to the amp level with
-//! the envelope as its via and one route read unipolar
+//! the envelope as its via and one route read unipolar, `fx` adds an fx filter the lfo moves and a
+//! ring mod fed by the oscillator (cables across zones)
 //! `SAT_DOCK=<words>` sets the docked areas: `noleft`, `right` (the inspector in the
 //! sidebar; `macros` also shows it), `collapsed`, `max` (panel maximized), `focus`
 //! (main view zoomed), `tall` (a 480 px panel). Every editor shares the panel's
@@ -517,6 +518,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ops.push(Op::SetModRoute { id, route: Some(route) });
             h.apply("more", ops).unwrap();
             demo.doc = h.doc().clone();
+        }
+        if words.contains("fx") {
+            // across the zones: the lfo moves an fx filter, the oscillator is a ring mod's carrier
+            let fxz = demo.doc.tracks[&track].fx_zones[0];
+            let (filt, ops) = sat_modules::fx::insert(h.doc(), fxz, sat_modules::fx::FX_FILTER);
+            h.apply("filter", ops).unwrap();
+            let (ring, ops) = sat_modules::fx::insert(h.doc(), fxz, sat_modules::fx::RING_MOD);
+            h.apply("ring", ops).unwrap();
+            let id = ModRouteId::new();
+            let route = ModRoute::new(id, fxz, PortRef::new(lfo, "out"), filt, "cutoff", 0.35);
+            h.apply("route", [Op::SetModRoute { id, route: Some(route) }]).unwrap();
+            if let Some(osc) = find(h.doc(), "vco") {
+                let ops = sat_modules::patch(h.doc(), &PortRef::new(osc, "out"), &PortRef::new(ring, "carrier"), None)
+                    .expect("forward cable");
+                h.apply("carrier", ops).unwrap();
+            }
+            demo.doc = h.doc().clone();
+            live_mods.insert((filt, "cutoff".to_string()), vec![0.58]);
         }
         if words.contains("list") {
             mod_open.push(filter);

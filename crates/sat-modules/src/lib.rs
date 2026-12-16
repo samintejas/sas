@@ -183,18 +183,19 @@ pub fn wire(doc: &Document, module: ModuleId, clip: ClipId) -> Vec<Op> {
     ops
 }
 
-/// Ops that patch output `from` into input `to` on the same grid, moving the
-/// cable `moving` if one is being dragged and replacing whatever fed `to`.
+/// Ops that patch output `from` into input `to` (on the same zone, or from
+/// the instrument zone forward to the track's fx zone), moving the cable
+/// `moving` if one is being dragged and replacing whatever fed `to`.
 /// `None` when the ports do not fit: an output must feed an input of the
 /// same kind on another module, without making a loop.
 pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableId>) -> Option<Vec<Op>> {
     let (a, b) = (doc.modules.get(&from.module)?, doc.modules.get(&to.module)?);
     let out = ports(&a.kind).iter().find(|p| p.key == from.port && !p.input)?;
     let inp = ports(&b.kind).iter().find(|p| p.key == to.port && p.input)?;
-    if a.zone != b.zone || a.id == b.id || out.kind != inp.kind {
+    if !doc.forward(a.zone, b.zone) || a.id == b.id || out.kind != inp.kind {
         return None;
     }
-    let cables: Vec<&Cable> = doc.cables_on(a.zone).filter(|k| Some(k.id) != moving).collect();
+    let cables: Vec<&Cable> = doc.cables_on(b.zone).filter(|k| Some(k.id) != moving).collect();
     // a loop if `from` is downstream of `to`
     let mut seen = vec![to.module];
     let mut i = 0;
@@ -223,6 +224,17 @@ pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableI
     }
     ops.push(Op::Connect { id: CableId::new(), from: from.clone(), to: dest });
     Some(ops)
+}
+
+/// The zone a route from output `from` to a knob of `module` belongs to:
+/// the knob's zone, when `from` is a modulation output of a patch module
+/// in that zone or the track's instrument zone feeding its fx zone.
+pub fn route_zone(doc: &Document, from: &PortRef, module: ModuleId) -> Option<ZoneId> {
+    let (a, b) = (doc.modules.get(&from.module)?, doc.modules.get(&module)?);
+    let zone = doc.zones.get(&a.zone)?;
+    let out = ports(&a.kind).iter().find(|p| p.key == from.port && !p.input)?;
+    (zone.kind == ZoneKind::Instrument && out.kind == PortKind::Mod && a.id != b.id && doc.forward(a.zone, b.zone))
+        .then_some(b.zone)
 }
 
 /// Which editor the bottom panel opens for a source module.
