@@ -273,7 +273,7 @@ pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableI
     let out = ports(&a.kind).iter().find(|p| p.key == from.port && !p.input)?;
     let inp = ports(&b.kind).iter().find(|p| p.key == to.port && p.input)?;
     // a voice patch takes cables back to earlier modules (and a module's
-    // own inputs): they feed back, a block late
+    // own inputs): they feed back, a sample late
     let feeds_back = a.zone == b.zone
         && inp.kind != PortKind::Notes
         && doc.zones.get(&a.zone).is_some_and(|z| z.kind == ZoneKind::Instrument);
@@ -367,7 +367,7 @@ pub fn order_of(x: &[f32], edges: &[(usize, usize)], feedback: bool) -> (Vec<usi
 }
 
 /// The cables of voice patch zone `zone` that feed back (to an earlier
-/// module, or into the module itself), arriving a block late: where the
+/// module, or into the module itself), arriving a sample late: where the
 /// compiler breaks its cycles.
 pub fn feedback_cables(doc: &Document, zone: ZoneId) -> Vec<CableId> {
     if doc.zones.get(&zone).is_none_or(|z| z.kind != ZoneKind::Instrument) {
@@ -794,7 +794,7 @@ mod tests {
         // audio into a mod input and input to input do not fit
         assert!(patch(&doc, &pr(vco, "out"), &pr(filter, "cutoff"), None).is_none());
         assert!(patch(&doc, &pr(vco, "pitch"), &pr(filter, "in"), None).is_none());
-        // a voice patch takes cables back (they feed back a block late),
+        // a voice patch takes cables back (they feed back a sample late),
         // into the module itself too
         assert!(patch(&doc, &pr(filter, "out"), &pr(filter, "in"), None).is_some());
         assert!(patch(&doc, &pr(vca, "out"), &pr(filter, "in"), None).is_some());
