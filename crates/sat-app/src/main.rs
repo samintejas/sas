@@ -5727,12 +5727,17 @@ impl App {
             PatchHit::AddModule => self.grid.menu = !self.grid.menu,
             PatchHit::MenuItem(kind) => {
                 let doc = self.history.doc();
-                let (id, ops) = if l.kind == ZoneKind::Fx {
+                // the module goes in its own zone of the track
+                let zk = patch::module_zone(kind);
+                let Some((_, zone)) = patch::grid_kinds(doc, l.track).into_iter().find(|(k, _)| *k == zk) else {
+                    return;
+                };
+                let (id, ops) = if zk == ZoneKind::Fx {
                     // effects go into the chain, just before out
-                    sat_modules::fx::insert(doc, l.grid, kind)
+                    sat_modules::fx::insert(doc, zone, kind)
                 } else {
-                    let pos = patch::free_pos(doc, l.grid);
-                    let (id, op) = sat_modules::add_module(doc, l.grid, kind, pos);
+                    let pos = patch::free_pos(doc, zone);
+                    let (id, op) = sat_modules::add_module(doc, zone, kind, pos);
                     (id, vec![op])
                 };
                 self.edit("add module", ops);
@@ -7031,7 +7036,7 @@ impl App {
         if matches!(self.view, MainView::Grid(_)) && self.shell.is_some_and(|sl| sl.arrange.contains(self.cursor)) {
             // the clip dock and the track list scroll on their own
             if let Some(l) = &self.grid_layout {
-                if l.dock.contains(l.to_world(self.cursor)) {
+                if l.dock.contains(self.cursor) {
                     self.grid.dock_scroll = (l.dock_scroll - dy).clamp(0.0, l.dock_max);
                     return;
                 }
