@@ -713,6 +713,8 @@ impl ScheduleBuilder {
 
 /// How often lane-driven parameters are set, in timeline samples.
 pub const AUTO_STEP: i64 = 64;
+// the lane grid also keeps jobs within the fx-to-patch delay
+const _: () = assert!(AUTO_STEP as usize <= crate::BACK_DELAY);
 
 /// A clip's lane for one parameter, as a [`ParamAuto`] plays it: points
 /// in samples from the clip's start.
@@ -1211,7 +1213,18 @@ impl Schedule {
         let mut pool = pool.filter(|p| p.workers() > 0 && self.graph.shares());
         let Some(p0) = pos.filter(|_| !self.autos.is_empty() || !self.mods.is_empty()) else {
             self.run_mods();
-            return self.run_nodes(Job { off, len, pos, recording }, pool);
+            if !self.graph.back {
+                return self.run_nodes(Job { off, len, pos, recording }, pool);
+            }
+            // an fx sending back to its patch: no job longer than the delay
+            let mut k = 0;
+            while k < len {
+                let n = (len - k).min(crate::BACK_DELAY);
+                let p = pos.map(|p| p + k as i64);
+                self.run_nodes(Job { off: off + k, len: n, pos: p, recording }, pool.as_deref_mut());
+                k += n;
+            }
+            return;
         };
         // lane-driven parameters change on a fixed grid of the timeline, so a
         // render comes out the same whatever the block sizes

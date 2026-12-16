@@ -900,19 +900,52 @@ fn instrument_signals_reach_the_tracks_fx() {
     let carried = render(s.h.doc(), 24_000);
     assert_ne!(carried, plain, "the carrier comes from the voices");
     assert!(rms(&carried.0) > 1e-4);
-    // backward (fx into the instrument) waits for the one-block delay
-    let back = sat_modules::patch(s.h.doc(), &PortRef::new(ring, "out"), &PortRef::new(ids[2], "in"), None);
-    assert!(back.is_none());
-    let bad = Op::Connect {
-        id: CableId::new(),
-        from: PortRef::new(ring, "out"),
-        to: Endpoint::Port(PortRef::new(ids[3], "in")),
-    };
-    assert!(s.h.apply("back", [bad]).is_err());
-    // an fx-zone source can't move an instrument knob either
+    // an fx-zone source can't move an instrument knob
     let id = ModRouteId::new();
     let r = ModRoute::new(id, inst, PortRef::new(ring, "out"), ids[2], "cutoff", 0.5);
     assert!(s.h.apply("back route", [Op::SetModRoute { id, route: Some(r) }]).is_err());
+}
+
+#[test]
+fn the_tracks_fx_feeds_its_instrument_back_a_block_late() {
+    use sat_modules::{fx, instrument as ins};
+    let mut s = song();
+    let inst = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    let fxz = s.h.doc().tracks[&s.bass].fx_zones[0];
+    let (ops, ids) = ins::default_patch_ops(inst, &[]);
+    s.h.apply("patch", ops).unwrap();
+    let [_note, vco, filter, ..] = ids[..] else { panic!() };
+    let cable = |h: &mut History, a: PortRef, b: PortRef| {
+        let ops = sat_modules::patch(h.doc(), &a, &b, None).expect("the cable fits");
+        h.apply("cable", ops).unwrap();
+    };
+    // vco -> mixer -> filter, and a delay in the fx
+    let (mix, op) = sat_modules::add_module(s.h.doc(), inst, ins::MIXER, (0.0, 300.0));
+    s.h.apply("mixer", [op]).unwrap();
+    cable(&mut s.h, PortRef::new(vco, "out"), PortRef::new(mix, "1"));
+    cable(&mut s.h, PortRef::new(mix, "out"), PortRef::new(filter, "in"));
+    let (delay, ops) = fx::insert(s.h.doc(), fxz, fx::DELAY);
+    s.h.apply("delay", ops).unwrap();
+    let plain = render(s.h.doc(), 48_000);
+    assert!(sat_modules::backward_cables(s.h.doc(), inst).is_empty());
+    // the delay's output back into the voices' mixer
+    cable(&mut s.h, PortRef::new(delay, "out"), PortRef::new(mix, "2"));
+    assert_eq!(sat_modules::backward_cables(s.h.doc(), inst).len(), 1);
+    let (patch, _) = sat_compile::build_patch(s.h.doc(), inst).unwrap();
+    assert!(patch.returns.is_none(), "unlinked, nothing comes back");
+    let fed = render(s.h.doc(), 48_000);
+    assert_ne!(fed, plain, "the fx feeds the voices");
+    assert!(fed.0.iter().all(|x| x.is_finite()));
+    assert_eq!(render(s.h.doc(), 48_000), fed, "deterministic");
+    // a copied schedule has its own way back; other block sizes play the same
+    let c = compile(s.h.doc(), SR, BLOCK).unwrap();
+    assert_eq!(sat_engine::render(c.schedule.clone(), 0, 48_000, BLOCK), fed);
+    let odd = compile(s.h.doc(), SR, 1000).unwrap();
+    assert_eq!(sat_engine::render(odd.schedule, 0, 48_000, 1000), fed, "block size changes nothing");
+    // only back from a track's own fx into its own instrument
+    let other = s.h.doc().tracks[&s.lead].instrument_zone.unwrap();
+    assert!(!s.h.doc().backward(fxz, other));
+    assert!(!s.h.doc().backward(inst, fxz), "instrument to fx is forward, not back");
 }
 
 #[test]

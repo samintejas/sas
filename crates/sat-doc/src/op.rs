@@ -697,8 +697,10 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             match &to {
                 Endpoint::Port(p) => {
                     let g2 = d.modules.get(&p.module).ok_or_else(|| nf("module", p.module))?.zone;
-                    if !d.forward(grid, g2) {
-                        return Err(OpError::NotAllowed("a cable runs within a zone or forward to the track's fx"));
+                    if !d.forward(grid, g2) && !d.backward(grid, g2) {
+                        return Err(OpError::NotAllowed(
+                            "a cable runs within a zone, forward to the track's fx or back from it",
+                        ));
                     }
                     // in a voice patch it can: the cable feeds back a sample late
                     let patch = d.zones.get(&grid).is_some_and(|z| z.kind == ZoneKind::Instrument);

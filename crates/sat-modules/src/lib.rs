@@ -264,7 +264,8 @@ pub fn wire(doc: &Document, module: ModuleId, clip: ClipId) -> Vec<Op> {
 }
 
 /// Ops that patch output `from` into input `to` (on the same zone, or from
-/// the instrument zone forward to the track's fx zone), moving the cable
+/// the instrument zone forward to the track's fx zone, or from that fx zone
+/// back to the instrument zone, a block late), moving the cable
 /// `moving` if one is being dragged and replacing whatever fed `to`.
 /// `None` when the ports do not fit: an output must feed an input of the
 /// same kind on another module, without making a loop.
@@ -277,14 +278,16 @@ pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableI
     let feeds_back = a.zone == b.zone
         && inp.kind != PortKind::Notes
         && doc.zones.get(&a.zone).is_some_and(|z| z.kind == ZoneKind::Instrument);
-    if !doc.forward(a.zone, b.zone) || (a.id == b.id && !feeds_back) || out.kind != inp.kind {
+    // the track's fx can feed its instrument zone back, a block late
+    let across = doc.backward(a.zone, b.zone);
+    if !(doc.forward(a.zone, b.zone) || across) || (a.id == b.id && !feeds_back) || out.kind != inp.kind {
         return None;
     }
     let cables: Vec<&Cable> = doc.cables_on(b.zone).filter(|k| Some(k.id) != moving).collect();
     // a loop if `from` is downstream of `to`
     let mut seen = vec![to.module];
     let mut i = 0;
-    while i < seen.len() && !feeds_back {
+    while i < seen.len() && !feeds_back && !across {
         let m = seen[i];
         if m == from.module {
             return None;
@@ -388,6 +391,15 @@ pub fn feedback_cables(doc: &Document, zone: ZoneId) -> Vec<CableId> {
     }
     let x: Vec<f32> = mods.iter().map(|m| m.pos.0).collect();
     order_of(&x, &edges, true).1.into_iter().map(|e| ids[e]).collect()
+}
+
+/// The cables into voice patch zone `zone` from its track's fx zone: they
+/// arrive one internal block (64 samples) late.
+pub fn backward_cables(doc: &Document, zone: ZoneId) -> Vec<CableId> {
+    doc.cables_on(zone)
+        .filter(|k| doc.modules.get(&k.from.module).is_some_and(|m| doc.backward(m.zone, zone)))
+        .map(|k| k.id)
+        .collect()
 }
 
 /// The zone a route from output `from` to a knob of `module` belongs to:
