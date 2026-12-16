@@ -74,11 +74,11 @@ use sat_ui::browser::{BrowserHit, BrowserLayout, BrowserView};
 use sat_ui::context::{self as ctx, Act, ContextMenu};
 use sat_ui::controls::{self, SILENT_DB};
 use sat_ui::dock::{Dock, DockButton, Handle, PanelButton, Side, Zoom};
-use sat_ui::grid::{self, GridHit, GridLayout, GridView};
 use sat_ui::mixer::{Knob, Levels, MixHit, MixerLayout};
 use sat_ui::paint::{Fonts, color};
 use sat_ui::palette::{self, Action, PaletteLayout, PaletteView};
 use sat_ui::panel::{self, PanelView};
+use sat_ui::patch::{self, PatchHit, PatchLayout, PatchView};
 use sat_ui::piano_roll::{self, RollGeom, RollHit, RollView, Tool, clip_notes, next_snap};
 use sat_ui::randomize;
 use sat_ui::roll_edit::{self, Edited};
@@ -433,7 +433,7 @@ fn module_spec(doc: &Document, target: &ParamTarget) -> Option<&'static sat_modu
 
 /// A drag in a grid.
 #[derive(Debug, Clone)]
-enum GridDrag {
+enum PatchDrag {
     /// Moving a module by its header.
     Module { id: ModuleId, from: Point, start: (f32, f32) },
     /// Pulling a cable from an output; `detach` is the cable picked up off an inlet or input.
@@ -864,8 +864,8 @@ struct App {
     /// The command palette, while open.
     palette: Option<PaletteView>,
     palette_layout: Option<PaletteLayout>,
-    grid: GridView,
-    grid_layout: Option<GridLayout>,
+    grid: PatchView,
+    grid_layout: Option<PatchLayout>,
     /// The clip dock should scroll the selected clip into view.
     grid_reveal: bool,
     /// What the session is playing and queued.
@@ -890,7 +890,7 @@ struct App {
     /// gathered into one undo step.
     cc_gesture: Option<Instant>,
     macro_layout: Option<sat_ui::macros::MacroLayout>,
-    grid_drag: Option<GridDrag>,
+    grid_drag: Option<PatchDrag>,
     audio_drag: Option<AudioDrag>,
     audio_layout: Option<sat_ui::audio_edit::AudioEditLayout>,
     auto_layout: Option<sat_ui::auto_edit::AutoEditLayout>,
@@ -1013,7 +1013,7 @@ impl App {
         self.roll_drag = None;
         self.steps = StepView::default();
         self.view = MainView::Arrange;
-        self.grid = GridView::default();
+        self.grid = PatchView::default();
         self.grid_drag = None;
         self.audio_drag = None;
         self.clip_drag = None;
@@ -1081,7 +1081,7 @@ impl App {
         let module = match module {
             Some(m) => m,
             None => {
-                let pos = grid::free_pos(doc, grid);
+                let pos = patch::free_pos(doc, grid);
                 let (id, op) = sat_modules::add_module(doc, grid, sat_modules::instrument::SAMPLER, pos);
                 ops.push(op);
                 id
@@ -1280,10 +1280,10 @@ impl App {
     }
 
     /// Live positions of the modulated knobs on the patch zone showing.
-    fn live_mods(&self) -> grid::LiveMods {
-        let MainView::Grid(g) = self.view else { return grid::LiveMods::new() };
+    fn live_mods(&self) -> patch::LiveMods {
+        let MainView::Grid(g) = self.view else { return patch::LiveMods::new() };
         let doc = self.history.doc();
-        let mut out = grid::LiveMods::new();
+        let mut out = patch::LiveMods::new();
         for r in doc.routes_on(g) {
             if let std::collections::hash_map::Entry::Vacant(e) = out.entry((r.module, r.param.clone())) {
                 let v = self.playback.compiled.live_mod(r.module, &r.param);
@@ -2316,7 +2316,7 @@ impl App {
         if here.track == track {
             return;
         }
-        let kinds = grid::grid_kinds(doc, track);
+        let kinds = patch::grid_kinds(doc, track);
         let kind =
             [here.kind, ZoneKind::Instrument, ZoneKind::Fx].into_iter().find(|k| kinds.iter().any(|(gk, _)| gk == k));
         if let Some(k) = kind {
@@ -3095,7 +3095,7 @@ impl App {
         }
         // a modulation band in the patch view: remove the route
         if matches!(self.view, MainView::Grid(_))
-            && let Some(GridHit::ModDepth(id)) = self.grid_layout.as_ref().map(|l| l.hit(pt))
+            && let Some(PatchHit::ModDepth(id)) = self.grid_layout.as_ref().map(|l| l.hit(pt))
         {
             self.edit("remove modulation", vec![Op::SetModRoute { id, route: None }]);
             return;
@@ -3522,7 +3522,7 @@ impl App {
                         (Some(m), Some(k)) => {
                             if !self.history.doc().routes_to(m, k).any(|r| r.from == *src) {
                                 let id = ModRouteId::new();
-                                let route = ModRoute::new(id, zone, src.clone(), m, k, grid::DEFAULT_DEPTH);
+                                let route = ModRoute::new(id, zone, src.clone(), m, k, patch::DEFAULT_DEPTH);
                                 self.edit("modulate", vec![Op::SetModRoute { id, route: Some(route) }]);
                             }
                         }
@@ -3537,7 +3537,7 @@ impl App {
                     let doc = self.history.doc();
                     if !doc.routes_to(module, key).any(|r| r.from == source) {
                         let id = ModRouteId::new();
-                        let route = ModRoute::new(id, zone, source, module, key, grid::DEFAULT_DEPTH);
+                        let route = ModRoute::new(id, zone, source, module, key, patch::DEFAULT_DEPTH);
                         self.edit("modulate", vec![Op::SetModRoute { id, route: Some(route) }]);
                     }
                     self.grid.knob = Some((module, key));
@@ -4699,12 +4699,12 @@ impl App {
         let mut redraw = edge != self.arrange.hover_edge;
         self.arrange.hover_edge = edge;
         // the knob under the pointer shows its modulation (held while it is dragged)
-        let holding = self.drag.is_some() || matches!(self.grid_drag, Some(GridDrag::Depth { .. }));
+        let holding = self.drag.is_some() || matches!(self.grid_drag, Some(PatchDrag::Depth { .. }));
         if matches!(self.view, MainView::Grid(_)) && !holding {
             let doc = self.history.doc();
             let knob = match self.grid_layout.as_ref().map(|l| l.hit(self.cursor)) {
-                Some(GridHit::Param(m, k)) => Some((m, k)),
-                Some(GridHit::ModDepth(r)) => self.grid_layout.as_ref().and_then(|l| {
+                Some(PatchHit::Param(m, k)) => Some((m, k)),
+                Some(PatchHit::ModDepth(r)) => self.grid_layout.as_ref().and_then(|l| {
                     let r = doc.mod_routes.get(&r)?;
                     let c = l.card(r.module)?;
                     c.params
@@ -5288,22 +5288,31 @@ impl App {
     /// Shows `track`'s grid of `kind`, if it has one.
     fn open_grid(&mut self, track: Option<TrackId>, kind: ZoneKind) {
         let Some(t) = track else { return };
-        let Some((_, g)) = grid::grid_kinds(self.history.doc(), t).into_iter().find(|(k, _)| *k == kind) else {
+        let Some((_, g)) = patch::grid_kinds(self.history.doc(), t).into_iter().find(|(k, _)| *k == kind) else {
             return;
         };
         self.show_grid(g);
         self.focus_track(t);
     }
 
-    /// Shows grid `g`, remembering the view to go back to.
+    /// Shows the patch with zone `g` in focus and its region at the left
+    /// edge, remembering the view to go back to.
     fn show_grid(&mut self, g: sat_doc::ZoneId) {
+        let doc = self.history.doc();
+        let Some(track) = doc.zones.get(&g).map(|z| z.track) else { return };
+        let same_track = match self.view {
+            MainView::Grid(z) => doc.zones.get(&z).is_some_and(|z| z.track == track),
+            _ => false,
+        };
         if !matches!(self.view, MainView::Grid(_)) {
             self.prev_view = self.view;
         }
-        if self.view != MainView::Grid(g) {
+        if !same_track {
             // a fresh canvas, but the track list stays where it was
-            self.grid = GridView { tracks_scroll: self.grid.tracks_scroll, ..GridView::default() };
+            self.grid = PatchView { tracks_scroll: self.grid.tracks_scroll, ..PatchView::default() };
         }
+        self.grid.scroll.x = patch::jump_x(&patch::spans(doc, track, self.grid.folded), g);
+        self.grid.menu = false;
         self.grid.back_label = "arrange";
         self.view = MainView::Grid(g);
     }
@@ -5337,7 +5346,7 @@ impl App {
             .tracks_in_order()
             .into_iter()
             .filter(|t| match kind {
-                Some(k) => grid::grid_kinds(doc, *t).iter().any(|(gk, _)| *gk == k),
+                Some(k) => patch::grid_kinds(doc, *t).iter().any(|(gk, _)| *gk == k),
                 None => doc.tracks[t].kind != TrackKind::Master,
             })
             .collect();
@@ -5395,7 +5404,7 @@ impl App {
             None => self.set_clip(None),
         }
         if let (Some(k), Some(n)) = (grid_kind, next) {
-            let has = grid::grid_kinds(self.history.doc(), n).iter().any(|(gk, _)| *gk == k);
+            let has = patch::grid_kinds(self.history.doc(), n).iter().any(|(gk, _)| *gk == k);
             self.open_grid(Some(n), if has { k } else { ZoneKind::Fx });
         }
     }
@@ -5449,22 +5458,22 @@ impl App {
             ModHit::Depth(id) => {
                 let Some(r) = doc.mod_routes.get(&id).cloned() else { return };
                 if double {
-                    self.edit("modulation depth", set(&ModRoute { depth: grid::DEFAULT_DEPTH, ..r }));
+                    self.edit("modulation depth", set(&ModRoute { depth: patch::DEFAULT_DEPTH, ..r }));
                     return;
                 }
                 let travel = sec.rows.iter().find(|w| w.route == id).map_or(80.0, |w| w.depth.width() / 2.0);
                 self.history.begin_gesture("modulation depth");
                 self.grid_drag =
-                    Some(GridDrag::Depth { route: id, from: pt, start: r.depth, travel, up: false, fresh: false });
+                    Some(PatchDrag::Depth { route: id, from: pt, start: r.depth, travel, up: false, fresh: false });
             }
             ModHit::Via(id) => {
                 let Some(r) = doc.mod_routes.get(&id) else { return };
                 let outs: Vec<PortRef> =
-                    grid::mod_sources(doc, r.zone, None).into_iter().filter(|o| *o != r.from).collect();
+                    patch::mod_sources(doc, r.zone, None).into_iter().filter(|o| *o != r.from).collect();
                 let mut rows = vec![ctx::Row::Heading("scale by".into())];
                 rows.push(ctx::item(if r.via.is_none() { "nothing  \u{2713}" } else { "nothing" }, "", Act::Pick(0)));
                 for (i, o) in outs.iter().enumerate() {
-                    let name = grid::source_name(doc, o);
+                    let name = patch::source_name(doc, o);
                     let name = if r.via.as_ref() == Some(o) { format!("{name}  \u{2713}") } else { name };
                     rows.push(ctx::item(name, "", Act::Pick(i as u16 + 1)));
                 }
@@ -5498,10 +5507,10 @@ impl App {
             Some(m) => self.pick_mod_source_for(zone, m, None, at),
             None => {
                 let doc = self.history.doc();
-                let sources = grid::mod_sources(doc, zone, None);
+                let sources = patch::mod_sources(doc, zone, None);
                 let mut rows = vec![ctx::Row::Heading("modulate from".into())];
                 for (i, s) in sources.iter().enumerate() {
-                    rows.push(ctx::item(grid::source_name(doc, s), "", ctx::Act::Pick(i as u16)));
+                    rows.push(ctx::item(patch::source_name(doc, s), "", ctx::Act::Pick(i as u16)));
                 }
                 self.open_menu(rows, Target::ModSource { zone, module: None, knob: None, sources }, at);
             }
@@ -5512,13 +5521,13 @@ impl App {
     fn pick_mod_source_for(&mut self, zone: sat_doc::ZoneId, m: ModuleId, knob: Option<&'static str>, at: Point) {
         let module = Some(m);
         let doc = self.history.doc();
-        let sources = grid::mod_sources(doc, zone, module);
+        let sources = patch::mod_sources(doc, zone, module);
         let mut rows = vec![ctx::Row::Heading("modulate from".into())];
         if sources.is_empty() {
             rows.push(ctx::off("no lfo, envelope or other source here", ""));
         }
         for (i, s) in sources.iter().enumerate() {
-            rows.push(ctx::item(grid::source_name(doc, s), "", ctx::Act::Pick(i as u16)));
+            rows.push(ctx::item(patch::source_name(doc, s), "", ctx::Act::Pick(i as u16)));
         }
         self.open_menu(rows, Target::ModSource { zone, module, knob, sources }, at);
     }
@@ -5528,12 +5537,12 @@ impl App {
     fn pick_mod_knob(&mut self, zone: sat_doc::ZoneId, module: Option<ModuleId>, source: PortRef) {
         let doc = self.history.doc();
         let mut knobs = Vec::new();
-        let mut rows = vec![ctx::Row::Heading(format!("{} moves", grid::source_name(doc, &source)))];
+        let mut rows = vec![ctx::Row::Heading(format!("{} moves", patch::source_name(doc, &source)))];
         for m in doc.modules_on(zone).filter(|m| m.id != source.module && module.is_none_or(|t| t == m.id)) {
             if m.kind == sat_modules::instrument::VOICE_OUT {
                 continue;
             }
-            for key in grid::mod_knobs(&m.kind) {
+            for key in patch::mod_knobs(&m.kind) {
                 let label = sat_modules::spec(&m.kind, key).map_or(key, |s| s.label);
                 let done = doc.routes_to(m.id, key).any(|r| r.from == source);
                 let text = if module.is_some() { label.to_string() } else { format!("{} \u{b7} {label}", m.name) };
@@ -5549,39 +5558,55 @@ impl App {
     fn press_grid(&mut self, pt: Point, double: bool) {
         let Some(l) = self.grid_layout.clone() else { return };
         let hit = l.hit(pt);
-        if !matches!(hit, GridHit::MenuItem(_) | GridHit::AddModule) {
+        // a click in another zone's region puts that zone in focus, where it is
+        if l.canvas.contains(pt)
+            && !matches!(hit, PatchHit::Fold(_))
+            && let Some((_, z)) = l.zone_at(pt).filter(|(k, _)| *k != l.kind)
+        {
+            self.view = MainView::Grid(z);
+        }
+        if !matches!(hit, PatchHit::MenuItem(_) | PatchHit::AddModule) {
             self.grid.menu = false;
         }
         // a click on a knob puts it in the inspector's modulation section;
         // a click elsewhere on the patch (but its mod controls) lets go
         match hit {
-            GridHit::Param(id, key) if l.card(id).is_some_and(|c| sat_ui::face::is_knob(&c.face, key)) => {
+            PatchHit::Param(id, key) if l.card(id).is_some_and(|c| sat_ui::face::is_knob(&c.face, key)) => {
                 self.grid.focus = Some((id, key));
             }
-            GridHit::ModDepth(_) | GridHit::ModChip(_) | GridHit::ModAdd(_) | GridHit::ModRemove(_) => {}
-            GridHit::Map(_) | GridHit::Graph(_) => {}
+            PatchHit::ModDepth(_) | PatchHit::ModChip(_) | PatchHit::ModAdd(_) | PatchHit::ModRemove(_) => {}
+            PatchHit::Map(_) | PatchHit::Graph(_) => {}
             _ => self.grid.focus = None,
         }
         match hit {
-            GridHit::Back => self.leave_grid(),
-            GridHit::PrevTrack => self.step_track(false),
-            GridHit::NextTrack => self.step_track(true),
-            GridHit::Kind(kind) => self.open_grid(Some(l.track), kind),
-            GridHit::Track(t) => {
+            PatchHit::Back => self.leave_grid(),
+            PatchHit::PrevTrack => self.step_track(false),
+            PatchHit::NextTrack => self.step_track(true),
+            PatchHit::Kind(kind) | PatchHit::Region(kind) => self.open_grid(Some(l.track), kind),
+            PatchHit::Fold(kind) => {
+                self.grid.folded ^= patch::zone_bit(kind);
+                // the zone in focus stays where it is on screen
+                let doc = self.history.doc();
+                if let Some(s) = patch::spans(doc, l.track, self.grid.folded).iter().find(|s| s.zone == l.grid) {
+                    let before = l.regions.iter().find(|g| g.zone == l.grid).map_or(0.0, |g| g.rect.x0 - l.canvas.x0);
+                    self.grid.scroll.x = (s.x - before).max(0.0);
+                }
+            }
+            PatchHit::Track(t) => {
                 // the same kind of grid if the track has one, else its fx
-                let has = grid::grid_kinds(self.history.doc(), t).iter().any(|(k, _)| *k == l.kind);
+                let has = patch::grid_kinds(self.history.doc(), t).iter().any(|(k, _)| *k == l.kind);
                 self.open_grid(Some(t), if has { l.kind } else { ZoneKind::Fx });
             }
-            GridHit::TrackMute(t) => self.toggle_flag(t, TrackFlag::Mute),
-            GridHit::TrackSolo(t) => self.toggle_flag(t, TrackFlag::Solo),
-            GridHit::AddModule => self.grid.menu = !self.grid.menu,
-            GridHit::MenuItem(kind) => {
+            PatchHit::TrackMute(t) => self.toggle_flag(t, TrackFlag::Mute),
+            PatchHit::TrackSolo(t) => self.toggle_flag(t, TrackFlag::Solo),
+            PatchHit::AddModule => self.grid.menu = !self.grid.menu,
+            PatchHit::MenuItem(kind) => {
                 let doc = self.history.doc();
                 let (id, ops) = if l.kind == ZoneKind::Fx {
                     // effects go into the chain, just before out
                     sat_modules::fx::insert(doc, l.grid, kind)
                 } else {
-                    let pos = grid::free_pos(doc, l.grid);
+                    let pos = patch::free_pos(doc, l.grid);
                     let (id, op) = sat_modules::add_module(doc, l.grid, kind, pos);
                     (id, vec![op])
                 };
@@ -5589,33 +5614,33 @@ impl App {
                 self.grid.selected = Some(id);
                 self.grid.menu = false;
             }
-            GridHit::Header(id) => {
+            PatchHit::Header(id) => {
                 self.grid.selected = Some(id);
                 if let Some(start) = self.history.doc().modules.get(&id).map(|m| m.pos) {
                     self.history.begin_gesture("move module");
-                    self.grid_drag = Some(GridDrag::Module { id, from: pt, start });
+                    self.grid_drag = Some(PatchDrag::Module { id, from: pt, start });
                 }
             }
-            GridHit::Out(id, key) => {
+            PatchHit::Out(id, key) => {
                 let start = l.card(id).and_then(|c| c.outs.iter().find(|(k, _)| *k == key)).map_or(pt, |(_, p)| *p);
-                let kind = grid::port_kind(self.history.doc(), id, key);
+                let kind = patch::port_kind(self.history.doc(), id, key);
                 self.grid.wire = Some((start, pt, kind));
-                self.grid_drag = Some(GridDrag::Wire { from: PortRef::new(id, key), kind, start, detach: None });
+                self.grid_drag = Some(PatchDrag::Wire { from: PortRef::new(id, key), kind, start, detach: None });
             }
-            GridHit::In(id, key) => {
+            PatchHit::In(id, key) => {
                 // pick the cable up off the input; dropping it elsewhere repatches or unplugs it
                 let doc = self.history.doc();
                 let to = Endpoint::Port(PortRef::new(id, key));
                 if let Some(k) = doc.cables.values().find(|k| k.to == to).cloned() {
                     let start = l.wires.iter().find(|w| w.cable == k.id).map_or(pt, |w| w.from);
-                    let kind = grid::port_kind(doc, id, key);
+                    let kind = patch::port_kind(doc, id, key);
                     self.grid.wire = Some((start, pt, kind));
-                    self.grid_drag = Some(GridDrag::Wire { from: k.from, kind, start, detach: Some(k.id) });
+                    self.grid_drag = Some(PatchDrag::Wire { from: k.from, kind, start, detach: Some(k.id) });
                 } else {
                     self.grid.selected = Some(id);
                 }
             }
-            GridHit::Param(id, key)
+            PatchHit::Param(id, key)
                 if l.kind == ZoneKind::Instrument
                     && self.grid.mapping.as_ref().is_some_and(|s| s.module != id)
                     && l.card(id).is_some_and(|c| sat_ui::face::is_knob(&c.face, key)) =>
@@ -5634,9 +5659,9 @@ impl App {
                         (rid, 0.0, true)
                     }
                 };
-                self.grid_drag = Some(GridDrag::Depth { route, from: pt, start, travel: 160.0, up: true, fresh });
+                self.grid_drag = Some(PatchDrag::Depth { route, from: pt, start, travel: 160.0, up: true, fresh });
             }
-            GridHit::Param(id, key) => {
+            PatchHit::Param(id, key) => {
                 self.grid.selected = Some(id);
                 let target = ParamTarget::Module { module: id, param: key.into() };
                 let knob = l.card(id).is_some_and(|c| sat_ui::face::is_knob(&c.face, key));
@@ -5649,7 +5674,7 @@ impl App {
                 };
                 self.begin_drag(target, axis, double);
             }
-            GridHit::Choice(id, key) => {
+            PatchHit::Choice(id, key) => {
                 self.grid.selected = Some(id);
                 let doc = self.history.doc();
                 let n = match sat_modules::spec(&doc.modules[&id].kind, key).map(|s| s.unit) {
@@ -5663,7 +5688,7 @@ impl App {
                     self.edit("choose", vec![Op::SetValue { target, value }]);
                 }
             }
-            GridHit::Dropdown(id, key) => {
+            PatchHit::Dropdown(id, key) => {
                 self.grid.selected = Some(id);
                 let doc = self.history.doc();
                 let Some(spec) = sat_modules::spec(&doc.modules[&id].kind, key) else { return };
@@ -5685,7 +5710,7 @@ impl App {
                 let window = self.shell.map_or(Rect::ZERO, |sl| Rect::new(0.0, 0.0, sl.topbar.x1, sl.status.y1));
                 self.context = Some((ContextMenu::new(rows, at, window), Target::Choice(id, key)));
             }
-            GridHit::Graph(id) => {
+            PatchHit::Graph(id) => {
                 self.grid.selected = Some(id);
                 let doc = self.history.doc();
                 let Some(m) = doc.modules.get(&id) else { return };
@@ -5710,21 +5735,21 @@ impl App {
                     self.begin_drag(target, axis, double);
                 }
             }
-            GridHit::Module(id) => self.grid.selected = Some(id),
-            GridHit::ModDepth(route) => {
+            PatchHit::Module(id) => self.grid.selected = Some(id),
+            PatchHit::ModDepth(route) => {
                 let Some(r) = self.history.doc().mod_routes.get(&route).cloned() else { return };
                 let travel = l.card(r.module).and_then(|c| c.params.first()).map_or(150.0, |(_, r)| r.width());
                 if double {
                     // back to the default depth
-                    let r = ModRoute { depth: grid::DEFAULT_DEPTH, ..r.clone() };
+                    let r = ModRoute { depth: patch::DEFAULT_DEPTH, ..r.clone() };
                     self.edit("modulation depth", vec![Op::SetModRoute { id: route, route: Some(r) }]);
                     return;
                 }
                 self.history.begin_gesture("modulation depth");
                 self.grid_drag =
-                    Some(GridDrag::Depth { route, from: pt, start: r.depth, travel, up: false, fresh: false });
+                    Some(PatchDrag::Depth { route, from: pt, start: r.depth, travel, up: false, fresh: false });
             }
-            GridHit::ModChip(id) => {
+            PatchHit::ModChip(id) => {
                 self.grid.selected = Some(id);
                 if let Some(i) = self.grid.open_mods.iter().position(|m| *m == id) {
                     self.grid.open_mods.remove(i);
@@ -5736,11 +5761,11 @@ impl App {
                     self.pick_mod_source(l.grid, Some(id), pt);
                 }
             }
-            GridHit::ModAdd(id) => self.pick_mod_source(l.grid, Some(id), pt),
-            GridHit::ModRemove(route) => {
+            PatchHit::ModAdd(id) => self.pick_mod_source(l.grid, Some(id), pt),
+            PatchHit::ModRemove(route) => {
                 self.edit("remove modulation", vec![Op::SetModRoute { id: route, route: None }]);
             }
-            GridHit::Map(id) => {
+            PatchHit::Map(id) => {
                 let doc = self.history.doc();
                 let first = doc
                     .modules
@@ -5751,34 +5776,34 @@ impl App {
                 self.grid.mapping =
                     if self.grid.mapping.as_ref().is_some_and(|s| s.module == id) { None } else { first };
             }
-            GridHit::AddPad(id) => {
+            PatchHit::AddPad(id) => {
                 self.grid.selected = Some(id);
                 if let Some((_, ops)) = sat_modules::rack::add_pad(self.history.doc(), id) {
                     self.edit("add pad", ops);
                 }
             }
-            GridHit::PadRemove(id, note) => {
+            PatchHit::PadRemove(id, note) => {
                 self.grid.selected = Some(id);
                 let ops = sat_modules::rack::remove_pad(self.history.doc(), id, note);
                 self.edit("remove pad", ops);
             }
-            GridHit::PadSound(id, note) => {
+            PatchHit::PadSound(id, note) => {
                 // click for the next sound, shift-click for the previous
                 self.grid.selected = Some(id);
                 let ops = sat_modules::rack::step_sound(self.history.doc(), id, note, !self.mods.shift_key());
                 self.edit("pad sound", ops);
                 self.audition(l.track, note);
             }
-            GridHit::PadNote(id, note) => {
+            PatchHit::PadNote(id, note) => {
                 self.grid.selected = Some(id);
                 if double {
                     self.audition(l.track, note);
                 } else {
                     self.history.begin_gesture("move pad");
-                    self.grid_drag = Some(GridDrag::PadNote { module: id, note, from: pt, start: note });
+                    self.grid_drag = Some(PatchDrag::PadNote { module: id, note, from: pt, start: note });
                 }
             }
-            GridHit::PadKnob(id, note, part) => {
+            PatchHit::PadKnob(id, note, part) => {
                 self.grid.selected = Some(id);
                 // a rack from before pads spells its map out first
                 let spell = sat_modules::rack::spell_out(self.history.doc(), id);
@@ -5789,14 +5814,14 @@ impl App {
                 let target = ParamTarget::Module { module: id, param: sat_modules::rack::key(note, part) };
                 self.begin_drag(target, Axis::Horizontal { travel }, double);
             }
-            GridHit::Sound(id) => {
+            PatchHit::Sound(id) => {
                 self.grid.selected = Some(id);
                 let dialog = rfd::FileDialog::new().set_title("Load a sound").add_filter("WAV audio", &["wav", "WAV"]);
                 if let Some(path) = dialog.pick_file() {
                     self.load_sound(Some(id), l.grid, &path);
                 }
             }
-            GridHit::Plugin(id) => {
+            PatchHit::Plugin(id) => {
                 self.grid.selected = Some(id);
                 let doc = self.history.doc();
                 match doc.modules.get(&id).and_then(|m| m.plugin.clone()) {
@@ -5811,7 +5836,7 @@ impl App {
                     _ => self.load_plugin(id),
                 }
             }
-            GridHit::Bypass(id) => {
+            PatchHit::Bypass(id) => {
                 let on = self.history.doc().modules.get(&id).is_some_and(sat_modules::fx::bypassed);
                 let target = ParamTarget::Module { module: id, param: sat_modules::fx::BYPASS.into() };
                 self.edit(
@@ -5819,22 +5844,22 @@ impl App {
                     vec![Op::SetValue { target, value: if on { 0.0 } else { 1.0 } }],
                 );
             }
-            GridHit::Inlet(clip) => {
+            PatchHit::Inlet(clip) => {
                 // pick the wire up off the inlet; dropping it elsewhere rewires or unplugs it
                 if let Some(k) = self.history.doc().inlet_cable(clip).cloned() {
                     let start = l.wires.iter().find(|w| w.cable == k.id).map_or(pt, |w| w.from);
                     self.grid.wire = Some((start, pt, PortKind::Notes));
                     let kind = PortKind::Notes;
-                    self.grid_drag = Some(GridDrag::Wire { from: k.from, kind, start, detach: Some(k.id) });
+                    self.grid_drag = Some(PatchDrag::Wire { from: k.from, kind, start, detach: Some(k.id) });
                 }
             }
-            GridHit::Row(clip) => self.select_clip(clip),
-            GridHit::AddClip => self.add_clip(l.track),
-            GridHit::Canvas => {
+            PatchHit::Row(clip) => self.select_clip(clip),
+            PatchHit::AddClip => self.add_clip(l.track),
+            PatchHit::Canvas => {
                 self.grid.selected = None;
-                self.grid_drag = Some(GridDrag::Pan { from: pt, start: self.grid.scroll });
+                self.grid_drag = Some(PatchDrag::Pan { from: pt, start: self.grid.scroll });
             }
-            GridHit::Nothing => {}
+            PatchHit::Nothing => {}
         }
     }
 
@@ -6006,18 +6031,18 @@ impl App {
         let Some(d) = self.grid_drag.clone() else { return };
         let pt = self.cursor;
         match d {
-            GridDrag::Module { id, from, start } => {
+            PatchDrag::Module { id, from, start } => {
                 let pos = ((start.0 + (pt.x - from.x) as f32).max(0.0), (start.1 + (pt.y - from.y) as f32).max(0.0));
                 if self.history.doc().modules.get(&id).is_some_and(|m| m.pos != pos) {
                     self.edit("move module", vec![Op::MoveModule { id, pos }]);
                 }
             }
-            GridDrag::Wire { start, kind, .. } => self.grid.wire = Some((start, pt, kind)),
-            GridDrag::Pan { from, start } => {
+            PatchDrag::Wire { start, kind, .. } => self.grid.wire = Some((start, pt, kind)),
+            PatchDrag::Pan { from, start } => {
                 let s = start - (pt - from);
                 self.grid.scroll = Vec2::new(s.x.max(0.0), s.y.max(0.0));
             }
-            GridDrag::Depth { route, from, start, travel, up, .. } => {
+            PatchDrag::Depth { route, from, start, travel, up, .. } => {
                 let fine = if self.mods.shift_key() { 0.1 } else { 1.0 };
                 let moved = if up { from.y - pt.y } else { pt.x - from.x };
                 let depth = (start as f64 + moved / travel * fine).clamp(-1.0, 1.0) as f32;
@@ -6029,27 +6054,27 @@ impl App {
                     self.edit("modulation depth", vec![Op::SetModRoute { id: route, route: Some(r) }]);
                 }
             }
-            GridDrag::PadNote { module, note, from, start } => {
+            PatchDrag::PadNote { module, note, from, start } => {
                 // eight pixels a semitone
                 let to = (start as f64 + ((from.y - pt.y) / 8.0).round()).clamp(0.0, 127.0) as u8;
                 if to != note {
                     let ops = sat_modules::rack::move_pad(self.history.doc(), module, note, to);
                     if !ops.is_empty() {
                         self.edit("move pad", ops);
-                        self.grid_drag = Some(GridDrag::PadNote { module, note: to, from, start });
+                        self.grid_drag = Some(PatchDrag::PadNote { module, note: to, from, start });
                     }
                 }
             }
         }
     }
 
-    fn end_grid_drag(&mut self, d: GridDrag) {
+    fn end_grid_drag(&mut self, d: PatchDrag) {
         self.grid.wire = None;
         // a new cable dropped on a knob of the patch modulates it
-        if let GridDrag::Wire { from, detach: None, .. } = &d
+        if let PatchDrag::Wire { from, detach: None, .. } = &d
             && let Some(l) = self.grid_layout.as_ref()
             && l.kind == ZoneKind::Instrument
-            && let GridHit::Param(module, key) = l.hit(self.cursor)
+            && let PatchHit::Param(module, key) = l.hit(self.cursor)
             && module != from.module
         {
             let doc = self.history.doc();
@@ -6058,26 +6083,29 @@ impl App {
                 return;
             }
             let id = ModRouteId::new();
-            let route = ModRoute::new(id, l.grid, from.clone(), module, key, grid::DEFAULT_DEPTH);
+            let route = ModRoute::new(id, l.grid, from.clone(), module, key, patch::DEFAULT_DEPTH);
             self.edit("modulate", vec![Op::SetModRoute { id, route: Some(route) }]);
             self.grid.knob = Some((module, key));
             return;
         }
         match d {
-            GridDrag::Depth { route, fresh: true, .. }
+            PatchDrag::Depth { route, fresh: true, .. }
                 if self.history.doc().mod_routes.get(&route).is_some_and(|r| r.depth == 0.0) =>
             {
                 // a click in mapping mode that didn't move: no route after all
                 self.edit("modulate", vec![Op::SetModRoute { id: route, route: None }]);
                 self.history.end_gesture();
             }
-            GridDrag::Module { .. } | GridDrag::PadNote { .. } | GridDrag::Depth { .. } => self.history.end_gesture(),
+            PatchDrag::Module { .. } | PatchDrag::PadNote { .. } | PatchDrag::Depth { .. } => {
+                self.history.end_gesture()
+            }
             // patching between ports (on a source grid: into a note processor's input)
-            GridDrag::Wire { from, detach, .. }
-                if self
-                    .grid_layout
-                    .as_ref()
-                    .is_some_and(|l| l.kind != ZoneKind::Source || l.input_near(self.cursor).is_some()) =>
+            PatchDrag::Wire { from, detach, .. }
+                if self.grid_layout.as_ref().is_some_and(|l| {
+                    let doc = self.history.doc();
+                    let zone = doc.modules.get(&from.module).and_then(|m| doc.zones.get(&m.zone));
+                    zone.is_some_and(|z| z.kind != ZoneKind::Source) || l.input_near(self.cursor).is_some()
+                }) =>
             {
                 let target = self.grid_layout.as_ref().and_then(|l| l.input_near(self.cursor));
                 let doc = self.history.doc();
@@ -6092,7 +6120,7 @@ impl App {
                     self.edit(if target.is_some() { "patch" } else { "unplug" }, ops);
                 }
             }
-            GridDrag::Wire { from, detach, .. } => {
+            PatchDrag::Wire { from, detach, .. } => {
                 let target = self.grid_layout.as_ref().and_then(|l| l.inlet_near(self.cursor));
                 let doc = self.history.doc();
                 let mut ops = Vec::new();
@@ -6112,7 +6140,7 @@ impl App {
                     self.edit(if target.is_some() { "wire" } else { "unplug" }, ops);
                 }
             }
-            GridDrag::Pan { .. } => {}
+            PatchDrag::Pan { .. } => {}
         }
     }
 
@@ -6174,6 +6202,18 @@ impl App {
             }
             Key::Named(NamedKey::Escape) => {
                 self.leave_grid();
+                true
+            }
+            // 1 to 3 jump to the source, instrument and fx regions
+            Key::Character(c) if !(self.mods.control_key() || self.mods.super_key() || self.mods.alt_key()) => {
+                let kind = match c.as_str() {
+                    "1" => ZoneKind::Source,
+                    "2" => ZoneKind::Instrument,
+                    "3" => ZoneKind::Fx,
+                    _ => return false,
+                };
+                let track = self.grid_layout.as_ref().map(|l| l.track);
+                self.open_grid(track, kind);
                 true
             }
             _ => false,
@@ -6473,11 +6513,11 @@ impl App {
         let Some(gk) = cat.grid() else { return };
         let Some(t) = self.arrange.selected_track else { return };
         let doc = self.history.doc();
-        let Some((_, g)) = grid::grid_kinds(doc, t).into_iter().find(|(k, _)| *k == gk) else { return };
+        let Some((_, g)) = patch::grid_kinds(doc, t).into_iter().find(|(k, _)| *k == gk) else { return };
         let (id, ops) = if gk == ZoneKind::Fx {
             sat_modules::fx::insert(doc, g, kind)
         } else {
-            let pos = grid::free_pos(doc, g);
+            let pos = patch::free_pos(doc, g);
             let (id, op) = sat_modules::add_module(doc, g, kind, pos);
             (id, vec![op])
         };
@@ -7342,7 +7382,7 @@ fn main() {
         prev_view: MainView::Arrange,
         palette: None,
         palette_layout: None,
-        grid: GridView::default(),
+        grid: PatchView::default(),
         grid_layout: None,
         grid_reveal: false,
         session: SessionView::default(),

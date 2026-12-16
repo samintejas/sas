@@ -7,7 +7,8 @@
 //! `SAT_PALETTE=<query>` draws the command palette open with that query.
 //! `SAT_GRID_MENU=1` draws a grid view with its add-module menu open.
 //! `SAT_GRID_CLIPS=<n>` adds n clips to the selected clip's track (to fill the clip dock);
-//! `SAT_GRID_SCROLL=<px>` scrolls the clip dock.
+//! `SAT_GRID_SCROLL=<px>` scrolls the clip dock. `SAT_FOLD=<mask>` folds patch regions
+//! (1 source, 2 instrument, 4 fx).
 //! `SAT_FACES=instrument|fx|notes` fills the selected clip's instrument zone (fx zone for `fx`)
 //! with one of every module of that kind, to check their faces.
 //! `SAT_MOD=<words>` routes an lfo and the envelope onto the selected clip's patch filter cutoff
@@ -470,7 +471,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         h.apply("clips", ops).unwrap();
         demo.doc = h.doc().clone();
     }
-    let (mut mod_knob, mut mod_src, mut live_mods) = (None, None, sat_ui::grid::LiveMods::new());
+    let (mut mod_knob, mut mod_src, mut live_mods) = (None, None, sat_ui::patch::LiveMods::new());
     let mod_live = std::env::var_os("SAT_MOD").is_some();
     let mut mod_open = Vec::new();
     let mut mod_map = None;
@@ -484,7 +485,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let lfo = match find(h.doc(), "lfo") {
             Some(l) => l,
             None => {
-                let (id, op) = sat_modules::add_module(h.doc(), zone, "lfo", sat_ui::grid::free_pos(h.doc(), zone));
+                let (id, op) = sat_modules::add_module(h.doc(), zone, "lfo", sat_ui::patch::free_pos(h.doc(), zone));
                 h.apply("lfo", [op]).unwrap();
                 id
             }
@@ -555,9 +556,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (_, op) = sat_modules::add_module(h.doc(), zone, k, (x, y));
             h.apply("add", [op]).unwrap();
             let m = h.doc().modules_on(zone).find(|m| m.pos == (x, y)).unwrap().clone();
-            let ch = sat_ui::grid::card_h(h.doc(), &m) as f32;
+            let ch = sat_ui::patch::card_h(h.doc(), &m) as f32;
             col_h = col_h.max(ch);
-            x += sat_ui::grid::card_w(&m) as f32 + 16.0;
+            x += sat_ui::patch::card_w(&m) as f32 + 16.0;
             if x > 900.0 {
                 x = 0.0;
                 y += col_h + 16.0;
@@ -623,6 +624,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         dock.roll_h = h;
     }
     dock.panel_h = dock.target(shell::panel_kind(&demo.doc, panel, state.selected_clip, state.panel_source));
+    // the patch view opens with its zone's region at the left edge
+    let folded: u8 = std::env::var("SAT_FOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let jump = match view {
+        MainView::Grid(z) => demo
+            .doc
+            .zones
+            .get(&z)
+            .map_or(0.0, |g| sat_ui::patch::jump_x(&sat_ui::patch::spans(&demo.doc, g.track, folded), z)),
+        _ => 0.0,
+    };
     let frame = Frame {
         context: None,
         doc: &demo.doc,
@@ -663,7 +674,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         },
         view,
-        grid: &sat_ui::grid::GridView {
+        grid: &sat_ui::patch::PatchView {
             menu: std::env::var_os("SAT_GRID_MENU").is_some(),
             dock_scroll,
             knob: mod_knob,
@@ -671,7 +682,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             open_mods: mod_open,
             mapping: mod_map,
             focus: mod_focus,
-            scroll: if mod_live { vello::kurbo::Vec2::new(170.0, 0.0) } else { Default::default() },
+            scroll: vello::kurbo::Vec2::new(jump + if mod_live { 170.0 } else { 0.0 }, 0.0),
+            folded,
             ..Default::default()
         },
         learn: false,

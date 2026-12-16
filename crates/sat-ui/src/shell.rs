@@ -10,11 +10,11 @@ use vello::kurbo::{Point, Rect};
 use crate::area::{EditorType, Slot};
 use crate::arrange::{self, ArrangeLayout, ArrangeState, TransportView};
 use crate::dock::{self, Dock, DockButton, GAP, GRAB, Handle, Side, Zoom};
-use crate::grid::{self, GridLayout, GridView};
 use crate::icons::{self, Icon};
 use crate::mixer::{self, Levels, MixerLayout};
 use crate::paint::{Align, Fonts, Painter, TextStyle};
 use crate::panel::PanelView;
+use crate::patch::{self, PatchLayout, PatchView};
 use crate::piano_roll::{self, RollGeom, RollView};
 use crate::steps::{self, StepGeom, StepView};
 
@@ -251,7 +251,7 @@ pub struct Frame<'a> {
     /// Meter levels per track.
     pub levels: &'a Levels,
     /// Modulated knobs' live positions, for the patch view.
-    pub live_mods: &'a grid::LiveMods,
+    pub live_mods: &'a patch::LiveMods,
     /// Unsaved changes.
     pub edited: bool,
     /// Piano roll selection, tool and grid.
@@ -263,13 +263,13 @@ pub struct Frame<'a> {
     /// What the main area shows.
     pub view: MainView,
     /// Source grid pan, selection and menu.
-    pub grid: &'a GridView,
+    pub grid: &'a PatchView,
     /// Macro learn mode is on.
     pub learn: bool,
     /// The decoded sounds samplers play.
     pub sounds: &'a sat_disk::Pool,
     /// The plugins plugin modules host.
-    pub plugins: &'a crate::grid::PluginViews,
+    pub plugins: &'a crate::patch::PluginViews,
     /// What the session is playing.
     pub session: &'a crate::session::SessionView,
     /// The command palette, when open.
@@ -311,7 +311,7 @@ pub struct Drawn {
     /// The chord builder's editor, when the clip's source is one.
     pub chords: Option<crate::chords::ChordGeom>,
     /// The source grid, when shown.
-    pub grid: Option<GridLayout>,
+    pub grid: Option<PatchLayout>,
     /// The inspector's macros, when the right sidebar shows.
     pub macros: Option<crate::macros::MacroLayout>,
     /// The command palette, when open.
@@ -613,7 +613,7 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
         _ if !sl.main_shown() => {}
         MainView::Grid(g) => {
             p.clip(sl.arrange, |p| {
-                gl = grid::draw(
+                gl = patch::draw(
                     p,
                     th,
                     f.doc,
@@ -889,7 +889,7 @@ fn status_bar(p: &mut Painter<'_>, th: &Theme, f: &Frame<'_>, sl: &ShellLayout) 
 pub fn main_editor(doc: &Document, view: MainView) -> EditorType {
     match view {
         MainView::Arrange => EditorType::Arrange,
-        MainView::Grid(g) => doc.zones.get(&g).map_or(EditorType::SourceGrid, |g| grid::editor_type(g.kind)),
+        MainView::Grid(g) => doc.zones.get(&g).map_or(EditorType::SourceGrid, |g| patch::editor_type(g.kind)),
     }
 }
 

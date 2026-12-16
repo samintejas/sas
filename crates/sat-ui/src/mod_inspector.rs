@@ -10,9 +10,9 @@ use sat_doc::*;
 use sat_theme::Theme;
 use vello::kurbo::{Point, Rect};
 
-use crate::grid::{self, GridView};
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Painter, TextStyle};
+use crate::patch::{self, PatchView};
 
 /// Height of one modulation's block.
 pub const ROW_H: f64 = 72.0;
@@ -32,13 +32,13 @@ pub enum Focus {
 
 /// The section's focus: the knob last clicked in the patch on screen, else
 /// its selected module if that is a modulation source.
-pub fn focus(doc: &Document, view: &GridView, on_screen: Option<ZoneId>) -> Option<Focus> {
+pub fn focus(doc: &Document, view: &PatchView, on_screen: Option<ZoneId>) -> Option<Focus> {
     let zone = on_screen.filter(|z| doc.zones.get(z).is_some_and(|z| z.kind == ZoneKind::Instrument))?;
     let here = |m: &ModuleId| doc.modules.get(m).filter(|m| m.zone == zone);
     if let Some((m, k)) = view.focus.filter(|(m, _)| here(m).is_some()) {
         return Some(Focus::Knob(m, k));
     }
-    view.selected.and_then(|m| here(&m)).filter(|m| grid::can_map(doc, m)).map(|m| Focus::Source(m.id))
+    view.selected.and_then(|m| here(&m)).filter(|m| patch::can_map(doc, m)).map(|m| Focus::Source(m.id))
 }
 
 /// The routes listed for a focus.
@@ -200,10 +200,10 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, doc: &Document, s: &ModSection) {
         if i > 0 {
             p.hline(b.rect.x0 + 12.0, b.rect.x1 - 12.0, b.rect.y0 - 4.0, c.border_subtle);
         }
-        let col = grid::owner_color(th, r.from.module);
+        let col = patch::owner_color(th, r.from.module);
         let ny = b.name.center().y;
         let name = match s.focus {
-            Focus::Knob(..) => grid::source_name(doc, &r.from),
+            Focus::Knob(..) => patch::source_name(doc, &r.from),
             Focus::Source(_) => knob_name(doc, r.module, &r.param),
         };
         p.circle(Point::new(b.name.x0 + 4.0, ny), 3.0, col);
@@ -231,12 +231,12 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, doc: &Document, s: &ModSection) {
         let vy = v.center().y;
         p.rrect(v, 3.0, c.bg_control);
         let (text, strong) = match &r.via {
-            Some(o) => (format!("\u{d7} {}", grid::source_name(doc, o)), true),
+            Some(o) => (format!("\u{d7} {}", patch::source_name(doc, o)), true),
             None => ("scale by".to_string(), false),
         };
         let mut x = v.x0 + 7.0;
         if let Some(o) = &r.via {
-            p.circle(Point::new(x + 2.5, vy), 2.5, grid::owner_color(th, o.module));
+            p.circle(Point::new(x + 2.5, vy), 2.5, patch::owner_color(th, o.module));
             x += 9.0;
         }
         let st = TextStyle::mono(10.5, if strong { c.text_strong } else { c.text_secondary });
@@ -269,7 +269,7 @@ mod tests {
         h.apply("mod", ops).unwrap();
         let doc = h.doc();
         // the focus follows the clicked knob, else a selected source
-        let mut view = GridView { focus: Some((filter, "cutoff")), ..Default::default() };
+        let mut view = PatchView { focus: Some((filter, "cutoff")), ..Default::default() };
         assert_eq!(focus(doc, &view, Some(zone)), Some(Focus::Knob(filter, "cutoff")));
         assert_eq!(focus(doc, &view, None), None);
         view.focus = None;

@@ -536,9 +536,9 @@ mod steps {
     }
 }
 
-mod grid {
+mod patch {
     use sat_ui::fixture::fixture;
-    use sat_ui::grid::{GridHit, GridView, free_pos, layout, to_pos, to_screen};
+    use sat_ui::patch::{PatchHit, PatchView, free_pos, layout, to_pos, to_screen};
     use vello::kurbo::{Point, Rect, Vec2};
 
     fn area() -> Rect {
@@ -550,34 +550,52 @@ mod grid {
         let d = fixture();
         let track = d.doc.clips[&d.selected].track;
         let grid = d.doc.tracks[&track].source_zone.unwrap();
-        let l = layout(&d.doc, grid, area(), &GridView::default()).unwrap();
-        assert_eq!(l.cards.len(), 2, "piano roll and an unwired euclid");
+        let l = layout(&d.doc, grid, area(), &PatchView::default()).unwrap();
+        let cards: Vec<_> = l.cards.iter().filter(|c| c.kind == sat_doc::ZoneKind::Source).collect();
+        assert_eq!(cards.len(), 2, "piano roll and an unwired euclid");
         assert_eq!(l.rows.len(), 3);
-        assert_eq!(l.wires.len(), 3, "the piano roll feeds every bass clip");
-        let pr = &l.cards[0];
+        let pr = cards[0];
+        let wires: Vec<_> = l.wires.iter().filter(|w| w.from == pr.outs[0].1).collect();
+        assert_eq!(wires.len(), 3, "the piano roll feeds every bass clip");
         let out = pr.outs[0].1;
-        assert!(l.wires.iter().all(|w| w.from == out));
-        for (w, r) in l.wires.iter().zip(&l.rows) {
+        for (w, r) in wires.iter().zip(&l.rows) {
             assert!(l.rows.iter().any(|row| row.inlet == w.to), "{r:?}");
         }
-        assert_eq!(l.hit(out), GridHit::Out(pr.module, "notes"));
-        assert_eq!(l.hit(Point::new(out.x + 4.0, out.y + 3.0)), GridHit::Out(pr.module, "notes"));
-        assert_eq!(l.hit(pr.header.center()), GridHit::Header(pr.module));
-        let eu = &l.cards[1];
-        assert_eq!(l.hit(eu.params[1].1.center()), GridHit::Param(eu.module, "hits"));
-        assert_eq!(l.hit(eu.preview.unwrap().center()), GridHit::Module(eu.module));
+        assert_eq!(l.hit(out), PatchHit::Out(pr.module, "notes"));
+        assert_eq!(l.hit(Point::new(out.x + 4.0, out.y + 3.0)), PatchHit::Out(pr.module, "notes"));
+        assert_eq!(l.hit(pr.header.center()), PatchHit::Header(pr.module));
+        let eu = cards[1];
+        assert_eq!(l.hit(eu.params[1].1.center()), PatchHit::Param(eu.module, "hits"));
+        assert_eq!(l.hit(eu.preview.unwrap().center()), PatchHit::Module(eu.module));
         let row = l.rows[1];
-        assert_eq!(l.hit(row.inlet), GridHit::Inlet(row.clip));
-        assert_eq!(l.hit(row.rect.center()), GridHit::Row(row.clip));
+        assert_eq!(l.hit(row.inlet), PatchHit::Inlet(row.clip));
+        assert_eq!(l.hit(row.rect.center()), PatchHit::Row(row.clip));
         assert_eq!(l.inlet_near(Point::new(row.inlet.x - 12.0, row.inlet.y + 2.0)), Some(row.clip));
         assert_eq!(l.inlet_near(l.canvas.center()), None);
-        assert_eq!(l.hit(l.back.center()), GridHit::Back);
-        assert_eq!(l.hit(l.add_module.center()), GridHit::AddModule);
-        assert_eq!(l.hit(l.add_clip.center()), GridHit::AddClip);
-        assert_eq!(l.hit(Point::new(l.canvas.x1 - 40.0, l.canvas.y1 - 60.0)), GridHit::Canvas);
+        assert_eq!(l.hit(l.back.center()), PatchHit::Back);
+        assert_eq!(l.hit(l.add_module.center()), PatchHit::AddModule);
+        assert_eq!(l.hit(l.add_clip.center()), PatchHit::AddClip);
+        assert_eq!(l.hit(Point::new(l.canvas.x0 + 40.0, l.canvas.y1 - 60.0)), PatchHit::Canvas);
+        // the three zones are regions left to right, labels in the strip
+        let kinds: Vec<_> = l.regions.iter().map(|g| g.kind).collect();
+        use sat_doc::ZoneKind::*;
+        assert_eq!(kinds, vec![Source, Instrument, Fx]);
+        assert!(l.regions.windows(2).all(|w| w[0].rect.x1 == w[1].rect.x0));
+        assert!(l.dock.x1 <= l.regions[0].rect.x1, "the clip dock ends the source region");
+        assert_eq!(l.hit(l.regions[1].label.center()), PatchHit::Region(Instrument));
+        assert_eq!(l.hit(l.regions[1].fold.center()), PatchHit::Fold(Instrument));
+        let ins = l.cards.iter().find(|c| c.kind == Instrument).unwrap();
+        assert!(ins.rect.x0 > l.regions[1].rect.x0, "instrument cards sit in their region");
+        assert_eq!(l.zone_at(Point::new(ins.rect.x0, l.canvas.y1 - 4.0)).map(|z| z.0), Some(Instrument));
+        // a folded region is a strip; its cards and cables go
+        let fold = sat_ui::patch::zone_bit(Instrument);
+        let f = layout(&d.doc, grid, area(), &PatchView { folded: fold, ..Default::default() }).unwrap();
+        assert!(f.regions[1].folded && f.regions[1].rect.width() == sat_ui::patch::FOLDED_W);
+        assert!(f.cards.iter().all(|c| c.kind != Instrument));
+        assert_eq!(f.hit(Point::new(f.regions[1].rect.center().x, f.canvas.center().y)), PatchHit::Fold(Instrument));
         // the menu lists the source modules
-        let open = layout(&d.doc, grid, area(), &GridView { menu: true, ..Default::default() }).unwrap();
-        assert_eq!(open.hit(open.menu[1].1.center()), GridHit::MenuItem(sat_modules::EUCLID));
+        let open = layout(&d.doc, grid, area(), &PatchView { menu: true, ..Default::default() }).unwrap();
+        assert_eq!(open.hit(open.menu[1].1.center()), PatchHit::MenuItem(sat_modules::EUCLID));
     }
 
     #[test]
@@ -585,17 +603,17 @@ mod grid {
         let d = fixture();
         let track = d.doc.clips[&d.selected].track;
         let grid = d.doc.tracks[&track].source_zone.unwrap();
-        let v = GridView { scroll: Vec2::new(30.0, 10.0), ..Default::default() };
-        let a = layout(&d.doc, grid, area(), &GridView::default()).unwrap();
+        let v = PatchView { scroll: Vec2::new(30.0, 10.0), ..Default::default() };
+        let a = layout(&d.doc, grid, area(), &PatchView::default()).unwrap();
         let b = layout(&d.doc, grid, area(), &v).unwrap();
         assert_eq!(a.cards[0].rect.origin() - b.cards[0].rect.origin(), Vec2::new(30.0, 10.0));
         let pt = to_screen(b.canvas, v.scroll, (120.0, 64.0));
         assert_eq!(to_pos(b.canvas, v.scroll, pt), (120.0, 64.0));
         let (x, y) = free_pos(&d.doc, grid);
-        let low = d.doc.modules_on(grid).map(|m| m.pos.1 + sat_ui::grid::card_h(&d.doc, m) as f32).fold(0.0, f32::max);
+        let low = d.doc.modules_on(grid).map(|m| m.pos.1 + sat_ui::patch::card_h(&d.doc, m) as f32).fold(0.0, f32::max);
         assert!(x == 0.0 && y > low, "below the lowest card");
         // an unknown grid has no grid view
-        assert!(layout(&d.doc, sat_doc::ZoneId::new(), area(), &GridView::default()).is_none());
+        assert!(layout(&d.doc, sat_doc::ZoneId::new(), area(), &PatchView::default()).is_none());
     }
 
     #[test]
@@ -603,7 +621,7 @@ mod grid {
         use sat_modules::fx;
         let mut d = fixture();
         let grid = d.doc.tracks[&d.doc.master].fx_zones[0];
-        let l = layout(&d.doc, grid, area(), &GridView::default()).unwrap();
+        let l = layout(&d.doc, grid, area(), &PatchView::default()).unwrap();
         assert_eq!(l.kind, sat_doc::ZoneKind::Fx);
         assert_eq!(l.cards.len(), 4, "in, comp, limiter, out");
         assert_eq!(l.wires.len(), 3);
@@ -612,11 +630,11 @@ mod grid {
         let comp = card(fx::COMP);
         let power = comp.power.unwrap();
         assert!(comp.header.contains(power.center()));
-        assert_eq!(l.hit(power.center()), GridHit::Bypass(comp.module));
-        assert_eq!(l.hit(comp.header.center()), GridHit::Header(comp.module));
+        assert_eq!(l.hit(power.center()), PatchHit::Bypass(comp.module));
+        assert_eq!(l.hit(comp.header.center()), PatchHit::Header(comp.module));
         assert_eq!(comp.ins.iter().map(|(k, _)| *k).collect::<Vec<_>>(), vec!["in", "side"]);
         // the menu lists fx modules
-        let open = layout(&d.doc, grid, area(), &GridView { menu: true, ..Default::default() }).unwrap();
+        let open = layout(&d.doc, grid, area(), &PatchView { menu: true, ..Default::default() }).unwrap();
         assert_eq!(open.menu.len(), fx::MODULES.len());
         // a bypassed module reads as bypassed
         let target = sat_doc::ParamTarget::Module { module: comp.module, param: fx::BYPASS.into() };
@@ -630,16 +648,25 @@ mod grid {
         let d = fixture();
         let track = d.doc.clips[&d.selected].track;
         let grid = d.doc.tracks[&track].instrument_zone.unwrap();
-        let l = layout(&d.doc, grid, area(), &GridView::default()).unwrap();
+        // the view jumps to the instrument region
+        let span = sat_ui::patch::spans(&d.doc, track, 0).into_iter().find(|s| s.zone == grid).unwrap();
+        let view = PatchView { scroll: Vec2::new(span.x, 0.0), ..Default::default() };
+        let l = layout(&d.doc, grid, area(), &view).unwrap();
         assert_eq!(l.kind, sat_doc::ZoneKind::Instrument);
-        assert!(l.rows.is_empty() && l.dock.is_zero_area(), "no clip dock");
+        assert!(l.dock.x1 <= l.canvas.x0, "the clip dock is off to the left");
         assert_eq!(l.canvas.x1, area().x1, "the canvas takes the full width");
+        let all = l.cards.clone();
+        let mut l = l;
+        l.cards.retain(|c| c.kind == sat_doc::ZoneKind::Instrument);
         assert_eq!(l.cards.len(), 6, "the default voice patch");
-        assert_eq!(l.wires.len(), 7);
+        let wires: Vec<_> = l.wires.iter().filter(|w| d.doc.cables[&w.cable].zone == grid).collect();
+        assert_eq!(wires.len(), 7);
         // every cable ends on an input dot and starts on an output dot
         for w in &l.wires {
-            assert!(l.cards.iter().any(|c| c.outs.iter().any(|(_, p)| *p == w.from)));
-            assert!(l.cards.iter().any(|c| c.ins.iter().any(|(_, p)| *p == w.to)));
+            assert!(all.iter().any(|c| c.outs.iter().any(|(_, p)| *p == w.from)));
+            assert!(
+                all.iter().any(|c| c.ins.iter().any(|(_, p)| *p == w.to) || l.rows.iter().any(|r| r.inlet == w.to))
+            );
         }
         let kind = |k: &str| l.cards.iter().find(|c| d.doc.modules[&c.module].kind == k).unwrap();
         let filter = kind(ins::FILTER);
@@ -654,21 +681,22 @@ mod grid {
         let (key, at) = filter.ins[1];
         assert_eq!(key, "cutoff");
         assert_eq!(at.x, filter.rect.x0, "inputs on the left");
-        assert_eq!(l.hit(at), GridHit::In(filter.module, "cutoff"));
+        assert_eq!(l.hit(at), PatchHit::In(filter.module, "cutoff"));
         assert_eq!(l.input_near(Point::new(at.x - 10.0, at.y + 4.0)), Some((filter.module, "cutoff")));
         assert_eq!(l.input_near(l.canvas.center() + Vec2::new(0.0, 200.0)), None);
-        assert_eq!(l.hit(ctl("cutoff").center()), GridHit::Param(filter.module, "cutoff"));
-        assert_eq!(l.hit(ctl("mode").rect.center()), GridHit::Choice(filter.module, "mode"));
+        assert_eq!(l.hit(ctl("cutoff").center()), PatchHit::Param(filter.module, "cutoff"));
+        assert_eq!(l.hit(ctl("mode").rect.center()), PatchHit::Choice(filter.module, "mode"));
         let graph = filter.face.iter().find(|c| matches!(c.ctl, Ctl::Graph(_))).unwrap();
-        assert_eq!(l.hit(graph.rect.center()), GridHit::Graph(filter.module));
-        assert_eq!(l.hit(filter.outs[0].1), GridHit::Out(filter.module, "out"));
+        assert_eq!(l.hit(graph.rect.center()), PatchHit::Graph(filter.module));
+        assert_eq!(l.hit(filter.outs[0].1), PatchHit::Out(filter.module, "out"));
         // the menu lists instrument modules
-        let open = layout(&d.doc, grid, area(), &GridView { menu: true, ..Default::default() }).unwrap();
+        let open = layout(&d.doc, grid, area(), &PatchView { menu: true, ..view.clone() }).unwrap();
         assert_eq!(open.menu.len(), ins::MODULES.len());
-        assert_eq!(open.hit(open.menu[1].1.center()), GridHit::MenuItem(ins::VCO));
+        assert_eq!(open.hit(open.menu[1].1.center()), PatchHit::MenuItem(ins::VCO));
         // a new module goes right of the patch, along the top
         let (x, y) = free_pos(&d.doc, grid);
-        assert!(y == 0.0 && l.cards.iter().all(|c| to_screen(l.canvas, Vec2::ZERO, (x, y)).x > c.rect.x1));
+        let at = l.canvas.with_origin((l.canvas.x0 + span.x, l.canvas.y0));
+        assert!(y == 0.0 && l.cards.iter().all(|c| to_screen(at, view.scroll, (x, y)).x > c.rect.x1));
         // cards in the default patch do not overlap
         for (i, a) in l.cards.iter().enumerate() {
             for b in &l.cards[i + 1..] {
