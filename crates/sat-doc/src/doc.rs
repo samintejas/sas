@@ -201,6 +201,20 @@ impl Document {
             }
     }
 
+    /// Whether a modulation route may run from zone `from` to zone `to`:
+    /// [`Document::forward`], or from a track's instrument zone back to its
+    /// source zone (moving a note generator's knob live, read as each note
+    /// starts).
+    pub fn route_reaches(&self, from: ZoneId, to: ZoneId) -> bool {
+        self.forward(from, to)
+            || match (self.zones.get(&from), self.zones.get(&to)) {
+                (Some(a), Some(b)) => {
+                    a.track == b.track && a.kind == ZoneKind::Instrument && b.kind == ZoneKind::Source
+                }
+                _ => false,
+            }
+    }
+
     /// The modulation routes on a zone.
     pub fn routes_on(&self, zone: ZoneId) -> impl Iterator<Item = &ModRoute> {
         self.mod_routes.values().filter(move |r| r.zone == zone)

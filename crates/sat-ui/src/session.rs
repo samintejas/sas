@@ -13,7 +13,7 @@ use vello::kurbo::Rect;
 
 use crate::arrange::TransportView;
 use crate::icons::{self, Icon};
-use crate::paint::{Painter, TextStyle};
+use crate::paint::{Align, Painter, TextStyle};
 
 /// Width of a cell's launch triangle area.
 pub const PLAY_W: f64 = 22.0;
@@ -283,6 +283,8 @@ pub struct Slot<'d> {
     pub armed: bool,
     /// This slot is recording.
     pub recording: bool,
+    /// Its clip plays live (a cable moves a generator's knob).
+    pub live: bool,
 }
 
 /// Draws a session slot in `cell`: a clip with its launch triangle, play
@@ -331,12 +333,15 @@ pub fn draw_slot(
             }
             // a clip carrying automation shows a small envelope at its right
             let env_w = if clip.envelopes.is_empty() || clip.is_auto() { 0.0 } else { 16.0 };
+            let live_w =
+                if slot.live { live_badge(p, th, cell.x1 - 4.0 - env_w, cell.center().y, playing) } else { 0.0 };
+            let tag_w = env_w + live_w;
             p.text_fit(
                 cell.x0 + play_w + 6.0,
                 cell.center().y,
                 &clip.name,
                 &TextStyle::mono(11.0, ink),
-                cell.width() - play_w - 10.0 - env_w,
+                cell.width() - play_w - 10.0 - tag_w,
             );
             if env_w > 0.0 {
                 let r = Rect::new(cell.x1 - 17.0, cell.center().y - 6.0, cell.x1 - 5.0, cell.center().y + 6.0);
@@ -405,6 +410,17 @@ pub fn draw_slot(
             p.rect(sq, col);
         }
     }
+}
+
+/// Draws the small "live" tag of a clip that plays live, its right edge at
+/// `x1`, and returns the width it takes (with a gap).
+pub fn live_badge(p: &mut Painter<'_>, th: &Theme, x1: f64, cy: f64, on_color: bool) -> f64 {
+    let st = TextStyle::mono(9.0, if on_color { Rgba::hex(0x0b0b0b) } else { th.c.accent_primary });
+    let w = p.fonts.measure("live", &st) as f64 + 8.0;
+    let r = Rect::new(x1 - w, cy - 6.5, x1, cy + 6.5);
+    p.rrect_stroke(r.inset(-0.5), 3.0, 1.0, st.color.alpha(0.8));
+    p.text(r.center().x, cy, "live", &st, Align::Center);
+    w + 4.0
 }
 
 #[cfg(test)]

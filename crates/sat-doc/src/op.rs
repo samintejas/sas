@@ -790,12 +790,12 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     }
                     let from = d.modules.get(&r.from.module).ok_or_else(|| nf("module", r.from.module))?;
                     let to = d.modules.get(&r.module).ok_or_else(|| nf("module", r.module))?;
-                    if to.zone != r.zone || !d.forward(from.zone, r.zone) {
+                    if to.zone != r.zone || !d.route_reaches(from.zone, r.zone) {
                         return Err(OpError::NotAllowed("a route runs within a zone or forward to the track's fx"));
                     }
                     if let Some(v) = &r.via {
                         let via = d.modules.get(&v.module).ok_or_else(|| nf("module", v.module))?;
-                        if !d.forward(via.zone, r.zone) {
+                        if !d.route_reaches(via.zone, r.zone) {
                             return Err(OpError::NotAllowed("a route runs within a zone or forward to the track's fx"));
                         }
                     }
