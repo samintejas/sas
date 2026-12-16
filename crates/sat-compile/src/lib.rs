@@ -1660,7 +1660,7 @@ mod tests {
     #[test]
     fn every_module_fits_its_engine() {
         for (k, _) in ins::MODULES {
-            if k == ins::DRUM_RACK || k == ins::SAMPLER || k == ins::BASS_808 || k == ins::KEY_SPLIT {
+            if k == ins::DRUM_RACK || k == ins::SAMPLER || k == ins::BASS_808 || k == ins::NOTE_SPLIT {
                 continue;
             }
             assert!(vkind(k).is_some(), "{k} has no voice module");

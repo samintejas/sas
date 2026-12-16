@@ -43,7 +43,7 @@ pub fn module_cat(kind: &str) -> Option<&'static str> {
     use sat_modules::{fx, instrument as i, notefx};
     Some(match kind {
         i::NOTE_IN | i::VOICE_OUT | fx::FX_IN | fx::FX_OUT => return None,
-        i::KEY_SPLIT | i::CV_TO_NOTES => "note fx",
+        i::NOTE_SPLIT | i::CV_TO_NOTES => "note fx",
         _ if notefx::is_processor(kind) => "note fx",
         _ if sat_modules::SOURCES.iter().any(|(k, _)| *k == kind) => "notes",
         i::DRUM_RACK | i::BASS_808 | i::SAMPLER | fx::PLUGIN => "instruments",

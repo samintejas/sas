@@ -20,7 +20,7 @@
 //! cutoff and whose cv drives the lfo's rate
 //! `SAT_CVNOTES=1` adds an lfo and a random into a CV to Notes that plays the selected clip's drum rack (or other
 //! note-taking instrument).
-//! `SAT_LAYERS=1` gives the selected clip's sampler two more samplers of the same sound, and a key split
+//! `SAT_LAYERS=1` gives the selected clip's sampler two more samplers of the same sound, and a note split
 //! sending each its own range of the track's source.
 //! `SAT_PRESET=name|menu` picks the selected clip's track's instrument modules for a preset and shows the name box
 //! (`name`), or lists three saved presets in the browser (`menu`, with `SAT_DOCK=browser`).
@@ -649,8 +649,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let set = |m, k: &str, v| Op::SetValue { target: ParamTarget::Module { module: m, param: k.into() }, value: v };
         h.apply("tunes", [set(all[1], "tune", -12.0), set(all[2], "tune", 7.0)]).unwrap();
-        // one key split sends a range to each sampler
-        let (split, op) = sat_modules::add_module(h.doc(), zone, ins::KEY_SPLIT, (x0, y0));
+        // one note split sends a range to each sampler
+        let (split, op) = sat_modules::add_module(h.doc(), zone, ins::NOTE_SPLIT, (x0, y0));
         h.apply("split", [op]).unwrap();
         let moves: Vec<Op> = all
             .iter()
