@@ -266,8 +266,11 @@ fn note_expr(e: &sat_doc::Expr) -> sat_engine::NoteExpr {
 /// Expands one placement of a clip into timeline notes, looping the clip if
 /// it loops, honouring offset, length and note chance.
 pub fn placement_notes(doc: &Document, p: &Placement) -> Vec<TimelineNote> {
-    let Some(feed) = doc.clips.get(&p.clip).and_then(|c| doc.inlet_cable(c.id)) else { return Vec::new() };
-    placement_notes_of(doc, p, feed.from.module)
+    let mut out: Vec<TimelineNote> =
+        sat_modules::clip_sources(doc, p.clip).into_iter().flat_map(|m| placement_notes_of(doc, p, m)).collect();
+    // several sources merge in time order (a stable sort keeps one source's order)
+    out.sort_by_key(|n| n.start);
+    out
 }
 
 /// [`placement_notes`] for the notes `module` makes for the clip (which
@@ -578,6 +581,8 @@ fn graph<'d>(
     let edges: Vec<(usize, &str, usize, &str)> = doc
         .cables_on(grid)
         .filter_map(|k| match &k.to {
+            // notes reach the instrument as events, not on a cable
+            Endpoint::Port(p) if p.port == "notes" => None,
             Endpoint::Port(p) => Some((idx(k.from.module)?, k.from.port.as_str(), idx(p.module)?, p.port.as_str())),
             Endpoint::Inlet(_) => None,
         })
@@ -690,6 +695,7 @@ impl Link {
         let src = |p: &PortRef| doc.modules.get(&p.module).is_some_and(|m| m.zone == sg);
         let mut lanes: Vec<ModuleId> = doc
             .cables_on(ig)
+            .filter(|k| !matches!(&k.to, Endpoint::Port(p) if p.port == "notes"))
             .map(|k| &k.from)
             .chain(doc.routes_on(ig).flat_map(|r| std::iter::once(&r.from).chain(r.via.as_ref())))
             .filter(|p| src(p))

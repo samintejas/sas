@@ -1720,8 +1720,8 @@ fn draw_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState,
         }
         // note thumbnail
         let body = Rect::new(r.x0 + 2.0, r.y0 + header_h + 3.0, r.x1 - 2.0, r.y1 - 3.0);
-        let feed = doc.inlet_cable(clip.id).map(|k| k.from.module);
-        let mut notes = feed.map(|m| sat_modules::effective_notes(doc, m, clip.id)).unwrap_or_default();
+        let feed = sat_modules::clip_sources(doc, clip.id).first().copied();
+        let mut notes = sat_modules::clip_notes(doc, clip.id);
         let reseeds = feed.is_some_and(|m| sat_modules::reseeds(doc, m));
         if !notes.is_empty() {
             let (mut lo, mut hi) = notes.iter().fold((127u8, 0u8), |(a, b), n| (a.min(n.pitch), b.max(n.pitch)));

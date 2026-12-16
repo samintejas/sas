@@ -6,7 +6,7 @@ use sat_doc::*;
 
 fn turing(doc: &Document) -> (ModuleId, ClipId, Placement) {
     let m = doc.modules.values().find(|m| m.kind == sat_modules::TURING).expect("a turing").id;
-    let c = doc.clips.values().find(|c| doc.inlet_cable(c.id).is_some_and(|w| w.from.module == m)).unwrap().id;
+    let c = doc.clips.values().find(|c| sat_modules::clip_sources(doc, c.id).contains(&m)).unwrap().id;
     let p = *doc.placements.values().find(|p| p.clip == c).unwrap();
     (m, c, p)
 }

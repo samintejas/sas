@@ -620,34 +620,31 @@ mod patch {
     }
 
     #[test]
-    fn cards_ports_inlets_and_wires_line_up() {
+    fn cards_ports_and_wires_line_up() {
         let d = fixture();
         let track = d.doc.clips[&d.selected].track;
         let grid = d.doc.tracks[&track].source_zone.unwrap();
         let l = layout(&d.doc, grid, area(), &PatchView::default()).unwrap();
         let cards: Vec<_> = l.cards.iter().filter(|c| c.kind == sat_doc::ZoneKind::Source).collect();
         assert_eq!(cards.len(), 2, "piano roll and an unwired euclid");
-        assert_eq!(l.rows.len(), 3);
         let pr = cards[0];
+        // clips have no cables: the piano roll feeds the instrument's note in,
+        // and switches on and off per clip
+        let note_in =
+            l.cards.iter().find(|c| d.doc.modules[&c.module].kind == sat_modules::instrument::NOTE_IN).unwrap();
         let wires: Vec<_> = l.wires.iter().filter(|w| w.from == pr.outs[0].1).collect();
-        assert_eq!(wires.len(), 3, "the piano roll feeds every bass clip");
+        assert_eq!(wires.len(), 1);
+        assert_eq!(wires[0].to, note_in.ins.iter().find(|(k, _)| *k == "notes").unwrap().1);
+        let plays = pr.plays.expect("a feeding source has an on/off switch");
+        assert_eq!(l.hit(plays.center()), PatchHit::Plays(pr.module));
         let out = pr.outs[0].1;
-        // wired clips are tags in the canvas's corner; their cables end on the tag
-        for w in &wires {
-            let at = l.to_view(w.to);
-            assert!(l.rows.iter().any(|row| (row.inlet - at).hypot() < 0.5 && l.canvas.contains_rect(row.rect)));
-        }
         assert_eq!(l.hit(out), PatchHit::Out(pr.module, "notes"));
         assert_eq!(l.hit(Point::new(out.x + 4.0, out.y + 3.0)), PatchHit::Out(pr.module, "notes"));
         assert_eq!(l.hit(pr.header.center()), PatchHit::Header(pr.module));
         let eu = cards[1];
         assert_eq!(l.hit(eu.params[1].1.center()), PatchHit::Param(eu.module, "hits"));
         assert_eq!(l.hit(eu.preview.unwrap().center()), PatchHit::Module(eu.module));
-        let row = l.rows[1];
-        assert_eq!(l.hit(row.inlet), PatchHit::Inlet(row.clip));
-        assert_eq!(l.hit(row.rect.center()), PatchHit::Row(row.clip));
-        assert_eq!(l.inlet_near(Point::new(row.inlet.x - 12.0, row.inlet.y + 2.0)), Some(row.clip));
-        assert_eq!(l.inlet_near(l.canvas.center()), None);
+        assert!(cards[1].plays.is_none(), "the unwired euclid feeds nothing");
         assert_eq!(l.hit(l.back.center()), PatchHit::Back);
         assert_eq!(l.hit(l.add_module.center()), PatchHit::AddModule);
         assert_eq!(l.hit(Point::new(l.canvas.x1 - 400.0, l.canvas.y1 - 60.0)), PatchHit::Canvas);
@@ -660,35 +657,6 @@ mod patch {
             l.zone_at(Point::new(ins.rect.x0, l.canvas.y1 - 4.0)).map(|z| z.0),
             Some(sat_doc::ZoneKind::Instrument)
         );
-        // the tags stay put while the canvas pans and zooms
-        let moved = layout(
-            &d.doc,
-            grid,
-            area(),
-            &PatchView { scroll: Vec2::new(200.0, 50.0), zoom: 0.7, ..Default::default() },
-        )
-        .unwrap();
-        assert_eq!(moved.rows[0].rect, l.rows[0].rect);
-        assert_eq!(moved.hit(moved.rows[0].inlet), PatchHit::Inlet(moved.rows[0].clip));
-        // beside the clip bank, the track's cards are the inlets: cables end at
-        // the canvas's left edge, level with their card
-        let bank_rect = Rect::new(area().x0 - 264.0, area().y0, area().x0 - 4.0, area().y1);
-        let bank = sat_ui::bank::BankLayout::new(&d.doc, &sat_ui::bank::BankView::default(), bank_rect);
-        let mut linked = l.clone();
-        linked.link_bank(&bank);
-        assert!(linked.linked);
-        let cards: Vec<_> = bank.rows.iter().find(|r| r.track == track).unwrap().cards.clone();
-        assert_eq!(linked.rows.len(), cards.len());
-        for w in linked.wires.iter().filter(|w| w.clip.is_some()) {
-            let at = linked.to_view(w.to);
-            let row = linked.rows.iter().find(|r| Some(r.clip) == w.clip).unwrap();
-            assert_eq!(at.x, linked.canvas.x0);
-            assert!((at.y - row.inlet.y).abs() < 0.5);
-            assert!(bank_rect.contains(row.inlet));
-        }
-        let card = cards[0];
-        assert_eq!(linked.hit(Point::new(card.rect.x1, card.rect.center().y)), PatchHit::Inlet(card.clip));
-        assert_eq!(linked.inlet_near(card.rect.center()), Some(card.clip));
         // one menu lists every zone's modules, sources first
         let open = layout(&d.doc, grid, area(), &PatchView { menu: true, ..Default::default() }).unwrap();
         assert_eq!(open.hit(open.menu[1].1.center()), PatchHit::MenuItem(sat_modules::EUCLID));
@@ -757,15 +725,11 @@ mod patch {
         l.cards.retain(|c| c.kind == sat_doc::ZoneKind::Instrument);
         assert_eq!(l.cards.len(), 6, "the default voice patch");
         let wires: Vec<_> = l.wires.iter().filter(|w| d.doc.cables[&w.cable].zone == grid).collect();
-        assert_eq!(wires.len(), 7);
+        assert_eq!(wires.len(), 8, "the voice patch's 7 and the piano roll's notes into note in");
         // every cable ends on an input dot and starts on an output dot
         for w in &l.wires {
             assert!(all.iter().any(|c| c.outs.iter().any(|(_, p)| *p == w.from)));
-            let at = l.to_view(w.to);
-            assert!(
-                all.iter().any(|c| c.ins.iter().any(|(_, p)| *p == w.to))
-                    || l.rows.iter().any(|r| (r.inlet - at).hypot() < 0.5)
-            );
+            assert!(all.iter().any(|c| c.ins.iter().any(|(_, p)| *p == w.to)));
         }
         let kind = |k: &str| l.cards.iter().find(|c| d.doc.modules[&c.module].kind == k).unwrap();
         let filter = kind(ins::FILTER);

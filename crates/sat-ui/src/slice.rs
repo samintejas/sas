@@ -108,7 +108,7 @@ pub fn slice_to_track(
         looped: c.looped,
         seed: c.seed,
     });
-    ops.push(Op::Connect { id: CableId::new(), from: PortRef::new(roll, "notes"), to: Endpoint::Inlet(id) });
+    ops.extend(sat_modules::play_ops(doc, track, roll, id));
     ops.push(Op::WritePattern { module: roll, clip: id, notes });
     for p in doc.placements.values().filter(|p| p.clip == clip) {
         ops.push(Op::AddPlacement {

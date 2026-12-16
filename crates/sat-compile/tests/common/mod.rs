@@ -76,11 +76,7 @@ fn instrument(
             pos: (0.0, 0.0),
         },
         Op::AddClip { id: clip, track, name: "clip".into(), color: Color(1), length: clip_len, looped: true, seed: 9 },
-        Op::Connect {
-            id: CableId::from_u128(id(0x10000 + n * 100 + 4)),
-            from: PortRef::new(seq, "notes"),
-            to: Endpoint::Inlet(clip),
-        },
+        Op::SetClipSource { clip, module: seq, on: true },
         Op::WritePattern { module: seq, clip, notes: Vector::from(notes) },
         Op::AddPlacement {
             id: PlacementId::from_u128(id(0x10000 + n * 100 + 5)),
@@ -220,7 +216,7 @@ pub fn sixty_four() -> Document {
                     looped: true,
                     seed: i as u64,
                 },
-                Op::Connect { id: CableId::new(), from: PortRef::new(seq, "notes"), to: Endpoint::Inlet(clip) },
+                Op::SetClipSource { clip, module: seq, on: true },
                 Op::WritePattern { module: seq, clip, notes },
                 Op::AddPlacement {
                     id: PlacementId::new(),

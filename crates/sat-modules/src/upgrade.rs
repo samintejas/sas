@@ -9,6 +9,9 @@
 //!
 //! A single-lane euclid's old note edits that sit on its steps become step
 //! edits too.
+//!
+//! Clips no longer have inlets: a cable into a clip becomes its source
+//! cabled into the track's instrument and on in that clip.
 
 use im::Vector;
 use sat_doc::sat_time::Ticks;
@@ -41,7 +44,26 @@ pub fn upgrade(doc: &mut Document) -> usize {
     for id in ids {
         n += usize::from(euclid_edits(doc, id));
     }
-    n
+    n + clip_inlets(doc)
+}
+
+/// Turns each cable into a clip into the clip playing that source.
+fn clip_inlets(doc: &mut Document) -> usize {
+    let cables: Vec<sat_doc::Cable> =
+        doc.cables.values().filter(|k| matches!(k.to, sat_doc::Endpoint::Inlet(_))).cloned().collect();
+    for k in &cables {
+        let sat_doc::Endpoint::Inlet(clip) = k.to else { continue };
+        doc.cables.remove(&k.id);
+        let Some(track) = doc.clips.get(&clip).map(|c| c.track) else { continue };
+        let module = k.from.module;
+        if doc.modules.get(&module).is_some_and(|m| crate::gives_notes(&m.kind)) {
+            for op in crate::feed_ops(doc, track, module) {
+                let _ = sat_doc::apply(doc, op);
+            }
+        }
+        let _ = sat_doc::apply(doc, sat_doc::Op::SetClipSource { clip, module, on: true });
+    }
+    cables.len()
 }
 
 fn drum_seq(doc: &mut Document, id: ModuleId) {
@@ -194,7 +216,8 @@ mod tests {
         ];
         apply(&mut d, Op::WritePattern { module: m, clip: c, notes: Vector::from(notes) }).unwrap();
         let before = effective_notes(&d, m, c);
-        assert_eq!(upgrade(&mut d), 1);
+        assert_eq!(upgrade(&mut d), 2, "the drum seq, and its clip cable");
+        assert_eq!(crate::clip_sources(&d, c), vec![m]);
         let em = &d.modules[&m];
         assert_eq!(em.kind, EUCLID);
         assert_eq!(euclid::lane_count(em), 9, "8 general midi rows and the extra pitch");

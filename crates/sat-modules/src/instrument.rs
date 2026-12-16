@@ -104,8 +104,16 @@ pub const MODULES: [(&str, &str); 24] = [
 /// Ports of an instrument module kind.
 pub fn ports(kind: &str) -> &'static [PortSpec] {
     use PortKind::*;
-    const NOTE_IN_PORTS: [PortSpec; 5] =
-        [output("pitch", Mod), output("gate", Mod), output("vel", Mod), output("pan", Mod), output("gain", Mod)];
+    const NOTE_IN_PORTS: [PortSpec; 6] = [
+        output("pitch", Mod),
+        output("gate", Mod),
+        output("vel", Mod),
+        output("pan", Mod),
+        output("gain", Mod),
+        input("notes", Notes),
+    ];
+    // instruments that play the track's notes themselves
+    const NOTES_ONLY: [PortSpec; 1] = [input("notes", Notes)];
     const VCO_PORTS: [PortSpec; 3] = [input("pitch", Mod), input("fm", Mod), output("out", Audio)];
     const OUT_ONLY: [PortSpec; 1] = [output("out", Audio)];
     const MIXER_PORTS: [PortSpec; 4] = [input("1", Audio), input("2", Audio), input("3", Audio), output("out", Audio)];
@@ -149,6 +157,7 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         RING => &RING_PORTS,
         FOLD => &FOLD_PORTS,
         SPREAD => &SPREAD_PORTS,
+        DRUM_RACK | BASS_808 | SAMPLER => &NOTES_ONLY,
         _ => &[],
     }
 }

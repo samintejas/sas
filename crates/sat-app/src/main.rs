@@ -4312,20 +4312,20 @@ impl App {
             looped: true,
             seed: 1,
         }];
-        if let Some(m) = feed {
-            ops.push(Op::Connect { id: CableId::new(), from: PortRef::new(m.id, "notes"), to: Endpoint::Inlet(id) });
+        // a new clip starts as the selected clip's state on this track: the
+        // same sources on; else the first source plays
+        let like = self.arrange.selected_clip.and_then(|c| doc.clips.get(&c)).filter(|c| c.track == track);
+        match (like, feed) {
+            (Some(c), _) if !c.sources.is_empty() => {
+                ops.extend(c.sources.iter().map(|m| Op::SetClipSource { clip: id, module: *m, on: true }))
+            }
+            (_, Some(m)) => ops.extend(sat_modules::play_ops(doc, track, m.id, id)),
+            _ => {}
         }
         Some((id, ops))
     }
 
     fn press_bank(&mut self, pt: Point, double: bool) {
-        // a wired inlet on a card beside the patch picks its cable up
-        let doc = self.history.doc();
-        if let Some(PatchHit::Inlet(c)) = self.grid_layout.as_ref().filter(|l| l.linked).map(|l| l.hit(pt))
-            && doc.inlet_cable(c).is_some()
-        {
-            return self.press_grid(pt, double);
-        }
         let Some(l) = self.bank_layout.clone() else { return };
         match l.hit(pt) {
             BankHit::Card(c) => {
@@ -5965,16 +5965,15 @@ impl App {
                     vec![Op::SetValue { target, value: if on { 0.0 } else { 1.0 } }],
                 );
             }
-            PatchHit::Inlet(clip) => {
-                // pick the wire up off the inlet; dropping it elsewhere rewires or unplugs it
-                if let Some(k) = self.history.doc().inlet_cable(clip).cloned() {
-                    let start = l.wires.iter().find(|w| w.cable == k.id).map_or(pt, |w| w.from);
-                    self.grid.wire = Some((start, pt, PortKind::Notes));
-                    let kind = PortKind::Notes;
-                    self.grid_drag = Some(PatchDrag::Wire { from: k.from, kind, start, detach: Some(k.id) });
+            PatchHit::Plays(m) => {
+                let doc = self.history.doc();
+                if let Some(c) =
+                    self.arrange.selected_clip.and_then(|c| doc.clips.get(&c)).filter(|c| c.track == l.track)
+                {
+                    let on = !c.sources.contains(&m);
+                    self.edit("clip source", vec![Op::SetClipSource { clip: c.id, module: m, on }]);
                 }
             }
-            PatchHit::Row(clip) => self.select_clip(clip),
             PatchHit::Minimap => {}
             PatchHit::Canvas => {
                 self.grid.selected = None;
@@ -6234,37 +6233,36 @@ impl App {
             {
                 let target = self.grid_layout.as_ref().and_then(|l| l.input_near(self.cursor));
                 let doc = self.history.doc();
-                let ops = match target {
+                let mut ops = match target {
                     Some((m, key)) => match sat_modules::patch(doc, &from, &PortRef::new(m, key), detach) {
                         Some(ops) => ops,
                         None => return, // the ports do not fit: leave everything as it was
                     },
                     None => detach.map(|id| Op::Disconnect { id }).into_iter().collect(),
                 };
+                // a source newly feeding the instrument plays in the selected
+                // clip (or, with none of the track's selected, in all its clips)
+                if let Some((m, "notes")) = target
+                    && doc.modules.get(&m).is_some_and(|m| sat_modules::takes_notes(&m.kind))
+                    && let Some(track) =
+                        doc.modules.get(&from.module).and_then(|f| doc.zones.get(&f.zone)).map(|z| z.track)
+                    && !sat_modules::feeds(doc, track).contains(&from.module)
+                {
+                    let sel = self.arrange.selected_clip.filter(|c| doc.clips.get(c).is_some_and(|c| c.track == track));
+                    let clips: Vec<ClipId> = match sel {
+                        Some(c) => vec![c],
+                        None => doc.clips_on(track).filter(|c| c.audio.is_none()).map(|c| c.id).collect(),
+                    };
+                    ops.extend(clips.into_iter().map(|clip| Op::SetClipSource { clip, module: from.module, on: true }));
+                }
                 if !ops.is_empty() {
                     self.edit(if target.is_some() { "patch" } else { "unplug" }, ops);
                 }
             }
-            PatchDrag::Wire { from, detach, .. } => {
-                let doc = self.history.doc();
-                // only notes go into a clip's inlet
-                let notes = patch::port_kind(doc, from.module, &from.port) == PortKind::Notes;
-                let target = self.grid_layout.as_ref().and_then(|l| l.inlet_near(self.cursor)).filter(|_| notes);
-                let mut ops = Vec::new();
+            // dropped on nothing: a picked-up cable comes out
+            PatchDrag::Wire { detach, .. } => {
                 if let Some(id) = detach {
-                    if target.is_some_and(|c| doc.inlet_cable(c).is_some_and(|k| k.id == id)) {
-                        return; // dropped back where it was
-                    }
-                    ops.push(Op::Disconnect { id });
-                }
-                if let Some(clip) = target {
-                    if let Some(old) = doc.inlet_cable(clip).filter(|k| Some(k.id) != detach) {
-                        ops.push(Op::Disconnect { id: old.id });
-                    }
-                    ops.push(Op::Connect { id: CableId::new(), from, to: Endpoint::Inlet(clip) });
-                }
-                if !ops.is_empty() {
-                    self.edit(if target.is_some() { "wire" } else { "unplug" }, ops);
+                    self.edit("unplug", vec![Op::Disconnect { id }]);
                 }
             }
             PatchDrag::Pan { .. } | PatchDrag::Minimap => {}

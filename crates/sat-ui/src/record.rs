@@ -132,8 +132,7 @@ pub fn record(
                         length: e - o,
                     });
                     if let Some(m) = recorder {
-                        let from = PortRef::new(m, sat_modules::AUDIO_OUT.key);
-                        ops.push(Op::Connect { id: CableId::new(), from, to: Endpoint::Inlet(id) });
+                        ops.push(Op::SetClipSource { clip: id, module: m, on: true });
                     }
                     (id, o, e - o)
                 }
@@ -235,7 +234,7 @@ mod record_tests {
         assert_eq!(pool.get(a.takes[0].audio).unwrap().frames(), 24_000);
         // a recorder was added to the track's source grid, feeding the new clip
         let rec_mod = sat_modules::recorder(h.doc(), t).expect("a recorder").id;
-        assert_eq!(h.doc().inlet_cable(c.id).map(|k| k.from.module), Some(rec_mod));
+        assert!(h.doc().clips[&c.id].sources.contains(&rec_mod));
         // a second pass over its middle second is take 2, comped in just there
         let mid = sat_disk::Sample { rate: 8_000.0, l: rec.l[..8_000].to_vec(), r: rec.r[..8_000].to_vec() };
         let ops = record(h.doc(), &mut pool, &[t], &mid, 2.0, None);
