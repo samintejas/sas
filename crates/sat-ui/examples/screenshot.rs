@@ -22,6 +22,8 @@
 //! note-taking instrument).
 //! `SAT_LAYERS=1` gives the selected clip's sampler two more samplers of the same sound on their own key
 //! ranges, each cabled from the track's source.
+//! `SAT_PRESET=name|menu` picks the selected clip's track's instrument modules for a preset and shows the name box
+//! (`name`), or lists two saved presets in the open add menu (`menu`, with `SAT_GRID_MENU=1`).
 //! `SAT_DOCK=<words>` sets the docked areas: `noleft`, `right` (the inspector in the
 //! sidebar; `macros` also shows it), `collapsed`, `max` (panel maximized), `focus`
 //! (main view zoomed), `tall` (a 480 px panel). Every editor shares the panel's
@@ -479,6 +481,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let (mut mod_knob, mut mod_src, mut live_mods) = (None, None, sat_ui::patch::LiveMods::new());
     let mod_live = std::env::var_os("SAT_MOD").is_some();
+    let preset_word = std::env::var("SAT_PRESET").ok();
     let mut mod_open = Vec::new();
     let mut mod_map = None;
     let mut mod_focus = None;
@@ -817,6 +820,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
             folded,
             zoom: zoom.unwrap_or(1.0),
+            picked: if preset_word.as_deref() == Some("name") {
+                let track = demo.doc.clips[&demo.selected].track;
+                let zone = demo.doc.tracks[&track].instrument_zone.unwrap();
+                demo.doc.modules_on(zone).map(|m| m.id).collect()
+            } else {
+                Vec::new()
+            },
+            naming: (preset_word.as_deref() == Some("name")).then(|| "wobble bass".to_string()),
+            presets: if preset_word.as_deref() == Some("menu") {
+                vec!["chop kit".into(), "wobble bass".into()]
+            } else {
+                Vec::new()
+            },
             ..Default::default()
         },
         learn: false,

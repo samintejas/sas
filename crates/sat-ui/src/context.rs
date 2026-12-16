@@ -75,6 +75,11 @@ pub enum Act {
     SelectLanePoints,
     ClearLane,
     RemoveLane,
+    // patch
+    /// The module (or the picked modules) as a preset.
+    SavePreset,
+    /// The track's whole patch as a preset.
+    SavePatchPreset,
 }
 
 /// One row: a label, a shortcut hint, and what it does (`None` greys it out).

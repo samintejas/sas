@@ -66,6 +66,12 @@ pub struct PatchView {
     pub folded: u8,
     /// Canvas zoom (0 means 1, unzoomed).
     pub zoom: f64,
+    /// Modules picked together (shift-click), to save as a preset.
+    pub picked: Vec<ModuleId>,
+    /// Saved presets' names, listed in the add menu.
+    pub presets: Vec<String>,
+    /// The name being typed for a new preset.
+    pub naming: Option<String>,
 }
 
 /// The canvas zoom range.
@@ -328,6 +334,8 @@ pub enum PatchHit {
     AddModule,
     /// An item of the add-module menu, by kind.
     MenuItem(&'static str),
+    /// A preset in the add-module menu, by index into [`PatchView::presets`].
+    Preset(usize),
     /// A module's header.
     Header(ModuleId),
     /// An effect's bypass switch.
@@ -408,6 +416,10 @@ pub struct PatchLayout {
     pub add_module: Rect,
     /// Add-module menu items, when open.
     pub menu: Vec<(&'static str, Rect)>,
+    /// Presets in the add-module menu, when open: (index, row).
+    pub preset_rows: Vec<(usize, Rect)>,
+    /// The preset name box, while one is typed.
+    pub naming: Option<Rect>,
     /// Module canvas, on screen.
     pub canvas: Rect,
     /// The canvas zoom.
@@ -1014,20 +1026,21 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
         // every kind the track's zones take: sources, then patch modules, then effects
         let items: Vec<&(&str, &str)> =
             grid_kinds(doc, track).into_iter().flat_map(|(z, _)| sat_modules::catalogue(z).iter()).collect();
-        let cols = items.len().div_ceil(per);
-        items
-            .into_iter()
-            .enumerate()
-            .map(|(i, (k, _))| {
-                let (col, row) = (i / per, i % per);
-                let y = add_module.y1 + 6.0 + row as f64 * 28.0;
-                let x1 = add_module.x1 - (cols - 1 - col) as f64 * 164.0;
-                (*k, Rect::new(x1 - 160.0, y, x1, y + 28.0))
-            })
-            .collect()
+        // saved presets follow the modules
+        let cols = (items.len() + view.presets.len()).div_ceil(per);
+        let row_at = |i: usize| {
+            let (col, row) = (i / per, i % per);
+            let y = add_module.y1 + 6.0 + row as f64 * 28.0;
+            let x1 = add_module.x1 - (cols - 1 - col) as f64 * 164.0;
+            Rect::new(x1 - 160.0, y, x1, y + 28.0)
+        };
+        let n = items.len();
+        let rows = items.into_iter().enumerate().map(|(i, (k, _))| (*k, row_at(i))).collect();
+        (rows, (0..view.presets.len()).map(|i| (i, row_at(n + i))).collect())
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
+    let (menu, preset_rows) = menu;
     let left = r.x0;
     let strip = Rect::new(left, bar.y1, r.x1, bar.y1);
     let canvas = Rect::new(left, bar.y1, r.x1.max(left), r.y1.max(bar.y1));
@@ -1117,6 +1130,11 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
         regions,
         add_module,
         menu,
+        preset_rows,
+        naming: view.naming.as_ref().map(|_| {
+            let cx = (r.x0 + r.x1) / 2.0;
+            Rect::new(cx - 160.0, r.y1 - 56.0, cx + 160.0, r.y1 - 20.0)
+        }),
         canvas,
         zoom,
         world,
@@ -1131,6 +1149,9 @@ impl PatchLayout {
     pub fn hit(&self, pt: Point) -> PatchHit {
         if let Some((k, _)) = self.menu.iter().find(|(_, r)| r.contains(pt)) {
             return PatchHit::MenuItem(k);
+        }
+        if let Some((i, _)) = self.preset_rows.iter().find(|(_, r)| r.contains(pt)) {
+            return PatchHit::Preset(*i);
         }
         if self.minimap.as_ref().is_some_and(|m| m.rect.inflate(4.0, 4.0).contains(pt)) {
             return PatchHit::Minimap;
@@ -1459,7 +1480,7 @@ pub fn draw(
     zoomed(p, &l, |p| {
         for card in &l.cards {
             let m = &doc.modules[&card.module];
-            let sel = view.selected == Some(m.id);
+            let sel = view.selected == Some(m.id) || view.picked.contains(&m.id);
             let mine = chain.contains(&m.id);
             let r = card.rect;
             p.rrect(r, 6.0, c.bg_surface);
@@ -1794,7 +1815,8 @@ pub fn draw(
     }
     chip(p, th, l.add_module, "module", Some(Icon::Plus));
     if !l.menu.is_empty() {
-        let all = l.menu.iter().fold(l.menu[0].1, |a, (_, r)| a.union(*r)).inflate(4.0, 4.0);
+        let all = l.menu.iter().fold(l.menu[0].1, |a, (_, r)| a.union(*r));
+        let all = l.preset_rows.iter().fold(all, |a, (_, r)| a.union(*r)).inflate(4.0, 4.0);
         p.rrect(all, 6.0, c.bg_surface);
         p.rrect_stroke(all.inset(-0.5), 6.0, 1.0, c.border_strong);
         for (k, r) in &l.menu {
@@ -1812,6 +1834,19 @@ pub fn draw(
                 Align::Left,
             );
         }
+        for (i, r) in &l.preset_rows {
+            let cy = r.center().y;
+            p.rrect_stroke(Rect::new(r.x0 + 8.5, cy - 3.5, r.x0 + 15.5, cy + 3.5), 2.0, 1.0, c.text_secondary);
+            let name = view.presets.get(*i).map_or("", |n| n.as_str());
+            p.text(r.x0 + 22.0, cy, name, &TextStyle::mono(12.0, c.text_strong), Align::Left);
+        }
+    }
+    if let (Some(r), Some(name)) = (l.naming, view.naming.as_ref()) {
+        p.rrect(r, 6.0, c.bg_surface);
+        p.rrect_stroke(r.inset(-0.5), 6.0, 1.0, c.accent_primary);
+        let cy = r.center().y;
+        p.text(r.x0 + 12.0, cy, "preset", &TextStyle::mono(11.0, c.text_secondary), Align::Left);
+        p.text(r.x0 + 70.0, cy, &format!("{name}|"), &TextStyle::mono(13.0, c.text_strong), Align::Left);
     }
     Some(l)
 }

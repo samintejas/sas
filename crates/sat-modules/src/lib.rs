@@ -17,6 +17,7 @@ pub mod fx;
 pub mod instrument;
 pub mod macros;
 pub mod notefx;
+pub mod preset;
 pub mod rack;
 pub mod spec;
 pub mod turing;
