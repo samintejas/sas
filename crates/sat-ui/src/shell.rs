@@ -604,6 +604,14 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
     p.rect(Rect::new(0.0, 0.0, w, h), th.c.bg_overlay);
     topbar(&mut p, th, f, sl.topbar);
     let al = ArrangeLayout::new(f.doc, f.arrange, sl.arrange);
+    // the clip bank, when it shows beside a patch, holds the patch's clip inlets
+    let patch_track = match (f.view, sl.left) {
+        (MainView::Grid(g), Some(_)) if sl.main_shown() && f.dock.side_shows(Side::Left) == EditorType::Bank => {
+            f.doc.zones.get(&g).map(|z| z.track)
+        }
+        _ => None,
+    };
+    let bank_beside = patch_track.zip(sl.left).map(|(t, r)| crate::bank::BankLayout::beside(f.doc, f.bank, r, Some(t)));
     let mut gl = None;
     match f.view {
         _ if !sl.main_shown() => {}
@@ -618,8 +626,8 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
                     f.arrange.selected_clip,
                     f.sounds,
                     f.plugins,
-                    f.levels,
                     f.live_mods,
+                    bank_beside.as_ref(),
                     sl.arrange,
                 )
             });
@@ -709,9 +717,15 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
                 let (folded, sel, scroll) = (&f.arrange.collapsed, f.arrange.selected_track, f.outline_scroll);
                 p.clip(r, |p| ol = Some(crate::outliner::draw(p, th, f.doc, folded, sel, scroll, r)));
             }
-            _ => p.clip(r, |p| bk = Some(crate::bank::draw(p, th, f.doc, f.bank, r))),
+            _ => {
+                let patch = patch_track;
+                p.clip(r, |p| bk = Some(crate::bank::draw(p, th, f.doc, f.bank, patch, r)))
+            }
         }
         crate::area::finish(&mut p, th, r);
+    }
+    if let Some(l) = gl.as_ref().filter(|l| l.linked) {
+        patch::draw_links(&mut p, th, f.doc, l);
     }
     strips(&mut p, th, f, &sl);
     status_bar(&mut p, th, f, &sl);

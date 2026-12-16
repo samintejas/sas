@@ -5,7 +5,6 @@
 //! the jump buttons, keys 1 to 3, or a click in its region) is where new
 //! modules go. It takes the place of the arrange view; the bottom panel stays.
 
-use sat_doc::sat_time::PPQ;
 use sat_doc::*;
 use sat_modules::euclid::Params;
 use sat_modules::{PortKind, PortSpec};
@@ -17,12 +16,10 @@ use crate::paint::{Align, Painter, TextStyle};
 
 /// Height of the breadcrumb bar.
 pub const BAR_H: f64 = crate::area::HEADER_H;
-/// Width of the clip dock.
-pub const DOCK_W: f64 = 250.0;
-/// Width of the track list beside a grid.
-pub const TRACKS_W: f64 = 176.0;
-/// Height of a row in the track list.
-pub const TRACK_ROW_H: f64 = 34.0;
+/// Size of a wired clip's tag on the canvas (when the clip bank is hidden).
+pub const TAG_W: f64 = 120.0;
+/// Height of a clip tag.
+pub const TAG_H: f64 = 22.0;
 /// Width of a module card.
 pub const CARD_W: f64 = 172.0;
 /// Width of a drum rack's card (its pad rows hold four knobs).
@@ -37,10 +34,6 @@ pub const PORT_H: f64 = 22.0;
 pub const PREVIEW_H: f64 = 34.0;
 /// Height of a parameter row.
 pub const PARAM_H: f64 = 20.0;
-/// Height of a dock row.
-pub const ROW_H: f64 = 46.0;
-/// Top of the dock's clip list, below the dock's title row.
-const LIST_TOP: f64 = 44.0;
 /// How close (px) a click must be to a port.
 pub const PORT_GRAB: f64 = 9.0;
 /// Canvas margin before module position (0, 0).
@@ -65,10 +58,6 @@ pub struct PatchView {
     pub wire: Option<(Point, Point, PortKind)>,
     /// What the back button returns to ("arrange" when empty).
     pub back_label: &'static str,
-    /// How far the clip dock's list is scrolled, in px.
-    pub dock_scroll: f64,
-    /// How far the track list is scrolled, in px.
-    pub tracks_scroll: f64,
     /// The knob under the pointer (or being dragged): its modulation shows.
     pub knob: Option<(ModuleId, &'static str)>,
     /// The knob last clicked: the inspector lists what modulates it.
@@ -328,6 +317,8 @@ pub struct Wire {
     pub to: Point,
     /// What it carries.
     pub kind: PortKind,
+    /// The clip it plays, for cables into a clip.
+    pub clip: Option<ClipId>,
 }
 
 /// What is under a point in the grid view.
@@ -347,12 +338,6 @@ pub enum PatchHit {
     Region(ZoneKind),
     /// A region's fold button.
     Fold(ZoneKind),
-    /// A track in the track list: show its grid.
-    Track(TrackId),
-    /// A track's mute button in the track list.
-    TrackMute(TrackId),
-    /// A track's solo button in the track list.
-    TrackSolo(TrackId),
     /// The add-module button.
     AddModule,
     /// An item of the add-module menu, by kind.
@@ -404,10 +389,8 @@ pub enum PatchHit {
     Module(ModuleId),
     /// A clip's inlet.
     Inlet(ClipId),
-    /// A clip's dock row.
+    /// A clip's tag or bank card.
     Row(ClipId),
-    /// The add-clip button.
-    AddClip,
     /// Empty canvas.
     Canvas,
     /// Nothing.
@@ -441,10 +424,6 @@ pub struct PatchLayout {
     pub add_module: Rect,
     /// Add-module menu items, when open.
     pub menu: Vec<(&'static str, Rect)>,
-    /// The track list beside the canvas.
-    pub track_list: Rect,
-    /// Its rows: the track, the row, its mute and solo buttons.
-    pub tracks: Vec<TrackRow>,
     /// Module canvas, on screen.
     pub canvas: Rect,
     /// The canvas zoom.
@@ -454,21 +433,14 @@ pub struct PatchLayout {
     pub world: Rect,
     /// The overview in the canvas's corner, when the patch doesn't fit.
     pub minimap: Option<Minimap>,
-    /// Clip dock (empty except on source grids).
-    pub dock: Rect,
-    /// The part of the dock the clip rows scroll in.
+    /// Where clip inlets may sit: the clip bank's list when the patch is
+    /// linked to it, else the canvas (wired clips as tags in its corner).
     pub dock_list: Rect,
-    /// How far the clip list is scrolled (clamped).
-    pub dock_scroll: f64,
-    /// How far the clip list can scroll.
-    pub dock_max: f64,
-    /// How far the track list can scroll.
-    pub tracks_max: f64,
-    /// Add-clip button (empty except on source grids).
-    pub add_clip: Rect,
+    /// The clip bank shows the inlets (see [`PatchLayout::link_bank`]).
+    pub linked: bool,
     /// Module cards, in drawing order.
     pub cards: Vec<Card>,
-    /// Dock rows.
+    /// The track's clip inlets: bank cards when linked, else tags for wired clips.
     pub rows: Vec<DockRow>,
     /// Cables.
     pub wires: Vec<Wire>,
@@ -535,30 +507,6 @@ fn rows_of(m: &Module) -> Vec<Option<&'static str>> {
 fn port_rows(ports: &[PortSpec]) -> usize {
     let ins = ports.iter().filter(|p| p.input).count();
     ins.max(ports.len() - ins).max(1)
-}
-
-/// A row of the track list beside a grid.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TrackRow {
-    /// The track.
-    pub track: TrackId,
-    /// The row.
-    pub rect: Rect,
-    /// Its mute button.
-    pub mute: Rect,
-    /// Its solo button (not on master).
-    pub solo: Option<Rect>,
-    /// Nesting depth in the group tree.
-    pub depth: usize,
-}
-
-/// The tracks the list beside a grid shows, in arrange order: tracks and
-/// groups, then returns, then master.
-fn listed_tracks(doc: &Document) -> Vec<TrackId> {
-    let order = doc.tracks_in_order();
-    let main = order.iter().filter(|t| matches!(doc.tracks[t].kind, TrackKind::Track | TrackKind::Group));
-    let rets = order.iter().filter(|t| doc.tracks[t].kind == TrackKind::Return);
-    main.chain(rets).copied().chain([doc.master]).collect()
 }
 
 /// The grids `track` has, in tab order: source, instrument, fx.
@@ -1062,12 +1010,9 @@ const MINIMAP_W: f64 = 240.0;
 const MINIMAP_H: f64 = 120.0;
 
 /// The editor type of a grid kind, for its area header.
-pub fn editor_type(kind: ZoneKind) -> crate::area::EditorType {
-    match kind {
-        ZoneKind::Source => crate::area::EditorType::SourceGrid,
-        ZoneKind::Instrument => crate::area::EditorType::InstrumentGrid,
-        ZoneKind::Fx => crate::area::EditorType::FxGrid,
-    }
+pub fn editor_type(_kind: ZoneKind) -> crate::area::EditorType {
+    // one patch per track, whichever zone is in focus
+    crate::area::EditorType::InstrumentGrid
 }
 
 /// Lays out `grid` inside `r`.
@@ -1104,42 +1049,7 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
     } else {
         Vec::new()
     };
-    let track_list = Rect::new(r.x0, bar.y1, r.x0 + TRACKS_W, r.y1);
-    let listed = listed_tracks(doc);
-    let tracks_max = (12.0 + listed.len() as f64 * TRACK_ROW_H - track_list.height()).max(0.0);
-    let tscroll = view.tracks_scroll.clamp(0.0, tracks_max);
-    let tracks = listed
-        .into_iter()
-        .enumerate()
-        .map(|(i, t)| {
-            let y = track_list.y0 + 6.0 + i as f64 * TRACK_ROW_H - tscroll;
-            let rect = Rect::new(track_list.x0 + 4.0, y, track_list.x1 - 4.0, y + TRACK_ROW_H - 2.0);
-            let cy = rect.center().y;
-            let b = |x: f64| Rect::new(x, cy - 9.0, x + 18.0, cy + 9.0);
-            let master = t == doc.master;
-            let mut depth = 0;
-            let mut p = doc.tracks[&t].parent;
-            while let Some(q) = p {
-                depth += 1;
-                p = doc.tracks[&q].parent;
-            }
-            TrackRow {
-                track: t,
-                rect,
-                mute: b(rect.x1 - (if master { 30.0 } else { 52.0 })),
-                solo: (!master).then(|| b(rect.x1 - 30.0)),
-                depth,
-            }
-        })
-        .filter(|row| row.rect.y1 > track_list.y0 && row.rect.y0 < track_list.y1)
-        .collect();
-    // the track's clips in a list pinned beside the canvas (if it has a
-    // source zone), and the canvas: the zones' modules side by side
-    let docked = doc.tracks.get(&track).is_some_and(|t| t.source_zone.is_some());
-    let dock = if docked { Rect::new(track_list.x1, bar.y1, track_list.x1 + DOCK_W, r.y1) } else { Rect::ZERO };
-    let add_clip =
-        if docked { Rect::new(dock.x1 - 34.0, dock.y0 + 10.0, dock.x1 - 10.0, dock.y0 + 34.0) } else { Rect::ZERO };
-    let left = if docked { dock.x1 } else { track_list.x1 };
+    let left = r.x0;
     let strip = Rect::new(left, bar.y1, r.x1, bar.y1);
     let canvas = Rect::new(left, bar.y1, r.x1.max(left), r.y1.max(bar.y1));
     let zoom = view.zoom();
@@ -1156,11 +1066,6 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
             Region { kind: s.kind, zone: s.zone, rect, label: Rect::ZERO, fold: Rect::ZERO, folded: false }
         })
         .collect();
-    let dock_list =
-        if docked { Rect::new(dock.x0, (dock.y0 + LIST_TOP).min(dock.y1), dock.x1, dock.y1) } else { Rect::ZERO };
-    let clip_count = if docked { doc.clips_on(track).count() } else { 0 };
-    let dock_max = (6.0 + clip_count as f64 * (ROW_H + 6.0) - dock_list.height()).max(0.0);
-    let dscroll = view.dock_scroll.clamp(0.0, dock_max);
     let mut cards: Vec<Card> = Vec::new();
     for s in spans.iter().filter(|s| !s.folded) {
         let at = Rect::new(world.x0 + s.x, world.y0, world.x1 + s.x, world.y1);
@@ -1190,14 +1095,16 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
         }
     }
     let minimap = minimap(&spans, &cards, canvas, world, view.scroll);
+    // wired clips as tags stacked up the canvas's bottom left (the clip bank
+    // takes over when it's showing: link_bank)
     let rows: Vec<DockRow> = doc
         .clips_on(track)
-        .filter(|_| docked)
+        .filter(|c| doc.inlet_cable(c.id).is_some())
         .enumerate()
         .map(|(i, c)| {
-            let y = dock_list.y0 + i as f64 * (ROW_H + 6.0) - dscroll;
-            let rect = Rect::new(dock.x0 + 10.0, y, dock.x1 - 18.0, y + ROW_H);
-            DockRow { clip: c.id, rect, inlet: Point::new(dock.x1 - 4.0, rect.center().y) }
+            let y1 = canvas.y1 - 10.0 - i as f64 * (TAG_H + 4.0);
+            let rect = Rect::new(canvas.x0 + 8.0, y1 - TAG_H, canvas.x0 + 8.0 + TAG_W, y1);
+            DockRow { clip: c.id, rect, inlet: Point::new(rect.x1, rect.center().y) }
         })
         .collect();
     let out_at = |pr: &PortRef| -> Option<(Point, PortKind)> {
@@ -1216,18 +1123,20 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
         .filter_map(|k| {
             let (from, kind) = out_at(&k.from)?;
             let to = match &k.to {
-                // a clip scrolled out of the list keeps its wire, pinned to the list's edge
                 Endpoint::Inlet(c) => {
-                    // the list doesn't zoom: its inlet, in canvas space
+                    // the tags don't zoom: their inlet, in canvas space
                     let at = rows.iter().find(|r| r.clip == *c)?.inlet;
-                    let at = Point::new(canvas.x0, at.y.clamp(dock_list.y0, dock_list.y1));
                     canvas.origin() + (at - canvas.origin()) / zoom
                 }
                 Endpoint::Port(p) => {
                     cards.iter().find(|c| c.module == p.module)?.ins.iter().find(|(key, _)| *key == p.port)?.1
                 }
             };
-            Some(Wire { cable: k.id, from, to, kind })
+            let clip = match &k.to {
+                Endpoint::Inlet(c) => Some(*c),
+                Endpoint::Port(_) => None,
+            };
+            Some(Wire { cable: k.id, from, to, kind, clip })
         })
         .collect();
     Some(PatchLayout {
@@ -1241,20 +1150,14 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
         kinds,
         strip,
         regions,
-        track_list,
-        tracks,
         add_module,
         menu,
         canvas,
         zoom,
         world,
         minimap,
-        dock,
-        dock_list,
-        dock_scroll: dscroll,
-        dock_max,
-        tracks_max,
-        add_clip,
+        dock_list: canvas,
+        linked: false,
         cards,
         rows,
         wires,
@@ -1293,31 +1196,18 @@ impl PatchLayout {
             }
             return PatchHit::Nothing;
         }
-        if self.track_list.contains(pt) {
-            let Some(row) = self.tracks.iter().find(|t| t.rect.contains(pt)) else { return PatchHit::Nothing };
-            if row.mute.contains(pt) {
-                return PatchHit::TrackMute(row.track);
-            }
-            if row.solo.is_some_and(|r| r.contains(pt)) {
-                return PatchHit::TrackSolo(row.track);
-            }
-            return PatchHit::Track(row.track);
-        }
         if self.add_module.contains(pt) {
             return PatchHit::AddModule;
         }
-        if !self.canvas.contains(pt) && !self.dock.inflate(PORT_GRAB, 0.0).contains(pt) {
+        if !self.canvas.contains(pt) && !self.dock_list.inflate(PORT_GRAB, 0.0).contains(pt) {
             return PatchHit::Nothing;
         }
-        // the clip list beside the canvas
+        // clip inlets: tags on the canvas, or cards in the clip bank the canvas
         if let Some(r) = self.visible_rows().find(|r| (r.inlet - pt).hypot() <= PORT_GRAB) {
             return PatchHit::Inlet(r.clip);
         }
         if let Some(r) = self.visible_rows().find(|r| r.rect.contains(pt)) {
             return PatchHit::Row(r.clip);
-        }
-        if self.add_clip.contains(pt) {
-            return PatchHit::AddClip;
         }
         if !self.canvas.contains(pt) {
             return PatchHit::Nothing;
@@ -1425,17 +1315,29 @@ impl PatchLayout {
         self.cards.iter().find(|c| c.module == module)
     }
 
-    /// The clip list's scroll that brings `clip`'s row fully into view.
-    pub fn reveal(&self, clip: ClipId) -> f64 {
-        let Some(r) = self.rows.iter().find(|r| r.clip == clip) else { return self.dock_scroll };
-        let s = if r.rect.y0 < self.dock_list.y0 {
-            self.dock_scroll - (self.dock_list.y0 - r.rect.y0)
-        } else if r.rect.y1 > self.dock_list.y1 {
-            self.dock_scroll + (r.rect.y1 - self.dock_list.y1) + 6.0
-        } else {
-            self.dock_scroll
-        };
-        s.clamp(0.0, self.dock_max)
+    /// Moves the clip inlets onto the clip bank's cards for this track: cables
+    /// into clips run to the canvas's left edge, level with their card (or the
+    /// bank's edge when the card is scrolled away or folded).
+    pub fn link_bank(&mut self, bank: &crate::bank::BankLayout) {
+        let row = bank.rows.iter().find(|r| r.track == self.track);
+        self.rows = row
+            .map(|r| {
+                r.cards
+                    .iter()
+                    .map(|c| DockRow { clip: c.clip, rect: c.rect, inlet: Point::new(c.rect.x1, c.rect.center().y) })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.dock_list = bank.body;
+        self.linked = true;
+        let head = row.map_or(bank.body.y0, |r| r.rect.y0 + crate::bank::HEAD_H / 2.0);
+        for w in &mut self.wires {
+            let Some(clip) = w.clip else { continue };
+            let y = self.rows.iter().find(|r| r.clip == clip).map_or(head, |r| r.inlet.y);
+            let y = y.clamp(bank.body.y0 + 4.0, bank.body.y1 - 4.0).clamp(self.canvas.y0, self.canvas.y1);
+            let o = self.canvas.origin();
+            w.to = o + (Point::new(self.canvas.x0, y) - o) / self.zoom;
+        }
     }
 
     /// Dock rows whose inlet is inside the scrolled list.
@@ -1492,72 +1394,6 @@ fn port_dot(p: &mut Painter<'_>, th: &Theme, at: Point, col: Rgba, filled: bool)
 
 fn chip(p: &mut Painter<'_>, th: &Theme, r: Rect, label: &str, icon: Option<Icon>) {
     crate::area::chip(p, th, r, label, icon);
-}
-
-/// The track list beside the canvas: the grid's track is highlighted, a
-/// click shows another track's grid of the same kind.
-fn draw_tracks(
-    p: &mut Painter<'_>,
-    th: &Theme,
-    doc: &Document,
-    l: &PatchLayout,
-    levels: &crate::mixer::Levels,
-    selected_clip: Option<ClipId>,
-) {
-    let c = &th.c;
-    let clip = selected_clip.and_then(|id| doc.clips.get(&id));
-    p.rect(l.track_list, c.bg_surface);
-    p.vline(l.track_list.x1 - 0.5, l.track_list.y0, l.track_list.y1, c.border_default);
-    p.clip(l.track_list, |p| draw_track_rows(p, th, doc, l, levels, clip));
-}
-
-fn draw_track_rows(
-    p: &mut Painter<'_>,
-    th: &Theme,
-    doc: &Document,
-    l: &PatchLayout,
-    levels: &crate::mixer::Levels,
-    clip: Option<&sat_doc::Clip>,
-) {
-    let c = &th.c;
-    for row in &l.tracks {
-        let Some(t) = doc.tracks.get(&row.track) else { continue };
-        let r = row.rect;
-        let on = row.track == l.track;
-        let has = grid_kinds(doc, row.track).iter().any(|(k, _)| *k == l.kind);
-        p.rrect(r, 4.0, if on { c.bg_raised } else { c.bg_surface });
-        if on {
-            p.rrect_stroke(r.inset(-0.5), 4.0, 1.0, c.accent_primary_border);
-        }
-        let master = row.track == doc.master;
-        let col = if master { Rgba::hex(0xdcdcdc) } else { th.track(t.color.0) };
-        p.rect(Rect::new(r.x0, r.y0 + 4.0, r.x0 + 3.0, r.y1 - 4.0), col);
-        let x = r.x0 + 10.0 + 8.0 * row.depth as f64;
-        let name = if master { "master" } else { t.name.as_str() };
-        let tc = if has { c.text_strong } else { c.text_secondary };
-        // the selected clip's track carries the clip icon, wherever the grid is
-        let mut name_w = row.mute.x0 - x - 14.0;
-        if let Some(cl) = clip.filter(|cl| cl.track == row.track) {
-            let ix = row.mute.x0 - 28.0;
-            let cy = r.center().y;
-            icons::draw(p, Icon::Clip, Rect::new(ix, cy - 5.5, ix + 11.0, cy + 5.5), th.track(cl.color.0));
-            name_w -= 16.0;
-        }
-        p.text_fit(x, r.center().y, name, &TextStyle::sans(12.0, tc).medium(), name_w);
-        let (lv, rv) = levels.get(&row.track).copied().unwrap_or((0.0, 0.0));
-        let m = Rect::new(row.mute.x0 - 10.0, r.y0 + 6.0, row.mute.x0 - 4.0, r.y1 - 6.0);
-        crate::controls::meter(p, m, crate::controls::meter_pos(lv), crate::controls::meter_pos(rv));
-        crate::controls::toggle(
-            p,
-            th,
-            row.mute,
-            "m",
-            t.mixer.mute.then_some(crate::controls::On::Tint(c.accent_warning)),
-        );
-        if let Some(sr) = row.solo {
-            crate::controls::toggle(p, th, sr, "s", t.mixer.solo.then_some(crate::controls::On::Tint(c.accent_info)));
-        }
-    }
 }
 
 /// The clip a card previews: the selected clip if the module feeds it,
@@ -1660,18 +1496,19 @@ pub fn draw(
     selected_clip: Option<ClipId>,
     sounds: &sat_disk::Pool,
     plugins: &PluginViews,
-    levels: &crate::mixer::Levels,
     live: &LiveMods,
+    bank: Option<&crate::bank::BankLayout>,
     r: Rect,
 ) -> Option<PatchLayout> {
-    let l = layout(doc, grid, r, view)?;
-    draw_tracks(p, th, doc, &l, levels, selected_clip);
+    let mut l = layout(doc, grid, r, view)?;
+    if let Some(b) = bank {
+        l.link_bank(b);
+    }
     let c = &th.c;
     // the selected clip, if this grid is its track's, and what makes its notes
     let focus = focus(doc, &l, selected_clip).and_then(|id| doc.clips.get(&id));
     let fcol = focus.map(|cl| th.track(cl.color.0));
     let chain = focus.map(|cl| clip_chain(doc, cl.id)).unwrap_or_default();
-    let docked = l.dock != Rect::ZERO;
     let tr = &doc.tracks[&l.track];
     let tcol = th.track(tr.color.0);
     // canvas
@@ -1972,8 +1809,8 @@ pub fn draw(
             }
         }
     });
-    if docked {
-        draw_dock(p, th, doc, &l, selected_clip);
+    if !l.linked {
+        draw_tags(p, th, doc, &l, selected_clip);
     }
     // the patch of the selected clip's track is framed in the clip's colour
     if let Some(fc) = fcol {
@@ -2126,68 +1963,41 @@ fn draw_minimap(p: &mut Painter<'_>, th: &Theme, m: &Minimap, focus: ZoneKind) {
     p.rrect_stroke(m.view, 2.0, 1.0, c.text_secondary);
 }
 
-fn draw_dock(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &PatchLayout, selected_clip: Option<ClipId>) {
+/// Wired clips as tags in the canvas's corner (the clip bank is hidden).
+fn draw_tags(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &PatchLayout, selected_clip: Option<ClipId>) {
     let c = &th.c;
-    p.rect(l.dock, c.bg_surface);
-    p.vline(l.dock.x1, l.dock.y0, l.dock.y1, c.border_default);
-    let dy = l.dock.y0 + 22.0;
-    let w = p.text(l.dock.x0 + 18.0, dy, "clips", &TextStyle::mono(12.0, c.text_max).medium(), Align::Left);
-    let _ = w;
-    p.rrect(l.add_clip, 4.0, c.bg_control);
-    p.rrect_stroke(l.add_clip.inset(-0.5), 4.0, 1.0, c.border_default);
-    icons::draw(p, Icon::Plus, l.add_clip.inset(-6.0), c.text_primary);
-    // the rows scroll under the title row, inlets and all
-    p.clip(Rect::new(l.dock.x0, l.dock_list.y0, l.dock.x1 + PORT_GRAB, l.dock_list.y1), |p| {
-        draw_rows(p, th, doc, l, selected_clip)
-    });
-    if l.dock_max > 0.0 {
-        let list = l.dock_list.inset(-4.0);
-        let h = (list.height() * list.height() / (list.height() + l.dock_max)).max(24.0);
-        let y = list.y0 + (list.height() - h) * (l.dock_scroll / l.dock_max);
-        p.rrect(Rect::new(l.dock.x0 + 3.0, y, l.dock.x0 + 7.0, y + h), 2.0, c.border_strong);
+    for row in &l.rows {
+        let clip = &doc.clips[&row.clip];
+        let col = th.track(clip.color.0);
+        let sel = selected_clip == Some(clip.id);
+        p.rrect(row.rect, 4.0, if sel { col.alpha(0.2) } else { c.bg_surface });
+        p.rrect_stroke(row.rect.inset(-0.5), 4.0, 1.0, if sel { col } else { c.border_default });
+        let cy = row.rect.center().y;
+        p.rrect(Rect::new(row.rect.x0 + 7.0, cy - 4.0, row.rect.x0 + 15.0, cy + 4.0), 2.0, col);
+        let style = TextStyle::mono(11.0, c.text_strong);
+        p.text_fit(row.rect.x0 + 21.0, cy, &clip.name, &style, row.rect.width() - 32.0);
+        port_dot(p, th, row.inlet, c.accent_warning, true);
     }
 }
 
-fn draw_rows(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &PatchLayout, selected_clip: Option<ClipId>) {
-    let c = &th.c;
-    for (i, row) in l.rows.iter().enumerate() {
-        if row.rect.y1 < l.dock_list.y0 || row.rect.y0 > l.dock_list.y1 {
-            continue;
+/// The ends of cables into clips, from the canvas's edge to the clip bank's
+/// inlets (drawn over both, after the bank).
+pub fn draw_links(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &PatchLayout) {
+    if !l.linked {
+        return;
+    }
+    let col = port_color(th, PortKind::Notes);
+    for w in &l.wires {
+        let Some(clip) = w.clip else { continue };
+        let at = l.to_view(w.to);
+        match l.rows.iter().find(|r| r.clip == clip).filter(|r| l.dock_list.contains(r.inlet)) {
+            Some(r) => p.cable(r.inlet, at, 2.0, col, false),
+            None => p.cable(Point::new(l.dock_list.x1, at.y), at, 2.0, col.alpha(0.5), true),
         }
-        let clip = &doc.clips[&row.clip];
-        let sel = selected_clip == Some(clip.id);
-        let col = th.track(clip.color.0);
-        p.rrect(row.rect, 5.0, if sel { col.alpha(0.16) } else { c.bg_field });
-        if sel {
-            p.rrect_stroke(row.rect.inset(-0.5), 5.0, 1.5, col.alpha(0.8));
-        }
-        let badge =
-            Rect::new(row.rect.x0 + 8.0, row.rect.center().y - 9.0, row.rect.x0 + 26.0, row.rect.center().y + 9.0);
-        p.rrect(badge, 3.0, col);
-        let letter = ((b'a' + (i % 26) as u8) as char).to_string();
-        p.text(
-            badge.center().x,
-            badge.center().y,
-            &letter,
-            &TextStyle::mono(11.0, c.on_accent_primary).medium(),
-            Align::Center,
-        );
-        let tx = badge.x1 + 10.0;
-        p.text(tx, row.rect.y0 + 15.0, &clip.name, &TextStyle::mono(12.0, c.text_max), Align::Left);
-        let bars = clip.length.0 as f64 / (PPQ * 4) as f64;
-        let info = format!("pattern {letter} · {bars} bar{}", if bars == 1.0 { "" } else { "s" });
-        p.text(tx, row.rect.y1 - 13.0, &info, &TextStyle::mono(10.5, c.text_secondary), Align::Left);
-        let feed = doc.inlet_cable(clip.id).and_then(|k| doc.modules.get(&k.from.module));
-        let (src, scol) = match feed {
-            Some(m) => (m.name.as_str(), c.text_secondary),
-            None => ("unwired", c.accent_warning),
-        };
-        let nw = p.fonts.measure(&clip.name, &TextStyle::mono(12.0, c.text_max)) as f64;
-        let sw = p.fonts.measure(src, &TextStyle::mono(10.5, scol)) as f64;
-        if tx + nw + 12.0 + sw < row.rect.x1 - 10.0 {
-            p.text(row.rect.x1 - 10.0, row.rect.y0 + 15.0, src, &TextStyle::mono(10.5, scol), Align::Right);
-        }
-        port_dot(p, th, row.inlet, if feed.is_some() { c.accent_warning } else { c.text_secondary }, feed.is_some());
+    }
+    for r in l.rows.iter().filter(|r| l.dock_list.contains(r.inlet)) {
+        let wired = doc.inlet_cable(r.clip).is_some();
+        port_dot(p, th, r.inlet, if wired { th.c.accent_warning } else { th.c.text_secondary }, wired);
     }
 }
 
