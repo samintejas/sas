@@ -199,6 +199,19 @@ impl Painter<'_> {
         self.scene.stroke(&st, Affine::IDENTITY, color(c), None, &p);
     }
 
+    /// A cable along a curve through control points `c1` and `c2`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cable_via(&mut self, a: Point, c1: Point, c2: Point, b: Point, width: f64, c: Rgba, dashed: bool) {
+        let mut p = BezPath::new();
+        p.move_to(a);
+        p.curve_to(c1, c2, b);
+        let mut st = Stroke::new(width).with_caps(vello::kurbo::Cap::Round);
+        if dashed {
+            st = st.with_dashes(0.0, [4.0, 4.0]);
+        }
+        self.scene.stroke(&st, Affine::IDENTITY, color(c), None, &p);
+    }
+
     /// A filled path.
     pub fn path(&mut self, p: &BezPath, c: Rgba) {
         self.scene.fill(Fill::NonZero, Affine::IDENTITY, color(c), None, p);

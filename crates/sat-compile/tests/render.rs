@@ -1106,3 +1106,40 @@ fn an_lfo_on_euclid_pulses_plays_the_clip_live() {
     assert_ne!(live, plain, "the lfo moves the pulses");
     assert_eq!(live, render(s.h.doc(), 96_000), "deterministic");
 }
+
+#[test]
+fn cables_back_in_a_voice_patch_feed_back_a_block_late() {
+    use sat_modules::instrument as ins;
+    let mut s = song();
+    let g = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    let (ops, ids) = ins::default_patch_ops(g, &[]);
+    s.h.apply("patch", ops).unwrap();
+    let [_note, vco, filter, vca, _out, _adsr] = ids[..] else { panic!() };
+    let cable = |h: &mut History, a: ModuleId, pa: &str, b: ModuleId, pb: &str| {
+        let ops = sat_modules::patch(h.doc(), &PortRef::new(a, pa), &PortRef::new(b, pb), None).unwrap();
+        h.apply("cable", ops).unwrap();
+    };
+    // vco -> mixer -> filter, and the vca's output back into the mixer: a
+    // cycle, broken at that cable
+    let (mix, op) = sat_modules::add_module(s.h.doc(), g, ins::MIXER, (0.0, 300.0));
+    s.h.apply("mixer", [op]).unwrap();
+    cable(&mut s.h, vco, "out", mix, "1");
+    cable(&mut s.h, mix, "out", filter, "in");
+    let plain = render(s.h.doc(), 48_000);
+    assert!(sat_modules::feedback_cables(s.h.doc(), g).is_empty());
+    cable(&mut s.h, vca, "out", mix, "2");
+    let back = sat_modules::feedback_cables(s.h.doc(), g);
+    assert_eq!(back.len(), 1);
+    assert_eq!(s.h.doc().cables[&back[0]].to, Endpoint::Port(PortRef::new(mix, "2")));
+    let (patch, _) = sat_compile::build_patch(s.h.doc(), g).unwrap();
+    assert_eq!(patch.feedback.len(), 1);
+    assert!(patch.mods.len() >= 7, "nothing in the cycle is left out");
+    let fm = render(s.h.doc(), 48_000);
+    assert_ne!(fm, plain, "the feedback changes the sound");
+    assert!(fm.0.iter().all(|x| x.is_finite()));
+    assert_eq!(fm, render(s.h.doc(), 48_000), "deterministic");
+    // a module into itself feeds back too
+    cable(&mut s.h, mix, "out", mix, "3");
+    assert_eq!(sat_modules::feedback_cables(s.h.doc(), g).len(), 2);
+    assert_eq!(sat_compile::build_patch(s.h.doc(), g).unwrap().0.feedback.len(), 2);
+}

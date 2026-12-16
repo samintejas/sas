@@ -272,14 +272,19 @@ pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableI
     let (a, b) = (doc.modules.get(&from.module)?, doc.modules.get(&to.module)?);
     let out = ports(&a.kind).iter().find(|p| p.key == from.port && !p.input)?;
     let inp = ports(&b.kind).iter().find(|p| p.key == to.port && p.input)?;
-    if !doc.forward(a.zone, b.zone) || a.id == b.id || out.kind != inp.kind {
+    // a voice patch takes cables back to earlier modules (and a module's
+    // own inputs): they feed back, a block late
+    let feeds_back = a.zone == b.zone
+        && inp.kind != PortKind::Notes
+        && doc.zones.get(&a.zone).is_some_and(|z| z.kind == ZoneKind::Instrument);
+    if !doc.forward(a.zone, b.zone) || (a.id == b.id && !feeds_back) || out.kind != inp.kind {
         return None;
     }
     let cables: Vec<&Cable> = doc.cables_on(b.zone).filter(|k| Some(k.id) != moving).collect();
     // a loop if `from` is downstream of `to`
     let mut seen = vec![to.module];
     let mut i = 0;
-    while i < seen.len() {
+    while i < seen.len() && !feeds_back {
         let m = seen[i];
         if m == from.module {
             return None;
@@ -307,6 +312,82 @@ pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableI
     }
     ops.push(Op::Connect { id: CableId::new(), from: from.clone(), to: dest });
     Some(ops)
+}
+
+/// Modules `0..x.len()` in dependency order along `edges` (from, to),
+/// lowest index first (Kahn's algorithm, for a stable order). Without
+/// `feedback`, modules caught in a cycle are left out; with it, a cycle is
+/// broken at the leftmost module left on the canvas (`x`): the cables into
+/// it from modules not yet placed (and its own) become feedback cables,
+/// listed by index into `edges`.
+pub fn order_of(x: &[f32], edges: &[(usize, usize)], feedback: bool) -> (Vec<usize>, Vec<usize>) {
+    let n = x.len();
+    let mut fed: Vec<usize> = Vec::new();
+    if feedback {
+        fed.extend((0..edges.len()).filter(|&e| edges[e].0 == edges[e].1));
+    }
+    let mut indeg = vec![0usize; n];
+    for (a, b) in edges {
+        if a != b {
+            indeg[*b] += 1;
+        }
+    }
+    let mut ready: std::collections::BTreeSet<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
+    let mut order = Vec::new();
+    let mut placed = vec![false; n];
+    loop {
+        while let Some(i) = ready.pop_first() {
+            order.push(i);
+            placed[i] = true;
+            for (e, (a, b)) in edges.iter().enumerate() {
+                if *a == i && *b != i && !fed.contains(&e) {
+                    indeg[*b] -= 1;
+                    if indeg[*b] == 0 {
+                        ready.insert(*b);
+                    }
+                }
+            }
+        }
+        if !feedback {
+            break;
+        }
+        let Some(i) = (0..n).filter(|&i| !placed[i]).min_by(|&a, &b| x[a].total_cmp(&x[b]).then(a.cmp(&b))) else {
+            break;
+        };
+        // the cables into it from modules still waiting feed back
+        for (e, (a, b)) in edges.iter().enumerate() {
+            if *b == i && *a != i && !placed[*a] && !fed.contains(&e) {
+                fed.push(e);
+            }
+        }
+        indeg[i] = 0;
+        ready.insert(i);
+    }
+    (order, fed)
+}
+
+/// The cables of voice patch zone `zone` that feed back (to an earlier
+/// module, or into the module itself), arriving a block late: where the
+/// compiler breaks its cycles.
+pub fn feedback_cables(doc: &Document, zone: ZoneId) -> Vec<CableId> {
+    if doc.zones.get(&zone).is_none_or(|z| z.kind != ZoneKind::Instrument) {
+        return Vec::new();
+    }
+    let mods: Vec<&Module> = doc.modules_on(zone).filter(|m| !instrument::native(&m.kind)).collect();
+    let idx = |id: ModuleId| mods.iter().position(|m| m.id == id);
+    let mut ids = Vec::new();
+    let mut edges = Vec::new();
+    for k in doc.cables_on(zone) {
+        if let Endpoint::Port(p) = &k.to
+            && p.port != "notes"
+            && let (Some(a), Some(b)) = (idx(k.from.module), idx(p.module))
+        {
+            ids.push(k.id);
+            edges.push((a, b));
+        }
+    }
+    let x: Vec<f32> = mods.iter().map(|m| m.pos.0).collect();
+    order_of(&x, &edges, true).1.into_iter().map(|e| ids[e]).collect()
 }
 
 /// The zone a route from output `from` to a knob of `module` belongs to:
@@ -710,12 +791,24 @@ mod tests {
         }
         let [note, vco, filter, vca, _out, adsr] = ids[..] else { panic!() };
         let pr = |m, k: &str| PortRef::new(m, k);
-        // audio into a mod input, input to input, and a module into itself do not fit
+        // audio into a mod input and input to input do not fit
         assert!(patch(&doc, &pr(vco, "out"), &pr(filter, "cutoff"), None).is_none());
         assert!(patch(&doc, &pr(vco, "pitch"), &pr(filter, "in"), None).is_none());
-        assert!(patch(&doc, &pr(filter, "out"), &pr(filter, "in"), None).is_none());
-        // vca out back into the filter would loop
-        assert!(patch(&doc, &pr(vca, "out"), &pr(filter, "in"), None).is_none());
+        // a voice patch takes cables back (they feed back a block late),
+        // into the module itself too
+        assert!(patch(&doc, &pr(filter, "out"), &pr(filter, "in"), None).is_some());
+        assert!(patch(&doc, &pr(vca, "out"), &pr(filter, "in"), None).is_some());
+        // an fx chain does not
+        let fx_zone = doc.tracks[&t].fx_zones[0];
+        let (a, op) = add_module(&doc, fx_zone, fx::DRIVE, (0.0, 0.0));
+        apply(&mut doc, op).unwrap();
+        let (b, op) = add_module(&doc, fx_zone, fx::DRIVE, (200.0, 0.0));
+        apply(&mut doc, op).unwrap();
+        for op in patch(&doc, &pr(a, "out"), &pr(b, "in"), None).unwrap() {
+            apply(&mut doc, op).unwrap();
+        }
+        assert!(patch(&doc, &pr(b, "out"), &pr(a, "in"), None).is_none());
+        assert!(patch(&doc, &pr(a, "out"), &pr(a, "in"), None).is_none());
         // the same cable again changes nothing
         assert_eq!(patch(&doc, &pr(vco, "out"), &pr(filter, "in"), None), Some(Vec::new()));
         // the envelope into the vco's fm replaces nothing; into the vca cv it replaces

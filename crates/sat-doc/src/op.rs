@@ -700,7 +700,9 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     if !d.forward(grid, g2) {
                         return Err(OpError::NotAllowed("a cable runs within a zone or forward to the track's fx"));
                     }
-                    if p.module == from.module {
+                    // in a voice patch it can: the cable feeds back a block late
+                    let patch = d.zones.get(&grid).is_some_and(|z| z.kind == ZoneKind::Instrument);
+                    if p.module == from.module && (!patch || p.port == "notes") {
                         return Err(OpError::NotAllowed("a module cannot feed itself"));
                     }
                 }

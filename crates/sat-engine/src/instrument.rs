@@ -222,7 +222,16 @@ struct PVoice {
     /// Each route group's value (at its first route) and its per-sample glide.
     mv: [f32; MAX_ROUTES],
     md: [f32; MAX_ROUTES],
+    /// Each feedback cable's last [`FEEDBACK_DELAY`] samples, a ring, and
+    /// where it is now.
+    fb: [[f32; FEEDBACK_DELAY]; MAX_FEEDBACK],
+    fb_at: usize,
 }
+
+/// Most feedback cables in a patch (see [`Patch::feedback`]).
+pub const MAX_FEEDBACK: usize = 4;
+/// How late a feedback cable delivers, in samples: one internal block.
+pub const FEEDBACK_DELAY: usize = POLY_BLOCK;
 
 impl Default for PVoice {
     fn default() -> Self {
@@ -240,6 +249,8 @@ impl Default for PVoice {
             tick: 0,
             mv: [0.0; MAX_ROUTES],
             md: [0.0; MAX_ROUTES],
+            fb: [[0.0; FEEDBACK_DELAY]; MAX_FEEDBACK],
+            fb_at: 0,
         }
     }
 }
@@ -333,6 +344,11 @@ pub struct Patch {
     pub exports: Vec<u8>,
     /// Where the exports go.
     pub taps: Option<Arc<Taps>>,
+    /// Feedback cables, each (register written, register read): a cable
+    /// back to an earlier module (or the module itself) reads what was
+    /// written [`FEEDBACK_DELAY`] samples before (at most [`MAX_FEEDBACK`];
+    /// the read register is written by no module).
+    pub feedback: Vec<(u8, u8)>,
 }
 
 impl Patch {
@@ -745,6 +761,8 @@ fn sanitize(patch: &mut Patch) {
     if patch.taps.is_none() {
         patch.exports.clear();
     }
+    patch.feedback.retain(|(a, b)| (*a as usize) < MAX_REGS && (*b as usize) < MAX_REGS);
+    patch.feedback.truncate(MAX_FEEDBACK);
     for m in &mut patch.mods {
         for r in m.ins.iter_mut().chain(m.outs.iter_mut()) {
             if *r != NONE && *r as usize >= MAX_REGS {
@@ -1067,6 +1085,7 @@ fn start_voice(patch: &Patch, voices: &mut Locked, clock: u64, e: &NoteEvent) {
     v.tick = 0;
     if fresh {
         v.regs = [0.0; MAX_REGS];
+        v.fb = [[0.0; FEEDBACK_DELAY]; MAX_FEEDBACK];
         for (i, s) in v.st.iter_mut().enumerate() {
             *s = ModState {
                 noise: Noise::new((clock as u32).wrapping_mul(31).wrapping_add(i as u32)),
@@ -1664,7 +1683,9 @@ impl Plan {
             }
             written |= writes(m);
         }
-        Plan { block, held: read & !written, written }
+        // feedback registers are filled from the voice's rings
+        let fed = patch.feedback.iter().fold(0u64, |b, (_, r)| b | 1 << r);
+        Plan { block, held: read & !written & !fed, written }
     }
 }
 
@@ -1977,6 +1998,12 @@ fn run_voice(patch: &Patch, plan: &Plan, v: &mut PVoice, vi: usize, sc: &mut Scr
         sc.fade[k] = v.fade;
         sc.alive[k] = false;
     }
+    // feedback cables read what was written a block ago
+    for (i, &(_, to)) in patch.feedback.iter().enumerate() {
+        for k in 0..n {
+            sc.regs[to as usize][k] = v.fb[i][(v.fb_at + k) % FEEDBACK_DELAY];
+        }
+    }
     let routed = !patch.routes.is_empty();
     let mut s0 = 0;
     while s0 < n {
@@ -2057,6 +2084,12 @@ fn run_voice(patch: &Patch, plan: &Plan, v: &mut PVoice, vi: usize, sc: &mut Scr
         }
         s0 = s1;
     }
+    for (i, &(from, _)) in patch.feedback.iter().enumerate() {
+        for k in 0..n {
+            v.fb[i][(v.fb_at + k) % FEEDBACK_DELAY] = sc.regs[from as usize][k];
+        }
+    }
+    v.fb_at = (v.fb_at + n) % FEEDBACK_DELAY;
 }
 
 fn reg_at(sc: &Scratch, i: u8, k: usize, default: f32) -> f32 {

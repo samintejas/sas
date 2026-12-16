@@ -77,6 +77,12 @@ pub fn ranged(kind: &str) -> bool {
     kind == SAMPLER || kind == BASS_808
 }
 
+/// Is `kind` an instrument of its own (drum rack, sampler, 808) or a note
+/// router, rather than a module of the voice patch?
+pub fn native(kind: &str) -> bool {
+    ranged(kind) || kind == DRUM_RACK || kind == NOTE_SPLIT
+}
+
 /// Bits `lo..=hi` (pitches).
 pub fn pitch_mask(lo: u8, hi: u8) -> u128 {
     let (lo, hi) = (lo.min(127), hi.min(127));
