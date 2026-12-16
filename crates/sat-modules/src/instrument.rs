@@ -66,8 +66,9 @@ pub const CV_TO_NOTES: &str = "cv_to_notes";
 /// Splits notes by key: one notes input, [`SPLIT_OUTS`] notes outputs,
 /// each passing the notes in its own key range (parameters `lo1`/`hi1`
 /// to `lo4`/`hi4`), to send each part to its own sampler or 808.
-pub const KEY_SPLIT: &str = "key_split";
-/// Outputs of a key split.
+/// (Stored as `key_split`, its first name, so saved sets keep loading.)
+pub const NOTE_SPLIT: &str = "key_split";
+/// Outputs of a note split.
 pub const SPLIT_OUTS: usize = 4;
 
 /// Can `kind` be one of several instruments layered on a track (a
@@ -76,10 +77,60 @@ pub fn ranged(kind: &str) -> bool {
     kind == SAMPLER || kind == BASS_808
 }
 
-/// The key range of output `out` ("1"–"4") of a key split.
+/// Bits `lo..=hi` (pitches).
+pub fn pitch_mask(lo: u8, hi: u8) -> u128 {
+    let (lo, hi) = (lo.min(127), hi.min(127));
+    if lo > hi {
+        return 0;
+    }
+    let top = if hi == 127 { u128::MAX } else { (1u128 << (hi + 1)) - 1 };
+    top & !((1u128 << lo) - 1)
+}
+
+/// The notes that reach module `m`'s notes input: (where they come from,
+/// pitches), where `None` means any of the track's sources. A source or a
+/// CV to Notes cabled in passes all its notes, a note split its range of
+/// what reaches it; nothing cabled hears everything.
+pub fn heard(doc: &sat_doc::Document, m: &sat_doc::Module) -> Vec<(Option<sat_doc::ModuleId>, u128)> {
+    heard_at(doc, m, 0)
+}
+
+fn heard_at(doc: &sat_doc::Document, m: &sat_doc::Module, depth: usize) -> Vec<(Option<sat_doc::ModuleId>, u128)> {
+    let mut out = Vec::new();
+    let mut cabled = false;
+    for k in doc.cables_on(m.zone) {
+        if !matches!(&k.to, sat_doc::Endpoint::Port(p) if p.module == m.id && p.port == "notes") {
+            continue;
+        }
+        cabled = true;
+        match doc.modules.get(&k.from.module) {
+            Some(f) if f.kind == NOTE_SPLIT => {
+                if depth >= 8 {
+                    continue;
+                }
+                let Some((lo, hi)) = split_range(f, &k.from.port) else { continue };
+                let range = pitch_mask(lo, hi);
+                out.extend(heard_at(doc, f, depth + 1).into_iter().map(|(s, p)| (s, p & range)));
+            }
+            Some(f) => out.push((Some(f.id), u128::MAX)),
+            None => {}
+        }
+    }
+    if !cabled {
+        out.push((None, u128::MAX));
+    }
+    out
+}
+
+/// The pitches of `source`'s notes that `m` plays (see [`heard`]).
+pub fn plays_from(doc: &sat_doc::Document, m: &sat_doc::Module, source: sat_doc::ModuleId) -> u128 {
+    heard(doc, m).into_iter().filter(|(s, _)| s.is_none_or(|s| s == source)).fold(0, |a, (_, p)| a | p)
+}
+
+/// The key range of output `out` ("1"–"4") of a note split.
 pub fn split_range(m: &sat_doc::Module, out: &str) -> Option<(u8, u8)> {
     let i: usize = out.parse().ok().filter(|i| (1..=SPLIT_OUTS).contains(i))?;
-    let spec = params(KEY_SPLIT);
+    let spec = params(NOTE_SPLIT);
     let get = |k: usize| {
         let s = &spec[k];
         s.clamp(m.params.get(s.key).copied().unwrap_or(s.default)).round() as u8
@@ -125,7 +176,7 @@ pub const MODULES: [(&str, &str); 26] = [
     (LOGIC, "logic"),
     (CLOCK_DIV, "clock div"),
     (CV_TO_NOTES, "cv to notes"),
-    (KEY_SPLIT, "key split"),
+    (NOTE_SPLIT, "note split"),
     (DRUM_RACK, "drum rack"),
     (BASS_808, "808"),
     (SAMPLER, "sampler"),
@@ -191,7 +242,7 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         FOLD => &FOLD_PORTS,
         SPREAD => &SPREAD_PORTS,
         CV_TO_NOTES => &CV_NOTES_PORTS,
-        KEY_SPLIT => &SPLIT_PORTS,
+        NOTE_SPLIT => &SPLIT_PORTS,
         DRUM_RACK | BASS_808 | SAMPLER => &NOTES_ONLY,
         _ => &[],
     }
@@ -324,7 +375,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         FOLD => &FOLD_P,
         SPREAD => &SPREAD_P,
         CV_TO_NOTES => &CV_NOTES_P,
-        KEY_SPLIT => &SPLIT_P,
+        NOTE_SPLIT => &SPLIT_P,
         _ => &[],
     }
 }

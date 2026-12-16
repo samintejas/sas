@@ -1017,7 +1017,7 @@ fn cv_to_notes_plays_the_drum_rack() {
 }
 
 #[test]
-fn a_key_split_sends_each_range_to_its_own_808() {
+fn a_note_split_sends_each_range_to_its_own_808() {
     use sat_modules::instrument as ins;
     let mut s = song();
     let g = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
@@ -1026,7 +1026,7 @@ fn a_key_split_sends_each_range_to_its_own_808() {
     s.h.apply("808", [op]).unwrap();
     let one = render(s.h.doc(), 48_000);
     assert!(rms(&one.0) > 0.01);
-    let (split, op) = sat_modules::add_module(s.h.doc(), g, ins::KEY_SPLIT, (0.0, 300.0));
+    let (split, op) = sat_modules::add_module(s.h.doc(), g, ins::NOTE_SPLIT, (0.0, 300.0));
     s.h.apply("split", [op]).unwrap();
     let cable = |h: &mut sat_doc::History, a: ModuleId, pa: &str, b: ModuleId| {
         let ops = sat_modules::patch(h.doc(), &PortRef::new(a, pa), &PortRef::new(b, "notes"), None).unwrap();

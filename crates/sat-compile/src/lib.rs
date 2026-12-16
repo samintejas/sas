@@ -1028,36 +1028,18 @@ fn build_instrument(
     Some((NodeKind::Synth(Box::new(s)), targets))
 }
 
-/// The notes a sampler or 808 plays: those of the sources cabled into its
-/// notes input (a CV to Notes counts as one), through any key splits on
-/// the way; with nothing cabled, every note.
+/// The notes a sampler or 808 plays, by feed (see [`ins::heard`]).
 fn keys(doc: &Document, m: &Module, feeds: &[ModuleId]) -> Keys {
-    notes_into(doc, m, feeds, 0)
-}
-
-fn notes_into(doc: &Document, m: &Module, feeds: &[ModuleId], depth: usize) -> Keys {
     let mut keys = Keys::NONE;
-    let mut cabled = false;
-    for k in doc.cables_on(m.zone) {
-        if !matches!(&k.to, Endpoint::Port(p) if p.module == m.id && p.port == "notes") {
-            continue;
-        }
-        cabled = true;
-        match doc.modules.get(&k.from.module) {
-            Some(f) if f.kind == ins::CV_TO_NOTES => keys.by_feed[sat_engine::CV_FEED as usize] = u128::MAX,
-            Some(f) if feeds.contains(&f.id) => keys.by_feed[feed_of(feeds, f.id) as usize] = u128::MAX,
-            Some(f) if f.kind == ins::KEY_SPLIT && depth < 8 => {
-                let Some((lo, hi)) = ins::split_range(f, &k.from.port) else { continue };
-                let range = sat_engine::pitch_range(lo, hi);
-                let inner = notes_into(doc, f, feeds, depth + 1);
-                for (a, b) in keys.by_feed.iter_mut().zip(inner.by_feed) {
-                    *a |= b & range;
-                }
-            }
-            _ => {}
+    for (from, pitches) in ins::heard(doc, m) {
+        match from.and_then(|f| doc.modules.get(&f)) {
+            None => keys.by_feed.iter_mut().for_each(|k| *k |= pitches),
+            Some(f) if f.kind == ins::CV_TO_NOTES => keys.by_feed[sat_engine::CV_FEED as usize] |= pitches,
+            Some(f) if feeds.contains(&f.id) => keys.by_feed[feed_of(feeds, f.id) as usize] |= pitches,
+            Some(_) => {}
         }
     }
-    if cabled { keys } else { Keys::ALL }
+    keys
 }
 
 /// `i`, also played by the CV to Notes module of `grid`'s patch modules
@@ -1678,7 +1660,7 @@ mod tests {
     #[test]
     fn every_module_fits_its_engine() {
         for (k, _) in ins::MODULES {
-            if k == ins::DRUM_RACK || k == ins::SAMPLER || k == ins::BASS_808 || k == ins::KEY_SPLIT {
+            if k == ins::DRUM_RACK || k == ins::SAMPLER || k == ins::BASS_808 || k == ins::NOTE_SPLIT {
                 continue;
             }
             assert!(vkind(k).is_some(), "{k} has no voice module");

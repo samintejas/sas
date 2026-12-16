@@ -5,7 +5,7 @@
 //! A clip name selects that clip and shows it in the bottom panel. A fourth
 //! argument `grid` shows the selected clip's source grid instead of the arrangement.
 //! `SAT_PALETTE=<query>` draws the command palette open with that query.
-//! `SAT_GRID_MENU=1` draws a grid view with its add-module menu open.
+//! `SAT_BROWSER_QUERY=<text>` types a search into the browser (with `SAT_DOCK=browser`).
 //! `SAT_GRID_CLIPS=<n>` adds n clips to the selected clip's track (to fill the clip dock);
 //! `SAT_GRID_SCROLL=<px>` scrolls the clip dock. `SAT_FOLD=<mask>` folds patch regions
 //! (1 source, 2 instrument, 4 fx). `SAT_ZOOM=<zoom>` zooms the patch canvas (scrolled to its start).
@@ -20,7 +20,7 @@
 //! cutoff and whose cv drives the lfo's rate
 //! `SAT_CVNOTES=1` adds an lfo and a random into a CV to Notes that plays the selected clip's drum rack (or other
 //! note-taking instrument).
-//! `SAT_LAYERS=1` gives the selected clip's sampler two more samplers of the same sound, and a key split
+//! `SAT_LAYERS=1` gives the selected clip's sampler two more samplers of the same sound, and a note split
 //! sending each its own range of the track's source.
 //! `SAT_PRESET=name|menu` picks the selected clip's track's instrument modules for a preset and shows the name box
 //! (`name`), or lists three saved presets in the browser (`menu`, with `SAT_DOCK=browser`).
@@ -649,8 +649,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let set = |m, k: &str, v| Op::SetValue { target: ParamTarget::Module { module: m, param: k.into() }, value: v };
         h.apply("tunes", [set(all[1], "tune", -12.0), set(all[2], "tune", 7.0)]).unwrap();
-        // one key split sends a range to each sampler
-        let (split, op) = sat_modules::add_module(h.doc(), zone, ins::KEY_SPLIT, (x0, y0));
+        // one note split sends a range to each sampler
+        let (split, op) = sat_modules::add_module(h.doc(), zone, ins::NOTE_SPLIT, (x0, y0));
         h.apply("split", [op]).unwrap();
         let moves: Vec<Op> = all
             .iter()
@@ -660,13 +660,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .collect();
         h.apply("move", moves).unwrap();
-        let ranges = [(60.0, 71.0), (0.0, 59.0), (72.0, 127.0)];
+        let ranges = [(40.0, 47.0), (0.0, 39.0), (48.0, 127.0)];
         let mut ops = Vec::new();
         for (i, (lo, hi)) in ranges.iter().enumerate() {
             ops.push(set(split, &format!("lo{}", i + 1), *lo));
             ops.push(set(split, &format!("hi{}", i + 1), *hi));
         }
         h.apply("ranges", ops).unwrap();
+        // the split takes over the sampler's own cable
+        let old: Vec<Op> = h
+            .doc()
+            .cables
+            .values()
+            .filter(|k| matches!(&k.to, sat_doc::Endpoint::Port(p) if p.module == first.id))
+            .map(|k| Op::Disconnect { id: k.id })
+            .collect();
+        h.apply("unplug", old).unwrap();
         if let Some(ops) = sat_modules::patch(h.doc(), &PortRef::new(src, "notes"), &PortRef::new(split, "notes"), None)
         {
             h.apply("cable", ops).unwrap();
@@ -820,7 +829,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         view,
         grid: &sat_ui::patch::PatchView {
-            menu: std::env::var_os("SAT_GRID_MENU").is_some(),
             knob: mod_knob,
             selected: mod_src,
             open_mods: mod_open,

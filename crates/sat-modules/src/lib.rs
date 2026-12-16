@@ -438,7 +438,7 @@ fn upstream(doc: &Document, module: ModuleId, port: &str) -> Option<ModuleId> {
 pub fn shapes_notes(doc: &Document, target: &ParamTarget) -> bool {
     match target {
         ParamTarget::Module { module, .. } => {
-            doc.modules.get(module).is_some_and(|m| makes_notes(&m.kind) || m.kind == instrument::KEY_SPLIT)
+            doc.modules.get(module).is_some_and(|m| makes_notes(&m.kind) || m.kind == instrument::NOTE_SPLIT)
         }
         ParamTarget::Macro { zone: grid, index } => macros::drives_notes(doc, *grid, *index),
         _ => false,
