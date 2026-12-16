@@ -80,6 +80,12 @@ pub enum Act {
     SavePreset,
     /// The track's whole patch as a preset.
     SavePatchPreset,
+    /// The picked modules as one group.
+    Group,
+    /// Opens or closes the module's group.
+    ToggleGroup,
+    /// Takes the module's group apart (its modules stay).
+    Ungroup,
 }
 
 /// One row: a label, a shortcut hint, and what it does (`None` greys it out).

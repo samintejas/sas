@@ -145,7 +145,8 @@ pub fn zone_for(doc: &Document, track: TrackId, kind: &str) -> Option<ZoneId> {
 /// Ops that put `preset` on `track`: each module in its own zone, offset
 /// by `at(zone)` (where the group's corner goes there), with its cables
 /// and routes. Modules whose zone the track lacks, sounds the project
-/// doesn't have and cables the zones don't allow are left out. Returns the
+/// doesn't have and cables the zones don't allow are left out. Several
+/// modules are grouped as one card, named after the preset. Returns the
 /// new modules too.
 pub fn place(
     doc: &Document,
@@ -199,7 +200,15 @@ pub fn place(
         route.polarity = r.polarity;
         ops.push(Op::SetModRoute { id, route: Some(route) });
     }
-    (ids.into_iter().flatten().map(|(m, _)| m).collect(), ops)
+    let made: Vec<ModuleId> = ids.into_iter().flatten().map(|(m, _)| m).collect();
+    // several modules land as one card, opened with a double-click
+    if made.len() > 1 {
+        let id = sat_doc::GroupId::new();
+        let group =
+            sat_doc::Group { id, name: preset.name.clone(), members: made.iter().copied().collect(), open: false };
+        ops.push(Op::SetGroup { id, group: Some(group) });
+    }
+    (made, ops)
 }
 
 /// A preset as the text of its file.
@@ -260,6 +269,9 @@ mod tests {
         // the group keeps its shape: the lfo is still 500 below the top
         let w = made.iter().find(|m| d.modules[*m].name == "wobble").unwrap();
         assert!(d.modules[w].pos.1 >= 500.0);
+        // and lands as one card, closed, named after the preset
+        let g = d.group_of(made[0]).expect("grouped");
+        assert_eq!((g.name.as_str(), g.members.len(), g.open), ("wobble bass", n_mods, false));
         // a part of it: only what's between the picked modules
         let part = capture(&doc, &[ids[2], lfo], "two");
         assert_eq!(part.modules.len(), 2);

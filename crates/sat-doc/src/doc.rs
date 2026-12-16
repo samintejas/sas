@@ -75,6 +75,9 @@ pub struct Document {
     /// Modulation routes (module outputs driving knobs).
     #[serde(default, skip_serializing_if = "OrdMap::is_empty")]
     pub mod_routes: OrdMap<ModRouteId, ModRoute>,
+    /// Groups of modules shown as one card.
+    #[serde(default, skip_serializing_if = "OrdMap::is_empty")]
+    pub groups: OrdMap<GroupId, Group>,
 }
 
 impl Document {
@@ -131,7 +134,13 @@ impl Document {
             auto_slots: OrdMap::new(),
             midi_map: OrdMap::new(),
             mod_routes: OrdMap::new(),
+            groups: OrdMap::new(),
         }
+    }
+
+    /// The group `module` is in.
+    pub fn group_of(&self, module: ModuleId) -> Option<&Group> {
+        self.groups.values().find(|g| g.members.contains(&module))
     }
 
     /// The master track.

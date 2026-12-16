@@ -5,6 +5,8 @@
 //! the jump buttons, keys 1 to 3, or a click in its region) is where new
 //! modules go. It takes the place of the arrange view; the bottom panel stays.
 
+use std::collections::HashMap;
+
 use sat_doc::*;
 use sat_modules::euclid::Params;
 use sat_modules::{PortKind, PortSpec};
@@ -261,6 +263,40 @@ pub struct Card {
     pub mod_add: Option<Rect>,
     /// The map button, on modules whose outputs can modulate.
     pub map: Option<Rect>,
+    /// On a closed group's card (`module` is its first module): the group.
+    pub group: Option<GroupId>,
+    /// A closed group's ports: those of its modules that cables to the
+    /// rest of the patch use.
+    pub gports: Vec<GroupPort>,
+}
+
+/// A port on a closed group's card: one of its modules' ports.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupPort {
+    /// The module.
+    pub module: ModuleId,
+    /// Its port.
+    pub key: &'static str,
+    /// An input (on the card's left) or an output (on its right).
+    pub input: bool,
+    /// Where the dot is.
+    pub at: Point,
+    /// "module · port".
+    pub label: String,
+}
+
+/// An opened group: an outline round each of its modules (they may sit
+/// among others), and a name tab over the top-left one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupFrame {
+    /// The group.
+    pub group: GroupId,
+    /// Its modules' cards.
+    pub cards: Vec<Rect>,
+    /// Its name tab above the frame (drag to move the group).
+    pub label: Rect,
+    /// The close button in the tab.
+    pub close: Rect,
 }
 
 /// One row of a card's mod list: a route into one of the module's knobs.
@@ -375,6 +411,11 @@ pub enum PatchHit {
     Module(ModuleId),
     /// A source's switch: on or off in the selected clip.
     Plays(ModuleId),
+    /// A closed group's card, or an opened group's name tab: drag to
+    /// move the group, double-click to open or close it.
+    Group(GroupId),
+    /// An opened group's close button.
+    GroupClose(GroupId),
     /// Empty canvas.
     Canvas,
     /// Nothing.
@@ -421,6 +462,8 @@ pub struct PatchLayout {
     pub cards: Vec<Card>,
     /// Cables.
     pub wires: Vec<Wire>,
+    /// Opened groups' frames.
+    pub frames: Vec<GroupFrame>,
 }
 
 fn is_source(kind: &str) -> bool {
@@ -882,6 +925,8 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
             mod_rows: Vec::new(),
             mod_add: None,
             map: None,
+            group: None,
+            gports: Vec::new(),
         };
     }
     let preview = if is_source(&m.kind) || is_sampler(&m.kind) || is_plugin(&m.kind) {
@@ -955,6 +1000,8 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
         mod_rows: Vec::new(),
         mod_add: None,
         map: None,
+        group: None,
+        gports: Vec::new(),
     }
 }
 
@@ -1052,6 +1099,7 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
             }
         }
     }
+    let (frames, redirect) = groups(doc, &mut cards, compact);
     let minimap = minimap(&spans, &cards, canvas, world, view.scroll);
     // sources that feed the instrument switch on and off per clip
     let feeds = sat_modules::feeds(doc, track);
@@ -1060,8 +1108,13 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
         c.plays = Some(Rect::new(c.rect.x1 - 26.0, hy - 9.0, c.rect.x1 - 8.0, hy + 9.0));
     }
     let out_at = |pr: &PortRef| -> Option<(Point, PortKind)> {
-        let c = cards.iter().find(|c| c.module == pr.module)?;
-        let p = c.outs.iter().find(|(k, _)| *k == pr.port).map(|(_, p)| *p).or(c.outs.first().map(|(_, p)| *p))?;
+        let p = match redirect.get(&(pr.module, pr.port.as_str())) {
+            Some(p) => *p,
+            None => {
+                let c = cards.iter().find(|c| c.module == pr.module && c.group.is_none())?;
+                c.outs.iter().find(|(k, _)| *k == pr.port).map(|(_, p)| *p).or(c.outs.first().map(|(_, p)| *p))?
+            }
+        };
         let kind = sat_modules::ports(&doc.modules[&pr.module].kind)
             .iter()
             .find(|s| s.key == pr.port)
@@ -1076,9 +1129,13 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
             let (from, kind) = out_at(&k.from)?;
             let to = match &k.to {
                 Endpoint::Inlet(_) => return None,
-                Endpoint::Port(p) => {
-                    cards.iter().find(|c| c.module == p.module)?.ins.iter().find(|(key, _)| *key == p.port)?.1
-                }
+                Endpoint::Port(p) => match redirect.get(&(p.module, p.port.as_str())) {
+                    Some(at) => *at,
+                    None => {
+                        let c = cards.iter().find(|c| c.module == p.module && c.group.is_none())?;
+                        c.ins.iter().find(|(key, _)| *key == p.port)?.1
+                    }
+                },
             };
             Some(Wire { cable: k.id, from, to, kind })
         })
@@ -1105,7 +1162,117 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
         minimap,
         cards,
         wires,
+        frames,
     })
+}
+
+/// Height of an opened group's name tab.
+pub const GROUP_TAB_H: f64 = 22.0;
+
+/// Folds each closed group's cards into one card (with the ports cables
+/// to the rest of the patch use), and frames each opened group's cards.
+/// Returns the frames, and where each grouped port's cables now end.
+fn groups(
+    doc: &Document,
+    cards: &mut Vec<Card>,
+    compact: Option<f64>,
+) -> (Vec<GroupFrame>, HashMap<(ModuleId, &'static str), Point>) {
+    let mut frames = Vec::new();
+    let mut redirect = HashMap::new();
+    for g in doc.groups.values() {
+        let inside: Vec<usize> =
+            (0..cards.len()).filter(|&i| cards[i].group.is_none() && g.members.contains(&cards[i].module)).collect();
+        let Some(&first) = inside.first() else { continue };
+        let bounds = inside.iter().map(|&i| cards[i].rect).fold(cards[first].rect, |a, r| a.union(r));
+        // its top-left module's corner
+        let o = inside
+            .iter()
+            .map(|&i| cards[i].rect.origin())
+            .min_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)))
+            .unwrap_or(bounds.origin());
+        if g.open {
+            let w = (g.name.chars().count() as f64 * 7.5 + 44.0).max(90.0);
+            let label = Rect::new(o.x, o.y - GROUP_TAB_H - 3.0, o.x + w, o.y - 3.0);
+            let close = Rect::new(label.x1 - 20.0, label.y0 + 3.0, label.x1 - 4.0, label.y1 - 3.0);
+            frames.push(GroupFrame {
+                group: g.id,
+                cards: inside.iter().map(|&i| cards[i].rect).collect(),
+                label,
+                close,
+            });
+            continue;
+        }
+        // the ports cables from outside the group use, top to bottom
+        let in_group = |m: ModuleId| g.members.contains(&m);
+        let mut ports: Vec<(ModuleId, &'static str, bool, f64)> = Vec::new();
+        for k in doc.cables.values() {
+            let Endpoint::Port(to) = &k.to else { continue };
+            let ends = [(k.from.module, k.from.port.as_str(), false), (to.module, to.port.as_str(), true)];
+            if in_group(k.from.module) == in_group(to.module) {
+                continue;
+            }
+            let (m, key, input) = if in_group(k.from.module) { ends[0] } else { ends[1] };
+            let Some(spec) =
+                doc.modules.get(&m).and_then(|md| sat_modules::ports(&md.kind).iter().find(|q| q.key == key))
+            else {
+                continue;
+            };
+            let c = &cards[inside.iter().copied().find(|&i| cards[i].module == m).unwrap_or(first)];
+            let y =
+                if input { &c.ins } else { &c.outs }.iter().find(|(q, _)| *q == key).map_or(c.rect.y0, |(_, p)| p.y);
+            if !ports.iter().any(|(pm, pk, pi, _)| *pm == m && *pk == spec.key && *pi == input) {
+                ports.push((m, spec.key, input, y));
+            }
+        }
+        ports.sort_by(|a, b| a.3.total_cmp(&b.3));
+        let head = compact.map_or(HEADER_H, compact_header);
+        let rows = ports.iter().filter(|p| p.2).count().max(ports.iter().filter(|p| !p.2).count());
+        let foot = if compact.is_some() { 6.0 } else { 24.0 };
+        // where its top-left module is, so it doesn't land on modules beside it
+        let rect = Rect::new(o.x, o.y, o.x + CARD_W + 40.0, o.y + head + PORT_H * rows as f64 + foot);
+        let header = Rect::new(rect.x0, rect.y0, rect.x1, rect.y0 + head);
+        let (mut ni, mut no) = (0, 0);
+        let gports: Vec<GroupPort> = ports
+            .into_iter()
+            .map(|(m, key, input, _)| {
+                let row = if input { &mut ni } else { &mut no };
+                let y = header.y1 + PORT_H * (*row as f64 + 0.5);
+                *row += 1;
+                let at = Point::new(if input { rect.x0 } else { rect.x1 }, y);
+                redirect.insert((m, key), at);
+                let name = doc.modules.get(&m).map_or("?", |md| md.name.as_str());
+                GroupPort { module: m, key, input, at, label: format!("{name} · {key}") }
+            })
+            .collect();
+        let mut c = cards[first].clone();
+        c.rect = rect;
+        c.header = header;
+        c.group = Some(g.id);
+        c.gports = gports;
+        c.ins.clear();
+        c.outs.clear();
+        c.power = None;
+        c.plays = None;
+        c.preview = None;
+        c.params.clear();
+        c.pads.clear();
+        c.add_pad = None;
+        c.mods.clear();
+        c.face.clear();
+        c.rings.clear();
+        c.mod_chip = None;
+        c.mod_rows.clear();
+        c.mod_add = None;
+        c.map = None;
+        let mut i = 0;
+        cards.retain(|_| {
+            let keep = !inside.contains(&i);
+            i += 1;
+            keep
+        });
+        cards.push(c);
+    }
+    (frames, redirect)
 }
 
 impl PatchLayout {
@@ -1147,6 +1314,15 @@ impl PatchLayout {
         let pt = self.to_world(pt);
         let grab = PORT_GRAB / self.zoom.min(1.0);
         for c in self.cards.iter().rev() {
+            if let Some(gp) = c.gports.iter().find(|q| (q.at - pt).hypot() <= grab) {
+                return if gp.input { PatchHit::In(gp.module, gp.key) } else { PatchHit::Out(gp.module, gp.key) };
+            }
+            if let Some(g) = c.group {
+                if c.rect.contains(pt) {
+                    return PatchHit::Group(g);
+                }
+                continue;
+            }
             if let Some((k, _)) = c.outs.iter().find(|(_, p)| (*p - pt).hypot() <= grab) {
                 return PatchHit::Out(c.module, k);
             }
@@ -1224,6 +1400,14 @@ impl PatchLayout {
             }
             return PatchHit::Module(c.module);
         }
+        for f in &self.frames {
+            if f.close.contains(pt) {
+                return PatchHit::GroupClose(f.group);
+            }
+            if f.label.contains(pt) {
+                return PatchHit::Group(f.group);
+            }
+        }
         PatchHit::Canvas
     }
 
@@ -1255,7 +1439,12 @@ impl PatchLayout {
         let grab = PORT_GRAB * 2.0 / self.zoom.min(1.0);
         self.cards
             .iter()
-            .flat_map(|c| c.ins.iter().map(move |(k, p)| (c.module, *k, *p)))
+            .flat_map(|c| {
+                c.ins
+                    .iter()
+                    .map(move |(k, p)| (c.module, *k, *p))
+                    .chain(c.gports.iter().filter(|q| q.input).map(|q| (q.module, q.key, q.at)))
+            })
             .map(|(m, k, p)| (m, k, (p - pt).hypot()))
             .filter(|(_, _, d)| *d <= grab)
             .min_by(|a, b| a.2.total_cmp(&b.2))
@@ -1423,6 +1612,19 @@ pub fn draw(
         .collect();
     // cables under the cards
     zoomed(p, &l, |p| {
+        // opened groups: a frame round their modules, the name on a tab
+        for f in &l.frames {
+            let Some(g) = doc.groups.get(&f.group) else { continue };
+            for r in &f.cards {
+                p.rrect(r.inflate(5.0, 5.0), 9.0, c.text_max.alpha(0.03));
+                p.rrect_stroke(r.inflate(5.0, 5.0), 9.0, 1.0, c.text_secondary.alpha(0.5));
+            }
+            p.rrect(f.label, 5.0, c.bg_control);
+            p.rrect_stroke(f.label.inset(-0.5), 5.0, 1.0, c.border_default);
+            let style = TextStyle::mono(11.0, c.text_strong).medium();
+            p.text_fit(f.label.x0 + 8.0, f.label.center().y, &g.name, &style, f.close.x0 - f.label.x0 - 12.0);
+            icons::draw(p, Icon::ChevronUp, f.close.inset(2.0), c.text_secondary);
+        }
         for w in l.wires.iter().filter(|w| back.contains(&w.cable)) {
             let col = port_color(th, w.kind);
             // under every card between its ends
@@ -1492,6 +1694,33 @@ pub fn draw(
             p.rrect(Rect::new(r.x0 + 6.0, r.y0, r.x1 - 6.0, r.y0 + 2.0), 1.0, zc.alpha(0.9));
             p.hline(r.x0 + 1.0, r.x1 - 1.0, card.header.y1, c.border_subtle);
             let hy = card.header.center().y;
+            if let Some(g) = card.group.and_then(|g| doc.groups.get(&g)) {
+                // a closed group: its name, how many modules, its ports
+                let size = if l.zoom < COMPACT_BELOW { compact_text(l.zoom) } else { 12.0 };
+                let style = TextStyle::mono(size, c.text_max).medium();
+                let n = format!("{}", g.members.len());
+                let count = TextStyle::mono(size * 0.85, c.text_secondary);
+                p.text(r.x1 - 10.0, hy, &n, &count, Align::Right);
+                p.text_fit(r.x0 + 12.0, hy, &g.name, &style, r.width() - 48.0);
+                if l.zoom >= COMPACT_BELOW {
+                    let small = TextStyle::mono(10.0, c.text_secondary);
+                    for gp in &card.gports {
+                        if gp.input {
+                            let w = if card.gports.iter().any(|q| !q.input) {
+                                r.width() / 2.0 - 14.0
+                            } else {
+                                r.width() - 24.0
+                            };
+                            p.text_fit(r.x0 + 12.0, gp.at.y, &gp.label, &small, w);
+                        } else {
+                            p.text(r.x1 - 12.0, gp.at.y, &gp.label, &small, Align::Right);
+                        }
+                    }
+                    let hint = TextStyle::mono(9.5, c.text_secondary.alpha(0.7));
+                    p.text(r.center().x, r.y1 - 12.0, "double-click to open", &hint, Align::Center);
+                }
+                continue;
+            }
             if l.zoom < COMPACT_BELOW {
                 // zoomed out: the name, big enough to read, and the ports
                 let size = compact_text(l.zoom);
@@ -1729,6 +1958,11 @@ pub fn draw(
     // port dots over the cards
     zoomed(p, &l, |p| {
         for card in &l.cards {
+            for gp in &card.gports {
+                let col = port_color(th, port_kind(doc, gp.module, gp.key));
+                let patched = l.wires.iter().any(|w| if gp.input { w.to == gp.at } else { w.from == gp.at });
+                port_dot(p, th, gp.at, col, patched);
+            }
             let kind = |k: &str| port_kind(doc, card.module, k);
             for (k, at) in &card.outs {
                 // an output that modulates knobs counts as patched, with a ring in its colour
