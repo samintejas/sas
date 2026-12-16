@@ -16,10 +16,6 @@ use crate::paint::{Align, Painter, TextStyle};
 
 /// Height of the breadcrumb bar.
 pub const BAR_H: f64 = crate::area::HEADER_H;
-/// Size of a wired clip's tag on the canvas (when the clip bank is hidden).
-pub const TAG_W: f64 = 120.0;
-/// Height of a clip tag.
-pub const TAG_H: f64 = 22.0;
 /// Width of a module card.
 pub const CARD_W: f64 = 172.0;
 /// Width of a drum rack's card (its pad rows hold four knobs).
@@ -231,6 +227,9 @@ pub struct Card {
     pub header: Rect,
     /// The bypass switch, on effects.
     pub power: Option<Rect>,
+    /// On sources that feed the instrument: the switch that turns it on or
+    /// off in the selected clip.
+    pub plays: Option<Rect>,
     /// Output ports: key and where the dot is.
     pub outs: Vec<(&'static str, Point)>,
     /// Input ports: key and where the dot is.
@@ -295,17 +294,6 @@ pub struct PadRow {
     pub remove: Rect,
 }
 
-/// A clip's row in the dock.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DockRow {
-    /// The clip.
-    pub clip: ClipId,
-    /// The row.
-    pub rect: Rect,
-    /// The inlet dot.
-    pub inlet: Point,
-}
-
 /// A cable's ends on screen.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Wire {
@@ -317,8 +305,6 @@ pub struct Wire {
     pub to: Point,
     /// What it carries.
     pub kind: PortKind,
-    /// The clip it plays, for cables into a clip.
-    pub clip: Option<ClipId>,
 }
 
 /// What is under a point in the grid view.
@@ -387,10 +373,8 @@ pub enum PatchHit {
     Map(ModuleId),
     /// Elsewhere on a module.
     Module(ModuleId),
-    /// A clip's inlet.
-    Inlet(ClipId),
-    /// A clip's tag or bank card.
-    Row(ClipId),
+    /// A source's switch: on or off in the selected clip.
+    Plays(ModuleId),
     /// Empty canvas.
     Canvas,
     /// Nothing.
@@ -433,15 +417,8 @@ pub struct PatchLayout {
     pub world: Rect,
     /// The overview in the canvas's corner, when the patch doesn't fit.
     pub minimap: Option<Minimap>,
-    /// Where clip inlets may sit: the clip bank's list when the patch is
-    /// linked to it, else the canvas (wired clips as tags in its corner).
-    pub dock_list: Rect,
-    /// The clip bank shows the inlets (see [`PatchLayout::link_bank`]).
-    pub linked: bool,
     /// Module cards, in drawing order.
     pub cards: Vec<Card>,
-    /// The track's clip inlets: bank cards when linked, else tags for wired clips.
-    pub rows: Vec<DockRow>,
     /// Cables.
     pub wires: Vec<Wire>,
 }
@@ -891,6 +868,7 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
             rect,
             header,
             power,
+            plays: None,
             outs,
             ins,
             preview: None,
@@ -963,6 +941,7 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
         rect,
         header,
         power,
+        plays: None,
         outs,
         ins,
         preview,
@@ -1095,18 +1074,12 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
         }
     }
     let minimap = minimap(&spans, &cards, canvas, world, view.scroll);
-    // wired clips as tags stacked up the canvas's bottom left (the clip bank
-    // takes over when it's showing: link_bank)
-    let rows: Vec<DockRow> = doc
-        .clips_on(track)
-        .filter(|c| doc.inlet_cable(c.id).is_some())
-        .enumerate()
-        .map(|(i, c)| {
-            let y1 = canvas.y1 - 10.0 - i as f64 * (TAG_H + 4.0);
-            let rect = Rect::new(canvas.x0 + 8.0, y1 - TAG_H, canvas.x0 + 8.0 + TAG_W, y1);
-            DockRow { clip: c.id, rect, inlet: Point::new(rect.x1, rect.center().y) }
-        })
-        .collect();
+    // sources that feed the instrument switch on and off per clip
+    let feeds = sat_modules::feeds(doc, track);
+    for c in cards.iter_mut().filter(|c| feeds.contains(&c.module) && compact.is_none()) {
+        let hy = c.header.center().y;
+        c.plays = Some(Rect::new(c.rect.x1 - 26.0, hy - 9.0, c.rect.x1 - 8.0, hy + 9.0));
+    }
     let out_at = |pr: &PortRef| -> Option<(Point, PortKind)> {
         let c = cards.iter().find(|c| c.module == pr.module)?;
         let p = c.outs.iter().find(|(k, _)| *k == pr.port).map(|(_, p)| *p).or(c.outs.first().map(|(_, p)| *p))?;
@@ -1123,20 +1096,12 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
         .filter_map(|k| {
             let (from, kind) = out_at(&k.from)?;
             let to = match &k.to {
-                Endpoint::Inlet(c) => {
-                    // the tags don't zoom: their inlet, in canvas space
-                    let at = rows.iter().find(|r| r.clip == *c)?.inlet;
-                    canvas.origin() + (at - canvas.origin()) / zoom
-                }
+                Endpoint::Inlet(_) => return None,
                 Endpoint::Port(p) => {
                     cards.iter().find(|c| c.module == p.module)?.ins.iter().find(|(key, _)| *key == p.port)?.1
                 }
             };
-            let clip = match &k.to {
-                Endpoint::Inlet(c) => Some(*c),
-                Endpoint::Port(_) => None,
-            };
-            Some(Wire { cable: k.id, from, to, kind, clip })
+            Some(Wire { cable: k.id, from, to, kind })
         })
         .collect();
     Some(PatchLayout {
@@ -1156,10 +1121,7 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
         zoom,
         world,
         minimap,
-        dock_list: canvas,
-        linked: false,
         cards,
-        rows,
         wires,
     })
 }
@@ -1199,16 +1161,6 @@ impl PatchLayout {
         if self.add_module.contains(pt) {
             return PatchHit::AddModule;
         }
-        if !self.canvas.contains(pt) && !self.dock_list.inflate(PORT_GRAB, 0.0).contains(pt) {
-            return PatchHit::Nothing;
-        }
-        // clip inlets: tags on the canvas, or cards in the clip bank the canvas
-        if let Some(r) = self.visible_rows().find(|r| (r.inlet - pt).hypot() <= PORT_GRAB) {
-            return PatchHit::Inlet(r.clip);
-        }
-        if let Some(r) = self.visible_rows().find(|r| r.rect.contains(pt)) {
-            return PatchHit::Row(r.clip);
-        }
         if !self.canvas.contains(pt) {
             return PatchHit::Nothing;
         }
@@ -1242,6 +1194,9 @@ impl PatchLayout {
             }
             if c.power.is_some_and(|r| r.contains(pt)) {
                 return PatchHit::Bypass(c.module);
+            }
+            if c.plays.is_some_and(|r| r.contains(pt)) {
+                return PatchHit::Plays(c.module);
             }
             if c.header.contains(pt) {
                 return PatchHit::Header(c.module);
@@ -1315,47 +1270,6 @@ impl PatchLayout {
         self.cards.iter().find(|c| c.module == module)
     }
 
-    /// Moves the clip inlets onto the clip bank's cards for this track: cables
-    /// into clips run to the canvas's left edge, level with their card (or the
-    /// bank's edge when the card is scrolled away or folded).
-    pub fn link_bank(&mut self, bank: &crate::bank::BankLayout) {
-        let row = bank.rows.iter().find(|r| r.track == self.track);
-        self.rows = row
-            .map(|r| {
-                r.cards
-                    .iter()
-                    .map(|c| DockRow { clip: c.clip, rect: c.rect, inlet: Point::new(c.rect.x1, c.rect.center().y) })
-                    .collect()
-            })
-            .unwrap_or_default();
-        self.dock_list = bank.body;
-        self.linked = true;
-        let head = row.map_or(bank.body.y0, |r| r.rect.y0 + crate::bank::HEAD_H / 2.0);
-        for w in &mut self.wires {
-            let Some(clip) = w.clip else { continue };
-            let y = self.rows.iter().find(|r| r.clip == clip).map_or(head, |r| r.inlet.y);
-            let y = y.clamp(bank.body.y0 + 4.0, bank.body.y1 - 4.0).clamp(self.canvas.y0, self.canvas.y1);
-            let o = self.canvas.origin();
-            w.to = o + (Point::new(self.canvas.x0, y) - o) / self.zoom;
-        }
-    }
-
-    /// Dock rows whose inlet is inside the scrolled list.
-    fn visible_rows(&self) -> impl Iterator<Item = &DockRow> {
-        self.rows.iter().filter(|r| r.inlet.y >= self.dock_list.y0 && r.inlet.y <= self.dock_list.y1)
-    }
-
-    /// The inlet nearest `pt` within grabbing distance (for dropping a cable).
-    pub fn inlet_near(&self, pt: Point) -> Option<ClipId> {
-        if !self.dock_list.inflate(PORT_GRAB * 2.0, 0.0).contains(pt) {
-            return None;
-        }
-        self.visible_rows()
-            .filter(|r| (r.inlet - pt).hypot() <= PORT_GRAB * 2.0 || r.rect.contains(pt))
-            .min_by(|a, b| (a.inlet - pt).hypot().total_cmp(&(b.inlet - pt).hypot()))
-            .map(|r| r.clip)
-    }
-
     /// The input port nearest `pt` within grabbing distance (for dropping a cable).
     pub fn input_near(&self, pt: Point) -> Option<(ModuleId, &'static str)> {
         let pt = self.to_world(pt);
@@ -1396,35 +1310,21 @@ fn chip(p: &mut Painter<'_>, th: &Theme, r: Rect, label: &str, icon: Option<Icon
     crate::area::chip(p, th, r, label, icon);
 }
 
-/// The clip a card previews: the selected clip if the module feeds it,
-/// otherwise the first clip it feeds.
+/// The clip a card previews: the selected clip if the module plays in it,
+/// otherwise the first clip of its track it plays in.
 fn preview_clip(doc: &Document, m: ModuleId, selected: Option<ClipId>) -> Option<ClipId> {
-    // clips this module feeds, directly or through note processors
-    let mut feeds: Vec<ClipId> = Vec::new();
-    let mut seen = vec![m];
-    let mut i = 0;
-    while i < seen.len() {
-        let from = seen[i];
-        for k in doc.cables.values().filter(|k| k.from.module == from) {
-            match &k.to {
-                Endpoint::Inlet(c) => feeds.push(*c),
-                Endpoint::Port(p) if !seen.contains(&p.module) => seen.push(p.module),
-                Endpoint::Port(_) => {}
-            }
-        }
-        i += 1;
+    let track = doc.modules.get(&m).and_then(|md| doc.zones.get(&md.zone)).map(|z| z.track)?;
+    if let Some(s) = selected.filter(|s| clip_chain(doc, *s).contains(&m)) {
+        return Some(s);
     }
-    selected.filter(|s| feeds.contains(s)).or(feeds.first().copied())
+    doc.clips_on(track).find(|c| clip_chain(doc, c.id).contains(&m)).map(|c| c.id)
 }
 
-/// The modules that make `clip`'s notes: whatever is wired, directly or
-/// through note processors and modulators, into its inlet.
+/// The modules that make `clip`'s notes: the sources on in it and whatever
+/// is wired into them (note processors, modulators).
 pub fn clip_chain(doc: &Document, clip: ClipId) -> Vec<ModuleId> {
-    let mut chain: Vec<ModuleId> = Vec::new();
+    let mut chain: Vec<ModuleId> = sat_modules::clip_sources(doc, clip);
     let mut i = 0;
-    if let Some(k) = doc.inlet_cable(clip) {
-        chain.push(k.from.module);
-    }
     while i < chain.len() {
         let to = chain[i];
         for k in doc.cables.values() {
@@ -1497,13 +1397,9 @@ pub fn draw(
     sounds: &sat_disk::Pool,
     plugins: &PluginViews,
     live: &LiveMods,
-    bank: Option<&crate::bank::BankLayout>,
     r: Rect,
 ) -> Option<PatchLayout> {
-    let mut l = layout(doc, grid, r, view)?;
-    if let Some(b) = bank {
-        l.link_bank(b);
-    }
+    let l = layout(doc, grid, r, view)?;
     let c = &th.c;
     // the selected clip, if this grid is its track's, and what makes its notes
     let focus = focus(doc, &l, selected_clip).and_then(|id| doc.clips.get(&id));
@@ -1541,9 +1437,10 @@ pub fn draw(
             let in_source = doc.zones.get(&k.zone).is_some_and(|z| z.kind == ZoneKind::Source);
             match (fcol, chain.is_empty() || !in_source) {
                 (Some(fc), false) => {
+                    // a source's notes into the instrument count when it plays
                     let into = match &k.to {
-                        Endpoint::Inlet(id) => focus.is_some_and(|cl| cl.id == *id),
-                        Endpoint::Port(pr) => chain.contains(&pr.module),
+                        Endpoint::Inlet(_) => false,
+                        Endpoint::Port(pr) => chain.contains(&pr.module) || pr.port == "notes",
                     };
                     if into && chain.contains(&k.from.module) {
                         p.cable(w.from, w.to, 3.5, fc.alpha(0.35), false);
@@ -1597,7 +1494,7 @@ pub fn draw(
             p.rrect(Rect::new(r.x0 + 10.0, hy - 5.0, r.x0 + 20.0, hy + 5.0), 2.0, zc);
             p.text(r.x0 + 28.0, hy, &m.name, &TextStyle::mono(12.0, c.text_max).medium(), Align::Left);
             let kind = sat_modules::label_of(&m.kind);
-            let right = card.power.map_or(r.x1 - 10.0, |pw| pw.x0 - 4.0);
+            let right = card.power.or(card.plays).map_or(r.x1 - 10.0, |pw| pw.x0 - 4.0);
             if kind != m.name {
                 p.text(right, hy, kind, &TextStyle::mono(10.5, c.text_secondary), Align::Right);
             }
@@ -1605,21 +1502,21 @@ pub fn draw(
             if let Some(pw) = card.power {
                 icons::draw(p, Icon::Power, pw.inset(-3.0), if off { c.text_secondary } else { c.accent_primary });
             }
+            // on or off in the selected clip: a dot in its colour, or a ring
+            if let (Some(pl), Some(cl)) = (card.plays, focus) {
+                let col = th.track(cl.color.0);
+                let ctr = pl.center();
+                if cl.sources.contains(&m.id) {
+                    p.circle(ctr, 5.0, col);
+                } else {
+                    p.circle_stroke(ctr, 4.5, 1.5, c.text_secondary);
+                }
+            }
             for (k, at) in &card.outs {
                 p.text(at.x - 12.0, at.y, k, &TextStyle::mono(11.0, c.text_secondary), Align::Right);
             }
             for (k, at) in &card.ins {
                 p.text(at.x + 12.0, at.y, k, &TextStyle::mono(11.0, c.text_secondary), Align::Left);
-            }
-            if m.kind == sat_modules::instrument::DRUM_RACK {
-                let y = card.header.y1 + PORT_H / 2.0;
-                let msg = "each note plays its pad";
-                p.text(r.x0 + 12.0, y, msg, &TextStyle::mono(10.5, c.text_secondary), Align::Left);
-            }
-            if is_sampler(&m.kind) {
-                let y = card.header.y1 + PORT_H / 2.0;
-                let msg = "plays its sound by pitch";
-                p.text(r.x0 + 12.0, y, msg, &TextStyle::mono(10.5, c.text_secondary), Align::Left);
             }
             // a sampler's sound
             if let Some(pv) = card.preview.filter(|_| is_sampler(&m.kind)) {
@@ -1781,7 +1678,10 @@ pub fn draw(
                         );
                     }
                     None => {
-                        let n = doc.cables.values().filter(|k| k.from.module == m.id).count();
+                        // the clips of its track it plays in
+                        let track = doc.zones.get(&m.zone).map(|z| z.track);
+                        let n = track
+                            .map_or(0, |t| doc.clips_on(t).filter(|cl| clip_chain(doc, cl.id).contains(&m.id)).count());
                         p.text(
                             pr.x0 + 6.0,
                             pr.center().y,
@@ -1809,9 +1709,6 @@ pub fn draw(
             }
         }
     });
-    if !l.linked {
-        draw_tags(p, th, doc, &l, selected_clip);
-    }
     // the patch of the selected clip's track is framed in the clip's colour
     if let Some(fc) = fcol {
         p.rrect_stroke(l.canvas.inset(-1.0), 2.0, 2.0, fc.alpha(0.7));
@@ -1961,44 +1858,6 @@ fn draw_minimap(p: &mut Painter<'_>, th: &Theme, m: &Minimap, focus: ZoneKind) {
     });
     p.rect(m.view, Rgba::new(255, 255, 255, 10));
     p.rrect_stroke(m.view, 2.0, 1.0, c.text_secondary);
-}
-
-/// Wired clips as tags in the canvas's corner (the clip bank is hidden).
-fn draw_tags(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &PatchLayout, selected_clip: Option<ClipId>) {
-    let c = &th.c;
-    for row in &l.rows {
-        let clip = &doc.clips[&row.clip];
-        let col = th.track(clip.color.0);
-        let sel = selected_clip == Some(clip.id);
-        p.rrect(row.rect, 4.0, if sel { col.alpha(0.2) } else { c.bg_surface });
-        p.rrect_stroke(row.rect.inset(-0.5), 4.0, 1.0, if sel { col } else { c.border_default });
-        let cy = row.rect.center().y;
-        p.rrect(Rect::new(row.rect.x0 + 7.0, cy - 4.0, row.rect.x0 + 15.0, cy + 4.0), 2.0, col);
-        let style = TextStyle::mono(11.0, c.text_strong);
-        p.text_fit(row.rect.x0 + 21.0, cy, &clip.name, &style, row.rect.width() - 32.0);
-        port_dot(p, th, row.inlet, c.accent_warning, true);
-    }
-}
-
-/// The ends of cables into clips, from the canvas's edge to the clip bank's
-/// inlets (drawn over both, after the bank).
-pub fn draw_links(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &PatchLayout) {
-    if !l.linked {
-        return;
-    }
-    let col = port_color(th, PortKind::Notes);
-    for w in &l.wires {
-        let Some(clip) = w.clip else { continue };
-        let at = l.to_view(w.to);
-        match l.rows.iter().find(|r| r.clip == clip).filter(|r| l.dock_list.contains(r.inlet)) {
-            Some(r) => p.cable(r.inlet, at, 2.0, col, false),
-            None => p.cable(Point::new(l.dock_list.x1, at.y), at, 2.0, col.alpha(0.5), true),
-        }
-    }
-    for r in l.rows.iter().filter(|r| l.dock_list.contains(r.inlet)) {
-        let wired = doc.inlet_cable(r.clip).is_some();
-        port_dot(p, th, r.inlet, if wired { th.c.accent_warning } else { th.c.text_secondary }, wired);
-    }
 }
 
 /// A plugin module's status strip: the plugin and how it is doing.

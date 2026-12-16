@@ -1,6 +1,6 @@
 //! Every change to a project is an [`Op`]. [`apply`] is the reducer.
 
-use im::{OrdMap, Vector};
+use im::{OrdMap, OrdSet, Vector};
 use sat_time::{MeterChange, Ticks};
 use serde::{Deserialize, Serialize};
 
@@ -154,6 +154,8 @@ pub enum Op {
     /// Copies a clip: its patterns and snapshot are duplicated, and a second
     /// cable is wired from the path feeding `src` to the new clip's inlet.
     DuplicateClip { src: ClipId, id: ClipId, cable: Option<CableId> },
+    /// Turns a source module on or off in a clip (see [`crate::Clip::sources`]).
+    SetClipSource { clip: ClipId, module: ModuleId, on: bool },
     /// Makes a clip an audio clip (takes and comp), or a notes clip with `None`.
     SetClipAudio { clip: ClipId, audio: Option<AudioClip> },
     /// Replaces a clip's envelope for its track's gain, pan, or a macro or
@@ -340,6 +342,12 @@ fn drop_module(d: &mut Document, m: ModuleId) {
     d.midi_map.retain(|_, t| !matches!(t, ParamTarget::Module { module, .. } if *module == m));
     let hit = |t: &ParamTarget| matches!(t, ParamTarget::Module { module, .. } if *module == m);
     d.clips.update_where(|c| c.snapshot.keys().any(hit), |c| c.snapshot.retain(|t, _| !hit(t)));
+    d.clips.update_where(
+        |c| c.sources.contains(&m),
+        |c| {
+            c.sources.remove(&m);
+        },
+    );
     drop_auto_clips(d, hit);
     // macros stop driving it
     let drives = |s: &MacroSlot| s.binds.iter().any(|b| b.module == m);
@@ -833,6 +841,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     audio: None,
                     envelopes: OrdMap::new(),
                     auto: None,
+                    sources: OrdSet::new(),
                 },
             );
             Structure
@@ -1081,6 +1090,30 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             }
             Structure
         }
+        Op::SetClipSource { clip, module, on } => {
+            let c = d.clips.get(&clip).ok_or_else(|| nf("clip", clip))?;
+            let m = d.modules.get(&module).ok_or_else(|| nf("module", module))?;
+            if d.tracks.get(&c.track).and_then(|t| t.source_zone) != Some(m.zone) {
+                return Err(OpError::NotAllowed("a clip plays sources of its own track"));
+            }
+            if c.is_auto() {
+                return Err(OpError::NotAllowed("an automation clip plays no notes"));
+            }
+            if c.sources.contains(&module) == on {
+                return Ok(Cosmetic);
+            }
+            d.clips.update_where(
+                |c| c.id == clip,
+                |c| {
+                    if on {
+                        c.sources.insert(module);
+                    } else {
+                        c.sources.remove(&module);
+                    }
+                },
+            );
+            Structure
+        }
         Op::SetClipAuto { clip, target } => {
             let c = d.clips.get(&clip).ok_or_else(|| nf("clip", clip))?;
             if let Some(t) = &target {
@@ -1089,7 +1122,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                         "an automation clip drives its own track's gain, pan, a macro or a module parameter",
                     ));
                 }
-                if c.audio.is_some() || d.inlet_cable(clip).is_some() {
+                if c.audio.is_some() || d.inlet_cable(clip).is_some() || !c.sources.is_empty() {
                     return Err(OpError::NotAllowed("an automation clip plays no notes or audio"));
                 }
             }

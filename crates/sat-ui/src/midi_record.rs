@@ -237,9 +237,9 @@ pub fn record_ops(doc: &Document, track: TrackId, take: &Take) -> (Option<ClipId
             looped: false,
             seed: 1,
         },
-        Op::Connect { id: CableId::new(), from: PortRef::new(roll, "notes"), to: Endpoint::Inlet(id) },
         Op::AddPlacement { id: pid, clip: id, start: a, offset: Ticks::ZERO, length: b - a },
     ];
+    new.extend(sat_modules::play_ops(doc, track, roll, id));
     let notes: im::Vector<Note> = left
         .into_iter()
         .filter(|n| n.start >= a && n.start < b)
@@ -306,9 +306,17 @@ pub fn slot_clip_ops(
     let id = ClipId::new();
     let n = doc.clips_on(track).count();
     let mut ops: Vec<Op> = add.into_iter().collect();
+    ops.extend([Op::AddClip {
+        id,
+        track,
+        name: format!("rec {}", n + 1),
+        color: tr.color,
+        length: len,
+        looped: true,
+        seed: 1,
+    }]);
+    ops.extend(sat_modules::play_ops(doc, track, roll, id));
     ops.extend([
-        Op::AddClip { id, track, name: format!("rec {}", n + 1), color: tr.color, length: len, looped: true, seed: 1 },
-        Op::Connect { id: CableId::new(), from: PortRef::new(roll, "notes"), to: Endpoint::Inlet(id) },
         Op::WritePattern { module: roll, clip: id, notes: notes.into_iter().collect() },
         Op::SetSlot { scene, track, clip: Some(id) },
     ]);

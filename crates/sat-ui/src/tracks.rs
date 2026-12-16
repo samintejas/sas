@@ -194,6 +194,9 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
                 ops.push(Op::SetSnapshot { clip: n, target, value: Some(*v) });
             }
         }
+        for m in c.sources.iter().filter_map(|m| ids.modules.get(m)) {
+            ops.push(Op::SetClipSource { clip: n, module: *m, on: true });
+        }
     }
     // the arrangement and the session
     for p in doc.placements.values() {

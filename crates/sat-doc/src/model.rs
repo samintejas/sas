@@ -603,6 +603,10 @@ pub struct Clip {
     /// track, and placements drawn in the lane's row of the arrangement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto: Option<ParamTarget>,
+    /// The source modules that play in this clip: of the modules cabled into
+    /// the track's instrument (its notes input), these play; the rest are off.
+    #[serde(default, skip_serializing_if = "OrdSet::is_empty")]
+    pub sources: OrdSet<ModuleId>,
 }
 
 impl Clip {

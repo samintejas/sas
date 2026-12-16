@@ -168,7 +168,7 @@ fn euclid_sources_play_their_steps_and_hand_edits() {
     let mut s = song();
     let d = s.h.doc();
     let grid = d.tracks[&s.bass].source_zone.unwrap();
-    let old = d.inlet_cable(s.bass_clip).unwrap().id;
+    let old = sat_modules::clip_sources(d, s.bass_clip)[0];
     let before = render(d, 24_000);
     let eu = ModuleId::new();
     let mut params = sat_modules::default_params(sat_modules::EUCLID);
@@ -185,8 +185,8 @@ fn euclid_sources_play_their_steps_and_hand_edits() {
                 params,
                 pos: (0.0, 0.0),
             },
-            Op::Disconnect { id: old },
-            Op::Connect { id: CableId::new(), from: PortRef::new(eu, "notes"), to: Endpoint::Inlet(s.bass_clip) },
+            Op::SetClipSource { clip: s.bass_clip, module: old, on: false },
+            Op::SetClipSource { clip: s.bass_clip, module: eu, on: true },
         ],
     )
     .unwrap();
@@ -738,7 +738,7 @@ fn automation_clips_drive_their_parameter_launched_or_placed() {
 }
 
 fn c_notes_none(d: &Document, clip: ClipId) -> bool {
-    !d.clips_on(d.clips[&clip].track).any(|c| c.id == clip) && d.inlet_cable(clip).is_none()
+    !d.clips_on(d.clips[&clip].track).any(|c| c.id == clip) && sat_modules::clip_sources(d, clip).is_empty()
 }
 
 #[test]

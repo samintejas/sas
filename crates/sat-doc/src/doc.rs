@@ -250,6 +250,31 @@ impl Document {
         self.cables.values().find(|c| c.to == Endpoint::Inlet(clip))
     }
 
+    /// The modules of `track`'s source zone whose notes feed its instrument:
+    /// cabled into a `notes` input of its instrument zone, in cable order.
+    pub fn note_feeds(&self, track: TrackId) -> Vec<ModuleId> {
+        let Some(t) = self.tracks.get(&track) else { return Vec::new() };
+        let (Some(src), Some(ins)) = (t.source_zone, t.instrument_zone) else { return Vec::new() };
+        let mut out: Vec<ModuleId> = Vec::new();
+        for k in self.cables_on(ins) {
+            if let Endpoint::Port(p) = &k.to
+                && p.port == "notes"
+                && self.modules.get(&k.from.module).is_some_and(|m| m.zone == src)
+                && !out.contains(&k.from.module)
+            {
+                out.push(k.from.module);
+            }
+        }
+        out
+    }
+
+    /// The sources a clip plays: those feeding its track's instrument that
+    /// are on in the clip.
+    pub fn clip_sources(&self, clip: ClipId) -> Vec<ModuleId> {
+        let Some(c) = self.clips.get(&clip) else { return Vec::new() };
+        self.note_feeds(c.track).into_iter().filter(|m| c.sources.contains(m)).collect()
+    }
+
     /// The pattern a source module plays for a clip.
     pub fn pattern(&self, module: ModuleId, clip: ClipId) -> Option<&Pattern> {
         self.patterns.get(&(module, clip))

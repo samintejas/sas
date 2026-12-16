@@ -116,24 +116,17 @@ pub struct BankLayout {
 impl BankLayout {
     /// Lays out the bank of `doc` in the sidebar `r`.
     pub fn new(doc: &Document, view: &BankView, r: Rect) -> BankLayout {
-        BankLayout::beside(doc, view, r, None)
-    }
-
-    /// Lays out the bank beside `patch`'s patch: that track's clips go one
-    /// to a line, so each card's inlet sits clear on the bank's right edge.
-    pub fn beside(doc: &Document, view: &BankView, r: Rect, patch: Option<TrackId>) -> BankLayout {
         let body = Rect::new(r.x0, r.y0 + TABS_H, r.x1, (r.y1 - FOOT_H).max(r.y0 + TABS_H));
         let tracks: Vec<TrackId> =
             doc.tracks_in_order().into_iter().filter(|t| doc.tracks[t].kind == TrackKind::Track).collect();
         let avail = (body.width() - 20.0).max(MIN_CARD_W);
         let cols = (((avail + GAP) / (MIN_CARD_W + GAP)).floor() as usize).max(1);
         let cw = (avail - GAP * (cols - 1) as f64) / cols as f64;
-        let cols_of = |t: TrackId| if patch == Some(t) { 1 } else { cols };
         let height = |t: TrackId| {
             if view.folded.contains(&t) {
                 return HEAD_H + 2.0;
             }
-            HEAD_H + doc.clips_on(t).count().div_ceil(cols_of(t)).max(1) as f64 * (CARD_H + GAP) + 8.0
+            HEAD_H + doc.clips_on(t).count().div_ceil(cols).max(1) as f64 * (CARD_H + GAP) + 8.0
         };
         let content: f64 = tracks.iter().map(|t| height(*t)).sum::<f64>() + 8.0;
         let max_scroll = (content - body.height()).max(0.0);
@@ -145,7 +138,6 @@ impl BankLayout {
                 let rect = Rect::new(body.x0 + 6.0, y, body.x1 - 6.0, y + height(t));
                 let folded = view.folded.contains(&t);
                 let x0 = body.x0 + 10.0;
-                let (cols, cw) = if patch == Some(t) { (1, avail - 8.0) } else { (cols, cw) };
                 let cards = doc
                     .clips_on(t)
                     .enumerate()
@@ -227,8 +219,8 @@ pub fn draw_card(p: &mut Painter<'_>, th: &Theme, doc: &Document, clip: ClipId, 
         if let Some(a) = &cl.audio {
             let label = format!("audio · {} take{}", a.takes.len(), if a.takes.len() == 1 { "" } else { "s" });
             p.text(body.x0 + 2.0, body.center().y, &label, &TextStyle::mono(10.0, col), Align::Left);
-        } else if let Some(m) = doc.inlet_cable(clip).map(|k| k.from.module) {
-            let notes = sat_modules::effective_notes(doc, m, clip);
+        } else if !sat_modules::clip_sources(doc, clip).is_empty() {
+            let notes = sat_modules::clip_notes(doc, clip);
             if !notes.is_empty() {
                 let (lo, hi) = notes.iter().fold((127u8, 0u8), |(a, b), n| (a.min(n.pitch), b.max(n.pitch)));
                 let span = (hi - lo).max(6) as f64;
@@ -255,17 +247,9 @@ pub fn draw_card(p: &mut Painter<'_>, th: &Theme, doc: &Document, clip: ClipId, 
 }
 
 /// Draws the clip bank in the sidebar `r` and returns its layout.
-/// `patch`: the track whose patch shows beside the bank; other tracks' clips dim.
-pub fn draw(
-    p: &mut Painter<'_>,
-    th: &Theme,
-    doc: &Document,
-    view: &BankView,
-    patch: Option<TrackId>,
-    r: Rect,
-) -> BankLayout {
+pub fn draw(p: &mut Painter<'_>, th: &Theme, doc: &Document, view: &BankView, r: Rect) -> BankLayout {
     let c = &th.c;
-    let l = BankLayout::beside(doc, view, r, patch);
+    let l = BankLayout::new(doc, view, r);
     let n = doc.clips.len();
     let unused = doc.clips.keys().filter(|k| uses(doc, **k).unused()).count();
     let note = if unused > 0 { format!("{n} · {unused} unused") } else { format!("{n}") };
@@ -296,9 +280,6 @@ pub fn draw(
                 if let Some(d) = card.delete {
                     icons::draw(p, Icon::Close, d.inset(-4.0), c.on_accent_primary);
                 }
-            }
-            if patch.is_some_and(|t| t != row.track) {
-                p.rect(row.rect, c.bg_surface.alpha(0.55));
             }
             p.hline(row.rect.x0, row.rect.x1, row.rect.y1 - 1.0, c.border_subtle);
         }

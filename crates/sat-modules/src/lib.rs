@@ -184,18 +184,80 @@ pub fn add_module(doc: &Document, grid: ZoneId, kind: &str, pos: (f32, f32)) -> 
     (id, Op::AddModule { id, grid, kind: kind.into(), name, params: default_params(kind), pos })
 }
 
-/// Ops that wire `module`'s notes output into `clip`'s inlet, replacing
-/// whatever fed it.
-pub fn wire(doc: &Document, module: ModuleId, clip: ClipId) -> Vec<Op> {
-    let from = PortRef::new(module, NOTES_OUT.key);
-    let mut ops = Vec::new();
-    if let Some(old) = doc.inlet_cable(clip) {
-        if old.from == from {
-            return ops;
-        }
-        ops.push(Op::Disconnect { id: old.id });
+/// Does a module kind take the track's notes (an instrument's `notes` input)?
+pub fn takes_notes(kind: &str) -> bool {
+    use instrument::*;
+    matches!(kind, NOTE_IN | DRUM_RACK | BASS_808 | SAMPLER)
+}
+
+/// Does a module kind put out notes (a source or a note processor)?
+pub fn gives_notes(kind: &str) -> bool {
+    ports(kind).iter().any(|p| !p.input && p.kind == PortKind::Notes)
+}
+
+/// The module of `track`'s instrument zone that takes its notes.
+pub fn note_entry(doc: &Document, track: TrackId) -> Option<ModuleId> {
+    let ins = doc.tracks.get(&track)?.instrument_zone?;
+    let mut v: Vec<&Module> = doc.modules_on(ins).filter(|m| takes_notes(&m.kind)).collect();
+    v.sort_by(|a, b| a.pos.0.total_cmp(&b.pos.0).then(a.pos.1.total_cmp(&b.pos.1)).then(a.id.cmp(&b.id)));
+    v.first().map(|m| m.id)
+}
+
+/// The source modules that feed `track`'s instrument: cabled into a `notes`
+/// input of its instrument zone. With nothing cabled there (a plugin
+/// instrument, or a patch not wired yet), every module on the source zone
+/// that puts out notes.
+pub fn feeds(doc: &Document, track: TrackId) -> Vec<ModuleId> {
+    let wired = doc.note_feeds(track);
+    if !wired.is_empty() {
+        return wired;
     }
-    ops.push(Op::Connect { id: CableId::new(), from, to: Endpoint::Inlet(clip) });
+    let Some(src) = doc.tracks.get(&track).and_then(|t| t.source_zone) else { return Vec::new() };
+    let mut v: Vec<&Module> = doc.modules_on(src).filter(|m| gives_notes(&m.kind)).collect();
+    v.sort_by(|a, b| a.pos.0.total_cmp(&b.pos.0).then(a.pos.1.total_cmp(&b.pos.1)).then(a.id.cmp(&b.id)));
+    v.into_iter().map(|m| m.id).collect()
+}
+
+/// The sources a clip plays: those feeding its track's instrument that are
+/// on in the clip.
+pub fn clip_sources(doc: &Document, clip: ClipId) -> Vec<ModuleId> {
+    let Some(c) = doc.clips.get(&clip) else { return Vec::new() };
+    feeds(doc, c.track).into_iter().filter(|m| c.sources.contains(m)).collect()
+}
+
+/// Every note a clip plays (one pass), its sources merged in time order.
+pub fn clip_notes(doc: &Document, clip: ClipId) -> Vec<Note> {
+    let mut v: Vec<Note> = clip_sources(doc, clip).into_iter().flat_map(|m| effective_notes(doc, m, clip)).collect();
+    v.sort_by_key(|n| n.start);
+    v
+}
+
+/// The ops that cable `module`'s notes into `track`'s instrument, unless
+/// they already go there (`module` may be one the same batch adds).
+pub fn feed_ops(doc: &Document, track: TrackId, module: ModuleId) -> Vec<Op> {
+    let Some(entry) = note_entry(doc, track) else { return Vec::new() };
+    let to = Endpoint::Port(PortRef::new(entry, "notes"));
+    if doc.cables.values().any(|k| k.from.module == module && k.to == to) {
+        return Vec::new();
+    }
+    vec![Op::Connect { id: CableId::new(), from: PortRef::new(module, NOTES_OUT.key), to }]
+}
+
+/// Ops that make `module` play in `clip` (of `track`): its notes cabled into
+/// the instrument and it on in the clip. Both may be added in the same batch.
+pub fn play_ops(doc: &Document, track: TrackId, module: ModuleId, clip: ClipId) -> Vec<Op> {
+    let mut ops = feed_ops(doc, track, module);
+    ops.push(Op::SetClipSource { clip, module, on: true });
+    ops
+}
+
+/// Ops that make `module` the only source `clip` plays.
+pub fn wire(doc: &Document, module: ModuleId, clip: ClipId) -> Vec<Op> {
+    let Some(c) = doc.clips.get(&clip) else { return Vec::new() };
+    let mut ops = play_ops(doc, c.track, module, clip);
+    for m in c.sources.iter().filter(|m| **m != module) {
+        ops.push(Op::SetClipSource { clip, module: *m, on: false });
+    }
     ops
 }
 
@@ -303,7 +365,7 @@ pub fn makes_notes(kind: &str) -> bool {
 /// or, when that is a chain of note processors, the module at its head
 /// (following each processor's first input).
 pub fn editing_source(doc: &Document, clip: ClipId) -> Option<ModuleId> {
-    let mut m = doc.inlet_cable(clip)?.from.module;
+    let mut m = *clip_sources(doc, clip).first()?;
     for _ in 0..MAX_CHAIN {
         let kind = &doc.modules.get(&m)?.kind;
         if !notefx::is_processor(kind) {
@@ -345,8 +407,8 @@ pub fn editing_sources(doc: &Document, clip: ClipId) -> Vec<(ModuleId, bool)> {
         }
     }
     let mut out = Vec::new();
-    if let Some(k) = doc.inlet_cable(clip) {
-        walk(doc, k.from.module, 0, &mut out);
+    for m in clip_sources(doc, clip) {
+        walk(doc, m, 0, &mut out);
     }
     let grid = doc.clips.get(&clip).and_then(|c| doc.tracks.get(&c.track)).and_then(|t| t.source_zone);
     if let Some(g) = grid {
@@ -686,7 +748,7 @@ mod tests {
                     looped: true,
                     seed: 0,
                 },
-                Op::Connect { id: CableId::new(), from: PortRef::new(module, "out"), to: Endpoint::Inlet(clip) },
+                Op::SetClipSource { clip, module, on: true },
             ],
         )
         .unwrap();
@@ -749,10 +811,10 @@ mod tests {
         assert_eq!(h.doc().modules[&e2].name, "euclid 2");
         assert_eq!(ports(EUCLID), &SOURCE_PORTS);
         h.apply("wire", wire(h.doc(), e, c)).unwrap();
-        assert_eq!(h.doc().inlet_cable(c).unwrap().from.module, e);
+        // the euclid alone plays the clip (nothing takes notes here, so no cable)
+        assert_eq!(clip_sources(h.doc(), c), vec![e]);
         assert_eq!(starts(&effective_notes(h.doc(), e, c)), vec![0, 4, 8, 12]);
-        assert!(wire(h.doc(), e, c).is_empty(), "already wired");
-        assert_eq!(h.doc().cables.len(), 1);
+        assert!(!h.doc().clips[&c].sources.contains(&m));
     }
 
     #[test]

@@ -51,7 +51,7 @@ fn a_frozen_track_ignores_its_patch_until_unfrozen() {
     freeze(&mut s.h, &mut sounds, s.bass);
     let before = render_range(s.h.doc(), &sounds, SR, Ticks::ZERO, end, false).unwrap().0;
     // emptying its clip changes nothing heard...
-    let module = s.h.doc().inlet_cable(s.bass_clip).unwrap().from.module;
+    let module = sat_modules::clip_sources(s.h.doc(), s.bass_clip)[0];
     let clip = s.bass_clip;
     s.h.apply("clear", vec![Op::WritePattern { module, clip, notes: Default::default() }]).unwrap();
     let cleared = render_range(s.h.doc(), &sounds, SR, Ticks::ZERO, end, false).unwrap().0;

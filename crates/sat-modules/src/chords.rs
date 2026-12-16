@@ -742,15 +742,12 @@ pub fn to_piano_roll(
         }
     };
     ops.push(sat_doc::Op::WritePattern { module: roll, clip, notes: Vector::from(notes) });
-    // wire after the module exists: build the cable by hand when it is new
-    let from = sat_doc::PortRef::new(roll, crate::NOTES_OUT.key);
-    if let Some(old) = doc.inlet_cable(clip) {
-        if old.from == from {
-            return Some((roll, ops));
-        }
-        ops.push(sat_doc::Op::Disconnect { id: old.id });
+    // the roll plays the clip in place of what played it
+    let track = doc.clips.get(&clip)?.track;
+    ops.extend(crate::play_ops(doc, track, roll, clip));
+    for m in doc.clips[&clip].sources.iter().filter(|m| **m != roll) {
+        ops.push(sat_doc::Op::SetClipSource { clip, module: *m, on: false });
     }
-    ops.push(sat_doc::Op::Connect { id: sat_doc::CableId::new(), from, to: sat_doc::Endpoint::Inlet(clip) });
     Some((roll, ops))
 }
 

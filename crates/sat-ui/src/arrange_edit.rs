@@ -5,9 +5,7 @@
 use std::collections::BTreeSet;
 
 use sat_doc::sat_time::{PPQ, Ticks};
-use sat_doc::{
-    CableId, Clip, ClipId, Document, Endpoint, Op, ParamTarget, Placement, PlacementId, PortRef, TrackId, TrackKind,
-};
+use sat_doc::{Clip, ClipId, Document, Op, ParamTarget, Placement, PlacementId, TrackId, TrackKind};
 
 /// Where a placement plays: start on the timeline, offset into its clip, length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,7 +252,7 @@ pub fn track_copy_ops(
         let notes = sat_modules::effective_notes(doc, src, c.id);
         let (home, add) = notes_home(doc, target, kind)?;
         ops.extend(add);
-        ops.push(Op::Connect { id: CableId::new(), from: PortRef::new(home, "notes"), to: Endpoint::Inlet(id) });
+        ops.extend(sat_modules::play_ops(doc, target, home, id));
         ops.extend(write_home(doc, home, id, notes, c.length));
     }
     for (t, points) in &c.envelopes {
@@ -347,7 +345,7 @@ pub fn consolidate_ops(doc: &Document, ids: &[PlacementId]) -> Option<(Placement
         seed: doc.clips[&first.clip].seed,
     }];
     ops.extend(add);
-    ops.push(Op::Connect { id: CableId::new(), from: PortRef::new(home, "notes"), to: Endpoint::Inlet(id) });
+    ops.extend(sat_modules::play_ops(doc, track, home, id));
     ops.extend(write_home(doc, home, id, notes, end - start));
     ops.extend(ps.iter().map(|p| Op::RemovePlacement { id: p.id }));
     let pid = PlacementId::new();
@@ -747,15 +745,15 @@ mod tests {
     #[test]
     fn a_copy_is_a_new_clip_that_plays_the_same_notes() {
         let doc = crate::fixture::fixture().doc;
-        let p = *doc.placements.values().find(|p| doc.inlet_cable(p.clip).is_some()).unwrap();
+        let p = *doc.placements.values().find(|p| !sat_modules::clip_sources(&doc, p.clip).is_empty()).unwrap();
         let to = Span { start: p.start + p.length, ..Span::of(&p) };
         let (id, pid, ops) = copy_ops(&doc, &p, to).unwrap();
         let mut h = sat_doc::History::new(doc, 10);
         h.apply("copy", ops).unwrap();
         let d = h.doc();
         assert_eq!(d.placements[&pid].start, to.start);
-        let src = d.inlet_cable(p.clip).unwrap().from.clone();
-        assert_eq!(d.inlet_cable(id).unwrap().from, src);
+        let src = sat_doc::PortRef::new(sat_modules::clip_sources(d, p.clip)[0], "notes");
+        assert_eq!(sat_modules::clip_sources(d, id), vec![src.module]);
         assert_eq!(
             sat_modules::effective_notes(d, src.module, id),
             sat_modules::effective_notes(d, src.module, p.clip)
