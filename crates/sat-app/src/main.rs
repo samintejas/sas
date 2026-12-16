@@ -5569,6 +5569,27 @@ impl App {
         self.open_menu(rows, Target::ModKnob { zone, source, knobs }, at);
     }
 
+    /// Zooms the patch canvas by `factor`, keeping what is under the pointer
+    /// there (about the canvas's top left when the pointer is elsewhere).
+    fn zoom_grid(&mut self, factor: f64) {
+        let Some(l) = self.grid_layout.as_ref() else { return };
+        let at = if l.canvas.contains(self.cursor) { self.cursor } else { l.canvas.origin() };
+        let z = (self.grid.zoom() * factor).clamp(patch::ZOOM_MIN, patch::ZOOM_MAX);
+        let before = l.to_world(at);
+        let after = l.canvas.origin() + (at - l.canvas.origin()) / z;
+        let s = self.grid.scroll + (before - after);
+        self.grid.scroll = Vec2::new(s.x.max(0.0), s.y.max(0.0));
+        self.grid.zoom = z;
+    }
+
+    /// Fits the whole patch on the canvas (f).
+    fn fit_grid(&mut self) {
+        let Some(l) = self.grid_layout.as_ref() else { return };
+        let (z, s) = patch::fit(self.history.doc(), l.track, self.grid.folded, l.canvas.size());
+        self.grid.zoom = z;
+        self.grid.scroll = s;
+    }
+
     fn press_grid(&mut self, pt: Point, double: bool) {
         let Some(l) = self.grid_layout.clone() else { return };
         let hit = l.hit(pt);
@@ -5592,6 +5613,8 @@ impl App {
             PatchHit::Map(_) | PatchHit::Graph(_) => {}
             _ => self.grid.focus = None,
         }
+        // cards, cables and the dock are in canvas space; menus open on screen
+        let (spt, pt) = (pt, l.to_world(pt));
         match hit {
             PatchHit::Back => self.leave_grid(),
             PatchHit::PrevTrack => self.step_track(false),
@@ -5602,7 +5625,8 @@ impl App {
                 // the zone in focus stays where it is on screen
                 let doc = self.history.doc();
                 if let Some(s) = patch::spans(doc, l.track, self.grid.folded).iter().find(|s| s.zone == l.grid) {
-                    let before = l.regions.iter().find(|g| g.zone == l.grid).map_or(0.0, |g| g.rect.x0 - l.canvas.x0);
+                    let before =
+                        l.regions.iter().find(|g| g.zone == l.grid).map_or(0.0, |g| (g.rect.x0 - l.canvas.x0) / l.zoom);
                     self.grid.scroll.x = (s.x - before).max(0.0);
                 }
             }
@@ -5724,7 +5748,7 @@ impl App {
                 let at = l
                     .card(id)
                     .and_then(|c| c.face.iter().find(|k| k.key == key))
-                    .map_or(pt, |k| Point::new(k.rect.x0, k.rect.y1 + 2.0));
+                    .map_or(spt, |k| l.to_view(Point::new(k.rect.x0, k.rect.y1 + 2.0)));
                 let window = self.shell.map_or(Rect::ZERO, |sl| Rect::new(0.0, 0.0, sl.topbar.x1, sl.status.y1));
                 self.context = Some((ContextMenu::new(rows, at, window), Target::Choice(id, key)));
             }
@@ -5776,10 +5800,10 @@ impl App {
                 } else {
                     // nothing to list yet: straight to adding one
                     self.grid.open_mods.push(id);
-                    self.pick_mod_source(l.grid, Some(id), pt);
+                    self.pick_mod_source(l.grid, Some(id), spt);
                 }
             }
-            PatchHit::ModAdd(id) => self.pick_mod_source(l.grid, Some(id), pt),
+            PatchHit::ModAdd(id) => self.pick_mod_source(l.grid, Some(id), spt),
             PatchHit::ModRemove(route) => {
                 self.edit("remove modulation", vec![Op::SetModRoute { id: route, route: None }]);
             }
@@ -6047,7 +6071,7 @@ impl App {
 
     fn grid_drag_to(&mut self) {
         let Some(d) = self.grid_drag.clone() else { return };
-        let pt = self.cursor;
+        let pt = self.grid_layout.as_ref().map_or(self.cursor, |l| l.to_world(self.cursor));
         match d {
             PatchDrag::Module { id, from, start } => {
                 let pos = ((start.0 + (pt.x - from.x) as f32).max(0.0), (start.1 + (pt.y - from.y) as f32).max(0.0));
@@ -6223,6 +6247,10 @@ impl App {
             }
             // 1 to 3 jump to the source, instrument and fx regions
             Key::Character(c) if !(self.mods.control_key() || self.mods.super_key() || self.mods.alt_key()) => {
+                if c.eq_ignore_ascii_case("f") {
+                    self.fit_grid();
+                    return true;
+                }
                 let kind = match c.as_str() {
                     "1" => ZoneKind::Source,
                     "2" => ZoneKind::Instrument,
@@ -6908,7 +6936,7 @@ impl App {
         if matches!(self.view, MainView::Grid(_)) && self.shell.is_some_and(|sl| sl.arrange.contains(self.cursor)) {
             // the clip dock and the track list scroll on their own
             if let Some(l) = &self.grid_layout {
-                if l.dock.contains(self.cursor) {
+                if l.dock.contains(l.to_world(self.cursor)) {
                     self.grid.dock_scroll = (l.dock_scroll - dy).clamp(0.0, l.dock_max);
                     return;
                 }
@@ -6917,8 +6945,14 @@ impl App {
                     return;
                 }
             }
+            if self.mods.control_key() || self.mods.super_key() {
+                // zoom about the pointer
+                return self.zoom_grid((dy / 400.0).exp());
+            }
             let (dx, dy) = if self.mods.shift_key() { (dy, dx) } else { (dx, dy) };
-            self.grid.scroll = Vec2::new((self.grid.scroll.x - dx).max(0.0), (self.grid.scroll.y - dy).max(0.0));
+            let z = self.grid.zoom();
+            self.grid.scroll =
+                Vec2::new((self.grid.scroll.x - dx / z).max(0.0), (self.grid.scroll.y - dy / z).max(0.0));
             return;
         }
         let side = match self.shell.and_then(|sl| sl.slot_at(self.cursor)) {
@@ -7169,6 +7203,11 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::PixelDelta(p) => (p.x, p.y),
                 };
                 self.scroll(dx, dy);
+            }
+            WindowEvent::PinchGesture { delta, .. } => {
+                if matches!(self.view, MainView::Grid(_)) {
+                    self.zoom_grid(1.0 + delta);
+                }
             }
             WindowEvent::DroppedFile(path) => {
                 if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {

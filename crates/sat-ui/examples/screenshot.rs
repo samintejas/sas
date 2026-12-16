@@ -8,7 +8,7 @@
 //! `SAT_GRID_MENU=1` draws a grid view with its add-module menu open.
 //! `SAT_GRID_CLIPS=<n>` adds n clips to the selected clip's track (to fill the clip dock);
 //! `SAT_GRID_SCROLL=<px>` scrolls the clip dock. `SAT_FOLD=<mask>` folds patch regions
-//! (1 source, 2 instrument, 4 fx).
+//! (1 source, 2 instrument, 4 fx). `SAT_ZOOM=<zoom>` zooms the patch canvas (scrolled to its start).
 //! `SAT_FACES=instrument|fx|notes` fills the selected clip's instrument zone (fx zone for `fx`)
 //! with one of every module of that kind, to check their faces.
 //! `SAT_MOD=<words>` routes an lfo and the envelope onto the selected clip's patch filter cutoff
@@ -645,6 +645,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     dock.panel_h = dock.target(shell::panel_kind(&demo.doc, panel, state.selected_clip, state.panel_source));
     // the patch view opens with its zone's region at the left edge
     let folded: u8 = std::env::var("SAT_FOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let zoom: Option<f64> = std::env::var("SAT_ZOOM").ok().and_then(|v| v.parse().ok());
     let jump = match view {
         MainView::Grid(z) => demo
             .doc
@@ -701,8 +702,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             open_mods: mod_open,
             mapping: mod_map,
             focus: mod_focus,
-            scroll: vello::kurbo::Vec2::new(jump + if mod_live { 170.0 } else { 0.0 }, 0.0),
+            scroll: match zoom {
+                Some(_) => vello::kurbo::Vec2::ZERO,
+                None => vello::kurbo::Vec2::new(jump + if mod_live { 170.0 } else { 0.0 }, 0.0),
+            },
             folded,
+            zoom: zoom.unwrap_or(1.0),
             ..Default::default()
         },
         learn: false,
