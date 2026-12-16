@@ -1208,7 +1208,7 @@ impl Schedule {
     pub(crate) fn run(&mut self, off: usize, len: usize, pos: Option<i64>, recording: bool, pool: Option<&mut Pool>) {
         debug_assert!(off + len <= self.max_block);
         // workers help only where there are tasks to share
-        let mut pool = pool.filter(|p| p.workers() > 0 && self.graph.tasks.len() > 1);
+        let mut pool = pool.filter(|p| p.workers() > 0 && self.graph.shares());
         let Some(p0) = pos.filter(|_| !self.autos.is_empty() || !self.mods.is_empty()) else {
             self.run_mods();
             return self.run_nodes(Job { off, len, pos, recording }, pool);

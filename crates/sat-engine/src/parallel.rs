@@ -13,6 +13,11 @@
 //! single-threaded loop does. So playback and export stay sample-for-sample
 //! identical, with or without workers.
 //!
+//! Inside a task, a patch's voices are split into voice groups (see
+//! [`Bank`]): a thread with no task to claim, or one waiting for a task it
+//! depends on, runs open voice groups instead. The groups are summed in a
+//! fixed order, so this changes nothing in the output either.
+//!
 //! Real-time safety:
 //! - nothing allocates or frees during a job (the graph is shared through
 //!   an `Arc` clone, and the audio thread drops its own clone only when the
@@ -32,7 +37,8 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
-use crate::schedule::{Buf, Node};
+use crate::instrument::Bank;
+use crate::schedule::{Buf, Node, NodeKind};
 
 /// How long a worker spins for the next job before it parks.
 const SPIN: Duration = Duration::from_micros(200);
@@ -81,19 +87,39 @@ pub(crate) struct Graph {
     pub(crate) tasks: Box<[Task]>,
     /// The job each task last finished in.
     done: Box<[AtomicU64]>,
+    /// Tasks of the open job not finished yet.
+    left: AtomicUsize,
+    /// The voice banks of the patches, which threads with nothing else
+    /// to do help run.
+    board: Box<[Arc<Bank>]>,
     pub(crate) sample_rate: f64,
+}
+
+/// The voice banks among `nodes`.
+fn board<'a>(nodes: impl Iterator<Item = &'a Node>) -> Box<[Arc<Bank>]> {
+    nodes
+        .filter_map(|n| match &n.kind {
+            NodeKind::Instrument(i) => i.bank().cloned(),
+            _ => None,
+        })
+        .collect()
 }
 
 impl Clone for Graph {
     fn clone(&self) -> Graph {
         let lock = |m: &Mutex<Node>| m.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let read = |b: &RwLock<Buf>| RwLock::new(b.read().unwrap_or_else(PoisonError::into_inner).clone());
+        let nodes: Vec<Node> = self.nodes.iter().map(lock).collect();
+        let board = board(nodes.iter());
+        let nodes = nodes.into_iter().map(primed).collect();
         Graph {
-            nodes: self.nodes.iter().map(|m| primed(lock(m))).collect(),
+            nodes,
             bufs: self.bufs.iter().map(read).collect(),
             input: read(&self.input),
             tasks: self.tasks.clone(),
             done: self.tasks.iter().map(|_| AtomicU64::new(0)).collect(),
+            left: AtomicUsize::new(0),
+            board,
             sample_rate: self.sample_rate,
         }
     }
@@ -113,6 +139,8 @@ impl Graph {
         let bufs = nodes.iter().map(|_| RwLock::new(Buf::new(max_block))).collect();
         Graph {
             done: tasks.iter().map(|_| AtomicU64::new(0)).collect(),
+            left: AtomicUsize::new(0),
+            board: board(nodes.iter()),
             nodes: nodes.into_iter().map(primed).collect(),
             bufs,
             input: RwLock::new(Buf::new(max_block)),
@@ -153,20 +181,39 @@ impl Graph {
         }
     }
 
-    /// Claims and runs tasks until none are left.
+    /// Claims and runs tasks until none are left, then helps run the
+    /// voices of the patches still playing until every task is done.
     fn work(&self, next: &AtomicUsize, job: Job, gen_: u64) {
         loop {
             let t = next.fetch_add(1, Ordering::AcqRel);
-            let Some(task) = self.tasks.get(t) else { return };
+            let Some(task) = self.tasks.get(t) else { break };
             for &d in &task.deps {
                 // the task was claimed earlier by a thread that is running
                 // it now, so this wait ends
                 while self.done[d as usize].load(Ordering::Acquire) != gen_ {
-                    std::hint::spin_loop();
+                    self.help();
                 }
             }
             self.run_task(t, job);
             self.done[t].store(gen_, Ordering::Release);
+            self.left.fetch_sub(1, Ordering::Release);
+        }
+        while self.left.load(Ordering::Acquire) != 0 {
+            self.help();
+        }
+    }
+
+    /// Whether worker threads have anything to share: several tasks, or a
+    /// patch whose voices they can help run.
+    pub(crate) fn shares(&self) -> bool {
+        self.tasks.len() > 1 || !self.board.is_empty()
+    }
+
+    /// Runs a voice group of any patch that has one open; spins a moment
+    /// if none has.
+    fn help(&self) {
+        if !self.board.iter().any(|b| b.help()) {
+            std::hint::spin_loop();
         }
     }
 }
@@ -267,6 +314,7 @@ impl Pool {
         // no worker is inside a job here (the last one waited for them)
         *sh.slot.try_write().expect("no job is open") = Some(Published { graph: graph.clone(), job, gen_: g });
         sh.next.store(0, Ordering::Relaxed);
+        graph.left.store(graph.tasks.len(), Ordering::Relaxed);
         sh.open.store(g, Ordering::SeqCst);
         for (w, t) in self.threads.iter().enumerate() {
             if sh.parked[w].load(Ordering::SeqCst) {
