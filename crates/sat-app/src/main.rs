@@ -1284,7 +1284,9 @@ impl App {
         let MainView::Grid(g) = self.view else { return patch::LiveMods::new() };
         let doc = self.history.doc();
         let mut out = patch::LiveMods::new();
-        for r in doc.routes_on(g) {
+        let track = doc.zones.get(&g).map(|z| z.track);
+        let on_track = |r: &&ModRoute| doc.zones.get(&r.zone).map(|z| z.track) == track;
+        for r in doc.mod_routes.values().filter(on_track) {
             if let std::collections::hash_map::Entry::Vacant(e) = out.entry((r.module, r.param.clone())) {
                 let v = self.playback.compiled.live_mod(r.module, &r.param);
                 if !v.is_empty() {
@@ -3537,6 +3539,7 @@ impl App {
                     let doc = self.history.doc();
                     if !doc.routes_to(module, key).any(|r| r.from == source) {
                         let id = ModRouteId::new();
+                        let zone = sat_modules::route_zone(doc, &source, module).unwrap_or(zone);
                         let route = ModRoute::new(id, zone, source, module, key, patch::DEFAULT_DEPTH);
                         self.edit("modulate", vec![Op::SetModRoute { id, route: Some(route) }]);
                     }
@@ -5538,7 +5541,18 @@ impl App {
         let doc = self.history.doc();
         let mut knobs = Vec::new();
         let mut rows = vec![ctx::Row::Heading(format!("{} moves", patch::source_name(doc, &source)))];
-        for m in doc.modules_on(zone).filter(|m| m.id != source.module && module.is_none_or(|t| t == m.id)) {
+        let zones: Vec<_> = doc
+            .zones
+            .get(&zone)
+            .and_then(|z| doc.tracks.get(&z.track))
+            .map(|t| std::iter::once(zone).chain(t.fx_zones.front().copied().filter(|f| *f != zone)).collect())
+            .unwrap_or_else(|| vec![zone]);
+        for m in zones
+            .iter()
+            .flat_map(|z| doc.modules_on(*z))
+            .filter(|m| module.is_none_or(|t| t == m.id))
+            .filter(|m| sat_modules::route_zone(doc, &source, m.id).is_some())
+        {
             if m.kind == sat_modules::instrument::VOICE_OUT {
                 continue;
             }
@@ -5641,12 +5655,16 @@ impl App {
                 }
             }
             PatchHit::Param(id, key)
-                if l.kind == ZoneKind::Instrument
-                    && self.grid.mapping.as_ref().is_some_and(|s| s.module != id)
+                if self
+                    .grid
+                    .mapping
+                    .as_ref()
+                    .is_some_and(|s| sat_modules::route_zone(self.history.doc(), s, id).is_some())
                     && l.card(id).is_some_and(|c| sat_ui::face::is_knob(&c.face, key)) =>
             {
                 // mapping mode: the drag sets how far the source moves this knob
                 let Some(src) = self.grid.mapping.clone() else { return };
+                let Some(zone) = sat_modules::route_zone(self.history.doc(), &src, id) else { return };
                 self.grid.knob = Some((id, key));
                 let had = self.history.doc().routes_to(id, key).find(|r| r.from == src).map(|r| (r.id, r.depth));
                 self.history.begin_gesture("modulation depth");
@@ -5654,7 +5672,7 @@ impl App {
                     Some((rid, d)) => (rid, d, false),
                     None => {
                         let rid = ModRouteId::new();
-                        let r = ModRoute::new(rid, l.grid, src, id, key, 0.0);
+                        let r = ModRoute::new(rid, zone, src, id, key, 0.0);
                         self.edit("modulate", vec![Op::SetModRoute { id: rid, route: Some(r) }]);
                         (rid, 0.0, true)
                     }
@@ -6073,9 +6091,8 @@ impl App {
         // a new cable dropped on a knob of the patch modulates it
         if let PatchDrag::Wire { from, detach: None, .. } = &d
             && let Some(l) = self.grid_layout.as_ref()
-            && l.kind == ZoneKind::Instrument
             && let PatchHit::Param(module, key) = l.hit(self.cursor)
-            && module != from.module
+            && let Some(zone) = sat_modules::route_zone(self.history.doc(), from, module)
         {
             let doc = self.history.doc();
             if doc.routes_to(module, key).any(|r| r.from == *from) {
@@ -6083,7 +6100,7 @@ impl App {
                 return;
             }
             let id = ModRouteId::new();
-            let route = ModRoute::new(id, l.grid, from.clone(), module, key, patch::DEFAULT_DEPTH);
+            let route = ModRoute::new(id, zone, from.clone(), module, key, patch::DEFAULT_DEPTH);
             self.edit("modulate", vec![Op::SetModRoute { id, route: Some(route) }]);
             self.grid.knob = Some((module, key));
             return;

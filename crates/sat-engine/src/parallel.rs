@@ -95,6 +95,29 @@ pub(crate) struct Graph {
     pub(crate) sample_rate: f64,
 }
 
+/// Gives copied nodes their own patch-to-fx signals: each patch's taps
+/// are replaced by a fresh set, and the fx nodes that read them follow.
+fn relink(nodes: &mut [Node]) {
+    let mut moved: Vec<(Arc<crate::Taps>, Arc<crate::Taps>)> = Vec::new();
+    for n in nodes.iter_mut() {
+        if let NodeKind::Instrument(i) = &mut n.kind
+            && let Some(old) = i.taps()
+        {
+            let new = old.fresh();
+            i.set_taps(new.clone());
+            moved.push((old, new));
+        }
+    }
+    for n in nodes.iter_mut() {
+        if let NodeKind::Fx(f) = &mut n.kind
+            && let Some((_, new)) = f.taps().and_then(|t| moved.iter().find(|(old, _)| Arc::ptr_eq(old, t)))
+        {
+            let new = new.clone();
+            f.set_taps(new);
+        }
+    }
+}
+
 /// The voice banks among `nodes`.
 fn board<'a>(nodes: impl Iterator<Item = &'a Node>) -> Box<[Arc<Bank>]> {
     nodes
@@ -109,7 +132,8 @@ impl Clone for Graph {
     fn clone(&self) -> Graph {
         let lock = |m: &Mutex<Node>| m.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let read = |b: &RwLock<Buf>| RwLock::new(b.read().unwrap_or_else(PoisonError::into_inner).clone());
-        let nodes: Vec<Node> = self.nodes.iter().map(lock).collect();
+        let mut nodes: Vec<Node> = self.nodes.iter().map(lock).collect();
+        relink(&mut nodes);
         let board = board(nodes.iter());
         let nodes = nodes.into_iter().map(primed).collect();
         Graph {

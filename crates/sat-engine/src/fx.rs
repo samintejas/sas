@@ -8,7 +8,9 @@ use sat_dsp::fx::{
     Tremolo, Utility,
 };
 
-use crate::instrument::NONE;
+use std::sync::Arc;
+
+use crate::instrument::{MAX_ROUTES, MOD_TICK, ModTap, NONE, Route, Taps};
 use crate::schedule::Buf;
 
 /// Most modules in one fx grid.
@@ -178,6 +180,16 @@ pub struct Fx {
     input: Buf,
     zero: Buf,
     sr: f32,
+    /// The track's patch signals, and which register each one fills:
+    /// (signal, register).
+    taps: Option<Arc<Taps>>,
+    imports: Vec<(u8, u8)>,
+    /// Knobs the patch signals move: `src` and `via` are signal indices.
+    routes: Vec<Route>,
+    /// The modules' own parameter values while routes move them.
+    base: Vec<[f32; FX_PARAMS]>,
+    /// Live knob positions of the moved knobs, one row per (module, param).
+    knobs: Option<Arc<ModTap>>,
 }
 
 impl Fx {
@@ -205,11 +217,56 @@ impl Fx {
         Fx {
             states: mods.iter().map(|m| State::new(m.kind, sr)).collect(),
             regs: (0..nregs).map(|_| buf()).collect(),
+            base: vec![[0.0; FX_PARAMS]; mods.len()],
             mods,
             input: buf(),
             zero: buf(),
             sr,
+            taps: None,
+            imports: Vec::new(),
+            routes: Vec::new(),
+            knobs: None,
         }
+    }
+
+    /// The same node reading the track patch's signals from `taps`:
+    /// `imports` fill registers (signal, register; a register past the
+    /// modules' own is added), `routes` move knobs (their `src` and `via`
+    /// are signal indices, `module` a slot).
+    pub fn with_taps(mut self, taps: Arc<Taps>, imports: Vec<(u8, u8)>, mut routes: Vec<Route>) -> Fx {
+        let max_block = self.input.l.len();
+        let need = imports.iter().map(|(_, r)| *r as usize + 1).max().unwrap_or(0).min(MAX_FX_REGS);
+        while self.regs.len() < need {
+            self.regs.push(Buf { l: vec![0.0; max_block], r: vec![0.0; max_block] });
+        }
+        self.imports = imports.into_iter().filter(|(_, r)| (*r as usize) < self.regs.len()).collect();
+        routes.retain(|r| (r.module as usize) < self.mods.len() && (r.param as usize) < FX_PARAMS - 1);
+        routes.sort_by_key(|r| (r.module, r.param));
+        self.knobs = (!routes.is_empty()).then(|| Arc::new(ModTap::default()));
+        self.routes = routes;
+        self.taps = Some(taps);
+        self
+    }
+
+    /// Live positions of the knobs the routes move: row `i` is the `i`th
+    /// distinct (module, param) in route order, on voice 0.
+    pub fn knobs(&self) -> Option<&Arc<ModTap>> {
+        self.knobs.as_ref()
+    }
+
+    /// The (module, param) each route moves, in route order.
+    pub fn route_keys(&self) -> impl Iterator<Item = (u8, u8)> + '_ {
+        self.routes.iter().map(|r| (r.module, r.param))
+    }
+
+    /// Where it reads the patch's signals.
+    pub(crate) fn taps(&self) -> Option<&Arc<Taps>> {
+        self.taps.as_ref()
+    }
+
+    /// Reads the patch's signals from `taps` instead (for a copied schedule).
+    pub(crate) fn set_taps(&mut self, taps: Arc<Taps>) {
+        self.taps = Some(taps);
     }
 
     /// Gives an [`FxKind::External`] module in `slot` its processor.
@@ -264,6 +321,65 @@ impl Fx {
         self.input.r[r.clone()].copy_from_slice(&out.r[r.clone()]);
         out.l[r.clone()].fill(0.0);
         out.r[r.clone()].fill(0.0);
+        if let Some(taps) = &self.taps {
+            for &(i, reg) in &self.imports {
+                let b = &mut self.regs[reg as usize];
+                for k in r.clone() {
+                    let v = taps.get(i as usize, k);
+                    b.l[k] = v;
+                    b.r[k] = v;
+                }
+            }
+        }
+        if self.routes.is_empty() {
+            return self.run(out, off, len);
+        }
+        // routed knobs move every MOD_TICK samples
+        for (b, m) in self.base.iter_mut().zip(&self.mods) {
+            *b = m.params;
+        }
+        let mut a = off;
+        while a < off + len {
+            let n = (MOD_TICK as usize).min(off + len - a);
+            self.modulate(a);
+            self.run(out, a, n);
+            a += n;
+        }
+        for (m, b) in self.mods.iter_mut().zip(&self.base) {
+            m.params = *b;
+        }
+    }
+
+    /// Sets the routed knobs from their bases and the signals at sample `k`.
+    fn modulate(&mut self, k: usize) {
+        let Some(taps) = &self.taps else { return };
+        let mut j = 0;
+        let mut row = 0;
+        while j < self.routes.len() {
+            let first = self.routes[j];
+            let (m, p) = (first.module as usize, first.param as usize);
+            let mut pos = first.curve.pos(self.base[m][p]);
+            while j < self.routes.len() && self.routes[j].module as usize == m && self.routes[j].param as usize == p {
+                let q = &self.routes[j];
+                let x = taps.get(q.src as usize, k) * q.scale + q.offset;
+                let via = if q.via == NONE { 1.0 } else { taps.get(q.via as usize, k) };
+                pos += q.depth * x * via;
+                j += 1;
+            }
+            let pos = pos.clamp(0.0, 1.0);
+            self.mods[m].params[p] = first.curve.raw(pos);
+            if let Some(t) = &self.knobs
+                && row < MAX_ROUTES
+            {
+                t.set(row, 0, pos);
+            }
+            row += 1;
+        }
+    }
+
+    /// Runs the modules over `out[off..off + len]` (the input already taken).
+    fn run(&mut self, out: &mut Buf, off: usize, len: usize) {
+        let r = off..off + len;
         let sr = self.sr;
         for i in 0..self.mods.len() {
             let m = self.mods[i];

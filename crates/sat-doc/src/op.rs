@@ -689,8 +689,8 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             match &to {
                 Endpoint::Port(p) => {
                     let g2 = d.modules.get(&p.module).ok_or_else(|| nf("module", p.module))?.zone;
-                    if g2 != grid {
-                        return Err(OpError::NotAllowed("cables stay on one grid"));
+                    if !d.forward(grid, g2) {
+                        return Err(OpError::NotAllowed("a cable runs within a zone or forward to the track's fx"));
                     }
                     if p.module == from.module {
                         return Err(OpError::NotAllowed("a module cannot feed itself"));
@@ -712,7 +712,12 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             if d.cables.values().any(|c| c.from == from && c.to == to) {
                 return Err(OpError::NotAllowed("already connected"));
             }
-            d.cables.insert(id, Cable { id, zone: grid, from, to });
+            // a cable across zones belongs to the zone it feeds
+            let zone = match &to {
+                Endpoint::Port(p) => d.modules[&p.module].zone,
+                Endpoint::Inlet(_) => grid,
+            };
+            d.cables.insert(id, Cable { id, zone, from, to });
             Structure
         }
         Op::Disconnect { id } => {
@@ -777,13 +782,13 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     }
                     let from = d.modules.get(&r.from.module).ok_or_else(|| nf("module", r.from.module))?;
                     let to = d.modules.get(&r.module).ok_or_else(|| nf("module", r.module))?;
-                    if from.zone != r.zone || to.zone != r.zone {
-                        return Err(OpError::NotAllowed("routes stay on one zone"));
+                    if to.zone != r.zone || !d.forward(from.zone, r.zone) {
+                        return Err(OpError::NotAllowed("a route runs within a zone or forward to the track's fx"));
                     }
                     if let Some(v) = &r.via {
                         let via = d.modules.get(&v.module).ok_or_else(|| nf("module", v.module))?;
-                        if via.zone != r.zone {
-                            return Err(OpError::NotAllowed("routes stay on one zone"));
+                        if !d.forward(via.zone, r.zone) {
+                            return Err(OpError::NotAllowed("a route runs within a zone or forward to the track's fx"));
                         }
                     }
                     finite(r.depth, "depth must be finite")?;

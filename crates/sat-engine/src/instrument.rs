@@ -39,6 +39,47 @@ pub const MAX_OUTS: usize = 5;
 pub const MAX_ROUTES: usize = 16;
 /// Samples between modulation updates; values glide linearly in between.
 pub const MOD_TICK: u32 = 16;
+/// Most signals a patch sends to its track's fx.
+pub const MAX_EXPORTS: usize = 4;
+
+/// Signals a patch sends to its track's fx: each one block long, the
+/// voices summed. The patch writes them before the fx node reads them (the
+/// two run one after the other in the track's task). Kept in atomics so a
+/// stray reader can never block or tear the audio thread.
+#[derive(Debug)]
+pub struct Taps {
+    len: usize,
+    data: Box<[AtomicU32]>,
+}
+
+impl Taps {
+    /// `n` signals of `len` samples (the schedule's largest block), all 0.
+    pub fn new(n: usize, len: usize) -> Taps {
+        Taps { len, data: (0..n * len).map(|_| AtomicU32::new(0)).collect() }
+    }
+
+    /// Signal `i` at sample `k`.
+    pub fn get(&self, i: usize, k: usize) -> f32 {
+        self.data.get(i * self.len + k).map_or(0.0, |a| f32::from_bits(a.load(Ordering::Relaxed)))
+    }
+
+    fn set(&self, i: usize, k: usize, v: f32) {
+        if let Some(a) = self.data.get(i * self.len + k) {
+            a.store(v.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// A new set of the same size (for a copied schedule).
+    pub(crate) fn fresh(&self) -> Arc<Taps> {
+        Arc::new(Taps::new(self.data.len() / self.len.max(1), self.len))
+    }
+}
+
+impl PartialEq for Taps {
+    fn eq(&self, other: &Self) -> bool {
+        self.data.len() == other.data.len()
+    }
+}
 
 /// What a patch module does. Inputs, outputs and parameters are listed in
 /// the order they appear in [`VModule`].
@@ -250,7 +291,7 @@ impl ModTap {
             .filter(|v| !v.is_nan())
     }
 
-    fn set(&self, group: usize, voice: usize, pos: f32) {
+    pub(crate) fn set(&self, group: usize, voice: usize, pos: f32) {
         self.pos[group][voice].store(pos.to_bits(), Ordering::Relaxed);
     }
 
@@ -272,6 +313,11 @@ pub struct Patch {
     pub routed: u32,
     /// Where the voices publish their modulated values, if anyone watches.
     pub tap: Option<Arc<ModTap>>,
+    /// Registers sent to the track's fx (at most [`MAX_EXPORTS`]), voices
+    /// summed, into `taps`.
+    pub exports: Vec<u8>,
+    /// Where the exports go.
+    pub taps: Option<Arc<Taps>>,
 }
 
 impl Patch {
@@ -363,6 +409,15 @@ impl Instrument {
             }
         }
         patch.routed = patch.routes.iter().fold(0, |b, r| b | 1 << r.module);
+        for r in &mut patch.exports {
+            if *r as usize >= MAX_REGS {
+                *r = NONE;
+            }
+        }
+        patch.exports.truncate(MAX_EXPORTS);
+        if patch.taps.is_none() {
+            patch.exports.clear();
+        }
         for m in &mut patch.mods {
             for r in m.ins.iter_mut().chain(m.outs.iter_mut()) {
                 if *r != NONE && *r as usize >= MAX_REGS {
@@ -371,6 +426,21 @@ impl Instrument {
             }
         }
         Instrument::with(events, Engine::Patch(Voices(Arc::new(Bank::new(patch)))))
+    }
+
+    /// Where a patch sends signals to its track's fx.
+    pub(crate) fn taps(&self) -> Option<Arc<Taps>> {
+        match &self.engine {
+            Engine::Patch(v) => read(&v.0.program).patch.taps.clone(),
+            _ => None,
+        }
+    }
+
+    /// Sends the patch's signals to `taps` instead (for a copied schedule).
+    pub(crate) fn set_taps(&mut self, taps: Arc<Taps>) {
+        if let Engine::Patch(v) = &mut self.engine {
+            write(&v.0.program).patch.taps = Some(taps);
+        }
     }
 
     /// The voices of a patch that runs a block at a time, which other
@@ -721,10 +791,16 @@ fn run_native(engine: &mut Engine, sr: f32, out: &mut crate::Buf, off: usize, le
         Engine::Patch(voices) => {
             let program = read(&voices.0.program);
             let mut all = voices.0.all();
-            for (a, b) in ol.iter_mut().zip(or.iter_mut()) {
-                let (l, r) = run_patch(&program.patch, &mut all, sr);
+            let mut ex = [0.0; MAX_EXPORTS];
+            for (k, (a, b)) in ol.iter_mut().zip(or.iter_mut()).enumerate() {
+                let (l, r) = run_patch(&program.patch, &mut all, sr, &mut ex);
                 *a += l;
                 *b += r;
+                if let Some(t) = &program.patch.taps {
+                    for (e, x) in ex.iter().enumerate().take(program.patch.exports.len()) {
+                        t.set(e, off + k, *x);
+                    }
+                }
             }
         }
         Engine::Drums { kit, level, voices, on, lr, .. } => {
@@ -841,11 +917,12 @@ fn place(vi: usize, n: usize) -> f32 {
 }
 
 /// One sample of every active voice; returns the stereo sum.
-fn run_patch(patch: &Patch, voices: &mut Locked, sr: f32) -> (f32, f32) {
+fn run_patch(patch: &Patch, voices: &mut Locked, sr: f32, ex: &mut [f32; MAX_EXPORTS]) -> (f32, f32) {
     let env = patch.has_env();
     let nv = patch.voices();
     // summed per voice group, then group by group, as the block runner does
     let mut sums = [(0.0f32, 0.0f32); GROUPS];
+    let mut exs = [[0.0f32; MAX_EXPORTS]; GROUPS];
     for vi in 0..MAX_VOICES {
         let v = voices.v(vi);
         if !v.active {
@@ -1024,6 +1101,9 @@ fn run_patch(patch: &Patch, voices: &mut Locked, sr: f32) -> (f32, f32) {
         if routed {
             mod_after(patch, v, vi);
         }
+        for (e, &rg) in patch.exports.iter().enumerate() {
+            exs[vi % GROUPS][e] += reg(&v.regs, rg, 0.0);
+        }
         let done = if env { !gate && !alive } else { !gate && v.fade <= 0.0 };
         if done {
             v.active = false;
@@ -1031,6 +1111,9 @@ fn run_patch(patch: &Patch, voices: &mut Locked, sr: f32) -> (f32, f32) {
                 t.clear(vi);
             }
         }
+    }
+    for (e, x) in ex.iter_mut().enumerate().take(patch.exports.len()) {
+        *x = exs.iter().fold(0.0, |s, g| s + g[e]);
     }
     sums.iter().fold((0.0, 0.0), |(l, r), (a, b)| (l + a, r + b))
 }
@@ -1085,6 +1168,7 @@ struct Scratch {
     pv: [[f32; POLY_BLOCK]; MAX_ROUTES],
     l: [f32; POLY_BLOCK],
     r: [f32; POLY_BLOCK],
+    ex: [[f32; POLY_BLOCK]; MAX_EXPORTS],
 }
 
 impl Default for Scratch {
@@ -1097,6 +1181,7 @@ impl Default for Scratch {
             pv: [[0.0; POLY_BLOCK]; MAX_ROUTES],
             l: [0.0; POLY_BLOCK],
             r: [0.0; POLY_BLOCK],
+            ex: [[0.0; POLY_BLOCK]; MAX_EXPORTS],
         }
     }
 }
@@ -1119,6 +1204,8 @@ struct Group {
     scratch: Scratch,
     l: [f32; CHUNK],
     r: [f32; CHUNK],
+    /// Its sum of each export.
+    ex: [[f32; CHUNK]; MAX_EXPORTS],
     /// Some voice played in the last stretch.
     sounding: bool,
 }
@@ -1130,6 +1217,7 @@ impl Default for Group {
             scratch: Scratch::default(),
             l: [0.0; CHUNK],
             r: [0.0; CHUNK],
+            ex: [[0.0; CHUNK]; MAX_EXPORTS],
             sounding: false,
         }
     }
@@ -1271,21 +1359,28 @@ impl Bank {
         let mut group = lock(&self.groups[g]);
         let n = self.len.load(Ordering::Relaxed);
         let sr = f32::from_bits(self.sr.load(Ordering::Relaxed));
-        let Group { voices, scratch: sc, l, r, sounding } = &mut **group;
+        let Group { voices, scratch: sc, l, r, ex, sounding } = &mut **group;
         *sounding = voices.iter().any(|v| v.active);
         if !*sounding {
             return;
         }
+        let nex = program.patch.exports.len();
         let mut done = 0;
         while done < n {
             let k = (n - done).min(POLY_BLOCK);
             sc.l[..k].fill(0.0);
             sc.r[..k].fill(0.0);
+            for e in &mut sc.ex[..nex] {
+                e[..k].fill(0.0);
+            }
             for (j, v) in voices.iter_mut().enumerate().filter(|(_, v)| v.active) {
                 run_voice(&program.patch, &program.plan, v, g + GROUPS * j, sc, sr, k);
             }
             l[done..done + k].copy_from_slice(&sc.l[..k]);
             r[done..done + k].copy_from_slice(&sc.r[..k]);
+            for (to, from) in ex.iter_mut().zip(&sc.ex).take(nex) {
+                to[done..done + k].copy_from_slice(&from[..k]);
+            }
             done += k;
         }
     }
@@ -1308,14 +1403,23 @@ impl Bank {
             }
             self.open.store(false, Ordering::Relaxed);
             let o = off + done;
-            for g in &self.groups {
-                let g = lock(g);
+            let all = self.all();
+            for g in &all.0 {
                 if g.sounding {
                     for (a, x) in out.l[o..o + n].iter_mut().zip(&g.l[..n]) {
                         *a += x;
                     }
                     for (a, x) in out.r[o..o + n].iter_mut().zip(&g.r[..n]) {
                         *a += x;
+                    }
+                }
+            }
+            let program = read(&self.program);
+            if let Some(taps) = &program.patch.taps {
+                for e in 0..program.patch.exports.len() {
+                    for k in 0..n {
+                        let v = all.0.iter().filter(|g| g.sounding).fold(0.0, |v, g| v + g.ex[e][k]);
+                        taps.set(e, o + k, v);
                     }
                 }
             }
@@ -1405,6 +1509,11 @@ fn run_voice(patch: &Patch, plan: &Plan, v: &mut PVoice, vi: usize, sc: &mut Scr
                 let (gl, gr) = pan_gains((p[1] + v.pan).clamp(-1.0, 1.0));
                 sc.l[k] += s * gl;
                 sc.r[k] += s * gr;
+            }
+        }
+        for (e, &reg) in patch.exports.iter().enumerate() {
+            for k in s0..upto {
+                sc.ex[e][k] += reg_at(sc, reg, k, 0.0);
             }
         }
         if end.is_some() {

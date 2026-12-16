@@ -37,8 +37,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 pub use automation::{AutoCurve, AutoPoint, Automation};
 pub use fx::{External, FX_PARAMS, Fx, FxKind, FxModule, MAX_FX, MAX_FX_REGS};
 pub use instrument::{
-    Instrument, MAX_MODS, MAX_OUTS, MAX_PARAMS, MAX_REGS, MAX_ROUTES, MAX_VOICES, MOD_TICK, ModTap, NONE, Patch, Route,
-    VKind, VModule,
+    Instrument, MAX_EXPORTS, MAX_MODS, MAX_OUTS, MAX_PARAMS, MAX_REGS, MAX_ROUTES, MAX_VOICES, MOD_TICK, ModTap, NONE,
+    Patch, Route, Taps, VKind, VModule,
 };
 pub use metronome::ClickGrid;
 pub use midi_in::{LiveTargets, MAX_LIVE_TARGETS, MidiIn};

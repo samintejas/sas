@@ -781,7 +781,9 @@ fn draw_mod_list(p: &mut Painter<'_>, th: &Theme, doc: &Document, view: &PatchVi
 /// The outputs on a zone that can modulate a knob of `target` (every
 /// control output of the zone's other modulation sources).
 pub fn mod_sources(doc: &Document, zone: ZoneId, target: Option<ModuleId>) -> Vec<PortRef> {
-    doc.modules_on(zone)
+    source_zones(doc, zone)
+        .into_iter()
+        .flat_map(|z| doc.modules_on(z))
         .filter(|m| Some(m.id) != target && can_map(doc, m))
         .flat_map(|m| {
             sat_modules::ports(&m.kind)
@@ -790,6 +792,19 @@ pub fn mod_sources(doc: &Document, zone: ZoneId, target: Option<ModuleId>) -> Ve
                 .map(move |p| PortRef::new(m.id, p.key))
         })
         .collect()
+}
+
+/// The zones whose modulation outputs can reach knobs on `zone`: itself,
+/// and for a track's first fx zone, the track's instrument zone too.
+pub fn source_zones(doc: &Document, zone: ZoneId) -> Vec<ZoneId> {
+    let mut out = Vec::new();
+    if let Some(inst) = doc.zones.get(&zone).and_then(|z| doc.tracks.get(&z.track)).and_then(|t| t.instrument_zone) {
+        if inst != zone && doc.forward(inst, zone) {
+            out.push(inst);
+        }
+    }
+    out.push(zone);
+    out
 }
 
 /// The knobs of a module a route can move (continuous parameters).
