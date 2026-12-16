@@ -1015,3 +1015,31 @@ fn cv_to_notes_plays_the_drum_rack() {
     s.h.apply("rm", [Op::RemoveModule { id: cn }]).unwrap();
     assert_eq!(render(s.h.doc(), 48_000), plain);
 }
+
+#[test]
+fn samplers_and_808s_layer_on_key_ranges() {
+    use sat_modules::instrument as ins;
+    let mut s = song();
+    let g = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    let (a, op) = sat_modules::add_module(s.h.doc(), g, ins::BASS_808, (0.0, 0.0));
+    s.h.apply("808", [op]).unwrap();
+    let one = render(s.h.doc(), 48_000);
+    assert!(rms(&one.0) > 0.01);
+    // a second 808 on a key no note plays adds nothing
+    let (b, op) = sat_modules::add_module(s.h.doc(), g, ins::BASS_808, (300.0, 0.0));
+    s.h.apply("808 b", [op]).unwrap();
+    let key = |m, k: &str, v| Op::SetValue { target: ParamTarget::Module { module: m, param: k.into() }, value: v };
+    assert!(sat_modules::shapes_notes(s.h.doc(), &ParamTarget::Module { module: b, param: ins::KEY_LO.into() }));
+    s.h.apply("range", [key(b, ins::KEY_LO, 127.0)]).unwrap();
+    assert_eq!(render(s.h.doc(), 48_000), one, "nothing in its range");
+    // over the whole keyboard it doubles the bass
+    s.h.apply("range", [key(b, ins::KEY_LO, 0.0)]).unwrap();
+    let both = render(s.h.doc(), 48_000);
+    assert!(rms(&both.0) > rms(&one.0) * 1.5, "{} {}", rms(&both.0), rms(&one.0));
+    // the first 808 off the keyboard: the second plays alone, as the first did
+    s.h.apply("range", [key(a, ins::KEY_LO, 127.0)]).unwrap();
+    assert_eq!(render(s.h.doc(), 48_000), one);
+    // each 808's knobs reach it live
+    let c = compile(s.h.doc(), SR, BLOCK).unwrap();
+    assert!(c.param_command(&ParamTarget::Module { module: b, param: "decay".into() }, 0.5).is_some());
+}

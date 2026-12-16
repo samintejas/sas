@@ -27,10 +27,10 @@ use sat_doc::sat_time::{PPQ, TempoMap, Ticks};
 use sat_doc::*;
 use sat_engine::{
     AudioPlayer, AudioSeg, AutoClips, AutoCurve, AutoPoint, AutoSpan, Automation, ClipAuto, ClipEnvelope, Command,
-    FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel, Instrument, MAX_EXPORTS, MAX_FX, MAX_FX_REGS, MAX_LANES,
-    MAX_MODS, MAX_OUTS, MAX_PARAMS, MAX_REGS, Meter, ModCurve, ModTap, Monitor, MonitorMode, NONE, NodeId, NodeKind,
-    NoteEvent, Param, ParamAuto, ParamMod, Patch, Route, Sample, Schedule, ScheduleBuilder, SessionClip, Strip, Synth,
-    SynthParam, Taps, VKind, VModule, WarpMap, Wave, db_to_gain,
+    FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel, Instrument, Keys, MAX_EXPORTS, MAX_FX, MAX_FX_REGS,
+    MAX_LANES, MAX_MODS, MAX_OUTS, MAX_PARAMS, MAX_REGS, Meter, ModCurve, ModTap, Monitor, MonitorMode, NONE, NodeId,
+    NodeKind, NoteEvent, Param, ParamAuto, ParamMod, Patch, Route, Sample, Schedule, ScheduleBuilder, SessionClip,
+    Strip, Synth, SynthParam, Taps, VKind, VModule, WarpMap, Wave, db_to_gain,
 };
 use sat_modules::instrument as ins;
 use sat_modules::rack;
@@ -250,6 +250,8 @@ pub struct TimelineNote {
     pub velocity: f32,
     /// Pan, gain and the random ranges rolled each time it plays.
     pub expr: sat_doc::Expr,
+    /// The source module that made it.
+    pub source: ModuleId,
 }
 
 /// The engine's form of a note's expressions.
@@ -311,10 +313,17 @@ pub fn placement_notes_of(doc: &Document, p: &Placement, module: ModuleId) -> Ve
                 pitch: n.pitch,
                 velocity: n.velocity,
                 expr: n.expr,
+                source: module,
             });
         }
     }
     out
+}
+
+/// The feed index ([`NoteEvent::feed`]) of notes from `source`, given the
+/// track's `feeds` (see [`sat_modules::feeds`]).
+fn feed_of(feeds: &[ModuleId], source: ModuleId) -> u8 {
+    feeds.iter().position(|m| *m == source).map_or(0, |i| i.min(sat_engine::CV_FEED as usize - 1) as u8)
 }
 
 fn lane_automation(doc: &Document, target: &ParamTarget, tempo: &TempoMap, sr: f64) -> Option<Automation> {
@@ -974,16 +983,33 @@ fn build_instrument(
         }
         return Some((NodeKind::Instrument(Box::new(i)), targets));
     }
-    if let Some(m) = doc.modules_on(g).find(|m| m.kind == ins::BASS_808) {
-        let i = control(doc, g, link, Instrument::bass_808(events, param_values(doc, m)));
-        return Some((NodeKind::Instrument(Box::new(i)), module_targets(doc, &[m.id])));
-    }
-    if let Some(m) = doc.modules_on(g).find(|m| m.kind == ins::SAMPLER) {
-        let sound = m.audio.and_then(|a| sounds.get(&a)).cloned();
-        let slices: Arc<[u64]> = m.slices.iter().copied().collect();
-        let i = Instrument::sampler(events, sound, param_values(doc, m)).with_slices(slices);
-        let i = control(doc, g, link, i);
-        return Some((NodeKind::Instrument(Box::new(i)), module_targets(doc, &[m.id])));
+    // samplers and 808s side by side, each on its key range and the
+    // sources cabled into it
+    let mut natives: Vec<&Module> = doc.modules_on(g).filter(|m| ins::ranged(&m.kind)).collect();
+    natives.sort_by(|a, b| a.pos.0.total_cmp(&b.pos.0).then(a.pos.1.total_cmp(&b.pos.1)).then(a.id.cmp(&b.id)));
+    natives.truncate(sat_engine::MAX_LAYERS);
+    if !natives.is_empty() {
+        let feeds = sat_modules::feeds(doc, track.id);
+        let layers = natives
+            .iter()
+            .map(|m| {
+                let i = if m.kind == ins::SAMPLER {
+                    let sound = m.audio.and_then(|a| sounds.get(&a)).cloned();
+                    let slices: Arc<[u64]> = m.slices.iter().copied().collect();
+                    Instrument::sampler(Vec::new(), sound, param_values(doc, m)).with_slices(slices)
+                } else {
+                    Instrument::bass_808(Vec::new(), param_values(doc, m))
+                };
+                (i, keys(doc, m, &feeds))
+            })
+            .collect();
+        let i = control(doc, g, link, Instrument::layered(events, layers));
+        let ids: Vec<ModuleId> = natives.iter().map(|m| m.id).collect();
+        let targets = module_targets(doc, &ids)
+            .into_iter()
+            .filter(|(t, _)| !matches!(t, ParamTarget::Module { param, .. } if param == ins::KEY_LO || param == ins::KEY_HI))
+            .collect();
+        return Some((NodeKind::Instrument(Box::new(i)), targets));
     }
     let m = doc.modules_on(g).find(|m| m.kind == TEST_SYNTH)?;
     let wave = if m.params.get("wave").copied().unwrap_or(0.0) >= 0.5 { Wave::Saw } else { Wave::Sine };
@@ -1003,6 +1029,28 @@ fn build_instrument(
     .map(|(key, sp)| (ParamTarget::Module { module: m.id, param: key.into() }, Param::Synth(sp)))
     .collect();
     Some((NodeKind::Synth(Box::new(s)), targets))
+}
+
+/// The notes a sampler or 808 plays: its key range, from the sources
+/// cabled into its notes input (a CV to Notes module counts as one), or
+/// every source with nothing cabled.
+fn keys(doc: &Document, m: &Module, feeds: &[ModuleId]) -> Keys {
+    let key = |k: &str, d: f32| m.params.get(k).copied().unwrap_or(d).round().clamp(0.0, 127.0) as u8;
+    let (lo, hi) = (key(ins::KEY_LO, 0.0), key(ins::KEY_HI, 127.0));
+    let mut bits = 0u32;
+    let mut cabled = false;
+    for k in doc.cables_on(m.zone) {
+        if !matches!(&k.to, Endpoint::Port(p) if p.module == m.id && p.port == "notes") {
+            continue;
+        }
+        cabled = true;
+        match doc.modules.get(&k.from.module) {
+            Some(f) if f.kind == ins::CV_TO_NOTES => bits |= 1 << sat_engine::CV_FEED,
+            Some(f) if feeds.contains(&f.id) => bits |= 1 << feed_of(feeds, f.id),
+            _ => {}
+        }
+    }
+    Keys { lo: lo.min(hi), hi: lo.max(hi), feeds: if cabled { bits } else { u32::MAX } }
 }
 
 /// `i`, also played by the CV to Notes module of `grid`'s patch modules
@@ -1029,6 +1077,7 @@ fn session_clips(
     lanes: &[ModuleId],
 ) -> Vec<SessionClip> {
     let at = |t: Ticks| tempo.tick_to_sample(t, sample_rate).round() as i64;
+    let feeds = &sat_modules::feeds(doc, track);
     doc.clips_on(track)
         .map(|c| {
             let p = Placement {
@@ -1050,6 +1099,7 @@ fn session_clips(
                         velocity: n.velocity,
                         expr: note_expr(&n.expr),
                         lane: lane as u8,
+                        feed: feed_of(feeds, n.source),
                     })
                 })
                 .collect();
@@ -1394,6 +1444,7 @@ fn compile_inner(
                 Some(id)
             }
             TrackKind::Track => {
+                let feeds = sat_modules::feeds(doc, t);
                 let mut events = Vec::new();
                 for p in doc.placements.values().filter(|p| doc.clips.get(&p.clip).is_some_and(|c| c.track == t)) {
                     let lanes = link.lanes.iter().map(|m| placement_notes_of(doc, p, *m));
@@ -1408,6 +1459,7 @@ fn compile_inner(
                                 velocity: n.velocity,
                                 expr: note_expr(&n.expr),
                                 lane: lane as u8,
+                                feed: feed_of(&feeds, n.source),
                             });
                         }
                     }

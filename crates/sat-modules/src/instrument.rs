@@ -63,6 +63,17 @@ pub const SPREAD: &str = "spread";
 /// Turns a pitch and a gate into notes for the drum rack, the 808 or the
 /// sampler: a note starts each time the gate goes high.
 pub const CV_TO_NOTES: &str = "cv_to_notes";
+/// The lowest and highest note a sampler or 808 plays (a key range, so
+/// several of them can share a track's notes).
+pub const KEY_LO: &str = "key_lo";
+/// See [`KEY_LO`].
+pub const KEY_HI: &str = "key_hi";
+
+/// Does `kind` take a key range ([`KEY_LO`], [`KEY_HI`])?
+pub fn ranged(kind: &str) -> bool {
+    kind == SAMPLER || kind == BASS_808
+}
+
 /// Sampler play modes, in engine order.
 pub const PLAY_MODES: &[&str] = &["gate", "one shot", "loop"];
 
@@ -240,7 +251,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("tune", "tune", -12.0, 12.0, 0.0, Unit::Semis),
         p("decay", "decay", 0.25, 4.0, 1.0, Unit::Percent),
     ];
-    const BASS_808_P: [ParamSpec; 7] = [
+    const BASS_808_P: [ParamSpec; 9] = [
         p("level", "level", -60.0, 6.0, -4.0, Unit::Db),
         p("tune", "tune", -24.0, 24.0, 0.0, Unit::Semis),
         p("decay", "decay", 0.05, 6.0, 1.6, Unit::Seconds),
@@ -248,8 +259,10 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("punch", "punch", 0.0, 24.0, 7.0, Unit::Semis),
         p("drive", "drive", 0.0, 1.0, 0.3, Unit::Percent),
         p("tone", "tone", 80.0, 16_000.0, 2400.0, Unit::Hz),
+        p(KEY_LO, "low key", 0.0, 127.0, 0.0, Unit::Note),
+        p(KEY_HI, "high key", 0.0, 127.0, 127.0, Unit::Note),
     ];
-    const SAMPLER_P: [ParamSpec; 9] = [
+    const SAMPLER_P: [ParamSpec; 11] = [
         p("level", "level", -60.0, 6.0, -6.0, Unit::Db),
         p("root", "root", 0.0, 127.0, 60.0, Unit::Note),
         p("tune", "tune", -24.0, 24.0, 0.0, Unit::Semis),
@@ -259,6 +272,8 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("release", "release", 0.002, 8.0, 0.08, Unit::Seconds),
         p("vel", "vel sens", 0.0, 1.0, 0.7, Unit::Percent),
         p("loop", "loop from", 0.0, 0.95, 0.0, Unit::Percent),
+        p(KEY_LO, "low key", 0.0, 127.0, 0.0, Unit::Note),
+        p(KEY_HI, "high key", 0.0, 127.0, 127.0, Unit::Note),
     ];
     match kind {
         NOTE_IN => &NOTE_IN_P,
