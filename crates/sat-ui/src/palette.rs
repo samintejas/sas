@@ -88,7 +88,7 @@ pub fn entries(doc: &Document) -> Vec<Entry> {
     for t in doc.tracks_in_order() {
         let tr = &doc.tracks[&t];
         let name = if tr.kind == TrackKind::Master { "master".to_string() } else { tr.name.clone() };
-        for (k, _) in crate::grid::grid_kinds(doc, t) {
+        for (k, _) in crate::patch::grid_kinds(doc, t) {
             let hint = match k {
                 ZoneKind::Source => "ctrl 3",
                 ZoneKind::Instrument => "ctrl 4",

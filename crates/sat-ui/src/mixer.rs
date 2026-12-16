@@ -172,7 +172,7 @@ fn strip_layout(doc: &Document, t: TrackId, kind: StripKind, rect: Rect, rets: &
     let readout = Rect::new(inner.x0, top - 18.0, inner.x1, top - 4.0);
     // a row of buttons that open the track's grids
     let gy = ky + KNOB + 20.0;
-    let kinds = crate::grid::grid_kinds(doc, t);
+    let kinds = crate::patch::grid_kinds(doc, t);
     let gw = inner.width() / 3.0;
     let grids: Vec<(ZoneKind, Rect)> = kinds
         .iter()

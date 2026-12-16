@@ -12,8 +12,8 @@ use sat_modules::Unit;
 use sat_theme::{Rgba, Theme};
 use vello::kurbo::{BezPath, Point, Rect};
 
-use crate::grid::{GridView, LiveMods, owner_color, shown_routes};
 use crate::paint::{Align, Painter, TextStyle};
+use crate::patch::{LiveMods, PatchView, owner_color, shown_routes};
 
 /// Height of a row of knobs (label, knob, value).
 pub const KNOB_ROW_H: f64 = 58.0;
@@ -255,7 +255,7 @@ pub struct Ctx<'a> {
     /// The project.
     pub doc: &'a Document,
     /// The grid view (selection and hover decide which rings show).
-    pub view: &'a GridView,
+    pub view: &'a PatchView,
     /// Live knob positions.
     pub live: &'a LiveMods,
     /// The zone's macro colour, for macro-bound knobs.
@@ -314,7 +314,7 @@ fn draw_knob(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, k: &Cont
             let (mut lo, mut hi) = (0.0f64, 0.0f64);
             for r in &routes {
                 let d = r.depth as f64;
-                if crate::grid::bipolar(cx.doc, r) {
+                if crate::patch::bipolar(cx.doc, r) {
                     lo -= d.abs();
                     hi += d.abs();
                 } else if d < 0.0 {

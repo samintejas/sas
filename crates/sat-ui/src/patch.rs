@@ -1,7 +1,9 @@
-//! The grid view: a track's modules on a canvas with the cables between
-//! them. A source grid also has the clip dock where every path ends (one
-//! inlet per clip); an instrument grid wires module outputs to module inputs.
-//! It takes the place of the arrange view; the bottom panel stays.
+//! The patch view: a track's whole patch on one canvas, its source,
+//! instrument and fx zones as labelled regions from left to right, with the
+//! cables between modules. The source region ends in the clip dock where
+//! every note path ends (one inlet per clip). The zone in focus (picked with
+//! the jump buttons, keys 1 to 3, or a click in its region) is where new
+//! modules go. It takes the place of the arrange view; the bottom panel stays.
 
 use sat_doc::sat_time::PPQ;
 use sat_doc::*;
@@ -52,7 +54,7 @@ pub const CHORD_ROWS: [&str; 5] = ["key", "octave", "voicing", "rhythm", "strum"
 
 /// What the grid view shows besides the document.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct GridView {
+pub struct PatchView {
     /// Canvas pan, in px.
     pub scroll: Vec2,
     /// The selected module.
@@ -75,6 +77,90 @@ pub struct GridView {
     pub open_mods: Vec<ModuleId>,
     /// Mapping mode: wiggling a knob sets how far this output moves it.
     pub mapping: Option<PortRef>,
+    /// Regions folded to a narrow strip, by [`zone_bit`].
+    pub folded: u8,
+}
+
+/// A zone kind's bit in [`PatchView::folded`].
+pub fn zone_bit(kind: ZoneKind) -> u8 {
+    match kind {
+        ZoneKind::Source => 1,
+        ZoneKind::Instrument => 2,
+        ZoneKind::Fx => 4,
+    }
+}
+
+/// Height of the strip of region labels along the canvas's top.
+pub const STRIP_H: f64 = 28.0;
+/// Narrowest an open region gets.
+pub const REGION_MIN_W: f64 = 380.0;
+/// Width of a folded region.
+pub const FOLDED_W: f64 = 36.0;
+
+/// A zone's region on the canvas, in canvas space: where it starts and
+/// how wide it is (so 0 is the left edge of the first region).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Span {
+    /// The zone's kind.
+    pub kind: ZoneKind,
+    /// The zone.
+    pub zone: ZoneId,
+    /// Left edge, in canvas space.
+    pub x: f64,
+    /// Width.
+    pub w: f64,
+    /// Folded to a strip.
+    pub folded: bool,
+}
+
+/// The regions of `track`'s patch, left to right: wide enough for their
+/// modules (and, on the source region, the clip dock), or folded.
+pub fn spans(doc: &Document, track: TrackId, folded: u8) -> Vec<Span> {
+    let mut x = 0.0;
+    grid_kinds(doc, track)
+        .into_iter()
+        .map(|(kind, zone)| {
+            let fold = folded & zone_bit(kind) != 0;
+            let w = if fold {
+                FOLDED_W
+            } else {
+                let right = doc.modules_on(zone).map(|m| m.pos.0 as f64 + card_w(m)).fold(0.0, f64::max);
+                let dock = if kind == ZoneKind::Source { DOCK_W + 40.0 } else { 0.0 };
+                (right + 2.0 * MARGIN + 40.0).max(REGION_MIN_W) + dock
+            };
+            let s = Span { kind, zone, x, w, folded: fold };
+            x += w;
+            s
+        })
+        .collect()
+}
+
+/// Where to pan (canvas x) to bring `zone`'s region to the left edge,
+/// keeping any folded regions just before it in view.
+pub fn jump_x(spans: &[Span], zone: ZoneId) -> f64 {
+    let Some(i) = spans.iter().position(|s| s.zone == zone) else { return 0.0 };
+    let mut j = i;
+    while j > 0 && spans[j - 1].folded {
+        j -= 1;
+    }
+    spans[j].x
+}
+
+/// A region on screen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Region {
+    /// The zone's kind.
+    pub kind: ZoneKind,
+    /// The zone.
+    pub zone: ZoneId,
+    /// The whole region, strip and canvas part (may reach past the canvas).
+    pub rect: Rect,
+    /// Its label in the strip (click to focus the zone).
+    pub label: Rect,
+    /// Its fold button (the whole strip when folded).
+    pub fold: Rect,
+    /// Folded to a strip.
+    pub folded: bool,
 }
 
 /// Modulated knobs' live positions (0–1), one per sounding voice.
@@ -85,6 +171,8 @@ pub type LiveMods = std::collections::HashMap<(ModuleId, String), Vec<f32>>;
 pub struct Card {
     /// The module.
     pub module: ModuleId,
+    /// Its zone's kind.
+    pub kind: ZoneKind,
     /// The whole card.
     pub rect: Rect,
     /// The header (drag to move).
@@ -181,15 +269,19 @@ pub struct Wire {
 
 /// What is under a point in the grid view.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum GridHit {
+pub enum PatchHit {
     /// Back to the view the grid was opened from.
     Back,
     /// The previous track's grid of the same kind.
     PrevTrack,
     /// The next track's grid of the same kind.
     NextTrack,
-    /// Another of the same track's grids.
+    /// A jump button: focus that zone and bring its region into view.
     Kind(ZoneKind),
+    /// A region's label in the strip: focus its zone.
+    Region(ZoneKind),
+    /// A region's fold button.
+    Fold(ZoneKind),
     /// A track in the track list: show its grid.
     Track(TrackId),
     /// A track's mute button in the track list.
@@ -259,7 +351,7 @@ pub enum GridHit {
 
 /// The grid view's geometry.
 #[derive(Debug, Clone)]
-pub struct GridLayout {
+pub struct PatchLayout {
     /// The track that owns the grid.
     pub track: TrackId,
     /// The grid.
@@ -274,8 +366,12 @@ pub struct GridLayout {
     pub prev: Rect,
     /// Next-track button.
     pub next: Rect,
-    /// Tabs for the track's grids: source, instrument, fx (those it has).
+    /// Jump buttons for the track's zones: source, instrument, fx (those it has).
     pub kinds: Vec<(ZoneKind, Rect)>,
+    /// The strip of region labels above the canvas.
+    pub strip: Rect,
+    /// The zones' regions, left to right.
+    pub regions: Vec<Region>,
     /// Add-module button.
     pub add_module: Rect,
     /// Add-module menu items, when open.
@@ -499,7 +595,7 @@ fn band_rect(row: Rect, i: usize) -> Rect {
 /// a modulated knob shows only a dot.
 pub fn shown_routes<'a>(
     doc: &'a Document,
-    view: &GridView,
+    view: &PatchView,
     module: ModuleId,
     key: &'a str,
 ) -> Vec<(usize, &'a ModRoute)> {
@@ -540,7 +636,7 @@ fn draw_mods(
     p: &mut Painter<'_>,
     th: &Theme,
     doc: &Document,
-    view: &GridView,
+    view: &PatchView,
     live: &LiveMods,
     module: ModuleId,
     key: &str,
@@ -583,7 +679,7 @@ pub fn can_map(doc: &Document, m: &Module) -> bool {
 /// A card's mod list: a chip when the module has routes in (or is
 /// selected), and when open, a row per route and an add button. The card
 /// grows to hold them. Also the map button on modulation sources.
-fn mod_list(doc: &Document, view: &GridView, c: &mut Card) {
+fn mod_list(doc: &Document, view: &PatchView, c: &mut Card) {
     let Some(m) = doc.modules.get(&c.module) else { return };
     if can_map(doc, m) {
         let right = c.power.map_or(c.rect.x1 - 8.0, |pw| pw.x0 - 4.0);
@@ -614,7 +710,7 @@ fn mod_list(doc: &Document, view: &GridView, c: &mut Card) {
 }
 
 /// Draws a card's map button, mod chip and open mod list.
-fn draw_mod_list(p: &mut Painter<'_>, th: &Theme, doc: &Document, view: &GridView, card: &Card) {
+fn draw_mod_list(p: &mut Painter<'_>, th: &Theme, doc: &Document, view: &PatchView, card: &Card) {
     let c = &th.c;
     if let Some(b) = card.map {
         let on = view.mapping.as_ref().is_some_and(|s| s.module == card.module);
@@ -779,6 +875,7 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2) -> Card {
     }
     Card {
         module: m.id,
+        kind: ZoneKind::Source,
         rect,
         header,
         power,
@@ -808,10 +905,9 @@ pub fn editor_type(kind: ZoneKind) -> crate::area::EditorType {
 }
 
 /// Lays out `grid` inside `r`.
-pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &GridView) -> Option<GridLayout> {
+pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option<PatchLayout> {
     let g = doc.zones.get(&grid)?;
     let (track, kind) = (g.track, g.kind);
-    let source = kind == ZoneKind::Source;
     let bar = Rect::new(r.x0, r.y0, r.x1, r.y0 + BAR_H);
     let cy = bar.center().y;
     let pill = crate::area::pill_rect(r, editor_type(kind));
@@ -881,22 +977,49 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &GridView) -> Option<
         })
         .filter(|row| row.rect.y1 > track_list.y0 && row.rect.y0 < track_list.y1)
         .collect();
-    let canvas = Rect::new(track_list.x1, bar.y1, if source { r.x1 - DOCK_W } else { r.x1 }, r.y1);
-    let (dock, add_clip) = if source {
-        let dock = Rect::new(canvas.x1, bar.y1, r.x1, r.y1);
-        (dock, Rect::new(dock.x1 - 34.0, dock.y0 + 10.0, dock.x1 - 10.0, dock.y0 + 34.0))
-    } else {
-        (Rect::ZERO, Rect::ZERO)
+    let strip = Rect::new(track_list.x1, bar.y1, r.x1, bar.y1 + STRIP_H);
+    let canvas = Rect::new(track_list.x1, strip.y1, r.x1, r.y1.max(strip.y1));
+    let spans = spans(doc, track, view.folded);
+    let regions: Vec<Region> = spans
+        .iter()
+        .map(|s| {
+            let x0 = canvas.x0 + s.x - view.scroll.x;
+            let rect = Rect::new(x0, strip.y0, x0 + s.w, canvas.y1);
+            let sy = strip.center().y;
+            let fold = if s.folded {
+                Rect::new(x0 + 6.0, sy - 10.0, x0 + s.w - 6.0, sy + 10.0)
+            } else {
+                Rect::new(x0 + 8.0, sy - 10.0, x0 + 28.0, sy + 10.0)
+            };
+            let label = if s.folded { Rect::ZERO } else { Rect::new(fold.x1 + 2.0, sy - 11.0, x0 + 150.0, sy + 11.0) };
+            Region { kind: s.kind, zone: s.zone, rect, label, fold, folded: s.folded }
+        })
+        .collect();
+    let src = spans.iter().find(|s| s.kind == ZoneKind::Source && !s.folded);
+    let (dock, add_clip) = match src {
+        Some(s) => {
+            let x1 = canvas.x0 + s.x + s.w - view.scroll.x - 20.0;
+            let dock = Rect::new(x1 - DOCK_W, canvas.y0, x1, canvas.y1);
+            (dock, Rect::new(dock.x1 - 34.0, dock.y0 + 10.0, dock.x1 - 10.0, dock.y0 + 34.0))
+        }
+        None => (Rect::ZERO, Rect::ZERO),
     };
+    let docked = src.is_some();
     let dock_list =
-        if source { Rect::new(dock.x0, (dock.y0 + LIST_TOP).min(dock.y1), dock.x1, dock.y1) } else { Rect::ZERO };
-    let clip_count = if source { doc.clips_on(track).count() } else { 0 };
+        if docked { Rect::new(dock.x0, (dock.y0 + LIST_TOP).min(dock.y1), dock.x1, dock.y1) } else { Rect::ZERO };
+    let clip_count = if docked { doc.clips_on(track).count() } else { 0 };
     let dock_max = (6.0 + clip_count as f64 * (ROW_H + 6.0) - dock_list.height()).max(0.0);
     let dscroll = view.dock_scroll.clamp(0.0, dock_max);
-    let mut cards: Vec<Card> = doc.modules_on(grid).map(|m| card(doc, m, canvas, view.scroll)).collect();
-    if kind == ZoneKind::Instrument {
-        for c in &mut cards {
-            mod_list(doc, view, c);
+    let mut cards: Vec<Card> = Vec::new();
+    for s in spans.iter().filter(|s| !s.folded) {
+        let at = Rect::new(canvas.x0 + s.x, canvas.y0, canvas.x1 + s.x, canvas.y1);
+        for m in doc.modules_on(s.zone) {
+            let mut c = card(doc, m, at, view.scroll);
+            c.kind = s.kind;
+            if s.kind == ZoneKind::Instrument {
+                mod_list(doc, view, &mut c);
+            }
+            cards.push(c);
         }
     }
     for c in &mut cards {
@@ -917,7 +1040,7 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &GridView) -> Option<
     }
     let rows: Vec<DockRow> = doc
         .clips_on(track)
-        .filter(|_| source)
+        .filter(|_| docked)
         .enumerate()
         .map(|(i, c)| {
             let y = dock_list.y0 + i as f64 * (ROW_H + 6.0) - dscroll;
@@ -934,8 +1057,10 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &GridView) -> Option<
             .map_or(PortKind::Notes, |s| s.kind);
         Some((p, kind))
     };
-    let wires = doc
-        .cables_on(grid)
+    let wires = spans
+        .iter()
+        .filter(|s| !s.folded)
+        .flat_map(|s| doc.cables_on(s.zone))
         .filter_map(|k| {
             let (from, kind) = out_at(&k.from)?;
             let to = match &k.to {
@@ -951,7 +1076,7 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &GridView) -> Option<
             Some(Wire { cable: k.id, from, to, kind })
         })
         .collect();
-    Some(GridLayout {
+    Some(PatchLayout {
         track,
         grid,
         kind,
@@ -960,6 +1085,8 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &GridView) -> Option<
         prev,
         next,
         kinds,
+        strip,
+        regions,
         track_list,
         tracks,
         add_module,
@@ -977,128 +1104,150 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &GridView) -> Option<
     })
 }
 
-impl GridLayout {
+impl PatchLayout {
     /// What is under `pt`.
-    pub fn hit(&self, pt: Point) -> GridHit {
+    pub fn hit(&self, pt: Point) -> PatchHit {
         if let Some((k, _)) = self.menu.iter().find(|(_, r)| r.contains(pt)) {
-            return GridHit::MenuItem(k);
+            return PatchHit::MenuItem(k);
         }
         if self.back.contains(pt) {
-            return GridHit::Back;
+            return PatchHit::Back;
         }
         if self.prev.contains(pt) {
-            return GridHit::PrevTrack;
+            return PatchHit::PrevTrack;
         }
         if self.next.contains(pt) {
-            return GridHit::NextTrack;
+            return PatchHit::NextTrack;
         }
         if let Some((k, _)) = self.kinds.iter().find(|(_, r)| r.contains(pt)) {
-            return GridHit::Kind(*k);
+            return PatchHit::Kind(*k);
+        }
+        if self.strip.contains(pt) {
+            for g in &self.regions {
+                if g.fold.contains(pt) {
+                    return PatchHit::Fold(g.kind);
+                }
+                if g.label.contains(pt) || (g.rect.contains(pt) && !g.folded) {
+                    return PatchHit::Region(g.kind);
+                }
+            }
+            return PatchHit::Nothing;
         }
         if self.track_list.contains(pt) {
-            let Some(row) = self.tracks.iter().find(|t| t.rect.contains(pt)) else { return GridHit::Nothing };
+            let Some(row) = self.tracks.iter().find(|t| t.rect.contains(pt)) else { return PatchHit::Nothing };
             if row.mute.contains(pt) {
-                return GridHit::TrackMute(row.track);
+                return PatchHit::TrackMute(row.track);
             }
             if row.solo.is_some_and(|r| r.contains(pt)) {
-                return GridHit::TrackSolo(row.track);
+                return PatchHit::TrackSolo(row.track);
             }
-            return GridHit::Track(row.track);
+            return PatchHit::Track(row.track);
         }
         if self.add_module.contains(pt) {
-            return GridHit::AddModule;
+            return PatchHit::AddModule;
         }
         if self.add_clip.contains(pt) {
-            return GridHit::AddClip;
+            return PatchHit::AddClip;
+        }
+        if !self.canvas.contains(pt) && !self.track_list.contains(pt) {
+            return PatchHit::Nothing;
+        }
+        if let Some(g) = self.regions.iter().find(|g| g.folded && g.rect.contains(pt)) {
+            return PatchHit::Fold(g.kind);
         }
         if let Some(r) = self.visible_rows().find(|r| (r.inlet - pt).hypot() <= PORT_GRAB) {
-            return GridHit::Inlet(r.clip);
+            return PatchHit::Inlet(r.clip);
         }
         if let Some(r) = self.visible_rows().find(|r| r.rect.contains(pt)) {
-            return GridHit::Row(r.clip);
+            return PatchHit::Row(r.clip);
         }
         if self.dock.contains(pt) || self.bar.contains(pt) {
-            return GridHit::Nothing;
+            return PatchHit::Nothing;
         }
         if !self.canvas.contains(pt) {
-            return GridHit::Nothing;
+            return PatchHit::Nothing;
         }
         for c in self.cards.iter().rev() {
             if let Some((k, _)) = c.outs.iter().find(|(_, p)| (*p - pt).hypot() <= PORT_GRAB) {
-                return GridHit::Out(c.module, k);
+                return PatchHit::Out(c.module, k);
             }
             if let Some((k, _)) = c.ins.iter().find(|(_, p)| (*p - pt).hypot() <= PORT_GRAB) {
-                return GridHit::In(c.module, k);
+                return PatchHit::In(c.module, k);
             }
             if !c.rect.contains(pt) {
                 continue;
             }
             if c.map.is_some_and(|r| r.contains(pt)) {
-                return GridHit::Map(c.module);
+                return PatchHit::Map(c.module);
             }
             if c.mod_chip.is_some_and(|r| r.contains(pt)) {
-                return GridHit::ModChip(c.module);
+                return PatchHit::ModChip(c.module);
             }
             if c.mod_add.is_some_and(|r| r.contains(pt)) {
-                return GridHit::ModAdd(c.module);
+                return PatchHit::ModAdd(c.module);
             }
             if let Some(row) = c.mod_rows.iter().find(|r| r.rect.contains(pt)) {
                 if row.remove.contains(pt) {
-                    return GridHit::ModRemove(row.route);
+                    return PatchHit::ModRemove(row.route);
                 }
-                return GridHit::ModDepth(row.route);
+                return PatchHit::ModDepth(row.route);
             }
             if c.power.is_some_and(|r| r.contains(pt)) {
-                return GridHit::Bypass(c.module);
+                return PatchHit::Bypass(c.module);
             }
             if c.header.contains(pt) {
-                return GridHit::Header(c.module);
+                return PatchHit::Header(c.module);
             }
             if let Some((id, ..)) = c.rings.iter().find(|(_, _, ctr, r)| ((pt - *ctr).hypot() - r).abs() <= 3.0) {
-                return GridHit::ModDepth(*id);
+                return PatchHit::ModDepth(*id);
             }
             if let Some(k) = c.face.iter().find(|k| k.rect.contains(pt)) {
                 use crate::face::Ctl;
                 return match k.ctl {
-                    Ctl::Knob => GridHit::Param(c.module, k.key),
-                    Ctl::Seg(_) => GridHit::Choice(c.module, k.key),
-                    Ctl::Drop => GridHit::Dropdown(c.module, k.key),
-                    Ctl::Graph(_) => GridHit::Graph(c.module),
+                    Ctl::Knob => PatchHit::Param(c.module, k.key),
+                    Ctl::Seg(_) => PatchHit::Choice(c.module, k.key),
+                    Ctl::Drop => PatchHit::Dropdown(c.module, k.key),
+                    Ctl::Graph(_) => PatchHit::Graph(c.module),
                 };
             }
             if let Some((id, _, _)) = c.mods.iter().find(|(_, _, r)| r.inset((0.0, 1.5)).contains(pt)) {
-                return GridHit::ModDepth(*id);
+                return PatchHit::ModDepth(*id);
             }
             if let Some((Some(k), _)) = c.params.iter().find(|(_, r)| r.contains(pt)) {
-                return GridHit::Param(c.module, k);
+                return PatchHit::Param(c.module, k);
             }
             if c.add_pad.is_some_and(|r| r.contains(pt)) {
-                return GridHit::AddPad(c.module);
+                return PatchHit::AddPad(c.module);
             }
             if let Some(row) = c.pads.iter().find(|r| r.rect.contains(pt)) {
                 if row.remove.contains(pt) {
-                    return GridHit::PadRemove(c.module, row.note);
+                    return PatchHit::PadRemove(c.module, row.note);
                 }
                 if row.sound.contains(pt) {
-                    return GridHit::PadSound(c.module, row.note);
+                    return PatchHit::PadSound(c.module, row.note);
                 }
                 if let Some((part, _)) = row.knobs.iter().find(|(_, r)| r.contains(pt)) {
-                    return GridHit::PadKnob(c.module, row.note, *part);
+                    return PatchHit::PadKnob(c.module, row.note, *part);
                 }
                 if row.note_rect.contains(pt) {
-                    return GridHit::PadNote(c.module, row.note);
+                    return PatchHit::PadNote(c.module, row.note);
                 }
-                return GridHit::Module(c.module);
+                return PatchHit::Module(c.module);
             }
-            if self.kind == ZoneKind::Instrument && c.preview.is_some_and(|r| r.contains(pt)) {
-                return GridHit::Sound(c.module);
+            if c.kind == ZoneKind::Instrument && c.preview.is_some_and(|r| r.contains(pt)) {
+                return PatchHit::Sound(c.module);
             }
-            if self.kind == ZoneKind::Fx && c.preview.is_some_and(|r| r.contains(pt)) {
-                return GridHit::Plugin(c.module);
+            if c.kind == ZoneKind::Fx && c.preview.is_some_and(|r| r.contains(pt)) {
+                return PatchHit::Plugin(c.module);
             }
-            return GridHit::Module(c.module);
+            return PatchHit::Module(c.module);
         }
-        GridHit::Canvas
+        PatchHit::Canvas
+    }
+
+    /// The zone whose region holds `pt`.
+    pub fn zone_at(&self, pt: Point) -> Option<(ZoneKind, ZoneId)> {
+        self.regions.iter().find(|g| g.rect.contains(pt)).map(|g| (g.kind, g.zone))
     }
 
     /// The card of `module`.
@@ -1121,7 +1270,12 @@ impl GridLayout {
 
     /// Dock rows whose inlet is inside the scrolled list.
     fn visible_rows(&self) -> impl Iterator<Item = &DockRow> {
-        self.rows.iter().filter(|r| r.inlet.y >= self.dock_list.y0 && r.inlet.y <= self.dock_list.y1)
+        self.rows.iter().filter(|r| {
+            r.inlet.y >= self.dock_list.y0
+                && r.inlet.y <= self.dock_list.y1
+                && r.rect.x1 > self.canvas.x0
+                && r.inlet.x < self.canvas.x1
+        })
     }
 
     /// The inlet nearest `pt` within grabbing distance (for dropping a cable).
@@ -1179,7 +1333,7 @@ fn draw_tracks(
     p: &mut Painter<'_>,
     th: &Theme,
     doc: &Document,
-    l: &GridLayout,
+    l: &PatchLayout,
     levels: &crate::mixer::Levels,
     selected_clip: Option<ClipId>,
 ) {
@@ -1194,7 +1348,7 @@ fn draw_track_rows(
     p: &mut Painter<'_>,
     th: &Theme,
     doc: &Document,
-    l: &GridLayout,
+    l: &PatchLayout,
     levels: &crate::mixer::Levels,
     clip: Option<&sat_doc::Clip>,
 ) {
@@ -1282,7 +1436,7 @@ pub fn clip_chain(doc: &Document, clip: ClipId) -> Vec<ModuleId> {
 
 /// The selected clip, when it plays on the grid's track: the grid is its
 /// context and shows it.
-fn focus(doc: &Document, l: &GridLayout, selected: Option<ClipId>) -> Option<ClipId> {
+fn focus(doc: &Document, l: &PatchLayout, selected: Option<ClipId>) -> Option<ClipId> {
     selected.filter(|id| doc.clips.get(id).is_some_and(|c| c.track == l.track))
 }
 
@@ -1335,25 +1489,22 @@ pub fn draw(
     th: &Theme,
     doc: &Document,
     grid: ZoneId,
-    view: &GridView,
+    view: &PatchView,
     selected_clip: Option<ClipId>,
     sounds: &sat_disk::Pool,
     plugins: &PluginViews,
     levels: &crate::mixer::Levels,
     live: &LiveMods,
     r: Rect,
-) -> Option<GridLayout> {
+) -> Option<PatchLayout> {
     let l = layout(doc, grid, r, view)?;
     draw_tracks(p, th, doc, &l, levels, selected_clip);
     let c = &th.c;
     // the selected clip, if this grid is its track's, and what makes its notes
     let focus = focus(doc, &l, selected_clip).and_then(|id| doc.clips.get(&id));
     let fcol = focus.map(|cl| th.track(cl.color.0));
-    let chain = match focus {
-        Some(cl) if l.kind == ZoneKind::Source => clip_chain(doc, cl.id),
-        _ => Vec::new(),
-    };
-    let source = l.kind == ZoneKind::Source;
+    let chain = focus.map(|cl| clip_chain(doc, cl.id)).unwrap_or_default();
+    let docked = l.dock != Rect::ZERO;
     let tr = &doc.tracks[&l.track];
     let tcol = th.track(tr.color.0);
     // canvas
@@ -1371,18 +1522,56 @@ pub fn draw(
         }
         y += step;
     }
-    // dock background, then cables under the cards
-    if source {
-        p.rect(l.dock, c.bg_surface);
-        p.vline(l.dock.x0, l.dock.y0, l.dock.y1, c.border_default);
-    }
-    let cable_clip = if source { l.dock.x0 + 10.0 } else { l.canvas.x1 };
-    p.clip(Rect::new(l.canvas.x0, l.canvas.y0, cable_clip, l.canvas.y1), |p| {
+    // the regions: a tint for the one in focus, a line between them, and
+    // their labels in the strip
+    p.rect(l.strip, c.bg_surface);
+    p.hline(l.strip.x0, l.strip.x1, l.strip.y1, c.border_default);
+    p.clip(Rect::new(l.strip.x0, l.strip.y0, l.canvas.x1, l.canvas.y1), |p| {
+        for g in &l.regions {
+            let col = crate::macros::kind_color(g.kind);
+            let body = Rect::new(g.rect.x0, l.canvas.y0, g.rect.x1, l.canvas.y1);
+            if g.folded {
+                p.rect(Rect::new(g.rect.x0, g.rect.y0, g.rect.x1, g.rect.y1), c.bg_surface);
+            } else if g.kind == l.kind {
+                p.rect(body, col.alpha(0.025));
+            }
+            p.vline(g.rect.x1, g.rect.y0, g.rect.y1, c.border_default);
+            let sy = l.strip.center().y;
+            let on = g.kind == l.kind;
+            let title = match g.kind {
+                ZoneKind::Source => "source",
+                ZoneKind::Instrument => "instrument",
+                ZoneKind::Fx => "fx",
+            };
+            if g.folded {
+                icons::draw(p, Icon::ChevronRight, g.fold.inset((2.0, 4.0)), c.text_secondary);
+                let mut y = l.canvas.y0 + 18.0;
+                for ch in title.chars() {
+                    let t = ch.to_string();
+                    p.text(g.rect.center().x, y, &t, &TextStyle::mono(11.0, c.text_secondary), Align::Center);
+                    y += 14.0;
+                }
+                p.rect(Rect::new(g.rect.x0, l.canvas.y0, g.rect.x0 + 2.0, l.canvas.y1), col.alpha(0.6));
+                continue;
+            }
+            icons::draw(p, Icon::ChevronDown, g.fold.inset((2.0, 4.0)), c.text_secondary);
+            p.rrect(Rect::new(g.label.x0 + 4.0, sy - 4.0, g.label.x0 + 12.0, sy + 4.0), 2.0, col);
+            let tcol = if on { c.text_max } else { c.text_secondary };
+            p.text(g.label.x0 + 18.0, sy, title, &TextStyle::mono(12.0, tcol).medium(), Align::Left);
+            if on {
+                p.rect(Rect::new(g.rect.x0, l.strip.y1 - 2.0, g.rect.x1, l.strip.y1), col);
+            }
+        }
+    });
+    // cables under the cards
+    p.clip(l.canvas, |p| {
         for w in &l.wires {
             let col = port_color(th, w.kind);
-            match (fcol, chain.is_empty()) {
+            let k = &doc.cables[&w.cable];
+            // only the source region's cables follow the selected clip
+            let in_source = doc.zones.get(&k.zone).is_some_and(|z| z.kind == ZoneKind::Source);
+            match (fcol, chain.is_empty() || !in_source) {
                 (Some(fc), false) => {
-                    let k = &doc.cables[&w.cable];
                     let into = match &k.to {
                         Endpoint::Inlet(id) => focus.is_some_and(|cl| cl.id == *id),
                         Endpoint::Port(pr) => chain.contains(&pr.module),
@@ -1634,33 +1823,24 @@ pub fn draw(
                 let body = Rect::new(r.x0 + 1.0, card.header.y1 + 1.0, r.x1 - 1.0, r.y1 - 1.0);
                 p.rect(body, c.bg_surface.alpha(0.6));
             }
-            // modules that don't play the selected clip step back
-            if !chain.is_empty() && !mine && !sel {
+            // source modules that don't play the selected clip step back
+            if !chain.is_empty() && !mine && !sel && card.kind == ZoneKind::Source {
                 p.rrect(r, 6.0, Rgba::hex(0x0b0b0b).alpha(0.45));
             }
         }
-        if l.cards.is_empty() {
-            let at = l.canvas.center();
-            p.text(
-                at.x,
-                at.y,
-                if l.kind == ZoneKind::Fx {
-                    "no effects: audio passes straight through · + module adds one"
-                } else {
-                    "no modules · + module adds one"
-                },
-                &TextStyle::mono(12.0, c.text_secondary),
-                Align::Center,
-            );
+        for g in l.regions.iter().filter(|g| !g.folded && !l.cards.iter().any(|c| c.kind == g.kind)) {
+            let x1 = if g.kind == ZoneKind::Source && docked { l.dock.x0 } else { g.rect.x1 };
+            let at = Point::new((g.rect.x0 + x1) / 2.0, l.canvas.center().y);
+            let msg = if g.kind == ZoneKind::Fx { "no effects: audio passes straight through" } else { "no modules" };
+            p.text(at.x, at.y, msg, &TextStyle::mono(12.0, c.text_secondary), Align::Center);
+        }
+        if docked {
+            draw_dock(p, th, doc, &l, selected_clip);
         }
     });
-    if source {
-        draw_dock(p, th, doc, &l, selected_clip);
-    }
-    // a grid of the selected clip's track is framed in the clip's colour
+    // the patch of the selected clip's track is framed in the clip's colour
     if let Some(fc) = fcol {
-        let all = Rect::new(l.canvas.x0, l.canvas.y0, if source { l.dock.x1 } else { l.canvas.x1 }, l.canvas.y1);
-        p.rrect_stroke(all.inset(-1.0), 2.0, 2.0, fc.alpha(0.7));
+        p.rrect_stroke(l.canvas.inset(-1.0), 2.0, 2.0, fc.alpha(0.7));
     }
     // port dots over the cards
     p.clip(l.canvas, |p| {
@@ -1764,7 +1944,7 @@ pub fn draw(
     Some(l)
 }
 
-fn draw_dock(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &GridLayout, selected_clip: Option<ClipId>) {
+fn draw_dock(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &PatchLayout, selected_clip: Option<ClipId>) {
     let c = &th.c;
     let dy = l.dock.y0 + 22.0;
     let w = p.text(l.dock.x0 + 18.0, dy, "clips", &TextStyle::mono(12.0, c.text_max).medium(), Align::Left);
@@ -1784,7 +1964,7 @@ fn draw_dock(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &GridLayout, se
     }
 }
 
-fn draw_rows(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &GridLayout, selected_clip: Option<ClipId>) {
+fn draw_rows(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &PatchLayout, selected_clip: Option<ClipId>) {
     let c = &th.c;
     for (i, row) in l.rows.iter().enumerate() {
         if row.rect.y1 < l.dock_list.y0 || row.rect.y0 > l.dock_list.y1 {

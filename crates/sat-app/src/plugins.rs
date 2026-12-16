@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use sat_doc::{Document, ModuleId};
 use sat_plug::{PlugHost, Status};
-use sat_ui::grid::{PluginState, PluginView, PluginViews};
+use sat_ui::patch::{PluginState, PluginView, PluginViews};
 
 /// One plugin module's host.
 struct Slot {
