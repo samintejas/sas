@@ -176,4 +176,33 @@ fn main() {
         let new = (0..3).map(|_| run_new(n, frames)).fold(f64::MAX, f64::min);
         println!("{:>8} {:>11.2}% {:>11.2}% {:>7.2}x", n, old / secs * 100.0, new / secs * 100.0, old / new);
     }
+    // voice groups on worker threads: the same 8 voices, one track
+    println!("\n8 voices in 1024-frame callbacks, worker threads helping");
+    println!("{:>8} {:>12} {:>8}", "workers", "engine % rt", "speedup");
+    let mut one = 0.0;
+    for w in [0, 1, 3] {
+        let t = (0..3).map(|_| run_threads(w, frames)).fold(f64::MAX, f64::min);
+        if w == 0 {
+            one = t;
+        }
+        println!("{:>8} {:>11.2}% {:>7.2}x", w, t / secs * 100.0, one / t);
+    }
+}
+
+fn run_threads(workers: usize, frames: usize) -> f64 {
+    let inst = Instrument::patch(notes(VOICES, frames), old_patch());
+    let mut b = ScheduleBuilder::new(SR as f64, 1024);
+    b.node(NodeId(1), NodeKind::Instrument(Box::new(inst)), vec![]);
+    let sched = b.build(NodeId(1)).expect("schedule");
+    let (e, mut h) = sat_engine::engine(sched, 16);
+    let mut e = e.with_workers(workers, || {});
+    h.send(sat_engine::Command::Play).expect("queue");
+    let (mut l, mut r) = (vec![0.0f32; 1024], vec![0.0f32; 1024]);
+    let t = Instant::now();
+    for _ in 0..frames / 1024 {
+        e.process(&mut l, &mut r);
+    }
+    let s = t.elapsed().as_secs_f64();
+    black_box(l);
+    s
 }

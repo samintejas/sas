@@ -16,8 +16,8 @@ use sat_dsp::bass808::{self, Bass808};
 use sat_dsp::drums::{self, Kit, Pad};
 use sat_dsp::{Adsr, AdsrParams, Mode, Noise, Osc, Shape, Svf, db_gain, pan_gains, scale};
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
 use crate::sampler::{Sample, Sampler};
 use crate::sequencer::{Cue, Sequencer, SessionClip};
@@ -294,14 +294,7 @@ impl Patch {
 
 #[derive(Debug, Clone)]
 enum Engine {
-    Patch {
-        patch: Patch,
-        voices: Box<[PVoice; MAX_VOICES]>,
-        /// How the patch can run (see [`Plan`]).
-        plan: Plan,
-        /// The block runner's buffers.
-        scratch: Box<Scratch>,
-    },
+    Patch(Voices),
     Drums {
         kit: Kit,
         level: f32,
@@ -377,14 +370,16 @@ impl Instrument {
                 }
             }
         }
-        let plan = Plan::of(&patch);
-        let engine = Engine::Patch {
-            patch,
-            voices: Box::new([PVoice::default(); MAX_VOICES]),
-            plan,
-            scratch: Box::new(Scratch::default()),
-        };
-        Instrument::with(events, engine)
+        Instrument::with(events, Engine::Patch(Voices(Arc::new(Bank::new(patch)))))
+    }
+
+    /// The voices of a patch that runs a block at a time, which other
+    /// threads can help run.
+    pub(crate) fn bank(&self) -> Option<&Arc<Bank>> {
+        match &self.engine {
+            Engine::Patch(v) if v.0.blockwise() => Some(&v.0),
+            _ => None,
+        }
     }
 
     /// The drum rack, with `level` in dB, `tune` in semitones and `decay` as
@@ -445,7 +440,7 @@ impl Instrument {
     /// tune, decay and pan). Returns false if there is no such parameter.
     pub fn set_param(&mut self, slot: u8, index: u8, v: f32) -> bool {
         match &mut self.engine {
-            Engine::Patch { patch, .. } => match patch.mods.get_mut(slot as usize) {
+            Engine::Patch(voices) => match write(&voices.0.program).patch.mods.get_mut(slot as usize) {
                 Some(m) if (index as usize) < MAX_PARAMS => {
                     m.params[index as usize] = v;
                     true
@@ -504,14 +499,20 @@ impl Instrument {
         self.seq.adopt(&old.seq);
         match (&mut self.engine, &old.engine) {
             // voices carry over only if the patch kept its shape
-            (Engine::Patch { patch, voices, .. }, Engine::Patch { patch: op, voices: ov, .. })
-                if patch.mods.len() == op.mods.len()
-                    && patch.mods.iter().zip(&op.mods).all(|(a, b)| a.kind == b.kind && a.outs == b.outs) =>
-            {
-                **voices = **ov;
-                if patch.routes != op.routes {
-                    for v in voices.iter_mut() {
-                        v.tick = 0;
+            (Engine::Patch(voices), Engine::Patch(ov)) => {
+                let (p, op) = (read(&voices.0.program), read(&ov.0.program));
+                let (p, op) = (&p.patch, &op.patch);
+                if p.mods.len() == op.mods.len()
+                    && p.mods.iter().zip(&op.mods).all(|(a, b)| a.kind == b.kind && a.outs == b.outs)
+                {
+                    let (mut to, from) = (voices.0.all(), ov.0.all());
+                    for (a, b) in to.0.iter_mut().zip(&from.0) {
+                        a.voices = b.voices;
+                    }
+                    if p.routes != op.routes {
+                        for vi in 0..MAX_VOICES {
+                            to.v(vi).tick = 0;
+                        }
                     }
                 }
             }
@@ -548,9 +549,11 @@ impl Instrument {
             return;
         }
         match &mut self.engine {
-            Engine::Patch { patch, voices, .. } => {
-                let p = pitch as f32 + patch.transpose();
-                for v in voices.iter_mut() {
+            Engine::Patch(voices) => {
+                let p = pitch as f32 + read(&voices.0.program).patch.transpose();
+                let mut all = voices.0.all();
+                for vi in 0..MAX_VOICES {
+                    let v = all.v(vi);
                     if v.active && v.pitch == p && v.remaining > crate::LIVE_HOLD / 2 {
                         v.remaining = -1;
                     }
@@ -566,7 +569,7 @@ impl Instrument {
 /// Releases every held note.
 fn release(engine: &mut Engine) {
     match engine {
-        Engine::Patch { voices, .. } => release_voices(voices),
+        Engine::Patch(voices) => release_voices(&mut voices.0.all()),
         Engine::Sampler(s) => s.release_all(),
         Engine::Bass { voice, .. } => voice.release(),
         Engine::Drums { .. } => {}
@@ -574,20 +577,24 @@ fn release(engine: &mut Engine) {
 }
 
 /// Releases a patch's held notes.
-fn release_voices(voices: &mut [PVoice; MAX_VOICES]) {
-    for v in voices.iter_mut().filter(|v| v.active && v.remaining >= 0) {
-        v.remaining = -1;
+fn release_voices(voices: &mut Locked) {
+    for vi in 0..MAX_VOICES {
+        let v = voices.v(vi);
+        if v.active && v.remaining >= 0 {
+            v.remaining = -1;
+        }
     }
 }
 
 /// Starts a note on a patch's free (or oldest) voice; `clock` is this
 /// start's count.
-fn start_voice(patch: &Patch, voices: &mut [PVoice; MAX_VOICES], clock: u64, e: &NoteEvent) {
+fn start_voice(patch: &Patch, voices: &mut Locked, clock: u64, e: &NoteEvent) {
     let rolled = e.expr.roll(e.velocity, clock, e.pitch);
     let n = patch.voices();
-    let slot =
-        (0..n).find(|&i| !voices[i].active).unwrap_or_else(|| (0..n).min_by_key(|&i| voices[i].age).unwrap_or(0));
-    let v = &mut voices[slot];
+    let slot = (0..n)
+        .find(|&i| !voices.get(i).active)
+        .unwrap_or_else(|| (0..n).min_by_key(|&i| voices.get(i).age).unwrap_or(0));
+    let v = voices.v(slot);
     let fresh = !v.active;
     v.active = true;
     v.remaining = e.len.max(1);
@@ -615,7 +622,7 @@ fn start(engine: &mut Engine, clock: &mut u64, e: &NoteEvent, sr: f32) {
     let clock = *clock;
     let rolled = e.expr.roll(e.velocity, clock, e.pitch);
     match engine {
-        Engine::Patch { patch, voices, .. } => start_voice(patch, voices, clock, e),
+        Engine::Patch(voices) => start_voice(&read(&voices.0.program).patch, &mut voices.0.all(), clock, e),
         Engine::Drums { pads, voices, on, ages, lr, .. } => {
             let pad = pads[(e.pitch as usize).min(127)];
             if !pad.on {
@@ -659,29 +666,30 @@ impl Instrument {
             s.refresh(sr);
         }
         // a patch runs a block at a time between the notes that start in it
-        if let Engine::Patch { plan, .. } = &self.engine
-            && plan.block
+        if let Engine::Patch(voices) = &self.engine
+            && voices.0.blockwise()
         {
             let Instrument { seq, clock, engine } = self;
-            let Engine::Patch { patch, voices, plan, scratch } = engine else { unreachable!() };
+            let Engine::Patch(voices) = engine else { unreachable!() };
+            let bank = &*voices.0;
             let mut from = 0;
             for k in 0..len {
                 let Some(t0) = pos else { break };
                 seq.step(t0 + k as i64, |c| {
                     if from < k {
-                        run_block(patch, plan, voices, scratch, sr, out, off + from, k - from);
+                        bank.run(out, off + from, k - from, sr);
                         from = k;
                     }
                     match c {
-                        Cue::Cut => release_voices(voices),
+                        Cue::Cut => release_voices(&mut bank.all()),
                         Cue::Start(ev) => {
                             *clock += 1;
-                            start_voice(patch, voices, *clock, ev);
+                            start_voice(&read(&bank.program).patch, &mut bank.all(), *clock, ev);
                         }
                     }
                 });
             }
-            run_block(patch, plan, voices, scratch, sr, out, off + from, len - from);
+            bank.run(out, off + from, len - from, sr);
             return;
         }
         // the drum rack, the sampler, the 808 and a patch with feedback run
@@ -710,9 +718,11 @@ impl Instrument {
 fn run_native(engine: &mut Engine, sr: f32, out: &mut crate::Buf, off: usize, len: usize) {
     let (ol, or) = (&mut out.l[off..off + len], &mut out.r[off..off + len]);
     match engine {
-        Engine::Patch { patch, voices, .. } => {
+        Engine::Patch(voices) => {
+            let program = read(&voices.0.program);
+            let mut all = voices.0.all();
             for (a, b) in ol.iter_mut().zip(or.iter_mut()) {
-                let (l, r) = run_patch(patch, voices, sr);
+                let (l, r) = run_patch(&program.patch, &mut all, sr);
                 *a += l;
                 *b += r;
             }
@@ -831,11 +841,17 @@ fn place(vi: usize, n: usize) -> f32 {
 }
 
 /// One sample of every active voice; returns the stereo sum.
-fn run_patch(patch: &Patch, voices: &mut [PVoice; MAX_VOICES], sr: f32) -> (f32, f32) {
+fn run_patch(patch: &Patch, voices: &mut Locked, sr: f32) -> (f32, f32) {
     let env = patch.has_env();
     let nv = patch.voices();
-    let (mut l, mut r) = (0.0, 0.0);
-    for (vi, v) in voices.iter_mut().enumerate().filter(|(_, v)| v.active) {
+    // summed per voice group, then group by group, as the block runner does
+    let mut sums = [(0.0f32, 0.0f32); GROUPS];
+    for vi in 0..MAX_VOICES {
+        let v = voices.v(vi);
+        if !v.active {
+            continue;
+        }
+        let (l, r) = &mut sums[vi % GROUPS];
         let gate = v.remaining >= 0;
         if gate {
             v.remaining -= 1;
@@ -900,8 +916,8 @@ fn run_patch(patch: &Patch, voices: &mut [PVoice; MAX_VOICES], sr: f32) -> (f32,
                 VKind::VoiceOut => {
                     let s = ins(0, 0.0) * db_gain(p[0]) * v.fade.max(0.0) * v.gain;
                     let (gl, gr) = pan_gains((p[1] + v.pan).clamp(-1.0, 1.0));
-                    l += s * gl;
-                    r += s * gr;
+                    *l += s * gl;
+                    *r += s * gr;
                     (0.0, 0.0, 0.0)
                 }
                 VKind::CvMix => (ins(0, 0.0) * p[0] + ins(1, 0.0) * p[1] + ins(2, 0.0) * p[2] + p[3], 0.0, 0.0),
@@ -1016,7 +1032,7 @@ fn run_patch(patch: &Patch, voices: &mut [PVoice; MAX_VOICES], sr: f32) -> (f32,
             }
         }
     }
-    (l, r)
+    sums.iter().fold((0.0, 0.0), |(l, r), (a, b)| (l + a, r + b))
 }
 
 /// Samples the block runner takes at a time.
@@ -1085,32 +1101,226 @@ impl Default for Scratch {
     }
 }
 
-/// Runs `len` samples of every active voice into `out` from `off`, a block
-/// at a time.
-#[allow(clippy::too_many_arguments)]
-fn run_block(
-    patch: &Patch,
-    plan: &Plan,
-    voices: &mut [PVoice; MAX_VOICES],
-    sc: &mut Scratch,
-    sr: f32,
-    out: &mut crate::Buf,
-    off: usize,
-    len: usize,
-) {
-    let mut done = 0;
-    while done < len {
-        let n = (len - done).min(POLY_BLOCK);
-        sc.l[..n].fill(0.0);
-        sc.r[..n].fill(0.0);
-        for (vi, v) in voices.iter_mut().enumerate().filter(|(_, v)| v.active) {
-            run_voice(patch, plan, v, vi, sc, sr, n);
+/// Voice groups: a patch's voices are split into this many groups (voice
+/// `vi` in group `vi % GROUPS`, so the first few voices land in different
+/// groups) that other threads can run while the node's own thread runs
+/// the rest. Each group sums its voices, and the groups are summed in
+/// order, so the sound does not depend on who ran what.
+pub(crate) const GROUPS: usize = 4;
+const GROUP_VOICES: usize = MAX_VOICES / GROUPS;
+/// Most samples the groups run before their sums are collected.
+const CHUNK: usize = 4 * POLY_BLOCK;
+
+/// A voice group: its voices, the block runner's buffers, and its sum of
+/// the last stretch.
+#[derive(Debug, Clone)]
+struct Group {
+    voices: [PVoice; GROUP_VOICES],
+    scratch: Scratch,
+    l: [f32; CHUNK],
+    r: [f32; CHUNK],
+    /// Some voice played in the last stretch.
+    sounding: bool,
+}
+
+impl Default for Group {
+    fn default() -> Self {
+        Group {
+            voices: [PVoice::default(); GROUP_VOICES],
+            scratch: Scratch::default(),
+            l: [0.0; CHUNK],
+            r: [0.0; CHUNK],
+            sounding: false,
         }
-        for k in 0..n {
-            out.l[off + done + k] += sc.l[k];
-            out.r[off + done + k] += sc.r[k];
+    }
+}
+
+/// A patch and how it runs.
+#[derive(Debug, Clone)]
+struct Program {
+    patch: Patch,
+    plan: Plan,
+}
+
+/// A patch's voices, shared with the threads that help run them.
+///
+/// The node's thread opens a stretch; it and any helper (see
+/// [`Bank::help`]) claim groups off a counter and run them; once every
+/// group is done the node's thread adds up their sums. Nothing blocks:
+/// a group's cell is only claimed through the counter, and the patch is
+/// written only between stretches (a collision is a bug and panics).
+#[derive(Debug)]
+pub(crate) struct Bank {
+    program: RwLock<Program>,
+    groups: [Mutex<Box<Group>>; GROUPS],
+    /// A stretch is open to helpers.
+    open: AtomicBool,
+    /// The next group to claim.
+    next: AtomicUsize,
+    /// Groups of the open stretch not finished yet.
+    left: AtomicUsize,
+    /// The open stretch's length and sample rate (f32 bits).
+    len: AtomicUsize,
+    sr: AtomicU32,
+}
+
+/// An instrument's handle on its voices; a clone copies them.
+#[derive(Debug)]
+struct Voices(Arc<Bank>);
+
+impl Clone for Voices {
+    fn clone(&self) -> Voices {
+        let b = &self.0;
+        let program = b.program.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let copy = Bank::with(program);
+        for (to, from) in copy.groups.iter().zip(&b.groups) {
+            *lock(to) = from.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         }
-        done += n;
+        Voices(Arc::new(copy))
+    }
+}
+
+/// Every voice group of a bank, locked.
+struct Locked<'a>([MutexGuard<'a, Box<Group>>; GROUPS]);
+
+impl Locked<'_> {
+    fn v(&mut self, vi: usize) -> &mut PVoice {
+        &mut self.0[vi % GROUPS].voices[vi / GROUPS]
+    }
+
+    fn get(&self, vi: usize) -> &PVoice {
+        &self.0[vi % GROUPS].voices[vi / GROUPS]
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    match m.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(TryLockError::WouldBlock) => panic!("a voice group runs on one thread at a time"),
+    }
+}
+
+fn read<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    match l.try_read() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(TryLockError::WouldBlock) => panic!("a patch is not changed while it runs"),
+    }
+}
+
+fn write<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    match l.try_write() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(TryLockError::WouldBlock) => panic!("a patch is not changed while it runs"),
+    }
+}
+
+impl Bank {
+    fn new(patch: Patch) -> Bank {
+        let plan = Plan::of(&patch);
+        Bank::with(Program { patch, plan })
+    }
+
+    fn with(program: Program) -> Bank {
+        let b = Bank {
+            program: RwLock::new(program),
+            groups: std::array::from_fn(|_| Mutex::new(Box::default())),
+            open: AtomicBool::new(false),
+            next: AtomicUsize::new(GROUPS),
+            left: AtomicUsize::new(0),
+            len: AtomicUsize::new(0),
+            sr: AtomicU32::new(0),
+        };
+        // locked once here: on some platforms (macOS) a lock allocates on
+        // first use, which must not happen on the audio thread
+        drop(b.program.write());
+        drop(b.program.read());
+        for g in &b.groups {
+            drop(g.lock());
+        }
+        b
+    }
+
+    fn blockwise(&self) -> bool {
+        read(&self.program).plan.block
+    }
+
+    fn all(&self) -> Locked<'_> {
+        Locked(std::array::from_fn(|g| lock(&self.groups[g])))
+    }
+
+    /// Runs one voice group of the open stretch, if one is left to claim.
+    /// Returns whether it ran one.
+    pub(crate) fn help(&self) -> bool {
+        if !self.open.load(Ordering::Acquire) || self.next.load(Ordering::Relaxed) >= GROUPS {
+            return false;
+        }
+        let g = self.next.fetch_add(1, Ordering::AcqRel);
+        if g >= GROUPS {
+            return false;
+        }
+        self.run_group(g);
+        self.left.fetch_sub(1, Ordering::Release);
+        true
+    }
+
+    fn run_group(&self, g: usize) {
+        let program = read(&self.program);
+        let mut group = lock(&self.groups[g]);
+        let n = self.len.load(Ordering::Relaxed);
+        let sr = f32::from_bits(self.sr.load(Ordering::Relaxed));
+        let Group { voices, scratch: sc, l, r, sounding } = &mut **group;
+        *sounding = voices.iter().any(|v| v.active);
+        if !*sounding {
+            return;
+        }
+        let mut done = 0;
+        while done < n {
+            let k = (n - done).min(POLY_BLOCK);
+            sc.l[..k].fill(0.0);
+            sc.r[..k].fill(0.0);
+            for (j, v) in voices.iter_mut().enumerate().filter(|(_, v)| v.active) {
+                run_voice(&program.patch, &program.plan, v, g + GROUPS * j, sc, sr, k);
+            }
+            l[done..done + k].copy_from_slice(&sc.l[..k]);
+            r[done..done + k].copy_from_slice(&sc.r[..k]);
+            done += k;
+        }
+    }
+
+    /// Runs `len` samples of every active voice into `out` from `off`,
+    /// with whichever threads help.
+    fn run(&self, out: &mut crate::Buf, off: usize, len: usize, sr: f32) {
+        let mut done = 0;
+        while done < len {
+            let n = (len - done).min(CHUNK);
+            self.len.store(n, Ordering::Relaxed);
+            self.sr.store(sr.to_bits(), Ordering::Relaxed);
+            self.left.store(GROUPS, Ordering::Relaxed);
+            // a claim reads the counter, so it sees everything stored before it
+            self.next.store(0, Ordering::Release);
+            self.open.store(true, Ordering::Release);
+            while self.help() {}
+            while self.left.load(Ordering::Acquire) != 0 {
+                std::hint::spin_loop();
+            }
+            self.open.store(false, Ordering::Relaxed);
+            let o = off + done;
+            for g in &self.groups {
+                let g = lock(g);
+                if g.sounding {
+                    for (a, x) in out.l[o..o + n].iter_mut().zip(&g.l[..n]) {
+                        *a += x;
+                    }
+                    for (a, x) in out.r[o..o + n].iter_mut().zip(&g.r[..n]) {
+                        *a += x;
+                    }
+                }
+            }
+            done += n;
+        }
     }
 }
 
@@ -1570,8 +1780,8 @@ mod tests {
         assert!(Plan::of(&patch).block, "the patch runs a block at a time");
         let run = |block: bool| {
             let mut i = Instrument::patch(events.clone(), patch.clone());
-            if let Engine::Patch { plan, .. } = &mut i.engine {
-                plan.block &= block;
+            if let Engine::Patch(voices) = &mut i.engine {
+                write(&voices.0.program).plan.block &= block;
             }
             let mut b = Buf { l: vec![0.0; 300], r: vec![0.0; 300] };
             let (mut v, mut pos, mut step) = (Vec::new(), 0i64, 0usize);
@@ -1682,6 +1892,43 @@ mod tests {
     }
 
     #[test]
+    fn helper_threads_running_voice_groups_change_nothing() {
+        let events = || {
+            let mut ev = chord(10, 9_000);
+            ev.extend(chord(4_000, 3_000).into_iter().map(|e| NoteEvent { pitch: e.pitch + 12, ..e }));
+            ev
+        };
+        let mut p = simple_patch();
+        p.mods[0].params[0] = 8.0;
+        let alone = render(&mut Instrument::patch(events(), p.clone()), 30_000);
+        assert!(alone.iter().any(|x| *x != 0.0));
+        let mut i = Instrument::patch(events(), p);
+        let bank = i.bank().expect("runs a block at a time").clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let ran = Arc::new(AtomicUsize::new(0));
+        let helpers: Vec<_> = (0..3)
+            .map(|_| {
+                let (bank, stop, ran) = (bank.clone(), stop.clone(), ran.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        if bank.help() {
+                            ran.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                })
+            })
+            .collect();
+        let helped = render(&mut i, 30_000);
+        stop.store(true, Ordering::Relaxed);
+        for h in helpers {
+            h.join().expect("helper");
+        }
+        assert_eq!(alone, helped);
+        // whether helpers got a group depends on timing; usually they do
+        println!("helpers ran {} groups", ran.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn a_patch_with_feedback_runs_a_sample_at_a_time() {
         let mut p = simple_patch();
         // the vco's fm reads the vca's output, a sample late
@@ -1705,8 +1952,9 @@ mod tests {
         let ups = held.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
         assert!((21..=23).contains(&ups), "440 Hz over 50 ms: {ups}");
         assert!(v[20_000..].iter().all(|x| x.abs() < 1e-6), "released and silent");
-        let Engine::Patch { voices, .. } = &i.engine else { panic!() };
-        assert!(voices.iter().all(|v| !v.active));
+        let Engine::Patch(voices) = &i.engine else { panic!() };
+        let all = voices.0.all();
+        assert!((0..MAX_VOICES).all(|vi| !all.get(vi).active));
     }
 
     #[test]
@@ -1716,8 +1964,10 @@ mod tests {
             .collect();
         let mut i = Instrument::patch(ev, simple_patch());
         render(&mut i, 1024);
-        let Engine::Patch { voices, .. } = &i.engine else { panic!() };
-        assert_eq!(voices.iter().filter(|v| v.active).count(), 4, "voices param is 4");
+        let Engine::Patch(voices) = &i.engine else { panic!() };
+        let all = voices.0.all();
+        assert_eq!((0..MAX_VOICES).filter(|&vi| all.get(vi).active).count(), 4, "voices param is 4");
+        drop(all);
         // vca level to -inf-ish silences the output
         assert!(i.set_param(3, 0, -120.0));
         assert!(!i.set_param(40, 0, 0.0));
