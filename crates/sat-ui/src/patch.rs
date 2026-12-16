@@ -79,6 +79,41 @@ pub struct PatchView {
     pub mapping: Option<PortRef>,
     /// Regions folded to a narrow strip, by [`zone_bit`].
     pub folded: u8,
+    /// Canvas zoom (0 means 1, unzoomed).
+    pub zoom: f64,
+}
+
+/// The canvas zoom range.
+pub const ZOOM_MIN: f64 = 0.25;
+/// The canvas zoom range.
+pub const ZOOM_MAX: f64 = 1.5;
+/// Below this zoom, cards shrink to their name and ports.
+pub const COMPACT_BELOW: f64 = 0.6;
+
+impl PatchView {
+    /// The canvas zoom, in range.
+    pub fn zoom(&self) -> f64 {
+        if self.zoom <= 0.0 { 1.0 } else { self.zoom.clamp(ZOOM_MIN, ZOOM_MAX) }
+    }
+}
+
+/// The zoom and scroll that fit every module of `track` (the folded
+/// regions' strips too) into a canvas of `size`, at most 1.
+pub fn fit(doc: &Document, track: TrackId, folded: u8, size: vello::kurbo::Size) -> (f64, Vec2) {
+    let sp = spans(doc, track, folded);
+    let w = sp.last().map_or(0.0, |s| s.x + s.w);
+    let h = sp
+        .iter()
+        .filter(|s| !s.folded)
+        .flat_map(|s| doc.modules_on(s.zone))
+        .map(|m| m.pos.1 as f64 + card_h(doc, m))
+        .fold(0.0, f64::max)
+        + 2.0 * MARGIN;
+    if w <= 0.0 || size.width <= 0.0 || size.height <= 0.0 {
+        return (1.0, Vec2::ZERO);
+    }
+    let z = (size.width / w).min(size.height / h.max(1.0)).clamp(ZOOM_MIN, 1.0);
+    (z, Vec2::ZERO)
 }
 
 /// A zone kind's bit in [`PatchView::folded`].
@@ -161,6 +196,35 @@ pub struct Region {
     pub fold: Rect,
     /// Folded to a strip.
     pub folded: bool,
+}
+
+/// An overview of the whole patch in the canvas's corner.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Minimap {
+    /// Where it is on screen.
+    pub rect: Rect,
+    /// Screen px per canvas-space px.
+    pub scale: f64,
+    /// The regions, as (kind, rect on screen).
+    pub regions: Vec<(ZoneKind, Rect)>,
+    /// The cards, as (zone kind, rect on screen).
+    pub cards: Vec<(ZoneKind, Rect)>,
+    /// The part of the patch the canvas shows, on screen.
+    pub view: Rect,
+    /// The canvas's size in canvas space.
+    view_size: vello::kurbo::Size,
+    /// The patch's size in canvas space.
+    content: vello::kurbo::Size,
+}
+
+impl Minimap {
+    /// The scroll that centres the view on minimap point `pt`.
+    pub fn scroll_at(&self, pt: Point) -> Vec2 {
+        let c = (pt - self.rect.origin()) / self.scale;
+        let x = (c.x - self.view_size.width / 2.0).clamp(0.0, (self.content.width - self.view_size.width).max(0.0));
+        let y = (c.y - self.view_size.height / 2.0).clamp(0.0, (self.content.height - self.view_size.height).max(0.0));
+        Vec2::new(x, y)
+    }
 }
 
 /// Modulated knobs' live positions (0–1), one per sounding voice.
@@ -270,6 +334,8 @@ pub struct Wire {
 /// What is under a point in the grid view.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PatchHit {
+    /// The minimap: click or drag to move the view there.
+    Minimap,
     /// Back to the view the grid was opened from.
     Back,
     /// The previous track's grid of the same kind.
@@ -380,8 +446,15 @@ pub struct PatchLayout {
     pub track_list: Rect,
     /// Its rows: the track, the row, its mute and solo buttons.
     pub tracks: Vec<TrackRow>,
-    /// Module canvas.
+    /// Module canvas, on screen.
     pub canvas: Rect,
+    /// The canvas zoom.
+    pub zoom: f64,
+    /// The canvas in canvas space: cards, cables and the dock are laid out
+    /// here, then drawn scaled by `zoom` about the canvas's top left.
+    pub world: Rect,
+    /// The overview in the canvas's corner, when the patch doesn't fit.
+    pub minimap: Option<Minimap>,
     /// Clip dock (empty except on source grids).
     pub dock: Rect,
     /// The part of the dock the clip rows scroll in.
@@ -823,10 +896,26 @@ pub fn source_name(doc: &Document, p: &PortRef) -> String {
     if first_out == Some(p.port.as_str()) { m.name.clone() } else { format!("{} {}", m.name, p.port) }
 }
 
-fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2) -> Card {
+/// The header height of a compact card at `zoom`: its name stays readable.
+fn compact_header(zoom: f64) -> f64 {
+    (26.0 / zoom).max(HEADER_H)
+}
+
+/// The name size on a compact card at `zoom` (about 12 px on screen).
+fn compact_text(zoom: f64) -> f32 {
+    (11.0 / zoom) as f32
+}
+
+/// `compact` is the zoom when the card shrinks to its name and ports.
+fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<f64>) -> Card {
     let o = to_screen(canvas, scroll, m.pos);
-    let rect = Rect::new(o.x, o.y, o.x + card_w(m), o.y + card_h(doc, m));
-    let header = Rect::new(rect.x0, rect.y0, rect.x1, rect.y0 + HEADER_H);
+    let head = compact.map_or(HEADER_H, compact_header);
+    let h = match compact {
+        Some(_) => head + PORT_H * port_rows(sat_modules::ports(&m.kind)) as f64 + 6.0,
+        None => card_h(doc, m),
+    };
+    let rect = Rect::new(o.x, o.y, o.x + card_w(m), o.y + h);
+    let header = Rect::new(rect.x0, rect.y0, rect.x1, rect.y0 + head);
     let hy = header.center().y;
     let power =
         sat_modules::fx::bypassable(&m.kind).then(|| Rect::new(rect.x1 - 26.0, hy - 9.0, rect.x1 - 8.0, hy + 9.0));
@@ -837,6 +926,28 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2) -> Card {
     let outs: Vec<_> =
         ports.iter().filter(|p| !p.input).enumerate().map(|(i, p)| (p.key, Point::new(rect.x1, row_y(i)))).collect();
     let mut y = header.y1 + PORT_H * port_rows(ports) as f64;
+    if compact.is_some() {
+        return Card {
+            module: m.id,
+            kind: ZoneKind::Source,
+            rect,
+            header,
+            power,
+            outs,
+            ins,
+            preview: None,
+            params: Vec::new(),
+            pads: Vec::new(),
+            add_pad: None,
+            mods: Vec::new(),
+            face: Vec::new(),
+            rings: Vec::new(),
+            mod_chip: None,
+            mod_rows: Vec::new(),
+            mod_add: None,
+            map: None,
+        };
+    }
     let preview = if is_source(&m.kind) || is_sampler(&m.kind) || is_plugin(&m.kind) {
         let h = if is_sampler(&m.kind) {
             WAVE_H
@@ -909,6 +1020,36 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2) -> Card {
         map: None,
     }
 }
+
+/// The minimap for a patch whose content doesn't fit the canvas.
+fn minimap(spans: &[Span], cards: &[Card], canvas: Rect, world: Rect, scroll: Vec2) -> Option<Minimap> {
+    // canvas space with the scroll taken out: the patch from its top left
+    let origin = world.origin() - scroll;
+    let w = spans.last().map_or(0.0, |s| s.x + s.w);
+    let h = cards.iter().map(|c| c.rect.y1 - origin.y).fold(0.0, f64::max) + MARGIN;
+    let view_size = world.size();
+    if (w <= view_size.width + 1.0 && h <= view_size.height + 1.0) || w <= 0.0 {
+        return None;
+    }
+    let (mw, mh) = (MINIMAP_W, MINIMAP_H);
+    let scale = (mw / w).min(mh / h);
+    let size = Vec2::new(w * scale, h * scale);
+    let rect = Rect::new(canvas.x1 - 14.0 - size.x, canvas.y1 - 14.0 - size.y, canvas.x1 - 14.0, canvas.y1 - 14.0);
+    let at = |x: f64, y: f64| Point::new(rect.x0 + (x - origin.x) * scale, rect.y0 + (y - origin.y) * scale);
+    let regions = spans
+        .iter()
+        .map(|s| (s.kind, Rect::new(rect.x0 + s.x * scale, rect.y0, rect.x0 + (s.x + s.w) * scale, rect.y1)))
+        .collect();
+    let cards =
+        cards.iter().map(|c| (c.kind, Rect::from_points(at(c.rect.x0, c.rect.y0), at(c.rect.x1, c.rect.y1)))).collect();
+    let view = Rect::from_points(at(world.x0, world.y0), at(world.x1, world.y1)).intersect(rect);
+    Some(Minimap { rect, scale, regions, cards, view, view_size, content: vello::kurbo::Size::new(w, h) })
+}
+
+/// The minimap's largest size.
+const MINIMAP_W: f64 = 240.0;
+/// The minimap's largest size.
+const MINIMAP_H: f64 = 120.0;
 
 /// The editor type of a grid kind, for its area header.
 pub fn editor_type(kind: ZoneKind) -> crate::area::EditorType {
@@ -994,27 +1135,35 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
         .collect();
     let strip = Rect::new(track_list.x1, bar.y1, r.x1, bar.y1 + STRIP_H);
     let canvas = Rect::new(track_list.x1, strip.y1, r.x1, r.y1.max(strip.y1));
+    let zoom = view.zoom();
+    let world = Rect::new(canvas.x0, canvas.y0, canvas.x0 + canvas.width() / zoom, canvas.y0 + canvas.height() / zoom);
+    let compact = (zoom < COMPACT_BELOW).then_some(zoom);
     let spans = spans(doc, track, view.folded);
     let regions: Vec<Region> = spans
         .iter()
         .map(|s| {
-            let x0 = canvas.x0 + s.x - view.scroll.x;
-            let rect = Rect::new(x0, strip.y0, x0 + s.w, canvas.y1);
+            // on screen: the strip doesn't zoom, the regions' edges do
+            let x0 = canvas.x0 + (s.x - view.scroll.x) * zoom;
+            let rect = Rect::new(x0, strip.y0, x0 + s.w * zoom, canvas.y1);
             let sy = strip.center().y;
             let fold = if s.folded {
                 Rect::new(x0 + 6.0, sy - 10.0, x0 + s.w - 6.0, sy + 10.0)
             } else {
                 Rect::new(x0 + 8.0, sy - 10.0, x0 + 28.0, sy + 10.0)
             };
-            let label = if s.folded { Rect::ZERO } else { Rect::new(fold.x1 + 2.0, sy - 11.0, x0 + 150.0, sy + 11.0) };
+            let label = if s.folded {
+                Rect::ZERO
+            } else {
+                Rect::new(fold.x1 + 2.0, sy - 11.0, (x0 + 150.0).min(rect.x1 - 4.0).max(fold.x1 + 2.0), sy + 11.0)
+            };
             Region { kind: s.kind, zone: s.zone, rect, label, fold, folded: s.folded }
         })
         .collect();
     let src = spans.iter().find(|s| s.kind == ZoneKind::Source && !s.folded);
     let (dock, add_clip) = match src {
         Some(s) => {
-            let x1 = canvas.x0 + s.x + s.w - view.scroll.x - 20.0;
-            let dock = Rect::new(x1 - DOCK_W, canvas.y0, x1, canvas.y1);
+            let x1 = world.x0 + s.x + s.w - view.scroll.x - 20.0;
+            let dock = Rect::new(x1 - DOCK_W, world.y0, x1, world.y1);
             (dock, Rect::new(dock.x1 - 34.0, dock.y0 + 10.0, dock.x1 - 10.0, dock.y0 + 34.0))
         }
         None => (Rect::ZERO, Rect::ZERO),
@@ -1027,11 +1176,11 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
     let dscroll = view.dock_scroll.clamp(0.0, dock_max);
     let mut cards: Vec<Card> = Vec::new();
     for s in spans.iter().filter(|s| !s.folded) {
-        let at = Rect::new(canvas.x0 + s.x, canvas.y0, canvas.x1 + s.x, canvas.y1);
+        let at = Rect::new(world.x0 + s.x, world.y0, world.x1 + s.x, world.y1);
         for m in doc.modules_on(s.zone) {
-            let mut c = card(doc, m, at, view.scroll);
+            let mut c = card(doc, m, at, view.scroll, compact);
             c.kind = s.kind;
-            if s.kind == ZoneKind::Instrument {
+            if s.kind != ZoneKind::Source && compact.is_none() {
                 mod_list(doc, view, &mut c);
             }
             cards.push(c);
@@ -1053,6 +1202,7 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
             }
         }
     }
+    let minimap = minimap(&spans, &cards, canvas, world, view.scroll);
     let rows: Vec<DockRow> = doc
         .clips_on(track)
         .filter(|_| docked)
@@ -1107,6 +1257,9 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
         add_module,
         menu,
         canvas,
+        zoom,
+        world,
+        minimap,
         dock,
         dock_list,
         dock_scroll: dscroll,
@@ -1124,6 +1277,9 @@ impl PatchLayout {
     pub fn hit(&self, pt: Point) -> PatchHit {
         if let Some((k, _)) = self.menu.iter().find(|(_, r)| r.contains(pt)) {
             return PatchHit::MenuItem(k);
+        }
+        if self.minimap.as_ref().is_some_and(|m| m.rect.inflate(4.0, 4.0).contains(pt)) {
+            return PatchHit::Minimap;
         }
         if self.back.contains(pt) {
             return PatchHit::Back;
@@ -1161,14 +1317,20 @@ impl PatchLayout {
         if self.add_module.contains(pt) {
             return PatchHit::AddModule;
         }
-        if self.add_clip.contains(pt) {
-            return PatchHit::AddClip;
-        }
         if !self.canvas.contains(pt) && !self.track_list.contains(pt) {
             return PatchHit::Nothing;
         }
         if let Some(g) = self.regions.iter().find(|g| g.folded && g.rect.contains(pt)) {
             return PatchHit::Fold(g.kind);
+        }
+        if !self.canvas.contains(pt) {
+            return PatchHit::Nothing;
+        }
+        // the rest is in canvas space; ports keep their grab size on screen
+        let pt = self.to_world(pt);
+        let grab = PORT_GRAB / self.zoom.min(1.0);
+        if self.add_clip.contains(pt) {
+            return PatchHit::AddClip;
         }
         if let Some(r) = self.visible_rows().find(|r| (r.inlet - pt).hypot() <= PORT_GRAB) {
             return PatchHit::Inlet(r.clip);
@@ -1176,17 +1338,14 @@ impl PatchLayout {
         if let Some(r) = self.visible_rows().find(|r| r.rect.contains(pt)) {
             return PatchHit::Row(r.clip);
         }
-        if self.dock.contains(pt) || self.bar.contains(pt) {
-            return PatchHit::Nothing;
-        }
-        if !self.canvas.contains(pt) {
+        if self.dock.contains(pt) {
             return PatchHit::Nothing;
         }
         for c in self.cards.iter().rev() {
-            if let Some((k, _)) = c.outs.iter().find(|(_, p)| (*p - pt).hypot() <= PORT_GRAB) {
+            if let Some((k, _)) = c.outs.iter().find(|(_, p)| (*p - pt).hypot() <= grab) {
                 return PatchHit::Out(c.module, k);
             }
-            if let Some((k, _)) = c.ins.iter().find(|(_, p)| (*p - pt).hypot() <= PORT_GRAB) {
+            if let Some((k, _)) = c.ins.iter().find(|(_, p)| (*p - pt).hypot() <= grab) {
                 return PatchHit::In(c.module, k);
             }
             if !c.rect.contains(pt) {
@@ -1260,6 +1419,18 @@ impl PatchLayout {
         PatchHit::Canvas
     }
 
+    /// The canvas-space point under screen point `pt`.
+    pub fn to_world(&self, pt: Point) -> Point {
+        let o = self.canvas.origin();
+        o + (pt - o) / self.zoom
+    }
+
+    /// The screen point of canvas-space point `pt`.
+    pub fn to_view(&self, pt: Point) -> Point {
+        let o = self.canvas.origin();
+        o + (pt - o) * self.zoom
+    }
+
     /// The zone whose region holds `pt`.
     pub fn zone_at(&self, pt: Point) -> Option<(ZoneKind, ZoneId)> {
         self.regions.iter().find(|g| g.rect.contains(pt)).map(|g| (g.kind, g.zone))
@@ -1288,13 +1459,14 @@ impl PatchLayout {
         self.rows.iter().filter(|r| {
             r.inlet.y >= self.dock_list.y0
                 && r.inlet.y <= self.dock_list.y1
-                && r.rect.x1 > self.canvas.x0
-                && r.inlet.x < self.canvas.x1
+                && r.rect.x1 > self.world.x0
+                && r.inlet.x < self.world.x1
         })
     }
 
     /// The inlet nearest `pt` within grabbing distance (for dropping a cable).
     pub fn inlet_near(&self, pt: Point) -> Option<ClipId> {
+        let pt = self.to_world(pt);
         if !self.dock_list.inflate(PORT_GRAB * 2.0, 0.0).contains(pt) {
             return None;
         }
@@ -1306,11 +1478,13 @@ impl PatchLayout {
 
     /// The input port nearest `pt` within grabbing distance (for dropping a cable).
     pub fn input_near(&self, pt: Point) -> Option<(ModuleId, &'static str)> {
+        let pt = self.to_world(pt);
+        let grab = PORT_GRAB * 2.0 / self.zoom.min(1.0);
         self.cards
             .iter()
             .flat_map(|c| c.ins.iter().map(move |(k, p)| (c.module, *k, *p)))
             .map(|(m, k, p)| (m, k, (p - pt).hypot()))
-            .filter(|(_, _, d)| *d <= PORT_GRAB * 2.0)
+            .filter(|(_, _, d)| *d <= grab)
             .min_by(|a, b| a.2.total_cmp(&b.2))
             .map(|(m, k, _)| (m, k))
     }
@@ -1524,8 +1698,14 @@ pub fn draw(
     let tcol = th.track(tr.color.0);
     // canvas
     p.rect(l.canvas, Rgba::hex(0x0b0b0b));
-    let step = 24.0;
-    let (ox, oy) = (l.canvas.x0 - view.scroll.x.rem_euclid(step), l.canvas.y0 - view.scroll.y.rem_euclid(step));
+    let mut step = 24.0 * l.zoom;
+    while step < 16.0 {
+        step *= 2.0;
+    }
+    let (ox, oy) = (
+        l.canvas.x0 - (view.scroll.x * l.zoom).rem_euclid(step),
+        l.canvas.y0 - (view.scroll.y * l.zoom).rem_euclid(step),
+    );
     let mut y = oy;
     while y < l.canvas.y1 {
         let mut x = ox;
@@ -1579,7 +1759,7 @@ pub fn draw(
         }
     });
     // cables under the cards
-    p.clip(l.canvas, |p| {
+    zoomed(p, &l, |p| {
         for w in &l.wires {
             let col = port_color(th, w.kind);
             let k = &doc.cables[&w.cable];
@@ -1605,7 +1785,7 @@ pub fn draw(
             p.cable(a, b, 2.0, port_color(th, k).alpha(0.8), true);
         }
     });
-    p.clip(l.canvas, |p| {
+    zoomed(p, &l, |p| {
         for card in &l.cards {
             let m = &doc.modules[&card.module];
             let sel = view.selected == Some(m.id);
@@ -1629,6 +1809,18 @@ pub fn draw(
                 .find(|s| !s.input)
                 .or(sat_modules::ports(&m.kind).first())
                 .map_or(PortKind::Audio, |s| s.kind);
+            if l.zoom < COMPACT_BELOW {
+                // zoomed out: the name, big enough to read, and the ports
+                let size = compact_text(l.zoom);
+                let sq = size as f64 * 0.4;
+                p.rrect(Rect::new(r.x0 + 10.0, hy - sq, r.x0 + 10.0 + 2.0 * sq, hy + sq), 2.0, port_color(th, mark));
+                let x = r.x0 + 10.0 + 3.0 * sq;
+                p.text_fit(x, hy, &m.name, &TextStyle::mono(size, c.text_max).medium(), r.x1 - 6.0 - x);
+                if sat_modules::fx::bypassed(m) {
+                    p.rect(Rect::new(r.x0 + 1.0, card.header.y1, r.x1 - 1.0, r.y1 - 1.0), c.bg_surface.alpha(0.6));
+                }
+                continue;
+            }
             p.rrect(Rect::new(r.x0 + 10.0, hy - 5.0, r.x0 + 20.0, hy + 5.0), 2.0, port_color(th, mark));
             p.text(r.x0 + 28.0, hy, &m.name, &TextStyle::mono(12.0, c.text_max).medium(), Align::Left);
             let kind = sat_modules::label_of(&m.kind);
@@ -1844,8 +2036,10 @@ pub fn draw(
             }
         }
         for g in l.regions.iter().filter(|g| !g.folded && !l.cards.iter().any(|c| c.kind == g.kind)) {
-            let x1 = if g.kind == ZoneKind::Source && docked { l.dock.x0 } else { g.rect.x1 };
-            let at = Point::new((g.rect.x0 + x1) / 2.0, l.canvas.center().y);
+            let x0 = l.to_world(Point::new(g.rect.x0, 0.0)).x;
+            let x1 =
+                if g.kind == ZoneKind::Source && docked { l.dock.x0 } else { l.to_world(Point::new(g.rect.x1, 0.0)).x };
+            let at = Point::new((x0 + x1) / 2.0, l.world.center().y);
             let msg = if g.kind == ZoneKind::Fx { "no effects: audio passes straight through" } else { "no modules" };
             p.text(at.x, at.y, msg, &TextStyle::mono(12.0, c.text_secondary), Align::Center);
         }
@@ -1858,7 +2052,7 @@ pub fn draw(
         p.rrect_stroke(l.canvas.inset(-1.0), 2.0, 2.0, fc.alpha(0.7));
     }
     // port dots over the cards
-    p.clip(l.canvas, |p| {
+    zoomed(p, &l, |p| {
         for card in &l.cards {
             let kind = |k: &str| port_kind(doc, card.module, k);
             for (k, at) in &card.outs {
@@ -1874,6 +2068,9 @@ pub fn draw(
             }
         }
     });
+    if let Some(m) = &l.minimap {
+        draw_minimap(p, th, m, l.kind);
+    }
     // area header: editor type, then the breadcrumb
     crate::area::header(p, th, l.bar, editor_type(l.kind));
     let cy = l.bar.center().y;
@@ -1957,6 +2154,39 @@ pub fn draw(
         }
     }
     Some(l)
+}
+
+/// Draws `f` in canvas space: scaled by the zoom about the canvas's top
+/// left, clipped to the canvas.
+fn zoomed(p: &mut Painter<'_>, l: &PatchLayout, f: impl FnOnce(&mut Painter<'_>)) {
+    if l.zoom == 1.0 {
+        return p.clip(l.canvas, f);
+    }
+    let mut scene = vello::Scene::new();
+    f(&mut Painter { scene: &mut scene, fonts: p.fonts });
+    let o = l.canvas.origin().to_vec2();
+    let t =
+        vello::kurbo::Affine::translate(o) * vello::kurbo::Affine::scale(l.zoom) * vello::kurbo::Affine::translate(-o);
+    p.clip(l.canvas, |p| p.scene.append(&scene, Some(t)));
+}
+
+fn draw_minimap(p: &mut Painter<'_>, th: &Theme, m: &Minimap, focus: ZoneKind) {
+    let c = &th.c;
+    let frame = m.rect.inflate(4.0, 4.0);
+    p.rrect(frame, 5.0, c.bg_surface.alpha(0.92));
+    p.rrect_stroke(frame.inset(-0.5), 5.0, 1.0, c.border_default);
+    p.clip(m.rect, |p| {
+        for (k, r) in &m.regions {
+            let col = crate::macros::kind_color(*k);
+            p.rect(*r, col.alpha(if *k == focus { 0.06 } else { 0.025 }));
+            p.vline(r.x1, r.y0, r.y1, c.border_subtle);
+        }
+        for (k, r) in &m.cards {
+            p.rect(*r, crate::macros::kind_color(*k).alpha(0.55));
+        }
+    });
+    p.rect(m.view, Rgba::new(255, 255, 255, 10));
+    p.rrect_stroke(m.view, 2.0, 1.0, c.text_secondary);
 }
 
 fn draw_dock(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &PatchLayout, selected_clip: Option<ClipId>) {

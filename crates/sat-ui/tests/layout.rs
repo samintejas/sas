@@ -546,6 +546,80 @@ mod patch {
     }
 
     #[test]
+    fn a_zoomed_canvas_hits_what_it_draws() {
+        let d = fixture();
+        let track = d.doc.clips[&d.selected].track;
+        let grid = d.doc.tracks[&track].instrument_zone.unwrap();
+        for zoom in [0.3, 0.5, 0.8, 1.25] {
+            let view = PatchView { zoom, ..PatchView::default() };
+            let l = layout(&d.doc, grid, area(), &view).unwrap();
+            assert_eq!(l.zoom, zoom);
+            for c in &l.cards {
+                let head = l.to_view(c.header.center());
+                if !l.canvas.contains(head) {
+                    continue;
+                }
+                assert_eq!(l.hit(head), PatchHit::Header(c.module), "zoom {zoom}");
+                assert!((l.to_world(head) - c.header.center()).hypot() < 1e-9);
+                for (k, at) in &c.ins {
+                    if l.canvas.contains(l.to_view(*at)) {
+                        assert_eq!(l.input_near(l.to_view(*at)), Some((c.module, *k)));
+                    }
+                }
+                // zoomed out, cards are just a name and ports
+                if zoom < sat_ui::patch::COMPACT_BELOW {
+                    assert!(c.face.is_empty() && c.params.is_empty());
+                }
+            }
+            // the strip doesn't zoom: its labels still hit
+            for g in l.regions.iter().filter(|g| !g.folded && l.strip.contains(g.fold.center())) {
+                assert_eq!(l.hit(g.fold.center()), PatchHit::Fold(g.kind));
+            }
+        }
+    }
+
+    #[test]
+    fn the_minimap_shows_the_whole_patch_and_moves_the_view() {
+        let d = fixture();
+        let track = d.doc.clips[&d.selected].track;
+        let grid = d.doc.tracks[&track].instrument_zone.unwrap();
+        let l = layout(&d.doc, grid, area(), &PatchView::default()).unwrap();
+        let m = l.minimap.clone().expect("three regions don't fit at 100%");
+        assert!(l.canvas.contains_rect(m.rect));
+        assert_eq!(l.hit(m.rect.center()), PatchHit::Minimap);
+        assert!(
+            m.cards.len() == l.cards.len() && m.cards.iter().all(|(_, r)| m.rect.inflate(1.0, 1.0).contains_rect(*r))
+        );
+        // a click at its right edge scrolls the view right; its left edge, back to the start
+        let right = m.scroll_at(Point::new(m.rect.x1 - 1.0, m.rect.center().y));
+        assert!(right.x > 0.0);
+        assert_eq!(m.scroll_at(Point::new(m.rect.x0, m.rect.y0)), Vec2::ZERO);
+        // when everything fits there's none
+        let (zoom, scroll) = sat_ui::patch::fit(&d.doc, track, 0, l.canvas.size());
+        let fitted = layout(&d.doc, grid, area(), &PatchView { zoom, scroll, ..PatchView::default() }).unwrap();
+        assert!(fitted.minimap.is_none());
+    }
+
+    #[test]
+    fn fit_shows_every_module() {
+        let d = fixture();
+        let track = d.doc.clips[&d.selected].track;
+        let grid = d.doc.tracks[&track].instrument_zone.unwrap();
+        let l = layout(&d.doc, grid, area(), &PatchView::default()).unwrap();
+        let (zoom, scroll) = sat_ui::patch::fit(&d.doc, track, 0, l.canvas.size());
+        assert!((sat_ui::patch::ZOOM_MIN..=1.0).contains(&zoom));
+        let l = layout(&d.doc, grid, area(), &PatchView { zoom, scroll, ..PatchView::default() }).unwrap();
+        assert!(!l.cards.is_empty());
+        for c in &l.cards {
+            let r = vello::kurbo::Rect::from_points(
+                l.to_view(c.rect.origin()),
+                l.to_view(Point::new(c.rect.x1, c.rect.y1)),
+            );
+            assert!(l.canvas.inflate(1.0, 1.0).contains_rect(r), "{r:?} in {:?}", l.canvas);
+        }
+    }
+
+    #[test]
     fn cards_ports_inlets_and_wires_line_up() {
         let d = fixture();
         let track = d.doc.clips[&d.selected].track;
