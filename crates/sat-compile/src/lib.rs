@@ -542,6 +542,7 @@ fn vkind(kind: &str) -> Option<VKind> {
         ins::RING => VKind::Ring,
         ins::FOLD => VKind::Fold,
         ins::SPREAD => VKind::Spread,
+        ins::CV_TO_NOTES => VKind::CvToNotes,
         _ => return None,
     })
 }
@@ -729,7 +730,13 @@ fn polarity(doc: &Document, r: &sat_doc::ModRoute) -> (f32, f32) {
 }
 
 fn build_patch_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<(Patch, Vec<ModuleId>)> {
-    if !doc.modules_on(grid).any(|m| m.kind == ins::VOICE_OUT) {
+    build_patch_ending(doc, grid, link, ins::VOICE_OUT)
+}
+
+/// The patch modules of `grid` as one patch, if `grid` has an `end` module
+/// (a voice out for a voice patch, a CV to Notes for a control patch).
+fn build_patch_ending(doc: &Document, grid: ZoneId, link: &Link, end: &str) -> Option<(Patch, Vec<ModuleId>)> {
+    if !doc.modules_on(grid).any(|m| m.kind == end) {
         return None;
     }
     let mut out = Vec::new();
@@ -956,6 +963,7 @@ fn build_instrument(
     if let Some(m) = doc.modules_on(g).find(|m| m.kind == ins::DRUM_RACK) {
         let v = param_values(doc, m);
         let i = Instrument::drums(events, v[0], v[1], v[2]).with_pads(&rack::engine_map(doc, m));
+        let i = control(doc, g, link, i);
         let mut targets = module_targets(doc, &[m.id]);
         // every pad's parts play live, mapped or not
         for note in 0..128u8 {
@@ -967,13 +975,14 @@ fn build_instrument(
         return Some((NodeKind::Instrument(Box::new(i)), targets));
     }
     if let Some(m) = doc.modules_on(g).find(|m| m.kind == ins::BASS_808) {
-        let i = Instrument::bass_808(events, param_values(doc, m));
+        let i = control(doc, g, link, Instrument::bass_808(events, param_values(doc, m)));
         return Some((NodeKind::Instrument(Box::new(i)), module_targets(doc, &[m.id])));
     }
     if let Some(m) = doc.modules_on(g).find(|m| m.kind == ins::SAMPLER) {
         let sound = m.audio.and_then(|a| sounds.get(&a)).cloned();
         let slices: Arc<[u64]> = m.slices.iter().copied().collect();
         let i = Instrument::sampler(events, sound, param_values(doc, m)).with_slices(slices);
+        let i = control(doc, g, link, i);
         return Some((NodeKind::Instrument(Box::new(i)), module_targets(doc, &[m.id])));
     }
     let m = doc.modules_on(g).find(|m| m.kind == TEST_SYNTH)?;
@@ -994,6 +1003,21 @@ fn build_instrument(
     .map(|(key, sp)| (ParamTarget::Module { module: m.id, param: key.into() }, Param::Synth(sp)))
     .collect();
     Some((NodeKind::Synth(Box::new(s)), targets))
+}
+
+/// `i`, also played by the CV to Notes module of `grid`'s patch modules
+/// (if there is one).
+fn control(doc: &Document, grid: ZoneId, link: &Link, i: Instrument) -> Instrument {
+    match build_patch_ending(doc, grid, link, ins::CV_TO_NOTES) {
+        Some((mut patch, _)) => {
+            // nothing reads a control patch's live knob values
+            patch.tap = None;
+            patch.exports.clear();
+            patch.taps = None;
+            i.with_control(patch)
+        }
+        None => i,
+    }
 }
 
 /// A track's clips as session clips: one cycle of each, from its start.

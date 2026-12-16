@@ -60,6 +60,9 @@ pub const FOLD: &str = "fold";
 /// Voice spread: offsets a signal by each voice's place in the chord,
 /// from -amount on the lowest voice to +amount on the highest.
 pub const SPREAD: &str = "spread";
+/// Turns a pitch and a gate into notes for the drum rack, the 808 or the
+/// sampler: a note starts each time the gate goes high.
+pub const CV_TO_NOTES: &str = "cv_to_notes";
 /// Sampler play modes, in engine order.
 pub const PLAY_MODES: &[&str] = &["gate", "one shot", "loop"];
 
@@ -74,7 +77,7 @@ const fn output(key: &'static str, kind: PortKind) -> PortSpec {
 const WAVES: &[&str] = &["sine", "tri", "saw", "square"];
 
 /// Instrument modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 24] = [
+pub const MODULES: [(&str, &str); 25] = [
     (NOTE_IN, "note in"),
     (VCO, "vco"),
     (NOISE, "noise"),
@@ -96,6 +99,7 @@ pub const MODULES: [(&str, &str); 24] = [
     (COMPARE, "compare"),
     (LOGIC, "logic"),
     (CLOCK_DIV, "clock div"),
+    (CV_TO_NOTES, "cv to notes"),
     (DRUM_RACK, "drum rack"),
     (BASS_808, "808"),
     (SAMPLER, "sampler"),
@@ -135,6 +139,7 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
     const RING_PORTS: [PortSpec; 3] = [input("in", Audio), input("carrier", Audio), output("out", Audio)];
     const FOLD_PORTS: [PortSpec; 3] = [input("in", Audio), input("fold", Mod), output("out", Audio)];
     const SPREAD_PORTS: [PortSpec; 3] = [input("in", Mod), output("out", Mod), output("place", Mod)];
+    const CV_NOTES_PORTS: [PortSpec; 3] = [input("pitch", Mod), input("gate", Mod), output("notes", Notes)];
     match kind {
         NOTE_IN => &NOTE_IN_PORTS,
         VCO => &VCO_PORTS,
@@ -157,6 +162,7 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         RING => &RING_PORTS,
         FOLD => &FOLD_PORTS,
         SPREAD => &SPREAD_PORTS,
+        CV_TO_NOTES => &CV_NOTES_PORTS,
         DRUM_RACK | BASS_808 | SAMPLER => &NOTES_ONLY,
         _ => &[],
     }
@@ -225,6 +231,8 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("amount", "mod amt", -1.0, 1.0, 0.5, Unit::Bipolar),
     ];
     const SPREAD_P: [ParamSpec; 1] = [p("amount", "amount", -1.0, 1.0, 0.1, Unit::Bipolar)];
+    const CV_NOTES_P: [ParamSpec; 2] =
+        [p("velocity", "velocity", 0.0, 1.0, 0.8, Unit::Percent), p("note", "note", 0.0, 127.0, 36.0, Unit::Note)];
     const VOICE_OUT_P: [ParamSpec; 2] =
         [p("level", "level", -60.0, 6.0, -6.0, Unit::Db), p("pan", "pan", -1.0, 1.0, 0.0, Unit::Pan)];
     const DRUM_P: [ParamSpec; 3] = [
@@ -275,6 +283,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         RING => &RING_P,
         FOLD => &FOLD_P,
         SPREAD => &SPREAD_P,
+        CV_TO_NOTES => &CV_NOTES_P,
         _ => &[],
     }
 }

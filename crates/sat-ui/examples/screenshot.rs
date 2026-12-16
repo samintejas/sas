@@ -18,6 +18,8 @@
 //! the envelope as its via and one route read unipolar, `fx` adds an fx filter the lfo moves and a
 //! ring mod fed by the oscillator (cables across zones), `cv` a euclid in the source zone whose gate moves the
 //! cutoff and whose cv drives the lfo's rate
+//! `SAT_CVNOTES=1` adds an lfo and a random into a CV to Notes that plays the selected clip's drum rack (or other
+//! note-taking instrument).
 //! `SAT_DOCK=<words>` sets the docked areas: `noleft`, `right` (the inspector in the
 //! sidebar; `macros` also shows it), `collapsed`, `max` (panel maximized), `focus`
 //! (main view zoomed), `tall` (a 480 px panel). Every editor shares the panel's
@@ -575,6 +577,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if words.contains("src") {
             mod_src = Some(lfo);
         }
+    }
+    if std::env::var_os("SAT_CVNOTES").is_some() {
+        use sat_doc::{Op, ParamTarget, PortRef};
+        use sat_modules::instrument as ins;
+        let track = demo.doc.clips[&demo.selected].track;
+        let zone = demo.doc.tracks[&track].instrument_zone.unwrap();
+        let mut h = sat_doc::History::new(demo.doc.clone(), 4);
+        let entry = sat_modules::note_entry(h.doc(), track).expect("an instrument that takes notes");
+        // the control modules in a row, the instrument after them
+        let (x0, y0) = h.doc().modules[&entry].pos;
+        let add = |h: &mut sat_doc::History, kind: &str, i: f32, row: f32| {
+            let (id, op) = sat_modules::add_module(h.doc(), zone, kind, (x0 + 240.0 * i, y0 + 250.0 * row));
+            h.apply("add", [op]).unwrap();
+            id
+        };
+        h.apply("move", [Op::MoveModule { id: entry, pos: (x0 + 240.0 * 3.0, y0) }]).unwrap();
+        let rnd = add(&mut h, ins::RANDOM, 0.0, 0.0);
+        let q = add(&mut h, ins::QUANTIZE, 1.0, 0.0);
+        let lfo = add(&mut h, ins::LFO, 1.0, 1.0);
+        let cn = add(&mut h, ins::CV_TO_NOTES, 2.0, 0.0);
+        let set =
+            |m, p: &str, value| Op::SetValue { target: ParamTarget::Module { module: m, param: p.into() }, value };
+        h.apply("knobs", [set(lfo, "rate", 6.0), set(lfo, "wave", 3.0), set(q, "transpose", -24.0)]).unwrap();
+        for (a, pa, b, pb) in [
+            (lfo, "uni", cn, "gate"),
+            (rnd, "step", q, "pitch"),
+            (q, "out", cn, "pitch"),
+            (cn, "notes", entry, "notes"),
+        ] {
+            if let Some(ops) = sat_modules::patch(h.doc(), &PortRef::new(a, pa), &PortRef::new(b, pb), None) {
+                h.apply("cable", ops).unwrap();
+            }
+        }
+        demo.doc = h.doc().clone();
     }
     if let Ok(which) = std::env::var("SAT_FACES") {
         let track = demo.doc.clips[&demo.selected].track;
