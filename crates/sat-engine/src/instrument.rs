@@ -374,7 +374,46 @@ enum Engine {
         /// Gain from the playing note's gain expression and pan.
         lr: (f32, f32),
     },
+    /// Several instruments side by side, each playing the notes in its
+    /// key range from the sources it listens to, summed.
+    Layers(Box<[Layer]>),
 }
+
+/// One instrument of a layered set.
+#[derive(Debug, Clone)]
+struct Layer {
+    engine: Engine,
+    keys: Keys,
+}
+
+/// Which notes a layer plays: pitches `lo..=hi` from the sources whose
+/// bits are set in `feeds` (see [`NoteEvent::feed`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Keys {
+    /// Lowest pitch played.
+    pub lo: u8,
+    /// Highest pitch played.
+    pub hi: u8,
+    /// Bit `n` set: plays notes of feed `n`.
+    pub feeds: u32,
+}
+
+impl Keys {
+    /// Every note from every source.
+    pub const ALL: Keys = Keys { lo: 0, hi: 127, feeds: u32::MAX };
+
+    fn plays(&self, e: &NoteEvent) -> bool {
+        (self.lo..=self.hi).contains(&e.pitch) && (e.feed == ANY_FEED || self.feeds >> e.feed.min(31) & 1 == 1)
+    }
+}
+
+/// Most instruments layered on one track.
+pub const MAX_LAYERS: usize = 16;
+
+/// [`NoteEvent::feed`] of a note every layer hears (played live).
+pub const ANY_FEED: u8 = u8::MAX;
+/// [`NoteEvent::feed`] of the notes a CV to Notes module plays.
+pub const CV_FEED: u8 = 31;
 
 /// An instrument node: plays note events through a patch, the drum rack or the sampler.
 #[derive(Debug, Clone)]
@@ -679,6 +718,14 @@ impl Instrument {
         Instrument::with(events, Engine::Bass { voice: Bass808::default(), params, lr: (1.0, 1.0) })
     }
 
+    /// The instruments of `layers` side by side, each playing the notes
+    /// its [`Keys`] let through (their own note events are dropped).
+    /// Parameters of layer `i` are slot `i` (see [`Instrument::set_param`]).
+    pub fn layered(events: Vec<NoteEvent>, layers: Vec<(Instrument, Keys)>) -> Instrument {
+        let layers = layers.into_iter().map(|(i, keys)| Layer { engine: i.engine, keys }).collect();
+        Instrument::with(events, Engine::Layers(layers))
+    }
+
     /// This drum rack playing `pads` (by note; notes past the end play
     /// nothing). Other instruments are unchanged.
     pub fn with_pads(mut self, map: &[Pad]) -> Instrument {
@@ -705,59 +752,7 @@ impl Instrument {
     /// (an index into [`drums::Kind::ALL`], below 0 for unmapped), level dB,
     /// tune, decay and pan). Returns false if there is no such parameter.
     pub fn set_param(&mut self, slot: u8, index: u8, v: f32) -> bool {
-        match &mut self.engine {
-            Engine::Patch(voices) => match write(&voices.0.program).patch.mods.get_mut(slot as usize) {
-                Some(m) if (index as usize) < MAX_PARAMS => {
-                    m.params[index as usize] = v;
-                    true
-                }
-                _ => false,
-            },
-            Engine::Drums { pads, .. } if slot > 0 => {
-                let Some(p) = pads.get_mut(slot as usize - 1) else { return false };
-                match index {
-                    0 => {
-                        p.on = v >= 0.0;
-                        p.kind = drums::Kind::from_index(v);
-                    }
-                    1 => p.gain = db_gain(v),
-                    2 => p.tune = v,
-                    3 => p.decay = v,
-                    4 => p.pan = v,
-                    _ => return false,
-                }
-                true
-            }
-            Engine::Drums { kit, level, .. } => match (slot, index) {
-                (0, 0) => {
-                    *level = db_gain(v);
-                    true
-                }
-                (0, 1) => {
-                    kit.tune = v;
-                    true
-                }
-                (0, 2) => {
-                    kit.decay = v;
-                    true
-                }
-                _ => false,
-            },
-            Engine::Sampler(s) => match (slot, index as usize) {
-                (0, i) if i < MAX_PARAMS => {
-                    s.params[i] = v;
-                    true
-                }
-                _ => false,
-            },
-            Engine::Bass { params, .. } => match (slot, index as usize) {
-                (0, i) if i < 7 => {
-                    params[i] = v;
-                    true
-                }
-                _ => false,
-            },
-        }
+        set_param(&mut self.engine, slot, index, v)
     }
 
     pub(crate) fn adopt(&mut self, old: &Instrument) {
@@ -766,43 +761,7 @@ impl Instrument {
         if let (Some(c), Some(o)) = (self.ctl.as_deref_mut(), old.ctl.as_deref()) {
             c.adopt(o);
         }
-        match (&mut self.engine, &old.engine) {
-            // voices carry over only if the patch kept its shape
-            (Engine::Patch(voices), Engine::Patch(ov)) => {
-                let (p, op) = (read(&voices.0.program), read(&ov.0.program));
-                let (p, op) = (&p.patch, &op.patch);
-                if p.mods.len() == op.mods.len()
-                    && p.mods.iter().zip(&op.mods).all(|(a, b)| a.kind == b.kind && a.outs == b.outs)
-                {
-                    let (mut to, from) = (voices.0.all(), ov.0.all());
-                    for (a, b) in to.0.iter_mut().zip(&from.0) {
-                        a.voices = b.voices;
-                    }
-                    if p.routes != op.routes {
-                        for vi in 0..MAX_VOICES {
-                            to.v(vi).tick = 0;
-                        }
-                    }
-                }
-            }
-            (
-                Engine::Drums { voices, on, ages, lr, .. },
-                Engine::Drums { voices: v2, on: o2, ages: a2, lr: l2, .. },
-            ) => {
-                **voices = **v2;
-                *on = *o2;
-                *ages = *a2;
-                **lr = **l2;
-            }
-            (Engine::Sampler(s), Engine::Sampler(o)) if s.same_sound(o) => {
-                *s.voices = *o.voices;
-            }
-            (Engine::Bass { voice, lr, .. }, Engine::Bass { voice: v2, lr: l2, .. }) => {
-                *voice = *v2;
-                *lr = *l2;
-            }
-            _ => {}
-        }
+        adopt(&mut self.engine, &old.engine);
     }
 
     pub(crate) fn release_all(&mut self) {
@@ -814,18 +773,129 @@ impl Instrument {
 
     /// Starts (`on`) or releases a note played live, held until released.
     pub(crate) fn live(&mut self, pitch: u8, velocity: f32, on: bool, sr: f64) {
-        play_live(&mut self.engine, &mut self.clock, pitch, velocity, on, sr as f32);
+        play_live(&mut self.engine, &mut self.clock, pitch, velocity, on, sr as f32, ANY_FEED);
+    }
+}
+
+/// [`Instrument::set_param`] on an engine.
+fn set_param(engine: &mut Engine, slot: u8, index: u8, v: f32) -> bool {
+    match engine {
+        Engine::Patch(voices) => match write(&voices.0.program).patch.mods.get_mut(slot as usize) {
+            Some(m) if (index as usize) < MAX_PARAMS => {
+                m.params[index as usize] = v;
+                true
+            }
+            _ => false,
+        },
+        Engine::Drums { pads, .. } if slot > 0 => {
+            let Some(p) = pads.get_mut(slot as usize - 1) else { return false };
+            match index {
+                0 => {
+                    p.on = v >= 0.0;
+                    p.kind = drums::Kind::from_index(v);
+                }
+                1 => p.gain = db_gain(v),
+                2 => p.tune = v,
+                3 => p.decay = v,
+                4 => p.pan = v,
+                _ => return false,
+            }
+            true
+        }
+        Engine::Drums { kit, level, .. } => match (slot, index) {
+            (0, 0) => {
+                *level = db_gain(v);
+                true
+            }
+            (0, 1) => {
+                kit.tune = v;
+                true
+            }
+            (0, 2) => {
+                kit.decay = v;
+                true
+            }
+            _ => false,
+        },
+        Engine::Sampler(s) => match (slot, index as usize) {
+            (0, i) if i < MAX_PARAMS => {
+                s.params[i] = v;
+                true
+            }
+            _ => false,
+        },
+        Engine::Bass { params, .. } => match (slot, index as usize) {
+            (0, i) if i < 7 => {
+                params[i] = v;
+                true
+            }
+            _ => false,
+        },
+        Engine::Layers(layers) => match layers.get_mut(slot as usize) {
+            Some(l) => set_param(&mut l.engine, 0, index, v),
+            None => false,
+        },
+    }
+}
+
+/// Carries the sounding voices of `old` over into `engine`, where they
+/// still fit.
+fn adopt(engine: &mut Engine, old: &Engine) {
+    match (engine, old) {
+        // voices carry over only if the patch kept its shape
+        (Engine::Patch(voices), Engine::Patch(ov)) => {
+            let (p, op) = (read(&voices.0.program), read(&ov.0.program));
+            let (p, op) = (&p.patch, &op.patch);
+            if p.mods.len() == op.mods.len()
+                && p.mods.iter().zip(&op.mods).all(|(a, b)| a.kind == b.kind && a.outs == b.outs)
+            {
+                let (mut to, from) = (voices.0.all(), ov.0.all());
+                for (a, b) in to.0.iter_mut().zip(&from.0) {
+                    a.voices = b.voices;
+                }
+                if p.routes != op.routes {
+                    for vi in 0..MAX_VOICES {
+                        to.v(vi).tick = 0;
+                    }
+                }
+            }
+        }
+        (Engine::Drums { voices, on, ages, lr, .. }, Engine::Drums { voices: v2, on: o2, ages: a2, lr: l2, .. }) => {
+            **voices = **v2;
+            *on = *o2;
+            *ages = *a2;
+            **lr = **l2;
+        }
+        (Engine::Sampler(s), Engine::Sampler(o)) if s.same_sound(o) => {
+            *s.voices = *o.voices;
+        }
+        (Engine::Bass { voice, lr, .. }, Engine::Bass { voice: v2, lr: l2, .. }) => {
+            *voice = *v2;
+            *lr = *l2;
+        }
+        (Engine::Layers(a), Engine::Layers(b)) => {
+            for (x, y) in a.iter_mut().zip(b.iter()) {
+                adopt(&mut x.engine, &y.engine);
+            }
+        }
+        _ => {}
     }
 }
 
 /// Starts (`on`) or releases a note held until released.
-fn play_live(engine: &mut Engine, clock: &mut u64, pitch: u8, velocity: f32, on: bool, sr: f32) {
+fn play_live(engine: &mut Engine, clock: &mut u64, pitch: u8, velocity: f32, on: bool, sr: f32, feed: u8) {
+    let e = NoteEvent { at: 0, len: crate::LIVE_HOLD, pitch, velocity, expr: crate::NoteExpr::NONE, lane: 0, feed };
+    if on {
+        start(engine, clock, &e, sr);
+        return;
+    }
+    stop_live(engine, &e);
+}
+
+/// Releases the live note `e` started.
+fn stop_live(engine: &mut Engine, e: &NoteEvent) {
+    let pitch = e.pitch;
     {
-        if on {
-            let e = NoteEvent { at: 0, len: crate::LIVE_HOLD, pitch, velocity, expr: crate::NoteExpr::NONE, lane: 0 };
-            start(engine, clock, &e, sr);
-            return;
-        }
         match engine {
             Engine::Patch(voices) => {
                 let p = pitch as f32 + read(&voices.0.program).patch.transpose();
@@ -840,6 +910,11 @@ fn play_live(engine: &mut Engine, clock: &mut u64, pitch: u8, velocity: f32, on:
             Engine::Sampler(s) => s.release_live(pitch),
             Engine::Bass { voice, .. } => voice.release(),
             Engine::Drums { .. } => {}
+            Engine::Layers(layers) => {
+                for l in layers.iter_mut().filter(|l| l.keys.plays(e)) {
+                    stop_live(&mut l.engine, e);
+                }
+            }
         }
     }
 }
@@ -851,6 +926,11 @@ fn release(engine: &mut Engine) {
         Engine::Sampler(s) => s.release_all(),
         Engine::Bass { voice, .. } => voice.release(),
         Engine::Drums { .. } => {}
+        Engine::Layers(layers) => {
+            for l in layers.iter_mut() {
+                release(&mut l.engine);
+            }
+        }
     }
 }
 
@@ -897,7 +977,11 @@ fn start_voice(patch: &Patch, voices: &mut Locked, clock: u64, e: &NoteEvent) {
 /// Starts a note on a free (or the oldest) voice.
 fn start(engine: &mut Engine, clock: &mut u64, e: &NoteEvent, sr: f32) {
     *clock += 1;
-    let clock = *clock;
+    start_at(engine, *clock, e, sr);
+}
+
+/// [`start`] at a clock already counted.
+fn start_at(engine: &mut Engine, clock: u64, e: &NoteEvent, sr: f32) {
     let rolled = e.expr.roll(e.velocity, clock, e.pitch);
     match engine {
         Engine::Patch(voices) => start_voice(&read(&voices.0.program).patch, &mut voices.0.all(), clock, e),
@@ -931,6 +1015,11 @@ fn start(engine: &mut Engine, clock: &mut u64, e: &NoteEvent, sr: f32) {
             *lr = (gl * rolled.gain, gr * rolled.gain);
             voice.note(e.pitch as f32, rolled.velocity, e.len);
         }
+        Engine::Layers(layers) => {
+            for l in layers.iter_mut().filter(|l| l.keys.plays(e)) {
+                start_at(&mut l.engine, clock, e, sr);
+            }
+        }
     }
 }
 
@@ -940,9 +1029,7 @@ impl Instrument {
             self.release_all();
         }
         let sr = sr as f32;
-        if let Engine::Sampler(s) = &mut self.engine {
-            s.refresh(sr);
-        }
+        refresh(&mut self.engine, sr);
         // a patch runs a block at a time between the notes that start in
         // it (and the control lane notes that end in it)
         if let Engine::Patch(voices) = &self.engine
@@ -1014,7 +1101,7 @@ impl Instrument {
                         from = k;
                     }
                     let (_, pitch, on) = c.events[next];
-                    play_live(engine, clock, pitch, c.vel, on, sr);
+                    play_live(engine, clock, pitch, c.vel, on, sr, CV_FEED);
                     next += 1;
                 }
             }
@@ -1056,6 +1143,19 @@ impl Instrument {
     /// Hands the control lanes to the patch.
     fn publish(&self) {
         set_cv(&self.engine, &self.lanes.now);
+    }
+}
+
+/// Brings samplers up to date with the sample rate.
+fn refresh(engine: &mut Engine, sr: f32) {
+    match engine {
+        Engine::Sampler(s) => s.refresh(sr),
+        Engine::Layers(layers) => {
+            for l in layers.iter_mut() {
+                refresh(&mut l.engine, sr);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1125,6 +1225,11 @@ fn run_native(engine: &mut Engine, sr: f32, out: &mut crate::Buf, off: usize, le
                 let y = voice.next(&p, sr) * g;
                 *a += y * lr.0;
                 *b += y * lr.1;
+            }
+        }
+        Engine::Layers(layers) => {
+            for l in layers.iter_mut() {
+                run_native(&mut l.engine, sr, out, off, len);
             }
         }
     }
@@ -2250,6 +2355,7 @@ mod tests {
                     crate::NoteExpr::NONE
                 },
                 lane: 0,
+                feed: 0,
             })
             .collect()
     }
@@ -2378,7 +2484,15 @@ mod tests {
 
     #[test]
     fn a_patch_plays_its_notes_and_its_voices_end() {
-        let ev = vec![NoteEvent { at: 100, len: 4800, pitch: 69, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0 }];
+        let ev = vec![NoteEvent {
+            at: 100,
+            len: 4800,
+            pitch: 69,
+            velocity: 1.0,
+            expr: crate::NoteExpr::NONE,
+            lane: 0,
+            feed: 0,
+        }];
         let mut i = Instrument::patch(ev, simple_patch());
         let v = render(&mut i, 48_000);
         assert!(v[..100].iter().all(|x| *x == 0.0));
@@ -2403,6 +2517,7 @@ mod tests {
                 velocity: 0.5,
                 expr: crate::NoteExpr::NONE,
                 lane: 0,
+                feed: 0,
             })
             .collect();
         let mut i = Instrument::patch(ev, simple_patch());
@@ -2420,8 +2535,17 @@ mod tests {
 
     #[test]
     fn routes_move_knobs_per_voice_from_their_base() {
-        let ev =
-            || vec![NoteEvent { at: 0, len: 9600, pitch: 57, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0 }];
+        let ev = || {
+            vec![NoteEvent {
+                at: 0,
+                len: 9600,
+                pitch: 57,
+                velocity: 1.0,
+                expr: crate::NoteExpr::NONE,
+                lane: 0,
+                feed: 0,
+            }]
+        };
         let tune = crate::ModCurve { min: -24.0, max: 24.0, log: false, whole: false };
         // the vco tuned up an octave by hand
         let mut up = simple_patch();
@@ -2465,7 +2589,8 @@ mod tests {
         let mut out = VModule::new(VKind::VoiceOut);
         out.ins[0] = probe;
         mods.push(out);
-        let ev = vec![NoteEvent { at: 0, len: 48_000, pitch, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0 }];
+        let ev =
+            vec![NoteEvent { at: 0, len: 48_000, pitch, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0, feed: 0 }];
         render(&mut Instrument::patch(ev, Patch { mods, ..Patch::default() }), frames)
     }
 
@@ -2608,9 +2733,9 @@ mod tests {
     #[test]
     fn drums_sound_and_hats_choke() {
         let ev = vec![
-            NoteEvent { at: 0, len: 10, pitch: 36, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0 },
-            NoteEvent { at: 0, len: 10, pitch: 46, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0 },
-            NoteEvent { at: 2000, len: 10, pitch: 42, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0 },
+            NoteEvent { at: 0, len: 10, pitch: 36, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0, feed: 0 },
+            NoteEvent { at: 0, len: 10, pitch: 46, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0, feed: 0 },
+            NoteEvent { at: 2000, len: 10, pitch: 42, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0, feed: 0 },
         ];
         let mut i = Instrument::drums(ev, 0.0, 0.0, 1.0);
         let v = render(&mut i, 4096);
@@ -2652,8 +2777,44 @@ mod tests {
     }
 
     #[test]
+    fn layers_play_their_keys_and_feeds() {
+        let p = [-4.0, 0.0, 1.6, 0.06, 7.0, 0.3, 2400.0, 0.0, 0.0, 0.0];
+        let note = |at, pitch, feed| NoteEvent {
+            at,
+            len: 4800,
+            pitch,
+            velocity: 1.0,
+            expr: crate::NoteExpr::NONE,
+            lane: 0,
+            feed,
+        };
+        let ev = || vec![note(0, 36, 0), note(9600, 48, 1)];
+        let bass = || Instrument::bass_808(Vec::new(), p);
+        let peak = |x: &[f32]| x.iter().fold(0f32, |m, y| m.max(y.abs()));
+        // one layer hearing everything is the plain 808
+        let plain = render(&mut Instrument::bass_808(ev(), p), 19_200);
+        assert_eq!(render(&mut Instrument::layered(ev(), vec![(bass(), Keys::ALL)]), 19_200), plain);
+        // a key range: only the low note
+        let low = Keys { lo: 0, hi: 40, ..Keys::ALL };
+        let v = render(&mut Instrument::layered(ev(), vec![(bass(), low)]), 19_200);
+        assert!(peak(&v[..4800]) > 0.1 && peak(&v[12_000..]) < 1e-3);
+        // a feed: only the second source's note
+        let second = Keys { feeds: 0b10, ..Keys::ALL };
+        let v = render(&mut Instrument::layered(ev(), vec![(bass(), second)]), 19_200);
+        assert_eq!(peak(&v[..9600]), 0.0);
+        assert!(peak(&v[9600..]) > 0.1);
+        // two layers sum, and each knob reaches its own layer
+        let mut two = Instrument::layered(ev(), vec![(bass(), low), (bass(), second)]);
+        assert!(two.set_param(1, 0, -60.0) && !two.set_param(2, 0, 0.0));
+        let v = render(&mut two, 19_200);
+        assert!(peak(&v[..4800]) > 0.1 && peak(&v[12_000..]) < 0.01);
+    }
+
+    #[test]
     fn a_drum_rack_plays_only_its_pads() {
-        let ev = |p| vec![NoteEvent { at: 0, len: 10, pitch: p, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0 }];
+        let ev = |p| {
+            vec![NoteEvent { at: 0, len: 10, pitch: p, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0, feed: 0 }]
+        };
         let peak = |x: &[f32]| x.iter().fold(0f32, |m, y| m.max(y.abs()));
         let mut map = vec![Pad::default(); 128];
         map[60] = Pad::of(drums::Kind::Kick);
@@ -2677,7 +2838,7 @@ mod tests {
         // the same kick eight times with a wide velocity range: the hits differ
         let wide = crate::NoteExpr { vel_range: 0.5, ..crate::NoteExpr::NONE };
         let ev: Vec<NoteEvent> = (0..8)
-            .map(|k| NoteEvent { at: k * 4800, len: 10, pitch: 36, velocity: 0.5, expr: wide, lane: 0 })
+            .map(|k| NoteEvent { at: k * 4800, len: 10, pitch: 36, velocity: 0.5, expr: wide, lane: 0, feed: 0 })
             .collect();
         let mut i = Instrument::drums(ev, 0.0, 0.0, 1.0);
         let v = render(&mut i, 8 * 4800);
@@ -2687,13 +2848,13 @@ mod tests {
         assert!(hi > lo * 1.2, "{peaks:?}");
         // a fresh render rolls the same way
         let ev2: Vec<NoteEvent> = (0..8)
-            .map(|k| NoteEvent { at: k * 4800, len: 10, pitch: 36, velocity: 0.5, expr: wide, lane: 0 })
+            .map(|k| NoteEvent { at: k * 4800, len: 10, pitch: 36, velocity: 0.5, expr: wide, lane: 0, feed: 0 })
             .collect();
         assert_eq!(render(&mut Instrument::drums(ev2, 0.0, 0.0, 1.0), 8 * 4800), v);
         // hard left: the right side is silent
         let left = crate::NoteExpr { pan: -1.0, ..crate::NoteExpr::NONE };
         let mut i = Instrument::drums(
-            vec![NoteEvent { at: 0, len: 10, pitch: 36, velocity: 1.0, expr: left, lane: 0 }],
+            vec![NoteEvent { at: 0, len: 10, pitch: 36, velocity: 1.0, expr: left, lane: 0, feed: 0 }],
             0.0,
             0.0,
             1.0,

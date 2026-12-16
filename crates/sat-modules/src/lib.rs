@@ -436,7 +436,10 @@ fn upstream(doc: &Document, module: ModuleId, port: &str) -> Option<ModuleId> {
 /// rather than sent a parameter event)?
 pub fn shapes_notes(doc: &Document, target: &ParamTarget) -> bool {
     match target {
-        ParamTarget::Module { module, .. } => doc.modules.get(module).is_some_and(|m| makes_notes(&m.kind)),
+        ParamTarget::Module { module, param } => doc.modules.get(module).is_some_and(|m| {
+            makes_notes(&m.kind)
+                || (instrument::ranged(&m.kind) && (param == instrument::KEY_LO || param == instrument::KEY_HI))
+        }),
         ParamTarget::Macro { zone: grid, index } => macros::drives_notes(doc, *grid, *index),
         _ => false,
     }

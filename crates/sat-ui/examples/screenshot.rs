@@ -20,6 +20,8 @@
 //! cutoff and whose cv drives the lfo's rate
 //! `SAT_CVNOTES=1` adds an lfo and a random into a CV to Notes that plays the selected clip's drum rack (or other
 //! note-taking instrument).
+//! `SAT_LAYERS=1` gives the selected clip's sampler two more samplers of the same sound on their own key
+//! ranges, each cabled from the track's source.
 //! `SAT_DOCK=<words>` sets the docked areas: `noleft`, `right` (the inspector in the
 //! sidebar; `macros` also shows it), `collapsed`, `max` (panel maximized), `focus`
 //! (main view zoomed), `tall` (a 480 px panel). Every editor shares the panel's
@@ -607,6 +609,57 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             (cn, "notes", entry, "notes"),
         ] {
             if let Some(ops) = sat_modules::patch(h.doc(), &PortRef::new(a, pa), &PortRef::new(b, pb), None) {
+                h.apply("cable", ops).unwrap();
+            }
+        }
+        demo.doc = h.doc().clone();
+    }
+    if std::env::var_os("SAT_LAYERS").is_some() {
+        use sat_doc::{Op, ParamTarget, PortRef};
+        use sat_modules::instrument as ins;
+        let track = demo.doc.clips[&demo.selected].track;
+        let zone = demo.doc.tracks[&track].instrument_zone.unwrap();
+        let mut h = sat_doc::History::new(demo.doc.clone(), 4);
+        let first = h.doc().modules_on(zone).find(|m| m.kind == ins::SAMPLER).expect("a sampler").clone();
+        let src = sat_modules::feeds(h.doc(), track)[0];
+        let (x0, y0) = first.pos;
+        let mut all = vec![first.id];
+        for (i, name) in ["low", "high"].into_iter().enumerate() {
+            let id = sat_doc::ModuleId::new();
+            let pos = (x0, y0 + 420.0 * (i + 1) as f32);
+            h.apply(
+                "sampler",
+                [Op::AddModule {
+                    id,
+                    grid: zone,
+                    kind: ins::SAMPLER.into(),
+                    name: name.into(),
+                    params: first.params.clone(),
+                    pos,
+                }],
+            )
+            .unwrap();
+            if let Some(a) = first.audio {
+                h.apply("sound", [Op::SetModuleAudio { module: id, audio: Some(a) }]).unwrap();
+            }
+            all.push(id);
+        }
+        let set = |m, k: &str, v| Op::SetValue { target: ParamTarget::Module { module: m, param: k.into() }, value: v };
+        h.apply(
+            "ranges",
+            [
+                set(all[0], ins::KEY_LO, 60.0),
+                set(all[0], ins::KEY_HI, 71.0),
+                set(all[1], ins::KEY_HI, 59.0),
+                set(all[1], "tune", -12.0),
+                set(all[2], ins::KEY_LO, 72.0),
+                set(all[2], "tune", 7.0),
+            ],
+        )
+        .unwrap();
+        for m in all {
+            if let Some(ops) = sat_modules::patch(h.doc(), &PortRef::new(src, "notes"), &PortRef::new(m, "notes"), None)
+            {
                 h.apply("cable", ops).unwrap();
             }
         }
