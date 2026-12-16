@@ -16,7 +16,7 @@ use sat_dsp::bass808::{self, Bass808};
 use sat_dsp::drums::{self, Kit, Pad};
 use sat_dsp::{Adsr, AdsrParams, Mode, Noise, Osc, Shape, Svf, db_gain, pan_gains, scale};
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
 use crate::sampler::{Sample, Sampler};
@@ -79,6 +79,78 @@ impl Taps {
     /// A new set of the same size (for a copied schedule).
     pub(crate) fn fresh(&self) -> Arc<Taps> {
         Arc::new(Taps::new(self.data.len() / self.len.max(1), self.len))
+    }
+}
+
+/// Most signals a track's fx sends back to its patch.
+pub const MAX_BACK: usize = 4;
+/// How late a signal sent back from a track's fx reaches its patch, in
+/// samples: one internal block. The schedule runs such tracks at most this
+/// many samples at a time, so the fx has always written the sample read.
+pub const BACK_DELAY: usize = POLY_BLOCK;
+
+/// Signals a track's fx sends back to its patch: each the last
+/// [`BACK_DELAY`] samples, a ring indexed by the sample's count since the
+/// schedule started (`at`, the samples the fx has written so far). The
+/// patch, which runs first, reads sample `t` before the fx writes it, so it
+/// gets what was written for `t - BACK_DELAY`.
+#[derive(Debug)]
+pub struct Returns {
+    data: Box<[AtomicU32]>,
+    at: AtomicU64,
+}
+
+impl Returns {
+    /// `n` signals (at most [`MAX_BACK`]), all 0.
+    pub fn new(n: usize) -> Returns {
+        let n = n.min(MAX_BACK);
+        Returns { data: (0..n * BACK_DELAY).map(|_| AtomicU32::new(0)).collect(), at: AtomicU64::new(0) }
+    }
+
+    /// Signals in the ring.
+    pub fn len(&self) -> usize {
+        self.data.len() / BACK_DELAY
+    }
+
+    /// Whether it carries no signals.
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    /// Samples written so far: the count of the next sample to come.
+    pub fn at(&self) -> u64 {
+        self.at.load(Ordering::Relaxed)
+    }
+
+    /// Signal `i` at sample `t` (before sample `t` is written: what was
+    /// written [`BACK_DELAY`] samples earlier).
+    pub fn get(&self, i: usize, t: u64) -> f32 {
+        self.data
+            .get(i * BACK_DELAY + (t % BACK_DELAY as u64) as usize)
+            .map_or(0.0, |a| f32::from_bits(a.load(Ordering::Relaxed)))
+    }
+
+    /// Writes signal `i` at sample `t`.
+    pub(crate) fn set(&self, i: usize, t: u64, v: f32) {
+        if let Some(a) = self.data.get(i * BACK_DELAY + (t % BACK_DELAY as u64) as usize) {
+            a.store(v.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// Counts `n` more samples written.
+    pub(crate) fn advance(&self, n: usize) {
+        self.at.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    /// A new ring of the same size (for a copied schedule).
+    pub(crate) fn fresh(&self) -> Arc<Returns> {
+        Arc::new(Returns::new(self.len()))
+    }
+}
+
+impl PartialEq for Returns {
+    fn eq(&self, other: &Self) -> bool {
+        self.data.len() == other.data.len()
     }
 }
 
@@ -153,6 +225,10 @@ pub enum VKind {
     /// on the track's instrument, held until the gate falls. Params:
     /// velocity, the note played with no pitch cabled.
     CvToNotes,
+    /// Signals sent back from the track's fx, [`BACK_DELAY`] samples late:
+    /// no inputs. Out `j`: signal `params[j]` of the patch's
+    /// [`Patch::returns`] (negative: none).
+    BackIn,
 }
 
 /// One module of a patch.
@@ -351,6 +427,9 @@ pub struct Patch {
     /// first that reads one to the last that writes one run a sample at a
     /// time; the rest of the patch still runs a block at a time.
     pub feedback: Vec<(u8, u8)>,
+    /// Where the track's fx sends signals back, read by [`VKind::BackIn`]
+    /// modules.
+    pub returns: Option<Arc<Returns>>,
 }
 
 impl Patch {
@@ -790,6 +869,22 @@ impl Instrument {
         }
     }
 
+    /// Where the track's fx sends signals back to the patch.
+    pub(crate) fn returns(&self) -> Option<Arc<Returns>> {
+        match &self.engine {
+            Engine::Patch(v) => read(&v.0.program).patch.returns.clone(),
+            _ => None,
+        }
+    }
+
+    /// Reads the signals sent back from `returns` instead (for a copied
+    /// schedule).
+    pub(crate) fn set_returns(&mut self, returns: Arc<Returns>) {
+        if let Engine::Patch(v) = &mut self.engine {
+            write(&v.0.program).patch.returns = Some(returns);
+        }
+    }
+
     /// The voices of a patch that runs a block at a time, which other
     /// threads can help run.
     pub(crate) fn bank(&self) -> Option<&Arc<Bank>> {
@@ -1153,6 +1248,9 @@ impl Instrument {
         }
         let sr = sr as f32;
         refresh(&mut self.engine, sr);
+        if let Engine::Patch(voices) = &self.engine {
+            voices.0.set_origin(off);
+        }
         // a patch runs a block at a time between the notes that start in
         // it (and the control lane notes that end in it)
         // live knobs are read where the last block left them
@@ -1309,7 +1407,8 @@ fn run_native(engine: &mut Engine, sr: f32, out: &mut crate::Buf, off: usize, le
             let mut ex = [0.0; MAX_EXPORTS];
             let cv = voices.0.cv();
             for (k, (a, b)) in ol.iter_mut().zip(or.iter_mut()).enumerate() {
-                let (l, r) = run_patch(&program.patch, &mut all, sr, &mut ex, &cv);
+                let back = voices.0.back_at(&program.patch, off + k);
+                let (l, r) = run_patch(&program.patch, &mut all, sr, &mut ex, &cv, &back);
                 *a += l;
                 *b += r;
                 if let Some(t) = &program.patch.taps {
@@ -1438,7 +1537,14 @@ fn place(vi: usize, n: usize) -> f32 {
 }
 
 /// One sample of every active voice; returns the stereo sum.
-fn run_patch(patch: &Patch, voices: &mut Locked, sr: f32, ex: &mut [f32; MAX_EXPORTS], cv: &Cv) -> (f32, f32) {
+fn run_patch(
+    patch: &Patch,
+    voices: &mut Locked,
+    sr: f32,
+    ex: &mut [f32; MAX_EXPORTS],
+    cv: &Cv,
+    back: &[f32; MAX_BACK],
+) -> (f32, f32) {
     let env = patch.has_env();
     let nv = patch.voices();
     // summed per voice group, then group by group, as the block runner does
@@ -1619,6 +1725,10 @@ fn run_patch(patch: &Patch, voices: &mut Locked, sr: f32, ex: &mut [f32; MAX_EXP
                     (ins(0, 0.0) + p[0] * at, at, 0.0)
                 }
                 VKind::CvToNotes => (0.0, 0.0, 0.0),
+                VKind::BackIn => {
+                    let b = |j: usize| back.get(p[j] as usize).copied().filter(|_| p[j] >= 0.0).unwrap_or(0.0);
+                    (b(0), b(1), b(2))
+                }
             };
             let (o3, o4) = match m.kind {
                 VKind::NoteIn => (v.pan, v.gain),
@@ -1725,6 +1835,8 @@ struct Scratch {
     ex: [[f32; POLY_BLOCK]; MAX_EXPORTS],
     /// The control lanes over this stretch.
     cv: Cv,
+    /// The signals sent back from the track's fx over this stretch.
+    back: [[f32; POLY_BLOCK]; MAX_BACK],
 }
 
 impl Default for Scratch {
@@ -1739,6 +1851,7 @@ impl Default for Scratch {
             r: [0.0; POLY_BLOCK],
             ex: [[0.0; POLY_BLOCK]; MAX_EXPORTS],
             cv: [[0.0; 4]; MAX_LANES],
+            back: [[0.0; POLY_BLOCK]; MAX_BACK],
         }
     }
 }
@@ -1809,6 +1922,10 @@ pub(crate) struct Bank {
     sr: AtomicU32,
     /// The control lanes now (f32 bits), set between stretches.
     cv: [[AtomicU32; 4]; MAX_LANES],
+    /// The sample count (see [`Returns`]) at offset 0 of the buffers this
+    /// block, and at the open stretch's start.
+    origin: AtomicU64,
+    at: AtomicU64,
 }
 
 /// An instrument's handle on its voices; a clone copies them.
@@ -1880,6 +1997,8 @@ impl Bank {
             len: AtomicUsize::new(0),
             sr: AtomicU32::new(0),
             cv: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
+            origin: AtomicU64::new(0),
+            at: AtomicU64::new(0),
         };
         // locked once here: on some platforms (macOS) a lock allocates on
         // first use, which must not happen on the audio thread
@@ -1898,6 +2017,19 @@ impl Bank {
                 a.store(x.to_bits(), Ordering::Relaxed);
             }
         }
+    }
+
+    /// Sets where the signals sent back from the track's fx stand: the
+    /// sample count at offset `off` of this block (see [`Returns`]).
+    fn set_origin(&self, off: usize) {
+        let at = read(&self.program).patch.returns.as_ref().map_or(0, |r| r.at());
+        self.origin.store(at.wrapping_sub(off as u64), Ordering::Relaxed);
+    }
+
+    /// The signals sent back at buffer offset `o`.
+    fn back_at(&self, patch: &Patch, o: usize) -> [f32; MAX_BACK] {
+        let t = self.origin.load(Ordering::Relaxed).wrapping_add(o as u64);
+        std::array::from_fn(|i| patch.returns.as_ref().map_or(0.0, |r| r.get(i, t)))
     }
 
     fn cv(&self) -> Cv {
@@ -1939,9 +2071,17 @@ impl Bank {
         }
         let nex = program.patch.exports.len();
         sc.cv = self.cv();
+        let at = self.at.load(Ordering::Relaxed);
         let mut done = 0;
         while done < n {
             let k = (n - done).min(POLY_BLOCK);
+            if let Some(ret) = &program.patch.returns {
+                for (i, b) in sc.back.iter_mut().enumerate().take(ret.len()) {
+                    for (j, x) in b[..k].iter_mut().enumerate() {
+                        *x = ret.get(i, at + (done + j) as u64);
+                    }
+                }
+            }
             sc.l[..k].fill(0.0);
             sc.r[..k].fill(0.0);
             for e in &mut sc.ex[..nex] {
@@ -1966,6 +2106,7 @@ impl Bank {
         while done < len {
             let n = (len - done).min(CHUNK);
             self.len.store(n, Ordering::Relaxed);
+            self.at.store(self.origin.load(Ordering::Relaxed).wrapping_add((off + done) as u64), Ordering::Relaxed);
             self.sr.store(sr.to_bits(), Ordering::Relaxed);
             self.left.store(GROUPS, Ordering::Relaxed);
             // a claim reads the counter, so it sees everything stored before it
@@ -2314,6 +2455,19 @@ fn run_module(
     }
     match m.kind {
         VKind::NoteIn | VKind::CvIn | VKind::CvToNotes => {}
+        VKind::BackIn => {
+            for (&o, &sig) in m.outs.iter().zip(p.iter()) {
+                if o != NONE {
+                    match sc.back.get(sig as usize).filter(|_| sig >= 0.0) {
+                        Some(b) => {
+                            let b = *b;
+                            sc.regs[o as usize][s0..s1].copy_from_slice(&b[s0..s1]);
+                        }
+                        None => sc.regs[o as usize][s0..s1].fill(0.0),
+                    }
+                }
+            }
+        }
         VKind::Spread => {
             let at = place(vi, patch.voices());
             each!(|k, p, ins, _g| (ins(0, 0.0) + p[0] * at, at, 0.0))
@@ -2659,6 +2813,21 @@ mod tests {
         assert!(Plan::of(&simple_patch()).block);
         let mut i = Instrument::patch(chord(0, 4_000), p);
         assert!(render(&mut i, 8_000).iter().any(|x| *x != 0.0));
+    }
+
+    #[test]
+    fn signals_sent_back_arrive_one_block_late() {
+        let r = Returns::new(2);
+        for t in 0..300u64 {
+            let got = r.get(1, t);
+            let want = if t >= BACK_DELAY as u64 { (t - BACK_DELAY as u64) as f32 } else { 0.0 };
+            assert_eq!(got, want, "sample {t}");
+            r.set(1, t, t as f32);
+            r.advance(1);
+        }
+        assert_eq!(r.at(), 300);
+        assert_eq!(r.get(0, 299), 0.0);
+        assert_eq!(Returns::new(9).len(), MAX_BACK);
     }
 
     #[test]

@@ -21,6 +21,7 @@
 //! `SAT_CVNOTES=1` adds an lfo and a random into a CV to Notes that plays the selected clip's drum rack (or other
 //! note-taking instrument).
 //! `SAT_FEEDBACK=1` cables the selected clip's patch vca back into its mixer (a feedback cable).
+//! `SAT_BACK=1` cables a delay in the selected clip's track fx back into its patch mixer (a block late).
 //! `SAT_LIVE=1` plays the selected clip from a new euclid whose pulses an lfo moves (a live source).
 //! `SAT_LAYERS=1` gives the selected clip's sampler two more samplers of the same sound, and a note split
 //! sending each its own range of the track's source.
@@ -629,6 +630,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // the vca's output back into the mixer's free input
         if let (Some(vca), Some(mix)) = (find(&h, ins::VCA), find(&h, ins::MIXER))
             && let Some(ops) = sat_modules::patch(h.doc(), &PortRef::new(vca, "out"), &PortRef::new(mix, "3"), None)
+        {
+            h.apply("cable", ops).unwrap();
+        }
+        demo.doc = h.doc().clone();
+    }
+    if std::env::var_os("SAT_BACK").is_some() {
+        use sat_doc::PortRef;
+        use sat_modules::{fx, instrument as ins};
+        let track = demo.doc.clips[&demo.selected].track;
+        let zone = demo.doc.tracks[&track].instrument_zone.unwrap();
+        let fxz = demo.doc.tracks[&track].fx_zones[0];
+        let mut h = sat_doc::History::new(demo.doc.clone(), 4);
+        let found = h.doc().modules_on(fxz).find(|m| m.kind == fx::DELAY).map(|m| m.id);
+        let delay = match found {
+            Some(d) => d,
+            None => {
+                let (d, ops) = fx::insert(h.doc(), fxz, fx::DELAY);
+                h.apply("delay", ops).unwrap();
+                d
+            }
+        };
+        // the delay's output back into the mixer's free input
+        let mix = h.doc().modules_on(zone).find(|m| m.kind == ins::MIXER).map(|m| m.id);
+        if let Some(ops) =
+            mix.and_then(|mix| sat_modules::patch(h.doc(), &PortRef::new(delay, "out"), &PortRef::new(mix, "3"), None))
         {
             h.apply("cable", ops).unwrap();
         }

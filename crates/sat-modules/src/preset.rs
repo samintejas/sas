@@ -185,7 +185,7 @@ pub fn place(
     let port = |i: usize, key: &str| ids.get(i).copied().flatten().map(|(m, z)| (PortRef::new(m, key), z));
     for (a, pa, b, pb) in &preset.cables {
         let (Some((from, fz)), Some((to, tz))) = (port(*a, pa), port(*b, pb)) else { continue };
-        if fz == tz || doc.forward(fz, tz) {
+        if fz == tz || doc.forward(fz, tz) || doc.backward(fz, tz) {
             ops.push(Op::Connect { id: CableId::new(), from, to: Endpoint::Port(to) });
         }
     }

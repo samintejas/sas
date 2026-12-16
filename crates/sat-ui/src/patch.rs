@@ -1416,7 +1416,11 @@ pub fn draw(
             zones.push(z);
         }
     }
-    let back: Vec<CableId> = zones.into_iter().flat_map(|z| sat_modules::feedback_cables(doc, z)).collect();
+    // and so do cables back from the track's fx, a block late
+    let back: Vec<CableId> = zones
+        .into_iter()
+        .flat_map(|z| sat_modules::feedback_cables(doc, z).into_iter().chain(sat_modules::backward_cables(doc, z)))
+        .collect();
     // cables under the cards
     zoomed(p, &l, |p| {
         for w in l.wires.iter().filter(|w| back.contains(&w.cable)) {

@@ -27,10 +27,10 @@ use sat_doc::sat_time::{PPQ, TempoMap, Ticks};
 use sat_doc::*;
 use sat_engine::{
     AudioPlayer, AudioSeg, AutoClips, AutoCurve, AutoPoint, AutoSpan, Automation, ClipAuto, ClipEnvelope, Command,
-    FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel, Instrument, Keys, MAX_EXPORTS, MAX_FX, MAX_FX_REGS,
+    FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel, Instrument, Keys, MAX_BACK, MAX_EXPORTS, MAX_FX, MAX_FX_REGS,
     MAX_LANES, MAX_MODS, MAX_OUTS, MAX_PARAMS, MAX_REGS, Meter, ModCurve, ModTap, Monitor, MonitorMode, NONE, NodeId,
-    NodeKind, NoteEvent, Param, ParamAuto, ParamMod, Patch, Route, Sample, Schedule, ScheduleBuilder, SessionClip,
-    Strip, Synth, SynthParam, Taps, VKind, VModule, WarpMap, Wave, db_to_gain,
+    NodeKind, NoteEvent, Param, ParamAuto, ParamMod, Patch, Returns, Route, Sample, Schedule, ScheduleBuilder,
+    SessionClip, Strip, Synth, SynthParam, Taps, VKind, VModule, WarpMap, Wave, db_to_gain,
 };
 use sat_modules::instrument as ins;
 use sat_modules::rack;
@@ -736,6 +736,10 @@ struct Link {
     /// Source modules whose notes the patch reads as CV, by lane (lane
     /// `i + 1` in the note events).
     lanes: Vec<ModuleId>,
+    /// The fx outputs that cables into the patch read, a block late (at
+    /// most [`MAX_BACK`], in a stable order), and where they go.
+    backs: Vec<PortRef>,
+    returns: Option<Arc<Returns>>,
 }
 
 impl Link {
@@ -744,6 +748,15 @@ impl Link {
         let (Some(ig), Some(fg)) = (tr.instrument_zone, tr.fx_zones.front().copied()) else {
             return Link { lanes, ..Link::default() };
         };
+        let mut backs: Vec<PortRef> = doc
+            .cables_on(ig)
+            .filter(|k| doc.modules.get(&k.from.module).is_some_and(|m| m.zone == fg))
+            .map(|k| k.from.clone())
+            .collect();
+        backs.sort();
+        backs.dedup();
+        backs.truncate(MAX_BACK);
+        let returns = (!backs.is_empty()).then(|| Arc::new(Returns::new(backs.len())));
         let ins = |p: &PortRef| doc.modules.get(&p.module).is_some_and(|m| m.zone == ig);
         let mut exports: Vec<PortRef> = doc
             .cables_on(fg)
@@ -755,7 +768,7 @@ impl Link {
         exports.dedup();
         exports.truncate(MAX_EXPORTS);
         let taps = (!exports.is_empty()).then(|| Arc::new(Taps::new(exports.len(), max_block)));
-        Link { exports, taps, lanes }
+        Link { exports, taps, lanes, backs, returns }
     }
 
     /// The source modules whose CV the instrument zone's cables and routes
@@ -812,11 +825,26 @@ fn build_patch_ending(doc: &Document, grid: ZoneId, link: &Link, end: Option<&st
     let mut out = Vec::new();
     let mut slots = Vec::new();
     let mut feedback = Vec::new();
+    // modules of other zones read here: sources as CV, the fx sending back
+    let mut foreign = link.lanes.clone();
+    for p in &link.backs {
+        if !foreign.contains(&p.module) {
+            foreign.push(p.module);
+        }
+    }
     let nodes =
-        graph(doc, grid, |k| vkind(k).is_some(), MAX_MODS, MAX_REGS, &link.exports, &link.lanes, Some(&mut feedback));
+        graph(doc, grid, |k| vkind(k).is_some(), MAX_MODS, MAX_REGS, &link.exports, &foreign, Some(&mut feedback));
+    let mut backs = false;
     for (m, i, o) in nodes {
         let lane = link.lanes.iter().position(|l| *l == m.id);
-        let mut vm = VModule::new(if lane.is_some() { VKind::CvIn } else { vkind(&m.kind)? });
+        let back = link.backs.iter().any(|p| p.module == m.id);
+        let kind = match (lane, back) {
+            (Some(_), _) => VKind::CvIn,
+            (None, true) => VKind::BackIn,
+            _ => vkind(&m.kind)?,
+        };
+        backs |= kind == VKind::BackIn;
+        let mut vm = VModule::new(kind);
         for (j, r) in i.iter().take(4).enumerate() {
             vm.ins[j] = *r;
         }
@@ -827,6 +855,17 @@ fn build_patch_ending(doc: &Document, grid: ZoneId, link: &Link, end: Option<&st
             Some(l) => {
                 let mut p = [0.0; MAX_PARAMS];
                 p[0] = l as f32;
+                p
+            }
+            None if back => {
+                // each output: which signal sent back it carries
+                let mut p = [-1.0; MAX_PARAMS];
+                let outs = sat_modules::ports(&m.kind).iter().filter(|q| !q.input);
+                for (j, q) in outs.enumerate().take(MAX_OUTS.min(MAX_PARAMS)) {
+                    if let Some(s) = link.backs.iter().position(|b| b.module == m.id && b.port == q.key) {
+                        p[j] = s as f32;
+                    }
+                }
                 p
             }
             None => param_values(doc, m),
@@ -883,7 +922,8 @@ fn build_patch_ending(doc: &Document, grid: ZoneId, link: &Link, end: Option<&st
     } else {
         (Vec::new(), None)
     };
-    Some((Patch { mods: out, routes, routed: 0, tap, exports, taps, feedback }, slots))
+    let returns = if backs { link.returns.clone() } else { None };
+    Some((Patch { mods: out, routes, routed: 0, tap, exports, taps, feedback, returns }, slots))
 }
 
 fn fx_kind(kind: &str) -> Option<FxKind> {
@@ -930,6 +970,8 @@ struct FxBuild {
     imports: Vec<(u8, u8)>,
     /// Knobs the patch signals move.
     routes: Vec<Route>,
+    /// The register of each signal sent back to the patch.
+    sends: Vec<u8>,
 }
 
 fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild> {
@@ -940,7 +982,7 @@ fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild>
     }
     let mut out = Vec::new();
     let mut slots = Vec::new();
-    for (m, i, o) in graph(doc, grid, |k| fx_kind(k).is_some(), MAX_FX, MAX_FX_REGS, &[], &[], None) {
+    for (m, i, o) in graph(doc, grid, |k| fx_kind(k).is_some(), MAX_FX, MAX_FX_REGS, &link.backs, &[], None) {
         let mut fm = FxModule::new(fx_kind(&m.kind)?, m.id.0.as_u128() as u64);
         for (j, r) in i.iter().take(2).enumerate() {
             fm.ins[j] = *r;
@@ -987,7 +1029,21 @@ fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild>
         let via = r.via.as_ref().and_then(|v| link.index(v)).unwrap_or(NONE);
         routes.push(Route { module: to as u8, param: param as u8, src, depth: r.depth, curve, scale, offset, via });
     }
-    Some(FxBuild { mods: out, slots, imports, routes })
+    // outputs sent back to the patch
+    let sends = link
+        .backs
+        .iter()
+        .map(|p| {
+            let Some(i) = slots.iter().position(|m| *m == p.module) else { return NONE };
+            sat_modules::ports(&doc.modules[&p.module].kind)
+                .iter()
+                .filter(|q| !q.input)
+                .position(|q| q.key == p.port)
+                .and_then(|k| out[i].outs.get(k).copied())
+                .unwrap_or(NONE)
+        })
+        .collect();
+    Some(FxBuild { mods: out, slots, imports, routes, sends })
 }
 
 /// Live parameter targets of the modules in `slots`: every spec parameter,
@@ -1116,7 +1172,7 @@ fn control(doc: &Document, track: TrackId, grid: ZoneId, link: &Link, i: Instrum
     // the outputs moving live knobs need registers, as exports do
     let mut exports = link.exports.clone();
     exports.extend(space.knobs.iter().filter_map(|k| doc.mod_routes.get(&k.route)).map(|r| r.from.clone()));
-    let link = Link { exports, taps: None, lanes: link.lanes.clone() };
+    let link = Link { exports, taps: None, lanes: link.lanes.clone(), ..Link::default() };
     let Some((mut patch, slots)) = build_patch_ending(doc, grid, &link, end) else { return i };
     // nothing reads a control patch's live knob values
     patch.tap = None;
@@ -1605,7 +1661,7 @@ fn compile_inner(
         let fx =
             if frozen.is_some() { None } else { tr.fx_zones.front().and_then(|g| build_fx_linked(doc, *g, &link)) };
         let pre = match (pre, fx) {
-            (Some(src), Some(FxBuild { mods: chain, slots, imports, routes })) => {
+            (Some(src), Some(FxBuild { mods: chain, slots, imports, routes, sends })) => {
                 let id = nid(t, SALT_FX);
                 for (target, param) in module_targets(doc, &slots) {
                     params.insert(target, (id, param, Conv::Same));
@@ -1624,6 +1680,9 @@ fn compile_inner(
                             taps.insert((id, key.to_string()), (tap.clone(), row));
                         }
                     }
+                }
+                if let Some(r) = &link.returns {
+                    fx = fx.with_returns(r.clone(), sends);
                 }
                 for (slot, m) in slots.iter().enumerate() {
                     if doc.modules[m].kind == sat_modules::fx::PLUGIN

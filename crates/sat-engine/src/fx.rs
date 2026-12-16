@@ -10,7 +10,7 @@ use sat_dsp::fx::{
 
 use std::sync::Arc;
 
-use crate::instrument::{MAX_ROUTES, MOD_TICK, ModTap, NONE, Route, Taps};
+use crate::instrument::{MAX_ROUTES, MOD_TICK, ModTap, NONE, Returns, Route, Taps};
 use crate::schedule::Buf;
 
 /// Most modules in one fx grid.
@@ -190,6 +190,10 @@ pub struct Fx {
     base: Vec<[f32; FX_PARAMS]>,
     /// Live knob positions of the moved knobs, one row per (module, param).
     knobs: Option<Arc<ModTap>>,
+    /// Where it sends signals back to the track's patch, and the register
+    /// of each (sent as the mean of its two channels).
+    returns: Option<Arc<Returns>>,
+    sends: Vec<u8>,
 }
 
 impl Fx {
@@ -226,7 +230,28 @@ impl Fx {
             imports: Vec::new(),
             routes: Vec::new(),
             knobs: None,
+            returns: None,
+            sends: Vec::new(),
         }
+    }
+
+    /// The same node sending registers `sends` back to the track's patch
+    /// through `returns` (signal `i` from register `sends[i]`).
+    pub fn with_returns(mut self, returns: Arc<Returns>, mut sends: Vec<u8>) -> Fx {
+        sends.truncate(returns.len());
+        self.sends = sends;
+        self.returns = Some(returns);
+        self
+    }
+
+    /// Where it sends signals back.
+    pub(crate) fn returns(&self) -> Option<&Arc<Returns>> {
+        self.returns.as_ref()
+    }
+
+    /// Sends back through `returns` instead (for a copied schedule).
+    pub(crate) fn set_returns(&mut self, returns: Arc<Returns>) {
+        self.returns = Some(returns);
     }
 
     /// The same node reading the track patch's signals from `taps`:
@@ -316,6 +341,20 @@ impl Fx {
 
     /// Processes `out[off..off + len]` in place.
     pub(crate) fn process(&mut self, out: &mut Buf, off: usize, len: usize) {
+        self.process_in(out, off, len);
+        if let Some(ret) = &self.returns {
+            let at = ret.at();
+            for (i, &reg) in self.sends.iter().enumerate() {
+                let Some(b) = self.regs.get(reg as usize) else { continue };
+                for k in 0..len {
+                    ret.set(i, at + k as u64, (b.l[off + k] + b.r[off + k]) * 0.5);
+                }
+            }
+            ret.advance(len);
+        }
+    }
+
+    fn process_in(&mut self, out: &mut Buf, off: usize, len: usize) {
         let r = off..off + len;
         self.input.l[r.clone()].copy_from_slice(&out.l[r.clone()]);
         self.input.r[r.clone()].copy_from_slice(&out.r[r.clone()]);

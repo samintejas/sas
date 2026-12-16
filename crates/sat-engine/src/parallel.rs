@@ -93,10 +93,14 @@ pub(crate) struct Graph {
     /// to do help run.
     board: Box<[Arc<Bank>]>,
     pub(crate) sample_rate: f64,
+    /// Some fx sends signals back to its patch, so jobs run at most
+    /// [`crate::BACK_DELAY`] samples at a time.
+    pub(crate) back: bool,
 }
 
 /// Gives copied nodes their own patch-to-fx signals: each patch's taps
-/// are replaced by a fresh set, and the fx nodes that read them follow.
+/// are replaced by a fresh set, and the fx nodes that read them follow
+/// (and the same for signals an fx sends back to its patch).
 fn relink(nodes: &mut [Node]) {
     let mut moved: Vec<(Arc<crate::Taps>, Arc<crate::Taps>)> = Vec::new();
     for n in nodes.iter_mut() {
@@ -114,6 +118,25 @@ fn relink(nodes: &mut [Node]) {
         {
             let new = new.clone();
             f.set_taps(new);
+        }
+    }
+    // and their own fx-to-patch signals
+    let mut back: Vec<(Arc<crate::Returns>, Arc<crate::Returns>)> = Vec::new();
+    for n in nodes.iter_mut() {
+        if let NodeKind::Fx(f) = &mut n.kind
+            && let Some(old) = f.returns().cloned()
+        {
+            let new = old.fresh();
+            f.set_returns(new.clone());
+            back.push((old, new));
+        }
+    }
+    for n in nodes.iter_mut() {
+        if let NodeKind::Instrument(i) = &mut n.kind
+            && let Some(old) = i.returns()
+            && let Some((_, new)) = back.iter().find(|(o, _)| Arc::ptr_eq(o, &old))
+        {
+            i.set_returns(new.clone());
         }
     }
 }
@@ -145,6 +168,7 @@ impl Clone for Graph {
             left: AtomicUsize::new(0),
             board,
             sample_rate: self.sample_rate,
+            back: self.back,
         }
     }
 }
@@ -161,7 +185,9 @@ pub(crate) struct Job {
 impl Graph {
     pub(crate) fn new(nodes: Vec<Node>, tasks: Vec<Task>, max_block: usize, sample_rate: f64) -> Graph {
         let bufs = nodes.iter().map(|_| RwLock::new(Buf::new(max_block))).collect();
+        let back = nodes.iter().any(|n| matches!(&n.kind, NodeKind::Fx(f) if f.returns().is_some()));
         Graph {
+            back,
             done: tasks.iter().map(|_| AtomicU64::new(0)).collect(),
             left: AtomicUsize::new(0),
             board: board(nodes.iter()),
