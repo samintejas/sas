@@ -1407,9 +1407,39 @@ pub fn draw(
         }
         y += step;
     }
+    // cables back to an earlier module (or into their own module) feed back
+    // a block late: they loop round below, marked at their lowest point
+    let mut zones: Vec<ZoneId> = Vec::new();
+    for w in &l.wires {
+        let z = doc.cables[&w.cable].zone;
+        if !zones.contains(&z) {
+            zones.push(z);
+        }
+    }
+    let back: Vec<CableId> = zones.into_iter().flat_map(|z| sat_modules::feedback_cables(doc, z)).collect();
     // cables under the cards
     zoomed(p, &l, |p| {
-        for w in &l.wires {
+        for w in l.wires.iter().filter(|w| back.contains(&w.cable)) {
+            let col = port_color(th, w.kind);
+            // under every card between its ends
+            let (x0, x1) = (w.to.x.min(w.from.x) - 20.0, w.to.x.max(w.from.x) + 20.0);
+            let floor = l
+                .cards
+                .iter()
+                .filter(|c| c.rect.x1 > x0 && c.rect.x0 < x1)
+                .map(|c| c.rect.y1)
+                .fold(w.from.y.max(w.to.y), f64::max);
+            let (c1, c2) = feedback_controls(w.from, w.to, floor + 24.0);
+            p.cable_via(w.from, c1, c2, w.to, 2.0, col, w.kind == PortKind::Mod);
+            let mid = Point::new(
+                (w.from.x + 3.0 * c1.x + 3.0 * c2.x + w.to.x) / 8.0,
+                (w.from.y + 3.0 * c1.y + 3.0 * c2.y + w.to.y) / 8.0,
+            );
+            p.circle(mid, 8.0, c.bg_surface);
+            p.circle_stroke(mid, 8.0, 1.5, col);
+            p.text(mid.x, mid.y, "fb", &TextStyle::mono(8.5, col).medium(), Align::Center);
+        }
+        for w in l.wires.iter().filter(|w| !back.contains(&w.cable)) {
             let col = port_color(th, w.kind);
             let k = &doc.cables[&w.cable];
             // only the source region's cables follow the selected clip
@@ -1791,6 +1821,15 @@ pub fn module_zone(kind: &str) -> ZoneKind {
     } else {
         ZoneKind::Instrument
     }
+}
+
+/// The control points of a feedback cable from `a` (an output) back to
+/// `b` (an input to its left): out to the right, down and round with its
+/// lowest point at `floor`, into the input from the left.
+fn feedback_controls(a: Point, b: Point, floor: f64) -> (Point, Point) {
+    // a cubic's middle sits at (a + 3 c1 + 3 c2 + b) / 8
+    let below = (floor - (a.y + b.y) / 8.0) / 0.75;
+    (Point::new(a.x + 90.0, below), Point::new(b.x - 90.0, below))
 }
 
 /// Draws `f` in canvas space: scaled by the zoom about the canvas's top

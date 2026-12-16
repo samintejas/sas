@@ -614,8 +614,12 @@ fn param_values(doc: &Document, m: &Module) -> [f32; MAX_PARAMS] {
 }
 
 /// The modules of a grid that `keep` accepts, in dependency order (modules
-/// caught in a cycle are left out), with a register for each connected
-/// output: (module, input registers, output registers) in port order.
+/// caught in a cycle are left out, unless `back` takes feedback cables),
+/// with a register for each connected output: (module, input registers,
+/// output registers) in port order. With `back`, a cycle is broken at
+/// cables back to earlier modules (or a module's own input): each becomes a
+/// feedback pair (register written, register read) pushed onto `back`, at
+/// most [`sat_engine::MAX_FEEDBACK`].
 #[allow(clippy::type_complexity)]
 #[allow(clippy::too_many_arguments)]
 fn graph<'d>(
@@ -626,6 +630,7 @@ fn graph<'d>(
     max_regs: usize,
     extra: &[PortRef],
     foreign: &[ModuleId],
+    back: Option<&mut Vec<(u8, u8)>>,
 ) -> Vec<(&'d Module, Vec<u8>, Vec<u8>)> {
     // modules of other zones that feed this one come first
     let mods: Vec<&Module> = foreign
@@ -634,36 +639,11 @@ fn graph<'d>(
         .chain(doc.modules_on(grid).filter(|m| keep(&m.kind)))
         .collect();
     let idx = |id: ModuleId| mods.iter().position(|m| m.id == id);
-    // edges: (from module, from port) -> (to module, to port)
-    let edges: Vec<(usize, &str, usize, &str)> = doc
-        .cables_on(grid)
-        .filter_map(|k| match &k.to {
-            // notes reach the instrument as events, not on a cable
-            Endpoint::Port(p) if p.port == "notes" => None,
-            Endpoint::Port(p) => Some((idx(k.from.module)?, k.from.port.as_str(), idx(p.module)?, p.port.as_str())),
-            Endpoint::Inlet(_) => None,
-        })
-        .collect();
-    // Kahn's algorithm, lowest index first, for a stable order
-    let mut indeg = vec![0usize; mods.len()];
-    for (a, _, b, _) in &edges {
-        if a != b {
-            indeg[*b] += 1;
-        }
-    }
-    let mut ready: BTreeSet<usize> = (0..mods.len()).filter(|&i| indeg[i] == 0).collect();
-    let mut order = Vec::new();
-    while let Some(i) = ready.pop_first() {
-        order.push(i);
-        for (a, _, b, _) in &edges {
-            if *a == i && *b != i {
-                indeg[*b] -= 1;
-                if indeg[*b] == 0 {
-                    ready.insert(*b);
-                }
-            }
-        }
-    }
+    let edges = edges_of(doc, grid, &idx);
+    let x: Vec<f32> = mods.iter().map(|m| m.pos.0).collect();
+    let pairs: Vec<(usize, usize)> = edges.iter().map(|(a, _, b, _)| (*a, *b)).collect();
+    let (order, fed) = sat_modules::order_of(&x, &pairs, back.is_some());
+    let mut order = order;
     order.truncate(max_mods);
     let mut regs: HashMap<(usize, &str), u8> = HashMap::new();
     for (a, pa, b, _) in &edges {
@@ -684,6 +664,21 @@ fn graph<'d>(
             regs.insert((a, port.port.as_str()), n);
         }
     }
+    // a feedback cable's input reads a register of its own
+    let mut late: HashMap<usize, u8> = HashMap::new();
+    if let Some(back) = back {
+        let mut next = regs.len();
+        for &e in &fed {
+            let (a, pa, b, _) = edges[e];
+            let Some(&from) = regs.get(&(a, pa)) else { continue };
+            if !order.contains(&b) || next >= max_regs || back.len() >= sat_engine::MAX_FEEDBACK {
+                continue;
+            }
+            back.push((from, next as u8));
+            late.insert(e, next as u8);
+            next += 1;
+        }
+    }
     order
         .iter()
         .map(|&i| {
@@ -693,16 +688,34 @@ fn graph<'d>(
                 .iter()
                 .filter(|p| p.input)
                 .map(|p| {
-                    edges
-                        .iter()
-                        .find(|(a, _, b, pb)| *b == i && *pb == p.key && order.contains(a))
-                        .and_then(|(a, pa, _, _)| regs.get(&(*a, *pa)).copied())
-                        .unwrap_or(NONE)
+                    let e = edges.iter().position(|(a, _, b, pb)| *b == i && *pb == p.key && order.contains(a));
+                    match e {
+                        Some(e) if fed.contains(&e) => late.get(&e).copied().unwrap_or(NONE),
+                        Some(e) => regs.get(&(edges[e].0, edges[e].1)).copied().unwrap_or(NONE),
+                        None => NONE,
+                    }
                 })
                 .collect();
             let outs =
                 ports.iter().filter(|p| !p.input).map(|p| regs.get(&(i, p.key)).copied().unwrap_or(NONE)).collect();
             (m, ins, outs)
+        })
+        .collect()
+}
+
+/// A zone's cables between the modules `idx` finds: (from module, from
+/// port, to module, to port).
+fn edges_of<'d>(
+    doc: &'d Document,
+    grid: ZoneId,
+    idx: &impl Fn(ModuleId) -> Option<usize>,
+) -> Vec<(usize, &'d str, usize, &'d str)> {
+    doc.cables_on(grid)
+        .filter_map(|k| match &k.to {
+            // notes reach the instrument as events, not on a cable
+            Endpoint::Port(p) if p.port == "notes" => None,
+            Endpoint::Port(p) => Some((idx(k.from.module)?, k.from.port.as_str(), idx(p.module)?, p.port.as_str())),
+            Endpoint::Inlet(_) => None,
         })
         .collect()
 }
@@ -798,7 +811,10 @@ fn build_patch_ending(doc: &Document, grid: ZoneId, link: &Link, end: Option<&st
     }
     let mut out = Vec::new();
     let mut slots = Vec::new();
-    for (m, i, o) in graph(doc, grid, |k| vkind(k).is_some(), MAX_MODS, MAX_REGS, &link.exports, &link.lanes) {
+    let mut feedback = Vec::new();
+    let nodes =
+        graph(doc, grid, |k| vkind(k).is_some(), MAX_MODS, MAX_REGS, &link.exports, &link.lanes, Some(&mut feedback));
+    for (m, i, o) in nodes {
         let lane = link.lanes.iter().position(|l| *l == m.id);
         let mut vm = VModule::new(if lane.is_some() { VKind::CvIn } else { vkind(&m.kind)? });
         for (j, r) in i.iter().take(4).enumerate() {
@@ -867,7 +883,7 @@ fn build_patch_ending(doc: &Document, grid: ZoneId, link: &Link, end: Option<&st
     } else {
         (Vec::new(), None)
     };
-    Some((Patch { mods: out, routes, routed: 0, tap, exports, taps }, slots))
+    Some((Patch { mods: out, routes, routed: 0, tap, exports, taps, feedback }, slots))
 }
 
 fn fx_kind(kind: &str) -> Option<FxKind> {
@@ -924,7 +940,7 @@ fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild>
     }
     let mut out = Vec::new();
     let mut slots = Vec::new();
-    for (m, i, o) in graph(doc, grid, |k| fx_kind(k).is_some(), MAX_FX, MAX_FX_REGS, &[], &[]) {
+    for (m, i, o) in graph(doc, grid, |k| fx_kind(k).is_some(), MAX_FX, MAX_FX_REGS, &[], &[], None) {
         let mut fm = FxModule::new(fx_kind(&m.kind)?, m.id.0.as_u128() as u64);
         for (j, r) in i.iter().take(2).enumerate() {
             fm.ins[j] = *r;
