@@ -35,6 +35,7 @@ pub mod palette;
 pub mod panel;
 pub mod patch;
 pub mod piano_roll;
+pub mod picker;
 pub mod quantize;
 pub mod randomize;
 pub mod record;

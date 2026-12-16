@@ -798,6 +798,22 @@ pub fn clip_notes(doc: &Document, clip: ClipId, pick: Option<ModuleId>) -> (Opti
     (module, notes)
 }
 
+/// The samplers and 808s that play the notes `source` sends on `track`:
+/// name, the pitches each plays, and a colour index. Empty when the track
+/// has none, or one playing every note (nothing to tell apart).
+pub fn players(doc: &Document, track: sat_doc::TrackId, source: ModuleId) -> Vec<(String, u128, u8)> {
+    let Some(ig) = doc.tracks.get(&track).and_then(|t| t.instrument_zone) else { return Vec::new() };
+    let mut natives: Vec<&sat_doc::Module> =
+        doc.modules_on(ig).filter(|m| sat_modules::instrument::ranged(&m.kind)).collect();
+    natives.sort_by(|a, b| a.pos.0.total_cmp(&b.pos.0).then(a.pos.1.total_cmp(&b.pos.1)).then(a.id.cmp(&b.id)));
+    let v: Vec<(String, u128, u8)> = natives
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.name.clone(), sat_modules::instrument::plays_from(doc, m, source), i as u8))
+        .collect();
+    if v.len() == 1 && v[0].1 == u128::MAX { Vec::new() } else { v }
+}
+
 /// Lays out the clip panel at `r` for the selected clip.
 pub fn geometry(
     doc: &Document,
@@ -1329,7 +1345,17 @@ pub fn draw(
     }
 
     // roll
-    let (_, notes) = clip_notes(doc, clip.id, pick);
+    let (source, notes) = clip_notes(doc, clip.id, pick);
+    let players = source.map_or_else(Vec::new, |m| players(doc, clip.track, m));
+    // the highest key in view, where a range running off the top is named
+    let top = geom
+        .layout
+        .rows
+        .iter()
+        .copied()
+        .filter(|p| geom.layout.y_of(*p) >= geom.layout.grid.y0 - 1.0)
+        .max()
+        .unwrap_or(127);
     let area = geom.area;
     let rl = &geom.layout;
     let key = rl.key;
@@ -1371,6 +1397,24 @@ pub fn draw(
                 // a mark on the key's notes
                 let col = if root { c.accent_primary } else { c.accent_primary.alpha(0.45) };
                 p.rect(Rect::new(k.x1 - 4.0, y + 1.0, k.x1 - 1.0, y + rh - 1.0), col);
+            }
+            // which sampler plays this key: a stripe each, its name where its
+            // range starts; keys no one plays are dimmed
+            if !players.is_empty() {
+                let bit = 1u128 << pitch.min(127);
+                let on: Vec<&(String, u128, u8)> = players.iter().filter(|pl| pl.1 & bit != 0).collect();
+                if on.is_empty() {
+                    p.rect(row, Rgba::new(0, 0, 0, 110));
+                }
+                for (n, pl) in on.iter().enumerate() {
+                    let x = k.x0 + n as f64 * 4.0;
+                    p.rect(Rect::new(x, y, x + 3.0, y + rh), th.track(pl.2));
+                    let above = pitch < 127 && pl.1 & (bit << 1) != 0 && pitch != top;
+                    if !above && rh >= 7.0 {
+                        let t = TextStyle::mono(9.5, th.track(pl.2));
+                        p.text(row.x0 + 6.0 + n as f64 * 80.0, y + rh / 2.0, &pl.0, &t, Align::Left);
+                    }
+                }
             }
             if (pc == 0 || root || label_all) && rh >= 7.0 {
                 let col = if is_black(pitch) { Rgba::hex(0x8a8a8a) } else { Rgba::hex(0x444444) };

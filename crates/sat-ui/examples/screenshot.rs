@@ -5,7 +5,8 @@
 //! A clip name selects that clip and shows it in the bottom panel. A fourth
 //! argument `grid` shows the selected clip's source grid instead of the arrangement.
 //! `SAT_PALETTE=<query>` draws the command palette open with that query.
-//! `SAT_GRID_MENU=1` draws a grid view with its add-module menu open.
+//! `SAT_GRID_MENU=1` draws a grid view with its module picker open (`SAT_PICKER_CAT=<n>` picks a category,
+//! `SAT_PICKER_QUERY=<text>` searches).
 //! `SAT_GRID_CLIPS=<n>` adds n clips to the selected clip's track (to fill the clip dock);
 //! `SAT_GRID_SCROLL=<px>` scrolls the clip dock. `SAT_FOLD=<mask>` folds patch regions
 //! (1 source, 2 instrument, 4 fx). `SAT_ZOOM=<zoom>` zooms the patch canvas (scrolled to its start).
@@ -660,13 +661,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .collect();
         h.apply("move", moves).unwrap();
-        let ranges = [(60.0, 71.0), (0.0, 59.0), (72.0, 127.0)];
+        let ranges = [(40.0, 47.0), (0.0, 39.0), (48.0, 127.0)];
         let mut ops = Vec::new();
         for (i, (lo, hi)) in ranges.iter().enumerate() {
             ops.push(set(split, &format!("lo{}", i + 1), *lo));
             ops.push(set(split, &format!("hi{}", i + 1), *hi));
         }
         h.apply("ranges", ops).unwrap();
+        // the split takes over the sampler's own cable
+        let old: Vec<Op> = h
+            .doc()
+            .cables
+            .values()
+            .filter(|k| matches!(&k.to, sat_doc::Endpoint::Port(p) if p.module == first.id))
+            .map(|k| Op::Disconnect { id: k.id })
+            .collect();
+        h.apply("unplug", old).unwrap();
         if let Some(ops) = sat_modules::patch(h.doc(), &PortRef::new(src, "notes"), &PortRef::new(split, "notes"), None)
         {
             h.apply("cable", ops).unwrap();
@@ -840,6 +850,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Vec::new()
             },
             naming: (preset_word.as_deref() == Some("name")).then(|| "wobble bass".to_string()),
+            picker_cat: std::env::var("SAT_PICKER_CAT").ok().and_then(|c| c.parse().ok()).unwrap_or(0),
+            picker_query: std::env::var("SAT_PICKER_QUERY").unwrap_or_default(),
             ..Default::default()
         },
         learn: false,

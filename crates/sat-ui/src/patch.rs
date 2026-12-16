@@ -70,6 +70,10 @@ pub struct PatchView {
     pub picked: Vec<ModuleId>,
     /// The name being typed for a new preset.
     pub naming: Option<String>,
+    /// The module picker's category (see [`crate::picker::CATEGORIES`]).
+    pub picker_cat: usize,
+    /// What is typed in the module picker's search.
+    pub picker_query: String,
 }
 
 /// The canvas zoom range.
@@ -332,6 +336,10 @@ pub enum PatchHit {
     AddModule,
     /// An item of the add-module menu, by kind.
     MenuItem(&'static str),
+    /// A category of the module picker.
+    PickerCat(usize),
+    /// Elsewhere on the module picker.
+    Picker,
     /// A module's header.
     Header(ModuleId),
     /// An effect's bypass switch.
@@ -412,6 +420,8 @@ pub struct PatchLayout {
     pub add_module: Rect,
     /// Add-module menu items, when open.
     pub menu: Vec<(&'static str, Rect)>,
+    /// The module picker, when open.
+    pub picker: Option<crate::picker::PickerLayout>,
     /// The preset name box, while one is typed.
     pub naming: Option<Rect>,
     /// Module canvas, on screen.
@@ -1013,24 +1023,11 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
     // the zones are no longer tabs: every module is on one canvas
     let kinds: Vec<(ZoneKind, Rect)> = Vec::new();
     let add_module = Rect::new(r.x1 - 96.0, cy - 11.0, r.x1 - 12.0, cy + 11.0);
-    let menu = if view.menu {
-        // one column, or as many as it takes to fit above the bottom edge,
-        // filled top to bottom, left to right, ending under the button
-        let per = (((r.y1 - add_module.y1 - 12.0) / 28.0).floor() as usize).max(1);
-        // every kind the track's zones take: sources, then patch modules, then effects
-        let items: Vec<&(&str, &str)> =
-            grid_kinds(doc, track).into_iter().flat_map(|(z, _)| sat_modules::catalogue(z).iter()).collect();
-        let cols = items.len().div_ceil(per);
-        let row_at = |i: usize| {
-            let (col, row) = (i / per, i % per);
-            let y = add_module.y1 + 6.0 + row as f64 * 28.0;
-            let x1 = add_module.x1 - (cols - 1 - col) as f64 * 164.0;
-            Rect::new(x1 - 160.0, y, x1, y + 28.0)
-        };
-        items.into_iter().enumerate().map(|(i, (k, _))| (*k, row_at(i))).collect()
-    } else {
-        Vec::new()
-    };
+    let picker = view.menu.then(|| {
+        let zones: Vec<ZoneKind> = grid_kinds(doc, track).into_iter().map(|(z, _)| z).collect();
+        crate::picker::PickerLayout::new(add_module, r, &zones, view.picker_cat, &view.picker_query)
+    });
+    let menu = picker.as_ref().map_or_else(Vec::new, |p| p.tiles.clone());
     let left = r.x0;
     let strip = Rect::new(left, bar.y1, r.x1, bar.y1);
     let canvas = Rect::new(left, bar.y1, r.x1.max(left), r.y1.max(bar.y1));
@@ -1120,6 +1117,7 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
         regions,
         add_module,
         menu,
+        picker,
         naming: view.naming.as_ref().map(|_| {
             let cx = (r.x0 + r.x1) / 2.0;
             Rect::new(cx - 160.0, r.y1 - 56.0, cx + 160.0, r.y1 - 20.0)
@@ -1136,8 +1134,16 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
 impl PatchLayout {
     /// What is under `pt`.
     pub fn hit(&self, pt: Point) -> PatchHit {
-        if let Some((k, _)) = self.menu.iter().find(|(_, r)| r.contains(pt)) {
-            return PatchHit::MenuItem(k);
+        if let Some(pk) = &self.picker {
+            if let Some(k) = pk.tile_at(pt) {
+                return PatchHit::MenuItem(k);
+            }
+            if let Some(i) = pk.cat_at(pt) {
+                return PatchHit::PickerCat(i);
+            }
+            if pk.panel.contains(pt) {
+                return PatchHit::Picker;
+            }
         }
         if self.minimap.as_ref().is_some_and(|m| m.rect.inflate(4.0, 4.0).contains(pt)) {
             return PatchHit::Minimap;
@@ -1800,25 +1806,8 @@ pub fn draw(
         lx = x1 - 32.0;
     }
     chip(p, th, l.add_module, "module", Some(Icon::Plus));
-    if !l.menu.is_empty() {
-        let all = l.menu.iter().fold(l.menu[0].1, |a, (_, r)| a.union(*r)).inflate(4.0, 4.0);
-        p.rrect(all, 6.0, c.bg_surface);
-        p.rrect_stroke(all.inset(-0.5), 6.0, 1.0, c.border_strong);
-        for (k, r) in &l.menu {
-            let cy = r.center().y;
-            p.rrect(
-                Rect::new(r.x0 + 8.0, cy - 4.0, r.x0 + 16.0, cy + 4.0),
-                2.0,
-                crate::macros::kind_color(module_zone(k)),
-            );
-            p.text(
-                r.x0 + 22.0,
-                r.center().y,
-                sat_modules::label_of(k),
-                &TextStyle::mono(12.0, c.text_strong),
-                Align::Left,
-            );
-        }
+    if let Some(pk) = &l.picker {
+        crate::picker::draw(p, th, pk, view.picker_cat, &view.picker_query);
     }
     if let (Some(r), Some(name)) = (l.naming, view.naming.as_ref()) {
         p.rrect(r, 6.0, c.bg_surface);

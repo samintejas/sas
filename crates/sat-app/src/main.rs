@@ -3816,6 +3816,34 @@ impl App {
         true
     }
 
+    /// Opens (or closes) the module picker, its search cleared.
+    fn open_picker(&mut self, open: bool) {
+        self.grid.menu = open;
+        self.grid.picker_query.clear();
+    }
+
+    /// Adds a module of `kind` to the patch shown, in its own zone of the
+    /// track (effects into the chain, before out), and selects it.
+    fn add_patch_module(&mut self, kind: &'static str) {
+        let Some(track) = self.grid_layout.as_ref().map(|l| l.track) else { return };
+        self.grid.picked.clear();
+        let doc = self.history.doc();
+        let zk = patch::module_zone(kind);
+        let Some((_, zone)) = patch::grid_kinds(doc, track).into_iter().find(|(k, _)| *k == zk) else {
+            return;
+        };
+        let (id, ops) = if zk == ZoneKind::Fx {
+            sat_modules::fx::insert(doc, zone, kind)
+        } else {
+            let pos = patch::free_pos(doc, zone);
+            let (id, op) = sat_modules::add_module(doc, zone, kind, pos);
+            (id, vec![op])
+        };
+        self.edit("add module", ops);
+        self.grid.selected = Some(id);
+        self.grid.menu = false;
+    }
+
     /// Starts naming a preset of `ids`.
     fn name_preset(&mut self, ids: Vec<ModuleId>) {
         if ids.is_empty() {
@@ -5783,8 +5811,12 @@ impl App {
         {
             self.view = MainView::Grid(z);
         }
-        if !matches!(hit, PatchHit::MenuItem(_) | PatchHit::AddModule) {
+        if !matches!(hit, PatchHit::MenuItem(_) | PatchHit::AddModule | PatchHit::PickerCat(_) | PatchHit::Picker) {
             self.grid.menu = false;
+        }
+        // a double-click on empty canvas opens the module picker
+        if double && hit == PatchHit::Canvas {
+            return self.open_picker(true);
         }
         // a click on a knob puts it in the inspector's modulation section;
         // a click elsewhere on the patch (but its mod controls) lets go
@@ -5813,27 +5845,13 @@ impl App {
                     self.grid.scroll.x = (s.x - before).max(0.0);
                 }
             }
-            PatchHit::AddModule => self.grid.menu = !self.grid.menu,
-            PatchHit::MenuItem(kind) => {
-                self.grid.picked.clear();
-                let doc = self.history.doc();
-                // the module goes in its own zone of the track
-                let zk = patch::module_zone(kind);
-                let Some((_, zone)) = patch::grid_kinds(doc, l.track).into_iter().find(|(k, _)| *k == zk) else {
-                    return;
-                };
-                let (id, ops) = if zk == ZoneKind::Fx {
-                    // effects go into the chain, just before out
-                    sat_modules::fx::insert(doc, zone, kind)
-                } else {
-                    let pos = patch::free_pos(doc, zone);
-                    let (id, op) = sat_modules::add_module(doc, zone, kind, pos);
-                    (id, vec![op])
-                };
-                self.edit("add module", ops);
-                self.grid.selected = Some(id);
-                self.grid.menu = false;
+            PatchHit::AddModule => self.open_picker(!self.grid.menu),
+            PatchHit::MenuItem(kind) => self.add_patch_module(kind),
+            PatchHit::PickerCat(i) => {
+                self.grid.picker_cat = i;
+                self.grid.picker_query.clear();
             }
+            PatchHit::Picker => {}
             PatchHit::Header(id) if self.mods.shift_key() => {
                 // shift-click picks modules together
                 if let Some(i) = self.grid.picked.iter().position(|m| *m == id) {
@@ -6392,6 +6410,26 @@ impl App {
     fn grid_key(&mut self, key: &Key) -> bool {
         if !matches!(self.view, MainView::Grid(_)) {
             return false;
+        }
+        // the module picker takes typing: a search across its categories
+        if self.grid.menu && !(self.mods.control_key() || self.mods.super_key()) {
+            match key {
+                Key::Named(NamedKey::Escape) => {
+                    self.grid.menu = false;
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    self.grid.picker_query.pop();
+                }
+                Key::Named(NamedKey::Enter) => {
+                    if let Some(k) = self.grid_layout.as_ref().and_then(|l| l.menu.first().map(|(k, _)| *k)) {
+                        self.add_patch_module(k);
+                    }
+                }
+                Key::Named(NamedKey::Space) => self.grid.picker_query.push(' '),
+                Key::Character(c) if self.grid.picker_query.chars().count() < 24 => self.grid.picker_query.push_str(c),
+                _ => return false,
+            }
+            return true;
         }
         match key {
             Key::Named(NamedKey::Delete | NamedKey::Backspace) => {
@@ -7001,7 +7039,7 @@ impl App {
         {
             return self.toggle_midi_map();
         }
-        if self.grid_key(key) {
+        if self.preset_key(key) || self.grid_key(key) {
             return self.update_title();
         }
         let ctrl = self.mods.control_key() || self.mods.super_key();
@@ -7053,8 +7091,7 @@ impl App {
             self.delete_track(t);
             return self.update_title();
         }
-        if self.preset_key(key)
-            || self.rename_key(key)
+        if self.rename_key(key)
             || self.section_key(key)
             || self.time_key(key)
             || self.zoom_key(key)
