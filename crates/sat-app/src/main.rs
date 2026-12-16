@@ -440,6 +440,8 @@ enum PatchDrag {
     Wire { from: PortRef, kind: PortKind, start: Point, detach: Option<CableId> },
     /// Panning the canvas.
     Pan { from: Point, start: Vec2 },
+    /// Moving the view by the minimap.
+    Minimap,
     /// Moving a drum rack pad to another note: up is higher.
     PadNote { module: ModuleId, note: u8, from: Point, start: u8 },
     /// Setting a modulation route's depth by its band: right is more, a
@@ -866,6 +868,11 @@ struct App {
     palette_layout: Option<PaletteLayout>,
     grid: PatchView,
     grid_layout: Option<PatchLayout>,
+    /// Space held over the patch: a drag pans (true once one has), a
+    /// release without one plays as usual.
+    space_pan: Option<bool>,
+    /// The view F returns to after fitting the patch.
+    grid_back: Option<(f64, Vec2)>,
     /// The clip dock should scroll the selected clip into view.
     grid_reveal: bool,
     /// What the session is playing and queued.
@@ -4730,6 +4737,8 @@ impl App {
             _ if handle.is_some() => CursorIcon::ColResize,
             Some(ClipDrag::Trim { .. }) => CursorIcon::EwResize,
             Some(ClipDrag::Move { .. }) => CursorIcon::Grabbing,
+            None if matches!(self.grid_drag, Some(PatchDrag::Pan { .. })) => CursorIcon::Grabbing,
+            None if self.space_pan.is_some() => CursorIcon::Grab,
             None if self.loop_drag.is_some_and(|d| matches!(d.part, LoopPart::Start | LoopPart::End)) => {
                 CursorIcon::EwResize
             }
@@ -5580,19 +5589,97 @@ impl App {
         let s = self.grid.scroll + (before - after);
         self.grid.scroll = Vec2::new(s.x.max(0.0), s.y.max(0.0));
         self.grid.zoom = z;
+        self.grid_back = None;
     }
 
     /// Fits the whole patch on the canvas (f).
+    /// Again: back to the view before.
     fn fit_grid(&mut self) {
         let Some(l) = self.grid_layout.as_ref() else { return };
+        if let Some((z, s)) = self.grid_back.take() {
+            self.grid.zoom = z;
+            self.grid.scroll = s;
+            return;
+        }
         let (z, s) = patch::fit(self.history.doc(), l.track, self.grid.folded, l.canvas.size());
+        self.grid_back = Some((self.grid.zoom(), self.grid.scroll));
         self.grid.zoom = z;
         self.grid.scroll = s;
     }
 
+    /// Zooms to 100% with canvas point `at` (on screen) staying put.
+    fn zoom_in_at(&mut self, at: Point) {
+        let z = self.grid.zoom();
+        if z >= 1.0 {
+            return;
+        }
+        let saved = self.cursor;
+        self.cursor = at;
+        self.zoom_grid(1.0 / z);
+        self.cursor = saved;
+    }
+
+    /// Space over the patch canvas: held, a drag pans; released without
+    /// one, it plays or stops as usual. True when it took the key.
+    fn space_key(&mut self, ev: &winit::event::KeyEvent) -> bool {
+        if ev.logical_key != Key::Named(NamedKey::Space) {
+            return false;
+        }
+        match ev.state {
+            ElementState::Pressed if self.space_pan.is_some() => true,
+            ElementState::Pressed => {
+                let over = self.grid_layout.as_ref().is_some_and(|l| l.canvas.contains(self.cursor));
+                let free = matches!(self.view, MainView::Grid(_))
+                    && over
+                    && self.palette.is_none()
+                    && self.context.is_none()
+                    && !self.mods.control_key()
+                    && !self.mods.super_key();
+                if free {
+                    self.space_pan = Some(false);
+                }
+                free
+            }
+            ElementState::Released => match self.space_pan.take() {
+                Some(false) => {
+                    self.key(&ev.logical_key);
+                    true
+                }
+                Some(true) => {
+                    if matches!(self.grid_drag, Some(PatchDrag::Pan { .. })) {
+                        self.grid_drag = None;
+                    }
+                    true
+                }
+                None => false,
+            },
+        }
+    }
+
     fn press_grid(&mut self, pt: Point, double: bool) {
         let Some(l) = self.grid_layout.clone() else { return };
+        if self.space_pan.is_some() && l.canvas.contains(pt) {
+            // space + drag pans, wherever it starts
+            self.space_pan = Some(true);
+            self.grid_drag = Some(PatchDrag::Pan { from: l.to_world(pt), start: self.grid.scroll });
+            return;
+        }
         let hit = l.hit(pt);
+        if hit == PatchHit::Minimap {
+            if let Some(m) = &l.minimap {
+                self.grid.scroll = m.scroll_at(pt);
+                self.grid_back = None;
+            }
+            self.grid_drag = Some(PatchDrag::Minimap);
+            return;
+        }
+        // zoomed out, a double-click zooms back in where it lands
+        if double
+            && l.zoom < patch::COMPACT_BELOW
+            && matches!(hit, PatchHit::Canvas | PatchHit::Module(_) | PatchHit::Header(_))
+        {
+            return self.zoom_in_at(pt);
+        }
         // a click in another zone's region puts that zone in focus, where it is
         if l.canvas.contains(pt)
             && !matches!(hit, PatchHit::Fold(_))
@@ -5897,6 +5984,7 @@ impl App {
             }
             PatchHit::Row(clip) => self.select_clip(clip),
             PatchHit::AddClip => self.add_clip(l.track),
+            PatchHit::Minimap => {}
             PatchHit::Canvas => {
                 self.grid.selected = None;
                 self.grid_drag = Some(PatchDrag::Pan { from: pt, start: self.grid.scroll });
@@ -6080,6 +6168,11 @@ impl App {
                 }
             }
             PatchDrag::Wire { start, kind, .. } => self.grid.wire = Some((start, pt, kind)),
+            PatchDrag::Minimap => {
+                if let Some(m) = self.grid_layout.as_ref().and_then(|l| l.minimap.as_ref()) {
+                    self.grid.scroll = m.scroll_at(self.cursor);
+                }
+            }
             PatchDrag::Pan { from, start } => {
                 let s = start - (pt - from);
                 self.grid.scroll = Vec2::new(s.x.max(0.0), s.y.max(0.0));
@@ -6181,7 +6274,7 @@ impl App {
                     self.edit(if target.is_some() { "wire" } else { "unplug" }, ops);
                 }
             }
-            PatchDrag::Pan { .. } => {}
+            PatchDrag::Pan { .. } | PatchDrag::Minimap => {}
         }
     }
 
@@ -7180,6 +7273,17 @@ impl ApplicationHandler for App {
                 self.right_press();
                 self.update_title();
             }
+            WindowEvent::MouseInput { state, button: MouseButton::Middle, .. } => {
+                // the middle button pans the patch
+                if let (MainView::Grid(_), Some(l)) = (self.view, self.grid_layout.as_ref()) {
+                    if state == ElementState::Pressed && l.canvas.contains(self.cursor) {
+                        self.grid_drag =
+                            Some(PatchDrag::Pan { from: l.to_world(self.cursor), start: self.grid.scroll });
+                    } else if state == ElementState::Released && matches!(self.grid_drag, Some(PatchDrag::Pan { .. })) {
+                        self.grid_drag = None;
+                    }
+                }
+            }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => match state {
                 ElementState::Pressed => self.press(),
                 ElementState::Released => {
@@ -7217,6 +7321,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } if self.chord_key(&event) => {}
+            WindowEvent::KeyboardInput { event, .. } if self.space_key(&event) => {}
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed && !event.repeat => {
                 self.key(&event.logical_key);
             }
@@ -7454,6 +7559,8 @@ fn main() {
         cc_gesture: None,
         macro_layout: None,
         grid_drag: None,
+        space_pan: None,
+        grid_back: None,
         audio_drag: None,
         audio_layout: None,
         auto_layout: None,

@@ -579,6 +579,28 @@ mod patch {
     }
 
     #[test]
+    fn the_minimap_shows_the_whole_patch_and_moves_the_view() {
+        let d = fixture();
+        let track = d.doc.clips[&d.selected].track;
+        let grid = d.doc.tracks[&track].instrument_zone.unwrap();
+        let l = layout(&d.doc, grid, area(), &PatchView::default()).unwrap();
+        let m = l.minimap.clone().expect("three regions don't fit at 100%");
+        assert!(l.canvas.contains_rect(m.rect));
+        assert_eq!(l.hit(m.rect.center()), PatchHit::Minimap);
+        assert!(
+            m.cards.len() == l.cards.len() && m.cards.iter().all(|(_, r)| m.rect.inflate(1.0, 1.0).contains_rect(*r))
+        );
+        // a click at its right edge scrolls the view right; its left edge, back to the start
+        let right = m.scroll_at(Point::new(m.rect.x1 - 1.0, m.rect.center().y));
+        assert!(right.x > 0.0);
+        assert_eq!(m.scroll_at(Point::new(m.rect.x0, m.rect.y0)), Vec2::ZERO);
+        // when everything fits there's none
+        let (zoom, scroll) = sat_ui::patch::fit(&d.doc, track, 0, l.canvas.size());
+        let fitted = layout(&d.doc, grid, area(), &PatchView { zoom, scroll, ..PatchView::default() }).unwrap();
+        assert!(fitted.minimap.is_none());
+    }
+
+    #[test]
     fn fit_shows_every_module() {
         let d = fixture();
         let track = d.doc.clips[&d.selected].track;

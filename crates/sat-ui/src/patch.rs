@@ -198,6 +198,35 @@ pub struct Region {
     pub folded: bool,
 }
 
+/// An overview of the whole patch in the canvas's corner.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Minimap {
+    /// Where it is on screen.
+    pub rect: Rect,
+    /// Screen px per canvas-space px.
+    pub scale: f64,
+    /// The regions, as (kind, rect on screen).
+    pub regions: Vec<(ZoneKind, Rect)>,
+    /// The cards, as (zone kind, rect on screen).
+    pub cards: Vec<(ZoneKind, Rect)>,
+    /// The part of the patch the canvas shows, on screen.
+    pub view: Rect,
+    /// The canvas's size in canvas space.
+    view_size: vello::kurbo::Size,
+    /// The patch's size in canvas space.
+    content: vello::kurbo::Size,
+}
+
+impl Minimap {
+    /// The scroll that centres the view on minimap point `pt`.
+    pub fn scroll_at(&self, pt: Point) -> Vec2 {
+        let c = (pt - self.rect.origin()) / self.scale;
+        let x = (c.x - self.view_size.width / 2.0).clamp(0.0, (self.content.width - self.view_size.width).max(0.0));
+        let y = (c.y - self.view_size.height / 2.0).clamp(0.0, (self.content.height - self.view_size.height).max(0.0));
+        Vec2::new(x, y)
+    }
+}
+
 /// Modulated knobs' live positions (0–1), one per sounding voice.
 pub type LiveMods = std::collections::HashMap<(ModuleId, String), Vec<f32>>;
 
@@ -305,6 +334,8 @@ pub struct Wire {
 /// What is under a point in the grid view.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PatchHit {
+    /// The minimap: click or drag to move the view there.
+    Minimap,
     /// Back to the view the grid was opened from.
     Back,
     /// The previous track's grid of the same kind.
@@ -422,6 +453,8 @@ pub struct PatchLayout {
     /// The canvas in canvas space: cards, cables and the dock are laid out
     /// here, then drawn scaled by `zoom` about the canvas's top left.
     pub world: Rect,
+    /// The overview in the canvas's corner, when the patch doesn't fit.
+    pub minimap: Option<Minimap>,
     /// Clip dock (empty except on source grids).
     pub dock: Rect,
     /// The part of the dock the clip rows scroll in.
@@ -988,6 +1021,36 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
     }
 }
 
+/// The minimap for a patch whose content doesn't fit the canvas.
+fn minimap(spans: &[Span], cards: &[Card], canvas: Rect, world: Rect, scroll: Vec2) -> Option<Minimap> {
+    // canvas space with the scroll taken out: the patch from its top left
+    let origin = world.origin() - scroll;
+    let w = spans.last().map_or(0.0, |s| s.x + s.w);
+    let h = cards.iter().map(|c| c.rect.y1 - origin.y).fold(0.0, f64::max) + MARGIN;
+    let view_size = world.size();
+    if (w <= view_size.width + 1.0 && h <= view_size.height + 1.0) || w <= 0.0 {
+        return None;
+    }
+    let (mw, mh) = (MINIMAP_W, MINIMAP_H);
+    let scale = (mw / w).min(mh / h);
+    let size = Vec2::new(w * scale, h * scale);
+    let rect = Rect::new(canvas.x1 - 14.0 - size.x, canvas.y1 - 14.0 - size.y, canvas.x1 - 14.0, canvas.y1 - 14.0);
+    let at = |x: f64, y: f64| Point::new(rect.x0 + (x - origin.x) * scale, rect.y0 + (y - origin.y) * scale);
+    let regions = spans
+        .iter()
+        .map(|s| (s.kind, Rect::new(rect.x0 + s.x * scale, rect.y0, rect.x0 + (s.x + s.w) * scale, rect.y1)))
+        .collect();
+    let cards =
+        cards.iter().map(|c| (c.kind, Rect::from_points(at(c.rect.x0, c.rect.y0), at(c.rect.x1, c.rect.y1)))).collect();
+    let view = Rect::from_points(at(world.x0, world.y0), at(world.x1, world.y1)).intersect(rect);
+    Some(Minimap { rect, scale, regions, cards, view, view_size, content: vello::kurbo::Size::new(w, h) })
+}
+
+/// The minimap's largest size.
+const MINIMAP_W: f64 = 240.0;
+/// The minimap's largest size.
+const MINIMAP_H: f64 = 120.0;
+
 /// The editor type of a grid kind, for its area header.
 pub fn editor_type(kind: ZoneKind) -> crate::area::EditorType {
     match kind {
@@ -1139,6 +1202,7 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
             }
         }
     }
+    let minimap = minimap(&spans, &cards, canvas, world, view.scroll);
     let rows: Vec<DockRow> = doc
         .clips_on(track)
         .filter(|_| docked)
@@ -1195,6 +1259,7 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
         canvas,
         zoom,
         world,
+        minimap,
         dock,
         dock_list,
         dock_scroll: dscroll,
@@ -1212,6 +1277,9 @@ impl PatchLayout {
     pub fn hit(&self, pt: Point) -> PatchHit {
         if let Some((k, _)) = self.menu.iter().find(|(_, r)| r.contains(pt)) {
             return PatchHit::MenuItem(k);
+        }
+        if self.minimap.as_ref().is_some_and(|m| m.rect.inflate(4.0, 4.0).contains(pt)) {
+            return PatchHit::Minimap;
         }
         if self.back.contains(pt) {
             return PatchHit::Back;
@@ -2000,6 +2068,9 @@ pub fn draw(
             }
         }
     });
+    if let Some(m) = &l.minimap {
+        draw_minimap(p, th, m, l.kind);
+    }
     // area header: editor type, then the breadcrumb
     crate::area::header(p, th, l.bar, editor_type(l.kind));
     let cy = l.bar.center().y;
@@ -2097,6 +2168,25 @@ fn zoomed(p: &mut Painter<'_>, l: &PatchLayout, f: impl FnOnce(&mut Painter<'_>)
     let t =
         vello::kurbo::Affine::translate(o) * vello::kurbo::Affine::scale(l.zoom) * vello::kurbo::Affine::translate(-o);
     p.clip(l.canvas, |p| p.scene.append(&scene, Some(t)));
+}
+
+fn draw_minimap(p: &mut Painter<'_>, th: &Theme, m: &Minimap, focus: ZoneKind) {
+    let c = &th.c;
+    let frame = m.rect.inflate(4.0, 4.0);
+    p.rrect(frame, 5.0, c.bg_surface.alpha(0.92));
+    p.rrect_stroke(frame.inset(-0.5), 5.0, 1.0, c.border_default);
+    p.clip(m.rect, |p| {
+        for (k, r) in &m.regions {
+            let col = crate::macros::kind_color(*k);
+            p.rect(*r, col.alpha(if *k == focus { 0.06 } else { 0.025 }));
+            p.vline(r.x1, r.y0, r.y1, c.border_subtle);
+        }
+        for (k, r) in &m.cards {
+            p.rect(*r, crate::macros::kind_color(*k).alpha(0.55));
+        }
+    });
+    p.rect(m.view, Rgba::new(255, 255, 255, 10));
+    p.rrect_stroke(m.view, 2.0, 1.0, c.text_secondary);
 }
 
 fn draw_dock(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &PatchLayout, selected_clip: Option<ClipId>) {
