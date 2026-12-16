@@ -1108,7 +1108,7 @@ fn an_lfo_on_euclid_pulses_plays_the_clip_live() {
 }
 
 #[test]
-fn cables_back_in_a_voice_patch_feed_back_a_block_late() {
+fn cables_back_in_a_voice_patch_feed_back_a_sample_late() {
     use sat_modules::instrument as ins;
     let mut s = song();
     let g = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();

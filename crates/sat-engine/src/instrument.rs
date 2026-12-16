@@ -222,16 +222,17 @@ struct PVoice {
     /// Each route group's value (at its first route) and its per-sample glide.
     mv: [f32; MAX_ROUTES],
     md: [f32; MAX_ROUTES],
-    /// Each feedback cable's last [`FEEDBACK_DELAY`] samples, a ring, and
-    /// where it is now.
-    fb: [[f32; FEEDBACK_DELAY]; MAX_FEEDBACK],
-    fb_at: usize,
+    /// What each feedback cable carried on the sample before.
+    fb: [f32; MAX_FEEDBACK],
 }
 
-/// Most feedback cables in a patch (see [`Patch::feedback`]).
-pub const MAX_FEEDBACK: usize = 4;
-/// How late a feedback cable delivers, in samples: one internal block.
-pub const FEEDBACK_DELAY: usize = POLY_BLOCK;
+/// Most feedback cables in a patch (see [`Patch::feedback`]): no cap of
+/// their own, since each reads a register of its own, so at most one per
+/// register.
+pub const MAX_FEEDBACK: usize = MAX_REGS;
+/// How late a feedback cable delivers, in samples: the modules in a loop run
+/// a sample at a time, so a cable back reads the sample before.
+pub const FEEDBACK_DELAY: usize = 1;
 
 impl Default for PVoice {
     fn default() -> Self {
@@ -249,8 +250,7 @@ impl Default for PVoice {
             tick: 0,
             mv: [0.0; MAX_ROUTES],
             md: [0.0; MAX_ROUTES],
-            fb: [[0.0; FEEDBACK_DELAY]; MAX_FEEDBACK],
-            fb_at: 0,
+            fb: [0.0; MAX_FEEDBACK],
         }
     }
 }
@@ -347,7 +347,9 @@ pub struct Patch {
     /// Feedback cables, each (register written, register read): a cable
     /// back to an earlier module (or the module itself) reads what was
     /// written [`FEEDBACK_DELAY`] samples before (at most [`MAX_FEEDBACK`];
-    /// the read register is written by no module).
+    /// the read register is written by no module). The modules from the
+    /// first that reads one to the last that writes one run a sample at a
+    /// time; the rest of the patch still runs a block at a time.
     pub feedback: Vec<(u8, u8)>,
 }
 
@@ -1085,7 +1087,7 @@ fn start_voice(patch: &Patch, voices: &mut Locked, clock: u64, e: &NoteEvent) {
     v.tick = 0;
     if fresh {
         v.regs = [0.0; MAX_REGS];
-        v.fb = [[0.0; FEEDBACK_DELAY]; MAX_FEEDBACK];
+        v.fb = [0.0; MAX_FEEDBACK];
         for (i, s) in v.st.iter_mut().enumerate() {
             *s = ModState {
                 noise: Noise::new((clock as u32).wrapping_mul(31).wrapping_add(i as u32)),
@@ -1460,6 +1462,9 @@ fn run_patch(patch: &Patch, voices: &mut Locked, sr: f32, ex: &mut [f32; MAX_EXP
         if routed {
             mod_before(patch, v, vi);
         }
+        for (f, &(_, to)) in patch.feedback.iter().enumerate() {
+            v.regs[to as usize] = v.fb[f];
+        }
         let mut alive = false;
         let mut pm: [f32; MAX_PARAMS];
         for (i, m) in patch.mods.iter().enumerate() {
@@ -1629,6 +1634,9 @@ fn run_patch(patch: &Patch, voices: &mut Locked, sr: f32, ex: &mut [f32; MAX_EXP
                 }
             }
         }
+        for (f, &(from, _)) in patch.feedback.iter().enumerate() {
+            v.fb[f] = v.regs[from as usize];
+        }
         if routed {
             mod_after(patch, v, vi);
         }
@@ -1665,6 +1673,10 @@ struct Plan {
     held: u64,
     /// Registers some module writes.
     written: u64,
+    /// The modules a feedback loop runs through (from the first that reads
+    /// a feedback cable to the last that writes one), run a sample at a
+    /// time; empty without feedback.
+    looped: (usize, usize),
 }
 
 impl Plan {
@@ -1685,7 +1697,16 @@ impl Plan {
         }
         // feedback registers are filled from the voice's rings
         let fed = patch.feedback.iter().fold(0u64, |b, (_, r)| b | 1 << r);
-        Plan { block, held: read & !written & !fed, written }
+        let feeds = patch.feedback.iter().fold(0u64, |b, (w, _)| b | 1 << w);
+        let reads = |m: &VModule| m.ins.iter().any(|&r| r != NONE && fed & (1 << r) != 0);
+        let looped = match patch.mods.iter().position(reads) {
+            Some(a) => {
+                let b = patch.mods.iter().rposition(|m| writes(m) & feeds != 0).unwrap_or(a);
+                (a, b.max(a) + 1)
+            }
+            None => (0, 0),
+        };
+        Plan { block, held: read & !written & !fed, written, looped }
     }
 }
 
@@ -1998,12 +2019,6 @@ fn run_voice(patch: &Patch, plan: &Plan, v: &mut PVoice, vi: usize, sc: &mut Scr
         sc.fade[k] = v.fade;
         sc.alive[k] = false;
     }
-    // feedback cables read what was written a block ago
-    for (i, &(_, to)) in patch.feedback.iter().enumerate() {
-        for k in 0..n {
-            sc.regs[to as usize][k] = v.fb[i][(v.fb_at + k) % FEEDBACK_DELAY];
-        }
-    }
     let routed = !patch.routes.is_empty();
     let mut s0 = 0;
     while s0 < n {
@@ -2030,7 +2045,32 @@ fn run_voice(patch: &Patch, plan: &Plan, v: &mut PVoice, vi: usize, sc: &mut Scr
             held &= held - 1;
             sc.regs[r][s0..s1].fill(v.regs[r]);
         }
-        for (i, m) in patch.mods.iter().enumerate() {
+        let (a, b) = plan.looped;
+        for (i, m) in patch.mods.iter().enumerate().take(a) {
+            run_module(patch, i, m, v, vi, sc, sr, s0, s1, &mut cst);
+        }
+        if a < b {
+            // a feedback loop: its modules run a sample at a time, each cable
+            // back reading what was written the sample before
+            for k in s0..s1 {
+                for (f, &(_, to)) in patch.feedback.iter().enumerate() {
+                    sc.regs[to as usize][k] = v.fb[f];
+                }
+                for (i, m) in patch.mods.iter().enumerate().take(b).skip(a) {
+                    run_module(patch, i, m, v, vi, sc, sr, k, k + 1, &mut cst);
+                }
+                for (f, &(from, _)) in patch.feedback.iter().enumerate() {
+                    v.fb[f] = sc.regs[from as usize][k];
+                }
+            }
+            // what the loop wrote changes sample by sample
+            for m in &patch.mods[a..b] {
+                for r in m.outs.iter().filter(|&&r| r != NONE) {
+                    cst &= !(1 << r);
+                }
+            }
+        }
+        for (i, m) in patch.mods.iter().enumerate().skip(b.max(a)) {
             run_module(patch, i, m, v, vi, sc, sr, s0, s1, &mut cst);
         }
         let mut written = plan.written;
@@ -2084,12 +2124,6 @@ fn run_voice(patch: &Patch, plan: &Plan, v: &mut PVoice, vi: usize, sc: &mut Scr
         }
         s0 = s1;
     }
-    for (i, &(from, _)) in patch.feedback.iter().enumerate() {
-        for k in 0..n {
-            v.fb[i][(v.fb_at + k) % FEEDBACK_DELAY] = sc.regs[from as usize][k];
-        }
-    }
-    v.fb_at = (v.fb_at + n) % FEEDBACK_DELAY;
 }
 
 fn reg_at(sc: &Scratch, i: u8, k: usize, default: f32) -> f32 {
@@ -2625,6 +2659,30 @@ mod tests {
         assert!(Plan::of(&simple_patch()).block);
         let mut i = Instrument::patch(chord(0, 4_000), p);
         assert!(render(&mut i, 8_000).iter().any(|x| *x != 0.0));
+    }
+
+    #[test]
+    fn a_feedback_loop_runs_a_sample_at_a_time_inside_the_block_runner() {
+        // the same fm loop as above, once read straight from the register the
+        // vca writes (the whole patch a sample at a time) and once as a
+        // feedback cable (only the loop a sample at a time)
+        let mut p = simple_patch();
+        p.mods[1].ins[1] = 5;
+        p.mods[1].params[3] = 0.5;
+        let mut q = p.clone();
+        q.mods[1].ins[1] = 40;
+        q.feedback = vec![(5, 40)];
+        let plan = Plan::of(&q);
+        assert!(plan.block);
+        assert_eq!(plan.looped, (1, q.mods.iter().rposition(|m| m.outs.contains(&5)).unwrap() + 1));
+        assert_eq!(Plan::of(&simple_patch()).looped, (0, 0));
+        let a = render(&mut Instrument::patch(chord(0, 4_000), p), 8_000);
+        let mut i = Instrument::patch(chord(0, 4_000), q);
+        assert!(i.bank().is_some(), "runs on the block runner");
+        let b = render(&mut i, 8_000);
+        assert!(a.iter().any(|x| *x != 0.0));
+        let worst = a.iter().zip(&b).fold(0.0f32, |w, (x, y)| w.max((x - y).abs()));
+        assert!(worst < 1e-4, "a sample late either way: {worst}");
     }
 
     #[test]

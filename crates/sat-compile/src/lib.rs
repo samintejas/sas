@@ -618,8 +618,8 @@ fn param_values(doc: &Document, m: &Module) -> [f32; MAX_PARAMS] {
 /// with a register for each connected output: (module, input registers,
 /// output registers) in port order. With `back`, a cycle is broken at
 /// cables back to earlier modules (or a module's own input): each becomes a
-/// feedback pair (register written, register read) pushed onto `back`, at
-/// most [`sat_engine::MAX_FEEDBACK`].
+/// feedback pair (register written, register read) pushed onto `back`, as
+/// many as there are registers for.
 #[allow(clippy::type_complexity)]
 #[allow(clippy::too_many_arguments)]
 fn graph<'d>(
@@ -671,7 +671,7 @@ fn graph<'d>(
         for &e in &fed {
             let (a, pa, b, _) = edges[e];
             let Some(&from) = regs.get(&(a, pa)) else { continue };
-            if !order.contains(&b) || next >= max_regs || back.len() >= sat_engine::MAX_FEEDBACK {
+            if !order.contains(&b) || next >= max_regs {
                 continue;
             }
             back.push((from, next as u8));

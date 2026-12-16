@@ -1408,7 +1408,7 @@ pub fn draw(
         y += step;
     }
     // cables back to an earlier module (or into their own module) feed back
-    // a block late: they loop round below, marked at their lowest point
+    // a sample late: they loop round below, marked at their lowest point
     let mut zones: Vec<ZoneId> = Vec::new();
     for w in &l.wires {
         let z = doc.cables[&w.cable].zone;
