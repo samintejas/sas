@@ -608,7 +608,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         demo.doc = h.doc().clone();
     }
-    let dock_scroll = std::env::var("SAT_GRID_SCROLL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
     let view = match args.next().as_deref() {
         Some("grid") => MainView::Grid(demo.doc.tracks[&demo.doc.clips[&demo.selected].track].source_zone.unwrap()),
         Some("fx") => MainView::Grid(demo.doc.tracks[&demo.doc.clips[&demo.selected].track].fx_zones[0]),
@@ -718,7 +717,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         view,
         grid: &sat_ui::patch::PatchView {
             menu: std::env::var_os("SAT_GRID_MENU").is_some(),
-            dock_scroll,
             knob: mod_knob,
             selected: mod_src,
             open_mods: mod_open,

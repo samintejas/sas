@@ -63,7 +63,7 @@ impl EditorType {
         match self {
             EditorType::Arrange => "arrange",
             EditorType::SourceGrid => "source zone",
-            EditorType::InstrumentGrid => "instrument",
+            EditorType::InstrumentGrid => "patch",
             EditorType::FxGrid => "fx zone",
             EditorType::Clip => "clip",
             EditorType::Mixer => "mixer",
@@ -106,7 +106,7 @@ impl EditorType {
     pub fn choices(slot: Slot) -> &'static [EditorType] {
         use EditorType::*;
         match slot {
-            Slot::Main => &[Arrange, SourceGrid, InstrumentGrid, FxGrid],
+            Slot::Main => &[Arrange, InstrumentGrid],
             Slot::Panel => &[Clip, Mixer],
             Slot::Left => &[Browser, Bank, Outliner, Inspector],
         }

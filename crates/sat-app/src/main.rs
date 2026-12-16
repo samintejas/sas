@@ -873,8 +873,6 @@ struct App {
     space_pan: Option<bool>,
     /// The view F returns to after fitting the patch.
     grid_back: Option<(f64, Vec2)>,
-    /// The clip dock should scroll the selected clip into view.
-    grid_reveal: bool,
     /// What the session is playing and queued.
     session: SessionView,
     /// The clip bank's scroll and selection.
@@ -1409,16 +1407,6 @@ impl App {
             self.view = MainView::Arrange;
         }
         self.grid_layout = drawn.grid;
-        // a newly selected clip scrolls into the clip dock's view
-        if std::mem::take(&mut self.grid_reveal)
-            && let (Some(l), Some(clip)) = (&self.grid_layout, self.arrange.selected_clip)
-        {
-            let s = l.reveal(clip);
-            if s != l.dock_scroll {
-                self.grid.dock_scroll = s;
-                g.window.request_redraw();
-            }
-        }
         if let Some(m) = &drawn.macros {
             self.macro_scroll = self.macro_scroll.min(m.max_scroll);
         }
@@ -2227,7 +2215,6 @@ impl App {
             self.roll.zoom = None;
             self.roll.x0 = Ticks::ZERO;
         }
-        self.grid_reveal = true;
         self.arrange.selected_clip = clip;
         self.bank.selected = clip;
         // placements of another clip stay selected only alongside one of this clip
@@ -4332,6 +4319,13 @@ impl App {
     }
 
     fn press_bank(&mut self, pt: Point, double: bool) {
+        // a wired inlet on a card beside the patch picks its cable up
+        let doc = self.history.doc();
+        if let Some(PatchHit::Inlet(c)) = self.grid_layout.as_ref().filter(|l| l.linked).map(|l| l.hit(pt))
+            && doc.inlet_cable(c).is_some()
+        {
+            return self.press_grid(pt, double);
+        }
         let Some(l) = self.bank_layout.clone() else { return };
         match l.hit(pt) {
             BankHit::Card(c) => {
@@ -5321,7 +5315,7 @@ impl App {
         }
         if !same_track {
             // a fresh canvas, but the track list stays where it was
-            self.grid = PatchView { tracks_scroll: self.grid.tracks_scroll, ..PatchView::default() };
+            self.grid = PatchView::default();
         }
         self.grid.scroll.x = patch::jump_x(&patch::spans(doc, track, self.grid.folded), g);
         self.grid.menu = false;
@@ -5717,22 +5711,20 @@ impl App {
                     self.grid.scroll.x = (s.x - before).max(0.0);
                 }
             }
-            PatchHit::Track(t) => {
-                // the same kind of grid if the track has one, else its fx
-                let has = patch::grid_kinds(self.history.doc(), t).iter().any(|(k, _)| *k == l.kind);
-                self.open_grid(Some(t), if has { l.kind } else { ZoneKind::Fx });
-            }
-            PatchHit::TrackMute(t) => self.toggle_flag(t, TrackFlag::Mute),
-            PatchHit::TrackSolo(t) => self.toggle_flag(t, TrackFlag::Solo),
             PatchHit::AddModule => self.grid.menu = !self.grid.menu,
             PatchHit::MenuItem(kind) => {
                 let doc = self.history.doc();
-                let (id, ops) = if l.kind == ZoneKind::Fx {
+                // the module goes in its own zone of the track
+                let zk = patch::module_zone(kind);
+                let Some((_, zone)) = patch::grid_kinds(doc, l.track).into_iter().find(|(k, _)| *k == zk) else {
+                    return;
+                };
+                let (id, ops) = if zk == ZoneKind::Fx {
                     // effects go into the chain, just before out
-                    sat_modules::fx::insert(doc, l.grid, kind)
+                    sat_modules::fx::insert(doc, zone, kind)
                 } else {
-                    let pos = patch::free_pos(doc, l.grid);
-                    let (id, op) = sat_modules::add_module(doc, l.grid, kind, pos);
+                    let pos = patch::free_pos(doc, zone);
+                    let (id, op) = sat_modules::add_module(doc, zone, kind, pos);
                     (id, vec![op])
                 };
                 self.edit("add module", ops);
@@ -5983,7 +5975,6 @@ impl App {
                 }
             }
             PatchHit::Row(clip) => self.select_clip(clip),
-            PatchHit::AddClip => self.add_clip(l.track),
             PatchHit::Minimap => {}
             PatchHit::Canvas => {
                 self.grid.selected = None;
@@ -6278,42 +6269,6 @@ impl App {
             }
             PatchDrag::Pan { .. } | PatchDrag::Minimap => {}
         }
-    }
-
-    /// Adds a one-bar clip to `track`'s dock, placed after its last placement, and selects it.
-    fn add_clip(&mut self, track: TrackId) {
-        let doc = self.history.doc();
-        let Some(tr) = doc.tracks.get(&track) else { return };
-        let n = doc.clips_on(track).count();
-        let end = doc
-            .placements
-            .values()
-            .filter(|p| doc.clips.get(&p.clip).is_some_and(|c| c.track == track))
-            .map(|p| p.start + p.length)
-            .max()
-            .unwrap_or(Ticks::ZERO);
-        let id = ClipId::new();
-        let bar = Ticks::quarters(4);
-        let ops = vec![
-            Op::AddClip {
-                id,
-                track,
-                name: format!("clip {}", n + 1),
-                color: tr.color,
-                length: bar,
-                looped: true,
-                seed: 1,
-            },
-            Op::AddPlacement {
-                id: sat_doc::PlacementId::new(),
-                clip: id,
-                start: end,
-                offset: Ticks::ZERO,
-                length: bar,
-            },
-        ];
-        self.edit("add clip", ops);
-        self.select_clip(id);
     }
 
     /// Source grid keys: delete removes the selected module, escape closes the menu or deselects.
@@ -7029,17 +6984,6 @@ impl App {
 
     fn scroll(&mut self, dx: f64, dy: f64) {
         if matches!(self.view, MainView::Grid(_)) && self.shell.is_some_and(|sl| sl.arrange.contains(self.cursor)) {
-            // the clip dock and the track list scroll on their own
-            if let Some(l) = &self.grid_layout {
-                if l.dock.contains(l.to_world(self.cursor)) {
-                    self.grid.dock_scroll = (l.dock_scroll - dy).clamp(0.0, l.dock_max);
-                    return;
-                }
-                if l.track_list.contains(self.cursor) {
-                    self.grid.tracks_scroll = (self.grid.tracks_scroll.min(l.tracks_max) - dy).clamp(0.0, l.tracks_max);
-                    return;
-                }
-            }
             if self.mods.control_key() || self.mods.super_key() {
                 // zoom about the pointer
                 return self.zoom_grid((dy / 400.0).exp());
@@ -7547,7 +7491,6 @@ fn main() {
         palette_layout: None,
         grid: PatchView::default(),
         grid_layout: None,
-        grid_reveal: false,
         session: SessionView::default(),
         bank: BankView::default(),
         bank_layout: None,

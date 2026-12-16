@@ -2,7 +2,7 @@
 //! (bottom panel, left and right sidebars; see [`crate::dock`]).
 
 use sat_doc::sat_time::{PPQ, Ticks};
-use sat_doc::{Document, ZoneId, ZoneKind};
+use sat_doc::{Document, ZoneId};
 use sat_theme::{Rgba, Theme};
 use vello::Scene;
 use vello::kurbo::{Point, Rect};
@@ -177,11 +177,11 @@ pub fn transport_buttons(topbar: Rect) -> [(TransportButton, Rect); 5] {
 
 /// Where the top bar's view buttons are: arrange, then the selected
 /// track's three grids.
-pub fn view_buttons(topbar: Rect) -> [(ViewButton, Rect); 4] {
+pub fn view_buttons(topbar: Rect) -> [(ViewButton, Rect); 2] {
     use ViewButton::*;
     let cy = topbar.center().y;
-    let mut x = dock_buttons(topbar)[0].1.x0 - 12.0 - 4.0 * 26.0 - 6.0;
-    [Arrange, SourceGrid, Instrument, Fx].map(|b| {
+    let mut x = dock_buttons(topbar)[0].1.x0 - 12.0 - 2.0 * 26.0 - 6.0;
+    [Arrange, Instrument].map(|b| {
         let r = ctrl(cy, x, x + 26.0);
         x += if b == Arrange { 32.0 } else { 26.0 };
         (b, r)
@@ -540,11 +540,7 @@ fn topbar(p: &mut Painter<'_>, th: &Theme, f: &Frame<'_>, r: Rect) {
     p.text(search.x1 - 7.0, cy, k, &TextStyle::mono(10.0, c.text_secondary), Align::Right);
     let active = match f.view {
         MainView::Arrange => ViewButton::Arrange,
-        MainView::Grid(g) => match f.doc.zones.get(&g).map(|g| g.kind) {
-            Some(ZoneKind::Instrument) => ViewButton::Instrument,
-            Some(ZoneKind::Fx) => ViewButton::Fx,
-            _ => ViewButton::SourceGrid,
-        },
+        MainView::Grid(_) => ViewButton::Instrument,
     };
     let views = view_buttons(r);
     sep(p, views[0].1.x0 - 6.0);
@@ -608,6 +604,14 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
     p.rect(Rect::new(0.0, 0.0, w, h), th.c.bg_overlay);
     topbar(&mut p, th, f, sl.topbar);
     let al = ArrangeLayout::new(f.doc, f.arrange, sl.arrange);
+    // the clip bank, when it shows beside a patch, holds the patch's clip inlets
+    let patch_track = match (f.view, sl.left) {
+        (MainView::Grid(g), Some(_)) if sl.main_shown() && f.dock.side_shows(Side::Left) == EditorType::Bank => {
+            f.doc.zones.get(&g).map(|z| z.track)
+        }
+        _ => None,
+    };
+    let bank_beside = patch_track.zip(sl.left).map(|(t, r)| crate::bank::BankLayout::beside(f.doc, f.bank, r, Some(t)));
     let mut gl = None;
     match f.view {
         _ if !sl.main_shown() => {}
@@ -622,8 +626,8 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
                     f.arrange.selected_clip,
                     f.sounds,
                     f.plugins,
-                    f.levels,
                     f.live_mods,
+                    bank_beside.as_ref(),
                     sl.arrange,
                 )
             });
@@ -713,9 +717,15 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
                 let (folded, sel, scroll) = (&f.arrange.collapsed, f.arrange.selected_track, f.outline_scroll);
                 p.clip(r, |p| ol = Some(crate::outliner::draw(p, th, f.doc, folded, sel, scroll, r)));
             }
-            _ => p.clip(r, |p| bk = Some(crate::bank::draw(p, th, f.doc, f.bank, r))),
+            _ => {
+                let patch = patch_track;
+                p.clip(r, |p| bk = Some(crate::bank::draw(p, th, f.doc, f.bank, patch, r)))
+            }
         }
         crate::area::finish(&mut p, th, r);
+    }
+    if let Some(l) = gl.as_ref().filter(|l| l.linked) {
+        patch::draw_links(&mut p, th, f.doc, l);
     }
     strips(&mut p, th, f, &sl);
     status_bar(&mut p, th, f, &sl);
@@ -886,10 +896,10 @@ fn status_bar(p: &mut Painter<'_>, th: &Theme, f: &Frame<'_>, sl: &ShellLayout) 
 }
 
 /// What the main view shows, as an editor type.
-pub fn main_editor(doc: &Document, view: MainView) -> EditorType {
+pub fn main_editor(_doc: &Document, view: MainView) -> EditorType {
     match view {
         MainView::Arrange => EditorType::Arrange,
-        MainView::Grid(g) => doc.zones.get(&g).map_or(EditorType::SourceGrid, |g| patch::editor_type(g.kind)),
+        MainView::Grid(_) => EditorType::InstrumentGrid,
     }
 }
 

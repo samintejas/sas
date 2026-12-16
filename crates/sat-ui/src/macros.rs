@@ -259,7 +259,7 @@ pub fn kind_color(kind: ZoneKind) -> Rgba {
     match kind {
         ZoneKind::Source => Rgba::hex(0xf0b14a),
         ZoneKind::Instrument => Rgba::hex(0x3b8bd2),
-        ZoneKind::Fx => Rgba::hex(0x8a78f0),
+        ZoneKind::Fx => Rgba::hex(0x4fbf86),
     }
 }
 

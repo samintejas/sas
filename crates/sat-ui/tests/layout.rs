@@ -632,8 +632,10 @@ mod patch {
         let wires: Vec<_> = l.wires.iter().filter(|w| w.from == pr.outs[0].1).collect();
         assert_eq!(wires.len(), 3, "the piano roll feeds every bass clip");
         let out = pr.outs[0].1;
-        for (w, r) in wires.iter().zip(&l.rows) {
-            assert!(l.rows.iter().any(|row| row.inlet == w.to), "{r:?}");
+        // wired clips are tags in the canvas's corner; their cables end on the tag
+        for w in &wires {
+            let at = l.to_view(w.to);
+            assert!(l.rows.iter().any(|row| (row.inlet - at).hypot() < 0.5 && l.canvas.contains_rect(row.rect)));
         }
         assert_eq!(l.hit(out), PatchHit::Out(pr.module, "notes"));
         assert_eq!(l.hit(Point::new(out.x + 4.0, out.y + 3.0)), PatchHit::Out(pr.module, "notes"));
@@ -648,28 +650,50 @@ mod patch {
         assert_eq!(l.inlet_near(l.canvas.center()), None);
         assert_eq!(l.hit(l.back.center()), PatchHit::Back);
         assert_eq!(l.hit(l.add_module.center()), PatchHit::AddModule);
-        assert_eq!(l.hit(l.add_clip.center()), PatchHit::AddClip);
-        assert_eq!(l.hit(Point::new(l.canvas.x0 + 40.0, l.canvas.y1 - 60.0)), PatchHit::Canvas);
-        // the three zones are regions left to right, labels in the strip
-        let kinds: Vec<_> = l.regions.iter().map(|g| g.kind).collect();
-        use sat_doc::ZoneKind::*;
-        assert_eq!(kinds, vec![Source, Instrument, Fx]);
-        assert!(l.regions.windows(2).all(|w| w[0].rect.x1 == w[1].rect.x0));
-        assert!(l.dock.x1 <= l.regions[0].rect.x1, "the clip dock ends the source region");
-        assert_eq!(l.hit(l.regions[1].label.center()), PatchHit::Region(Instrument));
-        assert_eq!(l.hit(l.regions[1].fold.center()), PatchHit::Fold(Instrument));
-        let ins = l.cards.iter().find(|c| c.kind == Instrument).unwrap();
-        assert!(ins.rect.x0 > l.regions[1].rect.x0, "instrument cards sit in their region");
-        assert_eq!(l.zone_at(Point::new(ins.rect.x0, l.canvas.y1 - 4.0)).map(|z| z.0), Some(Instrument));
-        // a folded region is a strip; its cards and cables go
-        let fold = sat_ui::patch::zone_bit(Instrument);
-        let f = layout(&d.doc, grid, area(), &PatchView { folded: fold, ..Default::default() }).unwrap();
-        assert!(f.regions[1].folded && f.regions[1].rect.width() == sat_ui::patch::FOLDED_W);
-        assert!(f.cards.iter().all(|c| c.kind != Instrument));
-        assert_eq!(f.hit(Point::new(f.regions[1].rect.center().x, f.canvas.center().y)), PatchHit::Fold(Instrument));
-        // the menu lists the source modules
+        assert_eq!(l.hit(Point::new(l.canvas.x1 - 400.0, l.canvas.y1 - 60.0)), PatchHit::Canvas);
+        // one canvas: no tabs, strip, track list or clip list
+        assert!(l.kinds.is_empty());
+        assert_eq!(l.strip.height(), 0.0);
+        assert_eq!(l.canvas.x0, area().x0);
+        let ins = l.cards.iter().find(|c| c.kind == sat_doc::ZoneKind::Instrument).unwrap();
+        assert_eq!(
+            l.zone_at(Point::new(ins.rect.x0, l.canvas.y1 - 4.0)).map(|z| z.0),
+            Some(sat_doc::ZoneKind::Instrument)
+        );
+        // the tags stay put while the canvas pans and zooms
+        let moved = layout(
+            &d.doc,
+            grid,
+            area(),
+            &PatchView { scroll: Vec2::new(200.0, 50.0), zoom: 0.7, ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(moved.rows[0].rect, l.rows[0].rect);
+        assert_eq!(moved.hit(moved.rows[0].inlet), PatchHit::Inlet(moved.rows[0].clip));
+        // beside the clip bank, the track's cards are the inlets: cables end at
+        // the canvas's left edge, level with their card
+        let bank_rect = Rect::new(area().x0 - 264.0, area().y0, area().x0 - 4.0, area().y1);
+        let bank = sat_ui::bank::BankLayout::new(&d.doc, &sat_ui::bank::BankView::default(), bank_rect);
+        let mut linked = l.clone();
+        linked.link_bank(&bank);
+        assert!(linked.linked);
+        let cards: Vec<_> = bank.rows.iter().find(|r| r.track == track).unwrap().cards.clone();
+        assert_eq!(linked.rows.len(), cards.len());
+        for w in linked.wires.iter().filter(|w| w.clip.is_some()) {
+            let at = linked.to_view(w.to);
+            let row = linked.rows.iter().find(|r| Some(r.clip) == w.clip).unwrap();
+            assert_eq!(at.x, linked.canvas.x0);
+            assert!((at.y - row.inlet.y).abs() < 0.5);
+            assert!(bank_rect.contains(row.inlet));
+        }
+        let card = cards[0];
+        assert_eq!(linked.hit(Point::new(card.rect.x1, card.rect.center().y)), PatchHit::Inlet(card.clip));
+        assert_eq!(linked.inlet_near(card.rect.center()), Some(card.clip));
+        // one menu lists every zone's modules, sources first
         let open = layout(&d.doc, grid, area(), &PatchView { menu: true, ..Default::default() }).unwrap();
         assert_eq!(open.hit(open.menu[1].1.center()), PatchHit::MenuItem(sat_modules::EUCLID));
+        let zones: Vec<_> = open.menu.iter().map(|(k, _)| sat_ui::patch::module_zone(k)).collect();
+        assert!(zones.contains(&sat_doc::ZoneKind::Instrument) && zones.contains(&sat_doc::ZoneKind::Fx));
     }
 
     #[test]
@@ -727,7 +751,6 @@ mod patch {
         let view = PatchView { scroll: Vec2::new(span.x, 0.0), ..Default::default() };
         let l = layout(&d.doc, grid, area(), &view).unwrap();
         assert_eq!(l.kind, sat_doc::ZoneKind::Instrument);
-        assert!(l.dock.x1 <= l.canvas.x0, "the clip dock is off to the left");
         assert_eq!(l.canvas.x1, area().x1, "the canvas takes the full width");
         let all = l.cards.clone();
         let mut l = l;
@@ -738,8 +761,10 @@ mod patch {
         // every cable ends on an input dot and starts on an output dot
         for w in &l.wires {
             assert!(all.iter().any(|c| c.outs.iter().any(|(_, p)| *p == w.from)));
+            let at = l.to_view(w.to);
             assert!(
-                all.iter().any(|c| c.ins.iter().any(|(_, p)| *p == w.to) || l.rows.iter().any(|r| r.inlet == w.to))
+                all.iter().any(|c| c.ins.iter().any(|(_, p)| *p == w.to))
+                    || l.rows.iter().any(|r| (r.inlet - at).hypot() < 0.5)
             );
         }
         let kind = |k: &str| l.cards.iter().find(|c| d.doc.modules[&c.module].kind == k).unwrap();
@@ -763,10 +788,9 @@ mod patch {
         let graph = filter.face.iter().find(|c| matches!(c.ctl, Ctl::Graph(_))).unwrap();
         assert_eq!(l.hit(graph.rect.center()), PatchHit::Graph(filter.module));
         assert_eq!(l.hit(filter.outs[0].1), PatchHit::Out(filter.module, "out"));
-        // the menu lists instrument modules
+        // the menu lists every zone's modules, instrument ones among them
         let open = layout(&d.doc, grid, area(), &PatchView { menu: true, ..view.clone() }).unwrap();
-        assert_eq!(open.menu.len(), ins::MODULES.len());
-        assert_eq!(open.hit(open.menu[1].1.center()), PatchHit::MenuItem(ins::VCO));
+        assert!(ins::MODULES.iter().all(|(k, _)| open.menu.iter().any(|(m, _)| m == k)));
         // a new module goes right of the patch, along the top
         let (x, y) = free_pos(&d.doc, grid);
         let at = l.canvas.with_origin((l.canvas.x0 + span.x, l.canvas.y0));
