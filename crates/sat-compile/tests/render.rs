@@ -1017,27 +1017,40 @@ fn cv_to_notes_plays_the_drum_rack() {
 }
 
 #[test]
-fn samplers_and_808s_layer_on_key_ranges() {
+fn a_key_split_sends_each_range_to_its_own_808() {
     use sat_modules::instrument as ins;
     let mut s = song();
     let g = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    let src = sat_modules::feeds(s.h.doc(), s.bass)[0];
     let (a, op) = sat_modules::add_module(s.h.doc(), g, ins::BASS_808, (0.0, 0.0));
     s.h.apply("808", [op]).unwrap();
     let one = render(s.h.doc(), 48_000);
     assert!(rms(&one.0) > 0.01);
-    // a second 808 on a key no note plays adds nothing
+    let (split, op) = sat_modules::add_module(s.h.doc(), g, ins::KEY_SPLIT, (0.0, 300.0));
+    s.h.apply("split", [op]).unwrap();
+    let cable = |h: &mut sat_doc::History, a: ModuleId, pa: &str, b: ModuleId| {
+        let ops = sat_modules::patch(h.doc(), &PortRef::new(a, pa), &PortRef::new(b, "notes"), None).unwrap();
+        h.apply("cable", ops).unwrap();
+    };
+    let set = |m, k: &str, v| Op::SetValue { target: ParamTarget::Module { module: m, param: k.into() }, value: v };
+    // the whole keyboard on out 4 to the first 808: as before
+    s.h.apply("range", [set(split, "lo4", 0.0), set(split, "hi4", 127.0)]).unwrap();
+    cable(&mut s.h, src, "notes", split);
+    cable(&mut s.h, split, "4", a);
+    assert_eq!(render(s.h.doc(), 48_000), one);
+    // a second 808 on out 1, set to a key nothing plays: silent
     let (b, op) = sat_modules::add_module(s.h.doc(), g, ins::BASS_808, (300.0, 0.0));
     s.h.apply("808 b", [op]).unwrap();
-    let key = |m, k: &str, v| Op::SetValue { target: ParamTarget::Module { module: m, param: k.into() }, value: v };
-    assert!(sat_modules::shapes_notes(s.h.doc(), &ParamTarget::Module { module: b, param: ins::KEY_LO.into() }));
-    s.h.apply("range", [key(b, ins::KEY_LO, 127.0)]).unwrap();
+    cable(&mut s.h, split, "1", b);
+    s.h.apply("range", [set(split, "lo1", 127.0), set(split, "hi1", 127.0)]).unwrap();
     assert_eq!(render(s.h.doc(), 48_000), one, "nothing in its range");
+    assert!(sat_modules::shapes_notes(s.h.doc(), &ParamTarget::Module { module: split, param: "lo1".into() }));
     // over the whole keyboard it doubles the bass
-    s.h.apply("range", [key(b, ins::KEY_LO, 0.0)]).unwrap();
+    s.h.apply("range", [set(split, "lo1", 0.0)]).unwrap();
     let both = render(s.h.doc(), 48_000);
     assert!(rms(&both.0) > rms(&one.0) * 1.5, "{} {}", rms(&both.0), rms(&one.0));
-    // the first 808 off the keyboard: the second plays alone, as the first did
-    s.h.apply("range", [key(a, ins::KEY_LO, 127.0)]).unwrap();
+    // out 4 shut: the second 808 plays alone, as the first did
+    s.h.apply("range", [set(split, "lo4", 127.0)]).unwrap();
     assert_eq!(render(s.h.doc(), 48_000), one);
     // each 808's knobs reach it live
     let c = compile(s.h.doc(), SR, BLOCK).unwrap();

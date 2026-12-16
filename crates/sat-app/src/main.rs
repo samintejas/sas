@@ -3852,7 +3852,8 @@ impl App {
     /// Reads the saved presets again.
     fn load_presets(&mut self) {
         self.presets = presets::load();
-        self.grid.presets = self.presets.iter().map(|p| p.name.clone()).collect();
+        self.browser.presets = self.presets.iter().map(|p| p.name.clone()).collect();
+        self.browser.selected_preset = None;
     }
 
     /// The track a zone belongs to.
@@ -5813,15 +5814,6 @@ impl App {
                 }
             }
             PatchHit::AddModule => self.grid.menu = !self.grid.menu,
-            PatchHit::Preset(i) => {
-                let Some(p) = self.presets.get(i).cloned() else { return };
-                let doc = self.history.doc();
-                let (made, ops) = sat_modules::preset::place(doc, l.track, &p, |zone| patch::free_pos(doc, zone));
-                self.edit("add preset", ops);
-                self.grid.selected = made.first().copied();
-                self.grid.picked = made;
-                self.grid.menu = false;
-            }
             PatchHit::MenuItem(kind) => {
                 self.grid.picked.clear();
                 let doc = self.history.doc();
@@ -6687,8 +6679,34 @@ impl App {
                 self.browser.selected = Some(kind);
                 self.add_from_browser(c, kind);
             }
+            BrowserHit::Preset(n) if double => self.add_preset(n),
+            BrowserHit::Preset(n) => {
+                self.browser.selected = None;
+                self.browser.selected_preset = Some(n);
+            }
+            BrowserHit::AddPreset(n) => {
+                self.browser.selected_preset = Some(n);
+                self.add_preset(n);
+            }
             BrowserHit::Nothing => {}
         }
+    }
+
+    /// Adds saved preset `n` to the selected track, each module in its own
+    /// zone, and shows the patch with the new modules picked.
+    fn add_preset(&mut self, n: usize) {
+        let (Some(p), Some(t)) = (self.presets.get(n).cloned(), self.arrange.selected_track) else { return };
+        let doc = self.history.doc();
+        let (made, ops) = sat_modules::preset::place(doc, t, &p, |zone| patch::free_pos(doc, zone));
+        let Some(first) = made.first().copied() else { return };
+        let zone = doc.modules.get(&first).map(|m| m.zone);
+        self.edit("add preset", ops);
+        if let Some(z) = zone {
+            self.show_grid(z);
+        }
+        self.grid.selected = Some(first);
+        self.grid.picked = made;
+        self.update_title();
     }
 
     /// Keys while the browser's search field has them; true if used.
@@ -7615,12 +7633,15 @@ fn main() {
         prev_view: MainView::Arrange,
         palette: None,
         palette_layout: None,
-        grid: PatchView { presets: presets::load().into_iter().map(|p| p.name).collect(), ..PatchView::default() },
+        grid: PatchView::default(),
         grid_layout: None,
         session: SessionView::default(),
         bank: BankView::default(),
         bank_layout: None,
-        browser: BrowserView::default(),
+        browser: BrowserView {
+            presets: presets::load().into_iter().map(|p| p.name).collect(),
+            ..BrowserView::default()
+        },
         browser_layout: None,
         settings: None,
         settings_layout: None,
