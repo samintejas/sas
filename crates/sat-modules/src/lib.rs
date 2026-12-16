@@ -297,8 +297,11 @@ pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableI
     if cables.iter().any(|k| k.from == *from && k.to == dest) && moving.is_none() {
         return Some(Vec::new());
     }
-    for k in cables.iter().filter(|k| k.to == dest) {
-        ops.push(Op::Disconnect { id: k.id });
+    // a notes input merges every cable into it; others take one
+    if inp.kind != PortKind::Notes {
+        for k in cables.iter().filter(|k| k.to == dest) {
+            ops.push(Op::Disconnect { id: k.id });
+        }
     }
     ops.push(Op::Connect { id: CableId::new(), from: from.clone(), to: dest });
     Some(ops)

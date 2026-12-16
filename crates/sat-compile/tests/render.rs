@@ -986,3 +986,32 @@ fn launched_clips_send_source_cv_too() {
     s.h.apply("route", [Op::SetModRoute { id, route: Some(route) }]).unwrap();
     assert_ne!(launch(s.h.doc()), before, "the launched clip's euclid moves the cutoff");
 }
+
+#[test]
+fn cv_to_notes_plays_the_drum_rack() {
+    use sat_modules::instrument as ins;
+    let mut s = song();
+    let dgrid = s.h.doc().tracks[&s.drums].instrument_zone.unwrap();
+    let (rack, op) = sat_modules::add_module(s.h.doc(), dgrid, ins::DRUM_RACK, (0.0, 0.0));
+    s.h.apply("rack", [op]).unwrap();
+    let plain = render(s.h.doc(), 48_000);
+    // a 4 hz square gate turned into notes
+    let (lfo, op) = sat_modules::add_module(s.h.doc(), dgrid, ins::LFO, (0.0, 0.0));
+    s.h.apply("lfo", [op]).unwrap();
+    let set =
+        |param: &str, value| Op::SetValue { target: ParamTarget::Module { module: lfo, param: param.into() }, value };
+    s.h.apply("square", [set("rate", 4.0), set("wave", 3.0)]).unwrap();
+    let (cn, op) = sat_modules::add_module(s.h.doc(), dgrid, ins::CV_TO_NOTES, (0.0, 0.0));
+    s.h.apply("cv to notes", [op]).unwrap();
+    assert_eq!(render(s.h.doc(), 48_000), plain, "no gate cabled: no notes");
+    let ops = sat_modules::patch(s.h.doc(), &PortRef::new(lfo, "uni"), &PortRef::new(cn, "gate"), None).unwrap();
+    s.h.apply("gate", ops).unwrap();
+    let ops = sat_modules::patch(s.h.doc(), &PortRef::new(cn, "notes"), &PortRef::new(rack, "notes"), None).unwrap();
+    s.h.apply("notes", ops).unwrap();
+    let played = render(s.h.doc(), 48_000);
+    assert_ne!(played, plain, "the gate plays the rack too");
+    assert!(rms(&played.0) > rms(&plain.0));
+    assert_eq!(played, render(s.h.doc(), 48_000), "deterministic");
+    s.h.apply("rm", [Op::RemoveModule { id: cn }]).unwrap();
+    assert_eq!(render(s.h.doc(), 48_000), plain);
+}
