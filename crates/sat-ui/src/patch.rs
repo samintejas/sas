@@ -48,8 +48,6 @@ pub struct PatchView {
     pub scroll: Vec2,
     /// The selected module.
     pub selected: Option<ModuleId>,
-    /// The add-module menu is open.
-    pub menu: bool,
     /// A cable being dragged: from (an output) to (the pointer), and what it carries.
     pub wire: Option<(Point, Point, PortKind)>,
     /// What the back button returns to ("arrange" when empty).
@@ -70,10 +68,6 @@ pub struct PatchView {
     pub picked: Vec<ModuleId>,
     /// The name being typed for a new preset.
     pub naming: Option<String>,
-    /// The module picker's category (see [`crate::picker::CATEGORIES`]).
-    pub picker_cat: usize,
-    /// What is typed in the module picker's search.
-    pub picker_query: String,
 }
 
 /// The canvas zoom range.
@@ -332,14 +326,8 @@ pub enum PatchHit {
     Region(ZoneKind),
     /// A region's fold button.
     Fold(ZoneKind),
-    /// The add-module button.
+    /// The add-module button: opens the browser to search it.
     AddModule,
-    /// An item of the add-module menu, by kind.
-    MenuItem(&'static str),
-    /// A category of the module picker.
-    PickerCat(usize),
-    /// Elsewhere on the module picker.
-    Picker,
     /// A module's header.
     Header(ModuleId),
     /// An effect's bypass switch.
@@ -418,10 +406,6 @@ pub struct PatchLayout {
     pub regions: Vec<Region>,
     /// Add-module button.
     pub add_module: Rect,
-    /// Add-module menu items, when open.
-    pub menu: Vec<(&'static str, Rect)>,
-    /// The module picker, when open.
-    pub picker: Option<crate::picker::PickerLayout>,
     /// The preset name box, while one is typed.
     pub naming: Option<Rect>,
     /// Module canvas, on screen.
@@ -1023,11 +1007,6 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
     // the zones are no longer tabs: every module is on one canvas
     let kinds: Vec<(ZoneKind, Rect)> = Vec::new();
     let add_module = Rect::new(r.x1 - 96.0, cy - 11.0, r.x1 - 12.0, cy + 11.0);
-    let picker = view.menu.then(|| {
-        let zones: Vec<ZoneKind> = grid_kinds(doc, track).into_iter().map(|(z, _)| z).collect();
-        crate::picker::PickerLayout::new(add_module, r, &zones, view.picker_cat, &view.picker_query)
-    });
-    let menu = picker.as_ref().map_or_else(Vec::new, |p| p.tiles.clone());
     let left = r.x0;
     let strip = Rect::new(left, bar.y1, r.x1, bar.y1);
     let canvas = Rect::new(left, bar.y1, r.x1.max(left), r.y1.max(bar.y1));
@@ -1116,8 +1095,6 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
         strip,
         regions,
         add_module,
-        menu,
-        picker,
         naming: view.naming.as_ref().map(|_| {
             let cx = (r.x0 + r.x1) / 2.0;
             Rect::new(cx - 160.0, r.y1 - 56.0, cx + 160.0, r.y1 - 20.0)
@@ -1134,17 +1111,6 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
 impl PatchLayout {
     /// What is under `pt`.
     pub fn hit(&self, pt: Point) -> PatchHit {
-        if let Some(pk) = &self.picker {
-            if let Some(k) = pk.tile_at(pt) {
-                return PatchHit::MenuItem(k);
-            }
-            if let Some(i) = pk.cat_at(pt) {
-                return PatchHit::PickerCat(i);
-            }
-            if pk.panel.contains(pt) {
-                return PatchHit::Picker;
-            }
-        }
         if self.minimap.as_ref().is_some_and(|m| m.rect.inflate(4.0, 4.0).contains(pt)) {
             return PatchHit::Minimap;
         }
@@ -1806,9 +1772,6 @@ pub fn draw(
         lx = x1 - 32.0;
     }
     chip(p, th, l.add_module, "module", Some(Icon::Plus));
-    if let Some(pk) = &l.picker {
-        crate::picker::draw(p, th, pk, view.picker_cat, &view.picker_query);
-    }
     if let (Some(r), Some(name)) = (l.naming, view.naming.as_ref()) {
         p.rrect(r, 6.0, c.bg_surface);
         p.rrect_stroke(r.inset(-0.5), 6.0, 1.0, c.accent_primary);

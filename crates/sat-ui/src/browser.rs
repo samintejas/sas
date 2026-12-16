@@ -1,8 +1,8 @@
 //! The browser: everything you can add to the project, in one searchable
-//! list, in the manner of Blender's asset browser. New tracks, sources and
-//! note processors for the source grid, instrument modules and effects. A
-//! click selects an item, a double-click (or its +) adds it to the selected
-//! track, into the grid where it belongs, and opens that grid.
+//! list. New tracks, saved presets, and every module, sorted by what it
+//! does (oscillator, filter, envelope...) as in Bitwig's browser, whatever
+//! zone it goes in. A click selects an item, a double-click (or its +) adds
+//! it to the selected track, into the zone where it belongs.
 
 use sat_doc::{TrackKind, ZoneKind};
 use sat_theme::Theme;
@@ -19,101 +19,102 @@ pub const HEAD_H: f64 = 26.0;
 /// Height of an item.
 pub const ROW_H: f64 = 24.0;
 
+/// The module categories, in order, in the manner of Bitwig's browser.
+pub const MODULE_CATS: [&str; 14] = [
+    "notes",
+    "note fx",
+    "instruments",
+    "oscillator",
+    "filter",
+    "envelope",
+    "lfo",
+    "random",
+    "shaper",
+    "mix",
+    "level",
+    "pitch",
+    "logic",
+    "fx",
+];
+
+/// The module category a module kind is listed under (`None` for a
+/// patch's ends, which come with every track).
+pub fn module_cat(kind: &str) -> Option<&'static str> {
+    use sat_modules::{fx, instrument as i, notefx};
+    Some(match kind {
+        i::NOTE_IN | i::VOICE_OUT | fx::FX_IN | fx::FX_OUT => return None,
+        i::KEY_SPLIT | i::CV_TO_NOTES => "note fx",
+        _ if notefx::is_processor(kind) => "note fx",
+        _ if sat_modules::SOURCES.iter().any(|(k, _)| *k == kind) => "notes",
+        i::DRUM_RACK | i::BASS_808 | i::SAMPLER | fx::PLUGIN => "instruments",
+        i::VCO | i::NOISE => "oscillator",
+        i::FILTER | fx::FX_FILTER | fx::EQ => "filter",
+        i::ADSR | i::VCA | fx::GATE => "envelope",
+        i::LFO => "lfo",
+        i::RANDOM | i::SAMPLE_HOLD => "random",
+        i::FOLD | i::RING | fx::DRIVE | fx::CRUSH | fx::RING_MOD => "shaper",
+        i::MIXER | i::CV_MIX | i::SPREAD | fx::SPLIT | fx::MERGE | fx::UTILITY => "mix",
+        i::ATTEN | i::SLEW | fx::COMP | fx::LIMITER => "level",
+        i::QUANTIZE => "pitch",
+        i::COMPARE | i::LOGIC | i::CLOCK_DIV => "logic",
+        _ => "fx",
+    })
+}
+
 /// The browser's categories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Category {
     /// New tracks, groups and returns.
     Tracks,
-    /// Sources for the source grid.
-    Sources,
-    /// Note processors for the source grid.
-    NoteFx,
-    /// Instrument modules.
-    Instruments,
-    /// Effects for the fx chain.
-    Effects,
     /// Saved presets: groups of modules, or whole patches.
     Presets,
+    /// Modules of one kind (index into [`MODULE_CATS`]), for any zone:
+    /// each goes into its own zone of the selected track.
+    Modules(u8),
 }
 
 impl Category {
     /// Every category, in order.
-    pub const ALL: [Category; 6] = [
-        Category::Tracks,
-        Category::Presets,
-        Category::Sources,
-        Category::NoteFx,
-        Category::Instruments,
-        Category::Effects,
-    ];
+    pub fn all() -> impl Iterator<Item = Category> {
+        [Category::Tracks, Category::Presets].into_iter().chain((0..MODULE_CATS.len() as u8).map(Category::Modules))
+    }
+
+    /// The category of module kind `kind`.
+    pub fn of_module(kind: &str) -> Option<Category> {
+        let c = module_cat(kind)?;
+        MODULE_CATS.iter().position(|n| *n == c).map(|i| Category::Modules(i as u8))
+    }
 
     /// Its name.
     pub fn label(self) -> &'static str {
         match self {
             Category::Tracks => "tracks",
-            Category::Sources => "sources",
-            Category::NoteFx => "note fx",
-            Category::Instruments => "instruments",
-            Category::Effects => "effects",
             Category::Presets => "presets",
+            Category::Modules(i) => MODULE_CATS[(i as usize).min(MODULE_CATS.len() - 1)],
         }
     }
 
-    /// Where its items go.
-    pub fn goes_to(self) -> &'static str {
-        match self {
-            Category::Tracks => "the project",
-            Category::Sources | Category::NoteFx => "source zone",
-            Category::Instruments => "instrument",
-            Category::Effects => "fx chain",
-            Category::Presets => "the track",
-        }
-    }
-
-    /// The grid its items go into (none for tracks).
-    pub fn grid(self) -> Option<ZoneKind> {
-        match self {
-            Category::Tracks | Category::Presets => None,
-            Category::Sources | Category::NoteFx => Some(ZoneKind::Source),
-            Category::Instruments => Some(ZoneKind::Instrument),
-            Category::Effects => Some(ZoneKind::Fx),
-        }
-    }
-
-    fn bit(self) -> u8 {
-        1 << Category::ALL.iter().position(|c| *c == self).unwrap()
-    }
-
-    fn color(self) -> u8 {
-        match self {
-            Category::Tracks => 6,
-            Category::Sources => 0,
-            Category::NoteFx => 4,
-            Category::Instruments => 1,
-            Category::Effects => 2,
-            Category::Presets => 3,
-        }
+    fn bit(self) -> u32 {
+        1 << Category::all().position(|c| c == self).unwrap()
     }
 
     /// Its items: kind and label.
     pub fn items(self) -> Vec<(&'static str, &'static str)> {
-        use sat_modules::{fx, instrument, notefx};
         match self {
             Category::Tracks => TRACKS.to_vec(),
-            Category::Sources => {
-                sat_modules::SOURCES.iter().filter(|(k, _)| !notefx::is_processor(k)).copied().collect()
-            }
-            Category::NoteFx => notefx::MODULES.to_vec(),
-            Category::Instruments => instrument::MODULES
-                .iter()
-                .filter(|(k, _)| *k != instrument::NOTE_IN && *k != instrument::VOICE_OUT)
-                .copied()
-                .collect(),
-            Category::Effects => {
-                fx::MODULES.iter().filter(|(k, _)| *k != fx::FX_IN && *k != fx::FX_OUT).copied().collect()
-            }
             // the app's saved presets: see [`BrowserView::presets`]
             Category::Presets => Vec::new(),
+            Category::Modules(_) => {
+                let mut out: Vec<(&'static str, &'static str)> = Vec::new();
+                for z in [ZoneKind::Source, ZoneKind::Instrument, ZoneKind::Fx] {
+                    for (k, l) in sat_modules::catalogue(z) {
+                        if Category::of_module(k) == Some(self) && !out.iter().any(|(o, _)| o == k) {
+                            out.push((k, l));
+                        }
+                    }
+                }
+                out
+            }
         }
     }
 }
@@ -144,7 +145,7 @@ pub struct BrowserView {
     /// The search field takes the keys.
     pub typing: bool,
     /// Folded categories, one bit each.
-    pub folded: u8,
+    pub folded: u32,
     /// The selected item: its kind.
     pub selected: Option<&'static str>,
     /// Vertical scroll.
@@ -237,7 +238,7 @@ impl BrowserLayout {
         let mut at = 0.0;
         let x0 = body.x0 + 6.0;
         let x1 = body.x1 - 6.0;
-        for cat in Category::ALL {
+        for cat in Category::all() {
             let found: Vec<(&'static str, &'static str, Option<usize>)> = if cat == Category::Presets {
                 let q = &q;
                 (0..view.presets.len())
@@ -347,9 +348,7 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, view: &BrowserView, track: Option<&
             let ic = if folded { Icon::ChevronRight } else { Icon::ChevronDown };
             icons::draw(p, ic, Rect::new(h.x0 + 2.0, hy - 5.0, h.x0 + 12.0, hy + 5.0), c.text_secondary);
             let name = TextStyle::sans(12.0, c.text_strong).medium();
-            let w = p.text(h.x0 + 18.0, hy, cat.label(), &name, Align::Left);
-            let note = format!("→ {}", cat.goes_to());
-            p.text_fit(h.x0 + 26.0 + w, hy, &note, &TextStyle::sans(11.0, c.text_secondary), h.width() - w - 70.0);
+            p.text(h.x0 + 18.0, hy, cat.label(), &name, Align::Left);
             p.text(h.x1 - 6.0, hy, &n.to_string(), &TextStyle::mono(10.5, c.text_secondary), Align::Right);
         }
         for it in &l.items {
@@ -361,7 +360,11 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, view: &BrowserView, track: Option<&
                 p.rrect(it.rect, area::WIDGET_R, c.accent_primary_subtle);
             }
             let iy = it.rect.center().y;
-            let dot = th.track(it.cat.color());
+            let dot = match it.cat {
+                Category::Tracks => th.track(6),
+                Category::Presets => th.track(3),
+                Category::Modules(_) => crate::macros::kind_color(crate::patch::module_zone(it.kind)),
+            };
             let ix = it.rect.x0 + 18.0;
             if it.cat == Category::Tracks {
                 p.rrect(Rect::new(ix, iy - 5.0, ix + 10.0, iy + 5.0), 2.0, dot);
@@ -371,7 +374,16 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, view: &BrowserView, track: Option<&
             }
             let col = if sel { c.text_max } else { c.text_primary };
             let label = it.preset.and_then(|n| view.presets.get(n)).map_or(it.label, |n| n.as_str());
-            p.text_fit(ix + 18.0, iy, label, &TextStyle::sans(12.0, col), it.add.x0 - ix - 24.0);
+            p.text_fit(ix + 18.0, iy, label, &TextStyle::sans(12.0, col), it.add.x0 - ix - 64.0);
+            // which zone a module goes in: a voice filter and an fx filter differ
+            if let Category::Modules(_) = it.cat {
+                let zone = match crate::patch::module_zone(it.kind) {
+                    ZoneKind::Source => "notes",
+                    ZoneKind::Instrument => "voice",
+                    ZoneKind::Fx => "fx",
+                };
+                p.text(it.add.x0 - 8.0, iy, zone, &TextStyle::mono(10.0, c.text_secondary), Align::Right);
+            }
             if sel {
                 area::icon_button(p, th, it.add, Icon::Plus);
             } else {
@@ -392,28 +404,40 @@ mod tests {
 
     #[test]
     fn lists_fold_and_filter() {
-        let r = Rect::new(0.0, 0.0, 280.0, 3000.0);
+        let r = Rect::new(0.0, 0.0, 280.0, 4000.0);
         let mut v = BrowserView::default();
         let l = BrowserLayout::new(&v, r);
-        assert_eq!(l.heads.len(), Category::ALL.len() - 1, "no presets saved: no heading");
-        let total: usize = Category::ALL.iter().map(|c| c.items().len()).sum();
+        assert_eq!(l.heads.len(), Category::all().count() - 1, "no presets saved: no heading");
+        let total: usize = Category::all().map(|c| c.items().len()).sum();
         assert_eq!(l.items.len(), total);
         assert!(!l.items.iter().any(|i| i.kind == sat_modules::fx::FX_IN), "chain ends are not offered");
+        // every module of every zone is listed once
+        for z in [ZoneKind::Source, ZoneKind::Instrument, ZoneKind::Fx] {
+            for (k, _) in sat_modules::catalogue(z) {
+                let n = l.items.iter().filter(|i| i.kind == *k).count();
+                assert_eq!(n, usize::from(module_cat(k).is_some()), "{k}");
+            }
+        }
+        let fx = Category::of_module(sat_modules::fx::REVERB).unwrap();
+        assert_eq!(fx.label(), "fx");
         let reverb = l.items.iter().find(|i| i.label == "reverb").unwrap();
-        assert_eq!(l.hit(&v, reverb.rect.center()), BrowserHit::Item(Category::Effects, reverb.kind));
-        assert_eq!(l.hit(&v, reverb.add.center()), BrowserHit::Add(Category::Effects, reverb.kind));
-        assert_eq!(l.hit(&v, l.heads[1].1.center()), BrowserHit::Fold(Category::Sources));
+        assert_eq!(l.hit(&v, reverb.rect.center()), BrowserHit::Item(fx, reverb.kind));
+        assert_eq!(l.hit(&v, reverb.add.center()), BrowserHit::Add(fx, reverb.kind));
+        assert_eq!(l.hit(&v, l.heads[1].1.center()), BrowserHit::Fold(Category::Modules(0)));
         assert_eq!(l.hit(&v, l.search.center()), BrowserHit::Search);
-        v.toggle(Category::Effects);
+        v.toggle(fx);
         let shut = BrowserLayout::new(&v, r);
-        assert!(!shut.items.iter().any(|i| i.cat == Category::Effects));
+        assert!(!shut.items.iter().any(|i| i.cat == fx));
         // a search shows matches in folded categories too
         v.query = "rev".into();
         let found = BrowserLayout::new(&v, r);
         assert_eq!(found.items.len(), 1);
         assert_eq!(found.items[0].label, "reverb");
-        v.query = "effects".into();
-        assert!(BrowserLayout::new(&v, r).items.len() > 5, "a category name matches its items");
+        // a category name matches its items, from every zone
+        v.query = "filter".into();
+        let filters = BrowserLayout::new(&v, r);
+        assert!(filters.items.iter().any(|i| i.kind == sat_modules::instrument::FILTER));
+        assert!(filters.items.iter().any(|i| i.kind == sat_modules::fx::FX_FILTER));
         // saved presets get their own category, found by name
         v.query = "wob".into();
         v.presets = vec!["chop kit".into(), "wobble bass".into()];

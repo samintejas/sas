@@ -5,8 +5,7 @@
 //! A clip name selects that clip and shows it in the bottom panel. A fourth
 //! argument `grid` shows the selected clip's source grid instead of the arrangement.
 //! `SAT_PALETTE=<query>` draws the command palette open with that query.
-//! `SAT_GRID_MENU=1` draws a grid view with its module picker open (`SAT_PICKER_CAT=<n>` picks a category,
-//! `SAT_PICKER_QUERY=<text>` searches).
+//! `SAT_BROWSER_QUERY=<text>` types a search into the browser (with `SAT_DOCK=browser`).
 //! `SAT_GRID_CLIPS=<n>` adds n clips to the selected clip's track (to fill the clip dock);
 //! `SAT_GRID_SCROLL=<px>` scrolls the clip dock. `SAT_FOLD=<mask>` folds patch regions
 //! (1 source, 2 instrument, 4 fx). `SAT_ZOOM=<zoom>` zooms the patch canvas (scrolled to its start).
@@ -830,7 +829,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         view,
         grid: &sat_ui::patch::PatchView {
-            menu: std::env::var_os("SAT_GRID_MENU").is_some(),
             knob: mod_knob,
             selected: mod_src,
             open_mods: mod_open,
@@ -850,8 +848,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Vec::new()
             },
             naming: (preset_word.as_deref() == Some("name")).then(|| "wobble bass".to_string()),
-            picker_cat: std::env::var("SAT_PICKER_CAT").ok().and_then(|c| c.parse().ok()).unwrap_or(0),
-            picker_query: std::env::var("SAT_PICKER_QUERY").unwrap_or_default(),
             ..Default::default()
         },
         learn: false,

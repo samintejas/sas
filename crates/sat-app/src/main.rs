@@ -3816,32 +3816,16 @@ impl App {
         true
     }
 
-    /// Opens (or closes) the module picker, its search cleared.
-    fn open_picker(&mut self, open: bool) {
-        self.grid.menu = open;
-        self.grid.picker_query.clear();
-    }
-
-    /// Adds a module of `kind` to the patch shown, in its own zone of the
-    /// track (effects into the chain, before out), and selects it.
-    fn add_patch_module(&mut self, kind: &'static str) {
-        let Some(track) = self.grid_layout.as_ref().map(|l| l.track) else { return };
-        self.grid.picked.clear();
-        let doc = self.history.doc();
-        let zk = patch::module_zone(kind);
-        let Some((_, zone)) = patch::grid_kinds(doc, track).into_iter().find(|(k, _)| *k == zk) else {
-            return;
-        };
-        let (id, ops) = if zk == ZoneKind::Fx {
-            sat_modules::fx::insert(doc, zone, kind)
-        } else {
-            let pos = patch::free_pos(doc, zone);
-            let (id, op) = sat_modules::add_module(doc, zone, kind, pos);
-            (id, vec![op])
-        };
-        self.edit("add module", ops);
-        self.grid.selected = Some(id);
-        self.grid.menu = false;
+    /// Shows the browser with its search taking the keys, cleared: where
+    /// modules are found and added.
+    fn search_browser(&mut self) {
+        let side = self.dock.side_of(EditorType::Browser).unwrap_or(Side::Left);
+        if !(self.dock.side_open(side) && self.dock.side_shows(side) == EditorType::Browser) {
+            self.toggle_browser();
+        }
+        self.browser.query.clear();
+        self.browser.scroll = 0.0;
+        self.browser.typing = true;
     }
 
     /// Starts naming a preset of `ids`.
@@ -3859,7 +3843,6 @@ impl App {
         };
         self.preset_ids = ids;
         self.grid.naming = Some(name);
-        self.grid.menu = false;
     }
 
     /// Saves the preset being named, and lists it.
@@ -5448,7 +5431,6 @@ impl App {
             self.grid = PatchView::default();
         }
         self.grid.scroll.x = patch::jump_x(&patch::spans(doc, track, self.grid.folded), g);
-        self.grid.menu = false;
         self.grid.back_label = "arrange";
         self.view = MainView::Grid(g);
     }
@@ -5811,12 +5793,9 @@ impl App {
         {
             self.view = MainView::Grid(z);
         }
-        if !matches!(hit, PatchHit::MenuItem(_) | PatchHit::AddModule | PatchHit::PickerCat(_) | PatchHit::Picker) {
-            self.grid.menu = false;
-        }
-        // a double-click on empty canvas opens the module picker
+        // a double-click on empty canvas searches the browser for a module
         if double && hit == PatchHit::Canvas {
-            return self.open_picker(true);
+            return self.search_browser();
         }
         // a click on a knob puts it in the inspector's modulation section;
         // a click elsewhere on the patch (but its mod controls) lets go
@@ -5845,13 +5824,7 @@ impl App {
                     self.grid.scroll.x = (s.x - before).max(0.0);
                 }
             }
-            PatchHit::AddModule => self.open_picker(!self.grid.menu),
-            PatchHit::MenuItem(kind) => self.add_patch_module(kind),
-            PatchHit::PickerCat(i) => {
-                self.grid.picker_cat = i;
-                self.grid.picker_query.clear();
-            }
-            PatchHit::Picker => {}
+            PatchHit::AddModule => self.search_browser(),
             PatchHit::Header(id) if self.mods.shift_key() => {
                 // shift-click picks modules together
                 if let Some(i) = self.grid.picked.iter().position(|m| *m == id) {
@@ -6406,30 +6379,10 @@ impl App {
         }
     }
 
-    /// Source grid keys: delete removes the selected module, escape closes the menu or deselects.
+    /// Source grid keys: delete removes the selected module, escape deselects.
     fn grid_key(&mut self, key: &Key) -> bool {
         if !matches!(self.view, MainView::Grid(_)) {
             return false;
-        }
-        // the module picker takes typing: a search across its categories
-        if self.grid.menu && !(self.mods.control_key() || self.mods.super_key()) {
-            match key {
-                Key::Named(NamedKey::Escape) => {
-                    self.grid.menu = false;
-                }
-                Key::Named(NamedKey::Backspace) => {
-                    self.grid.picker_query.pop();
-                }
-                Key::Named(NamedKey::Enter) => {
-                    if let Some(k) = self.grid_layout.as_ref().and_then(|l| l.menu.first().map(|(k, _)| *k)) {
-                        self.add_patch_module(k);
-                    }
-                }
-                Key::Named(NamedKey::Space) => self.grid.picker_query.push(' '),
-                Key::Character(c) if self.grid.picker_query.chars().count() < 24 => self.grid.picker_query.push_str(c),
-                _ => return false,
-            }
-            return true;
         }
         match key {
             Key::Named(NamedKey::Delete | NamedKey::Backspace) => {
@@ -6441,8 +6394,7 @@ impl App {
                 self.grid.mapping = None;
                 true
             }
-            Key::Named(NamedKey::Escape) if self.grid.menu || self.grid.selected.is_some() => {
-                self.grid.menu = false;
+            Key::Named(NamedKey::Escape) if self.grid.selected.is_some() => {
                 self.grid.selected = None;
                 true
             }
@@ -6761,10 +6713,15 @@ impl App {
             Key::Named(NamedKey::Enter) => {
                 b.typing = false;
                 // enter adds the only match, or the first one
-                let first = self.browser_layout.as_ref().and_then(|l| l.items.first()).map(|i| (i.cat, i.kind));
-                if let Some((c, kind)) = first {
-                    self.browser.selected = Some(kind);
-                    self.add_from_browser(c, kind);
+                let first =
+                    self.browser_layout.as_ref().and_then(|l| l.items.first()).map(|i| (i.cat, i.kind, i.preset));
+                match first {
+                    Some((_, _, Some(n))) => self.add_preset(n),
+                    Some((c, kind, None)) => {
+                        self.browser.selected = Some(kind);
+                        self.add_from_browser(c, kind);
+                    }
+                    None => {}
                 }
             }
             Key::Named(NamedKey::Backspace) => {
@@ -6780,14 +6737,22 @@ impl App {
         true
     }
 
-    /// Adds a browser item: a new track, or a module into the selected
-    /// track's grid where it belongs, then shows that grid.
+    /// Adds a browser item: a new track, or a module into its zone of the
+    /// patch shown (else the selected track's), then shows that patch.
     fn add_from_browser(&mut self, cat: sat_ui::browser::Category, kind: &'static str) {
         if let Some(t) = sat_ui::browser::track_kind(kind) {
             return self.add_track(t);
         }
-        let Some(gk) = cat.grid() else { return };
-        let Some(t) = self.arrange.selected_track else { return };
+        if cat == sat_ui::browser::Category::Presets {
+            return;
+        }
+        let gk = patch::module_zone(kind);
+        // the patch shown takes it, else the selected track
+        let shown = match self.view {
+            MainView::Grid(_) => self.grid_layout.as_ref().map(|l| l.track),
+            _ => None,
+        };
+        let Some(t) = shown.or(self.arrange.selected_track) else { return };
         let doc = self.history.doc();
         let Some((_, g)) = patch::grid_kinds(doc, t).into_iter().find(|(k, _)| *k == gk) else { return };
         let (id, ops) = if gk == ZoneKind::Fx {
@@ -6800,6 +6765,7 @@ impl App {
         self.edit("add module", ops);
         self.show_grid(g);
         self.grid.selected = Some(id);
+        self.grid.picked.clear();
         self.update_title();
     }
 

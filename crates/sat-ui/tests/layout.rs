@@ -657,16 +657,8 @@ mod patch {
             l.zone_at(Point::new(ins.rect.x0, l.canvas.y1 - 4.0)).map(|z| z.0),
             Some(sat_doc::ZoneKind::Instrument)
         );
-        // the module picker: notes first, a category at a time; a search
-        // reaches every zone's modules
-        let open = layout(&d.doc, grid, area(), &PatchView { menu: true, ..Default::default() }).unwrap();
-        assert_eq!(open.hit(open.menu[1].1.center()), PatchHit::MenuItem(sat_modules::EUCLID));
-        let pk = open.picker.as_ref().unwrap();
-        assert_eq!(open.hit(pk.cats[4].1.center()), PatchHit::PickerCat(4));
-        let view = PatchView { menu: true, picker_query: "ring".into(), ..Default::default() };
-        let found = layout(&d.doc, grid, area(), &view).unwrap();
-        let zones: Vec<_> = found.menu.iter().map(|(k, _)| sat_ui::patch::module_zone(k)).collect();
-        assert!(zones.contains(&sat_doc::ZoneKind::Instrument) && zones.contains(&sat_doc::ZoneKind::Fx));
+        // the module button opens the browser, where modules are found
+        assert_eq!(l.hit(l.add_module.center()), PatchHit::AddModule);
     }
 
     #[test]
@@ -704,10 +696,6 @@ mod patch {
         assert_eq!(l.hit(power.center()), PatchHit::Bypass(comp.module));
         assert_eq!(l.hit(comp.header.center()), PatchHit::Header(comp.module));
         assert_eq!(comp.ins.iter().map(|(k, _)| *k).collect::<Vec<_>>(), vec!["in", "side"]);
-        // the picker finds fx modules
-        let view = PatchView { menu: true, picker_query: "reverb".into(), ..Default::default() };
-        let open = layout(&d.doc, grid, area(), &view).unwrap();
-        assert_eq!(open.menu[0].0, fx::REVERB);
         // a bypassed module reads as bypassed
         let target = sat_doc::ParamTarget::Module { module: comp.module, param: fx::BYPASS.into() };
         sat_doc::apply(&mut d.doc, sat_doc::Op::SetValue { target, value: 1.0 }).unwrap();
@@ -758,14 +746,6 @@ mod patch {
         let graph = filter.face.iter().find(|c| matches!(c.ctl, Ctl::Graph(_))).unwrap();
         assert_eq!(l.hit(graph.rect.center()), PatchHit::Graph(filter.module));
         assert_eq!(l.hit(filter.outs[0].1), PatchHit::Out(filter.module, "out"));
-        // the picker lists every instrument module in some category
-        let listed: Vec<&str> = (0..sat_ui::picker::CATEGORIES.len())
-            .flat_map(|c| {
-                let v = PatchView { menu: true, picker_cat: c, ..view.clone() };
-                layout(&d.doc, grid, area(), &v).unwrap().menu.into_iter().map(|(k, _)| k).collect::<Vec<_>>()
-            })
-            .collect();
-        assert!(ins::MODULES.iter().all(|(k, _)| listed.contains(k)), "{listed:?}");
         // a new module goes right of the patch, along the top
         let (x, y) = free_pos(&d.doc, grid);
         let at = l.canvas.with_origin((l.canvas.x0 + span.x, l.canvas.y0));
