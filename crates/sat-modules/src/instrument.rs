@@ -57,6 +57,9 @@ pub const CLOCK_DIV: &str = "clock_div";
 pub const RING: &str = "ring";
 /// Wavefolder.
 pub const FOLD: &str = "fold";
+/// Voice spread: offsets a signal by each voice's place in the chord,
+/// from -amount on the lowest voice to +amount on the highest.
+pub const SPREAD: &str = "spread";
 /// Sampler play modes, in engine order.
 pub const PLAY_MODES: &[&str] = &["gate", "one shot", "loop"];
 
@@ -71,7 +74,7 @@ const fn output(key: &'static str, kind: PortKind) -> PortSpec {
 const WAVES: &[&str] = &["sine", "tri", "saw", "square"];
 
 /// Instrument modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 23] = [
+pub const MODULES: [(&str, &str); 24] = [
     (NOTE_IN, "note in"),
     (VCO, "vco"),
     (NOISE, "noise"),
@@ -83,6 +86,7 @@ pub const MODULES: [(&str, &str); 23] = [
     (VOICE_OUT, "voice out"),
     (RING, "ring mod"),
     (FOLD, "folder"),
+    (SPREAD, "spread"),
     (CV_MIX, "cv mix"),
     (ATTEN, "attenuvert"),
     (QUANTIZE, "quantizer"),
@@ -100,7 +104,8 @@ pub const MODULES: [(&str, &str); 23] = [
 /// Ports of an instrument module kind.
 pub fn ports(kind: &str) -> &'static [PortSpec] {
     use PortKind::*;
-    const NOTE_IN_PORTS: [PortSpec; 3] = [output("pitch", Mod), output("gate", Mod), output("vel", Mod)];
+    const NOTE_IN_PORTS: [PortSpec; 5] =
+        [output("pitch", Mod), output("gate", Mod), output("vel", Mod), output("pan", Mod), output("gain", Mod)];
     const VCO_PORTS: [PortSpec; 3] = [input("pitch", Mod), input("fm", Mod), output("out", Audio)];
     const OUT_ONLY: [PortSpec; 1] = [output("out", Audio)];
     const MIXER_PORTS: [PortSpec; 4] = [input("1", Audio), input("2", Audio), input("3", Audio), output("out", Audio)];
@@ -121,6 +126,7 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
     const DIV_PORTS: [PortSpec; 3] = [input("clock", Mod), input("reset", Mod), output("out", Mod)];
     const RING_PORTS: [PortSpec; 3] = [input("in", Audio), input("carrier", Audio), output("out", Audio)];
     const FOLD_PORTS: [PortSpec; 3] = [input("in", Audio), input("fold", Mod), output("out", Audio)];
+    const SPREAD_PORTS: [PortSpec; 3] = [input("in", Mod), output("out", Mod), output("place", Mod)];
     match kind {
         NOTE_IN => &NOTE_IN_PORTS,
         VCO => &VCO_PORTS,
@@ -142,6 +148,7 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         CLOCK_DIV => &DIV_PORTS,
         RING => &RING_PORTS,
         FOLD => &FOLD_PORTS,
+        SPREAD => &SPREAD_PORTS,
         _ => &[],
     }
 }
@@ -208,6 +215,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("bias", "bias", -1.0, 1.0, 0.0, Unit::Bipolar),
         p("amount", "mod amt", -1.0, 1.0, 0.5, Unit::Bipolar),
     ];
+    const SPREAD_P: [ParamSpec; 1] = [p("amount", "amount", -1.0, 1.0, 0.1, Unit::Bipolar)];
     const VOICE_OUT_P: [ParamSpec; 2] =
         [p("level", "level", -60.0, 6.0, -6.0, Unit::Db), p("pan", "pan", -1.0, 1.0, 0.0, Unit::Pan)];
     const DRUM_P: [ParamSpec; 3] = [
@@ -257,6 +265,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         CLOCK_DIV => &DIV_P,
         RING => &RING_P,
         FOLD => &FOLD_P,
+        SPREAD => &SPREAD_P,
         _ => &[],
     }
 }
@@ -360,7 +369,7 @@ pub fn bipolar_out(kind: &str, port: &str) -> bool {
         (kind, port),
         (ADSR, _)
             | (LFO, "uni")
-            | (NOTE_IN, "gate" | "vel")
+            | (NOTE_IN, "gate" | "vel" | "gain")
             | (COMPARE, _)
             | (LOGIC, _)
             | (CLOCK_DIV, _)

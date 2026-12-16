@@ -17,7 +17,7 @@ const VOICES: usize = 8;
 
 fn old_patch() -> Patch {
     let mut note = VModule::new(VKind::NoteIn);
-    note.outs = [0, 1, 2];
+    note.outs = [0, 1, 2, NONE, NONE];
     note.params[0] = VOICES as f32;
     let mut vco1 = VModule::new(VKind::Vco);
     vco1.ins[0] = 0;

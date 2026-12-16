@@ -14,7 +14,7 @@
 
 use sat_dsp::bass808::{self, Bass808};
 use sat_dsp::drums::{self, Kit, Pad};
-use sat_dsp::{Adsr, AdsrParams, Mode, Noise, Osc, Shape, Svf, db_gain, midi_hz, pan_gains, scale};
+use sat_dsp::{Adsr, AdsrParams, Mode, Noise, Osc, Shape, Svf, db_gain, pan_gains, scale};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -33,6 +33,8 @@ pub const MAX_PARAMS: usize = 10;
 pub const MAX_VOICES: usize = 16;
 /// An unconnected input.
 pub const NONE: u8 = u8::MAX;
+/// Most outputs per module.
+pub const MAX_OUTS: usize = 5;
 /// Most modulation routes in a patch.
 pub const MAX_ROUTES: usize = 16;
 /// Samples between modulation updates; values glide linearly in between.
@@ -42,7 +44,8 @@ pub const MOD_TICK: u32 = 16;
 /// the order they appear in [`VModule`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VKind {
-    /// Outputs pitch (MIDI, fractional), gate (0/1), velocity. Params: voices, transpose.
+    /// Outputs pitch (MIDI, fractional), gate (0/1), velocity, and the
+    /// note's pan (-1–1) and gain expressions. Params: voices, transpose.
     NoteIn,
     /// In: pitch, fm. Out: audio. Params: wave, tune (st), fine (cents), fm amount, level.
     Vco,
@@ -89,6 +92,11 @@ pub enum VKind {
     Ring,
     /// In: audio, fold mod. Out: folded audio. Params: fold, bias, mod amount.
     Fold,
+    /// In: signal (default 0). Out: the signal plus amount × the voice's
+    /// place among the voices (-1 for the first, 1 for the last), and that
+    /// place on its own. Spreads a detune or a pan across the voices.
+    /// Params: amount.
+    Spread,
 }
 
 /// One module of a patch.
@@ -99,7 +107,7 @@ pub struct VModule {
     /// Input registers ([`NONE`] if unconnected).
     pub ins: [u8; 4],
     /// Output registers ([`NONE`] if unused).
-    pub outs: [u8; 3],
+    pub outs: [u8; MAX_OUTS],
     /// Parameter values.
     pub params: [f32; MAX_PARAMS],
 }
@@ -107,7 +115,7 @@ pub struct VModule {
 impl VModule {
     /// A module with no connections and all parameters zero.
     pub fn new(kind: VKind) -> VModule {
-        VModule { kind, ins: [NONE; 4], outs: [NONE; 3], params: [0.0; MAX_PARAMS] }
+        VModule { kind, ins: [NONE; 4], outs: [NONE; MAX_OUTS], params: [0.0; MAX_PARAMS] }
     }
 }
 
@@ -676,47 +684,78 @@ impl Instrument {
             run_block(patch, plan, voices, scratch, sr, out, off + from, len - from);
             return;
         }
+        // the drum rack, the sampler, the 808 and a patch with feedback run
+        // a stretch at a time too, between the notes that start in it
+        let Instrument { seq, clock, engine } = self;
+        let mut from = 0;
         for k in 0..len {
-            if let Some(t0) = pos {
-                let t = t0 + k as i64;
-                let Instrument { seq, clock, engine } = self;
-                seq.step(t, |c| match c {
+            let Some(t0) = pos else { break };
+            seq.step(t0 + k as i64, |c| {
+                if from < k {
+                    run_native(engine, sr, out, off + from, k - from);
+                    from = k;
+                }
+                match c {
                     Cue::Cut => release(engine),
                     Cue::Start(e) => start(engine, clock, e, sr),
-                });
+                }
+            });
+        }
+        run_native(engine, sr, out, off + from, len - from);
+    }
+}
+
+/// Runs `len` samples of an instrument that is not a block-run patch into
+/// `out` from `off`.
+fn run_native(engine: &mut Engine, sr: f32, out: &mut crate::Buf, off: usize, len: usize) {
+    let (ol, or) = (&mut out.l[off..off + len], &mut out.r[off..off + len]);
+    match engine {
+        Engine::Patch { patch, voices, .. } => {
+            for (a, b) in ol.iter_mut().zip(or.iter_mut()) {
+                let (l, r) = run_patch(patch, voices, sr);
+                *a += l;
+                *b += r;
             }
-            let (l, r) = match &mut self.engine {
-                Engine::Patch { patch, voices, .. } => run_patch(patch, voices, sr),
-                Engine::Drums { kit, level, voices, on, lr, .. } => {
-                    let (mut sl, mut sr_) = (0.0, 0.0);
-                    for i in 0..MAX_VOICES {
-                        if on[i] {
-                            let s = voices[i].next(kit, sr);
-                            sl += s * lr[i].0;
-                            sr_ += s * lr[i].1;
-                            if voices[i].done(kit, sr) {
-                                on[i] = false;
-                            }
+        }
+        Engine::Drums { kit, level, voices, on, lr, .. } => {
+            for (a, b) in ol.iter_mut().zip(or.iter_mut()) {
+                let (mut sl, mut sr_) = (0.0, 0.0);
+                for i in 0..MAX_VOICES {
+                    if on[i] {
+                        let s = voices[i].next(kit, sr);
+                        sl += s * lr[i].0;
+                        sr_ += s * lr[i].1;
+                        if voices[i].done(kit, sr) {
+                            on[i] = false;
                         }
                     }
-                    (sl * *level, sr_ * *level)
                 }
-                Engine::Sampler(s) => s.next(sr),
-                Engine::Bass { voice, params, lr } => {
-                    let p = bass808::Params {
-                        tune: params[1],
-                        decay: params[2],
-                        glide: params[3],
-                        punch: params[4],
-                        drive: params[5],
-                        tone: params[6],
-                    };
-                    let y = voice.next(&p, sr) * db_gain(params[0]);
-                    (y * lr.0, y * lr.1)
-                }
+                *a += sl * *level;
+                *b += sr_ * *level;
+            }
+        }
+        Engine::Sampler(s) => {
+            for (a, b) in ol.iter_mut().zip(or.iter_mut()) {
+                let (l, r) = s.next(sr);
+                *a += l;
+                *b += r;
+            }
+        }
+        Engine::Bass { voice, params, lr } => {
+            let p = bass808::Params {
+                tune: params[1],
+                decay: params[2],
+                glide: params[3],
+                punch: params[4],
+                drive: params[5],
+                tone: params[6],
             };
-            out.l[off + k] += l;
-            out.r[off + k] += r;
+            let g = db_gain(params[0]);
+            for (a, b) in ol.iter_mut().zip(or.iter_mut()) {
+                let y = voice.next(&p, sr) * g;
+                *a += y * lr.0;
+                *b += y * lr.1;
+            }
         }
     }
 }
@@ -780,9 +819,21 @@ fn mod_after(patch: &Patch, v: &mut PVoice, voice: usize) {
     v.tick = v.tick.wrapping_add(1);
 }
 
+/// A MIDI pitch's frequency, with the fast `exp2` (the patch runners use
+/// it in place of [`sat_dsp::midi_hz`]).
+fn hz(pitch: f32) -> f32 {
+    440.0 * ((pitch - 69.0) / 12.0).exp2()
+}
+
+/// Voice `vi`'s place among `n` voices: -1 for the first, 1 for the last.
+fn place(vi: usize, n: usize) -> f32 {
+    if n > 1 { vi as f32 / (n - 1) as f32 * 2.0 - 1.0 } else { 0.0 }
+}
+
 /// One sample of every active voice; returns the stereo sum.
 fn run_patch(patch: &Patch, voices: &mut [PVoice; MAX_VOICES], sr: f32) -> (f32, f32) {
     let env = patch.has_env();
+    let nv = patch.voices();
     let (mut l, mut r) = (0.0, 0.0);
     for (vi, v) in voices.iter_mut().enumerate().filter(|(_, v)| v.active) {
         let gate = v.remaining >= 0;
@@ -818,7 +869,7 @@ fn run_patch(patch: &Patch, voices: &mut [PVoice; MAX_VOICES], sr: f32) -> (f32,
                 VKind::Vco => {
                     let pitch = ins(0, v.pitch) + p[1] + p[2] / 100.0;
                     let pm = ins(1, 0.0) * p[3];
-                    (st.osc.next(Shape::from_index(p[0]), midi_hz(pitch) / sr, pm) * p[4], 0.0, 0.0)
+                    (st.osc.next(Shape::from_index(p[0]), hz(pitch) / sr, pm) * p[4], 0.0, 0.0)
                 }
                 VKind::Noise => (st.noise.sample() * p[0], 0.0, 0.0),
                 VKind::Mixer => {
@@ -826,8 +877,8 @@ fn run_patch(patch: &Patch, voices: &mut [PVoice; MAX_VOICES], sr: f32) -> (f32,
                 }
                 VKind::Filter => {
                     let oct = ins(1, 0.0) * p[3] * 5.0 + (v.pitch - 60.0) / 12.0 * p[4];
-                    let hz = p[1] * 2f32.powf(oct);
-                    (st.svf.process(ins(0, 0.0), hz, p[2], sr, Mode::from_index(p[0])), 0.0, 0.0)
+                    let hz = p[1] * oct.exp2();
+                    (st.svf.process_g(ins(0, 0.0), Svf::g(hz, sr), p[2], Mode::from_index(p[0])), 0.0, 0.0)
                 }
                 VKind::Adsr => {
                     let ap = AdsrParams { a: p[0], d: p[1], s: p[2], r: p[3] };
@@ -842,7 +893,7 @@ fn run_patch(patch: &Patch, voices: &mut [PVoice; MAX_VOICES], sr: f32) -> (f32,
                         st.osc.phase = 0.0;
                     }
                     st.hi = sync;
-                    let hz = p[0] * 2f32.powf(ins(0, 0.0).clamp(-2.0, 2.0) * 4.0);
+                    let hz = p[0] * (ins(0, 0.0).clamp(-2.0, 2.0) * 4.0).exp2();
                     let y = st.osc.next(Shape::from_index(p[1]), hz / sr, 0.0);
                     (y * p[2], (y + 1.0) * 0.5 * p[2], 0.0)
                 }
@@ -942,8 +993,13 @@ fn run_patch(patch: &Patch, voices: &mut [PVoice; MAX_VOICES], sr: f32) -> (f32,
                     let y = (core::f32::consts::FRAC_PI_2 * (ins(0, 0.0) * gain + p[1])).sin();
                     (y, 0.0, 0.0)
                 }
+                VKind::Spread => {
+                    let at = place(vi, nv);
+                    (ins(0, 0.0) + p[0] * at, at, 0.0)
+                }
             };
-            for (j, o) in [o0, o1, o2].into_iter().enumerate() {
+            let (o3, o4) = if m.kind == VKind::NoteIn { (v.pan, v.gain) } else { (0.0, 0.0) };
+            for (j, o) in [o0, o1, o2, o3, o4].into_iter().enumerate() {
                 if m.outs[j] != NONE {
                     v.regs[m.outs[j] as usize] = o;
                 }
@@ -1102,7 +1158,7 @@ fn run_voice(patch: &Patch, plan: &Plan, v: &mut PVoice, vi: usize, sc: &mut Scr
             sc.regs[r][s0..s1].fill(v.regs[r]);
         }
         for (i, m) in patch.mods.iter().enumerate() {
-            run_module(patch, i, m, v, sc, sr, s0, s1, &mut cst);
+            run_module(patch, i, m, v, vi, sc, sr, s0, s1, &mut cst);
         }
         let mut written = plan.written;
         while written != 0 {
@@ -1181,6 +1237,7 @@ fn run_module(
     i: usize,
     m: &VModule,
     v: &mut PVoice,
+    vi: usize,
     sc: &mut Scratch,
     sr: f32,
     s0: usize,
@@ -1188,7 +1245,7 @@ fn run_module(
     cst: &mut u64,
 ) {
     let st = &mut v.st[i];
-    let (pitch, vel) = (v.pitch, v.vel);
+    let (pitch, vel, pan, gain) = (v.pitch, v.vel, v.pan, v.gain);
     let fixed = patch.routed & (1 << i) == 0;
     let before = *cst;
     let holds = |j: usize| m.ins[j] == NONE || before & (1 << m.ins[j]) != 0;
@@ -1212,15 +1269,26 @@ fn run_module(
         VKind::NoteIn => {
             let gate = sc.gate[s0];
             if sc.gate[s0..s1].iter().all(|&g| g == gate) {
-                mark(cst, &[0, 1, 2]);
+                mark(cst, &[0, 1, 2, 3, 4]);
             } else {
-                mark(cst, &[0, 2]);
+                mark(cst, &[0, 2, 3, 4]);
             }
+            for (j, x) in [(0, pitch), (2, vel), (3, pan), (4, gain)] {
+                if m.outs[j] != NONE {
+                    sc.regs[m.outs[j] as usize][s0..s1].fill(x);
+                }
+            }
+            if m.outs[1] != NONE {
+                for k in s0..s1 {
+                    sc.regs[m.outs[1] as usize][k] = if sc.gate[k] { 1.0 } else { 0.0 };
+                }
+            }
+            return;
         }
         VKind::Vco if fixed && holds(0) && holds(1) => {
             let pitch = at0(0, pitch) + p[1] + p[2] / 100.0;
             let pm = at0(1, 0.0) * p[3];
-            let (shape, inc) = (Shape::from_index(p[0]), midi_hz(pitch) / sr);
+            let (shape, inc) = (Shape::from_index(p[0]), hz(pitch) / sr);
             if m.outs[0] != NONE {
                 for y in &mut sc.regs[m.outs[0] as usize][s0..s1] {
                     *y = st.osc.next(shape, inc, pm) * p[4];
@@ -1234,7 +1302,7 @@ fn run_module(
         }
         VKind::Vco if fixed && holds(0) => {
             let pitch = at0(0, pitch) + p[1] + p[2] / 100.0;
-            let (shape, inc) = (Shape::from_index(p[0]), midi_hz(pitch) / sr);
+            let (shape, inc) = (Shape::from_index(p[0]), hz(pitch) / sr);
             for k in s0..s1 {
                 let pm = reg_at(sc, m.ins[1], k, 0.0) * p[3];
                 let y = st.osc.next(shape, inc, pm) * p[4];
@@ -1285,13 +1353,13 @@ fn run_module(
         VKind::Filter if fixed => {
             let key = (pitch - 60.0) / 12.0 * p[4];
             let mode = Mode::from_index(p[0]);
-            let fixed_hz = holds(1).then(|| p[1] * 2f32.powf(at0(1, 0.0) * p[3] * 5.0 + key));
+            let fixed_g = holds(1).then(|| Svf::g(p[1] * (at0(1, 0.0) * p[3] * 5.0 + key).exp2(), sr));
             for k in s0..s1 {
-                let hz = match fixed_hz {
-                    Some(hz) => hz,
-                    None => p[1] * 2f32.powf(reg_at(sc, m.ins[1], k, 0.0) * p[3] * 5.0 + key),
+                let g = match fixed_g {
+                    Some(g) => g,
+                    None => Svf::g(p[1] * (reg_at(sc, m.ins[1], k, 0.0) * p[3] * 5.0 + key).exp2(), sr),
                 };
-                let y = st.svf.process(reg_at(sc, m.ins[0], k, 0.0), hz, p[2], sr, mode);
+                let y = st.svf.process_g(reg_at(sc, m.ins[0], k, 0.0), g, p[2], mode);
                 if m.outs[0] != NONE {
                     sc.regs[m.outs[0] as usize][k] = y;
                 }
@@ -1317,11 +1385,15 @@ fn run_module(
         };
     }
     match m.kind {
-        VKind::NoteIn => each!(|k, _p, _ins, g| (pitch, g, vel)),
+        VKind::NoteIn => {}
+        VKind::Spread => {
+            let at = place(vi, patch.voices());
+            each!(|k, p, ins, _g| (ins(0, 0.0) + p[0] * at, at, 0.0))
+        }
         VKind::Vco => each!(|k, p, ins, _g| {
             let pitch = ins(0, pitch) + p[1] + p[2] / 100.0;
             let pm = ins(1, 0.0) * p[3];
-            (st.osc.next(Shape::from_index(p[0]), midi_hz(pitch) / sr, pm) * p[4], 0.0, 0.0)
+            (st.osc.next(Shape::from_index(p[0]), hz(pitch) / sr, pm) * p[4], 0.0, 0.0)
         }),
         VKind::Noise => each!(|k, p, _ins, _g| (st.noise.sample() * p[0], 0.0, 0.0)),
         VKind::Mixer => each!(|k, p, ins, _g| (
@@ -1331,8 +1403,8 @@ fn run_module(
         )),
         VKind::Filter => each!(|k, p, ins, _g| {
             let oct = ins(1, 0.0) * p[3] * 5.0 + (pitch - 60.0) / 12.0 * p[4];
-            let hz = p[1] * 2f32.powf(oct);
-            (st.svf.process(ins(0, 0.0), hz, p[2], sr, Mode::from_index(p[0])), 0.0, 0.0)
+            let hz = p[1] * oct.exp2();
+            (st.svf.process_g(ins(0, 0.0), Svf::g(hz, sr), p[2], Mode::from_index(p[0])), 0.0, 0.0)
         }),
         VKind::Adsr => {
             for k in s0..s1 {
@@ -1355,7 +1427,7 @@ fn run_module(
                 st.osc.phase = 0.0;
             }
             st.hi = sync;
-            let hz = p[0] * 2f32.powf(ins(0, 0.0).clamp(-2.0, 2.0) * 4.0);
+            let hz = p[0] * (ins(0, 0.0).clamp(-2.0, 2.0) * 4.0).exp2();
             let y = st.osc.next(Shape::from_index(p[1]), hz / sr, 0.0);
             (y * p[2], (y + 1.0) * 0.5 * p[2], 0.0)
         }),
@@ -1460,7 +1532,7 @@ mod tests {
     fn simple_patch() -> Patch {
         // note in -> vco -> vca <- adsr ; vca -> voice out
         let mut note = VModule::new(VKind::NoteIn);
-        note.outs = [0, 1, 2];
+        note.outs = [0, 1, 2, NONE, NONE];
         note.params[0] = 4.0;
         let mut vco = VModule::new(VKind::Vco);
         vco.ins[0] = 0;
@@ -1547,14 +1619,14 @@ mod tests {
         let mut p = simple_patch();
         p.mods[0].params[0] = 8.0;
         let mut lfo = VModule::new(VKind::Lfo);
-        lfo.outs = [6, 7, NONE];
+        lfo.outs = [6, 7, NONE, NONE, NONE];
         lfo.params[..3].copy_from_slice(&[5.0, 0.0, 1.0]);
         let mut rnd = VModule::new(VKind::Random);
-        rnd.outs = [8, 9, NONE];
+        rnd.outs = [8, 9, NONE, NONE, NONE];
         rnd.params[..2].copy_from_slice(&[9.0, 1.0]);
         let mut q = VModule::new(VKind::Quantize);
         q.ins = [NONE, 9, NONE, NONE];
-        q.outs = [10, 11, NONE];
+        q.outs = [10, 11, NONE, NONE, NONE];
         q.params[..4].copy_from_slice(&[0.0, 1.0, 0.0, 12.0]);
         let mut sh = VModule::new(VKind::SampleHold);
         sh.ins = [NONE, 11, NONE, NONE];
@@ -1579,6 +1651,34 @@ mod tests {
         let (a, b) = both_ways(p, chord(130, 6_000), 50_000);
         assert!(a.iter().any(|x| *x != 0.0));
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn spread_and_note_expressions_run_the_same_both_ways() {
+        // note in's pitch through a spread to the vco, its gain on a second vca
+        let mut p = simple_patch();
+        p.mods[0].outs = [0, 1, 2, 6, 7];
+        let mut spread = VModule::new(VKind::Spread);
+        spread.ins[0] = 0;
+        spread.outs = [8, 9, NONE, NONE, NONE];
+        spread.params[0] = 0.5;
+        p.mods[1].ins[0] = 8;
+        let mut vca2 = VModule::new(VKind::Vca);
+        vca2.ins = [5, 7, NONE, NONE];
+        vca2.outs[0] = 10;
+        p.mods[4].ins[0] = 10;
+        p.mods.insert(1, spread);
+        p.mods.insert(5, vca2);
+        let (a, b) = both_ways(p.clone(), chord(10, 9_000), 30_000);
+        assert!(a.iter().any(|x| *x != 0.0));
+        assert_eq!(a, b);
+        // the spread moves the sound; without it the patch plays as before
+        p.mods[1].params[0] = 0.0;
+        let (c, _) = both_ways(p, chord(10, 9_000), 30_000);
+        assert_ne!(a, c);
+        assert_eq!(place(0, 4), -1.0);
+        assert_eq!(place(3, 4), 1.0);
+        assert_eq!(place(0, 1), 0.0);
     }
 
     #[test]
@@ -1677,7 +1777,7 @@ mod tests {
 
     fn note_in() -> VModule {
         let mut n = VModule::new(VKind::NoteIn);
-        n.outs = [0, 1, 2];
+        n.outs = [0, 1, 2, NONE, NONE];
         n.params[0] = 1.0;
         n
     }
@@ -1690,7 +1790,7 @@ mod tests {
     fn the_quantizer_snaps_pitch_and_triggers_on_change() {
         let mut q = VModule::new(VKind::Quantize);
         q.ins[0] = 0;
-        q.outs = [3, 4, NONE];
+        q.outs = [3, 4, NONE, NONE, NONE];
         q.params[..4].copy_from_slice(&[0.0, 1.0, 0.0, 12.0]); // c major
         let v = probe(vec![note_in(), q], 3, 61, 512);
         assert!((v[300] - 60.0).abs() < 1e-4, "c# to c: {}", v[300]);
@@ -1711,7 +1811,7 @@ mod tests {
     fn sample_and_hold_holds_noise_until_the_next_trigger() {
         // an lfo square as the trigger, 100 Hz
         let mut lfo = VModule::new(VKind::Lfo);
-        lfo.outs = [3, NONE, NONE];
+        lfo.outs = [3, NONE, NONE, NONE, NONE];
         lfo.params[..3].copy_from_slice(&[100.0, 3.0, 1.0]);
         let mut sh = VModule::new(VKind::SampleHold);
         sh.ins[1] = 3;
@@ -1736,14 +1836,14 @@ mod tests {
         let mut sl2 = sl;
         sl2.ins[0] = 5;
         let mut lfo = VModule::new(VKind::Lfo);
-        lfo.outs = [NONE, 5, NONE];
+        lfo.outs = [NONE, 5, NONE, NONE, NONE];
         lfo.params[..3].copy_from_slice(&[10.0, 3.0, 1.0]); // square, 0–1
         let v = probe(vec![note_in(), lfo, sl2], 3, 60, 4800);
         // the square drops at 2400; half the fall time later the slew is about 10% of the way down
         assert!((v[2399] - 1.0).abs() < 1e-3);
         assert!(v[2400 + 240] > 0.05 && v[2400 + 240] < 0.2, "{}", v[2640]);
         let mut rnd = VModule::new(VKind::Random);
-        rnd.outs = [3, 4, NONE];
+        rnd.outs = [3, 4, NONE, NONE, NONE];
         rnd.params[..2].copy_from_slice(&[10.0, 1.0]);
         let step = probe(vec![note_in(), rnd], 3, 60, 48_000);
         let mut held = step[200..47_000].to_vec();
@@ -1757,7 +1857,7 @@ mod tests {
     #[test]
     fn clock_division_and_logic() {
         let mut lfo = VModule::new(VKind::Lfo);
-        lfo.outs = [3, NONE, NONE];
+        lfo.outs = [3, NONE, NONE, NONE, NONE];
         lfo.params[..3].copy_from_slice(&[100.0, 3.0, 1.0]);
         let mut div = VModule::new(VKind::ClockDiv);
         div.ins[0] = 3;
@@ -1770,7 +1870,7 @@ mod tests {
         // clock and divided: and is the divided pulses, xor the rest
         let mut lg = VModule::new(VKind::Logic);
         lg.ins = [3, 4, NONE, NONE];
-        lg.outs = [5, 6, 7];
+        lg.outs = [5, 6, 7, NONE, NONE];
         let and = probe(vec![note_in(), lfo, div, lg], 5, 60, 48_000);
         let xor = probe(vec![note_in(), lfo, div, lg], 7, 60, 48_000);
         assert_eq!(rising(&and), d);

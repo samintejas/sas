@@ -27,10 +27,10 @@ use sat_doc::sat_time::{PPQ, TempoMap, Ticks};
 use sat_doc::*;
 use sat_engine::{
     AudioPlayer, AudioSeg, AutoClips, AutoCurve, AutoPoint, AutoSpan, Automation, ClipAuto, ClipEnvelope, Command,
-    FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel, Instrument, MAX_FX, MAX_FX_REGS, MAX_MODS, MAX_PARAMS,
-    MAX_REGS, Meter, ModCurve, ModTap, Monitor, MonitorMode, NONE, NodeId, NodeKind, NoteEvent, Param, ParamAuto,
-    ParamMod, Patch, Route, Sample, Schedule, ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, VKind, VModule,
-    WarpMap, Wave, db_to_gain,
+    FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel, Instrument, MAX_FX, MAX_FX_REGS, MAX_MODS, MAX_OUTS,
+    MAX_PARAMS, MAX_REGS, Meter, ModCurve, ModTap, Monitor, MonitorMode, NONE, NodeId, NodeKind, NoteEvent, Param,
+    ParamAuto, ParamMod, Patch, Route, Sample, Schedule, ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, VKind,
+    VModule, WarpMap, Wave, db_to_gain,
 };
 use sat_modules::instrument as ins;
 use sat_modules::rack;
@@ -533,6 +533,7 @@ fn vkind(kind: &str) -> Option<VKind> {
         ins::CLOCK_DIV => VKind::ClockDiv,
         ins::RING => VKind::Ring,
         ins::FOLD => VKind::Fold,
+        ins::SPREAD => VKind::Spread,
         _ => return None,
     })
 }
@@ -643,7 +644,7 @@ pub fn build_patch(doc: &Document, grid: ZoneId) -> Option<(Patch, Vec<ModuleId>
         for (j, r) in i.iter().take(4).enumerate() {
             vm.ins[j] = *r;
         }
-        for (j, r) in o.iter().take(3).enumerate() {
+        for (j, r) in o.iter().take(MAX_OUTS).enumerate() {
             vm.outs[j] = *r;
         }
         vm.params = param_values(doc, m);
@@ -1407,7 +1408,7 @@ mod tests {
             assert!(vkind(k).is_some(), "{k} has no voice module");
             let ports = sat_modules::ports(k);
             assert!(ports.iter().filter(|p| p.input).count() <= 4, "{k} inputs");
-            assert!(ports.iter().filter(|p| !p.input).count() <= 3, "{k} outputs");
+            assert!(ports.iter().filter(|p| !p.input).count() <= MAX_OUTS, "{k} outputs");
             assert!(sat_modules::params_of(k).len() <= MAX_PARAMS, "{k} params");
         }
         for (k, _) in sat_modules::fx::MODULES {
