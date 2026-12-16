@@ -291,7 +291,7 @@ mod tests {
 
     #[test]
     fn notes_repitch_from_the_root_and_gate_mode_stops_on_release() {
-        let ev = vec![NoteEvent { at: 0, len: 24_000, pitch: 72, velocity: 1.0, expr: crate::NoteExpr::NONE }];
+        let ev = vec![NoteEvent { at: 0, len: 24_000, pitch: 72, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0 }];
         let mut i = Instrument::sampler(ev, Some(sine()), params(0.0));
         let v = render(&mut i, 48_000);
         // an octave up plays the sine at 200 Hz, twice as fast
@@ -301,7 +301,7 @@ mod tests {
 
     #[test]
     fn one_shots_play_out_and_loops_hold() {
-        let short = vec![NoteEvent { at: 0, len: 100, pitch: 60, velocity: 1.0, expr: crate::NoteExpr::NONE }];
+        let short = vec![NoteEvent { at: 0, len: 100, pitch: 60, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0 }];
         let mut one = Instrument::sampler(short, Some(sine()), params(1.0));
         let v = render(&mut one, 60_000);
         assert!(v[40_000..47_000].iter().any(|x| x.abs() > 0.5), "plays to the end");
@@ -310,7 +310,8 @@ mod tests {
         let mut p = params(2.0);
         p[3] = 0.1; // start a little in
         p[8] = 0.503; // and loop the second half, from a point that does not line up with the end
-        let long = vec![NoteEvent { at: 0, len: 96_000, pitch: 60, velocity: 1.0, expr: crate::NoteExpr::NONE }];
+        let long =
+            vec![NoteEvent { at: 0, len: 96_000, pitch: 60, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0 }];
         let mut lp = Instrument::sampler(long, Some(sine()), p);
         let v = render(&mut lp, 100_000);
         assert!(v[80_000..90_000].iter().any(|x| x.abs() > 0.5), "still sounding past the sound's end");
@@ -321,7 +322,7 @@ mod tests {
 
     #[test]
     fn velocity_and_live_params() {
-        let ev = vec![NoteEvent { at: 0, len: 4_800, pitch: 60, velocity: 0.5, expr: crate::NoteExpr::NONE }];
+        let ev = vec![NoteEvent { at: 0, len: 4_800, pitch: 60, velocity: 0.5, expr: crate::NoteExpr::NONE, lane: 0 }];
         let mut p = params(0.0);
         p[7] = 1.0;
         let mut i = Instrument::sampler(ev, Some(sine()), p);
@@ -334,7 +335,7 @@ mod tests {
         assert!(v.iter().all(|x| x.abs() < 1e-4));
         // no sound loaded: silent, no panic
         let mut none = Instrument::sampler(
-            vec![NoteEvent { at: 0, len: 10, pitch: 60, velocity: 1.0, expr: crate::NoteExpr::NONE }],
+            vec![NoteEvent { at: 0, len: 10, pitch: 60, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0 }],
             None,
             p,
         );
@@ -346,7 +347,8 @@ mod tests {
         // four steps of level: slice k is a plateau at (k + 1) / 4
         let d: Vec<f32> = (0..48_000).map(|i| (i / 12_000 + 1) as f32 / 4.0).collect();
         let snd = Arc::new(Sample::from_interleaved(48_000.0, 1, &d));
-        let note = |at, pitch| NoteEvent { at, len: 30_000, pitch, velocity: 1.0, expr: crate::NoteExpr::NONE };
+        let note =
+            |at, pitch| NoteEvent { at, len: 30_000, pitch, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0 };
         // slice 2 at 0, slice 0 later, and a note past the last slice that stays silent
         let ev = vec![note(0, SLICE_BASE + 2), note(20_000, SLICE_BASE), note(40_000, SLICE_BASE + 9)];
         let slices: Arc<[u64]> = Arc::from([0u64, 12_000, 24_000, 36_000]);

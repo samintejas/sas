@@ -5554,7 +5554,7 @@ impl App {
             .zones
             .get(&zone)
             .and_then(|z| doc.tracks.get(&z.track))
-            .map(|t| std::iter::once(zone).chain(t.fx_zones.front().copied().filter(|f| *f != zone)).collect())
+            .map(|t| [t.source_zone, t.instrument_zone, t.fx_zones.front().copied()].into_iter().flatten().collect())
             .unwrap_or_else(|| vec![zone]);
         for m in zones
             .iter()
@@ -6255,8 +6255,10 @@ impl App {
                 }
             }
             PatchDrag::Wire { from, detach, .. } => {
-                let target = self.grid_layout.as_ref().and_then(|l| l.inlet_near(self.cursor));
                 let doc = self.history.doc();
+                // only notes go into a clip's inlet
+                let notes = patch::port_kind(doc, from.module, &from.port) == PortKind::Notes;
+                let target = self.grid_layout.as_ref().and_then(|l| l.inlet_near(self.cursor)).filter(|_| notes);
                 let mut ops = Vec::new();
                 if let Some(id) = detach {
                     if target.is_some_and(|c| doc.inlet_cable(c).is_some_and(|k| k.id == id)) {

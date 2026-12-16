@@ -27,10 +27,10 @@ use sat_doc::sat_time::{PPQ, TempoMap, Ticks};
 use sat_doc::*;
 use sat_engine::{
     AudioPlayer, AudioSeg, AutoClips, AutoCurve, AutoPoint, AutoSpan, Automation, ClipAuto, ClipEnvelope, Command,
-    FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel, Instrument, MAX_EXPORTS, MAX_FX, MAX_FX_REGS, MAX_MODS,
-    MAX_OUTS, MAX_PARAMS, MAX_REGS, Meter, ModCurve, ModTap, Monitor, MonitorMode, NONE, NodeId, NodeKind, NoteEvent,
-    Param, ParamAuto, ParamMod, Patch, Route, Sample, Schedule, ScheduleBuilder, SessionClip, Strip, Synth, SynthParam,
-    Taps, VKind, VModule, WarpMap, Wave, db_to_gain,
+    FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel, Instrument, MAX_EXPORTS, MAX_FX, MAX_FX_REGS, MAX_LANES,
+    MAX_MODS, MAX_OUTS, MAX_PARAMS, MAX_REGS, Meter, ModCurve, ModTap, Monitor, MonitorMode, NONE, NodeId, NodeKind,
+    NoteEvent, Param, ParamAuto, ParamMod, Patch, Route, Sample, Schedule, ScheduleBuilder, SessionClip, Strip, Synth,
+    SynthParam, Taps, VKind, VModule, WarpMap, Wave, db_to_gain,
 };
 use sat_modules::instrument as ins;
 use sat_modules::rack;
@@ -266,9 +266,14 @@ fn note_expr(e: &sat_doc::Expr) -> sat_engine::NoteExpr {
 /// Expands one placement of a clip into timeline notes, looping the clip if
 /// it loops, honouring offset, length and note chance.
 pub fn placement_notes(doc: &Document, p: &Placement) -> Vec<TimelineNote> {
+    let Some(feed) = doc.clips.get(&p.clip).and_then(|c| doc.inlet_cable(c.id)) else { return Vec::new() };
+    placement_notes_of(doc, p, feed.from.module)
+}
+
+/// [`placement_notes`] for the notes `module` makes for the clip (which
+/// need not feed it): what a source sends out as CV.
+pub fn placement_notes_of(doc: &Document, p: &Placement, module: ModuleId) -> Vec<TimelineNote> {
     let Some(clip) = doc.clips.get(&p.clip) else { return Vec::new() };
-    let Some(feed) = doc.inlet_cable(clip.id) else { return Vec::new() };
-    let module = feed.from.module;
     let reseeds = sat_modules::reseeds(doc, module);
     let mut notes = sat_modules::effective_notes(doc, module, clip.id);
     let len = clip.length.0;
@@ -552,6 +557,7 @@ fn param_values(doc: &Document, m: &Module) -> [f32; MAX_PARAMS] {
 /// caught in a cycle are left out), with a register for each connected
 /// output: (module, input registers, output registers) in port order.
 #[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 fn graph<'d>(
     doc: &'d Document,
     grid: ZoneId,
@@ -559,8 +565,14 @@ fn graph<'d>(
     max_mods: usize,
     max_regs: usize,
     extra: &[PortRef],
+    foreign: &[ModuleId],
 ) -> Vec<(&'d Module, Vec<u8>, Vec<u8>)> {
-    let mods: Vec<&Module> = doc.modules_on(grid).filter(|m| keep(&m.kind)).collect();
+    // modules of other zones that feed this one come first
+    let mods: Vec<&Module> = foreign
+        .iter()
+        .filter_map(|m| doc.modules.get(m))
+        .chain(doc.modules_on(grid).filter(|m| keep(&m.kind)))
+        .collect();
     let idx = |id: ModuleId| mods.iter().position(|m| m.id == id);
     // edges: (from module, from port) -> (to module, to port)
     let edges: Vec<(usize, &str, usize, &str)> = doc
@@ -646,12 +658,16 @@ pub fn build_patch(doc: &Document, grid: ZoneId) -> Option<(Patch, Vec<ModuleId>
 struct Link {
     exports: Vec<PortRef>,
     taps: Option<Arc<Taps>>,
+    /// Source modules whose notes the patch reads as CV, by lane (lane
+    /// `i + 1` in the note events).
+    lanes: Vec<ModuleId>,
 }
 
 impl Link {
     fn of(doc: &Document, tr: &Track, max_block: usize) -> Link {
+        let lanes = Link::lanes(doc, tr);
         let (Some(ig), Some(fg)) = (tr.instrument_zone, tr.fx_zones.front().copied()) else {
-            return Link::default();
+            return Link { lanes, ..Link::default() };
         };
         let ins = |p: &PortRef| doc.modules.get(&p.module).is_some_and(|m| m.zone == ig);
         let mut exports: Vec<PortRef> = doc
@@ -664,7 +680,25 @@ impl Link {
         exports.dedup();
         exports.truncate(MAX_EXPORTS);
         let taps = (!exports.is_empty()).then(|| Arc::new(Taps::new(exports.len(), max_block)));
-        Link { exports, taps }
+        Link { exports, taps, lanes }
+    }
+
+    /// The source modules whose CV the instrument zone's cables and routes
+    /// read (at most [`MAX_LANES`], in a stable order).
+    fn lanes(doc: &Document, tr: &Track) -> Vec<ModuleId> {
+        let (Some(sg), Some(ig)) = (tr.source_zone, tr.instrument_zone) else { return Vec::new() };
+        let src = |p: &PortRef| doc.modules.get(&p.module).is_some_and(|m| m.zone == sg);
+        let mut lanes: Vec<ModuleId> = doc
+            .cables_on(ig)
+            .map(|k| &k.from)
+            .chain(doc.routes_on(ig).flat_map(|r| std::iter::once(&r.from).chain(r.via.as_ref())))
+            .filter(|p| src(p))
+            .map(|p| p.module)
+            .collect();
+        lanes.sort();
+        lanes.dedup();
+        lanes.truncate(MAX_LANES);
+        lanes
     }
 
     fn index(&self, p: &PortRef) -> Option<u8> {
@@ -694,15 +728,23 @@ fn build_patch_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<(Patc
     }
     let mut out = Vec::new();
     let mut slots = Vec::new();
-    for (m, i, o) in graph(doc, grid, |k| vkind(k).is_some(), MAX_MODS, MAX_REGS, &link.exports) {
-        let mut vm = VModule::new(vkind(&m.kind)?);
+    for (m, i, o) in graph(doc, grid, |k| vkind(k).is_some(), MAX_MODS, MAX_REGS, &link.exports, &link.lanes) {
+        let lane = link.lanes.iter().position(|l| *l == m.id);
+        let mut vm = VModule::new(if lane.is_some() { VKind::CvIn } else { vkind(&m.kind)? });
         for (j, r) in i.iter().take(4).enumerate() {
             vm.ins[j] = *r;
         }
         for (j, r) in o.iter().take(MAX_OUTS).enumerate() {
             vm.outs[j] = *r;
         }
-        vm.params = param_values(doc, m);
+        vm.params = match lane {
+            Some(l) => {
+                let mut p = [0.0; MAX_PARAMS];
+                p[0] = l as f32;
+                p
+            }
+            None => param_values(doc, m),
+        };
         out.push(vm);
         slots.push(m.id);
     }
@@ -812,7 +854,7 @@ fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild>
     }
     let mut out = Vec::new();
     let mut slots = Vec::new();
-    for (m, i, o) in graph(doc, grid, |k| fx_kind(k).is_some(), MAX_FX, MAX_FX_REGS, &[]) {
+    for (m, i, o) in graph(doc, grid, |k| fx_kind(k).is_some(), MAX_FX, MAX_FX_REGS, &[], &[]) {
         let mut fm = FxModule::new(fx_kind(&m.kind)?, m.id.0.as_u128() as u64);
         for (j, r) in i.iter().take(2).enumerate() {
             fm.ins[j] = *r;
@@ -949,7 +991,13 @@ fn build_instrument(
 }
 
 /// A track's clips as session clips: one cycle of each, from its start.
-fn session_clips(doc: &Document, track: TrackId, tempo: &TempoMap, sample_rate: f64) -> Vec<SessionClip> {
+fn session_clips(
+    doc: &Document,
+    track: TrackId,
+    tempo: &TempoMap,
+    sample_rate: f64,
+    lanes: &[ModuleId],
+) -> Vec<SessionClip> {
     let at = |t: Ticks| tempo.tick_to_sample(t, sample_rate).round() as i64;
     doc.clips_on(track)
         .map(|c| {
@@ -960,14 +1008,19 @@ fn session_clips(doc: &Document, track: TrackId, tempo: &TempoMap, sample_rate: 
                 offset: Ticks::ZERO,
                 length: c.length,
             };
-            let events = placement_notes(doc, &p)
-                .iter()
-                .map(|n| NoteEvent {
-                    at: at(n.start),
-                    len: (at(n.end) - at(n.start)).max(1),
-                    pitch: n.pitch,
-                    velocity: n.velocity,
-                    expr: note_expr(&n.expr),
+            let lane_notes = lanes.iter().map(|m| placement_notes_of(doc, &p, *m));
+            let events = std::iter::once(placement_notes(doc, &p))
+                .chain(lane_notes)
+                .enumerate()
+                .flat_map(|(lane, notes)| {
+                    notes.into_iter().map(move |n| NoteEvent {
+                        at: at(n.start),
+                        len: (at(n.end) - at(n.start)).max(1),
+                        pitch: n.pitch,
+                        velocity: n.velocity,
+                        expr: note_expr(&n.expr),
+                        lane: lane as u8,
+                    })
                 })
                 .collect();
             SessionClip { key: clip_key(c.id), events, len: at(c.length).max(1), looped: c.looped }
@@ -1313,16 +1366,20 @@ fn compile_inner(
             TrackKind::Track => {
                 let mut events = Vec::new();
                 for p in doc.placements.values().filter(|p| doc.clips.get(&p.clip).is_some_and(|c| c.track == t)) {
-                    for n in placement_notes(doc, p) {
-                        let at = tick_to_sample(n.start);
-                        let len = (tick_to_sample(n.end) - at).max(1);
-                        events.push(NoteEvent {
-                            at,
-                            len,
-                            pitch: n.pitch,
-                            velocity: n.velocity,
-                            expr: note_expr(&n.expr),
-                        });
+                    let lanes = link.lanes.iter().map(|m| placement_notes_of(doc, p, *m));
+                    for (lane, notes) in std::iter::once(placement_notes(doc, p)).chain(lanes).enumerate() {
+                        for n in notes {
+                            let at = tick_to_sample(n.start);
+                            let len = (tick_to_sample(n.end) - at).max(1);
+                            events.push(NoteEvent {
+                                at,
+                                len,
+                                pitch: n.pitch,
+                                velocity: n.velocity,
+                                expr: note_expr(&n.expr),
+                                lane: lane as u8,
+                            });
+                        }
                     }
                 }
                 let inst = build_instrument(doc, tr, events, sounds, &mut taps, &link).map(|(kind, targets)| {
@@ -1330,7 +1387,7 @@ fn compile_inner(
                     for (target, param) in targets {
                         params.insert(target, (id, param, Conv::Same));
                     }
-                    let clips = session_clips(doc, t, &tempo, sample_rate);
+                    let clips = session_clips(doc, t, &tempo, sample_rate, &link.lanes);
                     let kind = match kind {
                         NodeKind::Instrument(i) => NodeKind::Instrument(Box::new(i.with_clips(clips))),
                         NodeKind::Synth(s) => NodeKind::Synth(Box::new(s.with_clips(clips))),

@@ -16,7 +16,8 @@
 //! the cutoff, `src` selects the lfo; neither leaves the knobs at rest. `focus` puts the cutoff in the inspector (with `SAT_DOCK=right`), `list` opens the filter's
 //! mod list, `map` puts the lfo in mapping mode, `more` adds an lfo route to the amp level with
 //! the envelope as its via and one route read unipolar, `fx` adds an fx filter the lfo moves and a
-//! ring mod fed by the oscillator (cables across zones)
+//! ring mod fed by the oscillator (cables across zones), `cv` a euclid in the source zone whose gate moves the
+//! cutoff and whose cv drives the lfo's rate
 //! `SAT_DOCK=<words>` sets the docked areas: `noleft`, `right` (the inspector in the
 //! sidebar; `macros` also shows it), `collapsed`, `max` (panel maximized), `focus`
 //! (main view zoomed), `tall` (a 480 px panel). Every editor shares the panel's
@@ -536,6 +537,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             demo.doc = h.doc().clone();
             live_mods.insert((filt, "cutoff".to_string()), vec![0.58]);
+        }
+        if words.contains("cv") {
+            // a source's notes as CV: a euclid's gate pumps the cutoff
+            let src = demo.doc.tracks[&track].source_zone.unwrap();
+            let eu = match demo.doc.modules_on(src).find(|m| m.kind == sat_modules::EUCLID) {
+                Some(m) => m.id,
+                None => {
+                    let pos = sat_ui::patch::free_pos(h.doc(), src);
+                    let (id, op) = sat_modules::add_module(h.doc(), src, sat_modules::EUCLID, pos);
+                    h.apply("euclid", [op]).unwrap();
+                    id
+                }
+            };
+            let id = ModRouteId::new();
+            let route = ModRoute::new(id, zone, PortRef::new(eu, "gate"), filter, "cutoff", 0.3);
+            h.apply("route", [Op::SetModRoute { id, route: Some(route) }]).unwrap();
+            if let Some(ops) = sat_modules::patch(h.doc(), &PortRef::new(eu, "cv"), &PortRef::new(lfo, "rate"), None) {
+                h.apply("cv", ops).unwrap();
+            }
+            demo.doc = h.doc().clone();
+            mod_src = Some(eu);
         }
         if words.contains("list") {
             mod_open.push(filter);

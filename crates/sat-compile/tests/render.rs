@@ -914,3 +914,75 @@ fn instrument_signals_reach_the_tracks_fx() {
     let r = ModRoute::new(id, inst, PortRef::new(ring, "out"), ids[2], "cutoff", 0.5);
     assert!(s.h.apply("back route", [Op::SetModRoute { id, route: Some(r) }]).is_err());
 }
+
+#[test]
+fn source_modules_send_their_notes_as_cv() {
+    use sat_modules::instrument as ins;
+    let mut s = song();
+    let tr = s.h.doc().tracks[&s.bass].clone();
+    let (inst, src) = (tr.instrument_zone.unwrap(), tr.source_zone.unwrap());
+    let (ops, ids) = ins::default_patch_ops(inst, &[]);
+    s.h.apply("patch", ops).unwrap();
+    let filter = ids[2];
+    // a euclid nothing plays: its notes only go out as CV
+    let (eu, op) = sat_modules::add_module(s.h.doc(), src, sat_modules::EUCLID, (0.0, 400.0));
+    s.h.apply("euclid", [op]).unwrap();
+    let before = render(s.h.doc(), 48_000);
+    // its gate pumps the filter in time with its steps
+    let id = ModRouteId::new();
+    let route = ModRoute::new(id, inst, PortRef::new(eu, "gate"), filter, "cutoff", 0.5);
+    s.h.apply("route", [Op::SetModRoute { id, route: Some(route) }]).unwrap();
+    let pumped = render(s.h.doc(), 48_000);
+    let diff = pumped.0.iter().zip(&before.0).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+    assert!(diff > 0.01, "the euclid's gate moves the cutoff: {diff}");
+    assert_eq!(render(s.h.doc(), 48_000), pumped, "deterministic");
+    // a copy of the schedule plays it the same
+    let c = compile(s.h.doc(), SR, BLOCK).unwrap();
+    assert_eq!(sat_engine::render(c.schedule.clone(), 0, 48_000, BLOCK), pumped);
+    s.h.apply("unroute", [Op::SetModRoute { id, route: None }]).unwrap();
+    assert_eq!(render(s.h.doc(), 48_000), before, "no route, no change");
+    // a cable from its pitch into the oscillator plays the euclid's notes
+    let ops = sat_modules::patch(s.h.doc(), &PortRef::new(eu, "pitch"), &PortRef::new(ids[1], "pitch"), None)
+        .expect("source to instrument is forward");
+    s.h.apply("pitch", ops).unwrap();
+    assert_ne!(render(s.h.doc(), 48_000), before);
+    // sources don't reach the fx zone, and nothing runs backward into them
+    let fxz = tr.fx_zones[0];
+    let (drive, ops) = sat_modules::fx::insert(s.h.doc(), fxz, sat_modules::fx::DRIVE);
+    s.h.apply("drive", ops).unwrap();
+    assert!(sat_modules::route_zone(s.h.doc(), &PortRef::new(eu, "gate"), drive).is_none());
+    assert!(sat_modules::route_zone(s.h.doc(), &PortRef::new(eu, "gate"), filter) == Some(inst));
+    let lfo = s.h.doc().modules_on(inst).next().unwrap().id;
+    assert!(sat_modules::route_zone(s.h.doc(), &PortRef::new(lfo, "out"), eu).is_none());
+}
+
+#[test]
+fn launched_clips_send_source_cv_too() {
+    use sat_modules::instrument as ins;
+    let mut s = song();
+    let tr = s.h.doc().tracks[&s.bass].clone();
+    let (inst, src) = (tr.instrument_zone.unwrap(), tr.source_zone.unwrap());
+    let (ops, ids) = ins::default_patch_ops(inst, &[]);
+    s.h.apply("patch", ops).unwrap();
+    let (eu, op) = sat_modules::add_module(s.h.doc(), src, sat_modules::EUCLID, (0.0, 400.0));
+    s.h.apply("euclid", [op]).unwrap();
+    let launch = |doc: &Document| {
+        let c = compile(doc, SR, BLOCK).unwrap();
+        let clip = doc.clips_on(s.bass).next().unwrap().id;
+        let (mut e, mut h) = engine(c.schedule.clone(), 16);
+        h.send(c.launch(s.bass, Some(clip), 0).unwrap()).unwrap();
+        h.send(Command::Play).unwrap();
+        let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+        let mut out = Vec::new();
+        for _ in 0..48_000 / BLOCK {
+            e.process(&mut l, &mut r);
+            out.extend_from_slice(&l);
+        }
+        out
+    };
+    let before = launch(s.h.doc());
+    let id = ModRouteId::new();
+    let route = ModRoute::new(id, inst, PortRef::new(eu, "gate"), ids[2], "cutoff", 0.5);
+    s.h.apply("route", [Op::SetModRoute { id, route: Some(route) }]).unwrap();
+    assert_ne!(launch(s.h.doc()), before, "the launched clip's euclid moves the cutoff");
+}

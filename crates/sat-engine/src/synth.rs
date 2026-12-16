@@ -16,6 +16,9 @@ pub struct NoteEvent {
     pub velocity: f32,
     /// Pan and gain, and the ranges rolled each time it plays.
     pub expr: NoteExpr,
+    /// 0 for a note to play; `n` for a note of the `n`th control lane,
+    /// which a patch reads as CV instead (see [`crate::MAX_LANES`]).
+    pub lane: u8,
 }
 
 /// A note's pan and gain, and the random ranges around its velocity, pan
@@ -197,7 +200,7 @@ impl Synth {
     /// Starts (`on`) or releases a note played live, held until released.
     pub(crate) fn live(&mut self, pitch: u8, velocity: f32, on: bool, sr: f64) {
         if on {
-            let e = NoteEvent { at: 0, len: crate::LIVE_HOLD, pitch, velocity, expr: NoteExpr::NONE };
+            let e = NoteEvent { at: 0, len: crate::LIVE_HOLD, pitch, velocity, expr: NoteExpr::NONE, lane: 0 };
             start(&mut self.voices, &mut self.clock, &e, sr);
         } else {
             for v in
@@ -230,7 +233,8 @@ impl Synth {
                 let (voices, clock) = (&mut self.voices, &mut self.clock);
                 self.seq.step(t, |c| match c {
                     crate::sequencer::Cue::Cut => release(voices),
-                    crate::sequencer::Cue::Start(e) => start(voices, clock, e, sr),
+                    crate::sequencer::Cue::Start(e) if e.lane == 0 => start(voices, clock, e, sr),
+                    crate::sequencer::Cue::Start(_) => {}
                 });
             }
             let mut s = 0.0;
