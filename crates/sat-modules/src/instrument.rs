@@ -365,16 +365,17 @@ pub fn default_patch_ops(
 /// lfo or audio) rather than one way (0 to 1, like an envelope, a gate or
 /// velocity): how a modulation route reads it by default.
 pub fn bipolar_out(kind: &str, port: &str) -> bool {
-    !matches!(
-        (kind, port),
-        (ADSR, _)
-            | (LFO, "uni")
-            | (NOTE_IN, "gate" | "vel" | "gain")
-            | (COMPARE, _)
-            | (LOGIC, _)
-            | (CLOCK_DIV, _)
-            | (QUANTIZE, "trig")
-    )
+    !crate::sends_cv(kind)
+        && !matches!(
+            (kind, port),
+            (ADSR, _)
+                | (LFO, "uni")
+                | (NOTE_IN, "gate" | "vel" | "gain")
+                | (COMPARE, _)
+                | (LOGIC, _)
+                | (CLOCK_DIV, _)
+                | (QUANTIZE, "trig")
+        )
 }
 
 #[cfg(test)]

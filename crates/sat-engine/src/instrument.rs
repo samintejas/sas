@@ -42,6 +42,13 @@ pub const MOD_TICK: u32 = 16;
 /// Most signals a patch sends to its track's fx.
 pub const MAX_EXPORTS: usize = 4;
 
+/// Most control lanes a patch reads (source modules sending CV).
+pub const MAX_LANES: usize = 4;
+
+/// What a control lane carries: gate, pitch (MIDI), velocity, and pitch
+/// as 0–1 over C2–C7.
+type Cv = [[f32; 4]; MAX_LANES];
+
 /// Signals a patch sends to its track's fx: each one block long, the
 /// voices summed. The patch writes them before the fx node reads them (the
 /// two run one after the other in the track's task). Kept in atomics so a
@@ -138,6 +145,9 @@ pub enum VKind {
     /// place on its own. Spreads a detune or a pan across the voices.
     /// Params: amount.
     Spread,
+    /// A source module's notes read as CV: no inputs. Out: (unused),
+    /// gate, pitch, velocity, pitch 0–1. Params: lane (0-based).
+    CvIn,
 }
 
 /// One module of a patch.
@@ -367,6 +377,73 @@ pub struct Instrument {
     seq: Sequencer,
     clock: u64,
     engine: Engine,
+    lanes: Lanes,
+}
+
+/// Notes held on each control lane, and what the lanes read now.
+#[derive(Debug, Clone)]
+struct Lanes {
+    /// Per lane: (end sample, pitch, velocity) of the notes held.
+    held: [[Option<(i64, u8, f32)>; LANE_NOTES]; MAX_LANES],
+    /// What each lane reads, holding its last pitch once its notes end.
+    now: Cv,
+}
+
+/// Most notes a control lane holds at once (a chord).
+const LANE_NOTES: usize = 8;
+
+impl Default for Lanes {
+    fn default() -> Self {
+        Lanes { held: [[None; LANE_NOTES]; MAX_LANES], now: [[0.0, 60.0, 0.0, 0.4]; MAX_LANES] }
+    }
+}
+
+impl Lanes {
+    /// A lane note starts at `t`.
+    fn start(&mut self, e: &NoteEvent, t: i64) {
+        let Some(lane) = self.held.get_mut(e.lane as usize - 1) else { return };
+        let note = Some((t + e.len.max(1), e.pitch, e.velocity));
+        // a free slot, or the one ending first
+        let slot = lane
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or_else(|| (0..LANE_NOTES).min_by_key(|&i| lane[i].map_or(i64::MIN, |n| n.0)).unwrap_or(0));
+        lane[slot] = note;
+        self.update(t);
+    }
+
+    /// Every lane note stops.
+    fn cut(&mut self) {
+        self.held = [[None; LANE_NOTES]; MAX_LANES];
+        for c in &mut self.now {
+            c[0] = 0.0;
+        }
+    }
+
+    /// Drops the notes ended by `t` and works out the lanes: the gate is
+    /// high while a note holds; pitch and velocity are the lowest held
+    /// note's (a chord's root).
+    fn update(&mut self, t: i64) {
+        for (lane, now) in self.held.iter_mut().zip(&mut self.now) {
+            for n in lane.iter_mut() {
+                if n.is_some_and(|(end, ..)| end <= t) {
+                    *n = None;
+                }
+            }
+            match lane.iter().flatten().min_by_key(|n| n.1) {
+                Some(&(_, pitch, vel)) => {
+                    let p = pitch as f32;
+                    *now = [1.0, p, vel, ((p - 36.0) / 60.0).clamp(0.0, 1.0)];
+                }
+                None => now[0] = 0.0,
+            }
+        }
+    }
+
+    /// The first sample after `t` where a held note ends.
+    fn next_end(&self) -> Option<i64> {
+        self.held.iter().flatten().flatten().map(|n| n.0).min()
+    }
 }
 
 fn reg(r: &[f32; MAX_REGS], i: u8, default: f32) -> f32 {
@@ -375,7 +452,7 @@ fn reg(r: &[f32; MAX_REGS], i: u8, default: f32) -> f32 {
 
 impl Instrument {
     fn with(events: Vec<NoteEvent>, engine: Engine) -> Instrument {
-        Instrument { seq: Sequencer::new(events), clock: 0, engine }
+        Instrument { seq: Sequencer::new(events), clock: 0, engine, lanes: Lanes::default() }
     }
 
     /// The same instrument with session clips it can launch.
@@ -608,13 +685,15 @@ impl Instrument {
 
     pub(crate) fn release_all(&mut self) {
         release(&mut self.engine);
+        self.lanes.cut();
+        self.publish();
         self.seq.invalidate();
     }
 
     /// Starts (`on`) or releases a note played live, held until released.
     pub(crate) fn live(&mut self, pitch: u8, velocity: f32, on: bool, sr: f64) {
         if on {
-            let e = NoteEvent { at: 0, len: crate::LIVE_HOLD, pitch, velocity, expr: crate::NoteExpr::NONE };
+            let e = NoteEvent { at: 0, len: crate::LIVE_HOLD, pitch, velocity, expr: crate::NoteExpr::NONE, lane: 0 };
             start(&mut self.engine, &mut self.clock, &e, sr as f32);
             return;
         }
@@ -735,51 +814,110 @@ impl Instrument {
         if let Engine::Sampler(s) = &mut self.engine {
             s.refresh(sr);
         }
-        // a patch runs a block at a time between the notes that start in it
+        // a patch runs a block at a time between the notes that start in
+        // it (and the control lane notes that end in it)
         if let Engine::Patch(voices) = &self.engine
             && voices.0.blockwise()
         {
-            let Instrument { seq, clock, engine } = self;
+            let Instrument { seq, clock, engine, lanes } = self;
             let Engine::Patch(voices) = engine else { unreachable!() };
             let bank = &*voices.0;
             let mut from = 0;
+            let mut ends = lanes.next_end();
             for k in 0..len {
                 let Some(t0) = pos else { break };
-                seq.step(t0 + k as i64, |c| {
+                let t = t0 + k as i64;
+                if ends.is_some_and(|e| e <= t) {
+                    bank.run(out, off + from, k - from, sr);
+                    from = k;
+                    lanes.update(t);
+                    bank.set_cv(&lanes.now);
+                    ends = lanes.next_end();
+                }
+                let mut touched = false;
+                seq.step(t, |c| {
                     if from < k {
                         bank.run(out, off + from, k - from, sr);
                         from = k;
                     }
                     match c {
-                        Cue::Cut => release_voices(&mut bank.all()),
+                        Cue::Cut => {
+                            release_voices(&mut bank.all());
+                            lanes.cut();
+                            bank.set_cv(&lanes.now);
+                            touched = true;
+                        }
+                        Cue::Start(ev) if ev.lane > 0 => {
+                            lanes.start(ev, t);
+                            bank.set_cv(&lanes.now);
+                            touched = true;
+                        }
                         Cue::Start(ev) => {
                             *clock += 1;
                             start_voice(&read(&bank.program).patch, &mut bank.all(), *clock, ev);
                         }
                     }
                 });
+                if touched {
+                    ends = lanes.next_end();
+                }
             }
             bank.run(out, off + from, len - from, sr);
             return;
         }
         // the drum rack, the sampler, the 808 and a patch with feedback run
         // a stretch at a time too, between the notes that start in it
-        let Instrument { seq, clock, engine } = self;
+        let Instrument { seq, clock, engine, lanes } = self;
         let mut from = 0;
+        let mut ends = lanes.next_end();
         for k in 0..len {
             let Some(t0) = pos else { break };
-            seq.step(t0 + k as i64, |c| {
+            let t = t0 + k as i64;
+            if ends.is_some_and(|e| e <= t) {
+                run_native(engine, sr, out, off + from, k - from);
+                from = k;
+                lanes.update(t);
+                set_cv(engine, &lanes.now);
+                ends = lanes.next_end();
+            }
+            let mut touched = false;
+            seq.step(t, |c| {
                 if from < k {
                     run_native(engine, sr, out, off + from, k - from);
                     from = k;
                 }
                 match c {
-                    Cue::Cut => release(engine),
+                    Cue::Cut => {
+                        release(engine);
+                        lanes.cut();
+                        set_cv(engine, &lanes.now);
+                        touched = true;
+                    }
+                    Cue::Start(e) if e.lane > 0 => {
+                        lanes.start(e, t);
+                        set_cv(engine, &lanes.now);
+                        touched = true;
+                    }
                     Cue::Start(e) => start(engine, clock, e, sr),
                 }
             });
+            if touched {
+                ends = lanes.next_end();
+            }
         }
         run_native(engine, sr, out, off + from, len - from);
+    }
+
+    /// Hands the control lanes to the patch.
+    fn publish(&self) {
+        set_cv(&self.engine, &self.lanes.now);
+    }
+}
+
+/// Sets a patch's control lanes (nothing for other instruments).
+fn set_cv(engine: &Engine, cv: &Cv) {
+    if let Engine::Patch(voices) = engine {
+        voices.0.set_cv(cv);
     }
 }
 
@@ -792,8 +930,9 @@ fn run_native(engine: &mut Engine, sr: f32, out: &mut crate::Buf, off: usize, le
             let program = read(&voices.0.program);
             let mut all = voices.0.all();
             let mut ex = [0.0; MAX_EXPORTS];
+            let cv = voices.0.cv();
             for (k, (a, b)) in ol.iter_mut().zip(or.iter_mut()).enumerate() {
-                let (l, r) = run_patch(&program.patch, &mut all, sr, &mut ex);
+                let (l, r) = run_patch(&program.patch, &mut all, sr, &mut ex, &cv);
                 *a += l;
                 *b += r;
                 if let Some(t) = &program.patch.taps {
@@ -917,7 +1056,7 @@ fn place(vi: usize, n: usize) -> f32 {
 }
 
 /// One sample of every active voice; returns the stereo sum.
-fn run_patch(patch: &Patch, voices: &mut Locked, sr: f32, ex: &mut [f32; MAX_EXPORTS]) -> (f32, f32) {
+fn run_patch(patch: &Patch, voices: &mut Locked, sr: f32, ex: &mut [f32; MAX_EXPORTS], cv: &Cv) -> (f32, f32) {
     let env = patch.has_env();
     let nv = patch.voices();
     // summed per voice group, then group by group, as the block runner does
@@ -959,6 +1098,10 @@ fn run_patch(patch: &Patch, voices: &mut Locked, sr: f32, ex: &mut [f32; MAX_EXP
             let ins = |j: usize, d: f32| reg(&v.regs, m.ins[j], d);
             let (o0, o1, o2) = match m.kind {
                 VKind::NoteIn => (v.pitch, g, v.vel),
+                VKind::CvIn => {
+                    let c = cv[(p[0] as usize).min(MAX_LANES - 1)];
+                    (0.0, c[0], c[1])
+                }
                 VKind::Vco => {
                     let pitch = ins(0, v.pitch) + p[1] + p[2] / 100.0;
                     let pm = ins(1, 0.0) * p[3];
@@ -1091,7 +1234,14 @@ fn run_patch(patch: &Patch, voices: &mut Locked, sr: f32, ex: &mut [f32; MAX_EXP
                     (ins(0, 0.0) + p[0] * at, at, 0.0)
                 }
             };
-            let (o3, o4) = if m.kind == VKind::NoteIn { (v.pan, v.gain) } else { (0.0, 0.0) };
+            let (o3, o4) = match m.kind {
+                VKind::NoteIn => (v.pan, v.gain),
+                VKind::CvIn => {
+                    let c = cv[(p[0] as usize).min(MAX_LANES - 1)];
+                    (c[2], c[3])
+                }
+                _ => (0.0, 0.0),
+            };
             for (j, o) in [o0, o1, o2, o3, o4].into_iter().enumerate() {
                 if m.outs[j] != NONE {
                     v.regs[m.outs[j] as usize] = o;
@@ -1169,6 +1319,8 @@ struct Scratch {
     l: [f32; POLY_BLOCK],
     r: [f32; POLY_BLOCK],
     ex: [[f32; POLY_BLOCK]; MAX_EXPORTS],
+    /// The control lanes over this stretch.
+    cv: Cv,
 }
 
 impl Default for Scratch {
@@ -1182,6 +1334,7 @@ impl Default for Scratch {
             l: [0.0; POLY_BLOCK],
             r: [0.0; POLY_BLOCK],
             ex: [[0.0; POLY_BLOCK]; MAX_EXPORTS],
+            cv: [[0.0; 4]; MAX_LANES],
         }
     }
 }
@@ -1250,6 +1403,8 @@ pub(crate) struct Bank {
     /// The open stretch's length and sample rate (f32 bits).
     len: AtomicUsize,
     sr: AtomicU32,
+    /// The control lanes now (f32 bits), set between stretches.
+    cv: [[AtomicU32; 4]; MAX_LANES],
 }
 
 /// An instrument's handle on its voices; a clone copies them.
@@ -1320,6 +1475,7 @@ impl Bank {
             left: AtomicUsize::new(0),
             len: AtomicUsize::new(0),
             sr: AtomicU32::new(0),
+            cv: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
         };
         // locked once here: on some platforms (macOS) a lock allocates on
         // first use, which must not happen on the audio thread
@@ -1329,6 +1485,19 @@ impl Bank {
             drop(g.lock());
         }
         b
+    }
+
+    /// Sets the control lanes for the stretches that follow.
+    fn set_cv(&self, cv: &Cv) {
+        for (to, from) in self.cv.iter().zip(cv) {
+            for (a, x) in to.iter().zip(from) {
+                a.store(x.to_bits(), Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn cv(&self) -> Cv {
+        std::array::from_fn(|l| std::array::from_fn(|j| f32::from_bits(self.cv[l][j].load(Ordering::Relaxed))))
     }
 
     fn blockwise(&self) -> bool {
@@ -1365,6 +1534,7 @@ impl Bank {
             return;
         }
         let nex = program.patch.exports.len();
+        sc.cv = self.cv();
         let mut done = 0;
         while done < n {
             let k = (n - done).min(POLY_BLOCK);
@@ -1585,6 +1755,16 @@ fn run_module(
     clear(cst);
     let p = &m.params;
     match m.kind {
+        VKind::CvIn => {
+            let lane = sc.cv[(p[0] as usize).min(MAX_LANES - 1)];
+            mark(cst, &[1, 2, 3, 4]);
+            for (j, x) in lane.iter().enumerate() {
+                if m.outs[j + 1] != NONE {
+                    sc.regs[m.outs[j + 1] as usize][s0..s1].fill(*x);
+                }
+            }
+            return;
+        }
         VKind::NoteIn => {
             let gate = sc.gate[s0];
             if sc.gate[s0..s1].iter().all(|&g| g == gate) {
@@ -1704,7 +1884,7 @@ fn run_module(
         };
     }
     match m.kind {
-        VKind::NoteIn => {}
+        VKind::NoteIn | VKind::CvIn => {}
         VKind::Spread => {
             let at = place(vi, patch.voices());
             each!(|k, p, ins, _g| (ins(0, 0.0) + p[0] * at, at, 0.0))
@@ -1923,6 +2103,7 @@ mod tests {
                 } else {
                     crate::NoteExpr::NONE
                 },
+                lane: 0,
             })
             .collect()
     }
@@ -2051,7 +2232,7 @@ mod tests {
 
     #[test]
     fn a_patch_plays_its_notes_and_its_voices_end() {
-        let ev = vec![NoteEvent { at: 100, len: 4800, pitch: 69, velocity: 1.0, expr: crate::NoteExpr::NONE }];
+        let ev = vec![NoteEvent { at: 100, len: 4800, pitch: 69, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0 }];
         let mut i = Instrument::patch(ev, simple_patch());
         let v = render(&mut i, 48_000);
         assert!(v[..100].iter().all(|x| *x == 0.0));
@@ -2069,7 +2250,14 @@ mod tests {
     #[test]
     fn voices_are_limited_and_params_change_live() {
         let ev: Vec<NoteEvent> = (0..6)
-            .map(|k| NoteEvent { at: 0, len: 48_000, pitch: 60 + k, velocity: 0.5, expr: crate::NoteExpr::NONE })
+            .map(|k| NoteEvent {
+                at: 0,
+                len: 48_000,
+                pitch: 60 + k,
+                velocity: 0.5,
+                expr: crate::NoteExpr::NONE,
+                lane: 0,
+            })
             .collect();
         let mut i = Instrument::patch(ev, simple_patch());
         render(&mut i, 1024);
@@ -2086,7 +2274,8 @@ mod tests {
 
     #[test]
     fn routes_move_knobs_per_voice_from_their_base() {
-        let ev = || vec![NoteEvent { at: 0, len: 9600, pitch: 57, velocity: 1.0, expr: crate::NoteExpr::NONE }];
+        let ev =
+            || vec![NoteEvent { at: 0, len: 9600, pitch: 57, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0 }];
         let tune = crate::ModCurve { min: -24.0, max: 24.0, log: false, whole: false };
         // the vco tuned up an octave by hand
         let mut up = simple_patch();
@@ -2130,7 +2319,7 @@ mod tests {
         let mut out = VModule::new(VKind::VoiceOut);
         out.ins[0] = probe;
         mods.push(out);
-        let ev = vec![NoteEvent { at: 0, len: 48_000, pitch, velocity: 1.0, expr: crate::NoteExpr::NONE }];
+        let ev = vec![NoteEvent { at: 0, len: 48_000, pitch, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0 }];
         render(&mut Instrument::patch(ev, Patch { mods, ..Patch::default() }), frames)
     }
 
@@ -2273,9 +2462,9 @@ mod tests {
     #[test]
     fn drums_sound_and_hats_choke() {
         let ev = vec![
-            NoteEvent { at: 0, len: 10, pitch: 36, velocity: 1.0, expr: crate::NoteExpr::NONE },
-            NoteEvent { at: 0, len: 10, pitch: 46, velocity: 1.0, expr: crate::NoteExpr::NONE },
-            NoteEvent { at: 2000, len: 10, pitch: 42, velocity: 1.0, expr: crate::NoteExpr::NONE },
+            NoteEvent { at: 0, len: 10, pitch: 36, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0 },
+            NoteEvent { at: 0, len: 10, pitch: 46, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0 },
+            NoteEvent { at: 2000, len: 10, pitch: 42, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0 },
         ];
         let mut i = Instrument::drums(ev, 0.0, 0.0, 1.0);
         let v = render(&mut i, 4096);
@@ -2287,7 +2476,7 @@ mod tests {
 
     #[test]
     fn a_drum_rack_plays_only_its_pads() {
-        let ev = |p| vec![NoteEvent { at: 0, len: 10, pitch: p, velocity: 1.0, expr: crate::NoteExpr::NONE }];
+        let ev = |p| vec![NoteEvent { at: 0, len: 10, pitch: p, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0 }];
         let peak = |x: &[f32]| x.iter().fold(0f32, |m, y| m.max(y.abs()));
         let mut map = vec![Pad::default(); 128];
         map[60] = Pad::of(drums::Kind::Kick);
@@ -2310,8 +2499,9 @@ mod tests {
     fn note_ranges_are_rolled_every_play_and_pan_moves_the_sound() {
         // the same kick eight times with a wide velocity range: the hits differ
         let wide = crate::NoteExpr { vel_range: 0.5, ..crate::NoteExpr::NONE };
-        let ev: Vec<NoteEvent> =
-            (0..8).map(|k| NoteEvent { at: k * 4800, len: 10, pitch: 36, velocity: 0.5, expr: wide }).collect();
+        let ev: Vec<NoteEvent> = (0..8)
+            .map(|k| NoteEvent { at: k * 4800, len: 10, pitch: 36, velocity: 0.5, expr: wide, lane: 0 })
+            .collect();
         let mut i = Instrument::drums(ev, 0.0, 0.0, 1.0);
         let v = render(&mut i, 8 * 4800);
         let peaks: Vec<f32> =
@@ -2319,13 +2509,18 @@ mod tests {
         let (lo, hi) = peaks.iter().fold((f32::MAX, 0f32), |(a, b), p| (a.min(*p), b.max(*p)));
         assert!(hi > lo * 1.2, "{peaks:?}");
         // a fresh render rolls the same way
-        let ev2: Vec<NoteEvent> =
-            (0..8).map(|k| NoteEvent { at: k * 4800, len: 10, pitch: 36, velocity: 0.5, expr: wide }).collect();
+        let ev2: Vec<NoteEvent> = (0..8)
+            .map(|k| NoteEvent { at: k * 4800, len: 10, pitch: 36, velocity: 0.5, expr: wide, lane: 0 })
+            .collect();
         assert_eq!(render(&mut Instrument::drums(ev2, 0.0, 0.0, 1.0), 8 * 4800), v);
         // hard left: the right side is silent
         let left = crate::NoteExpr { pan: -1.0, ..crate::NoteExpr::NONE };
-        let mut i =
-            Instrument::drums(vec![NoteEvent { at: 0, len: 10, pitch: 36, velocity: 1.0, expr: left }], 0.0, 0.0, 1.0);
+        let mut i = Instrument::drums(
+            vec![NoteEvent { at: 0, len: 10, pitch: 36, velocity: 1.0, expr: left, lane: 0 }],
+            0.0,
+            0.0,
+            1.0,
+        );
         let mut b = Buf { l: vec![0.0; 2048], r: vec![0.0; 2048] };
         i.process(&mut b, 0, 2048, Some(0), 48_000.0);
         let peak = |x: &[f32]| x.iter().fold(0f32, |m, y| m.max(y.abs()));

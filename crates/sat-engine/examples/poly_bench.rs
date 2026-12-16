@@ -55,6 +55,7 @@ fn notes(n: usize, frames: usize) -> Vec<NoteEvent> {
             pitch: 48 + (i as u8) * 3,
             velocity: 1.0,
             expr: NoteExpr::NONE,
+            lane: 0,
         })
         .collect()
 }

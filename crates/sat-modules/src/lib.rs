@@ -79,10 +79,26 @@ pub struct PortSpec {
 /// The notes output every source module has.
 pub const NOTES_OUT: PortSpec = PortSpec { key: "notes", kind: PortKind::Notes, input: false };
 
+/// A source module's notes, and the same notes read as CV for the
+/// instrument zone: gate, pitch (MIDI), velocity, and pitch 0–1 over C2–C7
+/// (a chord reads as its lowest note).
+pub const SOURCE_PORTS: [PortSpec; 5] = [
+    NOTES_OUT,
+    PortSpec { key: "gate", kind: PortKind::Mod, input: false },
+    PortSpec { key: "pitch", kind: PortKind::Mod, input: false },
+    PortSpec { key: "vel", kind: PortKind::Mod, input: false },
+    PortSpec { key: "cv", kind: PortKind::Mod, input: false },
+];
+
+/// Whether a module kind is a source whose notes also go out as CV.
+pub fn sends_cv(kind: &str) -> bool {
+    matches!(kind, PIANO_ROLL | DRUM_SEQ | EUCLID | TURING | chords::CHORD_BUILDER)
+}
+
 /// The ports of a module kind.
 pub fn ports(kind: &str) -> &'static [PortSpec] {
     match kind {
-        PIANO_ROLL | DRUM_SEQ | EUCLID | TURING | chords::CHORD_BUILDER => &[NOTES_OUT],
+        PIANO_ROLL | DRUM_SEQ | EUCLID | TURING | chords::CHORD_BUILDER => &SOURCE_PORTS,
         RECORDER => &[AUDIO_OUT],
         k if notefx::is_processor(k) => notefx::ports(k),
         k if fx::is_fx(k) => fx::ports(k),
@@ -233,8 +249,15 @@ pub fn route_zone(doc: &Document, from: &PortRef, module: ModuleId) -> Option<Zo
     let (a, b) = (doc.modules.get(&from.module)?, doc.modules.get(&module)?);
     let zone = doc.zones.get(&a.zone)?;
     let out = ports(&a.kind).iter().find(|p| p.key == from.port && !p.input)?;
-    (zone.kind == ZoneKind::Instrument && out.kind == PortKind::Mod && a.id != b.id && doc.forward(a.zone, b.zone))
-        .then_some(b.zone)
+    let to = doc.zones.get(&b.zone)?;
+    // patch modules move knobs in their zone and the fx zone; sources move
+    // the instrument zone's
+    let reaches = match zone.kind {
+        ZoneKind::Instrument => true,
+        ZoneKind::Source => to.kind == ZoneKind::Instrument,
+        ZoneKind::Fx => false,
+    };
+    (reaches && out.kind == PortKind::Mod && a.id != b.id && doc.forward(a.zone, b.zone)).then_some(b.zone)
 }
 
 /// Which editor the bottom panel opens for a source module.
@@ -724,7 +747,7 @@ mod tests {
         h.apply("add", [op]).unwrap();
         assert_eq!(h.doc().modules[&e].name, "euclid");
         assert_eq!(h.doc().modules[&e2].name, "euclid 2");
-        assert_eq!(ports(EUCLID), &[NOTES_OUT]);
+        assert_eq!(ports(EUCLID), &SOURCE_PORTS);
         h.apply("wire", wire(h.doc(), e, c)).unwrap();
         assert_eq!(h.doc().inlet_cable(c).unwrap().from.module, e);
         assert_eq!(starts(&effective_notes(h.doc(), e, c)), vec![0, 4, 8, 12]);

@@ -184,17 +184,21 @@ impl Document {
     }
 
     /// Whether a signal may run from zone `from` to zone `to`: within one
-    /// zone, or forward from a track's instrument zone to its fx zone
+    /// zone, or forward on one track: source zone to instrument zone,
+    /// instrument zone to its (first) fx zone
     /// (backward cables wait for the one-block delay).
     pub fn forward(&self, from: ZoneId, to: ZoneId) -> bool {
         if from == to {
             return true;
         }
         let (Some(a), Some(b)) = (self.zones.get(&from), self.zones.get(&to)) else { return false };
+        let Some(t) = self.tracks.get(&a.track) else { return false };
         a.track == b.track
-            && a.kind == ZoneKind::Instrument
-            && b.kind == ZoneKind::Fx
-            && self.tracks.get(&a.track).is_some_and(|t| t.fx_zones.front() == Some(&to))
+            && match (a.kind, b.kind) {
+                (ZoneKind::Source, ZoneKind::Instrument) => true,
+                (ZoneKind::Instrument, ZoneKind::Fx) => t.fx_zones.front() == Some(&to),
+                _ => false,
+            }
     }
 
     /// The modulation routes on a zone.

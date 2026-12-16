@@ -746,7 +746,7 @@ fn draw_mods(
 pub fn can_map(doc: &Document, m: &Module) -> bool {
     m.kind != sat_modules::instrument::VOICE_OUT
         && sat_modules::ports(&m.kind).iter().any(|p| !p.input && p.kind == PortKind::Mod)
-        && doc.zones.get(&m.zone).is_some_and(|z| z.kind == ZoneKind::Instrument)
+        && doc.zones.get(&m.zone).is_some_and(|z| z.kind != ZoneKind::Fx)
 }
 
 /// A card's mod list: a chip when the module has routes in (or is
@@ -857,7 +857,7 @@ pub fn mod_sources(doc: &Document, zone: ZoneId, target: Option<ModuleId>) -> Ve
     source_zones(doc, zone)
         .into_iter()
         .flat_map(|z| doc.modules_on(z))
-        .filter(|m| Some(m.id) != target && can_map(doc, m))
+        .filter(|m| Some(m.id) != target && can_map(doc, m) && reaches(doc, m, zone))
         .flat_map(|m| {
             sat_modules::ports(&m.kind)
                 .iter()
@@ -870,14 +870,25 @@ pub fn mod_sources(doc: &Document, zone: ZoneId, target: Option<ModuleId>) -> Ve
 /// The zones whose modulation outputs can reach knobs on `zone`: itself,
 /// and for a track's first fx zone, the track's instrument zone too.
 pub fn source_zones(doc: &Document, zone: ZoneId) -> Vec<ZoneId> {
-    let mut out = Vec::new();
-    if let Some(inst) = doc.zones.get(&zone).and_then(|z| doc.tracks.get(&z.track)).and_then(|t| t.instrument_zone) {
-        if inst != zone && doc.forward(inst, zone) {
-            out.push(inst);
-        }
-    }
+    let Some(t) = doc.zones.get(&zone).and_then(|z| doc.tracks.get(&z.track)) else { return vec![zone] };
+    let mut out: Vec<ZoneId> = [t.source_zone, t.instrument_zone]
+        .into_iter()
+        .flatten()
+        .filter(|z| *z != zone && doc.forward(*z, zone))
+        .collect();
     out.push(zone);
+    // a source's knobs aren't moved yet (they run ahead of time)
+    if doc.zones.get(&zone).is_some_and(|z| z.kind == ZoneKind::Source) {
+        out.clear();
+    }
     out
+}
+
+/// A source's outputs only reach knobs on the instrument zone.
+fn reaches(doc: &Document, from: &Module, zone: ZoneId) -> bool {
+    from.zone == zone
+        || doc.zones.get(&from.zone).is_none_or(|z| z.kind != ZoneKind::Source)
+        || doc.forward(from.zone, zone)
 }
 
 /// The knobs of a module a route can move (continuous parameters).
