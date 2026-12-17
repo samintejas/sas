@@ -285,6 +285,28 @@ pub struct Group {
     /// Shown opened (every module, in a frame) rather than as one card.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub open: bool,
+    /// Its members' knobs shown on its closed card, in order: (module,
+    /// parameter).
+    #[serde(default, skip_serializing_if = "Vector::is_empty")]
+    pub knobs: Vector<(ModuleId, String)>,
+    /// Its members' ports shown on its closed card even with no cable to
+    /// the rest of the patch (those with one always show): (module, port).
+    #[serde(default, skip_serializing_if = "Vector::is_empty")]
+    pub ports: Vector<(ModuleId, String)>,
+}
+
+impl Group {
+    /// A closed group of `members` called `name`, showing nothing extra.
+    pub fn new(id: GroupId, name: impl Into<String>, members: impl IntoIterator<Item = ModuleId>) -> Group {
+        Group {
+            id,
+            name: name.into(),
+            members: members.into_iter().collect(),
+            open: false,
+            knobs: Vector::new(),
+            ports: Vector::new(),
+        }
+    }
 }
 
 /// A modulation route: a module's output moves one of a knob's values (a

@@ -336,7 +336,14 @@ fn drop_grid(d: &mut Document, g: ZoneId) {
 }
 
 fn drop_module(d: &mut Document, m: ModuleId) {
-    d.groups.update_where(|g| g.members.contains(&m), |g| g.members.retain(|x| *x != m));
+    d.groups.update_where(
+        |g| g.members.contains(&m),
+        |g| {
+            g.members.retain(|x| *x != m);
+            g.knobs.retain(|(x, _)| *x != m);
+            g.ports.retain(|(x, _)| *x != m);
+        },
+    );
     d.groups.retain(|_, g| !g.members.is_empty());
     d.mod_routes.retain(|_, r| r.from.module != m && r.module != m);
     d.mod_routes.update_where(|r| r.via.as_ref().is_some_and(|v| v.module == m), |r| r.via = None);
@@ -837,6 +844,9 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                         if d.groups.values().any(|o| o.id != id && o.members.contains(m)) {
                             return Err(OpError::NotAllowed("a module is in one group at most"));
                         }
+                    }
+                    if g.knobs.iter().chain(&g.ports).any(|(m, _)| !g.members.contains(m)) {
+                        return Err(OpError::NotAllowed("a group shows its own modules' knobs and ports"));
                     }
                     d.groups.insert(id, g);
                 }

@@ -266,8 +266,10 @@ pub struct Card {
     /// On a closed group's card (`module` is its first module): the group.
     pub group: Option<GroupId>,
     /// A closed group's ports: those of its modules that cables to the
-    /// rest of the patch use.
+    /// rest of the patch use, and those it is set to show.
     pub gports: Vec<GroupPort>,
+    /// A closed group's knobs: its modules' knobs it is set to show.
+    pub gknobs: Vec<(ModuleId, crate::face::Control)>,
 }
 
 /// A port on a closed group's card: one of its modules' ports.
@@ -927,6 +929,7 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
             map: None,
             group: None,
             gports: Vec::new(),
+            gknobs: Vec::new(),
         };
     }
     let preview = if is_source(&m.kind) || is_sampler(&m.kind) || is_plugin(&m.kind) {
@@ -1002,6 +1005,7 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
         map: None,
         group: None,
         gports: Vec::new(),
+        gknobs: Vec::new(),
     }
 }
 
@@ -1168,6 +1172,14 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
 
 /// Height of an opened group's name tab.
 pub const GROUP_TAB_H: f64 = 22.0;
+/// Knobs to a row on a group's card.
+pub const GROUP_KNOBS: usize = 4;
+
+/// How many knobs share the row of knob `i` (of `n`).
+fn knobs_len_at(i: usize, n: usize) -> usize {
+    let row = i / GROUP_KNOBS;
+    (n - row * GROUP_KNOBS).min(GROUP_KNOBS)
+}
 
 /// Folds each closed group's cards into one card (with the ports cables
 /// to the rest of the patch use), and frames each opened group's cards.
@@ -1224,12 +1236,41 @@ fn groups(
                 ports.push((m, spec.key, input, y));
             }
         }
+        // and the ports it is set to show
+        for (m, key) in &g.ports {
+            let Some(spec) =
+                doc.modules.get(m).and_then(|md| sat_modules::ports(&md.kind).iter().find(|q| q.key == key))
+            else {
+                continue;
+            };
+            let Some(c) = inside.iter().map(|&i| &cards[i]).find(|c| c.module == *m) else { continue };
+            let side = if spec.input { &c.ins } else { &c.outs };
+            let y = side.iter().find(|(q, _)| *q == spec.key).map_or(c.rect.y0, |(_, p)| p.y);
+            if !ports.iter().any(|(pm, pk, pi, _)| pm == m && *pk == spec.key && *pi == spec.input) {
+                ports.push((*m, spec.key, spec.input, y));
+            }
+        }
         ports.sort_by(|a, b| a.3.total_cmp(&b.3));
+        // the knobs it shows, four to a row (only zoomed in)
+        let knobs: Vec<(ModuleId, &'static str)> = if compact.is_some() {
+            Vec::new()
+        } else {
+            g.knobs
+                .iter()
+                .filter_map(|(m, k)| {
+                    let md = doc.modules.get(m)?;
+                    let spec = sat_modules::params_of(&md.kind).iter().find(|s| s.key == k)?;
+                    Some((*m, spec.key))
+                })
+                .collect()
+        };
+        let knob_rows = knobs.len().div_ceil(GROUP_KNOBS);
         let head = compact.map_or(HEADER_H, compact_header);
         let rows = ports.iter().filter(|p| p.2).count().max(ports.iter().filter(|p| !p.2).count());
         let foot = if compact.is_some() { 6.0 } else { 24.0 };
+        let knobs_h = crate::face::KNOB_ROW_H * knob_rows as f64 + if knob_rows > 0 { 6.0 } else { 0.0 };
         // where its top-left module is, so it doesn't land on modules beside it
-        let rect = Rect::new(o.x, o.y, o.x + CARD_W + 40.0, o.y + head + PORT_H * rows as f64 + foot);
+        let rect = Rect::new(o.x, o.y, o.x + CARD_W + 40.0, o.y + head + PORT_H * rows as f64 + knobs_h + foot);
         let header = Rect::new(rect.x0, rect.y0, rect.x1, rect.y0 + head);
         let (mut ni, mut no) = (0, 0);
         let gports: Vec<GroupPort> = ports
@@ -1244,11 +1285,27 @@ fn groups(
                 GroupPort { module: m, key, input, at, label: format!("{name} · {key}") }
             })
             .collect();
+        let top = header.y1 + PORT_H * rows as f64 + 4.0;
+        let w = (rect.width() - 16.0) / GROUP_KNOBS as f64;
+        let gknobs = knobs
+            .into_iter()
+            .enumerate()
+            .map(|(i, (m, key))| {
+                let (row, col) = (i / GROUP_KNOBS, i % GROUP_KNOBS);
+                // a short last row is centred
+                let in_row = (knobs_len_at(i, g.knobs.len())).min(GROUP_KNOBS);
+                let left = rect.x0 + 8.0 + (GROUP_KNOBS - in_row) as f64 * w / 2.0;
+                let y = top + crate::face::KNOB_ROW_H * row as f64;
+                let r = Rect::new(left + w * col as f64, y, left + w * (col + 1) as f64, y + crate::face::KNOB_ROW_H);
+                (m, crate::face::Control { ctl: crate::face::Ctl::Knob, key, rect: r })
+            })
+            .collect();
         let mut c = cards[first].clone();
         c.rect = rect;
         c.header = header;
         c.group = Some(g.id);
         c.gports = gports;
+        c.gknobs = gknobs;
         c.ins.clear();
         c.outs.clear();
         c.power = None;
@@ -1318,10 +1375,13 @@ impl PatchLayout {
                 return if gp.input { PatchHit::In(gp.module, gp.key) } else { PatchHit::Out(gp.module, gp.key) };
             }
             if let Some(g) = c.group {
-                if c.rect.contains(pt) {
-                    return PatchHit::Group(g);
+                if !c.rect.contains(pt) {
+                    continue;
                 }
-                continue;
+                if let Some((m, k)) = c.gknobs.iter().find(|(_, k)| k.rect.contains(pt)) {
+                    return PatchHit::Param(*m, k.key);
+                }
+                return PatchHit::Group(g);
             }
             if let Some((k, _)) = c.outs.iter().find(|(_, p)| (*p - pt).hypot() <= grab) {
                 return PatchHit::Out(c.module, k);
@@ -1426,6 +1486,15 @@ impl PatchLayout {
     /// The zone whose region holds `pt`.
     pub fn zone_at(&self, pt: Point) -> Option<(ZoneKind, ZoneId)> {
         self.regions.iter().find(|g| g.rect.contains(pt)).map(|g| (g.kind, g.zone))
+    }
+
+    /// Whether `key` of `module` shows as a knob: on its card, or on its
+    /// closed group's.
+    pub fn is_knob(&self, module: ModuleId, key: &str) -> bool {
+        self.cards.iter().any(|c| {
+            (c.module == module && c.group.is_none() && crate::face::is_knob(&c.face, key))
+                || c.gknobs.iter().any(|(m, k)| *m == module && k.key == key)
+        })
     }
 
     /// The card of `module`.
@@ -1714,6 +1783,12 @@ pub fn draw(
                             p.text_fit(r.x0 + 12.0, gp.at.y, &gp.label, &small, w);
                         } else {
                             p.text(r.x1 - 12.0, gp.at.y, &gp.label, &small, Align::Right);
+                        }
+                    }
+                    let cx = crate::face::Ctx { doc, view, live, macro_color: crate::macros::kind_color(card.kind) };
+                    for (m, k) in &card.gknobs {
+                        if let Some(md) = doc.modules.get(m) {
+                            crate::face::draw(p, th, &cx, md, std::slice::from_ref(k));
                         }
                     }
                     let hint = TextStyle::mono(9.5, c.text_secondary.alpha(0.7));
