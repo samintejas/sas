@@ -21,6 +21,7 @@
 //! `SAT_CVNOTES=1` adds an lfo and a random into a CV to Notes that plays the selected clip's drum rack (or other
 //! note-taking instrument).
 //! `SAT_FEEDBACK=1` cables the selected clip's patch vca back into its mixer (a feedback cable).
+//! `SAT_GROUP=closed|open` groups the selected clip's patch filter, vca and adsr (shown as one card, or opened).
 //! `SAT_BACK=1` cables a delay in the selected clip's track fx back into its patch mixer (a block late).
 //! `SAT_LIVE=1` plays the selected clip from a new euclid whose pulses an lfo moves (a live source).
 //! `SAT_LAYERS=1` gives the selected clip's sampler two more samplers of the same sound, and a note split
@@ -633,6 +634,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             h.apply("cable", ops).unwrap();
         }
+        demo.doc = h.doc().clone();
+    }
+    if let Ok(word) = std::env::var("SAT_GROUP") {
+        use sat_modules::instrument as ins;
+        let track = demo.doc.clips[&demo.selected].track;
+        let zone = demo.doc.tracks[&track].instrument_zone.unwrap();
+        let members: im::Vector<sat_doc::ModuleId> = demo
+            .doc
+            .modules_on(zone)
+            .filter(|m| [ins::FILTER, ins::VCA, ins::ADSR].contains(&m.kind.as_str()))
+            .map(|m| m.id)
+            .collect();
+        let id = sat_doc::GroupId::new();
+        let group = sat_doc::Group { id, name: "tone shaper".into(), members, open: word == "open" };
+        let mut h = sat_doc::History::new(demo.doc.clone(), 4);
+        h.apply("group", [sat_doc::Op::SetGroup { id, group: Some(group) }]).unwrap();
         demo.doc = h.doc().clone();
     }
     if std::env::var_os("SAT_BACK").is_some() {

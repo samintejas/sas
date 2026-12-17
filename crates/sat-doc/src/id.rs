@@ -50,6 +50,8 @@ ids! {
     CableId,
     /// A modulation route: a module output driving a knob.
     ModRouteId,
+    /// A group of modules drawn as one card on the patch canvas.
+    GroupId,
     /// A clip (a slot in a source grid's clip dock).
     ClipId,
     /// A clip placed on the arrangement timeline.

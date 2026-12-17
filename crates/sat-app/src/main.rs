@@ -437,6 +437,8 @@ fn module_spec(doc: &Document, target: &ParamTarget) -> Option<&'static sat_modu
 enum PatchDrag {
     /// Moving a module by its header.
     Module { id: ModuleId, from: Point, start: (f32, f32) },
+    /// Moving a group's modules together, by its card or tab.
+    Group { from: Point, start: Vec<(ModuleId, (f32, f32))> },
     /// Pulling a cable from an output; `detach` is the cable picked up off an inlet or input.
     Wire { from: PortRef, kind: PortKind, start: Point, detach: Option<CableId> },
     /// Panning the canvas.
@@ -3110,12 +3112,28 @@ impl App {
             && let Some(id) = l.cards.iter().find(|c| c.rect.contains(l.to_world(pt))).map(|c| c.module)
         {
             let track = l.track;
+            let doc = self.history.doc();
+            let group = doc.group_of(id);
+            // a group's card saves the group
+            if let Some(g) = group.filter(|g| !g.open) {
+                self.grid.picked = g.members.iter().copied().collect();
+            }
             let n = if self.grid.picked.contains(&id) { self.grid.picked.len() } else { 1 };
             let label = if n > 1 { format!("save {n} modules as preset") } else { "save as preset".to_string() };
-            let rows = vec![
+            let mut rows = vec![
                 ctx::item(label, "", Act::SavePreset),
                 ctx::item("save patch as preset", "", Act::SavePatchPreset),
             ];
+            match group {
+                Some(g) => {
+                    rows.push(ctx::item(if g.open { "close group" } else { "open group" }, "", Act::ToggleGroup));
+                    rows.push(ctx::item("ungroup", "", Act::Ungroup));
+                }
+                None if n > 1 && self.grid.picked.iter().all(|m| doc.group_of(*m).is_none()) => {
+                    rows.push(ctx::item(format!("group {n} modules"), "ctrl g", Act::Group));
+                }
+                None => {}
+            }
             self.open_menu(rows, Target::PatchModule(id, track), pt);
             return;
         }
@@ -3520,6 +3538,21 @@ impl App {
                     self.name_preset(ids);
                 }
             }
+            Act::Group => self.group_picked(),
+            Act::ToggleGroup => {
+                if let Target::PatchModule(id, _) = target
+                    && let Some(g) = doc.group_of(id)
+                {
+                    self.toggle_group(g.id);
+                }
+            }
+            Act::Ungroup => {
+                if let Target::PatchModule(id, _) = target
+                    && let Some(g) = doc.group_of(id)
+                {
+                    self.edit("ungroup", vec![Op::SetGroup { id: g.id, group: None }]);
+                }
+            }
             Act::SavePatchPreset => {
                 if let Target::PatchModule(_, track) = target {
                     self.name_preset(sat_modules::preset::track_modules(&doc, track));
@@ -3826,6 +3859,25 @@ impl App {
         self.browser.query.clear();
         self.browser.scroll = 0.0;
         self.browser.typing = true;
+    }
+
+    /// Opens a closed group, or closes an opened one.
+    fn toggle_group(&mut self, id: sat_doc::GroupId) {
+        let Some(g) = self.history.doc().groups.get(&id).cloned() else { return };
+        let label = if g.open { "close group" } else { "open group" };
+        self.edit(label, vec![Op::SetGroup { id, group: Some(sat_doc::Group { open: !g.open, ..g }) }]);
+    }
+
+    /// Groups the picked modules (none of them grouped yet) as one card.
+    fn group_picked(&mut self) {
+        let doc = self.history.doc();
+        let picked: Vec<ModuleId> = self.grid.picked.iter().copied().filter(|m| doc.modules.contains_key(m)).collect();
+        if picked.len() < 2 || picked.iter().any(|m| doc.group_of(*m).is_some()) {
+            return;
+        }
+        let id = sat_doc::GroupId::new();
+        let group = sat_doc::Group { id, name: "group".into(), members: picked.into_iter().collect(), open: false };
+        self.edit("group", vec![Op::SetGroup { id, group: Some(group) }]);
     }
 
     /// Starts naming a preset of `ids`.
@@ -6083,6 +6135,19 @@ impl App {
                     self.edit("clip source", vec![Op::SetClipSource { clip: c.id, module: m, on }]);
                 }
             }
+            PatchHit::Group(g) if double => self.toggle_group(g),
+            PatchHit::GroupClose(g) => self.toggle_group(g),
+            PatchHit::Group(g) => {
+                let doc = self.history.doc();
+                if let Some(grp) = doc.groups.get(&g) {
+                    let start: Vec<(ModuleId, (f32, f32))> =
+                        grp.members.iter().filter_map(|m| doc.modules.get(m).map(|md| (*m, md.pos))).collect();
+                    self.grid.picked = grp.members.iter().copied().collect();
+                    self.grid.selected = grp.members.front().copied();
+                    self.history.begin_gesture("move group");
+                    self.grid_drag = Some(PatchDrag::Group { from: pt, start });
+                }
+            }
             PatchHit::Minimap => {}
             PatchHit::Canvas => {
                 self.grid.selected = None;
@@ -6267,6 +6332,22 @@ impl App {
                     self.edit("move module", vec![Op::MoveModule { id, pos }]);
                 }
             }
+            PatchDrag::Group { from, start } => {
+                let (dx, dy) = ((pt.x - from.x) as f32, (pt.y - from.y) as f32);
+                // the group keeps its shape: it stops where its first module would leave the canvas
+                let dx = start.iter().fold(dx, |d, (_, p)| d.max(-p.0));
+                let dy = start.iter().fold(dy, |d, (_, p)| d.max(-p.1));
+                let doc = self.history.doc();
+                let ops: Vec<Op> = start
+                    .iter()
+                    .map(|(id, p)| (*id, (p.0 + dx, p.1 + dy)))
+                    .filter(|(id, pos)| doc.modules.get(id).is_some_and(|m| m.pos != *pos))
+                    .map(|(id, pos)| Op::MoveModule { id, pos })
+                    .collect();
+                if !ops.is_empty() {
+                    self.edit("move group", ops);
+                }
+            }
             PatchDrag::Wire { start, kind, .. } => self.grid.wire = Some((start, pt, kind)),
             PatchDrag::Minimap => {
                 if let Some(m) = self.grid_layout.as_ref().and_then(|l| l.minimap.as_ref()) {
@@ -6330,9 +6411,10 @@ impl App {
                 self.edit("modulate", vec![Op::SetModRoute { id: route, route: None }]);
                 self.history.end_gesture();
             }
-            PatchDrag::Module { .. } | PatchDrag::PadNote { .. } | PatchDrag::Depth { .. } => {
-                self.history.end_gesture()
-            }
+            PatchDrag::Module { .. }
+            | PatchDrag::Group { .. }
+            | PatchDrag::PadNote { .. }
+            | PatchDrag::Depth { .. } => self.history.end_gesture(),
             // patching between ports (on a source grid: into a note processor's input)
             PatchDrag::Wire { from, detach, .. }
                 if self.grid_layout.as_ref().is_some_and(|l| {
@@ -6387,7 +6469,15 @@ impl App {
         match key {
             Key::Named(NamedKey::Delete | NamedKey::Backspace) => {
                 let Some(id) = self.grid.selected.take() else { return false };
-                self.edit("remove module", vec![Op::RemoveModule { id }]);
+                // a closed group's card goes whole
+                match self.history.doc().group_of(id).filter(|g| !g.open) {
+                    Some(g) => {
+                        let ops = g.members.iter().map(|m| Op::RemoveModule { id: *m }).collect();
+                        self.grid.picked.clear();
+                        self.edit("remove group", ops);
+                    }
+                    None => self.edit("remove module", vec![Op::RemoveModule { id }]),
+                }
                 true
             }
             Key::Named(NamedKey::Escape) if self.grid.mapping.is_some() => {
@@ -6400,6 +6490,11 @@ impl App {
             }
             Key::Named(NamedKey::Escape) => {
                 self.leave_grid();
+                true
+            }
+            // ctrl g groups the picked modules
+            Key::Character(c) if (self.mods.control_key() || self.mods.super_key()) && c.eq_ignore_ascii_case("g") => {
+                self.group_picked();
                 true
             }
             // 1 to 3 jump to the source, instrument and fx regions

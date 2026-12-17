@@ -757,6 +757,50 @@ mod patch {
             }
         }
     }
+
+    #[test]
+    fn a_closed_group_is_one_card_with_its_outside_ports() {
+        use sat_modules::instrument as ins;
+        let mut d = fixture();
+        let track = d.doc.clips[&d.selected].track;
+        let grid = d.doc.tracks[&track].instrument_zone.unwrap();
+        let of = |doc: &sat_doc::Document, k: &str| doc.modules_on(grid).find(|m| m.kind == k).unwrap().id;
+        let (filter, vca) = (of(&d.doc, ins::FILTER), of(&d.doc, ins::VCA));
+        let span = sat_ui::patch::spans(&d.doc, track, 0).into_iter().find(|s| s.zone == grid).unwrap();
+        let view = PatchView { scroll: Vec2::new(span.x, 0.0), ..Default::default() };
+        let before = layout(&d.doc, grid, area(), &view).unwrap();
+        let id = sat_doc::GroupId::new();
+        let group =
+            sat_doc::Group { id, name: "tone".into(), members: [filter, vca].into_iter().collect(), open: false };
+        let mut h = sat_doc::History::new(d.doc.clone(), 4);
+        h.apply("group", [sat_doc::Op::SetGroup { id, group: Some(group.clone()) }]).unwrap();
+        d.doc = h.doc().clone();
+        let l = layout(&d.doc, grid, area(), &view).unwrap();
+        assert_eq!(l.cards.len(), before.cards.len() - 1, "two cards became one");
+        let card = l.cards.iter().find(|c| c.group == Some(id)).expect("the group's card");
+        assert!(l.card(vca).is_none_or(|c| c.group == Some(id)));
+        // the cable into the filter and the one out of the vca end on it; the one between is hidden
+        let ins: Vec<_> = card.gports.iter().filter(|g| g.input).map(|g| (g.module, g.key)).collect();
+        let outs: Vec<_> = card.gports.iter().filter(|g| !g.input).map(|g| (g.module, g.key)).collect();
+        assert!(ins.contains(&(filter, "in")) && outs.contains(&(vca, "out")), "{ins:?} {outs:?}");
+        assert!(!ins.contains(&(vca, "in")));
+        assert_eq!(l.wires.len(), before.wires.len() - 1);
+        for g in &card.gports {
+            assert!(l.wires.iter().any(|w| if g.input { w.to == g.at } else { w.from == g.at }));
+            let hit = l.hit(l.to_view(g.at));
+            assert_eq!(hit, if g.input { PatchHit::In(g.module, g.key) } else { PatchHit::Out(g.module, g.key) });
+        }
+        assert_eq!(l.hit(l.to_view(card.header.center())), PatchHit::Group(id));
+        // opened: every module again, with a name tab that closes it
+        h.apply("open", [sat_doc::Op::SetGroup { id, group: Some(sat_doc::Group { open: true, ..group }) }]).unwrap();
+        let l = layout(h.doc(), grid, area(), &view).unwrap();
+        assert_eq!(l.cards.len(), before.cards.len());
+        assert_eq!(l.wires.len(), before.wires.len());
+        let f = &l.frames[0];
+        assert_eq!(f.cards.len(), 2);
+        assert_eq!(l.hit(l.to_view(f.close.center())), PatchHit::GroupClose(id));
+        assert_eq!(l.hit(l.to_view(Point::new(f.label.x0 + 10.0, f.label.center().y))), PatchHit::Group(id));
+    }
 }
 
 mod macros {

@@ -271,6 +271,22 @@ pub struct Cable {
     pub to: Endpoint,
 }
 
+/// Modules drawn together as one card on the patch canvas (a placed preset,
+/// or any selection grouped). Only the canvas sees it: the modules play as
+/// they would on their own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Group {
+    /// Its id.
+    pub id: GroupId,
+    /// Its name, shown on its card.
+    pub name: String,
+    /// Its modules (each in one group at most).
+    pub members: Vector<ModuleId>,
+    /// Shown opened (every module, in a frame) rather than as one card.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub open: bool,
+}
+
 /// A modulation route: a module's output moves one of a knob's values (a
 /// cable into a knob). The knob's own value is the base; the route adds
 /// `depth` times the source, in knob positions (0–1), clamped to the knob's

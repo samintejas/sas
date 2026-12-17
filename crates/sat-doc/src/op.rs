@@ -143,6 +143,8 @@ pub enum Op {
     SetMacroSlot { grid: ZoneId, index: u8, slot: Option<MacroSlot> },
     /// Adds, changes or (with `None`) removes a modulation route.
     SetModRoute { id: ModRouteId, route: Option<ModRoute> },
+    /// Adds, changes or (with `None`) removes a group of modules.
+    SetGroup { id: GroupId, group: Option<Group> },
 
     // --- clips and patterns ---
     /// Adds a clip (a dock slot) to a track.
@@ -334,6 +336,8 @@ fn drop_grid(d: &mut Document, g: ZoneId) {
 }
 
 fn drop_module(d: &mut Document, m: ModuleId) {
+    d.groups.update_where(|g| g.members.contains(&m), |g| g.members.retain(|x| *x != m));
+    d.groups.retain(|_, g| !g.members.is_empty());
     d.mod_routes.retain(|_, r| r.from.module != m && r.module != m);
     d.mod_routes.update_where(|r| r.via.as_ref().is_some_and(|v| v.module == m), |r| r.via = None);
     d.cables.retain(|_, c| c.from.module != m && !matches!(&c.to, Endpoint::Port(p) if p.module == m));
@@ -820,6 +824,27 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                 }
             }
             Structure
+        }
+        Op::SetGroup { id, group } => {
+            match group {
+                Some(mut g) => {
+                    g.id = id;
+                    if g.members.is_empty() {
+                        return Err(OpError::BadValue("a group has modules"));
+                    }
+                    for m in &g.members {
+                        d.modules.get(m).ok_or_else(|| nf("module", *m))?;
+                        if d.groups.values().any(|o| o.id != id && o.members.contains(m)) {
+                            return Err(OpError::NotAllowed("a module is in one group at most"));
+                        }
+                    }
+                    d.groups.insert(id, g);
+                }
+                None => {
+                    d.groups.remove(&id).ok_or_else(|| nf("group", id))?;
+                }
+            }
+            Cosmetic
         }
         Op::AddClip { id, track: t, name, color, length, looped, seed } => {
             if d.clips.contains_key(&id) {
