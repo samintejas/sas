@@ -86,6 +86,8 @@ pub enum Act {
     ToggleGroup,
     /// Takes the module's group apart (its modules stay).
     Ungroup,
+    /// Shows a member's knob or port on its group's card, or stops.
+    ToggleOnGroup,
 }
 
 /// One row: a label, a shortcut hint, and what it does (`None` greys it out).

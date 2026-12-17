@@ -649,6 +649,8 @@ enum Target {
     Capture { track: TrackId, start: Ticks, end: Ticks, scene: Option<sat_doc::SceneId> },
     /// A module in the patch view (on a track).
     PatchModule(ModuleId, TrackId),
+    /// A grouped module's knob (`port` false) or port in the patch view.
+    GroupItem { module: ModuleId, key: &'static str, port: bool },
     /// A lane's automation from `start` to `end`: an automation clip placed
     /// there, or (with a scene) put in the lane's slot in that scene.
     LaneRange { lane: LaneId, start: Ticks, end: Ticks, scene: Option<sat_doc::SceneId> },
@@ -3105,6 +3107,28 @@ impl App {
             self.edit("remove modulation", vec![Op::SetModRoute { id, route: None }]);
             return;
         }
+        // a grouped module's knob or port: show it on the group's card, or stop
+        if matches!(self.view, MainView::Grid(_))
+            && let Some(l) = self.grid_layout.as_ref()
+        {
+            let item = match l.hit(pt) {
+                PatchHit::Param(m, key) if l.is_knob(m, key) => Some((m, key, false)),
+                PatchHit::In(m, key) | PatchHit::Out(m, key) => Some((m, key, true)),
+                _ => None,
+            };
+            if let Some((module, key, port)) = item
+                && let Some(g) = self.history.doc().group_of(module)
+            {
+                let list = if port { &g.ports } else { &g.knobs };
+                let shown = list.iter().any(|(m, k)| *m == module && k == key);
+                let what = if port { "port" } else { "knob" };
+                let label =
+                    if shown { format!("hide {what} from group card") } else { format!("show {what} on group card") };
+                let rows = vec![ctx::item(label, "", Act::ToggleOnGroup)];
+                self.open_menu(rows, Target::GroupItem { module, key, port }, pt);
+                return;
+            }
+        }
         // a module in the patch view: save it (or the picked ones, or the
         // whole patch) as a preset
         if matches!(self.view, MainView::Grid(_))
@@ -3539,6 +3563,21 @@ impl App {
                 }
             }
             Act::Group => self.group_picked(),
+            Act::ToggleOnGroup => {
+                if let Target::GroupItem { module, key, port } = target
+                    && let Some(mut g) = doc.group_of(module).cloned()
+                {
+                    let list = if port { &mut g.ports } else { &mut g.knobs };
+                    match list.iter().position(|(m, k)| *m == module && k == key) {
+                        Some(i) => {
+                            list.remove(i);
+                        }
+                        None => list.push_back((module, key.to_string())),
+                    }
+                    let label = if port { "group port" } else { "group knob" };
+                    self.edit(label, vec![Op::SetGroup { id: g.id, group: Some(g) }]);
+                }
+            }
             Act::ToggleGroup => {
                 if let Target::PatchModule(id, _) = target
                     && let Some(g) = doc.group_of(id)
@@ -3876,7 +3915,7 @@ impl App {
             return;
         }
         let id = sat_doc::GroupId::new();
-        let group = sat_doc::Group { id, name: "group".into(), members: picked.into_iter().collect(), open: false };
+        let group = sat_doc::Group::new(id, "group", picked);
         self.edit("group", vec![Op::SetGroup { id, group: Some(group) }]);
     }
 
@@ -5852,7 +5891,7 @@ impl App {
         // a click on a knob puts it in the inspector's modulation section;
         // a click elsewhere on the patch (but its mod controls) lets go
         match hit {
-            PatchHit::Param(id, key) if l.card(id).is_some_and(|c| sat_ui::face::is_knob(&c.face, key)) => {
+            PatchHit::Param(id, key) if l.is_knob(id, key) => {
                 self.grid.focus = Some((id, key));
             }
             PatchHit::ModDepth(_) | PatchHit::ModChip(_) | PatchHit::ModAdd(_) | PatchHit::ModRemove(_) => {}
@@ -5924,7 +5963,7 @@ impl App {
                     .mapping
                     .as_ref()
                     .is_some_and(|s| sat_modules::route_zone(self.history.doc(), s, id).is_some())
-                    && l.card(id).is_some_and(|c| sat_ui::face::is_knob(&c.face, key)) =>
+                    && l.is_knob(id, key) =>
             {
                 // mapping mode: the drag sets how far the source moves this knob
                 let Some(src) = self.grid.mapping.clone() else { return };
@@ -5946,7 +5985,7 @@ impl App {
             PatchHit::Param(id, key) => {
                 self.grid.selected = Some(id);
                 let target = ParamTarget::Module { module: id, param: key.into() };
-                let knob = l.card(id).is_some_and(|c| sat_ui::face::is_knob(&c.face, key));
+                let knob = l.is_knob(id, key);
                 let axis = if knob {
                     Axis::Vertical { travel: 160.0 }
                 } else {
