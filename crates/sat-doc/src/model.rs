@@ -666,6 +666,185 @@ pub struct Clip {
     /// the track's instrument (its notes input), these play; the rest are off.
     #[serde(default, skip_serializing_if = "OrdSet::is_empty")]
     pub sources: OrdSet<ModuleId>,
+    /// How it answers to the clip launcher.
+    #[serde(default, skip_serializing_if = "ClipLaunch::is_default")]
+    pub launch: ClipLaunch,
+}
+
+/// How a clip answers to the clip launcher: what pressing it does, how long
+/// a launch waits, where the clip comes in, and what plays after it.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipLaunch {
+    /// What pressing and letting go do.
+    pub mode: LaunchMode,
+    /// How long its launches wait, in place of the project's setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quant: Option<LaunchQuant>,
+    /// Comes in where the clip it replaces had got to, instead of at its
+    /// start.
+    pub legato: bool,
+    /// What plays after it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follow: Option<Follow>,
+}
+
+impl ClipLaunch {
+    /// Nothing set.
+    pub fn is_default(&self) -> bool {
+        *self == ClipLaunch::default()
+    }
+
+    /// Whether every value is in its range.
+    pub fn valid(&self) -> bool {
+        self.follow.is_none_or(|f| f.valid())
+    }
+}
+
+/// What pressing a clip in the launcher, and letting go, do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchMode {
+    /// Pressing launches it; pressed again it starts over.
+    #[default]
+    Trigger,
+    /// It plays while held.
+    Gate,
+    /// Pressing launches it, pressing again stops it.
+    Toggle,
+    /// Held, it starts over at every launch line.
+    Repeat,
+}
+
+impl LaunchMode {
+    /// Every mode.
+    pub const ALL: [LaunchMode; 4] = [LaunchMode::Trigger, LaunchMode::Gate, LaunchMode::Toggle, LaunchMode::Repeat];
+
+    /// How it is shown.
+    pub fn label(self) -> &'static str {
+        match self {
+            LaunchMode::Trigger => "trigger",
+            LaunchMode::Gate => "gate",
+            LaunchMode::Toggle => "toggle",
+            LaunchMode::Repeat => "repeat",
+        }
+    }
+}
+
+/// What a launched clip does after it has played for a while: one of two
+/// actions, picked by chance each time.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Follow {
+    /// How long the clip plays first.
+    pub after: FollowAfter,
+    /// The first action.
+    pub a: FollowAction,
+    /// The other one.
+    pub b: FollowAction,
+    /// How likely the first is, 0–1.
+    pub chance: f32,
+}
+
+impl Default for Follow {
+    fn default() -> Follow {
+        Follow { after: FollowAfter::Loops(1), a: FollowAction::Next, b: FollowAction::None, chance: 1.0 }
+    }
+}
+
+impl Follow {
+    /// Whether every value is in its range.
+    pub fn valid(&self) -> bool {
+        (0.0..=1.0).contains(&self.chance) && (1..=FollowAfter::MAX).contains(&self.after.count())
+    }
+}
+
+/// How long a clip plays before its follow action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowAfter {
+    /// This many times its own length.
+    Loops(u16),
+    /// This many bars.
+    Bars(u16),
+}
+
+impl FollowAfter {
+    /// Most loops or bars.
+    pub const MAX: u16 = 64;
+
+    /// How many.
+    pub fn count(self) -> u16 {
+        match self {
+            FollowAfter::Loops(n) | FollowAfter::Bars(n) => n,
+        }
+    }
+
+    /// The same unit, `n` times (kept in range).
+    pub fn with_count(self, n: i32) -> FollowAfter {
+        let n = n.clamp(1, FollowAfter::MAX as i32) as u16;
+        match self {
+            FollowAfter::Loops(_) => FollowAfter::Loops(n),
+            FollowAfter::Bars(_) => FollowAfter::Bars(n),
+        }
+    }
+}
+
+/// What to do after a clip. The clips meant are those of its own group: the
+/// slots next to each other on its track with no empty slot between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowAction {
+    /// Nothing: it plays on, and the choice comes up again after as long.
+    None,
+    /// The track stops.
+    Stop,
+    /// It starts over.
+    Again,
+    /// The clip before it, or the group's last from its first.
+    Previous,
+    /// The clip after it, or the group's first from its last.
+    Next,
+    /// The group's first clip.
+    First,
+    /// The group's last clip.
+    Last,
+    /// Any clip of the group, this one included.
+    Any,
+    /// Any other clip of the group.
+    Other,
+    /// The track's clip in this scene.
+    Scene(SceneId),
+}
+
+impl FollowAction {
+    /// Every action but the jumps to a scene.
+    pub const ALL: [FollowAction; 9] = [
+        FollowAction::None,
+        FollowAction::Stop,
+        FollowAction::Again,
+        FollowAction::Previous,
+        FollowAction::Next,
+        FollowAction::First,
+        FollowAction::Last,
+        FollowAction::Any,
+        FollowAction::Other,
+    ];
+
+    /// How it is shown (a jump by its scene's name instead).
+    pub fn label(self) -> &'static str {
+        match self {
+            FollowAction::None => "play on",
+            FollowAction::Stop => "stop",
+            FollowAction::Again => "again",
+            FollowAction::Previous => "previous",
+            FollowAction::Next => "next",
+            FollowAction::First => "first",
+            FollowAction::Last => "last",
+            FollowAction::Any => "any",
+            FollowAction::Other => "other",
+            FollowAction::Scene(_) => "scene",
+        }
+    }
 }
 
 impl Clip {
@@ -999,6 +1178,10 @@ impl Section {
 pub enum LaunchQuant {
     /// Launches start at once.
     None,
+    /// The next sixteenth.
+    Sixteenth,
+    /// The next eighth.
+    Eighth,
     /// The next beat.
     Beat,
     /// The next half bar.
@@ -1016,8 +1199,10 @@ pub enum LaunchQuant {
 
 impl LaunchQuant {
     /// Every setting, shortest first.
-    pub const ALL: [LaunchQuant; 7] = [
+    pub const ALL: [LaunchQuant; 9] = [
         LaunchQuant::None,
+        LaunchQuant::Sixteenth,
+        LaunchQuant::Eighth,
         LaunchQuant::Beat,
         LaunchQuant::HalfBar,
         LaunchQuant::Bar,
@@ -1030,6 +1215,8 @@ impl LaunchQuant {
     pub fn label(self) -> &'static str {
         match self {
             LaunchQuant::None => "none",
+            LaunchQuant::Sixteenth => "1/16",
+            LaunchQuant::Eighth => "1/8",
             LaunchQuant::Beat => "1/4",
             LaunchQuant::HalfBar => "1/2",
             LaunchQuant::Bar => "1 bar",
@@ -1041,7 +1228,7 @@ impl LaunchQuant {
 
     /// The next longer setting, wrapping round (shorter with `back`).
     pub fn next(self, back: bool) -> LaunchQuant {
-        let i = Self::ALL.iter().position(|q| *q == self).unwrap_or(3);
+        let i = Self::ALL.iter().position(|q| *q == self).unwrap_or(0);
         let n = Self::ALL.len();
         Self::ALL[if back { (i + n - 1) % n } else { (i + 1) % n }]
     }

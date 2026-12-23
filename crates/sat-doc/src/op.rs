@@ -162,6 +162,8 @@ pub enum Op {
     DuplicateClip { src: ClipId, id: ClipId, cable: Option<CableId> },
     /// Turns a source module on or off in a clip (see [`crate::Clip::sources`]).
     SetClipSource { clip: ClipId, module: ModuleId, on: bool },
+    /// Sets how a clip answers to the clip launcher.
+    SetClipLaunch { clip: ClipId, launch: ClipLaunch },
     /// Makes a clip an audio clip (takes and comp), or a notes clip with `None`.
     SetClipAudio { clip: ClipId, audio: Option<AudioClip> },
     /// Replaces a clip's envelope for its track's gain, pan, a send, or a macro or
@@ -934,6 +936,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     envelopes: OrdMap::new(),
                     auto: None,
                     sources: OrdSet::new(),
+                    launch: ClipLaunch::default(),
                 },
             );
             Structure
@@ -1159,6 +1162,18 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
         Op::RemoveScene { id } => {
             let i = d.scenes.iter().position(|s| s.id == id).ok_or_else(|| nf("scene", id))?;
             d.scenes.remove(i);
+            // no clip jumps there any more
+            let gone = FollowAction::Scene(id);
+            d.clips.update_where(
+                |c| c.launch.follow.is_some_and(|f| f.a == gone || f.b == gone),
+                |c| {
+                    if let Some(f) = &mut c.launch.follow {
+                        for a in [&mut f.a, &mut f.b].into_iter().filter(|a| **a == gone) {
+                            *a = FollowAction::None;
+                        }
+                    }
+                },
+            );
             d.slots.retain(|(s, _), _| *s != id);
             d.auto_slots.retain(|(s, _), _| *s != id);
             Structure
@@ -1181,6 +1196,14 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                 }
             }
             Structure
+        }
+        Op::SetClipLaunch { clip, launch } => {
+            if !launch.valid() {
+                return Err(OpError::BadValue("follow after 1–64, chance 0–1"));
+            }
+            d.clips.get_mut(&clip).ok_or_else(|| nf("clip", clip))?.launch = launch;
+            // the launcher reads it as it launches: nothing to recompile
+            Cosmetic
         }
         Op::SetClipSource { clip, module, on } => {
             let c = d.clips.get(&clip).ok_or_else(|| nf("clip", clip))?;
