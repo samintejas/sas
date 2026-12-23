@@ -101,8 +101,6 @@ use project::Project;
 
 const MAX_BLOCK: usize = 1024;
 const FALLBACK_RATE: f64 = 48_000.0;
-/// Meter fall-off in dB per second.
-const METER_FALL_DB: f32 = 24.0;
 /// Pixels of knob travel for its full range.
 const KNOB_TRAVEL: f64 = 160.0;
 const DOUBLE_CLICK: Duration = Duration::from_millis(350);
@@ -188,9 +186,11 @@ impl Playback {
         let (engine, mut handle) = sat_engine::engine(self.compiled.schedule.clone(), 256);
         // workers run tracks beside the callback, at its priority
         let workers = sat_engine::workers_for(self.threads.map(usize::from));
-        let engine = engine.with_workers(workers, || {
-            audio::promote();
-        });
+        let engine = engine
+            .with_workers(workers, || {
+                audio::promote();
+            })
+            .with_loudness();
         let _ = handle.send(Command::SetLoop(self.compiled.loop_samples(doc)));
         let at = self.compiled.tempo.tick_to_secs(here.0 as f64) * self.compiled.schedule.sample_rate();
         let _ = handle.send(Command::Locate(at.round() as i64));
@@ -362,19 +362,19 @@ impl Playback {
         self.send(Command::Locate(s));
     }
 
-    /// Folds the engine's peaks since the last frame into `levels`, letting
-    /// them fall at [`METER_FALL_DB`] per second.
+    /// Brings the mixer's meters up to date with the engine, `dt` seconds
+    /// after the last time.
     fn update_levels(&self, doc: &Document, levels: &mut Levels, dt: f32) {
-        let fall = 10f32.powf(-METER_FALL_DB * dt / 20.0);
+        let running = self.handle.is_some();
         for t in doc.tracks.keys() {
-            let (pl, pr) = self.compiled.meter(*t).map(|m| m.take()).unwrap_or((0.0, 0.0));
-            let e = levels.entry(*t).or_insert((0.0, 0.0));
-            *e = (pl.max(e.0 * fall), pr.max(e.1 * fall));
-            if e.0 < 1e-4 && e.1 < 1e-4 {
-                *e = (0.0, 0.0);
-            }
+            let meter = self.compiled.meter(*t).filter(|_| running);
+            let (peak, rms) = meter.map(|m| (m.take(), m.rms())).unwrap_or_default();
+            levels.tracks.entry(*t).or_default().update(peak, rms, dt);
         }
-        levels.retain(|t, _| doc.tracks.contains_key(t));
+        if let Some(h) = &self.handle {
+            levels.loudness = h.telemetry().loudness();
+        }
+        levels.tracks.retain(|t, _| doc.tracks.contains_key(t));
     }
 }
 
@@ -1026,7 +1026,7 @@ impl App {
         self.track_focus = false;
         self.bank.selected = first;
         self.mixer_scroll = 0.0;
-        self.levels.clear();
+        self.levels = Levels::new();
         self.roll = RollView {
             tool: self.roll.tool,
             snap: self.roll.snap,
@@ -5138,6 +5138,12 @@ impl App {
                 self.edit("monitor", vec![Op::SetMonitor { id: t, monitor: next }]);
             }
             MixHit::Grid(t, kind) => self.open_grid(Some(t), kind),
+            MixHit::Peak(t) => {
+                if let Some(l) = self.levels.tracks.get_mut(&t) {
+                    l.reset();
+                }
+            }
+            MixHit::Loudness => self.playback.send(Command::ResetLoudness),
             MixHit::Strip(t) if double => self.open_track(t),
             MixHit::Strip(t) => self.select_track(t),
             MixHit::Nothing => {}
@@ -7465,8 +7471,7 @@ impl App {
 
     fn metering(&self) -> bool {
         // a monitored input moves its meters even while stopped
-        self.levels.values().any(|(l, r)| *l > 0.0 || *r > 0.0)
-            || (self.input.is_some() && monitored(self.history.doc()))
+        self.levels.live() || (self.input.is_some() && monitored(self.history.doc()))
     }
 }
 
@@ -7798,7 +7803,7 @@ fn main() {
         outline_layout: None,
         macro_folds: 0,
         mixer_scroll: 0.0,
-        levels: HashMap::new(),
+        levels: Levels::new(),
         playback,
         ctx: RenderContext::new(),
         gfx: None,

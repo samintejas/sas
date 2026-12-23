@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 
 use sat_doc::*;
+use sat_engine::LoudnessReading;
 use sat_theme::{Rgba, Theme};
 use vello::kurbo::{Point, Rect};
 
@@ -21,11 +22,101 @@ pub const MASTER_W: f64 = 104.0;
 pub const GAP: f64 = 4.0;
 /// Knob diameter.
 pub const KNOB: f64 = 24.0;
+/// Width of the loudness readings.
+pub const LOUDNESS_W: f64 = 372.0;
 /// How many sends a strip shows (returns a, b, …).
 pub const SENDS_SHOWN: usize = 2;
 
-/// Linear peak levels (left, right) per track, as the meters show them.
-pub type Levels = HashMap<TrackId, (f32, f32)>;
+/// How fast meters fall, in dB per second.
+pub const METER_FALL_DB: f32 = 24.0;
+/// How long a meter's peak line stays before it falls (s).
+pub const HOLD_SECS: f32 = 1.5;
+
+/// What a strip's meter shows, all linear (left, right).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Level {
+    /// The peak, falling.
+    pub peak: (f32, f32),
+    /// The RMS level.
+    pub rms: (f32, f32),
+    /// The peak line, which holds before it falls.
+    pub hold: (f32, f32),
+    /// The highest peak of either side since the last reset.
+    pub max: f32,
+    /// How long ago each side's peak line was set (s).
+    age: (f32, f32),
+}
+
+impl Level {
+    /// Peaks of `l` and `r` held just now, with their RMS a little under
+    /// (for screenshots).
+    pub fn at(l: f32, r: f32) -> Level {
+        Level {
+            peak: (l, r),
+            rms: (l * 0.45, r * 0.45),
+            hold: (l * 1.12, r * 1.12),
+            max: l.max(r) * 1.12,
+            age: (0.0, 0.0),
+        }
+    }
+
+    /// Takes in the peaks and RMS level read `dt` seconds after the last.
+    pub fn update(&mut self, peak: (f32, f32), rms: (f32, f32), dt: f32) {
+        let fall = 10f32.powf(-METER_FALL_DB * dt / 20.0);
+        let floor = |x: f32| if x < 1e-4 { 0.0 } else { x };
+        self.rms = (floor(rms.0), floor(rms.1));
+        self.max = self.max.max(peak.0).max(peak.1);
+        let sides = [
+            (&mut self.peak.0, &mut self.hold.0, &mut self.age.0, peak.0),
+            (&mut self.peak.1, &mut self.hold.1, &mut self.age.1, peak.1),
+        ];
+        for (bar, hold, age, new) in sides {
+            *bar = floor(new.max(*bar * fall));
+            *age += dt;
+            if new >= *hold {
+                (*hold, *age) = (floor(new), 0.0);
+            } else if *age > HOLD_SECS {
+                *hold = floor((*hold * fall).max(*bar));
+            }
+        }
+    }
+
+    /// Something on it still moves (or is about to).
+    pub fn live(&self) -> bool {
+        [self.peak, self.rms, self.hold].iter().any(|(l, r)| *l > 0.0 || *r > 0.0)
+    }
+
+    /// It went over 0 dB since the last reset.
+    pub fn clipped(&self) -> bool {
+        self.max > 1.0
+    }
+
+    /// Forgets the highest peak and the clip light.
+    pub fn reset(&mut self) {
+        self.max = 0.0;
+    }
+}
+
+/// Every meter in the mixer.
+#[derive(Debug, Clone, Default)]
+pub struct Levels {
+    /// The strips'.
+    pub tracks: HashMap<TrackId, Level>,
+    /// The master's loudness and true peak.
+    pub loudness: LoudnessReading,
+}
+
+impl Levels {
+    /// Every meter at rest.
+    pub fn new() -> Levels {
+        Levels::default()
+    }
+
+    /// Some meter still moves.
+    pub fn live(&self) -> bool {
+        self.tracks.values().any(Level::live)
+    }
+}
 
 /// How a strip is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,8 +157,12 @@ pub struct StripLayout {
     pub fader: Rect,
     /// The stereo meter.
     pub meter: Rect,
-    /// The level readout.
+    /// The clip light above it.
+    pub clip: Rect,
+    /// The fader's level.
     pub readout: Rect,
+    /// The highest peak, beside it.
+    pub peak: Rect,
     /// Mute button (not on master).
     pub mute: Option<Rect>,
     /// Solo button (not on master).
@@ -115,6 +210,10 @@ pub enum MixHit {
     Monitor(TrackId),
     /// A button that opens one of the track's grids.
     Grid(TrackId, ZoneKind),
+    /// The highest peak or the clip light: a click resets them.
+    Peak(TrackId),
+    /// The master's loudness: a click starts it again.
+    Loudness,
     /// Elsewhere on a strip.
     Strip(TrackId),
     /// Nothing.
@@ -132,6 +231,8 @@ pub struct MixerLayout {
     pub separator: Option<f64>,
     /// How far the strips can scroll.
     pub max_scroll: f64,
+    /// The master's loudness, in the bar above (when there is room).
+    pub loudness: Option<Rect>,
 }
 
 /// Returns in order; the first two are sends a and b.
@@ -174,7 +275,9 @@ fn strip_layout(doc: &Document, t: TrackId, kind: StripKind, rect: Rect, rets: &
         (None, None)
     };
     let top = if records { rec_y0 } else { buttons_y0 };
-    let readout = Rect::new(inner.x0, top - 18.0, inner.x1, top - 4.0);
+    let mid = inner.center().x;
+    let readout = Rect::new(inner.x0, top - 18.0, mid, top - 4.0);
+    let peak = Rect::new(mid, top - 18.0, inner.x1, top - 4.0);
     // a row of buttons that open the track's grids
     let gy = ky + KNOB + 20.0;
     let kinds = crate::patch::grid_kinds(doc, t);
@@ -192,19 +295,20 @@ fn strip_layout(doc: &Document, t: TrackId, kind: StripKind, rect: Rect, rets: &
         .collect();
     let (f0, f1) = (gy + 22.0, readout.y0 - 4.0);
     let cx = inner.center().x;
-    // the slot and the meter sit side by side, centred as a 22 px group
-    let fader = Rect::new(cx - 11.0, f0 + 5.0, cx - 5.0, f1 - 5.0);
-    let meter = Rect::new(cx + 1.0, f0, cx + 11.0, f1);
+    // the slot, the meter and its scale sit side by side, centred as a
+    // group, the slot and the meter over the same travel
+    let fader = Rect::new(cx - 22.0, f0 + 6.0, cx - 16.0, f1 - 5.0);
+    let meter = Rect::new(cx - 6.0, fader.y0, cx + 8.0, fader.y1);
+    let clip = Rect::new(meter.x0, f0 - 1.0, meter.x1, f0 + 3.0);
     let (mute, solo) = if kind == StripKind::Master {
         (None, None)
     } else {
-        let mid = inner.center().x;
         (
             Some(Rect::new(inner.x0, buttons_y0, mid - 1.5, inner.y1)),
             Some(Rect::new(mid + 1.5, buttons_y0, inner.x1, inner.y1)),
         )
     };
-    StripLayout { track: t, kind, rect, knobs, fader, meter, readout, mute, solo, arm, monitor, grids }
+    StripLayout { track: t, kind, rect, knobs, fader, meter, clip, readout, peak, mute, solo, arm, monitor, grids }
 }
 
 impl MixerLayout {
@@ -246,7 +350,11 @@ impl MixerLayout {
             x += STRIP_W + GAP;
         }
         strips.push(strip_layout(doc, doc.master, StripKind::Master, master_rect, &rets));
-        MixerLayout { body, strips, separator, max_scroll }
+        // left of the bar's own buttons
+        let x1 = body.x1 - 76.0;
+        let loudness = (x1 - LOUDNESS_W > body.x0 + 280.0)
+            .then(|| Rect::new(x1 - LOUDNESS_W, body.y0 - crate::area::HEADER_H, x1, body.y0));
+        MixerLayout { body, strips, separator, max_scroll, loudness }
     }
 
     /// The x range scrolling strips may draw in (left of master).
@@ -262,6 +370,9 @@ impl MixerLayout {
 
     /// What is under `pt`.
     pub fn hit(&self, pt: Point) -> MixHit {
+        if self.loudness.is_some_and(|r| r.contains(pt)) {
+            return MixHit::Loudness;
+        }
         let view = self.scroll_view();
         let Some(s) =
             self.strips.iter().rev().find(|s| s.rect.contains(pt) && (s.kind == StripKind::Master || pt.x < view.x1))
@@ -289,6 +400,9 @@ impl MixerLayout {
         }
         if let Some((k, _)) = s.grids.iter().find(|(_, r)| r.contains(pt)) {
             return MixHit::Grid(t, *k);
+        }
+        if s.peak.contains(pt) || s.clip.inset(2.0).contains(pt) {
+            return MixHit::Peak(t);
         }
         let grab = Rect::new(s.fader.x0 - 10.0, s.fader.y0 - 8.0, s.meter.x1, s.fader.y1 + 8.0);
         if grab.contains(pt) {
@@ -344,6 +458,9 @@ pub fn draw(
 
     let body = Rect::new(r.x0, bar.y1, r.x1, r.y1);
     let l = MixerLayout::new(doc, body, scroll_x);
+    if let Some(r) = l.loudness {
+        draw_loudness(p, th, r, &levels.loudness);
+    }
     let view = l.scroll_view();
     let (main, master) = l.strips.split_at(l.strips.len() - 1);
     p.clip(view, |p| {
@@ -360,6 +477,27 @@ pub fn draw(
         draw_strip(p, th, doc, s, &rets, selected == Some(s.track), levels);
     }
     l
+}
+
+/// The master's loudness: momentary, short-term, integrated and true peak.
+fn draw_loudness(p: &mut Painter<'_>, th: &Theme, r: Rect, v: &LoudnessReading) {
+    let c = &th.c;
+    let cy = r.center().y;
+    let num = |x: f32| if x < -70.0 { "-".to_string() } else { format!("{x:.1}") };
+    let dim = TextStyle::mono(10.5, c.text_secondary);
+    let fields = [("m", v.momentary, 62.0), ("s", v.short, 62.0), ("i", v.integrated, 62.0)];
+    let mut x = r.x0;
+    for (label, val, w) in fields {
+        p.text(x, cy, label, &dim, Align::Left);
+        p.text(x + w - 8.0, cy, &num(val), &TextStyle::mono(11.0, c.text_strong), Align::Right);
+        x += w + 6.0;
+    }
+    p.text(x, cy, "LUFS", &dim, Align::Left);
+    x += 50.0;
+    p.text(x, cy, "true peak", &dim, Align::Left);
+    let over = v.peak > 0.0;
+    let st = TextStyle::mono(11.0, if over { c.accent_danger } else { c.text_strong });
+    p.text(r.x1, cy, &format!("{} dB", num(v.peak)), &st, Align::Right);
 }
 
 fn draw_strip(
@@ -442,8 +580,10 @@ fn draw_strip(
     // fader and meter
     p.rrect(s.fader, 3.0, Rgba::hex(0x0a0a0a));
     p.rrect_stroke(s.fader.inset(-0.5), 3.0, 1.0, Rgba::hex(0x262626));
-    let (l, rr) = levels.get(&s.track).copied().unwrap_or((0.0, 0.0));
-    controls::meter(p, s.meter, controls::meter_pos(l), controls::meter_pos(rr));
+    let level = levels.tracks.get(&s.track).copied().unwrap_or_default();
+    controls::meter(p, s.meter, &level);
+    controls::meter_scale(p, s.meter, c.text_disabled);
+    p.rrect(s.clip, 1.0, if level.clipped() { c.accent_danger } else { Rgba::hex(0x1c1c1c) });
     let pos = controls::fader_pos(tr.mixer.gain_db);
     let cap = s.cap(pos);
     p.rrect(cap, 2.0, Rgba::hex(0xc8c8c8));
@@ -455,6 +595,11 @@ fn draw_strip(
         &TextStyle::mono(11.0, c.text_strong),
         Align::Center,
     );
+    if level.max > 0.0 {
+        let col = if level.clipped() { c.accent_danger } else { c.text_secondary };
+        let text = controls::fmt_db(20.0 * level.max.log10());
+        p.text(s.peak.center().x, s.peak.center().y, &text, &TextStyle::mono(11.0, col), Align::Center);
+    }
 
     // buttons
     if let Some(a) = s.arm {

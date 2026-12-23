@@ -208,11 +208,35 @@ mod mixer {
         assert_eq!(l.hit(s.solo.unwrap().center()), MixHit::Solo(t));
         assert_eq!(l.hit(s.knobs[2].0.center()), MixHit::Knob(t, Knob::Pan));
         assert_eq!(l.hit(s.cap(0.5).center()), MixHit::Fader(t));
+        assert_eq!(l.hit(s.peak.center()), MixHit::Peak(t));
+        assert_eq!(l.hit(s.clip.center()), MixHit::Peak(t));
+        assert_eq!(l.hit(l.loudness.unwrap().center()), MixHit::Loudness);
         assert_eq!(l.hit(Point::new(s.rect.x0 + 6.0, s.rect.y0 + 8.0)), MixHit::Strip(t));
         assert_eq!(l.hit(Point::new(s.rect.x1 + 1.5, s.rect.center().y)), MixHit::Nothing);
         for pos in [0.0, 0.25, 0.83, 1.0] {
             assert!((s.fader_pos_at(s.fader_y(pos)) - pos).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn a_meter_holds_its_peak_and_remembers_the_highest() {
+        use sat_ui::mixer::{HOLD_SECS, Level, METER_FALL_DB};
+        let mut l = Level::default();
+        assert!(!l.live());
+        l.update((0.5, 1.25), (0.2, 0.3), 0.01);
+        assert_eq!((l.peak, l.rms, l.hold, l.max), ((0.5, 1.25), (0.2, 0.3), (0.5, 1.25), 1.25));
+        // the bar falls at once, the line only after a while
+        l.update((0.0, 0.0), (0.0, 0.0), 0.5);
+        let fell = 0.5 * 10f32.powf(-METER_FALL_DB * 0.5 / 20.0);
+        assert!((l.peak.0 - fell).abs() < 1e-6 && l.hold.0 == 0.5);
+        l.update((0.0, 0.0), (0.0, 0.0), HOLD_SECS);
+        assert!(l.hold.0 < 0.5 && l.hold.0 >= l.peak.0);
+        for _ in 0..200 {
+            l.update((0.0, 0.0), (0.0, 0.0), 0.1);
+        }
+        assert!(!l.live() && l.clipped() && l.max == 1.25, "the clip light stays on");
+        l.reset();
+        assert!(!l.clipped() && l.max == 0.0);
     }
 
     #[test]

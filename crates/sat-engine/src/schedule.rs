@@ -8,7 +8,8 @@ use crate::latency::{Behind, Line};
 use crate::parallel::{Graph, Job, MIN_PARALLEL_LEN, Pool};
 use crate::synth::{Synth, SynthParam};
 
-/// A stereo peak meter a strip writes on the audio thread and the UI reads.
+/// A stereo meter a strip writes on the audio thread and the UI reads: peaks
+/// and the RMS level.
 ///
 /// The strip keeps the highest peak since the last [`Meter::take`], so the UI
 /// sees every transient however many blocks run between two frames.
@@ -16,7 +17,11 @@ use crate::synth::{Synth, SynthParam};
 pub struct Meter {
     l: AtomicU32,
     r: AtomicU32,
+    rms: (AtomicU32, AtomicU32),
 }
+
+/// How long the RMS level looks back (s).
+const RMS_SECS: f32 = 0.3;
 
 impl Meter {
     /// Folds in the peaks (linear, non-negative) of one block.
@@ -28,6 +33,17 @@ impl Meter {
         if r >= 0.0 && r.is_finite() {
             self.r.fetch_max(r.to_bits(), Ordering::Relaxed);
         }
+    }
+
+    /// Sets the RMS level (linear) now.
+    pub fn set_rms(&self, l: f32, r: f32) {
+        self.rms.0.store(l.to_bits(), Ordering::Relaxed);
+        self.rms.1.store(r.to_bits(), Ordering::Relaxed);
+    }
+
+    /// The RMS level (left, right), linear, over about the last 300 ms.
+    pub fn rms(&self) -> (f32, f32) {
+        (f32::from_bits(self.rms.0.load(Ordering::Relaxed)), f32::from_bits(self.rms.1.load(Ordering::Relaxed)))
     }
 
     /// The highest peaks (left, right) since the last call, then resets them.
@@ -202,6 +218,8 @@ pub struct Strip {
     /// The track's automation clips for its pan.
     pub pan_clips: AutoClips,
     gains: (Smooth, Smooth),
+    /// Mean square of what went out lately, for the meter.
+    ms: (f32, f32),
 }
 
 /// What one automation lane of a track has launched in the clip launcher:
@@ -318,6 +336,7 @@ impl Strip {
             gain_clips: AutoClips::default(),
             pan_clips: AutoClips::default(),
             gains: (Smooth::new(0.0), Smooth::new(0.0)),
+            ms: (0.0, 0.0),
         };
         let (l, r) = s.target_gains(None);
         s.gains = (Smooth::new(l), Smooth::new(r));
@@ -500,7 +519,6 @@ impl Strip {
         if let (Some(from), Some(p), false) = (playhead, pos, self.mute)
             && self.gain_automated(p)
         {
-            let (mut pl, mut pr) = (0f32, 0f32);
             let (mut gl, mut gr) = (self.gains.0.cur, self.gains.1.cur);
             for (k, i) in (off..off + len).enumerate() {
                 let (tl, tr) = self.target_gains(Some(behind.at(from + k as i64)));
@@ -508,14 +526,9 @@ impl Strip {
                 gr += (tr - gr) * GAIN_GLIDE;
                 b.l[i] *= gl;
                 b.r[i] *= gr;
-                pl = pl.max(b.l[i].abs());
-                pr = pr.max(b.r[i].abs());
             }
             self.gains.0 = Smooth::new(gl);
             self.gains.1 = Smooth::new(gr);
-            if let Some(m) = &self.meter {
-                m.record(pl, pr);
-            }
             return;
         }
         let (tl, tr) = self.target_gains(pos);
@@ -523,18 +536,27 @@ impl Strip {
         self.gains.1.set(tr);
         let (mut gl, dl) = self.gains.0.ramp(len);
         let (mut gr, dr) = self.gains.1.ramp(len);
-        let (mut pl, mut pr) = (0f32, 0f32);
         for i in off..off + len {
             gl += dl;
             gr += dr;
             b.l[i] *= gl;
             b.r[i] *= gr;
-            pl = pl.max(b.l[i].abs());
-            pr = pr.max(b.r[i].abs());
         }
-        if let Some(m) = &self.meter {
-            m.record(pl, pr);
+    }
+
+    /// Reads what it put out into its meter.
+    fn measure(&mut self, b: &Buf, off: usize, len: usize, sr: f32) {
+        let Some(m) = &self.meter else { return };
+        let level = |x: &[f32]| x.iter().fold((0f32, 0f32), |(p, s), v| (p.max(v.abs()), s + v * v));
+        let ((pl, sl), (pr, sr_)) = (level(&b.l[off..off + len]), level(&b.r[off..off + len]));
+        m.record(pl, pr);
+        let n = len.max(1) as f32;
+        let k = 1.0 - (-n / (RMS_SECS * sr)).exp();
+        for (ms, s) in [(&mut self.ms.0, sl), (&mut self.ms.1, sr_)] {
+            let s = s / n;
+            *ms += (if s.is_finite() { s } else { 0.0 } - *ms) * k;
         }
+        m.set_rms(self.ms.0.sqrt(), self.ms.1.sqrt());
     }
 }
 
@@ -578,7 +600,10 @@ impl Node {
         let Job { off, len, pos, recording, wrap } = job;
         match &mut self.kind {
             NodeKind::Sum => {}
-            NodeKind::Strip(s) => s.process(out, off, len, pos, Behind { lat: self.lat as i64, wrap }),
+            NodeKind::Strip(s) => {
+                s.process(out, off, len, pos, Behind { lat: self.lat as i64, wrap });
+                s.measure(out, off, len, sr as f32);
+            }
             NodeKind::Synth(s) => s.process(out, off, len, pos, sr),
             NodeKind::Instrument(s) => s.process(out, off, len, pos, sr),
             NodeKind::Fx(s) => s.process(out, off, len),
@@ -1192,6 +1217,7 @@ impl Schedule {
                         (NodeKind::Monitor(n), NodeKind::Monitor(o)) => n.adopt(o),
                         (NodeKind::Strip(n), NodeKind::Strip(o)) => {
                             n.gains = o.gains;
+                            n.ms = o.ms;
                             n.launcher = o.launcher;
                             n.playing = o.playing;
                             n.pending = o.pending;
@@ -1470,6 +1496,7 @@ mod tests {
         let mut s = Strip::new(-6.0206, 0.0, false, None).with_meter(m.clone());
         let mut b = Buf { l: vec![1.0; 64], r: vec![-1.0; 64] };
         s.process(&mut b, 0, 64, None, Behind::default());
+        s.measure(&b, 0, 64, 48_000.0);
         let (l, r) = m.take();
         assert!((l - 0.5).abs() < 1e-3 && (r - 0.5).abs() < 1e-3, "{l} {r}");
     }
