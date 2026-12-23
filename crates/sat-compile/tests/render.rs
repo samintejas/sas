@@ -1245,3 +1245,46 @@ fn a_send_on_one_track_reaches_a_receive_on_another() {
     set(&mut s.h, cv_recv, bus::BUS, 5.0);
     assert!(render(s.h.doc(), 96_000) == alone);
 }
+
+#[test]
+fn a_sampler_or_808_can_play_into_the_fx_on_its_own() {
+    use sat_modules::{fx, instrument as ins};
+    let mut s = song();
+    let g = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    let fxz = s.h.doc().tracks[&s.bass].fx_zones[0];
+    let (a, op) = sat_modules::add_module(s.h.doc(), g, ins::BASS_808, (0.0, 0.0));
+    s.h.apply("808", [op]).unwrap();
+    let bass = s.bass;
+    let track = |doc: &Document| sat_compile::render_track(doc, &Default::default(), SR, bass).unwrap();
+    let one = track(s.h.doc());
+    assert!(rms(&one.0) > 0.01);
+    // the track's fx turns everything down
+    let (quiet, ops) = fx::insert(s.h.doc(), fxz, fx::UTILITY);
+    s.h.apply("utility", ops).unwrap();
+    let gain = ParamTarget::Module { module: quiet, param: "gain".into() };
+    s.h.apply("gain", [Op::SetValue { target: gain, value: -60.0 }]).unwrap();
+    let down = track(s.h.doc());
+    assert!(rms(&down.0) < rms(&one.0) * 0.01);
+    // the 808's own out straight to the fx out skips it
+    let out = s.h.doc().modules_on(fxz).find(|m| m.kind == fx::FX_OUT).unwrap().id;
+    let ops = sat_modules::patch(s.h.doc(), &PortRef::new(a, "out"), &PortRef::new(out, "in"), None)
+        .expect("instrument to fx is forward");
+    s.h.apply("own out", ops).unwrap();
+    let own = render(s.h.doc(), 48_000);
+    let own_track = track(s.h.doc());
+    assert!(own.0.iter().all(|x| x.is_finite()));
+    assert!(rms(&own_track.0) > rms(&one.0) * 0.5, "{} vs {}", rms(&own_track.0), rms(&one.0));
+    assert!(render(s.h.doc(), 48_000) == own, "deterministic");
+    let c = compile(s.h.doc(), SR, BLOCK).unwrap();
+    assert!(sat_engine::render(c.schedule.clone(), 0, 48_000, BLOCK) == own, "a copy plays the same");
+    let odd = compile(s.h.doc(), SR, 1000).unwrap();
+    assert!(sat_engine::render(odd.schedule, 0, 48_000, 1000) == own, "block size changes nothing");
+    // a second 808 without an out of its own still goes through the fx
+    let (b, op) = sat_modules::add_module(s.h.doc(), g, ins::BASS_808, (300.0, 0.0));
+    s.h.apply("808 b", [op]).unwrap();
+    let level = ParamTarget::Module { module: b, param: "level".into() };
+    s.h.apply("loud", [Op::SetValue { target: level, value: 6.0 }]).unwrap();
+    let two = track(s.h.doc());
+    let diff = two.0.iter().zip(&own_track.0).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+    assert!(diff < 0.01, "the second 808 is turned down by the fx: {diff}");
+}

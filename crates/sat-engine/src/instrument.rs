@@ -70,6 +70,11 @@ impl Taps {
         self.data.get(i * self.len + k).map_or(0.0, |a| f32::from_bits(a.load(Ordering::Relaxed)))
     }
 
+    /// Signals it carries.
+    pub fn signals(&self) -> usize {
+        self.data.len() / self.len.max(1)
+    }
+
     fn set(&self, i: usize, k: usize, v: f32) {
         if let Some(a) = self.data.get(i * self.len + k) {
             a.store(v.to_bits(), Ordering::Relaxed);
@@ -494,6 +499,18 @@ enum Engine {
 struct Layer {
     engine: Engine,
     keys: Keys,
+    /// Where it plays instead of the instrument's own output, if it has
+    /// an out of its own.
+    out: Option<LayerOut>,
+}
+
+/// A layer's own audio out: channels `2 × index` (left) and
+/// `2 × index + 1` (right) of `taps`, which the track's fx reads.
+#[derive(Debug, Clone)]
+struct LayerOut {
+    taps: Arc<Taps>,
+    index: u8,
+    buf: crate::Buf,
 }
 
 /// Which notes a layer plays: for each source (see [`NoteEvent::feed`]),
@@ -964,8 +981,42 @@ impl Instrument {
     /// its [`Keys`] let through (their own note events are dropped).
     /// Parameters of layer `i` are slot `i` (see [`Instrument::set_param`]).
     pub fn layered(events: Vec<NoteEvent>, layers: Vec<(Instrument, Keys)>) -> Instrument {
-        let layers = layers.into_iter().map(|(i, keys)| Layer { engine: i.engine, keys }).collect();
+        let layers = layers.into_iter().map(|(i, keys)| Layer { engine: i.engine, keys, out: None }).collect();
         Instrument::with(events, Engine::Layers(layers))
+    }
+
+    /// These layers playing into outs of their own instead of the
+    /// instrument's output: each (layer, out) sends out `i` as channels
+    /// `2i` and `2i + 1` of `taps` (sized for the schedule's largest block).
+    pub fn with_outs(mut self, taps: Arc<Taps>, outs: &[(usize, u8)]) -> Instrument {
+        if let Engine::Layers(layers) = &mut self.engine {
+            let n = taps.len;
+            for &(layer, index) in outs {
+                if let Some(l) = layers.get_mut(layer)
+                    && (2 * index as usize + 1) < taps.signals()
+                {
+                    l.out = Some(LayerOut { taps: taps.clone(), index, buf: crate::Buf::new(n) });
+                }
+            }
+        }
+        self
+    }
+
+    /// Where its layers' own outs go.
+    pub(crate) fn outs(&self) -> Option<Arc<Taps>> {
+        match &self.engine {
+            Engine::Layers(layers) => layers.iter().find_map(|l| l.out.as_ref().map(|o| o.taps.clone())),
+            _ => None,
+        }
+    }
+
+    /// Sends its layers' own outs to `taps` instead (for a copied schedule).
+    pub(crate) fn set_outs(&mut self, taps: Arc<Taps>) {
+        if let Engine::Layers(layers) = &mut self.engine {
+            for o in layers.iter_mut().filter_map(|l| l.out.as_mut()) {
+                o.taps = taps.clone();
+            }
+        }
     }
 
     /// This drum rack playing `pads` (by note; notes past the end play
@@ -1501,8 +1552,20 @@ fn run_native(engine: &mut Engine, sr: f32, out: &mut crate::Buf, off: usize, le
             }
         }
         Engine::Layers(layers) => {
-            for l in layers.iter_mut() {
-                run_native(&mut l.engine, sr, out, off, len);
+            for Layer { engine, out: own, .. } in layers.iter_mut() {
+                let Some(o) = own else {
+                    run_native(engine, sr, out, off, len);
+                    continue;
+                };
+                let r = off..off + len;
+                o.buf.l[r.clone()].fill(0.0);
+                o.buf.r[r.clone()].fill(0.0);
+                run_native(engine, sr, &mut o.buf, off, len);
+                let i = 2 * o.index as usize;
+                for k in r {
+                    o.taps.set(i, k, o.buf.l[k]);
+                    o.taps.set(i + 1, k, o.buf.r[k]);
+                }
             }
         }
     }

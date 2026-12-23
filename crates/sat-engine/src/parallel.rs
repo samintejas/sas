@@ -123,6 +123,25 @@ fn relink(nodes: &mut [Node]) {
             f.set_taps(new);
         }
     }
+    // and their layers' own outs
+    let mut outs: Vec<(Arc<crate::Taps>, Arc<crate::Taps>)> = Vec::new();
+    for n in nodes.iter_mut() {
+        if let NodeKind::Instrument(i) = &mut n.kind
+            && let Some(old) = i.outs()
+        {
+            let new = old.fresh();
+            i.set_outs(new.clone());
+            outs.push((old, new));
+        }
+    }
+    for n in nodes.iter_mut() {
+        if let NodeKind::Fx(f) = &mut n.kind
+            && let Some((_, new)) = f.outs().and_then(|t| outs.iter().find(|(old, _)| Arc::ptr_eq(old, t)))
+        {
+            let new = new.clone();
+            f.set_outs(new);
+        }
+    }
     // and their own fx-to-patch signals
     let mut back: Vec<(Arc<crate::Returns>, Arc<crate::Returns>)> = Vec::new();
     for n in nodes.iter_mut() {

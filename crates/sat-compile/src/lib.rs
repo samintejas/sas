@@ -742,6 +742,11 @@ struct Link {
     returns: Option<Arc<Returns>>,
     /// The project's buses, if it has sends.
     bus: Option<Arc<BusPlan>>,
+    /// Samplers and 808s playing into the fx zone on their own (their
+    /// `out` cabled there; in a stable order), and where they go: out `i`
+    /// is channels `2i` and `2i + 1`.
+    outs: Vec<PortRef>,
+    out_taps: Option<Arc<Taps>>,
 }
 
 /// The project's buses and the lane each send writes: a cable into a
@@ -795,17 +800,29 @@ impl Link {
         let returns = (!backs.is_empty()).then(|| Arc::new(Returns::new(backs.len())));
         // the rest of the exports are left for sends to the buses
         let ins = |p: &PortRef| doc.modules.get(&p.module).is_some_and(|m| m.zone == ig);
+        let own = |p: &PortRef| doc.modules.get(&p.module).is_some_and(|m| ins::ranged(&m.kind));
+        // a layer's own out only goes somewhere when the fx zone runs
+        let runs = |k: &str| doc.modules_on(fg).any(|m| m.kind == k);
+        let mut outs: Vec<PortRef> = if runs(sat_modules::fx::FX_IN) && runs(sat_modules::fx::FX_OUT) {
+            doc.cables_on(fg).map(|k| k.from.clone()).filter(|p| ins(p) && own(p)).collect()
+        } else {
+            Vec::new()
+        };
+        outs.sort();
+        outs.dedup();
+        outs.truncate(sat_engine::MAX_LAYERS);
+        let out_taps = (!outs.is_empty()).then(|| Arc::new(Taps::new(2 * outs.len(), max_block)));
         let mut exports: Vec<PortRef> = doc
             .cables_on(fg)
             .map(|k| k.from.clone())
             .chain(doc.routes_on(fg).flat_map(|r| std::iter::once(r.from.clone()).chain(r.via.clone())))
-            .filter(ins)
+            .filter(|p| ins(p) && !own(p))
             .collect();
         exports.sort();
         exports.dedup();
         exports.truncate(MAX_EXPORTS / 2);
         let taps = (!exports.is_empty()).then(|| Arc::new(Taps::new(exports.len(), max_block)));
-        Link { exports, taps, lanes, backs, returns, bus: None }
+        Link { exports, taps, lanes, backs, returns, bus: None, outs, out_taps }
     }
 
     /// The source modules whose CV the instrument zone's cables and routes
@@ -1063,6 +1080,8 @@ struct FxBuild {
     lanes: Vec<(u8, u8)>,
     /// Some module sends to or hears the buses.
     bused: bool,
+    /// (layer out, register).
+    out_imports: Vec<(u8, u8)>,
 }
 
 fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild> {
@@ -1108,6 +1127,26 @@ fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild>
         };
         out[slot].ins[j] = reg;
     }
+    // cables in from samplers and 808s playing here on their own
+    let mut out_imports: Vec<(u8, u8)> = Vec::new();
+    for k in doc.cables_on(grid) {
+        let (Some(e), Endpoint::Port(p)) = (link.outs.iter().position(|o| *o == k.from), &k.to) else { continue };
+        let e = e as u8;
+        let Some(slot) = slots.iter().position(|m| *m == p.module) else { continue };
+        let ins: Vec<&str> =
+            sat_modules::ports(&doc.modules[&p.module].kind).iter().filter(|q| q.input).map(|q| q.key).collect();
+        let Some(j) = ins.iter().position(|q| *q == p.port).filter(|j| *j < 2) else { continue };
+        let reg = match out_imports.iter().find(|(i, _)| *i == e) {
+            Some((_, r)) => *r,
+            None if (next as usize) < MAX_FX_REGS => {
+                out_imports.push((e, next));
+                next += 1;
+                next - 1
+            }
+            None => continue,
+        };
+        out[slot].ins[j] = reg;
+    }
     // knobs the patch's signals move
     let mut routes = Vec::new();
     for r in doc.routes_on(grid) {
@@ -1140,7 +1179,7 @@ fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild>
         .map(|b| slots.iter().enumerate().filter_map(|(i, m)| Some((i as u8, *b.fx.get(m)?))).collect())
         .unwrap_or_default();
     let bused = out.iter().any(|m| matches!(m.kind, FxKind::BusSend | FxKind::BusRecv));
-    Some(FxBuild { mods: out, slots, imports, routes, sends, lanes, bused })
+    Some(FxBuild { mods: out, slots, imports, routes, sends, lanes, bused, out_imports })
 }
 
 /// Live parameter targets of the modules in `slots`: every spec parameter,
@@ -1225,7 +1264,16 @@ fn build_instrument(
                 (i, keys(doc, m, &feeds))
             })
             .collect();
-        let i = control(doc, track.id, g, link, Instrument::layered(events, layers));
+        let mut i = Instrument::layered(events, layers);
+        if let Some(t) = &link.out_taps {
+            let outs: Vec<(usize, u8)> = natives
+                .iter()
+                .enumerate()
+                .filter_map(|(l, m)| Some((l, link.outs.iter().position(|p| p.module == m.id)? as u8)))
+                .collect();
+            i = i.with_outs(t.clone(), &outs);
+        }
+        let i = control(doc, track.id, g, link, i);
         let ids: Vec<ModuleId> = natives.iter().map(|m| m.id).collect();
         let targets = module_targets(doc, &ids);
         return Some((NodeKind::Instrument(Box::new(i)), targets));
@@ -1764,7 +1812,7 @@ fn compile_inner(
         let fx =
             if frozen.is_some() { None } else { tr.fx_zones.front().and_then(|g| build_fx_linked(doc, *g, &link)) };
         let pre = match (pre, fx) {
-            (Some(src), Some(FxBuild { mods: chain, slots, imports, routes, sends, lanes, bused })) => {
+            (Some(src), Some(FxBuild { mods: chain, slots, imports, routes, sends, lanes, bused, out_imports })) => {
                 let id = nid(t, SALT_FX);
                 for (target, param) in module_targets(doc, &slots) {
                     params.insert(target, (id, param, Conv::Same));
@@ -1786,6 +1834,9 @@ fn compile_inner(
                 }
                 if let Some(r) = &link.returns {
                     fx = fx.with_returns(r.clone(), sends);
+                }
+                if let Some(t) = link.out_taps.as_ref().filter(|_| !out_imports.is_empty()) {
+                    fx = fx.with_outs(t.clone(), out_imports);
                 }
                 if let Some(plan) = link.bus.as_ref().filter(|_| bused) {
                     fx = fx.with_buses(plan.buses.clone(), lanes);

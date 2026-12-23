@@ -204,6 +204,10 @@ pub struct Fx {
     /// (slot, lane).
     buses: Option<Arc<crate::Buses>>,
     lanes: Vec<(u8, u8)>,
+    /// The track's instrument layers with outs of their own, and which
+    /// register each out fills: (out, register).
+    outs: Option<Arc<Taps>>,
+    out_imports: Vec<(u8, u8)>,
 }
 
 impl Fx {
@@ -244,6 +248,8 @@ impl Fx {
             sends: Vec::new(),
             buses: None,
             lanes: Vec::new(),
+            outs: None,
+            out_imports: Vec::new(),
         }
     }
 
@@ -264,6 +270,30 @@ impl Fx {
         self.lanes = lanes;
         self.buses = Some(buses);
         self
+    }
+
+    /// The same node reading the track's layer outs from `taps` (out `i`
+    /// is channels `2i` and `2i + 1`): `imports` fill registers (out,
+    /// register; a register past the modules' own is added).
+    pub fn with_outs(mut self, taps: Arc<Taps>, imports: Vec<(u8, u8)>) -> Fx {
+        let max_block = self.input.l.len();
+        let need = imports.iter().map(|(_, r)| *r as usize + 1).max().unwrap_or(0).min(MAX_FX_REGS);
+        while self.regs.len() < need {
+            self.regs.push(Buf { l: vec![0.0; max_block], r: vec![0.0; max_block] });
+        }
+        self.out_imports = imports.into_iter().filter(|(_, r)| (*r as usize) < self.regs.len()).collect();
+        self.outs = Some(taps);
+        self
+    }
+
+    /// Where it reads the layer outs.
+    pub(crate) fn outs(&self) -> Option<&Arc<Taps>> {
+        self.outs.as_ref()
+    }
+
+    /// Reads the layer outs from `taps` instead (for a copied schedule).
+    pub(crate) fn set_outs(&mut self, taps: Arc<Taps>) {
+        self.outs = Some(taps);
     }
 
     /// The buses it uses.
@@ -413,6 +443,15 @@ impl Fx {
                     let v = taps.get(i as usize, k);
                     b.l[k] = v;
                     b.r[k] = v;
+                }
+            }
+        }
+        if let Some(taps) = &self.outs {
+            for &(i, reg) in &self.out_imports {
+                let b = &mut self.regs[reg as usize];
+                for k in r.clone() {
+                    b.l[k] = taps.get(2 * i as usize, k);
+                    b.r[k] = taps.get(2 * i as usize + 1, k);
                 }
             }
         }
