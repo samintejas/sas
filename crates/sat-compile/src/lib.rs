@@ -1626,6 +1626,8 @@ pub fn render_track_with(
 fn render_compiled(c: Compiled, sample_rate: f64, from: Ticks, to: Ticks, tail: bool) -> (Vec<f32>, Vec<f32>) {
     const BLOCK: usize = RENDER_BLOCK;
     let (start, end) = (c.sample(from), c.sample(to).max(c.sample(from)));
+    // what looks ahead makes the output late: the first samples are not the song yet
+    let mut late = c.schedule.latency();
     let (e, mut h) = sat_engine::engine(c.schedule, 4);
     // on every core it is given: the result is the same on one
     let mut e = e.with_workers(sat_engine::auto_workers(), || {});
@@ -1640,7 +1642,9 @@ fn render_compiled(c: Compiled, sample_rate: f64, from: Ticks, to: Ticks, tail: 
     while l.len() < max {
         let n = BLOCK.min(max - l.len());
         e.process(&mut bl[..n], &mut br[..n]);
-        for k in 0..n {
+        let skip = late.min(n);
+        late -= skip;
+        for k in skip..n {
             l.push(bl[k]);
             r.push(br[k]);
             if l.len() > body {

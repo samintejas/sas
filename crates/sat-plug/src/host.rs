@@ -16,6 +16,7 @@ use clap_sys::events::{
     CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, clap_event_header, clap_event_param_value, clap_input_events,
     clap_output_events,
 };
+use clap_sys::ext::latency::{CLAP_EXT_LATENCY, clap_plugin_latency};
 use clap_sys::ext::params::{CLAP_EXT_PARAMS, clap_param_info, clap_plugin_params};
 use clap_sys::ext::state::{CLAP_EXT_STATE, clap_plugin_state};
 use clap_sys::factory::plugin_factory::{CLAP_PLUGIN_FACTORY_ID, clap_plugin_factory};
@@ -62,7 +63,13 @@ pub fn main(args: Vec<String>) -> i32 {
         }
         ORPHANED.store(true, Ordering::Relaxed);
     });
-    let hello = Hello { ok: true, error: None, name: loaded.name.clone(), params: loaded.params.clone() };
+    let hello = Hello {
+        ok: true,
+        error: None,
+        name: loaded.name.clone(),
+        params: loaded.params.clone(),
+        latency: loaded.latency,
+    };
     say(&hello);
     run(&shm, loaded, &commands);
     0
@@ -93,7 +100,7 @@ fn obey(p: &mut Loaded, cmd: Result<Command, String>) -> Reply {
 }
 
 fn fail(e: &str) -> i32 {
-    say(&Hello { ok: false, error: Some(e.into()), name: String::new(), params: Vec::new() });
+    say(&Hello { ok: false, error: Some(e.into()), name: String::new(), params: Vec::new(), latency: 0 });
     1
 }
 
@@ -252,6 +259,8 @@ struct Loaded {
     plugin: *const clap_plugin,
     name: String,
     params: Vec<ParamInfo>,
+    /// Samples its output is late by.
+    latency: u32,
     events: Vec<clap_event_param_value>,
     steady: i64,
     _data: HostData,
@@ -263,8 +272,14 @@ impl Loaded {
     /// # Safety
     /// Runs the plugin's code.
     unsafe fn new(spec: &str, rate: f64, max_block: usize) -> Result<Loaded, String> {
+        // the first plugin of the file; the built-in ones share an entry
+        let mut index = 0;
         let (lib, entry): (Option<libloading::Library>, *const clap_plugin_entry) = match spec.strip_prefix(BUILTIN) {
             Some("crash-test") => (None, &crate::testplug::ENTRY),
+            Some("late-test") => {
+                index = 1;
+                (None, &crate::testplug::ENTRY)
+            }
             Some(other) => return Err(format!("no built-in plugin {other}")),
             None => {
                 // SAFETY: per the caller.
@@ -295,7 +310,7 @@ impl Loaded {
             if f.get_plugin_count.map_or(0, |c| c(factory)) == 0 {
                 return Err("the plugin file holds no plugins".into());
             }
-            let desc = f.get_plugin_descriptor.map_or(ptr::null(), |d| d(factory, 0));
+            let desc = f.get_plugin_descriptor.map_or(ptr::null(), |d| d(factory, index));
             if desc.is_null() {
                 return Err("the plugin has no descriptor".into());
             }
@@ -312,6 +327,10 @@ impl Loaded {
             if !pl.activate.is_some_and(|a| a(plugin, rate, 1, max_block as u32)) {
                 return Err(format!("{name} failed to activate"));
             }
+            // known once it is active
+            let ext = pl.get_extension.map_or(ptr::null(), |g| g(plugin, CLAP_EXT_LATENCY.as_ptr()))
+                as *const clap_plugin_latency;
+            let latency = ext.as_ref().and_then(|e| e.get).map_or(0, |get| get(plugin));
             if let Some(s) = pl.start_processing {
                 s(plugin);
             }
@@ -321,6 +340,7 @@ impl Loaded {
                 plugin,
                 name,
                 params,
+                latency,
                 events: Vec::with_capacity(MAX_PARAMS),
                 steady: 0,
                 _data: HostData,

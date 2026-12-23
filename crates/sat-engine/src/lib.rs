@@ -21,6 +21,7 @@ mod automation;
 mod bus;
 mod fx;
 mod instrument;
+mod latency;
 mod metronome;
 mod midi_in;
 mod monitor;
@@ -356,7 +357,10 @@ impl Engine {
                 Command::SetParam { node, param, value } => {
                     self.sched.set_param(node, param, value);
                 }
-                Command::Play => self.playing = true,
+                Command::Play => {
+                    self.playing = true;
+                    self.sched.wrap = None;
+                }
                 Command::Stop => {
                     self.playing = false;
                     self.count_in = None;
@@ -364,6 +368,7 @@ impl Engine {
                 }
                 Command::Locate(p) => {
                     self.pos = p;
+                    self.sched.wrap = None;
                     self.sched.all_notes_off();
                 }
                 Command::SetLoop(r) => self.loop_range = r.filter(|(s, e)| e > s),
@@ -439,11 +444,11 @@ impl Engine {
             for i in 0..self.n_clicks {
                 let (at, accent) = self.clicks[i];
                 let at = at.min(n);
-                self.click.mix(&mut left[done + from..done + at], &mut right[done + from..done + at]);
+                self.mix_click(&mut left[done + from..done + at], &mut right[done + from..done + at]);
                 self.click.start(accent, self.click_level, self.sched.sample_rate());
                 from = at;
             }
-            self.click.mix(&mut left[done + from..done + n], &mut right[done + from..done + n]);
+            self.mix_click(&mut left[done + from..done + n], &mut right[done + from..done + n]);
             for k in done..done + n {
                 pl = pl.max(left[k].abs());
                 pr = pr.max(right[k].abs());
@@ -456,6 +461,23 @@ impl Engine {
         self.tel.peak_l.store(pl.to_bits(), Ordering::Relaxed);
         self.tel.peak_r.store(pr.to_bits(), Ordering::Relaxed);
         self.tel.blocks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Adds the metronome, as late as the schedule's output is.
+    fn mix_click(&mut self, left: &mut [f32], right: &mut [f32]) {
+        if self.sched.latency() == 0 {
+            return self.click.mix(left, right);
+        }
+        const N: usize = 64;
+        for (l, r) in left.chunks_mut(N).zip(right.chunks_mut(N)) {
+            let (mut cl, mut cr) = ([0.0f32; N], [0.0f32; N]);
+            self.click.mix(&mut cl[..l.len()], &mut cr[..r.len()]);
+            for (k, (l, r)) in l.iter_mut().zip(r).enumerate() {
+                let (a, b) = self.sched.click_line.step(cl[k], cr[k]);
+                *l += a;
+                *r += b;
+            }
+        }
     }
 
     /// Runs one block of `n` frames, splitting it where the loop wraps.
@@ -508,6 +530,7 @@ impl Engine {
                 && self.pos >= e
             {
                 self.pos = s;
+                self.sched.wrap = Some((s, e));
             }
         }
     }
@@ -539,11 +562,14 @@ impl Engine {
 }
 
 /// Renders `frames` of `sched` offline from timeline sample `start`, in
-/// blocks of `block` frames. Returns (left, right).
+/// blocks of `block` frames. Returns (left, right), starting with what
+/// plays at `start` however late the schedule's output is.
 pub fn render(sched: Schedule, start: i64, frames: usize, block: usize) -> (Vec<f32>, Vec<f32>) {
     let (mut e, mut h) = engine(sched, 4);
     h.send(Command::Locate(start)).expect("fresh ring");
     h.send(Command::Play).expect("fresh ring");
+    let late = e.sched.latency();
+    let frames = frames + late;
     let mut l = vec![0.0; frames];
     let mut r = vec![0.0; frames];
     let block = block.max(1);
@@ -553,6 +579,8 @@ pub fn render(sched: Schedule, start: i64, frames: usize, block: usize) -> (Vec<
         e.process(&mut l[i..i + n], &mut r[i..i + n]);
         i += n;
     }
+    l.drain(..late);
+    r.drain(..late);
     (l, r)
 }
 

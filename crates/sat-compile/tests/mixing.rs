@@ -8,6 +8,7 @@ use sat_compile::compile;
 use sat_doc::sat_time::Ticks;
 use sat_doc::*;
 use sat_engine::{Command, engine};
+use sat_modules::fx;
 
 fn point(tick: Ticks, value: f32) -> Breakpoint {
     Breakpoint { tick, value, curve: Curve::Linear }
@@ -165,4 +166,99 @@ fn removing_a_send_or_its_return_removes_what_drives_it() {
     let other = ParamTarget::SendLevel { track: s.bass, target: s.ret };
     let env = Op::SetClipEnvelope { clip: s.bass_clip, target: other, points: Vector::unit(point(Ticks::ZERO, 0.0)) };
     assert!(s.h.apply("no", [env]).is_err());
+}
+
+/// Puts a limiter that never has anything to do in the track's fx, so all
+/// it does is look ahead.
+fn look_ahead(s: &mut Song, track: TrackId, bypass: bool) {
+    let zone = s.h.doc().tracks[&track].fx_zones[0];
+    let (m, mut ops) = fx::insert(s.h.doc(), zone, fx::LIMITER);
+    for (param, value) in [("ceiling", 0.0), (fx::BYPASS, bypass as u8 as f32)] {
+        ops.push(Op::SetValue { target: ParamTarget::Module { module: m, param: param.into() }, value });
+    }
+    s.h.apply("limiter", ops).unwrap();
+}
+
+/// Limiter look-ahead at the tests' rate.
+const AHEAD: usize = 72;
+
+#[test]
+fn a_track_that_looks_ahead_stays_in_time() {
+    let mut s = song();
+    let want = render_blocks(s.h.doc(), 96_000, 256);
+    for bypass in [false, true] {
+        let mut s = song();
+        let (lead, group, master) = (s.lead, s.group, s.h.doc().master);
+        // on the lead (with its gain automation and its send) and, further
+        // on, on the group the bass is in
+        look_ahead(&mut s, lead, bypass);
+        assert_eq!(compile(s.h.doc(), SR, 512).unwrap().schedule.latency(), AHEAD);
+        look_ahead(&mut s, group, bypass);
+        look_ahead(&mut s, master, bypass);
+        let c = compile(s.h.doc(), SR, 512).unwrap();
+        assert!(c.schedule.latency() >= 2 * AHEAD);
+        let got = render_blocks(s.h.doc(), 96_000, 256);
+        let off = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(off < 1e-5, "bypass {bypass}: off by {off}");
+        for block in [64, 100, 512] {
+            assert_eq!(render_blocks(s.h.doc(), 96_000, block), got, "blocks of {block}");
+        }
+    }
+    let ret = s.ret;
+    look_ahead(&mut s, ret, false);
+    let got = render_blocks(s.h.doc(), 96_000, 256);
+    let off = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(off < 1e-5, "on a return: off by {off}");
+}
+
+#[test]
+fn automation_follows_the_audio_round_a_loop() {
+    let play = |s: &Song| {
+        let c = compile(s.h.doc(), SR, 512).unwrap();
+        let late = c.schedule.latency();
+        let (mut e, mut h) = engine(c.schedule, 16);
+        // half a beat, the gain falling all the way through it
+        h.send(Command::SetLoop(Some((24_000, 36_000)))).unwrap();
+        h.send(Command::Locate(24_000)).unwrap();
+        h.send(Command::Play).unwrap();
+        let (mut l, mut r) = (vec![0.0f32; 60_000 + late], vec![0.0f32; 60_000 + late]);
+        for (l, r) in l.chunks_mut(100).zip(r.chunks_mut(100)) {
+            e.process(l, r);
+        }
+        l.split_off(late)
+    };
+    let mut s = song();
+    let gain = s.h.doc().lanes.values().find(|l| l.target == ParamTarget::Gain(s.lead)).unwrap().id;
+    let points = Vector::from(vec![point(Ticks::quarters(1), 0.0), point(Ticks::quarters(2), -40.0)]);
+    s.h.apply("fall", [Op::SetLanePoints { id: gain, points }]).unwrap();
+    let want = play(&s);
+    assert!(rms(&want) > 0.01);
+    let lead = s.lead;
+    look_ahead(&mut s, lead, false);
+    let got = play(&s);
+    let off = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(off < 1e-5, "off by {off}");
+}
+
+#[test]
+fn the_metronome_waits_with_the_tracks() {
+    let play = |s: &Song| {
+        let c = compile(s.h.doc(), SR, 512).unwrap();
+        let (mut e, mut h) = engine(c.schedule, 16);
+        h.send(Command::Metronome { on: true, level: 0.5 }).unwrap();
+        h.send(Command::Play).unwrap();
+        let (mut l, mut r) = (vec![0.0f32; 48_000], vec![0.0f32; 48_000]);
+        for (l, r) in l.chunks_mut(300).zip(r.chunks_mut(300)) {
+            e.process(l, r);
+        }
+        l
+    };
+    let mut s = song();
+    let want = play(&s);
+    let bass = s.bass;
+    look_ahead(&mut s, bass, false);
+    let got = play(&s);
+    assert!(got[..AHEAD].iter().all(|x| *x == 0.0));
+    let off = got[AHEAD..].iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(off < 1e-5, "off by {off}");
 }

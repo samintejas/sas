@@ -113,6 +113,8 @@ pub struct SettingsView {
     pub sample_rate: f64,
     /// The output's latency in ms.
     pub latency_ms: f64,
+    /// How far delay compensation holds every track back: samples and ms.
+    pub compensation: (usize, f64),
     /// The buffer asked for, in frames (`None`: the device's default).
     pub buffer: Option<u32>,
     /// The frames per callback the device settled on (0: unknown).
@@ -301,7 +303,8 @@ impl SettingsLayout {
                 for (t, r) in segments(x1, row(6), 52.0, &THREADS) {
                     controls.push((SettingsHit::Threads(t), r));
                 }
-                rows.push(("", "", row(7)));
+                rows.push(("delay compensation", "tracks wait for the one that looks ahead", row(7)));
+                rows.push(("", "", row(8)));
             }
             Section::Midi => {
                 for (i, _) in view.midi.iter().enumerate().take(MAX_MIDI_ROWS) {
@@ -514,7 +517,12 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, view: &SettingsView, window: Rect) 
                 n => format!("{:.0}% · {prio} · {n} threads", view.load * 100.0),
             };
             p.text(rx, ys[5], &load, &value, Align::Right);
-            p.text(x0, ys[7], "the system's default output is used", &small, Align::Left);
+            let comp = match view.compensation {
+                (0, _) => "none needed".to_string(),
+                (n, ms) => format!("{n} samples, {ms:.1} ms"),
+            };
+            p.text(rx, ys[7], &comp, &value, Align::Right);
+            p.text(x0, ys[8], "the system's default output is used", &small, Align::Left);
         }
         Section::Midi => {
             let ys: Vec<f64> = l.rows.iter().map(|(_, _, y)| *y).collect();
@@ -628,6 +636,7 @@ mod tests {
             device: "out".into(),
             sample_rate: 48000.0,
             latency_ms: 5.0,
+            compensation: (72, 1.5),
             buffer: Some(1024),
             frames: 1024,
             xruns: 0,

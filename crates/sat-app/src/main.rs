@@ -213,6 +213,17 @@ impl Playback {
         self.update_status();
     }
 
+    /// Seconds from a moment of the song playing in the engine to hearing
+    /// it: the output's own, plus what delay compensation holds back.
+    fn latency(&self) -> f64 {
+        self.output.as_ref().map_or(0.0, |o| o.latency()) + self.compensation()
+    }
+
+    /// Seconds every track is held back to line up with the latest one.
+    fn compensation(&self) -> f64 {
+        self.compiled.schedule.latency() as f64 / self.compiled.schedule.sample_rate()
+    }
+
     /// The status bar's audio text: device, rate, buffer and dropouts.
     fn update_status(&mut self) {
         let Some(out) = &self.output else { return };
@@ -1524,8 +1535,7 @@ impl App {
         }
         let tracks = if self.input.is_some() { tracks } else { Vec::new() };
         // what was sung at a moment lines up with what was heard then
-        let latency = self.input.as_ref().map_or(0.0, |i| i.latency())
-            + self.playback.output.as_ref().map_or(0.0, |o| o.latency());
+        let latency = self.input.as_ref().map_or(0.0, |i| i.latency()) + self.playback.latency();
         let doc = self.history.doc();
         let tempo = &self.playback.compiled.tempo;
         let here = self.playback.playhead();
@@ -1599,7 +1609,7 @@ impl App {
         let pb = &mut self.playback;
         let sr = pb.compiled.schedule.sample_rate();
         // a note is heard one buffer after it is played, plus the output's own delay
-        let comp = pb.output.as_ref().map_or(0.0, |o| o.buffer as f64 + o.latency() * sr);
+        let comp = pb.output.as_ref().map_or(0.0, |o| o.buffer as f64) + pb.latency() * sr;
         let tempo = &pb.compiled.tempo;
         let here = match &pb.handle {
             Some(h) => Ticks(tempo.sample_to_tick(h.telemetry().playhead() as f64, sr).round() as i64),
@@ -1760,7 +1770,7 @@ impl App {
         // a quarter second ahead, and the notes' own delay after
         let secs = |t: Ticks| tempo.tick_to_secs(t.0 as f64);
         let head = secs(rec.lin_head);
-        let comp = self.playback.output.as_ref().map_or(0.0, |o| o.buffer as f64 / sr + o.latency());
+        let comp = self.playback.output.as_ref().map_or(0.0, |o| o.buffer as f64 / sr) + self.playback.latency();
         if slot.made.is_none() && head >= secs(end) - 0.25 {
             let (track, scene, start) = (slot.track, slot.scene, slot.start);
             let notes = sat_ui::midi_record::slot_notes(&rec.lin, start, end, self.rec_quantize);
@@ -6691,6 +6701,7 @@ impl App {
             device: out.map_or(String::new(), |o| o.name.clone()),
             sample_rate: out.map_or(0.0, |o| o.sample_rate),
             latency_ms: out.map_or(0.0, |o| o.latency() * 1000.0),
+            compensation: (self.playback.compiled.schedule.latency(), self.playback.compensation() * 1000.0),
             buffer: self.buffer,
             frames: out.map_or(0, |o| o.buffer),
             xruns: out.map_or(0, |o| o.health.xruns()),

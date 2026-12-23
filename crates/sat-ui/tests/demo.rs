@@ -19,14 +19,16 @@ fn the_demo_exports_sample_for_sample_as_it_plays() {
     let (l, _) = sat_compile::render_range(&d.doc, d.sounds.sounds(), SR, from, to, false).unwrap();
     let c = sat_compile::compile_with(&d.doc, SR, 1024, d.sounds.sounds()).unwrap();
     let start = c.sample(from);
+    // live, the master's limiter looks ahead: what plays is that much late
+    let late = c.schedule.latency();
     let (mut e, mut h) = engine(c.schedule, 8);
     h.send(Command::Locate(start)).unwrap();
     h.send(Command::Play).unwrap();
-    let (mut pl, mut pr) = (vec![0.0f32; l.len()], vec![0.0f32; l.len()]);
+    let (mut pl, mut pr) = (vec![0.0f32; late + l.len()], vec![0.0f32; late + l.len()]);
     for (a, b) in pl.chunks_mut(441).zip(pr.chunks_mut(441)) {
         e.process(a, b);
     }
-    assert_eq!(pl.iter().zip(&l).position(|(a, b)| a != b), None);
+    assert_eq!(pl[late..].iter().zip(&l).position(|(a, b)| a != b), None);
 }
 
 #[test]

@@ -84,6 +84,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         device: "built-in output".into(),
         sample_rate: 48000.0,
         latency_ms: 10.7,
+        compensation: (72, 1.5),
         buffer: Some(1024),
         frames: 1024,
         xruns: 0,

@@ -368,6 +368,23 @@ impl Limiter {
         Limiter { buf: [vec![0.0; n], vec![0.0; n]], pos: 0, gain: 1.0, meter: 0.0 }
     }
 
+    /// How late its output is, in samples.
+    pub fn latency(&self) -> usize {
+        self.buf[0].len()
+    }
+
+    /// Passes a block through unchanged but just as late, for a bypassed
+    /// limiter.
+    pub fn pass(&mut self, l: &mut [f32], r: &mut [f32]) {
+        for (l, r) in l.iter_mut().zip(r) {
+            core::mem::swap(l, &mut self.buf[0][self.pos]);
+            core::mem::swap(r, &mut self.buf[1][self.pos]);
+            self.pos = (self.pos + 1) % self.buf[0].len();
+        }
+        self.gain = 1.0;
+        self.meter = 0.0;
+    }
+
     /// Processes a block.
     pub fn process(&mut self, l: &mut [f32], r: &mut [f32], p: &[f32], sr: f32) {
         let ceil = db_gain(p[0].min(0.0));

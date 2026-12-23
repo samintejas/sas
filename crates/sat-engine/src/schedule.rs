@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, PoisonError};
 
 use crate::automation::Automation;
+use crate::latency::{Behind, Line};
 use crate::parallel::{Graph, Job, MIN_PARALLEL_LEN, Pool};
 use crate::synth::{Synth, SynthParam};
 
@@ -124,17 +125,27 @@ pub struct Input {
     /// The gain is automated: it glides a little every sample, so a render
     /// comes out the same whatever the block sizes.
     glide: bool,
+    /// Holds the source back until the node's latest input catches up.
+    line: Line,
 }
 
 impl Input {
     /// Adds `src` times the (ramping) gain into `out`.
     pub(crate) fn mix(&mut self, out: &mut Buf, src: &Buf, off: usize, len: usize) {
+        if self.line.len() == 0 {
+            return self.mix_from(out, off, len, |_, k| (src.l[k], src.r[k]));
+        }
+        self.mix_from(out, off, len, |line, k| line.step(src.l[k], src.r[k]));
+    }
+
+    fn mix_from(&mut self, out: &mut Buf, off: usize, len: usize, read: impl Fn(&mut Line, usize) -> (f32, f32)) {
         if self.glide {
             let (mut g, to) = (self.gain.cur, self.gain.target);
             for k in off..off + len {
                 g += (to - g) * GAIN_GLIDE;
-                out.l[k] += src.l[k] * g;
-                out.r[k] += src.r[k] * g;
+                let (l, r) = read(&mut self.line, k);
+                out.l[k] += l * g;
+                out.r[k] += r * g;
             }
             self.gain.cur = g;
             return;
@@ -142,8 +153,9 @@ impl Input {
         let (mut g, d) = self.gain.ramp(len);
         for k in off..off + len {
             g += d;
-            out.l[k] += src.l[k] * g;
-            out.r[k] += src.r[k] * g;
+            let (l, r) = read(&mut self.line, k);
+            out.l[k] += l * g;
+            out.r[k] += r * g;
         }
     }
 }
@@ -380,16 +392,31 @@ impl Strip {
     /// The launched clip's key and the position inside it at timeline
     /// sample `pos`, while one plays and the automation follows the launcher.
     pub(crate) fn launched_clip(&self, pos: i64) -> Option<(u64, i64)> {
-        if !self.launcher {
+        let (launcher, playing) = self.launcher_at(pos);
+        if !launcher {
             return None;
         }
-        self.launched(pos).map(|(e, rel)| (e.key, rel))
+        self.launched_from(playing?, pos).map(|(e, rel)| (e.key, rel))
+    }
+
+    /// Whether the automation follows the launcher at timeline sample
+    /// `pos`, and the clip launched there with its start, counting a launch
+    /// whose sample has come (the strip itself may be behind it, waiting
+    /// for its audio).
+    pub(crate) fn launcher_at(&self, pos: i64) -> (bool, Option<(u64, i64)>) {
+        match self.pending {
+            Some((clip, at, takeover)) if pos >= at => (takeover, clip.map(|c| (c, at))),
+            _ => (self.launcher, self.playing),
+        }
     }
 
     /// The launched clip's envelopes and the position inside the clip at
     /// timeline sample `pos`, while one plays.
     fn launched(&self, pos: i64) -> Option<(&ClipEnvelope, i64)> {
-        let (key, start) = self.playing?;
+        self.launched_from(self.playing?, pos)
+    }
+
+    fn launched_from(&self, (key, start): (u64, i64), pos: i64) -> Option<(&ClipEnvelope, i64)> {
         let env = self.envelopes.iter().find(|e| e.key == key)?;
         let rel = pos - start;
         if rel < 0 || (!env.looped && rel >= env.len) {
@@ -445,7 +472,10 @@ impl Strip {
         (g * a.cos() * core::f32::consts::SQRT_2, g * a.sin() * core::f32::consts::SQRT_2)
     }
 
-    fn process(&mut self, b: &mut Buf, off: usize, len: usize, pos: Option<i64>) {
+    /// Processes `b[off..off + len]` with the playhead at `playhead` while
+    /// playing; `behind` says where in the song the audio then is.
+    fn process(&mut self, b: &mut Buf, off: usize, len: usize, playhead: Option<i64>, behind: Behind) {
+        let pos = playhead.map(|p| behind.at(p));
         // automated gain is read every sample and followed by a per-sample
         // glide (so jumps, at a hold point or a lane's ends, do not click),
         // which makes a render come out the same whatever the block sizes
@@ -467,13 +497,13 @@ impl Strip {
                 }
             }
         }
-        if let (Some(p), false) = (pos, self.mute)
+        if let (Some(from), Some(p), false) = (playhead, pos, self.mute)
             && self.gain_automated(p)
         {
             let (mut pl, mut pr) = (0f32, 0f32);
             let (mut gl, mut gr) = (self.gains.0.cur, self.gains.1.cur);
             for (k, i) in (off..off + len).enumerate() {
-                let (tl, tr) = self.target_gains(Some(p + k as i64));
+                let (tl, tr) = self.target_gains(Some(behind.at(from + k as i64)));
                 gl += (tl - gl) * GAIN_GLIDE;
                 gr += (tr - gr) * GAIN_GLIDE;
                 b.l[i] *= gl;
@@ -538,15 +568,17 @@ pub struct Node {
     pub(crate) id: NodeId,
     pub(crate) kind: NodeKind,
     pub(crate) inputs: Vec<Input>,
+    /// How late its summed inputs are, in samples.
+    lat: usize,
 }
 
 impl Node {
     /// Processes the summed inputs in `out` for one job.
     pub(crate) fn process(&mut self, out: &mut Buf, input: &Buf, job: Job, sr: f64) {
-        let Job { off, len, pos, recording } = job;
+        let Job { off, len, pos, recording, wrap } = job;
         match &mut self.kind {
             NodeKind::Sum => {}
-            NodeKind::Strip(s) => s.process(out, off, len, pos),
+            NodeKind::Strip(s) => s.process(out, off, len, pos, Behind { lat: self.lat as i64, wrap }),
             NodeKind::Synth(s) => s.process(out, off, len, pos, sr),
             NodeKind::Instrument(s) => s.process(out, off, len, pos, sr),
             NodeKind::Fx(s) => s.process(out, off, len),
@@ -711,9 +743,10 @@ impl ScheduleBuilder {
                         id: *src,
                         gain: Smooth::new(*g),
                         glide: false,
+                        line: Line::default(),
                     })
                     .collect();
-                Node { id: p.id, kind: p.kind, inputs }
+                Node { id: p.id, kind: p.kind, inputs, lat: 0 }
             })
             .collect();
         let mut by_id: Vec<(NodeId, u32)> = nodes.iter().enumerate().map(|(i, n)| (n.id, i as u32)).collect();
@@ -726,8 +759,39 @@ impl ScheduleBuilder {
                 inp.glide = true;
             }
         }
+        // each node waits for its latest input
+        let mut late = vec![0usize; n];
+        for i in 0..n {
+            let node = &mut nodes[i];
+            node.lat = node.inputs.iter().map(|inp| late[inp.src]).max().unwrap_or(0);
+            for inp in &mut node.inputs {
+                inp.line = Line::new(node.lat - late[inp.src]);
+            }
+            late[i] = node.lat
+                + match &node.kind {
+                    NodeKind::Fx(f) => f.latency(),
+                    _ => 0,
+                };
+        }
+        let lat_of = |id: NodeId| by_id.binary_search_by(|(k, _)| k.cmp(&id)).map(|i| nodes[by_id[i].1 as usize].lat);
+        let mut autos = self.autos;
+        for a in &mut autos {
+            // a macro moves with the earliest knob it drives
+            a.lat = match a.param {
+                Param::ModSource(s) => {
+                    let driven = self.mods.iter().filter(|m| m.terms[..m.n].iter().any(|t| t.0 == s));
+                    driven.filter_map(|m| lat_of(m.node).ok()).min()
+                }
+                _ => lat_of(a.node).ok(),
+            }
+            .unwrap_or(0) as i64;
+        }
+        let latency = late[new_index[out_old]];
         Ok(Schedule {
-            autos: self.autos,
+            autos,
+            latency,
+            click_line: Line::new(latency),
+            wrap: None,
             mods: self.mods,
             sources: self.sources,
             mods_dirty: true,
@@ -801,6 +865,8 @@ pub struct ParamAuto {
     pub lane: Option<Automation>,
     /// The key of the parameter's automation lane in the launcher (0: none).
     pub lane_key: u64,
+    /// How far behind the playhead the node's audio is, in samples.
+    lat: i64,
     /// The value last set, while a lane plays.
     last: Option<f32>,
 }
@@ -815,7 +881,7 @@ impl ParamAuto {
         clips: Vec<ClipAuto>,
         spans: Vec<AutoSpan>,
     ) -> ParamAuto {
-        ParamAuto { strip, node, param, base, clips, spans, lane: None, lane_key: 0, last: None }
+        ParamAuto { strip, node, param, base, clips, spans, lane: None, lane_key: 0, lat: 0, last: None }
     }
 
     /// The same, with the arrangement's lane for the parameter.
@@ -965,6 +1031,11 @@ pub struct Schedule {
     by_id: Vec<(NodeId, u32)>,
     output: usize,
     clicks: crate::ClickGrid,
+    /// How late the output is, in samples, and the metronome's wait for it.
+    latency: usize,
+    pub(crate) click_line: Line,
+    /// The loop the playhead last came back round.
+    pub(crate) wrap: Option<(i64, i64)>,
     sample_rate: f64,
     max_block: usize,
 }
@@ -981,6 +1052,9 @@ impl Clone for Schedule {
             by_id: self.by_id.clone(),
             output: self.output,
             clicks: self.clicks.clone(),
+            latency: self.latency,
+            click_line: self.click_line.clone(),
+            wrap: self.wrap,
             sample_rate: self.sample_rate,
             max_block: self.max_block,
         }
@@ -1022,6 +1096,12 @@ impl Schedule {
     /// The sample rate it was built for.
     pub fn sample_rate(&self) -> f64 {
         self.sample_rate
+    }
+
+    /// How late its output is, in samples: every track is held back to
+    /// line up with the one whose modules look furthest ahead.
+    pub fn latency(&self) -> usize {
+        self.latency
     }
 
     /// The largest block it processes in one go.
@@ -1088,6 +1168,8 @@ impl Schedule {
     /// Takes over per-node state (voices, smoothed gains) from the schedule
     /// it replaces, matching nodes by id. Allocation-free.
     pub fn adopt_state(&mut self, old: &mut Schedule) {
+        self.click_line.adopt(&mut old.click_line);
+        self.wrap = old.wrap;
         let (mut a, mut b) = (0, 0);
         while a < self.by_id.len() && b < old.by_id.len() {
             let (ia, ib) = (self.by_id[a], old.by_id[b]);
@@ -1098,8 +1180,9 @@ impl Schedule {
                     let (n, o) = (self.node_mut(ia.1 as usize), old.node_mut(ib.1 as usize));
                     for inp in &mut n.inputs {
                         // a send carries on from the level it was at
-                        if let Some(was) = o.inputs.iter().find(|x| x.id == inp.id) {
+                        if let Some(was) = o.inputs.iter_mut().find(|x| x.id == inp.id) {
                             inp.gain.cur = was.gain.cur;
+                            inp.line.adopt(&mut was.line);
                         }
                     }
                     match (&mut n.kind, &mut o.kind) {
@@ -1250,12 +1333,13 @@ impl Schedule {
     /// the device input at the same offsets.
     pub(crate) fn run(&mut self, off: usize, len: usize, pos: Option<i64>, recording: bool, pool: Option<&mut Pool>) {
         debug_assert!(off + len <= self.max_block);
+        let wrap = self.wrap;
         // workers help only where there are tasks to share
         let mut pool = pool.filter(|p| p.workers() > 0 && self.graph.shares());
         let Some(p0) = pos.filter(|_| !self.autos.is_empty() || !self.mods.is_empty()) else {
             self.run_mods();
             if !self.graph.back {
-                return self.run_nodes(Job { off, len, pos, recording }, pool);
+                return self.run_nodes(Job { off, len, pos, recording, wrap }, pool);
             }
             // an fx sending back to its patch, or buses between tracks: no
             // job longer than the delay
@@ -1263,7 +1347,7 @@ impl Schedule {
             while k < len {
                 let n = (len - k).min(crate::BACK_DELAY);
                 let p = pos.map(|p| p + k as i64);
-                self.run_nodes(Job { off: off + k, len: n, pos: p, recording }, pool.as_deref_mut());
+                self.run_nodes(Job { off: off + k, len: n, pos: p, recording, wrap }, pool.as_deref_mut());
                 k += n;
             }
             return;
@@ -1276,7 +1360,7 @@ impl Schedule {
             let n = ((AUTO_STEP - p.rem_euclid(AUTO_STEP)) as usize).min(len - k);
             self.run_autos(p);
             self.run_mods();
-            self.run_nodes(Job { off: off + k, len: n, pos: Some(p), recording }, pool.as_deref_mut());
+            self.run_nodes(Job { off: off + k, len: n, pos: Some(p), recording, wrap }, pool.as_deref_mut());
             k += n;
         }
     }
@@ -1301,12 +1385,14 @@ impl Schedule {
         if self.autos.is_empty() {
             return;
         }
-        let pos = pos - pos.rem_euclid(AUTO_STEP);
+        let grid = pos - pos.rem_euclid(AUTO_STEP);
+        let wrap = self.wrap;
         // taken out so parameters can be set while reading them (no allocation)
         let mut autos = std::mem::take(&mut self.autos);
         for a in &mut autos {
+            let pos = Behind { lat: a.lat, wrap }.at(grid);
             let (launched, launcher, lane) = match self.index_of(a.strip).map(|i| &self.node_mut(i).kind) {
-                Some(NodeKind::Strip(s)) => (s.launched_clip(pos), s.launcher, s.lane_clip(a.lane_key, pos)),
+                Some(NodeKind::Strip(s)) => (s.launched_clip(pos), s.launcher_at(pos).0, s.lane_clip(a.lane_key, pos)),
                 _ => (None, false, None),
             };
             match a.value(pos, launched, launcher, lane) {
@@ -1383,7 +1469,7 @@ mod tests {
         // -6.02 dB, centre pan: equal-power law gives unity per side at centre
         let mut s = Strip::new(-6.0206, 0.0, false, None).with_meter(m.clone());
         let mut b = Buf { l: vec![1.0; 64], r: vec![-1.0; 64] };
-        s.process(&mut b, 0, 64, None);
+        s.process(&mut b, 0, 64, None, Behind::default());
         let (l, r) = m.take();
         assert!((l - 0.5).abs() < 1e-3 && (r - 0.5).abs() < 1e-3, "{l} {r}");
     }
@@ -1433,20 +1519,20 @@ mod tests {
             }
         };
         s.launch(Some(7), 2000, true);
-        s.process(&mut b, 0, 64, Some(1000));
+        s.process(&mut b, 0, 64, Some(1000), Behind::default());
         assert_eq!(side(&s, 1000), 1, "before the launch lands, the arrangement plays");
-        s.process(&mut b, 0, 64, Some(1990));
+        s.process(&mut b, 0, 64, Some(1990), Behind::default());
         assert_eq!(side(&s, 2100), -1, "the clip's envelope plays from its start");
         assert_eq!(side(&s, 2600), 0);
         assert_eq!(side(&s, 3100), -1, "and loops with the clip");
         // a launch without takeover hands the automation back
         s.launch(None, 4000, false);
-        s.process(&mut b, 0, 64, Some(3990));
+        s.process(&mut b, 0, 64, Some(3990), Behind::default());
         assert_eq!(side(&s, 4100), 1);
         // and back to the arrangement drops everything
         s.launch(Some(7), 5000, true);
         s.back_to_arrangement();
-        s.process(&mut b, 0, 64, Some(4990));
+        s.process(&mut b, 0, 64, Some(4990), Behind::default());
         assert_eq!(side(&s, 5100), 1);
     }
 
@@ -1500,7 +1586,7 @@ mod tests {
         let (l, _) = s.target_gains(Some(1010));
         assert!(l < 0.01, "{l}");
         let mut b = Buf::new(64);
-        s.process(&mut b, 0, 64, Some(1000));
+        s.process(&mut b, 0, 64, Some(1000), Behind::default());
         assert_eq!(s.lanes[0].playing, Some((3, 1000)));
         // a recompiled strip takes the launch over
         let mut n = Strip::new(0.0, 0.0, false, None).with_auto_lanes(

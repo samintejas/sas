@@ -11,6 +11,7 @@ use sat_dsp::fx::{
 use std::sync::Arc;
 
 use crate::instrument::{MAX_ROUTES, MOD_TICK, ModTap, NONE, Returns, Route, Taps};
+use crate::latency::Line;
 use crate::schedule::Buf;
 
 /// Most modules in one fx grid.
@@ -84,6 +85,11 @@ pub trait External: Send {
     /// Processes `l` and `r` in place; `params` are the module's parameter
     /// values in order.
     fn process(&mut self, l: &mut [f32], r: &mut [f32], params: &[f32]);
+    /// How late its output is, in samples, so the engine can hold the
+    /// other tracks back with it. Read when it is given to a node.
+    fn latency(&self) -> usize {
+        0
+    }
     /// Another handle to the same processor (schedules are cloned).
     fn boxed_clone(&self) -> Box<dyn External>;
 }
@@ -208,6 +214,15 @@ pub struct Fx {
     /// register each out fills: (out, register).
     outs: Option<Arc<Taps>>,
     out_imports: Vec<(u8, u8)>,
+    /// How late the node's output is, in samples.
+    latency: usize,
+    /// Per module, what holds each input back until the other (or, for an
+    /// out, the other outs) catches up; and the two inputs held back.
+    waits: Vec<[Line; 2]>,
+    held: [Buf; 2],
+    /// Per module, a plugin's input held back as long as the plugin takes,
+    /// for when it is bypassed.
+    dry: Vec<Line>,
 }
 
 impl Fx {
@@ -232,7 +247,11 @@ impl Fx {
             }
         }
         let buf = || Buf { l: vec![0.0; max_block], r: vec![0.0; max_block] };
-        Fx {
+        let mut fx = Fx {
+            latency: 0,
+            waits: mods.iter().map(|_| Default::default()).collect(),
+            held: [buf(), buf()],
+            dry: mods.iter().map(|_| Line::default()).collect(),
             states: mods.iter().map(|m| State::new(m.kind, sr)).collect(),
             regs: (0..nregs).map(|_| buf()).collect(),
             base: vec![[0.0; FX_PARAMS]; mods.len()],
@@ -250,7 +269,52 @@ impl Fx {
             lanes: Vec::new(),
             outs: None,
             out_imports: Vec::new(),
+        };
+        fx.align();
+        fx
+    }
+
+    /// Works out how late each register is and makes the lines that hold
+    /// the earlier inputs back.
+    fn align(&mut self) {
+        let mut late = [0usize; MAX_FX_REGS];
+        let at = |late: &[usize; MAX_FX_REGS], reg: u8| if reg == NONE { None } else { Some(late[reg as usize]) };
+        // the track's audio reaches every out at once
+        let mut end = 0;
+        for i in 0..self.mods.len() {
+            let m = self.mods[i];
+            let ins = m.ins.map(|r| at(&late, r));
+            let from = ins.iter().flatten().copied().max().unwrap_or(0);
+            let own = match &self.states[i] {
+                State::Limiter(x) => x.latency(),
+                State::External(e) => e.0.latency(),
+                _ => 0,
+            };
+            self.waits[i] = ins.map(|x| Line::new(x.map_or(0, |x| from - x)));
+            self.dry[i] = Line::new(if matches!(self.states[i], State::External(_)) { own } else { 0 });
+            for r in m.outs {
+                if r != NONE {
+                    late[r as usize] = from + own;
+                }
+            }
+            if m.kind == FxKind::Out {
+                end = end.max(from);
+            }
         }
+        for (m, w) in self.mods.iter().zip(&mut self.waits) {
+            if m.kind == FxKind::Out
+                && let Some(x) = at(&late, m.ins[0])
+            {
+                w[0] = Line::new(end - x);
+            }
+        }
+        self.latency = end;
+    }
+
+    /// How late its output is, in samples: what the modules on the longest
+    /// way through look ahead.
+    pub fn latency(&self) -> usize {
+        self.latency
     }
 
     /// The same node sending registers `sends` back to the track's patch
@@ -360,6 +424,7 @@ impl Fx {
     pub fn set_external(&mut self, slot: usize, ext: Box<dyn External>) {
         if self.mods.get(slot).is_some_and(|m| m.kind == FxKind::External) {
             self.states[slot] = State::External(Ext(ext));
+            self.align();
         }
     }
 
@@ -379,14 +444,17 @@ impl Fx {
     pub fn adopt(&mut self, old: &mut Fx) {
         for i in 0..self.mods.len() {
             let (key, kind) = (self.mods[i].key, self.mods[i].kind);
-            // an external processor's state lives in its host, not here
-            if kind == FxKind::External {
-                continue;
-            }
             if let Some(j) = old.mods.iter().position(|m| m.key == key && m.kind == kind)
                 && self.sr == old.sr
             {
-                core::mem::swap(&mut self.states[i], &mut old.states[j]);
+                for (w, o) in self.waits[i].iter_mut().zip(&mut old.waits[j]) {
+                    w.adopt(o);
+                }
+                self.dry[i].adopt(&mut old.dry[j]);
+                // an external processor's state lives in its host, not here
+                if kind != FxKind::External {
+                    core::mem::swap(&mut self.states[i], &mut old.states[j]);
+                }
             }
         }
     }
@@ -529,9 +597,14 @@ impl Fx {
                     o[k] = core::mem::replace(&mut self.regs[*reg as usize], empty());
                 }
             }
+            // an input that is early waits for the other
+            for (k, w) in self.waits[i].iter_mut().enumerate().filter(|(_, w)| w.len() > 0) {
+                w.run(&self.regs[m.ins[k] as usize], &mut self.held[k], off, len);
+            }
             let input = |k: usize| -> &Buf {
                 match m.ins[k] {
                     NONE => &self.zero,
+                    _ if self.waits[i][k].len() > 0 => &self.held[k],
                     reg => &self.regs[reg as usize],
                 }
             };
@@ -590,7 +663,23 @@ impl Fx {
                     }
                     let side = (m.ins[1] != NONE).then(|| input(1));
                     let state = &mut self.states[i];
-                    if !bypass && !o[0].l.is_empty() {
+                    if bypass && !o[0].l.is_empty() {
+                        // bypassed, a module that looks ahead stays as late,
+                        // so switching it moves nothing
+                        let (l, rr) = (&mut o[0].l[r.clone()], &mut o[0].r[r.clone()]);
+                        if let State::Limiter(x) = state {
+                            x.pass(l, rr);
+                        } else if self.dry[i].len() > 0 {
+                            for (l, r) in l.iter_mut().zip(rr) {
+                                (*l, *r) = self.dry[i].step(*l, *r);
+                            }
+                        }
+                    } else if !o[0].l.is_empty() {
+                        if self.dry[i].len() > 0 {
+                            for k in r.clone() {
+                                self.dry[i].step(o[0].l[k], o[0].r[k]);
+                            }
+                        }
                         let (l, rr) = (&mut o[0].l[r.clone()], &mut o[0].r[r.clone()]);
                         match state {
                             State::Eq(e) => e.process(l, rr, p, sr),
@@ -775,6 +864,36 @@ mod tests {
         let out = run(&mut fx, &x, &x);
         assert!(out.l[480..].iter().all(|v| v.abs() < 1e-3));
         assert!(fx.reduction(3).unwrap() > 60.0);
+    }
+
+    #[test]
+    fn a_path_that_looks_ahead_stays_in_time_with_the_other() {
+        let mut fin = FxModule::new(FxKind::In, 1);
+        fin.outs[0] = 0;
+        fin.params[1] = 1.0;
+        let mut s = FxModule::new(FxKind::Split, 2);
+        s.ins[0] = 0;
+        s.outs = [1, 2];
+        s.params[0] = 0.5;
+        let mut lim = FxModule::new(FxKind::Limiter, 3);
+        (lim.ins[0], lim.outs[0]) = (1, 3);
+        lim.params[1] = 0.1;
+        let mut m = FxModule::new(FxKind::Merge, 4);
+        (m.ins, m.outs[0]) = ([3, 2], 4);
+        let mut fout = FxModule::new(FxKind::Out, 5);
+        fout.ins[0] = 4;
+        // a second way out, straight from the input
+        let mut dry = FxModule::new(FxKind::Out, 6);
+        dry.ins[0] = 0;
+        let x: Vec<f32> = (0..960).map(|i| (i as f32 * 0.1).sin() * 0.3).collect();
+        for bypass in [0.0, 1.0] {
+            lim.params[FX_PARAMS - 1] = bypass;
+            let mut fx = Fx::new(vec![fin, s, lim, m, fout, dry], 48_000.0, 64);
+            assert_eq!(fx.latency(), 72);
+            let out = run(&mut fx, &x, &x);
+            assert!(out.l[..72].iter().all(|v| *v == 0.0));
+            assert!(out.l[72..].iter().zip(&x).all(|(a, b)| (a - 3.0 * b).abs() < 1e-5), "three copies, in step");
+        }
     }
 
     #[test]

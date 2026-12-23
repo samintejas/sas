@@ -10,6 +10,9 @@
 //!
 //! Parameters: 0 `gain` (dB, -60 to 12), 1 `mode` (0 run, 1 panic, 2 abort,
 //! 3 hang), 2 `leak` (MB to leak per block, 0 to 8).
+//!
+//! A second plugin, `builtin:late-test`, is the same with its output
+//! [`LATE`] samples late, which it reports as its latency.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
@@ -19,6 +22,7 @@ use clap_sys::entry::clap_plugin_entry;
 use clap_sys::events::{
     CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, clap_event_param_value, clap_input_events, clap_output_events,
 };
+use clap_sys::ext::latency::{CLAP_EXT_LATENCY, clap_plugin_latency};
 use clap_sys::ext::params::{CLAP_EXT_PARAMS, clap_param_info, clap_plugin_params};
 use clap_sys::ext::state::{CLAP_EXT_STATE, clap_plugin_state};
 use clap_sys::factory::plugin_factory::{CLAP_PLUGIN_FACTORY_ID, clap_plugin_factory};
@@ -31,6 +35,12 @@ use clap_sys::version::CLAP_VERSION;
 
 /// The plugin's id.
 pub const ID: &CStr = c"sat.test.crash";
+
+/// The id of the plugin that is late.
+pub const LATE_ID: &CStr = c"sat.test.late";
+
+/// Its latency in samples.
+pub const LATE: usize = 300;
 
 /// Parameter ids.
 pub const GAIN: clap_id = 0;
@@ -65,6 +75,19 @@ static DESCRIPTOR: clap_plugin_descriptor = clap_plugin_descriptor {
     features: &FEATURES.0 as *const _ as *const *const c_char,
 };
 
+static LATE_DESCRIPTOR: clap_plugin_descriptor = clap_plugin_descriptor {
+    clap_version: CLAP_VERSION,
+    id: LATE_ID.as_ptr(),
+    name: c"sat late test".as_ptr(),
+    vendor: c"sat".as_ptr(),
+    url: c"".as_ptr(),
+    manual_url: c"".as_ptr(),
+    support_url: c"".as_ptr(),
+    version: c"1.0.0".as_ptr(),
+    description: c"The crash test with its output late".as_ptr(),
+    features: &FEATURES.0 as *const _ as *const *const c_char,
+};
+
 /// The entry point a host looks up.
 pub static ENTRY: clap_plugin_entry = clap_plugin_entry {
     clap_version: CLAP_VERSION,
@@ -88,6 +111,8 @@ static PARAMS: clap_plugin_params = clap_plugin_params {
     flush: Some(params_flush),
 };
 
+static LATENCY: clap_plugin_latency = clap_plugin_latency { get: Some(latency_get) };
+
 static STATE: clap_plugin_state = clap_plugin_state { save: Some(state_save), load: Some(state_load) };
 
 const INFO: [(&CStr, f64, f64, f64); 3] =
@@ -97,6 +122,8 @@ struct Plugin {
     clap: clap_plugin,
     values: [f64; 3],
     leaked: Vec<Vec<u8>>,
+    /// What the late plugin holds back, per channel (empty: not late).
+    held: [std::collections::VecDeque<f32>; 2],
 }
 
 unsafe extern "C" fn entry_init(_path: *const c_char) -> bool {
@@ -115,11 +142,15 @@ unsafe extern "C" fn entry_get_factory(id: *const c_char) -> *const c_void {
 }
 
 unsafe extern "C" fn factory_count(_f: *const clap_plugin_factory) -> u32 {
-    1
+    2
 }
 
 unsafe extern "C" fn factory_descriptor(_f: *const clap_plugin_factory, index: u32) -> *const clap_plugin_descriptor {
-    if index == 0 { &DESCRIPTOR } else { ptr::null() }
+    match index {
+        0 => &DESCRIPTOR,
+        1 => &LATE_DESCRIPTOR,
+        _ => ptr::null(),
+    }
 }
 
 unsafe extern "C" fn factory_create(
@@ -128,12 +159,14 @@ unsafe extern "C" fn factory_create(
     id: *const c_char,
 ) -> *const clap_plugin {
     // SAFETY: the host passes a nul-terminated id.
-    if id.is_null() || unsafe { CStr::from_ptr(id) } != ID {
-        return ptr::null();
-    }
+    let (desc, late) = match (!id.is_null()).then(|| unsafe { CStr::from_ptr(id) }) {
+        Some(i) if i == ID => (&DESCRIPTOR, 0),
+        Some(i) if i == LATE_ID => (&LATE_DESCRIPTOR, LATE),
+        _ => return ptr::null(),
+    };
     let p = Box::new(Plugin {
         clap: clap_plugin {
-            desc: &DESCRIPTOR,
+            desc,
             plugin_data: ptr::null_mut(),
             init: Some(plugin_init),
             destroy: Some(plugin_destroy),
@@ -148,6 +181,7 @@ unsafe extern "C" fn factory_create(
         },
         values: INFO.map(|i| i.3),
         leaked: Vec::new(),
+        held: std::array::from_fn(|_| vec![0.0; late].into()),
     });
     let raw = Box::into_raw(p);
     // SAFETY: just allocated; clap is the first field, so the plugin
@@ -193,9 +227,15 @@ unsafe extern "C" fn plugin_extension(_p: *const clap_plugin, id: *const c_char)
     }
     match unsafe { CStr::from_ptr(id) } {
         i if i == CLAP_EXT_PARAMS => &PARAMS as *const _ as *const c_void,
+        i if i == CLAP_EXT_LATENCY => &LATENCY as *const _ as *const c_void,
         i if i == CLAP_EXT_STATE => &STATE as *const _ as *const c_void,
         _ => ptr::null(),
     }
+}
+
+unsafe extern "C" fn latency_get(p: *const clap_plugin) -> u32 {
+    // SAFETY: the host's plugin.
+    unsafe { this(p) }.held[0].len() as u32
 }
 
 unsafe extern "C" fn state_save(p: *const clap_plugin, stream: *const clap_ostream) -> bool {
@@ -296,7 +336,12 @@ unsafe extern "C" fn plugin_process(p: *const clap_plugin, process: *const clap_
         // SAFETY: as above, `ch` channels of `n` frames each.
         let (a, b) = unsafe { (*input.data32.add(c), *output.data32.add(c)) };
         for k in 0..n {
-            unsafe { *b.add(k) = *a.add(k) * g };
+            let mut x = unsafe { *a.add(k) } * g;
+            if let Some(h) = pl.held.get_mut(c).filter(|h| !h.is_empty()) {
+                h.push_back(x);
+                x = h.pop_front().unwrap_or(0.0);
+            }
+            unsafe { *b.add(k) = x };
         }
     }
     CLAP_PROCESS_CONTINUE
