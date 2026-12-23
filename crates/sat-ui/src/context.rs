@@ -67,6 +67,10 @@ pub enum Act {
     /// Pick entry `n` of a list the app keeps beside the menu.
     Pick(u16),
     AddLane,
+    /// The send taken before the fader, or after it.
+    SendPre,
+    /// The send removed, with its automation.
+    RemoveSend,
     CurveLinear,
     CurveHold,
     CurveUp,

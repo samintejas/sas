@@ -139,6 +139,11 @@ pub fn returns(doc: &Document) -> Vec<TrackId> {
     doc.tracks_in_order().into_iter().filter(|t| doc.tracks[t].kind == TrackKind::Return).collect()
 }
 
+/// The letter of the `i`th return: a, b, …
+pub fn send_letter(i: usize) -> char {
+    (b'a' + (i % 26) as u8) as char
+}
+
 fn strip_layout(doc: &Document, t: TrackId, kind: StripKind, rect: Rect, rets: &[TrackId]) -> StripLayout {
     let inner = rect.inset(-4.0);
     let tr = &doc.tracks[&t];
@@ -309,7 +314,7 @@ fn knob_label(rets: &[TrackId], k: Knob) -> String {
         Knob::Pan => "pan".into(),
         Knob::Send(r) => {
             let i = rets.iter().position(|x| *x == r).unwrap_or(0);
-            ((b'a' + i as u8) as char).to_string()
+            send_letter(i).to_string()
         }
     }
 }
@@ -328,8 +333,7 @@ pub fn draw(
     let (bar, x) = panel::draw_bar(p, th, r, PanelView::Mixer);
     let rets = returns(doc);
     let cy = bar.center().y;
-    let letters: Vec<String> =
-        (0..rets.len().min(SENDS_SHOWN)).map(|i| ((b'a' + i as u8) as char).to_string()).collect();
+    let letters: Vec<String> = (0..rets.len().min(SENDS_SHOWN)).map(|i| send_letter(i).to_string()).collect();
     let channels = doc.tracks.len();
     let info = if letters.is_empty() {
         format!("{channels} channels")
@@ -394,7 +398,7 @@ fn draw_strip(
     let name = match s.kind {
         StripKind::Return => {
             let i = rets.iter().position(|x| *x == s.track).unwrap_or(0);
-            format!("{} · {}", (b'a' + i as u8) as char, tr.name)
+            format!("{} · {}", send_letter(i), tr.name)
         }
         StripKind::Master => "master".into(),
         _ => tr.name.clone(),
@@ -412,7 +416,12 @@ fn draw_strip(
         p.text(
             kr.center().x,
             kr.y1 + 8.0,
-            &knob_label(rets, *k),
+            &match k {
+                Knob::Send(r) if tr.sends.iter().any(|x| x.target == *r && x.pre_fader) => {
+                    format!("{} pre", knob_label(rets, *k))
+                }
+                _ => knob_label(rets, *k),
+            },
             &TextStyle::sans(11.0, Rgba::hex(0x9a9a9a)),
             Align::Center,
         );

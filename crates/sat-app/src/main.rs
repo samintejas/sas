@@ -634,6 +634,8 @@ enum Target {
     Lane(Option<TrackId>, Ticks),
     /// A track header.
     Header(TrackId),
+    /// A track's send to a return (its mixer knob).
+    Send(TrackId, TrackId),
     /// A song section.
     Section(sat_doc::SectionId),
     /// The lane picker for a track.
@@ -3079,6 +3081,15 @@ impl App {
             self.settings = Some(Section::Mappings);
             return;
         }
+        // a send knob: its own menu
+        if self.shell.and_then(|sl| sl.slot_at(pt)) == Some(Slot::Panel)
+            && self.panel == PanelView::Mixer
+            && let Some(MixHit::Knob(t, Knob::Send(ret))) = self.mixer.as_ref().map(|m| m.hit(pt))
+        {
+            self.select_track(t);
+            let rows = send_menu(self.history.doc(), t, ret);
+            return self.open_menu(rows, Target::Send(t, ret), pt);
+        }
         // a mixer strip or an outliner row: the track's menu
         let on_track = match self.shell.and_then(|sl| sl.slot_at(pt)) {
             Some(Slot::Panel) if self.panel == PanelView::Mixer => match self.mixer.as_ref().map(|m| m.hit(pt)) {
@@ -3714,6 +3725,24 @@ impl App {
                     self.open_lane_picker(t, None);
                 }
             }
+            Act::AddLane | Act::SendPre | Act::RemoveSend if matches!(target, Target::Send(..)) => {
+                let Target::Send(track, ret) = target else { return };
+                let send = doc.tracks.get(&track).and_then(|t| t.sends.iter().find(|s| s.target == ret));
+                match (act, send) {
+                    (Act::AddLane, _) => {
+                        self.add_lane_for(track, ParamTarget::SendLevel { track, target: ret });
+                        self.view = MainView::Arrange;
+                    }
+                    (Act::SendPre, Some(s)) => {
+                        let pre_fader = !s.pre_fader;
+                        self.edit("send pre / post", vec![Op::SetSendPre { track, target: ret, pre_fader }]);
+                    }
+                    (Act::RemoveSend, Some(_)) => {
+                        self.edit("remove send", vec![Op::RemoveSend { track, target: ret }]);
+                    }
+                    _ => {}
+                }
+            }
             Act::RemoveLane => {
                 if let Target::AutoLane(lane) | Target::Points(lane, _) = target {
                     self.arrange.auto_sel = None;
@@ -4133,6 +4162,10 @@ impl App {
                     let on = free(&x);
                     pick(&mut rows, automation::target_name(&x).to_string(), "", LanePick::Add(x), on);
                 }
+                for x in automation::send_targets(doc, t) {
+                    let on = free(&x);
+                    pick(&mut rows, automation::lane_name(doc, &x), "", LanePick::Add(x), on);
+                }
                 let mut heading = None;
                 for (x, label) in sat_ui::piano_roll::cc_targets(doc, t) {
                     match x {
@@ -4165,8 +4198,11 @@ impl App {
 
     /// Adds a lane for `target` under track `t` and shows the track's lanes.
     fn add_lane_for(&mut self, t: TrackId, target: ParamTarget) {
-        if automation::lane_of(self.history.doc(), &target).is_none() {
-            self.edit("add lane", vec![Op::AddLane { id: LaneId::new(), target }]);
+        let doc = self.history.doc();
+        if automation::lane_of(doc, &target).is_none() {
+            let mut ops: Vec<Op> = automation::missing_send(doc, &target).into_iter().collect();
+            ops.push(Op::AddLane { id: LaneId::new(), target });
+            self.edit("add lane", ops);
         }
         self.arrange.hidden_lanes.remove(&t);
     }
@@ -7601,8 +7637,6 @@ impl ApplicationHandler for App {
     }
 }
 
-/// The sounds of a project bundle; ones that cannot be read are reported
-/// and their samplers stay silent.
 /// The menu for a track (its header, mixer strip or outliner row).
 fn header_menu(doc: &Document, t: TrackId) -> Vec<ctx::Row> {
     let kind = doc.tracks[&t].kind;
@@ -7628,6 +7662,23 @@ fn header_menu(doc: &Document, t: TrackId) -> Vec<ctx::Row> {
     ]
 }
 
+/// The menu for track `t`'s send to `ret`.
+fn send_menu(doc: &Document, t: TrackId, ret: TrackId) -> Vec<ctx::Row> {
+    let send = doc.tracks[&t].sends.iter().find(|s| s.target == ret);
+    let has_lane = automation::lane_of(doc, &ParamTarget::SendLevel { track: t, target: ret }).is_some();
+    let can = |b: bool, label, act| if b { ctx::item(label, "", act) } else { ctx::off(label, "") };
+    let pre = if send.is_some_and(|s| s.pre_fader) { "take it after the fader" } else { "take it before the fader" };
+    vec![
+        ctx::Row::Heading(automation::send_name(doc, ret)),
+        if has_lane { ctx::off("automate", "added") } else { ctx::item("automate", "", Act::AddLane) },
+        can(send.is_some(), pre, Act::SendPre),
+        ctx::Row::Line,
+        can(send.is_some(), "remove send", Act::RemoveSend),
+    ]
+}
+
+/// The sounds of a project bundle; ones that cannot be read are reported
+/// and their samplers stay silent.
 fn load_sounds(bundle: &Path, doc: &Document) -> sat_disk::Pool {
     let mut pool = sat_disk::Pool::new();
     for (name, e) in pool.load(bundle, doc) {

@@ -924,6 +924,9 @@ pub struct CcMenu {
     pub entries: Vec<CcEntry>,
 }
 
+/// The heading [`cc_targets`] lists a track's sends under.
+pub const SENDS: &str = "sends";
+
 /// The macros and module parameters a clip on `track` can carry a CC lane
 /// for, as (target or heading, label), in picker order.
 pub fn cc_targets(doc: &Document, track: TrackId) -> Vec<(Option<ParamTarget>, String)> {
@@ -935,6 +938,13 @@ pub fn cc_targets(doc: &Document, track: TrackId) -> Vec<(Option<ParamTarget>, S
         .filter_map(|g| doc.zones.get(g))
         .flat_map(|g| g.slots.iter().map(move |(i, s)| (ParamTarget::Macro { zone: g.id, index: *i }, s.name.clone())))
         .collect();
+    if !tr.sends.is_empty() {
+        out.push((None, SENDS.to_string()));
+        out.extend(tr.sends.iter().map(|s| {
+            let x = ParamTarget::SendLevel { track, target: s.target };
+            (Some(x), crate::automation::send_name(doc, s.target))
+        }));
+    }
     if !macros.is_empty() {
         out.push((None, "macros".to_string()));
         out.extend(macros.into_iter().map(|(t, n)| (Some(t), n)));
@@ -968,6 +978,7 @@ pub fn cc_name(doc: &Document, target: &ParamTarget) -> String {
             let label = sat_modules::spec(&m.kind, param).map_or(param.as_str(), |s| s.label);
             format!("{} · {label}", m.name)
         }),
+        ParamTarget::SendLevel { target, .. } => crate::automation::send_name(doc, *target),
         t => crate::automation::target_name(t).to_string(),
     }
 }
@@ -1511,9 +1522,7 @@ pub fn draw(
             let on = *k == view.lane;
             let has = match k {
                 // a dot marks a clip with any cc lane
-                RollLane::Cc => {
-                    clip.envelopes.keys().any(|t| matches!(t, ParamTarget::Module { .. } | ParamTarget::Macro { .. }))
-                }
+                RollLane::Cc => clip.envelopes.keys().any(|t| !matches!(t, ParamTarget::Gain(_) | ParamTarget::Pan(_))),
                 k => k.target(clip.track).is_some_and(|t| clip.envelopes.contains_key(&t)),
             };
             if on {

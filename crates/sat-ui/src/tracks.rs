@@ -84,6 +84,10 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
         ids.grids.insert(*g, n);
         ops.push(Op::AddFxZone { id: n, track: id, index: i });
     }
+    // sends first: lanes and clips may drive them
+    for s in tr.sends.iter() {
+        ops.push(Op::AddSend { track: id, target: s.target, level_db: s.level_db, pre_fader: s.pre_fader });
+    }
     // modules, then their sounds, slices and plugins
     let grids: Vec<ZoneId> = ids.grids.keys().copied().collect();
     for g in &grids {
@@ -235,9 +239,6 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
     if tr.mixer.mute {
         ops.push(Op::SetTrackFlag { id, flag: TrackFlag::Mute, on: true });
     }
-    for s in tr.sends.iter() {
-        ops.push(Op::AddSend { track: id, target: s.target, level_db: s.level_db, pre_fader: s.pre_fader });
-    }
     let default = if tr.kind.has_clips() { sat_doc::Monitor::Auto } else { sat_doc::Monitor::Off };
     if tr.monitor != default {
         ops.push(Op::SetMonitor { id, monitor: tr.monitor });
@@ -316,6 +317,27 @@ mod tests {
             let mut h = sat_doc::History::new(doc.clone(), 10);
             h.apply("dup", ops).unwrap_or_else(|e| panic!("{}: {e}", doc.tracks[t].name));
         }
+    }
+
+    #[test]
+    fn a_copy_keeps_its_automated_sends() {
+        use crate::automation::{lane_of, missing_send, send_targets, track_lanes};
+        let mut h = sat_doc::History::new(crate::fixture::fixture().doc, 10);
+        let d = h.doc();
+        let t = d.tracks.values().find(|t| t.kind == TrackKind::Track && t.sends.len() < 2).unwrap().id;
+        assert_eq!(send_targets(d, t).len(), 2, "one per return, sent to or not");
+        assert!(send_targets(d, d.master).is_empty());
+        let target = send_targets(d, t).into_iter().find(|x| d.base_value(x).is_none()).unwrap();
+        let mut ops: Vec<Op> = missing_send(d, &target).into_iter().collect();
+        assert_eq!(ops.len(), 1);
+        ops.push(Op::AddLane { id: LaneId::new(), target: target.clone() });
+        h.apply("automate", ops).unwrap();
+        assert!(missing_send(h.doc(), &target).is_none());
+        assert!(track_lanes(h.doc(), t).iter().any(|l| l.target == target), "it shows under the track");
+        let (id, ops) = duplicate_track(h.doc(), t).unwrap();
+        h.apply("dup", ops).unwrap();
+        let ParamTarget::SendLevel { target: ret, .. } = target else { unreachable!() };
+        assert!(lane_of(h.doc(), &ParamTarget::SendLevel { track: id, target: ret }).is_some());
     }
 
     #[test]

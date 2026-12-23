@@ -51,6 +51,8 @@ pub enum Param {
     Mute,
     /// The gain of one input, linear (sends).
     InputGain(u16),
+    /// The gain of one input in dB: what a send's automation sets.
+    InputDb(u16),
     /// A synth parameter.
     Synth(SynthParam),
     /// A monitor's input channels (0 stereo, 1 first, 2 second).
@@ -115,13 +117,28 @@ impl Smooth {
 pub struct Input {
     /// Index of the source node; always lower than the reading node's.
     pub(crate) src: usize,
+    /// The source node's id, to carry state over a recompile.
+    id: NodeId,
     /// Linear gain.
     pub(crate) gain: Smooth,
+    /// The gain is automated: it glides a little every sample, so a render
+    /// comes out the same whatever the block sizes.
+    glide: bool,
 }
 
 impl Input {
     /// Adds `src` times the (ramping) gain into `out`.
     pub(crate) fn mix(&mut self, out: &mut Buf, src: &Buf, off: usize, len: usize) {
+        if self.glide {
+            let (mut g, to) = (self.gain.cur, self.gain.target);
+            for k in off..off + len {
+                g += (to - g) * GAIN_GLIDE;
+                out.l[k] += src.l[k] * g;
+                out.r[k] += src.r[k] * g;
+            }
+            self.gain.cur = g;
+            return;
+        }
         let (mut g, d) = self.gain.ramp(len);
         for k in off..off + len {
             g += d;
@@ -682,20 +699,33 @@ impl ScheduleBuilder {
             new_index[old] = new;
         }
         let mut slots: Vec<Option<Pending>> = self.nodes.into_iter().map(Some).collect();
-        let nodes: Vec<Node> = order
+        let mut nodes: Vec<Node> = order
             .iter()
             .map(|&old| {
                 let p = slots[old].take().expect("each node once");
                 let inputs = p
                     .inputs
                     .iter()
-                    .map(|(src, g)| Input { src: new_index[find(*src).expect("checked")], gain: Smooth::new(*g) })
+                    .map(|(src, g)| Input {
+                        src: new_index[find(*src).expect("checked")],
+                        id: *src,
+                        gain: Smooth::new(*g),
+                        glide: false,
+                    })
                     .collect();
                 Node { id: p.id, kind: p.kind, inputs }
             })
             .collect();
         let mut by_id: Vec<(NodeId, u32)> = nodes.iter().enumerate().map(|(i, n)| (n.id, i as u32)).collect();
         by_id.sort();
+        for a in &self.autos {
+            if let Param::InputDb(k) = a.param
+                && let Ok(i) = by_id.binary_search_by(|(id, _)| id.cmp(&a.node))
+                && let Some(inp) = nodes[by_id[i].1 as usize].inputs.get_mut(k as usize)
+            {
+                inp.glide = true;
+            }
+        }
         Ok(Schedule {
             autos: self.autos,
             mods: self.mods,
@@ -1039,6 +1069,10 @@ impl Schedule {
                 Some(inp) => inp.gain.set(v),
                 None => return false,
             },
+            (_, Param::InputDb(k)) => match node.inputs.get_mut(k as usize) {
+                Some(inp) => inp.gain.set(db_to_gain(v)),
+                None => return false,
+            },
             (NodeKind::Strip(s), Param::GainDb) => s.gain_db = v,
             (NodeKind::Strip(s), Param::Pan) => s.pan = v,
             (NodeKind::Strip(s), Param::Mute) => s.mute = v > 0.5,
@@ -1062,6 +1096,12 @@ impl Schedule {
                 core::cmp::Ordering::Greater => b += 1,
                 core::cmp::Ordering::Equal => {
                     let (n, o) = (self.node_mut(ia.1 as usize), old.node_mut(ib.1 as usize));
+                    for inp in &mut n.inputs {
+                        // a send carries on from the level it was at
+                        if let Some(was) = o.inputs.iter().find(|x| x.id == inp.id) {
+                            inp.gain.cur = was.gain.cur;
+                        }
+                    }
                     match (&mut n.kind, &mut o.kind) {
                         (NodeKind::Synth(n), NodeKind::Synth(o)) => n.adopt(o),
                         (NodeKind::Instrument(n), NodeKind::Instrument(o)) => n.adopt(o),

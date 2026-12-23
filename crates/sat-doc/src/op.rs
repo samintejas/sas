@@ -107,7 +107,9 @@ pub enum Op {
     SetFrozen { id: TrackId, frozen: Option<Frozen> },
     /// Adds a send to a return.
     AddSend { track: TrackId, target: TrackId, level_db: f32, pre_fader: bool },
-    /// Removes a send.
+    /// Takes a send before (or after) the fader.
+    SetSendPre { track: TrackId, target: TrackId, pre_fader: bool },
+    /// Removes a send, with its automation.
     RemoveSend { track: TrackId, target: TrackId },
 
     // --- grids and modules ---
@@ -160,7 +162,7 @@ pub enum Op {
     SetClipSource { clip: ClipId, module: ModuleId, on: bool },
     /// Makes a clip an audio clip (takes and comp), or a notes clip with `None`.
     SetClipAudio { clip: ClipId, audio: Option<AudioClip> },
-    /// Replaces a clip's envelope for its track's gain, pan, or a macro or
+    /// Replaces a clip's envelope for its track's gain, pan, a send, or a macro or
     /// module parameter on one of its grids (sorted by the
     /// reducer); no points removes it.
     SetClipEnvelope { clip: ClipId, target: ParamTarget, points: Vector<Breakpoint> },
@@ -190,7 +192,7 @@ pub enum Op {
     /// Puts a clip in a session slot, or empties it with `None`.
     SetSlot { scene: SceneId, track: TrackId, clip: Option<ClipId> },
     /// Makes a clip an automation clip for one of its track's parameters
-    /// (gain, pan, a macro or a module parameter), or a plain clip again
+    /// (gain, pan, a send, a macro or a module parameter), or a plain clip again
     /// with `None` (which empties its automation slots).
     SetClipAuto { clip: ClipId, target: Option<ParamTarget> },
     /// Puts an automation clip in its parameter's launcher slot in a
@@ -386,11 +388,28 @@ fn drop_auto_clips(d: &mut Document, gone: impl Fn(&ParamTarget) -> bool) {
     }
 }
 
+/// Removes everything that drives send `target`: its lane, automation
+/// clips, clip envelopes, snapshots and controller knob.
+fn drop_send_target(d: &mut Document, target: &ParamTarget) {
+    d.lanes.retain(|_, l| l.target != *target);
+    d.midi_map.retain(|_, t| t != target);
+    drop_auto_clips(d, |t| t == target);
+    d.clips.update_where(
+        |c| c.envelopes.contains_key(target) || c.snapshot.contains_key(target),
+        |c| {
+            c.envelopes.remove(target);
+            c.snapshot.remove(target);
+        },
+    );
+}
+
 /// Whether `target` is one of `track`'s own parameters a clip can carry:
-/// its gain or pan, or a macro or module parameter on one of its grids.
+/// its gain, pan or one of its sends, or a macro or module parameter on one
+/// of its grids.
 fn own_target(d: &Document, track: TrackId, target: &ParamTarget) -> bool {
     match target {
         ParamTarget::Gain(t) | ParamTarget::Pan(t) => *t == track,
+        ParamTarget::SendLevel { track: t, .. } => *t == track && d.base_value(target).is_some(),
         ParamTarget::Module { .. } | ParamTarget::Macro { .. } => d.target_track(target) == Some(track),
         _ => false,
     }
@@ -431,6 +450,11 @@ fn drop_track(d: &mut Document, id: TrackId) {
         drop_grid(d, g);
     }
     d.slots.retain(|(_, tr), _| *tr != id);
+    let senders: Vec<TrackId> =
+        d.tracks.values().filter(|t| t.sends.iter().any(|s| s.target == id)).map(|t| t.id).collect();
+    for s in senders {
+        drop_send_target(d, &ParamTarget::SendLevel { track: s, target: id });
+    }
     d.tracks.update_where(|t| t.sends.iter().any(|s| s.target == id), |t| t.sends.retain(|s| s.target != id));
     remove_from(children_mut(d, t.parent), &id);
     d.tracks.remove(&id);
@@ -600,7 +624,14 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                 return Err(nf("send to", target));
             }
             d.tracks.get_mut(&from).unwrap().sends.retain(|s| s.target != target);
-            d.lanes.retain(|_, l| l.target != ParamTarget::SendLevel { track: from, target });
+            drop_send_target(d, &ParamTarget::SendLevel { track: from, target });
+            Structure
+        }
+        Op::SetSendPre { track: from, target, pre_fader } => {
+            track(d, from)?;
+            let t = d.tracks.get_mut(&from).unwrap();
+            let s = t.sends.iter_mut().find(|s| s.target == target).ok_or_else(|| nf("send to", target))?;
+            s.pre_fader = pre_fader;
             Structure
         }
         Op::AddFxZone { id, track: t, index } => {
@@ -970,7 +1001,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             let c = d.clips.get(&clip).ok_or_else(|| nf("clip", clip))?;
             if !own_target(d, c.track, &target) {
                 return Err(OpError::NotAllowed(
-                    "a clip carries envelopes for its own track's gain, pan, macros and module parameters",
+                    "a clip carries envelopes for its own track's gain, pan, sends, macros and module parameters",
                 ));
             }
             for p in points.iter() {
@@ -1158,7 +1189,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             if let Some(t) = &target {
                 if !own_target(d, c.track, t) {
                     return Err(OpError::NotAllowed(
-                        "an automation clip drives its own track's gain, pan, a macro or a module parameter",
+                        "an automation clip drives its own track's gain, pan, a send, a macro or a module parameter",
                     ));
                 }
                 if c.audio.is_some() || d.inlet_cable(clip).is_some() || !c.sources.is_empty() {

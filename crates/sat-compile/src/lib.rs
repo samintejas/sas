@@ -427,8 +427,8 @@ type ValueFn = Box<dyn Fn(f32) -> f32>;
 /// What each macro drives: (node, param, spec, bind).
 type MacroMap = HashMap<ParamTarget, Vec<(NodeId, Param, &'static sat_modules::ParamSpec, MacroBind)>>;
 
-/// The clip lanes (CC lanes) and arrangement lanes for macros and module
-/// parameters: one [`ParamAuto`] per engine parameter they drive, with each
+/// The clip lanes (CC lanes) and arrangement lanes for sends, macros and
+/// module parameters: one [`ParamAuto`] per engine parameter they drive, with each
 /// clip's lane converted to the parameter's own units and the clips'
 /// placements, and the arrangement's lane for where no clip lane plays.
 fn clip_lanes(
@@ -451,6 +451,7 @@ fn clip_lanes(
             match t {
                 ParamTarget::Module { module, .. } => doc.modules.get(module).and_then(|m| doc.zones.get(&m.zone)),
                 ParamTarget::Macro { zone: grid, .. } => doc.zones.get(grid),
+                ParamTarget::SendLevel { track, .. } => return Some(*track),
                 _ => None,
             }
             .map(|g| g.track)
@@ -460,7 +461,9 @@ fn clip_lanes(
             .iter()
             .flat_map(|c| c.envelopes.keys())
             .chain(arranged)
-            .filter(|t| matches!(t, ParamTarget::Module { .. } | ParamTarget::Macro { .. }))
+            .filter(|t| {
+                matches!(t, ParamTarget::Module { .. } | ParamTarget::Macro { .. } | ParamTarget::SendLevel { .. })
+            })
             .collect();
         targets.sort();
         targets.dedup();
@@ -473,6 +476,18 @@ fn clip_lanes(
                     .map(|&slot| {
                         let f: ValueFn = Box::new(|v| v);
                         (strip, Param::ModSource(slot), f)
+                    })
+                    .into_iter()
+                    .collect(),
+                // a send's lane is read in dB, as it is drawn
+                ParamTarget::SendLevel { .. } => params
+                    .get(target)
+                    .and_then(|&(node, p, _)| match p {
+                        Param::InputGain(k) => {
+                            let f: ValueFn = Box::new(|v| v);
+                            Some((node, Param::InputDb(k), f))
+                        }
+                        _ => None,
                     })
                     .into_iter()
                     .collect(),
