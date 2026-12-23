@@ -34,7 +34,7 @@ mod sequencer;
 mod synth;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 pub use automation::{AutoCurve, AutoPoint, Automation};
 pub use bus::{BUS_DELAY, BUSES, Buses, MAX_BUS_SENDS};
@@ -49,12 +49,12 @@ pub use midi_in::{LiveTargets, MAX_LIVE_TARGETS, MidiIn};
 pub use monitor::{InputChannel, Monitor, MonitorMode};
 pub use onsets::{MIN_GAP_S, onsets};
 pub use parallel::{MAX_WORKERS, auto_workers, workers_for};
-pub use player::{AudioPlayer, AudioSeg, GRAIN, WarpMap};
+pub use player::{AudioClipSegs, AudioPlayer, AudioSeg, GRAIN, WarpMap};
 pub use sampler::{PlayMode, SLICE_BASE, Sample};
 pub use sat_dsp::loudness::{Loudness, LoudnessReading};
 pub use schedule::{AutoClips, AutoSpan, ClipAuto, ClipEnvelope, LaneLaunch, MOD_TERMS, ModCurve, ParamAuto, ParamMod};
 pub use schedule::{Buf, Meter, NodeId, NodeKind, Param, Schedule, ScheduleBuilder, ScheduleError, Strip, db_to_gain};
-pub use sequencer::SessionClip;
+pub use sequencer::{LaunchAt, SessionClip};
 pub use synth::{NoteEvent, NoteExpr, Rolled, Synth, SynthParam, Wave};
 
 /// A message to the audio thread.
@@ -85,13 +85,26 @@ pub enum Command {
     /// stop the node's clip there with `None`. The node then follows the
     /// session until [`Command::BackToArrangement`].
     Launch {
-        /// The instrument node.
+        /// The instrument node, or the audio player.
         node: NodeId,
         /// The clip's key, or `None` to stop.
         clip: Option<u64>,
         /// When, in timeline samples.
-        at: i64,
+        at: LaunchAt,
     },
+    /// Drop the launch or stop waiting on a node (what plays plays on): an
+    /// instrument's or audio player's clip, a strip's clip envelopes, or
+    /// with `lane` the strip's automation lane with that key.
+    CancelLaunch {
+        /// The node.
+        node: NodeId,
+        /// The automation lane.
+        lane: Option<u64>,
+    },
+    /// How often the transport had looped (see [`Telemetry::clock`]) when
+    /// the times of the launches that follow were worked out: any loop
+    /// since then moves them back with it.
+    LaunchLap(u16),
     /// Every track plays the arrangement again.
     BackToArrangement,
     /// Launch a clip's envelopes (by key) on a track's strip at a timeline
@@ -104,7 +117,7 @@ pub enum Command {
         /// The clip's key, or `None` to stop.
         clip: Option<u64>,
         /// When, in timeline samples.
-        at: i64,
+        at: LaunchAt,
         /// The clip's envelopes take over the track's automation.
         takeover: bool,
     },
@@ -119,7 +132,7 @@ pub enum Command {
         /// The clip's key, or `None` to stop.
         clip: Option<u64>,
         /// When, in timeline samples.
-        at: i64,
+        at: LaunchAt,
     },
     /// Hands one of a track's nodes (instrument, audio player or strip) to
     /// the launcher from timeline sample `at`, or back to the arrangement.
@@ -189,7 +202,11 @@ pub(crate) const LIVE_HOLD: i64 = i64::MAX / 4;
 /// Read-only engine state for the UI, updated every block.
 #[derive(Debug, Default)]
 pub struct Telemetry {
-    playhead: AtomicI64,
+    /// The playhead (low 48 bits) and how often the transport has looped
+    /// (high 16), in one so they are always of the same moment.
+    clock: AtomicU64,
+    /// Locates carried out (wraps).
+    locates: AtomicU32,
     playing: AtomicBool,
     peak_l: AtomicU32,
     peak_r: AtomicU32,
@@ -216,7 +233,25 @@ impl Telemetry {
 
     /// Playhead in timeline samples.
     pub fn playhead(&self) -> i64 {
-        self.playhead.load(Ordering::Relaxed)
+        self.clock().0
+    }
+
+    /// The playhead in timeline samples, and how often the transport has
+    /// looped back since the engine started (wraps).
+    pub fn clock(&self) -> (i64, u16) {
+        let c = self.clock.load(Ordering::Acquire);
+        // the shift back down brings the sign with it
+        (((c << 16) as i64) >> 16, (c >> 48) as u16)
+    }
+
+    fn set_clock(&self, pos: i64, laps: u16) {
+        self.clock.store((pos as u64 & 0xffff_ffff_ffff) | (laps as u64) << 48, Ordering::Release);
+    }
+
+    /// How many [`Command::Locate`]s the engine has carried out (wraps):
+    /// until it has done them all, the clock is from before the last.
+    pub fn locates(&self) -> u32 {
+        self.locates.load(Ordering::Acquire)
     }
 
     /// Whether the transport is playing.
@@ -250,6 +285,12 @@ pub struct Engine {
     playing: bool,
     pos: i64,
     loop_range: Option<(i64, i64)>,
+    /// How often the transport has looped, how far back it went the last
+    /// time, and how often it had when the launches coming in were timed.
+    laps: u16,
+    lap_len: i64,
+    launch_lap: Option<u16>,
+    locates: u32,
     recording: bool,
     /// Worker threads that run tasks alongside the audio thread.
     pool: Option<parallel::Pool>,
@@ -319,6 +360,10 @@ pub fn engine(sched: Schedule, capacity: usize) -> (Engine, EngineHandle) {
         playing: false,
         pos: 0,
         loop_range: None,
+        laps: 0,
+        lap_len: 0,
+        launch_lap: None,
+        locates: 0,
         recording: false,
         pool: None,
         live: Box::default(),
@@ -406,20 +451,28 @@ impl Engine {
                 }
                 Command::Locate(p) => {
                     self.pos = p;
+                    self.locates = self.locates.wrapping_add(1);
                     self.sched.wrap = None;
                     self.sched.all_notes_off();
                 }
                 Command::SetLoop(r) => self.loop_range = r.filter(|(s, e)| e > s),
                 Command::Launch { node, clip, at } => {
+                    let at = self.on_lap(at);
                     self.sched.launch(node, clip, at);
                 }
                 Command::BackToArrangement => self.sched.back_to_arrangement(),
                 Command::LaunchEnvelopes { node, clip, at, takeover } => {
+                    let at = self.on_lap(at);
                     self.sched.launch_envelopes(node, clip, at, takeover);
                 }
                 Command::LaunchLane { node, lane, clip, at } => {
+                    let at = self.on_lap(at);
                     self.sched.launch_lane(node, lane, clip, at);
                 }
+                Command::CancelLaunch { node, lane } => {
+                    self.sched.cancel_launch(node, lane);
+                }
+                Command::LaunchLap(n) => self.launch_lap = Some(n),
                 Command::Source { node, launcher, at } => {
                     self.sched.source(node, launcher, at);
                 }
@@ -451,6 +504,14 @@ impl Engine {
         {
             self.pending_garbage = Some(p);
         }
+    }
+
+    /// A launch time as it is now, if the transport has looped since it was
+    /// worked out.
+    fn on_lap(&self, at: LaunchAt) -> LaunchAt {
+        let since = self.launch_lap.map_or(0, |n| self.laps.wrapping_sub(n));
+        // counts far apart are not from this engine
+        if since > 1000 { at } else { at.back(since as i64 * self.lap_len) }
     }
 
     /// Fills `left` and `right` (equal lengths) with the next frames, with
@@ -502,7 +563,9 @@ impl Engine {
             self.tel.set_loudness(m.reading());
         }
         self.tel.count_in.store(self.count_in.map_or(0, |c| c.left), Ordering::Relaxed);
-        self.tel.playhead.store(self.pos, Ordering::Relaxed);
+        self.tel.set_clock(self.pos, self.laps);
+        // after the clock, so a reader who sees the count sees where to
+        self.tel.locates.store(self.locates, Ordering::Release);
         self.tel.playing.store(self.playing, Ordering::Relaxed);
         self.tel.peak_l.store(pl.to_bits(), Ordering::Relaxed);
         self.tel.peak_r.store(pr.to_bits(), Ordering::Relaxed);
@@ -576,7 +639,9 @@ impl Engine {
                 && self.pos >= e
             {
                 self.pos = s;
-                self.sched.wrap = Some((s, e));
+                self.laps = self.laps.wrapping_add(1);
+                self.lap_len = e - s;
+                self.sched.wrapped((s, e));
             }
         }
     }

@@ -20,17 +20,18 @@
 
 #![warn(missing_docs)]
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use sat_doc::sat_time::{PPQ, TempoMap, Ticks};
 use sat_doc::*;
 use sat_engine::{
-    AudioPlayer, AudioSeg, AutoClips, AutoCurve, AutoPoint, AutoSpan, Automation, Buses, ClipAuto, ClipEnvelope,
-    Command, FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel, Instrument, Keys, MAX_BACK, MAX_BUS_READS,
-    MAX_EXPORTS, MAX_FX, MAX_FX_REGS, MAX_LANES, MAX_MODS, MAX_OUTS, MAX_PARAMS, MAX_REGS, Meter, ModCurve, ModTap,
-    Monitor, MonitorMode, NONE, NodeId, NodeKind, NoteEvent, Param, ParamAuto, ParamMod, Patch, Returns, Route, Sample,
-    Schedule, ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, Taps, VKind, VModule, WarpMap, Wave, db_to_gain,
+    AudioClipSegs, AudioPlayer, AudioSeg, AutoClips, AutoCurve, AutoPoint, AutoSpan, Automation, Buses, ClipAuto,
+    ClipEnvelope, Command, FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel, Instrument, Keys, LaunchAt, MAX_BACK,
+    MAX_BUS_READS, MAX_EXPORTS, MAX_FX, MAX_FX_REGS, MAX_LANES, MAX_MODS, MAX_OUTS, MAX_PARAMS, MAX_REGS, Meter,
+    ModCurve, ModTap, Monitor, MonitorMode, NONE, NodeId, NodeKind, NoteEvent, Param, ParamAuto, ParamMod, Patch,
+    Returns, Route, Sample, Schedule, ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, Taps, VKind, VModule,
+    WarpMap, Wave, db_to_gain,
 };
 use sat_modules::instrument as ins;
 use sat_modules::{bus, rack};
@@ -91,6 +92,8 @@ pub struct Compiled {
     players: HashMap<TrackId, NodeId>,
     /// The audio-clip player of each track that has one.
     audio: HashMap<TrackId, NodeId>,
+    /// The audio clips those players can launch.
+    audio_clips: HashSet<ClipId>,
     /// Each track's strip.
     strips: HashMap<TrackId, NodeId>,
     /// The strips on each VCA.
@@ -125,26 +128,68 @@ pub fn clip_key(clip: ClipId) -> u64 {
 
 impl Compiled {
     /// The command that launches `clip` on `track` at timeline sample `at`,
-    /// or stops the track's session clip there with `None`.
-    pub fn launch(&self, track: TrackId, clip: Option<ClipId>, at: i64) -> Option<Command> {
+    /// or stops the track's session clip there with `None`: its notes only,
+    /// see [`Compiled::launches`].
+    pub fn launch(&self, track: TrackId, clip: Option<ClipId>, at: impl Into<LaunchAt>) -> Option<Command> {
         let node = *self.players.get(&track)?;
-        Some(Command::Launch { node, clip: clip.map(clip_key), at })
+        Some(Command::Launch { node, clip: clip.map(clip_key), at: at.into() })
+    }
+
+    /// The commands that launch `clip` on `track`, its notes and its audio,
+    /// or stop the track's session clip with `None`; none if the track has
+    /// nothing to launch clips on.
+    pub fn launches(&self, track: TrackId, clip: Option<ClipId>, at: impl Into<LaunchAt>) -> Vec<Command> {
+        let at = at.into();
+        let audio = self.audio.get(&track).map(|node| {
+            // a clip without audio leaves the audio player silent
+            let clip = clip.filter(|c| self.audio_clips.contains(c)).map(clip_key);
+            Command::Launch { node: *node, clip, at }
+        });
+        self.launch(track, clip, at).into_iter().chain(audio).collect()
+    }
+
+    /// The commands that drop the launch waiting on `track`, or with `lane`
+    /// the one in that automation lane of it.
+    pub fn cancel(&self, track: TrackId, lane: Option<&ParamTarget>) -> Vec<Command> {
+        let strip = self.strips.get(&track).map(|n| Command::CancelLaunch { node: *n, lane: lane.map(lane_key) });
+        let clips = self.players.get(&track).into_iter().chain(self.audio.get(&track)).filter(|_| lane.is_none());
+        clips.map(|n| Command::CancelLaunch { node: *n, lane: None }).chain(strip).collect()
+    }
+
+    /// When a launch at `at` lands and where its clip then is: `phase` into
+    /// it (zero for its start).
+    pub fn launch_at(&self, at: Ticks, phase: Ticks) -> LaunchAt {
+        let at = self.sample(at);
+        // clips are laid out in samples from the song's start
+        LaunchAt { at, start: at - (self.sample(phase) - self.sample(Ticks::ZERO)) }
     }
 
     /// The command that launches `clip`'s envelopes (or stops them, with
     /// `None`) on `track`'s strip at timeline sample `at`; with `takeover`
     /// the track's automation then comes from the launcher.
-    pub fn launch_envelopes(&self, track: TrackId, clip: Option<ClipId>, at: i64, takeover: bool) -> Option<Command> {
+    pub fn launch_envelopes(
+        &self,
+        track: TrackId,
+        clip: Option<ClipId>,
+        at: impl Into<LaunchAt>,
+        takeover: bool,
+    ) -> Option<Command> {
         let node = *self.strips.get(&track)?;
-        Some(Command::LaunchEnvelopes { node, clip: clip.map(clip_key), at, takeover })
+        Some(Command::LaunchEnvelopes { node, clip: clip.map(clip_key), at: at.into(), takeover })
     }
 
     /// The command that launches automation clip `clip` in `target`'s lane
     /// of the clip launcher (or stops the lane, with `None`) at timeline
     /// sample `at`.
-    pub fn launch_lane(&self, target: &ParamTarget, track: TrackId, clip: Option<ClipId>, at: i64) -> Option<Command> {
+    pub fn launch_lane(
+        &self,
+        target: &ParamTarget,
+        track: TrackId,
+        clip: Option<ClipId>,
+        at: impl Into<LaunchAt>,
+    ) -> Option<Command> {
         let node = *self.strips.get(&track)?;
-        Some(Command::LaunchLane { node, lane: lane_key(target), clip: clip.map(clip_key), at })
+        Some(Command::LaunchLane { node, lane: lane_key(target), clip: clip.map(clip_key), at: at.into() })
     }
 
     /// The instrument node of `track`, if it plays notes.
@@ -1433,12 +1478,51 @@ const DECLICK_S: f64 = 0.002;
 /// over the clip's crossfade time (centred on the boundary). Sounds missing
 /// from `sounds` are left out.
 pub fn audio_segments(doc: &Document, track: TrackId, tempo: &TempoMap, sr: f64, sounds: &Sounds) -> Vec<AudioSeg> {
+    let placed = doc.placements.values().filter(|p| doc.clips.get(&p.clip).is_some_and(|c| c.track == track));
+    let mut out = segments_of(doc, placed.copied(), tempo, sr, sounds);
+    out.sort_by_key(|s| s.at);
+    out
+}
+
+/// A track's audio clips for the launcher: one time round each, from its
+/// start, with a short declick where it ends or comes round.
+fn session_audio(
+    doc: &Document,
+    track: TrackId,
+    tempo: &TempoMap,
+    sr: f64,
+    sounds: &Sounds,
+) -> Vec<(ClipId, AudioClipSegs)> {
+    let declick = (DECLICK_S * sr).round() as i64;
+    doc.clips_on(track)
+        .filter(|c| c.audio.is_some())
+        .map(|c| {
+            let id = PlacementId::from_u128(0);
+            let p = Placement { id, clip: c.id, start: Ticks::ZERO, offset: Ticks::ZERO, length: c.length };
+            let len = (tempo.tick_to_sample(c.length, sr).round() as i64).max(1);
+            let mut segs = segments_of(doc, [p], tempo, sr, sounds);
+            for s in segs.iter_mut().filter(|s| s.at + s.len >= len) {
+                s.fade_out = s.fade_out.max(declick).min(s.len);
+            }
+            (c.id, AudioClipSegs { key: clip_key(c.id), segs, len, looped: c.looped })
+        })
+        .collect()
+}
+
+/// The audio segments of these placements of audio clips.
+fn segments_of(
+    doc: &Document,
+    placements: impl IntoIterator<Item = Placement>,
+    tempo: &TempoMap,
+    sr: f64,
+    sounds: &Sounds,
+) -> Vec<AudioSeg> {
     let s = |t: i64| tempo.tick_to_sample(Ticks(t), sr).round() as i64;
     let declick = (DECLICK_S * sr).round() as i64;
     let mut out = Vec::new();
     let mut onset_cache: HashMap<AudioId, Vec<u64>> = HashMap::new();
-    for p in doc.placements.values() {
-        let Some(c) = doc.clips.get(&p.clip).filter(|c| c.track == track) else { continue };
+    for p in placements {
+        let Some(c) = doc.clips.get(&p.clip) else { continue };
         let Some(a) = &c.audio else { continue };
         // the clip time heard: the placement window inside the clip
         let (w0, w1) = (p.offset.0.max(0), (p.offset.0 + p.length.0).min(c.length.0));
@@ -1528,7 +1612,6 @@ pub fn audio_segments(doc: &Document, track: TrackId, tempo: &TempoMap, sr: f64,
             });
         }
     }
-    out.sort_by_key(|s| s.at);
     out
 }
 
@@ -1740,6 +1823,7 @@ fn compile_inner(
     let mut taps = HashMap::new();
     let mut players: HashMap<TrackId, NodeId> = HashMap::new();
     let mut audio_nodes: HashMap<TrackId, NodeId> = HashMap::new();
+    let mut audio_clips: HashSet<ClipId> = HashSet::new();
     let mut strips: HashMap<TrackId, NodeId> = HashMap::new();
     let mut vcas: HashMap<TrackId, Vec<NodeId>> = HashMap::new();
     let mut tapped: Option<NodeId> = None;
@@ -1806,10 +1890,13 @@ fn compile_inner(
                     id
                 });
                 let segs = audio_segments(doc, t, &tempo, sample_rate, sounds);
-                let audio = (!segs.is_empty()).then(|| {
+                let clips = session_audio(doc, t, &tempo, sample_rate, sounds);
+                let audio = (!segs.is_empty() || !clips.is_empty()).then(|| {
                     let id = nid(t, SALT_AUDIO);
                     audio_nodes.insert(t, id);
-                    b.node(id, NodeKind::Audio(Box::new(AudioPlayer::new(segs))), vec![]);
+                    audio_clips.extend(clips.iter().map(|c| c.0));
+                    let clips = clips.into_iter().map(|c| c.1).collect();
+                    b.node(id, NodeKind::Audio(Box::new(AudioPlayer::new(segs).with_clips(clips))), vec![]);
                     id
                 });
                 // live input, when the track monitors it
@@ -2003,6 +2090,7 @@ fn compile_inner(
         meters,
         players,
         audio: audio_nodes,
+        audio_clips,
         strips,
         vcas,
         taps,

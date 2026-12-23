@@ -3,12 +3,15 @@
 //! The compiler turns clips, comps and fades into [`AudioSeg`]s: a piece of
 //! one sound placed at a timeline sample, with its own fade in and out.
 //! Crossfades are two segments overlapping with opposite fades, both
-//! equal-power, so a comp boundary keeps its loudness. Playback is
-//! stateless: any block at any position renders the same samples.
+//! equal-power, so a comp boundary keeps its loudness. The arrangement
+//! plays statelessly: any block at any position renders the same samples.
+//! The clip launcher can take the track over: a launched clip plays from
+//! its own segments, looping on its own length.
 
 use std::sync::Arc;
 
 use crate::sampler::Sample;
+use crate::sequencer::LaunchAt;
 
 /// A piece of a sound on the timeline.
 #[derive(Debug, Clone, PartialEq)]
@@ -118,16 +121,46 @@ impl WarpMap {
     }
 }
 
-/// The node playing a track's audio segments.
+/// An audio clip the launcher can play: its segments, counted from the
+/// clip's start.
+#[derive(Debug, Clone)]
+pub struct AudioClipSegs {
+    /// Stable key (from the document's clip id), so launches survive recompiles.
+    pub key: u64,
+    /// Its segments, `at` from 0 to `len`, sorted by [`AudioPlayer::with_clips`].
+    pub segs: Vec<AudioSeg>,
+    /// Length in samples (at least 1).
+    pub len: i64,
+    /// Loops until stopped; otherwise plays once.
+    pub looped: bool,
+}
+
+/// What a player plays from.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+enum From {
+    /// The arrangement's segments.
+    #[default]
+    Arrangement,
+    /// The launcher, with nothing (or no audio clip) launched.
+    Silence,
+    /// The launcher's clip (index), from the sample it started at.
+    Clip(usize, i64),
+}
+
+/// The node playing a track's audio: its arrangement's segments, or the
+/// audio clip launched over them.
 #[derive(Debug, Clone)]
 pub struct AudioPlayer {
     segs: Vec<AudioSeg>,
+    clips: Vec<AudioClipSegs>,
+    now: From,
+    /// A launch (or a stop) waiting for its sample.
+    pending: Option<(Option<u64>, LaunchAt)>,
+    /// What the last launch or stop cut off, fading out from that sample.
+    tail: Option<(From, i64)>,
     /// The timeline sample the next block would start at while playing, and
     /// how far a stop's fade-out has got.
     stopping: Option<(i64, usize)>,
-    /// From this timeline sample on, the track plays the launcher instead:
-    /// the arrangement's audio fades out there and stays silent.
-    launcher_from: Option<i64>,
 }
 
 /// Seconds a sound fades out over when the transport stops in it.
@@ -138,95 +171,207 @@ fn fade(x: f64) -> f32 {
     (x.clamp(0.0, 1.0) * core::f64::consts::FRAC_PI_2).sin() as f32
 }
 
+/// Adds the part of `segs` from `t0` (in their own time) for `len` frames
+/// to `out` from frame `off`, scaled by `env` (by frame).
+fn add_segs(
+    segs: &[AudioSeg],
+    out: &mut crate::Buf,
+    off: usize,
+    t0: i64,
+    len: usize,
+    sr: f64,
+    env: impl Fn(usize) -> f32,
+) {
+    let t1 = t0 + len as i64;
+    // segments starting after this block are all later in the list
+    let end = segs.partition_point(|s| s.at < t1);
+    for s in &segs[..end] {
+        let (a, b) = (t0.max(s.at), t1.min(s.at + s.len));
+        if a >= b {
+            continue;
+        }
+        let ratio = s.sound.rate as f64 / sr;
+        for t in a..b {
+            let rel = t - s.at;
+            let mut g = s.gain;
+            if rel < s.fade_in {
+                g *= fade((rel as f64 + 0.5) / s.fade_in as f64);
+            }
+            let left = s.len - rel;
+            if left <= s.fade_out {
+                g *= fade((left as f64 - 0.5) / s.fade_out as f64);
+            }
+            let (l, r) = match &s.warp {
+                Some(w) => w.read(&s.sound, t, ratio),
+                None => s.sound.at(s.src + rel as f64 * ratio),
+            };
+            let i = off + (t - t0) as usize;
+            let g = g * env((t - t0) as usize);
+            out.l[i] += l * g;
+            out.r[i] += r * g;
+        }
+    }
+}
+
+fn sorted(mut segs: Vec<AudioSeg>) -> Vec<AudioSeg> {
+    segs.retain(|s| s.len > 0);
+    segs.sort_by_key(|s| s.at);
+    segs
+}
+
 impl AudioPlayer {
     /// A player for `segs` (sorted here by start).
-    pub fn new(mut segs: Vec<AudioSeg>) -> AudioPlayer {
-        segs.retain(|s| s.len > 0);
-        segs.sort_by_key(|s| s.at);
-        AudioPlayer { segs, stopping: None, launcher_from: None }
+    pub fn new(segs: Vec<AudioSeg>) -> AudioPlayer {
+        AudioPlayer {
+            segs: sorted(segs),
+            clips: Vec::new(),
+            now: From::Arrangement,
+            pending: None,
+            tail: None,
+            stopping: None,
+        }
     }
 
-    /// Hands the track to the launcher from timeline sample `at`: the
-    /// arrangement's audio fades out there.
-    pub fn follow_launcher(&mut self, at: i64) {
-        self.launcher_from = Some(self.launcher_from.map_or(at, |f| f.min(at)));
+    /// Adds the track's audio clips, for the launcher.
+    pub fn with_clips(mut self, clips: Vec<AudioClipSegs>) -> AudioPlayer {
+        self.clips =
+            clips.into_iter().map(|c| AudioClipSegs { segs: sorted(c.segs), len: c.len.max(1), ..c }).collect();
+        self
+    }
+
+    /// Queues audio clip `key` (or silence, with `None`) for sample `at`,
+    /// in place of whatever was queued. What plays until then fades out
+    /// there over a few ms. Returns false if the track has no such clip.
+    pub fn launch(&mut self, key: Option<u64>, at: impl Into<LaunchAt>) -> bool {
+        if key.is_some_and(|k| !self.clips.iter().any(|c| c.key == k)) {
+            return false;
+        }
+        self.pending = Some((key, at.into()));
+        true
+    }
+
+    /// Drops the launch or stop waiting, if any: what plays plays on.
+    pub(crate) fn cancel(&mut self) {
+        self.pending = None;
     }
 
     /// Plays the arrangement's audio again.
     pub fn back_to_arrangement(&mut self) {
-        self.launcher_from = None;
+        self.now = From::Arrangement;
+        self.pending = None;
+        self.tail = None;
     }
 
-    /// Whether the track has been handed to the launcher.
+    /// Whether the track has been handed to the launcher, or is about to be.
     pub fn follows_launcher(&self) -> bool {
-        self.launcher_from.is_some()
+        self.now != From::Arrangement || self.pending.is_some()
     }
 
-    /// Carries the launcher hand-over from the player this one replaces.
+    /// The transport looped back `by` samples: what the launcher plays
+    /// carries on as if it had not.
+    pub(crate) fn wrapped(&mut self, by: i64) {
+        let back = |f: &mut From| {
+            if let From::Clip(_, start) = f {
+                *start -= by;
+            }
+        };
+        back(&mut self.now);
+        if let Some((f, cut)) = &mut self.tail {
+            back(f);
+            *cut -= by;
+        }
+        if let Some((_, at)) = &mut self.pending {
+            *at = at.back(by);
+        }
+    }
+
+    /// Carries what is launched over from the player this one replaces.
     pub(crate) fn adopt(&mut self, old: &AudioPlayer) {
-        self.launcher_from = old.launcher_from;
+        self.now = match old.now {
+            From::Clip(i, start) => {
+                let new = old.clips.get(i).and_then(|o| self.clips.iter().position(|c| c.key == o.key));
+                new.map_or(From::Silence, |i| From::Clip(i, start))
+            }
+            f => f,
+        };
+        self.pending = old.pending.filter(|(k, _)| k.is_none_or(|k| self.clips.iter().any(|c| c.key == k)));
+        self.tail = None;
     }
 
-    /// The segments, by start.
+    /// The arrangement's segments, by start.
     pub fn segments(&self) -> &[AudioSeg] {
         &self.segs
     }
 
     pub(crate) fn process(&mut self, out: &mut crate::Buf, off: usize, len: usize, pos: Option<i64>, sr: f64) {
-        match pos {
-            Some(t0) => {
-                self.add(out, off, t0, len, sr, |_| 1.0);
-                self.stopping = Some((t0 + len as i64, 0));
-            }
+        let Some(t0) = pos else {
             // stopped mid-sound: let it fade rather than click
-            None => {
-                let Some((t0, done)) = self.stopping else { return };
-                let total = ((STOP_FADE_S * sr) as usize).max(1);
-                let n = len.min(total - done);
-                self.add(out, off, t0, n, sr, |k| 1.0 - (done + k) as f32 / total as f32);
-                self.stopping = (done + n < total).then_some((t0 + n as i64, done + n));
+            let Some((t0, done)) = self.stopping else { return };
+            let total = ((STOP_FADE_S * sr) as usize).max(1);
+            let n = len.min(total - done);
+            self.add(self.now, out, off, t0, n, sr, |k| 1.0 - (done + k) as f32 / total as f32);
+            self.stopping = (done + n < total).then_some((t0 + n as i64, done + n));
+            return;
+        };
+        let t1 = t0 + len as i64;
+        let mut from = t0;
+        if let Some((key, at)) = self.pending.filter(|(_, at)| at.at < t1) {
+            // a launch or a stop lands in this block
+            from = at.at.max(t0);
+            self.add(self.now, out, off, t0, (from - t0) as usize, sr, |_| 1.0);
+            self.pending = None;
+            self.tail = Some((self.now, from));
+            self.now = key
+                .and_then(|k| self.clips.iter().position(|c| c.key == k))
+                .map_or(From::Silence, |i| From::Clip(i, at.start));
+        }
+        self.add(self.now, out, off + (from - t0) as usize, from, (t1 - from) as usize, sr, |_| 1.0);
+        if let Some((f, cut)) = self.tail {
+            let fade_n = ((STOP_FADE_S * sr) as i64).max(1);
+            let (a, b) = (cut.max(t0), (cut + fade_n).min(t1));
+            if a < b {
+                let done = a - cut;
+                let env = |k: usize| 1.0 - (done + k as i64) as f32 / fade_n as f32;
+                self.add(f, out, off + (a - t0) as usize, a, (b - a) as usize, sr, env);
+            }
+            // over, or the playhead moved away
+            if cut + fade_n <= t1 || cut > t1 {
+                self.tail = None;
             }
         }
+        self.stopping = Some((t1, 0));
     }
 
-    /// Adds `len` frames from timeline sample `t0`, scaled by `env` (by
-    /// frame of the block).
-    fn add(&self, out: &mut crate::Buf, off: usize, t0: i64, len: usize, sr: f64, env: impl Fn(usize) -> f32) {
-        let t1 = t0 + len as i64;
-        // handed to the launcher: fade out over a few ms, then silence
-        let fade_n = ((STOP_FADE_S * sr) as i64).max(1);
-        let cut = self.launcher_from.map(|f| (f, f + fade_n));
-        let t1 = cut.map_or(t1, |(_, end)| t1.min(end.max(t0)));
-        // segments starting after this block are all later in the list
-        let end = self.segs.partition_point(|s| s.at < t1);
-        for s in &self.segs[..end] {
-            let (a, b) = (t0.max(s.at), t1.min(s.at + s.len));
-            if a >= b {
-                continue;
-            }
-            let ratio = s.sound.rate as f64 / sr;
-            for t in a..b {
-                let rel = t - s.at;
-                let mut g = s.gain;
-                if rel < s.fade_in {
-                    g *= fade((rel as f64 + 0.5) / s.fade_in as f64);
+    /// Adds `len` frames of `what` from timeline sample `t0`, scaled by
+    /// `env` (by frame of the block).
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        &self,
+        what: From,
+        out: &mut crate::Buf,
+        off: usize,
+        t0: i64,
+        len: usize,
+        sr: f64,
+        env: impl Fn(usize) -> f32,
+    ) {
+        match what {
+            From::Silence => {}
+            From::Arrangement => add_segs(&self.segs, out, off, t0, len, sr, env),
+            From::Clip(i, start) => {
+                let Some(c) = self.clips.get(i) else { return };
+                let mut k = 0;
+                while k < len {
+                    // up to where the clip comes round
+                    let rel = t0 + k as i64 - start;
+                    let rel = if c.looped { rel.rem_euclid(c.len) } else { rel };
+                    if rel >= c.len {
+                        return;
+                    }
+                    let n = ((c.len - rel) as usize).min(len - k);
+                    add_segs(&c.segs, out, off + k, rel, n, sr, |j| env(k + j));
+                    k += n;
                 }
-                let left = s.len - rel;
-                if left <= s.fade_out {
-                    g *= fade((left as f64 - 0.5) / s.fade_out as f64);
-                }
-                let (l, r) = match &s.warp {
-                    Some(w) => w.read(&s.sound, t, ratio),
-                    None => s.sound.at(s.src + rel as f64 * ratio),
-                };
-                let i = off + (t - t0) as usize;
-                let g = g * env((t - t0) as usize);
-                let g = match cut {
-                    Some((f, _)) if t >= f => g * (1.0 - (t - f) as f32 / fade_n as f32).max(0.0),
-                    _ => g,
-                };
-                out.l[i] += l * g;
-                out.r[i] += r * g;
             }
         }
     }
@@ -295,7 +440,7 @@ mod tests {
             warp: None,
         };
         let mut p = AudioPlayer::new(vec![seg]);
-        p.follow_launcher(1_000);
+        assert!(p.launch(None, 1_000));
         assert!(p.follows_launcher());
         let v = render(&mut p, 0, 3_072);
         assert_eq!(v[999], 0.5);
@@ -303,6 +448,48 @@ mod tests {
         assert!(v[2_000..].iter().all(|x| *x == 0.0));
         p.back_to_arrangement();
         assert_eq!(render(&mut p, 2_048, 64)[0], 0.5);
+    }
+
+    #[test]
+    fn launched_audio_clips_loop_swap_and_ride_over_transport_loops() {
+        let seg = |v, len| AudioSeg {
+            at: 0,
+            len,
+            sound: dc(v, 20_000),
+            src: 0.0,
+            fade_in: 0,
+            fade_out: 0,
+            gain: 1.0,
+            warp: None,
+        };
+        // clip 1 sounds for its first half only
+        let clips = vec![
+            AudioClipSegs { key: 1, segs: vec![seg(0.5, 1_000)], len: 2_000, looped: true },
+            AudioClipSegs { key: 2, segs: vec![seg(0.25, 1_000)], len: 1_000, looped: false },
+        ];
+        let mut p = AudioPlayer::new(vec![seg(1.0, 20_000)]).with_clips(clips);
+        assert!(!p.launch(Some(9), 0), "no such clip");
+        assert!(p.launch(Some(1), 1_000));
+        let v = render(&mut p, 0, 6_400);
+        assert_eq!(v[999], 1.0, "the arrangement until the launch");
+        assert_eq!((v[1_500], v[2_500], v[3_500], v[4_500]), (0.5, 0.0, 0.5, 0.0), "then the clip, looping");
+        // legato: another comes in 600 samples along, and plays once
+        p.launch(Some(2), LaunchAt { at: 6_400, start: 5_800 });
+        let v = render(&mut p, 6_400, 640);
+        assert_eq!((v[300], v[500]), (0.25, 0.0));
+        // a transport loop leaves the launched clip where it was
+        p.launch(Some(1), 7_040);
+        render(&mut p, 7_040, 960);
+        p.wrapped(8_000);
+        let v = render(&mut p, 0, 1_600);
+        assert_eq!((v[20], v[60], v[1_100]), (0.5, 0.0, 0.5), "960 in, silent at 1000, round at 2000");
+        // carried over a recompile, wherever the clip now is in the list
+        let mut n = AudioPlayer::new(vec![]).with_clips(vec![
+            AudioClipSegs { key: 5, segs: vec![], len: 10, looped: true },
+            AudioClipSegs { key: 1, segs: vec![seg(0.5, 1_000)], len: 2_000, looped: true },
+        ]);
+        n.adopt(&p);
+        assert_eq!(render(&mut n, 1_600, 64)[0], 0.5);
     }
 
     #[test]

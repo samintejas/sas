@@ -2,12 +2,38 @@
 //! arrangement's notes, or a session clip launched over them.
 //!
 //! A launched clip starts at a timeline sample (the app quantises it) and
-//! loops on its own length from there, so it keeps its phase across
-//! transport loops that are a multiple of its length. Once a clip has been
-//! launched the track follows the session, even after the clip stops, until
-//! [`crate::Command::BackToArrangement`].
+//! loops on its own length from there, whatever the transport's loop does:
+//! where the transport loops back, everything the launcher has placed on
+//! the timeline moves back with it (see [`Sequencer::wrapped`]). Once a
+//! clip has been launched the track follows the session, even after the
+//! clip stops, until [`crate::Command::BackToArrangement`].
 
 use crate::synth::NoteEvent;
+
+/// When a launch takes effect, and where the clip then is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchAt {
+    /// The timeline sample it takes effect at. With the transport looping
+    /// it may lie past the loop's end: it is then that far into the next
+    /// time round.
+    pub at: i64,
+    /// The timeline sample the clip counts from: `at` to play from its
+    /// start, earlier to come in part way through (legato).
+    pub start: i64,
+}
+
+impl From<i64> for LaunchAt {
+    fn from(at: i64) -> LaunchAt {
+        LaunchAt { at, start: at }
+    }
+}
+
+impl LaunchAt {
+    /// Both moved `by` samples earlier.
+    pub(crate) fn back(self, by: i64) -> LaunchAt {
+        LaunchAt { at: self.at - by, start: self.start - by }
+    }
+}
 
 /// A clip a track can launch: its notes relative to the clip start.
 #[derive(Debug, Clone, PartialEq)]
@@ -50,7 +76,7 @@ pub(crate) struct Sequencer {
     /// Next event of the playing clip, and the clip position it is for.
     ccur: usize,
     crel: Option<i64>,
-    pending: Option<(Launch, i64)>,
+    pending: Option<(Launch, LaunchAt)>,
     /// The sample the next block should start at; anything else is a jump.
     expect: Option<i64>,
 }
@@ -88,16 +114,36 @@ impl Sequencer {
         self.crel = None;
     }
 
-    /// Queues clip `key` (or a stop, with `None`) for sample `at`. Returns
-    /// false if the node has no such clip.
-    pub(crate) fn launch(&mut self, key: Option<u64>, at: i64) -> bool {
+    /// Queues clip `key` (or a stop, with `None`) for sample `at`, in place
+    /// of whatever was queued. Returns false if the node has no such clip.
+    pub(crate) fn launch(&mut self, key: Option<u64>, at: impl Into<LaunchAt>) -> bool {
         let l = match key {
             Some(k) if self.clips.iter().any(|c| c.key == k) => Launch::Clip(k),
             Some(_) => return false,
             None => Launch::Stop,
         };
-        self.pending = Some((l, at));
+        self.pending = Some((l, at.into()));
         true
+    }
+
+    /// Drops the launch or stop waiting, if any: what plays plays on.
+    pub(crate) fn cancel(&mut self) {
+        self.pending = None;
+    }
+
+    /// The transport looped back `by` samples: what the launcher plays
+    /// carries on as if it had not.
+    pub(crate) fn wrapped(&mut self, by: i64) {
+        if let Some((_, start)) = &mut self.playing {
+            *start -= by;
+        }
+        if let Some((_, at)) = &mut self.pending {
+            *at = at.back(by);
+        }
+        if self.session {
+            // not a jump: held notes ring on
+            self.expect = self.expect.map(|e| e - by);
+        }
     }
 
     /// Hands the track back to the arrangement. Returns true if notes
@@ -146,16 +192,27 @@ impl Sequencer {
     /// stop takes effect, then every note that starts.
     pub(crate) fn step(&mut self, t: i64, mut cue: impl FnMut(Cue<'_>)) {
         if let Some((l, at)) = self.pending
-            && t >= at
+            && t >= at.at
         {
             self.pending = None;
             self.session = true;
             cue(Cue::Cut);
             self.playing = match l {
-                Launch::Clip(k) => self.clips.iter().position(|c| c.key == k).map(|i| (i, at)),
+                Launch::Clip(k) => self.clips.iter().position(|c| c.key == k).map(|i| (i, at.start)),
                 Launch::Stop => None,
             };
             self.crel = None;
+            if let Some((i, start)) = self.playing {
+                // coming in part way through, notes already under way start
+                // now and end where they would have
+                let c = &self.clips[i];
+                let rel = if c.looped { (t - start).rem_euclid(c.len) } else { t - start };
+                if rel > 0 && rel < c.len {
+                    for e in c.events.iter().take_while(|e| e.at < rel).filter(|e| e.at + e.len > rel) {
+                        cue(Cue::Start(&NoteEvent { at: rel, len: e.at + e.len - rel, ..*e }));
+                    }
+                }
+            }
         }
         if !self.session {
             while let Some(e) = self.events.get(self.cursor) {
@@ -261,5 +318,59 @@ mod tests {
         assert_eq!(run(&mut next, 20, 40), vec![(32, 70)], "same phase after the swap");
         // a jump back keeps the clip's phase
         assert_eq!(run(&mut next, 8, 20), vec![(16, 70)]);
+    }
+
+    #[test]
+    fn a_transport_loop_does_not_disturb_what_is_launched() {
+        // the transport loops 0..30, the clip is 20 long
+        let clip = |key, pitch| SessionClip { key, events: vec![ev(0, pitch)], len: 20, looped: true };
+        let mut s = Sequencer::new(vec![ev(3, 60)]);
+        s.set_clips(vec![clip(1, 70), clip(2, 80)]);
+        s.launch(Some(1), 0);
+        assert_eq!(run(&mut s, 0, 30), vec![(0, 70), (20, 70)]);
+        s.wrapped(30);
+        assert!(!s.begin(Some(0), 0), "no jump: held notes ring on");
+        // 30 samples in, it is half way through and comes round at 40
+        assert_eq!(run(&mut s, 0, 25), vec![(10, 70)]);
+        // a launch for the loop's end waits for it, then lands at its start
+        s.launch(Some(2), 30);
+        assert_eq!(run(&mut s, 25, 30), vec![]);
+        assert_eq!(s.playing(), Some(1));
+        s.wrapped(30);
+        assert_eq!(run(&mut s, 0, 25), vec![(0, 80), (20, 80)]);
+        // and one for further round waits as long as it should
+        s.launch(Some(1), 30 + 12);
+        run(&mut s, 25, 30);
+        s.wrapped(30);
+        assert_eq!(run(&mut s, 0, 30), vec![(10, 80), (12, 70)]);
+    }
+
+    #[test]
+    fn a_legato_launch_comes_in_where_it_is_told_with_its_held_notes() {
+        let mut s = Sequencer::new(vec![]);
+        let long = NoteEvent { len: 30, ..ev(0, 71) };
+        s.set_clips(vec![
+            SessionClip { key: 1, events: vec![ev(0, 70)], len: 40, looped: true },
+            SessionClip { key: 2, events: vec![long, ev(2, 72), ev(20, 73)], len: 40, looped: true },
+        ]);
+        s.launch(Some(1), 0);
+        run(&mut s, 0, 10);
+        s.launch(Some(2), LaunchAt { at: 15, start: 0 });
+        let mut got = Vec::new();
+        s.begin(Some(10), 40);
+        for t in 10..50 {
+            s.step(t, |c| {
+                if let Cue::Start(e) = c {
+                    got.push((t, e.pitch, e.len))
+                }
+            });
+        }
+        // the long note sounds for what is left of it; the short one is over
+        assert_eq!(got, vec![(15, 71, 15), (20, 73, 10), (40, 71, 30), (42, 72, 10)]);
+        // a cancelled launch never lands
+        s.launch(Some(1), 60);
+        s.cancel();
+        run(&mut s, 50, 70);
+        assert_eq!(s.playing(), Some(2));
     }
 }
