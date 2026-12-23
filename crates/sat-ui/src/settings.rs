@@ -401,7 +401,7 @@ pub const KEYS: [(&str, &str); 27] = [
     ("ctrl r", "export (shift: the loop)"),
     ("ctrl e", "split clips"),
     ("ctrl c  x  v", "copy, cut, paste clips"),
-    ("ctrl d", "duplicate"),
+    ("ctrl d", "duplicate (shift: linked)"),
     ("m  s", "mute / solo the track"),
     ("delete", "remove the selection"),
     ("esc", "close menus and windows"),

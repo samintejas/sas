@@ -46,6 +46,7 @@ mod audio;
 mod cushion;
 mod export;
 mod input;
+mod launcher;
 mod midi;
 mod plugins;
 mod prefs;
@@ -58,7 +59,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sat_compile::{Compiled, SourcePart};
+use sat_compile::Compiled;
 use sat_doc::sat_time::Ticks;
 use sat_doc::{
     Breakpoint, CableId, ClipId, Curve, Document, Endpoint, History, LaneId, ModRoute, ModRouteId, ModuleId, Note, Op,
@@ -83,7 +84,7 @@ use sat_ui::patch::{self, PatchHit, PatchLayout, PatchView};
 use sat_ui::piano_roll::{self, RollGeom, RollHit, RollView, Tool, clip_notes, next_snap};
 use sat_ui::randomize;
 use sat_ui::roll_edit::{self, Edited};
-use sat_ui::session::{Part, SessionHit, SessionView};
+use sat_ui::session::{ColKey, Due, SessionHit, SessionView};
 use sat_ui::settings::{Section, SettingsHit, SettingsLayout, SettingsView};
 use sat_ui::shell::{self, Frame, MainView, ShellLayout, TopButton, TransportButton, ViewButton};
 use sat_ui::steps::{StepField, StepGeom, StepHit, StepView};
@@ -136,6 +137,13 @@ struct Playback {
     click: (bool, i8),
     /// Threads the engine runs on, the audio thread included (`None`: auto).
     threads: Option<u8>,
+    /// How often the engine's transport had looped when last looked at.
+    laps: u16,
+    /// Locates sent to the engine, and where the last one went: until the
+    /// engine has done them all, that is where the playhead is.
+    located: (u32, Ticks),
+    /// Moves of the playhead (from, to) the session has not followed yet.
+    jumps: Vec<(Ticks, Ticks)>,
 }
 
 impl Playback {
@@ -169,6 +177,9 @@ impl Playback {
             midi_lit_drawn: false,
             click: (false, -6),
             threads,
+            laps: 0,
+            located: (0, Ticks::ZERO),
+            jumps: Vec::new(),
         };
         p.open_output(doc, buffer);
         p
@@ -183,7 +194,7 @@ impl Playback {
         self.handle = None;
         self.playing = false;
         self.clock = None;
-        let (engine, mut handle) = sat_engine::engine(self.compiled.schedule.clone(), 256);
+        let (engine, mut handle) = sat_engine::engine(self.compiled.schedule.clone(), 1024);
         // workers run tracks beside the callback, at its priority
         let workers = sat_engine::workers_for(self.threads.map(usize::from));
         let engine = engine
@@ -194,6 +205,8 @@ impl Playback {
         let _ = handle.send(Command::SetLoop(self.compiled.loop_samples(doc)));
         let at = self.compiled.tempo.tick_to_secs(here.0 as f64) * self.compiled.schedule.sample_rate();
         let _ = handle.send(Command::Locate(at.round() as i64));
+        self.laps = 0;
+        self.located = (1, here);
         let (on, db) = self.click;
         let _ = handle.send(Command::Metronome { on, level: sat_engine::db_to_gain(db as f32) });
         // the fresh engine has no live targets yet
@@ -266,6 +279,21 @@ impl Playback {
         }
     }
 
+    /// Sends launches timed on the clock as last looked at.
+    fn send_timed(&mut self, cmds: Vec<Command>) {
+        self.send(Command::LaunchLap(self.laps));
+        for c in cmds {
+            self.send(c);
+        }
+    }
+
+    /// How often the transport has looped since the last call.
+    fn new_laps(&mut self) -> u16 {
+        let Some(h) = &self.handle else { return 0 };
+        let laps = h.telemetry().clock().1;
+        laps.wrapping_sub(std::mem::replace(&mut self.laps, laps))
+    }
+
     /// Recompiles after a structural edit and swaps the new schedule in.
     fn recompile(&mut self, doc: &Document) {
         let rate = self.compiled.schedule.sample_rate();
@@ -282,6 +310,7 @@ impl Playback {
 
     fn playhead(&self) -> Ticks {
         match (&self.handle, self.clock) {
+            (Some(h), _) if h.telemetry().locates() != self.located.0 => self.located.1,
             (Some(h), _) => {
                 let s = h.telemetry().playhead() as f64;
                 Ticks(self.compiled.tempo.sample_to_tick(s, self.compiled.schedule.sample_rate()).round() as i64)
@@ -354,12 +383,14 @@ impl Playback {
     }
 
     fn locate(&mut self, t: Ticks) {
+        self.jumps.push((self.playhead(), t));
         if self.playing {
             self.play_start = t;
         }
         self.clock = Some((Instant::now(), t));
         let s = self.compiled.sample(t);
         self.send(Command::Locate(s));
+        self.located = (self.located.0.wrapping_add(1), t);
     }
 
     /// Brings the mixer's meters up to date with the engine, `dt` seconds
@@ -578,10 +609,8 @@ enum AudioDrag {
 enum Drop {
     /// Place it in the arrangement at this tick.
     Arrange(Ticks),
-    /// Put it in this session slot.
-    Slot(sat_doc::SceneId, TrackId),
-    /// Put an automation clip in its lane's slot in this scene.
-    AutoSlot(sat_doc::SceneId),
+    /// Put it in its track's (or its lane's) launcher slot in this scene.
+    Slot(sat_doc::SceneId),
 }
 
 /// A drag on a clip placement in the arrange view. Each keeps the span the
@@ -662,6 +691,10 @@ enum Target {
     /// A track's automation from `start` to `end`, for an automation clip
     /// (in a scene's slot, if one was right-clicked).
     Capture { track: TrackId, start: Ticks, end: Ticks, scene: Option<sat_doc::SceneId> },
+    /// The clip in a launcher slot.
+    Slot(ColKey, sat_doc::SceneId),
+    /// A list of a clip's launch settings.
+    ClipLaunch(ClipId, launcher::LaunchList),
     /// A module in the patch view (on a track).
     PatchModule(ModuleId, TrackId),
     /// A grouped module's knob (`port` false) or port in the patch view.
@@ -745,13 +778,9 @@ fn live_tracks(doc: &Document, selected: Option<TrackId>) -> Vec<TrackId> {
     out
 }
 
-/// How far ahead of `here` the playhead reaches `next`, going round the
-/// loop if `next` is behind it.
-fn ahead(here: Ticks, next: Ticks, looping: Option<(Ticks, Ticks)>) -> Ticks {
-    match looping {
-        Some((a, b)) if next < here => (b - here) + (next - a),
-        _ => Ticks((next - here).0.max(0)),
-    }
+/// The time now, to seed random choices with.
+fn now_nanos() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)
 }
 
 /// Clip time snapped to the sixteenth it falls in.
@@ -897,6 +926,10 @@ struct App {
     grid_back: Option<(f64, Vec2)>,
     /// What the session is playing and queued.
     session: SessionView,
+    /// A gate or repeat clip in the launcher held down.
+    held: Option<launcher::Held>,
+    /// The inspector's follow action chance being dragged: its clip and bar.
+    chance_drag: Option<(ClipId, Rect)>,
     /// The clip bank's scroll and selection.
     bank: BankView,
     bank_layout: Option<BankLayout>,
@@ -1330,6 +1363,7 @@ impl App {
 
     fn redraw(&mut self) {
         self.poll_recording();
+        self.run_session();
         self.poll_slot();
         if self.input.is_none() && !self.input_failed && monitored(self.history.doc()) {
             self.ensure_input();
@@ -1355,7 +1389,6 @@ impl App {
         }
         let scale = g.window.scale_factor() * self.ui_scale;
         let (w, h) = (size.width as f64 / scale, size.height as f64 / scale);
-        self.session.advance(self.history.doc(), self.playback.playhead());
         let plugin_views = self.playback.hosts.views();
         let frame = Frame {
             context: self.context.as_ref().map(|(m, _)| m),
@@ -1506,6 +1539,7 @@ impl App {
     /// if one is set. Tracks with an instrument record the notes played on
     /// controllers; the others record audio.
     fn start_recording(&mut self) {
+        self.run_session();
         let doc = self.history.doc();
         let mut tracks: Vec<TrackId> = doc
             .tracks_in_order()
@@ -1718,7 +1752,7 @@ impl App {
     /// or (on the slot recording) ends the recording at the next launch
     /// line, where the new clip starts playing.
     fn record_slot(&mut self, track: TrackId, scene: sat_doc::SceneId) {
-        let here = self.playback.playhead();
+        let here = self.run_session();
         let doc = self.history.doc();
         if let Some(rec) = &mut self.rec {
             if let Some(slot) = &mut rec.slot
@@ -1728,7 +1762,7 @@ impl App {
                 if slot.end.is_none() {
                     let next = sat_ui::session::launch_tick(doc, here, self.playback.playing);
                     rec.lin_head = rec.head_unwrap.at(here);
-                    let end = rec.lin_head + ahead(here, next, rec.loop_ticks);
+                    let end = rec.lin_head + (next - here).max(Ticks::ZERO);
                     let bar = doc.meter_map().map_or(Ticks::quarters(4), |m| m.sig_at(here).bar_len());
                     // asked to end before it began: one bar
                     slot.end = Some(if end <= slot.start { slot.start + bar } else { end });
@@ -1743,9 +1777,9 @@ impl App {
         let lr = doc.loop_range;
         let loop_ticks = (lr.enabled && lr.end > lr.start).then_some((lr.start, lr.end));
         // the track's clip stops where recording starts
-        self.launch(vec![(track, None)], Vec::new());
+        self.launch(vec![(ColKey::Track(track), None, None)], None);
         let mut rec = Recording::new(here, loop_ticks, Vec::new(), 0.0, None, 0, Vec::new(), Vec::new());
-        let start = rec.lin_head + ahead(here, start_raw, loop_ticks);
+        let start = rec.lin_head + (start_raw - here).max(Ticks::ZERO);
         rec.slot = Some(SlotRec { track, scene, start, end: None, made: None });
         self.rec = Some(rec);
         self.session.recording = Some((track, scene, start_raw));
@@ -1784,21 +1818,15 @@ impl App {
             self.history.begin_gesture("record clip");
             self.edit("record clip", ops);
             // it plays from the end, on the line
-            let here = self.playback.playhead();
+            let here = self.run_session();
             let lin_here = self.rec.as_mut().map_or(here, |r| {
                 r.lin_head = r.head_unwrap.at(here);
                 r.lin_head
             });
-            let mut at = here + (end - lin_here);
-            if let Some((a, b)) = self.rec.as_ref().and_then(|r| r.loop_ticks)
-                && at >= b
-            {
-                at = a + (at - b);
-            }
-            let sample = self.playback.compiled.sample(at);
-            if let Some(cmd) = self.playback.compiled.launch(track, Some(clip), sample) {
-                self.playback.send(cmd);
-                self.session.queued.insert(track, (Some(clip), at));
+            let k = ColKey::Track(track);
+            let due = Due::new(Some(clip), here + (end - lin_here)).in_scene(Some(scene));
+            if self.send_launch(&k, due) {
+                self.session.queue(k, due);
             }
             if let Some(slot) = self.rec.as_mut().and_then(|r| r.slot.as_mut()) {
                 slot.made = Some(clip);
@@ -1999,7 +2027,7 @@ impl App {
         if let Some(d) = self.grid_drag.take() {
             self.end_grid_drag(d);
         }
-        if self.audio_drag.take().is_some() {
+        if self.audio_drag.take().is_some() || self.chance_drag.take().is_some() {
             self.history.end_gesture();
         }
         if let Some(d) = self.clip_drag.take() {
@@ -2042,173 +2070,6 @@ impl App {
             }
             None => {}
         }
-    }
-
-    /// Acts on a press in the clip launcher beside the arrangement.
-    fn session_hit(&mut self, hit: SessionHit, double: bool, pt: Point) {
-        let doc = self.history.doc();
-        if let (true, SessionHit::LaneStop(id, scene)) = (double, hit) {
-            // double-click an empty automation slot: a new clip to draw in
-            if let Some(l) = doc.lanes.get(&id) {
-                let target = l.target.clone();
-                return self.new_auto_clip(target, scene, Vec::new(), Ticks::quarters(16));
-            }
-        }
-        let columns: Vec<TrackId> =
-            doc.tracks_in_order().into_iter().filter(|t| doc.tracks[t].kind == TrackKind::Track).collect();
-        let slot = |scene: sat_doc::SceneId, t: TrackId| doc.slots.get(&(scene, t)).copied();
-        // the automation lanes a scene (or a group's cell) launches: every
-        // lane of those tracks with a clip in the scene, or playing one
-        let session = &self.session;
-        let lanes_of = |scene: sat_doc::SceneId, tracks: &[TrackId]| -> Vec<(ParamTarget, Option<ClipId>)> {
-            let mut targets: Vec<ParamTarget> =
-                doc.clips.values().filter(|c| tracks.contains(&c.track)).filter_map(|c| c.auto.clone()).collect();
-            targets.sort();
-            targets.dedup();
-            targets
-                .into_iter()
-                .map(|x| {
-                    let c = doc.auto_slots.get(&(scene, x.clone())).copied();
-                    (x, c)
-                })
-                .filter(|(x, c)| {
-                    c.is_some()
-                        || session.lanes.contains_key(x)
-                        || session.lane_queued.get(x).is_some_and(|(q, _)| q.is_some())
-                })
-                .collect()
-        };
-        let lane_target = |id: sat_doc::LaneId| doc.lanes.get(&id).map(|l| l.target.clone());
-        let mut lanes: Vec<(ParamTarget, Option<ClipId>)> = Vec::new();
-        let launches: Vec<(TrackId, Option<ClipId>)> = match hit {
-            SessionHit::LaneLaunch(id, c) => {
-                lanes.extend(lane_target(id).map(|x| (x, Some(c))));
-                Vec::new()
-            }
-            SessionHit::LaneStop(id, _) => {
-                lanes.extend(lane_target(id).map(|x| (x, None)));
-                Vec::new()
-            }
-            SessionHit::Launch(t, c) => vec![(t, Some(c))],
-            SessionHit::Group(g, scene) => {
-                let tracks = sat_ui::session::tracks_of(doc, g);
-                lanes = lanes_of(scene, &tracks);
-                tracks.into_iter().map(|t| (t, slot(scene, t))).collect()
-            }
-            SessionHit::Scene(scene) => {
-                lanes = lanes_of(scene, &columns);
-                columns.iter().map(|t| (*t, slot(scene, *t))).collect()
-            }
-            SessionHit::Stop(t) => sat_ui::session::tracks_of(doc, t).into_iter().map(|t| (t, None)).collect(),
-            SessionHit::Record(t, scene) => return self.record_slot(t, scene),
-            SessionHit::StopAll => {
-                lanes = session.lanes.keys().chain(session.lane_queued.keys()).map(|x| (x.clone(), None)).collect();
-                lanes.sort();
-                lanes.dedup();
-                session.playing.keys().chain(session.queued.keys()).map(|t| (*t, None)).collect()
-            }
-            SessionHit::Select(c) => {
-                self.select_clip(c);
-                // dragged on, the clip goes where it is dropped (the
-                // arrangement, or another slot of its own)
-                self.bank_drag = Some((c, pt));
-                return;
-            }
-            SessionHit::BackToArrangement => return self.back_to_arrangement(),
-            SessionHit::AddScene => return self.add_scene(),
-            SessionHit::Quant => {
-                let quant = doc.launch_quant.next(self.mods.shift_key());
-                return self.edit("launch quantization", vec![Op::SetLaunchQuant { quant }]);
-            }
-            SessionHit::Nothing => return,
-        };
-        if let SessionHit::Launch(_, c) | SessionHit::LaneLaunch(_, c) = hit {
-            self.select_clip(c);
-        }
-        self.launch(launches, lanes);
-    }
-
-    /// Launches clips (or stops, with `None`) on tracks, and automation
-    /// clips (or stops) in automation lanes, at the next launch line,
-    /// starting the transport if it is stopped (then they start now).
-    fn launch(&mut self, launches: Vec<(TrackId, Option<ClipId>)>, lanes: Vec<(ParamTarget, Option<ClipId>)>) {
-        if launches.is_empty() && lanes.is_empty() {
-            return;
-        }
-        let was_playing = self.playback.playing;
-        let at = sat_ui::session::launch_tick(self.history.doc(), self.playback.playhead(), was_playing);
-        let sample = self.playback.compiled.sample(at);
-        for (t, clip) in launches {
-            if let Some(cmd) = self.playback.compiled.launch(t, clip, sample) {
-                self.playback.send(cmd);
-                self.session.queued.insert(t, (clip, at));
-                // a clip carrying envelopes takes over the track's automation
-                // when it lands; one without hands it back to the arrangement
-                let takeover =
-                    clip.is_some_and(|c| self.history.doc().clips.get(&c).is_some_and(|c| !c.envelopes.is_empty()));
-                if let Some(cmd) = self.playback.compiled.launch_envelopes(t, clip, sample, takeover) {
-                    self.playback.send(cmd);
-                }
-                if takeover {
-                    self.session.auto.insert(t);
-                } else {
-                    self.session.auto.remove(&t);
-                }
-                // the track's arrangement audio goes quiet when the launch lands
-                for cmd in self.playback.compiled.source(t, SourcePart::Clips, true, sample) {
-                    if !matches!(cmd, Command::Source { node, .. } if Some(node) == self.playback.compiled.player(t)) {
-                        self.playback.send(cmd);
-                    }
-                }
-            }
-        }
-        for (target, clip) in lanes {
-            let Some(track) = self.history.doc().target_track(&target) else { continue };
-            if let Some(cmd) = self.playback.compiled.launch_lane(&target, track, clip, sample) {
-                self.playback.send(cmd);
-                self.session.lane_queued.insert(target, (clip, at));
-            }
-        }
-        let starts = self.session.queued.values().chain(self.session.lane_queued.values()).any(|(c, _)| c.is_some());
-        if !was_playing && starts {
-            self.playback.toggle();
-        }
-    }
-
-    /// Flips one half of a track's source switch: its clips or its
-    /// automation between the launcher and the arrangement. Clips handed
-    /// to the launcher with nothing launched are silent; back to the
-    /// arrangement, the track plays its arrangement clips again.
-    fn toggle_source(&mut self, t: TrackId, part: Part) {
-        let (set, sp) = match part {
-            Part::Clips => (&mut self.session.following, SourcePart::Clips),
-            Part::Automation => (&mut self.session.auto, SourcePart::Automation),
-        };
-        let launcher = !set.contains(&t);
-        if launcher {
-            set.insert(t);
-        } else {
-            set.remove(&t);
-        }
-        let at = self.playback.compiled.sample(self.playback.playhead());
-        if part == Part::Clips && !launcher {
-            self.session.playing.remove(&t);
-            self.session.queued.remove(&t);
-            self.session.started.remove(&t);
-            // the launched clip's envelopes stop with it
-            self.session.auto.remove(&t);
-            if let Some(cmd) = self.playback.compiled.launch_envelopes(t, None, at, false) {
-                self.playback.send(cmd);
-            }
-        }
-        for cmd in self.playback.compiled.source(t, sp, launcher, at) {
-            self.playback.send(cmd);
-        }
-    }
-
-    fn back_to_arrangement(&mut self) {
-        self.playback.send(Command::BackToArrangement);
-        self.session.clear();
     }
 
     /// Selects `clip`, wherever it was clicked (arrangement, launcher, clip
@@ -3203,9 +3064,12 @@ impl App {
                 let notes = self.arrange.selection.iter().all(|p| {
                     doc.placements.get(p).and_then(|p| doc.clips.get(&p.clip)).is_some_and(|c| c.audio.is_none())
                 });
+                let shared = !sat_ui::links::unique_placements(&doc, &self.arrange.selection).is_empty();
                 let rows = vec![
                     ctx::item("split at playhead", "ctrl e", Act::Split),
                     ctx::item("duplicate", "ctrl d", Act::Duplicate),
+                    ctx::item("duplicate linked", "ctrl shift d", Act::DuplicateLinked),
+                    if shared { ctx::item("make unique", "", Act::MakeUnique) } else { ctx::off("make unique", "") },
                     if notes { ctx::item("consolidate", "", Act::Consolidate) } else { ctx::off("consolidate", "") },
                     ctx::item("loop selection", "ctrl l", Act::LoopSelection),
                     ctx::Row::Line,
@@ -3367,7 +3231,16 @@ impl App {
             Hit::SectionLane(at) | Hit::Ruler(at) | Hit::LoopStrip(_, at) => {
                 (vec![ctx::item("add a section here", "", Act::AddSection)], Target::Lane(None, at))
             }
-            Hit::Session(sat_ui::session::SessionHit::LaneStop(lane, scene)) => {
+            Hit::Session(
+                SessionHit::Launch(_, scene, clip)
+                | SessionHit::LaneLaunch(_, scene, clip)
+                | SessionHit::Select(scene, clip),
+            ) => {
+                self.select_clip(clip);
+                let Some(k) = doc.clips.get(&clip).map(ColKey::of) else { return };
+                (launcher::slot_menu(&doc, clip), Target::Slot(k, scene))
+            }
+            Hit::Session(SessionHit::LaneStop(lane, scene)) => {
                 // an empty automation slot: a new clip, or the lane's loop as one
                 let (start, end) = loop_or_song(&doc);
                 let has = doc.lanes.get(&lane).is_some_and(|l| !l.points.is_empty());
@@ -3381,7 +3254,7 @@ impl App {
                 ];
                 (rows, Target::LaneRange { lane, start, end, scene: Some(scene) })
             }
-            Hit::Session(sat_ui::session::SessionHit::Stop(t) | sat_ui::session::SessionHit::Record(t, _))
+            Hit::Session(SessionHit::Stop(t) | SessionHit::Record(t, _))
                 if doc.tracks.get(&t).is_some_and(|x| x.kind == TrackKind::Track) =>
             {
                 // an empty slot: an automation clip of the loop's automation
@@ -3429,6 +3302,11 @@ impl App {
     /// Does what a right-click menu row says, on what the menu was opened on.
     fn run_act(&mut self, act: Act, target: Target) {
         let capture = self.capture_target.take();
+        match (act, &target) {
+            (act, Target::Slot(k, scene)) => return self.slot_act(act, k.clone(), *scene),
+            (Act::Pick(n), Target::ClipLaunch(clip, list)) => return self.pick_launch(*clip, *list, n as usize),
+            _ => {}
+        }
         if act == Act::NewAutoClip
             && let Target::LaneRange { lane, scene: Some(scene), .. } = target
         {
@@ -3480,6 +3358,15 @@ impl App {
         match act {
             Act::Split => self.press_key(ctrl, ch("e")),
             Act::Duplicate | Act::DuplicateSection => self.press_key(ctrl, ch("d")),
+            Act::DuplicateLinked => self.press_key(ctrl | ModifiersState::SHIFT, ch("d")),
+            Act::MakeUnique => {
+                let ops = sat_ui::links::unique_placements(&doc, &self.arrange.selection);
+                self.edit("make unique", ops);
+                let first = self.arrange.selection.first().and_then(|p| self.history.doc().placements.get(p));
+                if let Some(c) = first.map(|p| p.clip) {
+                    self.select_clip(c);
+                }
+            }
             Act::Copy => self.press_key(ctrl, ch("c")),
             Act::Cut => self.press_key(ctrl, ch("x")),
             Act::Paste => self.press_key(ctrl, ch("v")),
@@ -4661,7 +4548,7 @@ impl App {
                         let i = l.scene_heads.iter().position(|(_, h)| (h.x0..h.x1).contains(&pt.x))?;
                         let any = l.row_at(pt.y)?;
                         let cell = l.slot_rect(any, i)?;
-                        return Some((cell, row.is_some(), Drop::AutoSlot(l.scene_heads[i].0)));
+                        return Some((cell, row.is_some(), Drop::Slot(l.scene_heads[i].0)));
                     }
                     if !l.timeline.contains(pt) {
                         return None;
@@ -4678,7 +4565,7 @@ impl App {
                     let row = l.row_at(pt.y).filter(|r| r.kind == RowKind::Track)?;
                     let i = l.scene_heads.iter().position(|(_, h)| (h.x0..h.x1).contains(&pt.x))?;
                     let cell = l.slot_rect(row, i)?;
-                    return Some((cell, row.track == c.track, Drop::Slot(l.scene_heads[i].0, row.track)));
+                    return Some((cell, row.track == c.track, Drop::Slot(l.scene_heads[i].0)));
                 }
                 if !l.timeline.contains(pt) {
                     return None;
@@ -4697,13 +4584,13 @@ impl App {
     fn drop_clip(&mut self, clip: ClipId) {
         match self.drop_target(clip) {
             Some((_, true, Drop::Arrange(start))) => self.place_clip(clip, start),
-            Some((_, true, Drop::Slot(scene, track))) => {
-                self.edit("slot clip", vec![Op::SetSlot { scene, track, clip: Some(clip) }]);
-                self.select_clip(clip);
-            }
-            Some((_, true, Drop::AutoSlot(scene))) => {
-                let Some(target) = self.history.doc().clips.get(&clip).and_then(|c| c.auto.clone()) else { return };
-                self.edit("slot clip", vec![Op::SetAutoSlot { scene, target, clip: Some(clip) }]);
+            Some((_, true, Drop::Slot(scene))) => {
+                let doc = self.history.doc();
+                let Some(k) = doc.clips.get(&clip).map(ColKey::of) else { return };
+                // the same clip, linked; with alt a copy of its own
+                let copy = if self.mods.alt_key() { sat_ui::links::copy_to_slot(doc, &k, scene, clip) } else { None };
+                let (clip, ops) = copy.unwrap_or_else(|| (clip, vec![k.set_slot(scene, Some(clip))]));
+                self.edit("slot clip", ops);
                 self.select_clip(clip);
             }
             _ => {}
@@ -4743,7 +4630,7 @@ impl App {
 
     /// Arrangement keys while the main view has focus. With a time
     /// selection they act on the range (over its tracks), else on the
-    /// selected clips: Delete, Ctrl+D duplicate, Ctrl+E split (at the
+    /// selected clips: Delete, Ctrl+D duplicate (with shift, linked), Ctrl+E split (at the
     /// range's edges, or at the insert point or playhead), Ctrl+C / X / V,
     /// Ctrl+A select all, Ctrl+L loop, Left / Right nudge by the snap,
     /// Up / Down move to the next track, Esc deselect.
@@ -4843,7 +4730,14 @@ impl App {
                     let mut made = std::collections::BTreeSet::new();
                     for p in &sel {
                         let to = Span { start: p.start + (last - first), ..Span::of(p) };
-                        if let Some((_, pid, ops)) = arrange_edit::copy_ops(batch.doc(), p, to)
+                        // with shift, linked: the same clip again
+                        let copy = if self.mods.shift_key() {
+                            let (pid, op) = sat_ui::links::linked_placement(p, to);
+                            Some((pid, vec![op]))
+                        } else {
+                            arrange_edit::copy_ops(batch.doc(), p, to).map(|(_, pid, ops)| (pid, ops))
+                        };
+                        if let Some((pid, ops)) = copy
                             && batch.push(ops)
                         {
                             made.insert(pid);
@@ -5173,6 +5067,7 @@ impl App {
         let Some(l) = self.macro_layout.clone() else { return };
         match l.hit(pt) {
             MacroHit::Mod(h) => self.press_mod_section(h, pt, double),
+            MacroHit::Launch(h) => self.press_launch_section(h, pt, double),
             MacroHit::Learn => self.learn = !self.learn,
             MacroHit::Knob(grid, index) => {
                 let assigned = self.history.doc().zones.get(&grid).is_some_and(|g| g.slots.contains_key(&index));
@@ -6823,6 +6718,8 @@ impl App {
                 self.input = None;
                 self.input_failed = false;
                 self.playback.open_output(self.history.doc(), b);
+                // the fresh engine plays the arrangement
+                self.session.clear();
             }
             SettingsHit::Threads(t) => {
                 if t == self.playback.threads || self.rec.is_some() {
@@ -6832,6 +6729,7 @@ impl App {
                 self.input = None;
                 self.input_failed = false;
                 self.playback.open_output(self.history.doc(), self.buffer);
+                self.session.clear();
             }
             SettingsHit::MidiInput(i, on) => self.playback.midi.set_on(i, on),
             SettingsHit::Unmap(i) => {
@@ -7565,6 +7463,7 @@ impl ApplicationHandler for App {
                     || self.roll_drag.is_some()
                     || self.grid_drag.is_some()
                     || self.audio_drag.is_some()
+                    || self.chance_drag.is_some()
                     || self.clip_drag.is_some()
                     || self.sel_drag.is_some()
                     || self.loop_drag.is_some()
@@ -7585,6 +7484,7 @@ impl ApplicationHandler for App {
                 self.auto_drag_to();
                 dirty |= self.update_cursor();
                 self.audio_drag_to();
+                self.chance_drag_to();
                 self.roll_drag_to();
                 self.grid_drag_to();
             }
@@ -7609,6 +7509,7 @@ impl ApplicationHandler for App {
                     if self.live_chord.as_ref().is_some_and(|(_, _, key)| !key) {
                         self.stop_chord();
                     }
+                    self.release_held();
                     self.dock_drag = None;
                     if let Some((clip, from)) = self.bank_drag.take()
                         && (self.cursor - from).hypot() > 4.0
@@ -7619,6 +7520,8 @@ impl ApplicationHandler for App {
                     self.update_title();
                 }
             },
+            // a release over another window never comes
+            WindowEvent::Focused(false) => self.release_held(),
             WindowEvent::CursorLeft { .. } => dirty = false,
             WindowEvent::MouseWheel { delta, .. } => {
                 let (dx, dy) = match delta {
@@ -7670,6 +7573,7 @@ impl ApplicationHandler for App {
             g.window.request_redraw();
         }
         self.sync_live();
+        self.run_session();
         let v = self.history.version();
         if self.drag.is_none() && self.project.autosave(self.history.doc(), self.playback.pool.sounds(), v, false) {
             self.update_title();
@@ -7857,7 +7761,8 @@ fn main() {
         ui_scale: prefs.ui_scale,
         outline_scroll: 0.0,
         outline_layout: None,
-        macro_folds: 0,
+        // a clip's launch settings stay out of the way until asked for
+        macro_folds: sat_ui::macros::Fold::LAUNCH,
         mixer_scroll: 0.0,
         levels: Levels::new(),
         playback,
@@ -7873,12 +7778,7 @@ fn main() {
         mixer: None,
         drag: None,
         roll: RollView {
-            random: sat_ui::randomize::Randomize {
-                seed: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(1, |d| d.as_nanos() as u64),
-                ..Default::default()
-            },
+            random: sat_ui::randomize::Randomize { seed: now_nanos(), ..Default::default() },
             ..Default::default()
         },
         roll_geom: None,
@@ -7895,7 +7795,9 @@ fn main() {
         palette_layout: None,
         grid: PatchView::default(),
         grid_layout: None,
-        session: SessionView::default(),
+        session: SessionView { dice: now_nanos(), ..SessionView::default() },
+        held: None,
+        chance_drag: None,
         bank: BankView::default(),
         bank_layout: None,
         browser: BrowserView {

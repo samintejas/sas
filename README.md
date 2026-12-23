@@ -53,7 +53,16 @@ imported sound is copied there when the project is saved. Phase 5 (session +
 recording) has started with the session view: a clip launcher where scenes
 are rows and tracks and groups are columns. Clips, scenes and groups launch
 on the next bar (inside the loop when it is on), and a track that has
-launched a clip follows the session until "back to arrangement". Audio
+launched a clip follows the session until "back to arrangement". Each clip
+has its own launch settings, in the inspector's launch section: its mode
+(trigger, gate, toggle, repeat), how long a launch waits (the project's
+setting or its own), legato (it comes in where the clip it replaces had got
+to) and a follow action: after so many loops or bars, one of two actions
+picked by chance (play on, stop, again, previous, next, first, last, any,
+other, or a scene's clip). Next and the like stay among the neighbouring
+slots of the track, with no empty slot between. A clip can sit in several
+slots and places as linked copies, marked with a link: an edit to one shows
+in all, until it is made unique. Audio
 clips hold takes of the same passage and a comp that picks which take plays
 where: each comp boundary is an equal-power crossfade (20 ms by default) and
 the clip has its own fades. In the arrange view an audio clip shows its
@@ -302,6 +311,9 @@ the budget the demo set takes, per callback size:
 | arrange: Alt+= / Alt+- / Alt+0 | every row taller, shorter, back to the default heights |
 | arrange: drag the ruler's bar numbers up or down (sideways scrolls), = / - | zoom time around the grabbed bar; zoom in or out around the playhead |
 | arrange: Z, Shift+Z, X | zoom to the time selection or selected clips, fit the whole song, back to the view before |
+| launcher: right-click a clip | its launch settings, duplicate (into the next empty slot), duplicate linked, make unique, rename, colour, loop, remove from the slot, delete |
+| launcher: drag a clip to another slot of its track (Alt: a copy of its own) | a linked copy there |
+| arrange: Ctrl+Shift+D | duplicate the selected clips as linked copies |
 | right-click a time selection, a track header or an empty launcher slot: automation to a launcher clip | the track's arrangement automation over the range (or the loop) becomes a looping clip in the launcher, edited in the piano roll's lane |
 
 Edits are autosaved every two minutes, and on quit or before opening another

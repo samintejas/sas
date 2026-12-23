@@ -9,7 +9,7 @@ use vello::kurbo::{Point, Rect};
 
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Painter, TextStyle};
-use crate::session::{SessionHit, SessionView};
+use crate::session::{Col, SessionHit, SessionView};
 
 /// Width of the track header column.
 pub const HEADER_W: f64 = 196.0;
@@ -895,8 +895,8 @@ impl ArrangeLayout {
             return Hit::Session(match row.kind {
                 RowKind::Group => SessionHit::Group(row.track, *scene),
                 RowKind::Track => match doc.slots.get(&(*scene, row.track)) {
-                    Some(c) if pt.x < cell.x0 + crate::session::PLAY_W => SessionHit::Launch(row.track, *c),
-                    Some(c) => SessionHit::Select(*c),
+                    Some(c) if pt.x < cell.x0 + crate::session::PLAY_W => SessionHit::Launch(row.track, *scene, *c),
+                    Some(c) => SessionHit::Select(*scene, *c),
                     None if session_records(doc, row.track) => SessionHit::Record(row.track, *scene),
                     None => SessionHit::Stop(row.track),
                 },
@@ -904,9 +904,9 @@ impl ArrangeLayout {
                     let Some(lane) = doc.lanes.get(&id) else { return Hit::Nothing };
                     match doc.auto_slots.get(&(*scene, lane.target.clone())) {
                         Some(c) if pt.x < cell.x0 + crate::session::PLAY_W.min(cell.height().max(16.0)) => {
-                            SessionHit::LaneLaunch(id, *c)
+                            SessionHit::LaneLaunch(id, *scene, *c)
                         }
-                        Some(c) => SessionHit::Select(*c),
+                        Some(c) => SessionHit::Select(*scene, *c),
                         None => SessionHit::LaneStop(id, *scene),
                     }
                 }
@@ -1472,7 +1472,7 @@ fn draw_launcher(
             let name = doc.scenes.iter().find(|s| s.id == *id).map_or("", |s| s.name.as_str());
             let clips: Vec<(TrackId, ClipId)> =
                 doc.slots.iter().filter(|((s, _), _)| s == id).map(|((_, t), c)| (*t, *c)).collect();
-            let on = !clips.is_empty() && clips.iter().all(|(t, c)| session.playing.get(t) == Some(c));
+            let on = !clips.is_empty() && clips.iter().all(|(t, c)| session.plays(Col::Track(*t), Some(*id), *c));
             p.rrect(*h, 3.0, if on { c.bg_control } else { c.bg_fill });
             let tri = Rect::new(h.x0 + 6.0, h.center().y - 4.5, h.x0 + 15.0, h.center().y + 4.5);
             icons::draw(p, Icon::Play, tri, if on { c.accent_primary } else { c.text_secondary });
@@ -1520,9 +1520,23 @@ fn draw_launcher(
                         let Some(cell) = l.slot_rect(row, i) else { continue };
                         let clip = doc.slots.get(&(*scene, row.track)).and_then(|id| doc.clips.get(id));
                         let recording = session.recording.is_some_and(|(t, s, _)| t == row.track && s == *scene);
-                        let col = crate::session::Col::Track(row.track);
+                        let col = Col::Track(row.track);
+                        let scene = *scene;
+                        let linked = clip.is_some_and(|c| crate::session::slots_of(doc, c.id) > 1);
+                        let typing = clip.and_then(|c| st.typing(Rename::Clip(c.id)));
                         let live = clip.is_some_and(|c| sat_modules::live::clip_is_live(doc, c.id));
-                        let slot = crate::session::Slot { col, clip, follows, blink, armed, recording, live };
+                        let slot = crate::session::Slot {
+                            col,
+                            scene,
+                            clip,
+                            follows,
+                            blink,
+                            armed,
+                            recording,
+                            live,
+                            linked,
+                            typing: typing.as_deref(),
+                        };
                         crate::session::draw_slot(p, th, session, st.selected_clip, tr, &slot, cell);
                         // a clip carrying automation shows its envelope: under
                         // its name when the row is tall, faintly behind it when not
@@ -1532,7 +1546,7 @@ fn draw_launcher(
                             let y0 = if tall { cell.center().y + 8.0 } else { cell.y0 + 2.0 };
                             let env = Rect::new(x0, y0, cell.x1 - 4.0, cell.y1 - 3.0);
                             let len = clip.length.0.max(1) as f64;
-                            let ink = if session.playing.get(&row.track) == Some(&clip.id) {
+                            let ink = if session.plays(col, Some(scene), clip.id) {
                                 Rgba::hex(0x0b0b0b)
                             } else {
                                 c.text_max.alpha(if tall { 1.0 } else { 0.45 })
@@ -1549,15 +1563,20 @@ fn draw_launcher(
                     for (i, (scene, _)) in l.scene_heads.iter().enumerate() {
                         let Some(cell) = l.slot_rect(row, i) else { continue };
                         let clip = doc.auto_slots.get(&(*scene, lane.target.clone())).and_then(|id| doc.clips.get(id));
-                        let col = crate::session::Col::Lane(&lane.target);
+                        let col = Col::Lane(&lane.target);
+                        let linked = clip.is_some_and(|c| crate::session::slots_of(doc, c.id) > 1);
+                        let typing = clip.and_then(|c| st.typing(Rename::Clip(c.id)));
                         let slot = crate::session::Slot {
                             col,
+                            scene: *scene,
                             clip,
                             follows: false,
                             blink,
                             armed: false,
                             recording: false,
                             live: false,
+                            linked,
+                            typing: typing.as_deref(),
                         };
                         crate::session::draw_slot(p, th, session, st.selected_clip, tr, &slot, cell);
                         // the clip's curve, behind its name
@@ -1565,7 +1584,7 @@ fn draw_launcher(
                             let x0 = cell.x0 + crate::session::PLAY_W.min(cell.height().max(16.0)) + 3.0;
                             let env = Rect::new(x0, cell.y0 + 3.0, cell.x1 - 3.0, cell.y1 - 3.0);
                             let len = clip.length.0.max(1) as f64;
-                            let ink = if session.lanes.get(&lane.target) == Some(&clip.id) {
+                            let ink = if session.plays(col, Some(*scene), clip.id) {
                                 Rgba::hex(0x0b0b0b)
                             } else {
                                 c.text_max.alpha(0.55)
@@ -1587,7 +1606,7 @@ fn draw_launcher(
                         for (k, t) in kids.iter().enumerate() {
                             let x = cell.x0 + 22.0 + k as f64 * w;
                             if let Some(clip) = doc.slots.get(&(*scene, *t)).and_then(|id| doc.clips.get(id)) {
-                                let on = session.playing.get(t) == Some(&clip.id);
+                                let on = session.plays(Col::Track(*t), Some(*scene), clip.id);
                                 let col = th.track(clip.color.0).alpha(if on { 1.0 } else { 0.55 });
                                 p.rect(Rect::new(x, cell.center().y - 2.5, x + w - 2.0, cell.center().y + 2.5), col);
                             }

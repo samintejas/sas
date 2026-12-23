@@ -143,9 +143,9 @@ fn the_launcher_sits_between_headers_and_timeline_and_hits_slots() {
     let doc = Some(&d.doc);
     assert_eq!(
         l.hit_with(doc, Point::new(cell.x0 + 5.0, cell.center().y)),
-        Hit::Session(SessionHit::Launch(drums, clip))
+        Hit::Session(SessionHit::Launch(drums, s1, clip))
     );
-    assert_eq!(l.hit_with(doc, Point::new(cell.x1 - 5.0, cell.center().y)), Hit::Session(SessionHit::Select(clip)));
+    assert_eq!(l.hit_with(doc, Point::new(cell.x1 - 5.0, cell.center().y)), Hit::Session(SessionHit::Select(s1, clip)));
     // clips on the timeline still hit where drawn
     let cb = l.clips.iter().find(|c| c.clip == d.selected).unwrap();
     assert!(cb.rect.x0 >= l.timeline.x0);
