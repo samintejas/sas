@@ -28,6 +28,12 @@ pub struct Preset {
     /// Modulation between the modules.
     #[serde(default)]
     pub routes: Vec<Route>,
+    /// Knobs its card shows when placed: (module, parameter).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub knobs: Vec<(usize, String)>,
+    /// Ports its card shows when placed: (module, port).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<(usize, String)>,
 }
 
 /// One module of a preset.
@@ -119,7 +125,16 @@ pub fn capture(doc: &Document, ids: &[ModuleId], name: &str) -> Preset {
         })
         .collect();
     routes.sort_by(|a, b| (&a.to, &a.from).cmp(&(&b.to, &b.from)));
-    Preset { name: name.to_string(), modules, cables, routes }
+    // a group saved whole keeps the knobs and ports its card shows
+    let group = ids
+        .first()
+        .and_then(|m| doc.group_of(*m))
+        .filter(|g| g.members.len() == ids.len() && ids.iter().all(|m| g.members.contains(m)));
+    let pick = |v: &im::Vector<(ModuleId, String)>| -> Vec<(usize, String)> {
+        v.iter().filter_map(|(m, k)| Some((*index.get(m)?, k.clone()))).collect()
+    };
+    let (knobs, ports) = group.map_or((Vec::new(), Vec::new()), |g| (pick(&g.knobs), pick(&g.ports)));
+    Preset { name: name.to_string(), modules, cables, routes, knobs, ports }
 }
 
 /// Every module of `track`'s zones.
@@ -200,12 +215,16 @@ pub fn place(
         route.polarity = r.polarity;
         ops.push(Op::SetModRoute { id, route: Some(route) });
     }
-    let made: Vec<ModuleId> = ids.into_iter().flatten().map(|(m, _)| m).collect();
+    let made: Vec<ModuleId> = ids.iter().flatten().map(|(m, _)| *m).collect();
     // several modules land as one card, opened with a double-click
     if made.len() > 1 {
         let id = sat_doc::GroupId::new();
-        let group =
-            sat_doc::Group { id, name: preset.name.clone(), members: made.iter().copied().collect(), open: false };
+        let mut group = sat_doc::Group::new(id, preset.name.clone(), made.iter().copied());
+        let mine = |v: &[(usize, String)]| -> im::Vector<(ModuleId, String)> {
+            v.iter().filter_map(|(i, k)| Some((ids.get(*i).copied().flatten()?.0, k.clone()))).collect()
+        };
+        group.knobs = mine(&preset.knobs);
+        group.ports = mine(&preset.ports);
         ops.push(Op::SetGroup { id, group: Some(group) });
     }
     (made, ops)
@@ -272,6 +291,20 @@ mod tests {
         // and lands as one card, closed, named after the preset
         let g = d.group_of(made[0]).expect("grouped");
         assert_eq!((g.name.as_str(), g.members.len(), g.open), ("wobble bass", n_mods, false));
+        // a group saved whole keeps the knobs and ports its card shows
+        let mut g = g.clone();
+        let filt = *made.iter().find(|m| d.modules[*m].kind == ins::FILTER).unwrap();
+        g.knobs.push_back((filt, "cutoff".into()));
+        g.ports.push_back((filt, "cutoff".into()));
+        h.apply("knobs", [Op::SetGroup { id: g.id, group: Some(g.clone()) }]).unwrap();
+        let again = capture(h.doc(), &made, "sub");
+        assert_eq!((again.knobs.len(), again.ports.len()), (1, 1));
+        let doc2 = h.doc().clone();
+        let (made2, ops) = place(&doc2, a, &again, |_| (900.0, 100.0));
+        h.apply("again", ops).unwrap();
+        let g2 = h.doc().group_of(made2[0]).unwrap();
+        assert_eq!(h.doc().modules[&g2.knobs[0].0].kind, ins::FILTER);
+        assert_eq!(g2.ports[0].1, "cutoff");
         // a part of it: only what's between the picked modules
         let part = capture(&doc, &[ids[2], lfo], "two");
         assert_eq!(part.modules.len(), 2);

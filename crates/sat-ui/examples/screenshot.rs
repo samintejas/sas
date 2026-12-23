@@ -21,7 +21,7 @@
 //! `SAT_CVNOTES=1` adds an lfo and a random into a CV to Notes that plays the selected clip's drum rack (or other
 //! note-taking instrument).
 //! `SAT_FEEDBACK=1` cables the selected clip's patch vca back into its mixer (a feedback cable).
-//! `SAT_GROUP=closed|open` groups the selected clip's patch filter, vca and adsr (shown as one card, or opened).
+//! `SAT_GROUP=closed|open|knobs` groups the selected clip's patch filter, vca and adsr (shown as one card, opened, or with four knobs and a port on its card).
 //! `SAT_BACK=1` cables a delay in the selected clip's track fx back into its patch mixer (a block late).
 //! `SAT_LIVE=1` plays the selected clip from a new euclid whose pulses an lfo moves (a live source).
 //! `SAT_LAYERS=1` gives the selected clip's sampler two more samplers of the same sound, and a note split
@@ -647,7 +647,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|m| m.id)
             .collect();
         let id = sat_doc::GroupId::new();
-        let group = sat_doc::Group { id, name: "tone shaper".into(), members, open: word == "open" };
+        let find = |k: &str| demo.doc.modules_on(zone).find(|m| m.kind == k).map(|m| m.id);
+        let mut group = sat_doc::Group::new(id, "tone shaper", members);
+        group.open = word == "open";
+        if word == "knobs"
+            && let (Some(f), Some(a)) = (find(ins::FILTER), find(ins::ADSR))
+        {
+            // a subpatch: four knobs and the adsr's gate on its card
+            for (m, k) in [(f, "cutoff"), (f, "res"), (a, "a"), (a, "r")] {
+                group.knobs.push_back((m, k.to_string()));
+            }
+            group.ports.push_back((f, "cutoff".to_string()));
+        }
         let mut h = sat_doc::History::new(demo.doc.clone(), 4);
         h.apply("group", [sat_doc::Op::SetGroup { id, group: Some(group) }]).unwrap();
         demo.doc = h.doc().clone();

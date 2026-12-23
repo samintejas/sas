@@ -770,8 +770,7 @@ mod patch {
         let view = PatchView { scroll: Vec2::new(span.x, 0.0), ..Default::default() };
         let before = layout(&d.doc, grid, area(), &view).unwrap();
         let id = sat_doc::GroupId::new();
-        let group =
-            sat_doc::Group { id, name: "tone".into(), members: [filter, vca].into_iter().collect(), open: false };
+        let group = sat_doc::Group::new(id, "tone", [filter, vca]);
         let mut h = sat_doc::History::new(d.doc.clone(), 4);
         h.apply("group", [sat_doc::Op::SetGroup { id, group: Some(group.clone()) }]).unwrap();
         d.doc = h.doc().clone();
@@ -791,6 +790,23 @@ mod patch {
             assert_eq!(hit, if g.input { PatchHit::In(g.module, g.key) } else { PatchHit::Out(g.module, g.key) });
         }
         assert_eq!(l.hit(l.to_view(card.header.center())), PatchHit::Group(id));
+        // a subpatch: the filter's cutoff knob and its free cutoff input on the card
+        let mut sub = group.clone();
+        sub.knobs.push_back((filter, "cutoff".into()));
+        sub.knobs.push_back((vca, "level".into()));
+        sub.ports.push_back((filter, "cutoff".into()));
+        let mut h2 = h.clone();
+        h2.apply("sub", [sat_doc::Op::SetGroup { id, group: Some(sub) }]).unwrap();
+        let l2 = layout(h2.doc(), grid, area(), &view).unwrap();
+        let c2 = l2.cards.iter().find(|c| c.group == Some(id)).unwrap();
+        assert_eq!(c2.gknobs.len(), 2);
+        assert!(c2.rect.height() > card.rect.height(), "room for the knobs");
+        let (m, k) = &c2.gknobs[0];
+        assert_eq!(l2.hit(l2.to_view(k.center())), PatchHit::Param(*m, "cutoff"));
+        assert!(l2.is_knob(filter, "cutoff") && l2.is_knob(vca, "level"));
+        let port = c2.gports.iter().find(|g| g.module == filter && g.key == "cutoff").expect("the shown port");
+        assert!(port.input);
+        assert_eq!(l2.input_near(l2.to_view(port.at)), Some((filter, "cutoff")));
         // opened: every module again, with a name tab that closes it
         h.apply("open", [sat_doc::Op::SetGroup { id, group: Some(sat_doc::Group { open: true, ..group }) }]).unwrap();
         let l = layout(h.doc(), grid, area(), &view).unwrap();
