@@ -645,6 +645,8 @@ enum Target {
     Lane(Option<TrackId>, Ticks),
     /// A track header.
     Header(TrackId),
+    /// The VCA for a track: none, one of these, or a new one.
+    Vca(TrackId, Vec<TrackId>),
     /// A track's send to a return (its mixer knob).
     Send(TrackId, TrackId),
     /// A song section.
@@ -3678,6 +3680,16 @@ impl App {
                     }
                 }
             }
+            Act::Pick(n) if matches!(target, Target::Vca(..)) => {
+                let Target::Vca(t, vcas) = target else { return };
+                match (n as usize).checked_sub(1) {
+                    None => self.edit("take off its vca", vec![Op::SetVca { id: t, vca: None }]),
+                    Some(i) => match vcas.get(i) {
+                        Some(v) => self.edit("put on a vca", vec![Op::SetVca { id: t, vca: Some(*v) }]),
+                        None => self.add_track_with(TrackKind::Vca, None, |v| vec![Op::SetVca { id: t, vca: Some(v) }]),
+                    },
+                }
+            }
             Act::Pick(n) => {
                 if let Target::Lanes(t, picks) = target {
                     match picks.get(n as usize).cloned() {
@@ -3785,6 +3797,11 @@ impl App {
             Act::AddTrack => self.add_track_after(TrackKind::Track, Some(t)),
             Act::AddGroup => self.add_track_after(TrackKind::Group, Some(t)),
             Act::AddReturn => self.add_track(TrackKind::Return),
+            Act::AddVca => self.add_track(TrackKind::Vca),
+            Act::AssignVca => {
+                let (rows, vcas) = vca_menu(&doc, t);
+                self.open_menu(rows, Target::Vca(t, vcas), self.cursor);
+            }
             Act::MoveUp | Act::MoveDown => {
                 if let Some(op) = sat_ui::tracks::move_by(&doc, t, act == Act::MoveDown) {
                     self.edit("move track", vec![op]);
@@ -4079,6 +4096,7 @@ impl App {
                     RowSize::Track(t) => match self.history.doc().tracks.get(&t).map(|t| t.kind) {
                         Some(TrackKind::Group) => RowKind::Group,
                         Some(TrackKind::Return) => RowKind::Return,
+                        Some(TrackKind::Vca) => RowKind::Vca,
                         Some(TrackKind::Master) => RowKind::Master,
                         _ => RowKind::Track,
                     },
@@ -5668,6 +5686,12 @@ impl App {
             let has = patch::grid_kinds(self.history.doc(), n).iter().any(|(gk, _)| *gk == k);
             self.open_grid(Some(n), if has { k } else { ZoneKind::Fx });
         }
+        // the next track may have no patch (a VCA)
+        if let MainView::Grid(g) = self.view
+            && !self.history.doc().zones.contains_key(&g)
+        {
+            self.view = MainView::Arrange;
+        }
     }
 
     /// Plays `note` on `track`'s instrument, as a key would.
@@ -6963,29 +6987,42 @@ impl App {
     }
 
     /// Adds a track or group right after `after` (in its group), or where
-    /// [`App::add_track`] puts it; a return always goes after the returns.
+    /// [`App::add_track`] puts it; returns and VCAs go after their own.
     fn add_track_after(&mut self, kind: sat_doc::TrackKind, after: Option<TrackId>) {
+        self.add_track_with(kind, after, |_| Vec::new());
+    }
+
+    /// [`App::add_track_after`], with `more` ops for the new track in the
+    /// same undoable step.
+    fn add_track_with(
+        &mut self,
+        kind: sat_doc::TrackKind,
+        after: Option<TrackId>,
+        more: impl FnOnce(TrackId) -> Vec<Op>,
+    ) {
         use sat_doc::TrackKind;
         let doc = self.history.doc();
         let roots: Vec<TrackId> = doc.root.iter().copied().collect();
         let near = after
             .filter(|t| {
-                kind != TrackKind::Return
+                !kind.top_level()
                     && doc.tracks.get(t).is_some_and(|x| matches!(x.kind, TrackKind::Track | TrackKind::Group))
             })
             .and_then(|t| sat_ui::tracks::position(doc, t));
-        // tracks and groups before the returns, returns before the master
-        let index = match kind {
-            TrackKind::Return => roots.iter().take_while(|t| doc.tracks[t].kind != TrackKind::Master).count(),
-            _ => roots
-                .iter()
-                .take_while(|t| !matches!(doc.tracks[t].kind, TrackKind::Return | TrackKind::Master))
-                .count(),
-        };
+        // tracks and groups before the returns, returns before the VCAs
+        let index = roots
+            .iter()
+            .take_while(|t| match kind {
+                TrackKind::Vca => true,
+                TrackKind::Return => doc.tracks[t].kind != TrackKind::Vca,
+                _ => !doc.tracks[t].kind.top_level(),
+            })
+            .count();
         let n = doc.tracks.values().filter(|t| t.kind == kind).count() + 1;
         let name = match kind {
             TrackKind::Group => format!("group {n}"),
             TrackKind::Return => format!("return {n}"),
+            TrackKind::Vca => format!("vca {n}"),
             _ => format!("track {n}"),
         };
         let color = sat_doc::Color((doc.tracks.len() % 8) as u8);
@@ -7004,7 +7041,10 @@ impl App {
         if let Some(ins) = ins {
             ops.extend(sat_modules::instrument::default_patch_ops(ins, &[]).0);
         }
-        ops.extend(sat_modules::fx::chain(fx, &[]));
+        if kind.has_audio() {
+            ops.extend(sat_modules::fx::chain(fx, &[]));
+        }
+        ops.extend(more(id));
         self.edit("add track", ops);
         self.focus_track(id);
         self.track_focus = true;
@@ -7667,6 +7707,7 @@ fn header_menu(doc: &Document, t: TrackId) -> Vec<ctx::Row> {
         ctx::item("add track below", "ctrl t", Act::AddTrack),
         ctx::item("add group", "", Act::AddGroup),
         ctx::item("add return", "", Act::AddReturn),
+        ctx::item("add vca", "", Act::AddVca),
         ctx::Row::Line,
         can(sat_ui::tracks::move_by(doc, t, false).is_some(), "move up", "", Act::MoveUp),
         can(sat_ui::tracks::move_by(doc, t, true).is_some(), "move down", "", Act::MoveDown),
@@ -7674,8 +7715,23 @@ fn header_menu(doc: &Document, t: TrackId) -> Vec<ctx::Row> {
         can(matches!(kind, TrackKind::Track | TrackKind::Group), "show automation", "", Act::Automation),
         can(matches!(kind, TrackKind::Track | TrackKind::Group), "automate a parameter…", "", Act::AddLane),
         can(kind == TrackKind::Track, "freeze / unfreeze", "ctrl f", Act::Freeze),
-        ctx::item("open its patch", "double-click", Act::OpenTrack),
+        can(kind.takes_vca(), "vca…", "", Act::AssignVca),
+        can(kind.has_audio(), "open its patch", "double-click", Act::OpenTrack),
     ]
+}
+
+/// The menu that puts track `t` on a VCA, and the VCAs it lists.
+fn vca_menu(doc: &Document, t: TrackId) -> (Vec<ctx::Row>, Vec<TrackId>) {
+    let vcas = sat_ui::tracks::vcas(doc);
+    let on = doc.tracks[&t].vca;
+    let row = |label: &str, on: bool, n: usize| {
+        if on { ctx::off(label, "now") } else { ctx::item(label, "", Act::Pick(n as u16)) }
+    };
+    let mut rows = vec![ctx::Row::Heading(format!("{} · vca", doc.tracks[&t].name)), row("none", on.is_none(), 0)];
+    rows.extend(vcas.iter().enumerate().map(|(i, v)| row(&doc.tracks[v].name, on == Some(*v), i + 1)));
+    rows.push(ctx::Row::Line);
+    rows.push(row("new vca", false, vcas.len() + 1));
+    (rows, vcas)
 }
 
 /// The menu for track `t`'s send to `ret`.

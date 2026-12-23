@@ -19,6 +19,9 @@ pub enum TrackKind {
     Group,
     /// A return; fed by sends, has fx grids.
     Return,
+    /// A VCA: a fader (with mute, solo and automation) that moves the
+    /// faders of the tracks assigned to it. No audio passes through it.
+    Vca,
     /// The master bus. There is exactly one.
     Master,
 }
@@ -27,6 +30,21 @@ impl TrackKind {
     /// Whether this kind owns a source grid, an instrument grid and clips.
     pub fn has_clips(self) -> bool {
         self == TrackKind::Track
+    }
+
+    /// Whether audio passes through this kind (so it has fx grids and pan).
+    pub fn has_audio(self) -> bool {
+        self != TrackKind::Vca
+    }
+
+    /// Whether this kind lives only at the top level.
+    pub fn top_level(self) -> bool {
+        matches!(self, TrackKind::Return | TrackKind::Vca | TrackKind::Master)
+    }
+
+    /// Whether its fader can be assigned to a VCA.
+    pub fn takes_vca(self) -> bool {
+        !matches!(self, TrackKind::Vca | TrackKind::Master)
     }
 }
 
@@ -85,7 +103,7 @@ pub struct Track {
     pub id: TrackId,
     /// Display name.
     pub name: String,
-    /// Track, group, return or master.
+    /// Track, group, return, VCA or master.
     pub kind: TrackKind,
     /// The group it sits in; `None` for top level (and for master).
     pub parent: Option<TrackId>,
@@ -110,6 +128,9 @@ pub struct Track {
     pub armed: bool,
     /// Input monitoring.
     pub monitor: Monitor,
+    /// The VCA that moves its fader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vca: Option<TrackId>,
     /// A frozen render that plays in place of the track's sources and fx.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen: Option<Frozen>,

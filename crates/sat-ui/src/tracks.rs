@@ -69,7 +69,8 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
     };
     let source = fresh(tr.source_zone, &mut ids);
     let instrument = fresh(tr.instrument_zone, &mut ids);
-    let fx = fresh(tr.fx_zones.front().copied(), &mut ids)?;
+    // a VCA has none (and ignores the id)
+    let fx = fresh(tr.fx_zones.front().copied(), &mut ids).unwrap_or_else(ZoneId::new);
     let mut ops = vec![Op::AddTrack {
         id,
         kind: tr.kind,
@@ -236,6 +237,9 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
     // the mixer
     ops.push(Op::SetValue { target: ParamTarget::Gain(id), value: tr.mixer.gain_db });
     ops.push(Op::SetValue { target: ParamTarget::Pan(id), value: tr.mixer.pan });
+    if tr.vca.is_some() {
+        ops.push(Op::SetVca { id, vca: tr.vca });
+    }
     if tr.mixer.mute {
         ops.push(Op::SetTrackFlag { id, flag: TrackFlag::Mute, on: true });
     }
@@ -252,13 +256,28 @@ pub fn move_by(doc: &Document, t: TrackId, down: bool) -> Option<Op> {
     let siblings = doc.children_of(parent);
     let j = if down { i + 1 } else { i.checked_sub(1)? };
     let other = *siblings.get(j)?;
-    // returns stay below tracks and groups, master stays last
+    // returns stay below tracks and groups, VCAs below them, master last
     let kind = |x: TrackId| doc.tracks[&x].kind;
-    let bus = |k: TrackKind| matches!(k, TrackKind::Return | TrackKind::Master);
-    if bus(kind(t)) != bus(kind(other)) || kind(other) == TrackKind::Master {
+    let rank = |k: TrackKind| match k {
+        TrackKind::Track | TrackKind::Group => 0,
+        TrackKind::Return => 1,
+        TrackKind::Vca => 2,
+        TrackKind::Master => 3,
+    };
+    if rank(kind(t)) != rank(kind(other)) || kind(other) == TrackKind::Master {
         return None;
     }
     Some(Op::MoveTrack { id: t, parent, index: j })
+}
+
+/// The project's VCAs, in order.
+pub fn vcas(doc: &Document) -> Vec<TrackId> {
+    doc.tracks_in_order().into_iter().filter(|t| doc.tracks[t].kind == TrackKind::Vca).collect()
+}
+
+/// The tracks, groups and returns on VCA `v`, in order.
+pub fn vca_members(doc: &Document, v: TrackId) -> Vec<TrackId> {
+    doc.tracks_in_order().into_iter().filter(|t| doc.tracks[t].vca == Some(v)).collect()
 }
 
 /// The next of the theme's track colours after `c`.

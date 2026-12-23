@@ -186,7 +186,7 @@ pub fn size_range(kind: RowKind) -> (f64, f64) {
     match kind {
         RowKind::Track => TRACK_H_RANGE,
         RowKind::Group => (30.0, TRACK_H_RANGE.1),
-        RowKind::Return | RowKind::Master | RowKind::Lane(_) => (MIN_ROW_H, TRACK_H_RANGE.1),
+        RowKind::Return | RowKind::Vca | RowKind::Master | RowKind::Lane(_) => (MIN_ROW_H, TRACK_H_RANGE.1),
     }
 }
 
@@ -294,6 +294,8 @@ pub enum RowKind {
     Group,
     /// A return with its automation.
     Return,
+    /// A VCA with its automation.
+    Vca,
     /// Master.
     Master,
     /// An automation lane under a track.
@@ -582,7 +584,7 @@ fn row_height(kind: RowKind) -> f64 {
     match kind {
         RowKind::Track => TRACK_H,
         RowKind::Group => 42.0,
-        RowKind::Return | RowKind::Master => 30.0,
+        RowKind::Return | RowKind::Vca | RowKind::Master => 30.0,
         RowKind::Lane(_) => 48.0,
     }
 }
@@ -637,8 +639,9 @@ impl ArrangeLayout {
             false
         };
         let order = doc.tracks_in_order();
-        let main = order.iter().filter(|t| !matches!(doc.tracks[t].kind, TrackKind::Return | TrackKind::Master));
-        let tail = order.iter().filter(|t| doc.tracks[t].kind == TrackKind::Return).chain([&doc.master]);
+        let main = order.iter().filter(|t| !doc.tracks[t].kind.top_level());
+        let of = |k: TrackKind| order.iter().filter(move |t| doc.tracks[t].kind == k);
+        let tail = of(TrackKind::Return).chain(of(TrackKind::Vca)).chain([&doc.master]);
         for &t in main.chain(tail) {
             if hidden(t) {
                 continue;
@@ -647,6 +650,7 @@ impl ArrangeLayout {
                 TrackKind::Track => RowKind::Track,
                 TrackKind::Group => RowKind::Group,
                 TrackKind::Return => RowKind::Return,
+                TrackKind::Vca => RowKind::Vca,
                 TrackKind::Master => RowKind::Master,
             };
             let lanes = if kind == RowKind::Track { take_lanes(doc, t) } else { 0 };
@@ -756,7 +760,7 @@ impl ArrangeLayout {
             .filter_map(|r| {
                 let (lane, target) = match r.kind {
                     RowKind::Lane(id) => (Some(id), doc.lanes.get(&id)?.target.clone()),
-                    RowKind::Return | RowKind::Master => {
+                    RowKind::Return | RowKind::Vca | RowKind::Master => {
                         let target = ParamTarget::Gain(r.track);
                         (crate::automation::lane_of(doc, &target).map(|l| l.id), target)
                     }
@@ -1045,7 +1049,7 @@ pub fn header_controls(row: &Row, headers: Rect) -> HeaderControls {
                 ..Default::default()
             }
         }
-        RowKind::Return | RowKind::Master => HeaderControls::default(),
+        RowKind::Return | RowKind::Vca | RowKind::Master => HeaderControls::default(),
         RowKind::Lane(_) => {
             let cy = (y0 + y1) / 2.0;
             let small = |x: f64| Some(Rect::new(x, cy - 9.0, x + 18.0, cy + 9.0));
@@ -1358,7 +1362,7 @@ fn draw_row(
             }
             p.hline(hr.x0, lane.x1, hr.y1 - 1.0, c.border_default);
         }
-        RowKind::Return | RowKind::Master | RowKind::Lane(_) => {
+        RowKind::Return | RowKind::Vca | RowKind::Master | RowKind::Lane(_) => {
             let auto_bg = Rgba::hex(0x0e0e0e);
             p.rect(hr, auto_bg);
             p.rect(Rect::new(hr.x0, hr.y0, hr.x0 + 4.0, hr.y1), tc.alpha(0.45));
@@ -1388,6 +1392,12 @@ fn draw_row(
                     );
                     p.text(hr.x0 + 34.0, cy, &t.name, &TextStyle::sans(12.5, c.text_strong).medium(), Align::Left);
                     "gain"
+                }
+                RowKind::Vca => {
+                    let name = st.typing(Rename::Track(t.id)).unwrap_or_else(|| t.name.clone());
+                    let w = hr.x1 - 112.0 - (hr.x0 + 12.0);
+                    p.text_fit(hr.x0 + 12.0, cy, &name, &TextStyle::sans(12.5, c.text_strong).medium(), w);
+                    "vca gain"
                 }
                 RowKind::Master => {
                     icons::draw(

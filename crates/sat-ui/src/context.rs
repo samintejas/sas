@@ -44,6 +44,9 @@ pub enum Act {
     AddTrack,
     AddGroup,
     AddReturn,
+    AddVca,
+    /// Choose the VCA that moves the track's fader.
+    AssignVca,
     MoveUp,
     MoveDown,
     ColorTrack,

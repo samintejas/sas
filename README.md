@@ -123,6 +123,23 @@ every block still arrives on time and the other tracks play on. The arrange view
 the prototype are drawn with vello; the engine plays through the default
 audio device and feeds live per-track meters.
 
+Mixing: send levels are automated like any other parameter, with a lane in
+the arrangement and automation clips in the launcher, and a send can be
+taken before or after the fader. Modules that look ahead (the limiter, and
+plugins that report a delay) are compensated: every other path waits for the
+slowest one, automation, the metronome and recordings are placed to match,
+and an export starts on the first beat. The settings show the total. Two
+delays are not compensated: the fixed 64 samples of the track to track
+send / receive modules and of cables from the fx back to the instrument, and
+a plugin that changes its delay while it runs (it is read when the plugin
+loads). Meters show peak (with a hold line) and rms, a clip light that stays
+on, and the highest peak so far; the mixer's bar shows the master's
+momentary, short-term and integrated loudness (LUFS, ITU-R BS.1770) and its
+true peak. A VCA is a fader without audio of its own: it moves the level of
+every track assigned to it, along with its gain lane, mute and solo, and the
+tracks' own faders stay where they are. Post-fader sends follow it. A track
+is on one VCA at most, and VCAs do not nest.
+
 | Crate | What it does | State |
 |---|---|---|
 | `sat-time` | ticks (960 PPQ), tempo map with step and linear ramps, meter map, quantisation | done |
@@ -223,6 +240,9 @@ the budget the demo set takes, per callback size:
 | Ctrl+B / Ctrl+Alt+B, or the top bar's layout buttons | show or hide the clip bank (left sidebar) / the inspector with the selected track's macros (right sidebar) |
 | Ctrl+Space, or double-click the panel's tab bar | maximize the area under the pointer: the bottom panel over the main view, or the main view over everything; again restores |
 | drag a fader or knob | set level, pan or a send (Shift for fine steps, double-click to reset); one drag is one undo step |
+| right-click a mixer strip's send knob | automate it, or take it before / after the fader |
+| click a strip's peak number or clip light, or the loudness readout | reset it |
+| right-click a mixer strip or track header: add vca, vca… | add a VCA; put the track on one, on a new one, or take it off |
 | `m` / `s` buttons, or the keys | mute / solo (the keys act on the selected track); the round button arms recording |
 | Ctrl+Z, Ctrl+Shift+Z | undo, redo |
 | Ctrl+O, Ctrl+S, Ctrl+Shift+S, Ctrl+N, Ctrl+Q | open, save, save as, new, quit (Cmd on macOS) |

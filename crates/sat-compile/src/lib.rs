@@ -93,6 +93,8 @@ pub struct Compiled {
     audio: HashMap<TrackId, NodeId>,
     /// Each track's strip.
     strips: HashMap<TrackId, NodeId>,
+    /// The strips on each VCA.
+    vcas: HashMap<TrackId, Vec<NodeId>>,
     /// Where each modulated knob's live positions show up: the tap and its row.
     taps: HashMap<(ModuleId, String), (Arc<ModTap>, usize)>,
 }
@@ -178,11 +180,16 @@ impl Compiled {
     }
 
     /// The engine commands for a value change: one for a plain parameter,
-    /// one per driven parameter for a macro, none for a parameter a macro
+    /// one per driven parameter for a macro, one per track on a VCA, none for a parameter a macro
     /// drives (its macro decides its value).
     pub fn param_commands(&self, target: &ParamTarget, value: f32) -> Vec<Command> {
         if let Some(&slot) = self.mod_slots.get(target) {
             return vec![Command::SetParam { node: self.output, param: Param::ModSource(slot), value }];
+        }
+        if let ParamTarget::Gain(t) = target
+            && let Some(members) = self.vcas.get(t)
+        {
+            return members.iter().map(|&node| Command::SetParam { node, param: Param::VcaDb, value }).collect();
         }
         if matches!(target, ParamTarget::Module { .. }) && self.macros.values().flatten().any(|d| {
             matches!(target, ParamTarget::Module { module, param } if *module == d.3.module && *param == d.3.param)
@@ -574,6 +581,14 @@ fn points_automation_with(
 /// Which tracks solo leaves audible; `None` when nothing is soloed.
 fn solo_audible(doc: &Document) -> Option<BTreeSet<TrackId>> {
     let soloed: Vec<TrackId> = doc.tracks.values().filter(|t| t.mixer.solo).map(|t| t.id).collect();
+    // a VCA solos the tracks on it
+    let soloed: Vec<TrackId> = soloed
+        .into_iter()
+        .flat_map(|t| match doc.tracks[&t].kind {
+            TrackKind::Vca => doc.tracks.values().filter(|x| x.vca == Some(t)).map(|x| x.id).collect(),
+            _ => vec![t],
+        })
+        .collect();
     if soloed.is_empty() {
         return None;
     }
@@ -1726,6 +1741,7 @@ fn compile_inner(
     let mut players: HashMap<TrackId, NodeId> = HashMap::new();
     let mut audio_nodes: HashMap<TrackId, NodeId> = HashMap::new();
     let mut strips: HashMap<TrackId, NodeId> = HashMap::new();
+    let mut vcas: HashMap<TrackId, Vec<NodeId>> = HashMap::new();
     let mut tapped: Option<NodeId> = None;
     // inputs of every bus: track strips, group strips and sends
     #[allow(clippy::type_complexity)]
@@ -1733,7 +1749,8 @@ fn compile_inner(
     let tick_to_sample = |t: Ticks| tempo.tick_to_sample(t, sample_rate).round() as i64;
     let bus_plan = BusPlan::of(doc).map(Arc::new);
 
-    for t in doc.tracks_in_order() {
+    // no audio passes through a VCA: its members' strips read it
+    for t in doc.tracks_in_order().into_iter().filter(|t| doc.tracks[t].kind.has_audio()) {
         let tr = &doc.tracks[&t];
         let strip_id = nid(t, SALT_STRIP);
         // what the patch sends across to the fx zone
@@ -1825,7 +1842,7 @@ fn compile_inner(
                     }
                 }
             }
-            TrackKind::Group | TrackKind::Return | TrackKind::Master => Some(nid(t, SALT_BUS)),
+            TrackKind::Group | TrackKind::Return | TrackKind::Master | TrackKind::Vca => Some(nid(t, SALT_BUS)),
         };
         // the fx grid, between the track's sound and its strip
         let fx =
@@ -1877,10 +1894,11 @@ fn compile_inner(
         }
         let solo_muted = audible.as_ref().is_some_and(|a| !a.contains(&t));
         let meter = meters.entry(t).or_default().clone();
+        let vca = tr.vca.and_then(|v| doc.tracks.get(&v));
         let strip = Strip::new(
             tr.mixer.gain_db,
             tr.mixer.pan,
-            tr.mixer.mute || solo_muted,
+            tr.mixer.mute || solo_muted || vca.is_some_and(|v| v.mixer.mute),
             lane_automation(doc, &ParamTarget::Gain(t), &tempo, sample_rate),
         )
         .with_pan_lane(lane_automation(doc, &ParamTarget::Pan(t), &tempo, sample_rate))
@@ -1891,6 +1909,14 @@ fn compile_inner(
             strip_auto(doc, &ParamTarget::Pan(t), &tempo, sample_rate),
         )
         .with_meter(meter);
+        let strip = match vca {
+            Some(v) => {
+                vcas.entry(v.id).or_default().push(strip_id);
+                let lane = lane_automation(doc, &ParamTarget::Gain(v.id), &tempo, sample_rate);
+                strip.with_vca(v.mixer.gain_db, lane)
+            }
+            None => strip,
+        };
         strips.insert(t, strip_id);
         b.node(strip_id, NodeKind::Strip(Box::new(strip)), pre.map(|p| vec![(p, 1.0)]).unwrap_or_default());
         params.insert(ParamTarget::Gain(t), (strip_id, Param::GainDb, Conv::Same));
@@ -1913,7 +1939,7 @@ fn compile_inner(
     // buses, now that every input is known; a send's input slot becomes its level parameter
     for t in doc.tracks_in_order() {
         let tr = &doc.tracks[&t];
-        if tr.kind == TrackKind::Track {
+        if tr.kind == TrackKind::Track || !tr.kind.has_audio() {
             continue;
         }
         let inputs = bus_inputs.remove(&t).unwrap_or_default();
@@ -1978,6 +2004,7 @@ fn compile_inner(
         players,
         audio: audio_nodes,
         strips,
+        vcas,
         taps,
     })
 }

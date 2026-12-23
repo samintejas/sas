@@ -143,6 +143,7 @@ fn what(doc: &Document, t: &Track) -> String {
     match t.kind {
         TrackKind::Group => format!("{} tracks", t.children.len()),
         TrackKind::Return => "return".into(),
+        TrackKind::Vca => "vca".into(),
         TrackKind::Master => "master".into(),
         TrackKind::Track => t
             .instrument_zone

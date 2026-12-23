@@ -173,7 +173,8 @@ mod mixer {
         assert_eq!(master.track, d.doc.master);
         assert!((master.rect.x1 - (body().x1 - 12.0)).abs() < 1e-9, "master is pinned right");
         // returns sit after a separator
-        let sep = l.separator.unwrap();
+        let sep = l.separators[0];
+        assert_eq!(l.separators.len(), 1);
         let first_ret = l.strips.iter().find(|s| s.kind == Return).unwrap();
         assert!(sep < first_ret.rect.x0);
         // tracks and groups get send knobs a, b and pan; returns and master only pan
@@ -216,6 +217,38 @@ mod mixer {
         for pos in [0.0, 0.25, 0.83, 1.0] {
             assert!((s.fader_pos_at(s.fader_y(pos)) - pos).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn vcas_sit_between_the_returns_and_the_master() {
+        let mut d = fixture();
+        let t = d.doc.tracks.values().find(|t| t.name == "vox").unwrap().id;
+        let (v, op) = Op::add_bus(TrackKind::Vca, "voices", None, 99);
+        apply(&mut d.doc, op).unwrap();
+        apply(&mut d.doc, Op::SetVca { id: t, vca: Some(v) }).unwrap();
+        let l = MixerLayout::new(&d.doc, body(), 0.0);
+        let n = l.strips.len();
+        assert_eq!((l.strips[n - 2].track, l.strips[n - 2].kind), (v, StripKind::Vca));
+        assert_eq!(l.strips[n - 3].kind, StripKind::Return);
+        assert_eq!(l.separators.len(), 2);
+        let s = &l.strips[n - 2];
+        assert!(s.knobs.is_empty() && s.grids.is_empty() && s.arm.is_none());
+        assert!(s.mute.is_some() && s.solo.is_some());
+        // its row in the arrangement, with its gain lane in it
+        let st = sat_ui::arrange::ArrangeState::default();
+        let a = sat_ui::arrange::ArrangeLayout::new(&d.doc, &st, Rect::new(0.0, 0.0, 1400.0, 2000.0));
+        let row = a.rows.iter().position(|r| r.track == v).unwrap();
+        assert_eq!(a.rows[row].kind, sat_ui::arrange::RowKind::Vca);
+        assert_eq!(a.rows[row + 1].track, d.doc.master);
+        assert!(a.autos.iter().any(|x| x.target == ParamTarget::Gain(v)));
+        // a copy of a track stays on its VCA, and a VCA is copied too
+        for x in [t, v] {
+            let (id, ops) = sat_ui::tracks::duplicate_track(&d.doc, x).unwrap();
+            let mut h = History::new(d.doc.clone(), 10);
+            h.apply("copy", ops).unwrap();
+            assert_eq!(h.doc().tracks[&id].vca, d.doc.tracks[&x].vca);
+        }
+        assert_eq!(sat_ui::tracks::vca_members(&d.doc, v), [t]);
     }
 
     #[test]

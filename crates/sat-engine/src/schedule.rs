@@ -62,6 +62,8 @@ pub struct NodeId(pub u128);
 pub enum Param {
     /// A strip's fader in dB.
     GainDb,
+    /// The fader of a strip's VCA in dB, on top of its own.
+    VcaDb,
     /// A strip's pan, -1 to 1.
     Pan,
     /// A strip's mute (value > 0.5 = muted).
@@ -191,6 +193,11 @@ pub struct Strip {
     pub mute: bool,
     /// Gain automation in dB; overrides the base value while it has data at the playhead.
     pub gain_lane: Option<Automation>,
+    /// The fader of its VCA in dB, on top of its own (0: none).
+    pub vca_db: f32,
+    /// The VCA's gain automation in dB, in place of `vca_db` while it has
+    /// data at the playhead. It plays whatever the launcher does.
+    pub vca_lane: Option<Automation>,
     /// Pan automation (-1 to 1); overrides the base pan while it has data at the playhead.
     pub pan_lane: Option<Automation>,
     /// Post-fader peak meter, if anyone is watching.
@@ -324,6 +331,8 @@ impl Strip {
             pan,
             mute,
             gain_lane,
+            vca_db: 0.0,
+            vca_lane: None,
             pan_lane: None,
             meter: None,
             launcher: false,
@@ -341,6 +350,15 @@ impl Strip {
         let (l, r) = s.target_gains(None);
         s.gains = (Smooth::new(l), Smooth::new(r));
         s
+    }
+
+    /// Puts the strip on a VCA at `db`, with the VCA's gain lane.
+    pub fn with_vca(mut self, db: f32, lane: Option<Automation>) -> Strip {
+        self.vca_db = db;
+        self.vca_lane = lane;
+        let (l, r) = self.target_gains(None);
+        self.gains = (Smooth::new(l), Smooth::new(r));
+        self
     }
 
     /// Adds a pan automation lane.
@@ -447,7 +465,7 @@ impl Strip {
     /// Gain automation is read this block: the arrangement's lane, or the
     /// launched clip's gain envelope.
     fn gain_automated(&self, pos: i64) -> bool {
-        if !self.gain_clips.clips.is_empty() {
+        if !self.gain_clips.clips.is_empty() || self.vca_lane.is_some() {
             return true;
         }
         if self.launcher { self.launched(pos).is_some_and(|(e, _)| e.gain.is_some()) } else { self.gain_lane.is_some() }
@@ -481,7 +499,10 @@ impl Strip {
             (Some(p), Some(lane)) => lane.value_at(p).unwrap_or(self.gain_db),
             _ => self.gain_db,
         });
-        let g = db_to_gain(db);
+        let vca = pos.zip(self.vca_lane.as_ref()).and_then(|(p, l)| l.value_at(p)).unwrap_or(self.vca_db);
+        // apart from its own gain: a VCA all the way down is silence
+        // however far up the fader is
+        let g = if vca == 0.0 { db_to_gain(db) } else { db_to_gain(db) * db_to_gain(vca) };
         let pan = clip(self.pan_key, &self.pan_clips).unwrap_or_else(|| match (lane_pos, pan_lane) {
             (Some(p), Some(lane)) => lane.value_at(p).unwrap_or(self.pan),
             _ => self.pan,
@@ -1179,6 +1200,7 @@ impl Schedule {
                 None => return false,
             },
             (NodeKind::Strip(s), Param::GainDb) => s.gain_db = v,
+            (NodeKind::Strip(s), Param::VcaDb) => s.vca_db = v,
             (NodeKind::Strip(s), Param::Pan) => s.pan = v,
             (NodeKind::Strip(s), Param::Mute) => s.mute = v > 0.5,
             (NodeKind::Synth(s), Param::Synth(sp)) => s.set_param(sp, v),

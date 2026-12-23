@@ -262,3 +262,99 @@ fn the_metronome_waits_with_the_tracks() {
     let off = got[AHEAD..].iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(off < 1e-5, "off by {off}");
 }
+
+/// Adds a VCA with `members` on it.
+fn vca(s: &mut Song, members: &[TrackId]) -> TrackId {
+    let (v, op) = Op::add_bus(TrackKind::Vca, "vca", None, 99);
+    let on = members.iter().map(|t| Op::SetVca { id: *t, vca: Some(v) });
+    let ops: Vec<Op> = std::iter::once(op).chain(on).collect();
+    s.h.apply("vca", ops).unwrap();
+    v
+}
+
+fn off_by(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+}
+
+#[test]
+fn a_vca_moves_the_faders_on_it() {
+    let mut s = song();
+    let plain = render_blocks(s.h.doc(), 96_000, 256);
+    let (lead, bass) = (s.lead, s.bass);
+    let v = vca(&mut s, &[lead, bass]);
+    assert_eq!(render_blocks(s.h.doc(), 96_000, 256), plain, "at 0 dB it changes nothing");
+    // the same as pulling both faders down by as much: the bass by hand,
+    // the lead along its whole gain lane
+    s.h.apply("down", [Op::SetValue { target: ParamTarget::Gain(v), value: -9.0 }]).unwrap();
+    let got = render_blocks(s.h.doc(), 96_000, 256);
+    let mut by_hand = song();
+    let lane = by_hand.h.doc().lanes.values().find(|l| l.target == ParamTarget::Gain(lead)).unwrap().clone();
+    let points = lane.points.iter().map(|p| Breakpoint { value: p.value - 9.0, ..*p }).collect();
+    let gain = |t: TrackId, d: &Document| d.base_value(&ParamTarget::Gain(t)).unwrap() - 9.0;
+    let ops = [
+        Op::SetLanePoints { id: lane.id, points },
+        Op::SetValue { target: ParamTarget::Gain(lead), value: gain(lead, by_hand.h.doc()) },
+        Op::SetValue { target: ParamTarget::Gain(bass), value: gain(bass, by_hand.h.doc()) },
+    ];
+    by_hand.h.apply("by hand", ops).unwrap();
+    let want = render_blocks(by_hand.h.doc(), 96_000, 256);
+    assert!(off_by(&got, &want) < 1e-4, "{}", off_by(&got, &want));
+    assert!(off_by(&got, &plain) > 0.01);
+    // moved while playing, without a recompile
+    let mut up = song();
+    let v = vca(&mut up, &[lead, bass]);
+    let c = compile(up.h.doc(), SR, 512).unwrap();
+    let cmds = c.param_commands(&ParamTarget::Gain(v), -9.0);
+    assert_eq!(cmds.len(), 2);
+    let (mut e, mut h) = engine(c.schedule, 16);
+    cmds.into_iter().for_each(|c| h.send(c).unwrap());
+    h.send(Command::Play).unwrap();
+    let (mut l, mut r) = (vec![0.0f32; 96_000], vec![0.0f32; 96_000]);
+    for (l, r) in l.chunks_mut(256).zip(r.chunks_mut(256)) {
+        e.process(l, r);
+    }
+    assert!(off_by(&l[1000..], &want[1000..]) < 1e-4);
+    // all the way down is silence, however far up the faders are
+    let ops = [
+        Op::SetValue { target: ParamTarget::Gain(v), value: -120.0 },
+        Op::SetValue { target: ParamTarget::Gain(bass), value: 6.0 },
+        Op::SetTrackFlag { id: up.drums, flag: TrackFlag::Mute, on: true },
+    ];
+    up.h.apply("floor", ops).unwrap();
+    assert_eq!(rms(&render_blocks(up.h.doc(), 96_000, 256)), 0.0);
+}
+
+#[test]
+fn a_vcas_automation_mute_and_solo_reach_its_tracks() {
+    let mut s = song();
+    let bass = s.bass;
+    let v = vca(&mut s, &[bass]);
+    // soloed, its tracks are what is heard
+    s.h.apply("solo", [Op::SetTrackFlag { id: v, flag: TrackFlag::Solo, on: true }]).unwrap();
+    let solo = render_blocks(s.h.doc(), 96_000, 256);
+    let mut direct = song();
+    direct.h.apply("solo", [Op::SetTrackFlag { id: bass, flag: TrackFlag::Solo, on: true }]).unwrap();
+    assert_eq!(solo, render_blocks(direct.h.doc(), 96_000, 256));
+    assert!(rms(&solo) > 0.01);
+    // its lane fades them, the same whatever the blocks
+    let id = LaneId::new();
+    let points = Vector::from(vec![
+        point(Ticks::ZERO, 0.0),
+        point(Ticks::quarters(4), -120.0),
+        point(Ticks::quarters(8), -120.0),
+    ]);
+    s.h.apply("fade", [Op::AddLane { id, target: ParamTarget::Gain(v) }, Op::SetLanePoints { id, points }]).unwrap();
+    let fade = render_blocks(s.h.doc(), 144_000, 256);
+    let (start, end) = (rms(&fade[..10_000]), rms(&fade[100_000..]));
+    assert!(end < 1e-5 && start > 0.01, "{start} {end}");
+    for block in [64, 333, 512] {
+        assert_eq!(render_blocks(s.h.doc(), 144_000, block), fade, "blocks of {block}");
+    }
+    // muted, they are silent
+    s.h.apply("mute", [Op::RemoveLane { id }, Op::SetTrackFlag { id: v, flag: TrackFlag::Mute, on: true }]).unwrap();
+    assert_eq!(rms(&render_blocks(s.h.doc(), 96_000, 256)), 0.0);
+    // a VCA with nothing on it solos nothing
+    let ops = [Op::SetVca { id: bass, vca: None }, Op::SetTrackFlag { id: v, flag: TrackFlag::Mute, on: false }];
+    s.h.apply("empty", ops).unwrap();
+    assert_eq!(render_blocks(s.h.doc(), 96_000, 256), render_blocks(song().h.doc(), 96_000, 256));
+}

@@ -129,6 +129,8 @@ pub enum StripKind {
     Track,
     /// A return.
     Return,
+    /// A VCA.
+    Vca,
     /// Master.
     Master,
 }
@@ -227,8 +229,8 @@ pub struct MixerLayout {
     pub body: Rect,
     /// Strips, left to right (master last).
     pub strips: Vec<StripLayout>,
-    /// The separator between tracks and returns.
-    pub separator: Option<f64>,
+    /// The separators before the returns and before the VCAs.
+    pub separators: Vec<f64>,
     /// How far the strips can scroll.
     pub max_scroll: f64,
     /// The master's loudness, in the bar above (when there is room).
@@ -257,7 +259,7 @@ fn strip_layout(doc: &Document, t: TrackId, kind: StripKind, rect: Rect, rets: &
             let cx = inner.x0 + w * (i as f64 + 0.5);
             knobs.push((Rect::new(cx - KNOB / 2.0, ky, cx + KNOB / 2.0, ky + KNOB), k));
         }
-    } else {
+    } else if tr.kind.has_audio() {
         let cx = inner.center().x;
         knobs.push((Rect::new(cx - KNOB / 2.0, ky, cx + KNOB / 2.0, ky + KNOB), Knob::Pan));
     }
@@ -333,16 +335,21 @@ impl MixerLayout {
             .collect();
         let n_main = plan.len();
         plan.extend(rets.iter().map(|&r| (r, StripKind::Return)));
-        let content_w = plan.len() as f64 * (STRIP_W + GAP) + if rets.is_empty() { 0.0 } else { 9.0 };
+        let vcas = crate::tracks::vcas(doc);
+        // each section after the first starts at a separator
+        let starts: Vec<usize> =
+            [(n_main, rets.len()), (plan.len(), vcas.len())].into_iter().filter(|x| x.1 > 0).map(|x| x.0).collect();
+        plan.extend(vcas.iter().map(|&v| (v, StripKind::Vca)));
+        let content_w = plan.len() as f64 * (STRIP_W + GAP) + starts.len() as f64 * 9.0;
         let view_w = (master_rect.x0 - GAP - area.x0).max(0.0);
         let max_scroll = (content_w - view_w).max(0.0);
         let scroll = scroll_x.clamp(0.0, max_scroll);
         let mut x = area.x0 - scroll;
         let mut strips = Vec::with_capacity(plan.len() + 1);
-        let mut separator = None;
+        let mut separators = Vec::new();
         for (i, (t, kind)) in plan.into_iter().enumerate() {
-            if i == n_main && n_main > 0 {
-                separator = Some(x + 4.0);
+            if starts.contains(&i) && i > 0 {
+                separators.push(x + 4.0);
                 x += 9.0;
             }
             let rect = Rect::new(x, area.y0, x + STRIP_W, area.y1);
@@ -354,7 +361,7 @@ impl MixerLayout {
         let x1 = body.x1 - 76.0;
         let loudness = (x1 - LOUDNESS_W > body.x0 + 280.0)
             .then(|| Rect::new(x1 - LOUDNESS_W, body.y0 - crate::area::HEADER_H, x1, body.y0));
-        MixerLayout { body, strips, separator, max_scroll, loudness }
+        MixerLayout { body, strips, separators, max_scroll, loudness }
     }
 
     /// The x range scrolling strips may draw in (left of master).
@@ -401,7 +408,7 @@ impl MixerLayout {
         if let Some((k, _)) = s.grids.iter().find(|(_, r)| r.contains(pt)) {
             return MixHit::Grid(t, *k);
         }
-        if s.peak.contains(pt) || s.clip.inset(2.0).contains(pt) {
+        if s.kind != StripKind::Vca && (s.peak.contains(pt) || s.clip.inset(2.0).contains(pt)) {
             return MixHit::Peak(t);
         }
         let grab = Rect::new(s.fader.x0 - 10.0, s.fader.y0 - 8.0, s.meter.x1, s.fader.y1 + 8.0);
@@ -464,7 +471,7 @@ pub fn draw(
     let view = l.scroll_view();
     let (main, master) = l.strips.split_at(l.strips.len() - 1);
     p.clip(view, |p| {
-        if let Some(sx) = l.separator {
+        for &sx in &l.separators {
             p.rect(Rect::new(sx, body.y0 + 8.0, sx + 1.0, body.y1 - 10.0), c.border_default);
         }
         for s in main {
@@ -477,6 +484,33 @@ pub fn draw(
         draw_strip(p, th, doc, s, &rets, selected == Some(s.track), levels);
     }
     l
+}
+
+/// The names of the tracks on a VCA, where other strips have their knobs.
+fn draw_members(p: &mut Painter<'_>, th: &Theme, doc: &Document, s: &StripLayout) {
+    const LINE: f64 = 14.0;
+    let c = &th.c;
+    let members = crate::tracks::vca_members(doc, s.track);
+    let (x0, x1) = (s.rect.x0 + 6.0, s.rect.x1 - 6.0);
+    let y = s.rect.y0 + 28.0;
+    let st = TextStyle::sans(10.5, c.text_secondary);
+    if members.is_empty() {
+        for (i, line) in ["right-click", "a track to", "put it here"].into_iter().enumerate() {
+            p.text(s.rect.center().x, y + i as f64 * LINE, line, &st, Align::Center);
+        }
+        return;
+    }
+    let room = ((s.clip.y0 - 6.0 - y) / LINE).max(1.0) as usize;
+    let shown = if members.len() > room { room - 1 } else { members.len() };
+    for (i, t) in members.iter().take(shown).enumerate() {
+        let (tr, y) = (&doc.tracks[t], y + i as f64 * LINE);
+        p.circle(Point::new(x0 + 3.0, y), 2.0, th.track(tr.color.0));
+        p.text_fit(x0 + 10.0, y, &tr.name, &st, x1 - x0 - 10.0);
+    }
+    if shown < members.len() {
+        let y = y + shown as f64 * LINE;
+        p.text(x0 + 10.0, y, &format!("+ {} more", members.len() - shown), &st, Align::Left);
+    }
 }
 
 /// The master's loudness: momentary, short-term, integrated and true peak.
@@ -541,7 +575,22 @@ fn draw_strip(
         StripKind::Master => "master".into(),
         _ => tr.name.clone(),
     };
-    p.text_fit(inner.x0 + 13.0, ny, &name, &TextStyle::sans(11.0, c.text_strong), inner.width() - 14.0);
+    p.text_fit(
+        inner.x0 + 13.0,
+        ny,
+        &name,
+        &TextStyle::sans(11.0, c.text_strong),
+        inner.width() - if tr.vca.is_some() { 26.0 } else { 14.0 },
+    );
+
+    // the VCA it is on: a lamp in the VCA's colour, and across the fader cap
+    let vca = tr.vca.and_then(|v| doc.tracks.get(&v)).map(|v| th.track(v.color.0));
+    if let Some(vc) = vca {
+        p.rrect(Rect::new(inner.x1 - 10.0, ny - 3.0, inner.x1 - 2.0, ny + 3.0), 2.0, vc);
+    }
+    if s.kind == StripKind::Vca {
+        draw_members(p, th, doc, s);
+    }
 
     // knobs
     for (kr, k) in &s.knobs {
@@ -581,13 +630,19 @@ fn draw_strip(
     p.rrect(s.fader, 3.0, Rgba::hex(0x0a0a0a));
     p.rrect_stroke(s.fader.inset(-0.5), 3.0, 1.0, Rgba::hex(0x262626));
     let level = levels.tracks.get(&s.track).copied().unwrap_or_default();
-    controls::meter(p, s.meter, &level);
+    // no audio passes through a VCA: only the scale, for the fader
     controls::meter_scale(p, s.meter, c.text_disabled);
-    p.rrect(s.clip, 1.0, if level.clipped() { c.accent_danger } else { Rgba::hex(0x1c1c1c) });
+    if tr.kind.has_audio() {
+        controls::meter(p, s.meter, &level);
+        p.rrect(s.clip, 1.0, if level.clipped() { c.accent_danger } else { Rgba::hex(0x1c1c1c) });
+    }
     let pos = controls::fader_pos(tr.mixer.gain_db);
     let cap = s.cap(pos);
     p.rrect(cap, 2.0, Rgba::hex(0xc8c8c8));
     p.rect(Rect::new(cap.x0 + 3.0, cap.center().y - 0.5, cap.x1 - 3.0, cap.center().y + 0.5), Rgba::hex(0x5a5a5a));
+    if let Some(vc) = vca {
+        p.rect(Rect::new(cap.x0 + 3.0, cap.center().y - 1.0, cap.x1 - 3.0, cap.center().y + 1.0), vc);
+    }
     p.text(
         s.readout.center().x,
         s.readout.center().y,
@@ -595,7 +650,7 @@ fn draw_strip(
         &TextStyle::mono(11.0, c.text_strong),
         Align::Center,
     );
-    if level.max > 0.0 {
+    if s.kind != StripKind::Vca && level.max > 0.0 {
         let col = if level.clipped() { c.accent_danger } else { c.text_secondary };
         let text = controls::fmt_db(20.0 * level.max.log10());
         p.text(s.peak.center().x, s.peak.center().y, &text, &TextStyle::mono(11.0, col), Align::Center);
