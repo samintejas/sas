@@ -1,0 +1,23 @@
+name: macos
+
+# macOS runners have not been assigned to this repo's CI jobs (they were
+# cancelled unstarted), so the macOS tests run on demand: Actions tab ->
+# macos -> Run workflow.
+on:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
