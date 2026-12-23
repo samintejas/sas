@@ -68,6 +68,12 @@ pub enum FxKind {
     /// An external processor (a hosted plugin), set with [`Fx::set_external`];
     /// passes audio through until one is set.
     External,
+    /// Passes audio through and sends it to a bus (see
+    /// [`Fx::with_buses`]). Params: bus (0-based), level (dB).
+    BusSend,
+    /// A bus, heard [`crate::BUS_DELAY`] samples late. No input. Params:
+    /// bus (0-based), level (dB).
+    BusRecv,
 }
 
 /// Audio processing that lives outside the engine, such as a plugin in a
@@ -194,6 +200,10 @@ pub struct Fx {
     /// of each (sent as the mean of its two channels).
     returns: Option<Arc<Returns>>,
     sends: Vec<u8>,
+    /// The project's buses, and the lane each send module writes:
+    /// (slot, lane).
+    buses: Option<Arc<crate::Buses>>,
+    lanes: Vec<(u8, u8)>,
 }
 
 impl Fx {
@@ -232,6 +242,8 @@ impl Fx {
             knobs: None,
             returns: None,
             sends: Vec::new(),
+            buses: None,
+            lanes: Vec::new(),
         }
     }
 
@@ -242,6 +254,26 @@ impl Fx {
         self.sends = sends;
         self.returns = Some(returns);
         self
+    }
+
+    /// The same node hearing `buses` in its receives, and sending to them
+    /// from its sends: `lanes` gives each send's lane (slot, lane).
+    pub fn with_buses(mut self, buses: Arc<crate::Buses>, mut lanes: Vec<(u8, u8)>) -> Fx {
+        let n = self.mods.len();
+        lanes.retain(|(m, l)| (*m as usize) < n && (*l as usize) < buses.sends());
+        self.lanes = lanes;
+        self.buses = Some(buses);
+        self
+    }
+
+    /// The buses it uses.
+    pub(crate) fn buses(&self) -> Option<&Arc<crate::Buses>> {
+        self.buses.as_ref()
+    }
+
+    /// Uses `buses` instead (for a copied schedule).
+    pub(crate) fn set_buses(&mut self, buses: Arc<crate::Buses>) {
+        self.buses = Some(buses);
     }
 
     /// Where it sends signals back.
@@ -342,6 +374,20 @@ impl Fx {
     /// Processes `out[off..off + len]` in place.
     pub(crate) fn process(&mut self, out: &mut Buf, off: usize, len: usize) {
         self.process_in(out, off, len);
+        if let Some(buses) = &self.buses {
+            let at = buses.at();
+            for &(slot, lane) in &self.lanes {
+                let m = &self.mods[slot as usize];
+                if m.params[FX_PARAMS - 1] > 0.5 {
+                    continue;
+                }
+                let Some(b) = self.regs.get(m.ins[0] as usize) else { continue };
+                let g = db_gain(m.params[1]);
+                for k in 0..len {
+                    buses.set(lane as usize, at + k as u64, b.l[off + k] * g, b.r[off + k] * g);
+                }
+            }
+        }
         if let Some(ret) = &self.returns {
             let at = ret.at();
             for (i, &reg) in self.sends.iter().enumerate() {
@@ -367,6 +413,20 @@ impl Fx {
                     let v = taps.get(i as usize, k);
                     b.l[k] = v;
                     b.r[k] = v;
+                }
+            }
+        }
+        // what the receives hear
+        if let Some(buses) = &self.buses {
+            let at = buses.at();
+            for m in self.mods.iter().filter(|m| m.kind == FxKind::BusRecv) {
+                let Some(b) = self.regs.get_mut(m.outs[0] as usize) else { continue };
+                let bus = m.params[0].round().max(0.0) as usize;
+                let g = if m.params[FX_PARAMS - 1] > 0.5 { 0.0 } else { db_gain(m.params[1]) };
+                for k in 0..len {
+                    let t = at + k as u64;
+                    b.l[off + k] = buses.get(bus, 0, t) * g;
+                    b.r[off + k] = buses.get(bus, 1, t) * g;
                 }
             }
         }
@@ -457,6 +517,8 @@ impl Fx {
                         out.r[k] += src.r[k] * g;
                     }
                 }
+                // filled before the modules run
+                FxKind::BusRecv => {}
                 FxKind::Split => {
                     let src = input(0);
                     let bal = p[0].clamp(0.0, 1.0);

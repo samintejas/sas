@@ -40,7 +40,7 @@ pub const MAX_ROUTES: usize = 16;
 /// Samples between modulation updates; values glide linearly in between.
 pub const MOD_TICK: u32 = 16;
 /// Most signals a patch sends to its track's fx.
-pub const MAX_EXPORTS: usize = 4;
+pub const MAX_EXPORTS: usize = 8;
 
 /// Most control lanes a patch reads (source modules sending CV).
 pub const MAX_LANES: usize = 4;
@@ -84,6 +84,11 @@ impl Taps {
 
 /// Most signals a track's fx sends back to its patch.
 pub const MAX_BACK: usize = 4;
+/// Most buses a patch receives (see [`crate::Buses`]).
+pub const MAX_BUS_READS: usize = 4;
+/// Signals a [`VKind::BackIn`] can read: those sent back from the track's
+/// fx, then the buses received.
+const MAX_IN: usize = MAX_BACK + MAX_BUS_READS;
 /// How late a signal sent back from a track's fx reaches its patch, in
 /// samples: one internal block. The schedule runs such tracks at most this
 /// many samples at a time, so the fx has always written the sample read.
@@ -227,7 +232,8 @@ pub enum VKind {
     CvToNotes,
     /// Signals sent back from the track's fx, [`BACK_DELAY`] samples late:
     /// no inputs. Out `j`: signal `params[j]` of the patch's
-    /// [`Patch::returns`] (negative: none).
+    /// [`Patch::returns`] (negative: none); a signal `MAX_BACK + i` is
+    /// bus [`Patch::bus_reads`]`[i]`, heard [`crate::BUS_DELAY`] samples late.
     BackIn,
 }
 
@@ -430,6 +436,13 @@ pub struct Patch {
     /// Where the track's fx sends signals back, read by [`VKind::BackIn`]
     /// modules.
     pub returns: Option<Arc<Returns>>,
+    /// Buses the patch hears (at most [`MAX_BUS_READS`]), read by
+    /// [`VKind::BackIn`] signals from [`MAX_BACK`] on.
+    pub bus_reads: Vec<u8>,
+    /// Exports sent to the buses: (export, lane of `buses`).
+    pub sends: Vec<(u8, u8)>,
+    /// The project's buses, if the patch sends or receives.
+    pub buses: Option<Arc<crate::Buses>>,
 }
 
 impl Patch {
@@ -839,7 +852,14 @@ fn sanitize(patch: &mut Patch) {
         }
     }
     patch.exports.truncate(MAX_EXPORTS);
-    if patch.taps.is_none() {
+    if patch.buses.is_none() {
+        patch.sends.clear();
+        patch.bus_reads.clear();
+    }
+    patch.bus_reads.truncate(MAX_BUS_READS);
+    let ne = patch.exports.len();
+    patch.sends.retain(|(e, _)| (*e as usize) < ne);
+    if patch.taps.is_none() && patch.sends.is_empty() {
         patch.exports.clear();
     }
     patch.feedback.retain(|(a, b)| (*a as usize) < MAX_REGS && (*b as usize) < MAX_REGS);
@@ -882,6 +902,21 @@ impl Instrument {
     pub(crate) fn set_returns(&mut self, returns: Arc<Returns>) {
         if let Engine::Patch(v) = &mut self.engine {
             write(&v.0.program).patch.returns = Some(returns);
+        }
+    }
+
+    /// The buses the patch sends to or hears.
+    pub(crate) fn buses(&self) -> Option<Arc<crate::Buses>> {
+        match &self.engine {
+            Engine::Patch(v) => read(&v.0.program).patch.buses.clone(),
+            _ => None,
+        }
+    }
+
+    /// Uses `buses` instead (for a copied schedule).
+    pub(crate) fn set_buses(&mut self, buses: Arc<crate::Buses>) {
+        if let Engine::Patch(v) = &mut self.engine {
+            write(&v.0.program).patch.buses = Some(buses);
         }
     }
 
@@ -1416,6 +1451,13 @@ fn run_native(engine: &mut Engine, sr: f32, out: &mut crate::Buf, off: usize, le
                         t.set(e, off + k, *x);
                     }
                 }
+                if let Some(b) = &program.patch.buses {
+                    let t = voices.0.bus_t(off + k);
+                    for &(e, lane) in &program.patch.sends {
+                        let x = ex[e as usize];
+                        b.set(lane as usize, t, x, x);
+                    }
+                }
             }
         }
         Engine::Drums { kit, level, voices, on, lr, .. } => {
@@ -1543,7 +1585,7 @@ fn run_patch(
     sr: f32,
     ex: &mut [f32; MAX_EXPORTS],
     cv: &Cv,
-    back: &[f32; MAX_BACK],
+    back: &[f32; MAX_IN],
 ) -> (f32, f32) {
     let env = patch.has_env();
     let nv = patch.voices();
@@ -1768,7 +1810,7 @@ fn run_patch(
 }
 
 /// Samples the block runner takes at a time.
-const POLY_BLOCK: usize = 64;
+pub(crate) const POLY_BLOCK: usize = 64;
 
 /// How a patch runs. Modules come in dependency order, so each one can run
 /// a whole block for a voice before the next one starts, reading the block
@@ -1836,7 +1878,7 @@ struct Scratch {
     /// The control lanes over this stretch.
     cv: Cv,
     /// The signals sent back from the track's fx over this stretch.
-    back: [[f32; POLY_BLOCK]; MAX_BACK],
+    back: [[f32; POLY_BLOCK]; MAX_IN],
 }
 
 impl Default for Scratch {
@@ -1851,7 +1893,7 @@ impl Default for Scratch {
             r: [0.0; POLY_BLOCK],
             ex: [[0.0; POLY_BLOCK]; MAX_EXPORTS],
             cv: [[0.0; 4]; MAX_LANES],
-            back: [[0.0; POLY_BLOCK]; MAX_BACK],
+            back: [[0.0; POLY_BLOCK]; MAX_IN],
         }
     }
 }
@@ -1926,6 +1968,9 @@ pub(crate) struct Bank {
     /// block, and at the open stretch's start.
     origin: AtomicU64,
     at: AtomicU64,
+    /// The same for the buses (see [`crate::Buses`]).
+    bus_origin: AtomicU64,
+    bus_at: AtomicU64,
 }
 
 /// An instrument's handle on its voices; a clone copies them.
@@ -1999,6 +2044,8 @@ impl Bank {
             cv: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
             origin: AtomicU64::new(0),
             at: AtomicU64::new(0),
+            bus_origin: AtomicU64::new(0),
+            bus_at: AtomicU64::new(0),
         };
         // locked once here: on some platforms (macOS) a lock allocates on
         // first use, which must not happen on the audio thread
@@ -2022,14 +2069,29 @@ impl Bank {
     /// Sets where the signals sent back from the track's fx stand: the
     /// sample count at offset `off` of this block (see [`Returns`]).
     fn set_origin(&self, off: usize) {
-        let at = read(&self.program).patch.returns.as_ref().map_or(0, |r| r.at());
+        let program = read(&self.program);
+        let at = program.patch.returns.as_ref().map_or(0, |r| r.at());
         self.origin.store(at.wrapping_sub(off as u64), Ordering::Relaxed);
+        let at = program.patch.buses.as_ref().map_or(0, |b| b.at());
+        self.bus_origin.store(at.wrapping_sub(off as u64), Ordering::Relaxed);
     }
 
-    /// The signals sent back at buffer offset `o`.
-    fn back_at(&self, patch: &Patch, o: usize) -> [f32; MAX_BACK] {
+    /// The buses' sample count at buffer offset `o`.
+    fn bus_t(&self, o: usize) -> u64 {
+        self.bus_origin.load(Ordering::Relaxed).wrapping_add(o as u64)
+    }
+
+    /// The signals sent back, and the buses heard, at buffer offset `o`.
+    fn back_at(&self, patch: &Patch, o: usize) -> [f32; MAX_IN] {
         let t = self.origin.load(Ordering::Relaxed).wrapping_add(o as u64);
-        std::array::from_fn(|i| patch.returns.as_ref().map_or(0.0, |r| r.get(i, t)))
+        let bt = self.bus_t(o);
+        std::array::from_fn(|i| match i.checked_sub(MAX_BACK) {
+            None => patch.returns.as_ref().map_or(0.0, |r| r.get(i, t)),
+            Some(j) => match (&patch.buses, patch.bus_reads.get(j)) {
+                (Some(b), Some(&bus)) => b.mono(bus as usize, bt),
+                _ => 0.0,
+            },
+        })
     }
 
     fn cv(&self) -> Cv {
@@ -2072,6 +2134,7 @@ impl Bank {
         let nex = program.patch.exports.len();
         sc.cv = self.cv();
         let at = self.at.load(Ordering::Relaxed);
+        let bat = self.bus_at.load(Ordering::Relaxed);
         let mut done = 0;
         while done < n {
             let k = (n - done).min(POLY_BLOCK);
@@ -2079,6 +2142,13 @@ impl Bank {
                 for (i, b) in sc.back.iter_mut().enumerate().take(ret.len()) {
                     for (j, x) in b[..k].iter_mut().enumerate() {
                         *x = ret.get(i, at + (done + j) as u64);
+                    }
+                }
+            }
+            if let Some(buses) = &program.patch.buses {
+                for (b, &bus) in sc.back[MAX_BACK..].iter_mut().zip(&program.patch.bus_reads) {
+                    for (j, x) in b[..k].iter_mut().enumerate() {
+                        *x = buses.mono(bus as usize, bat + (done + j) as u64);
                     }
                 }
             }
@@ -2107,6 +2177,7 @@ impl Bank {
             let n = (len - done).min(CHUNK);
             self.len.store(n, Ordering::Relaxed);
             self.at.store(self.origin.load(Ordering::Relaxed).wrapping_add((off + done) as u64), Ordering::Relaxed);
+            self.bus_at.store(self.bus_t(off + done), Ordering::Relaxed);
             self.sr.store(sr.to_bits(), Ordering::Relaxed);
             self.left.store(GROUPS, Ordering::Relaxed);
             // a claim reads the counter, so it sees everything stored before it
@@ -2130,11 +2201,20 @@ impl Bank {
                 }
             }
             let program = read(&self.program);
+            let sum = |e: usize, k: usize| all.0.iter().filter(|g| g.sounding).fold(0.0, |v, g| v + g.ex[e][k]);
             if let Some(taps) = &program.patch.taps {
                 for e in 0..program.patch.exports.len() {
                     for k in 0..n {
-                        let v = all.0.iter().filter(|g| g.sounding).fold(0.0, |v, g| v + g.ex[e][k]);
-                        taps.set(e, o + k, v);
+                        taps.set(e, o + k, sum(e, k));
+                    }
+                }
+            }
+            if let Some(buses) = &program.patch.buses {
+                let t = self.bus_t(o);
+                for &(e, lane) in &program.patch.sends {
+                    for k in 0..n {
+                        let v = sum(e as usize, k);
+                        buses.set(lane as usize, t + k as u64, v, v);
                     }
                 }
             }

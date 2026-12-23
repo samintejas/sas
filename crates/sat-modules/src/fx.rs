@@ -52,6 +52,10 @@ pub const RING_MOD: &str = "ring_mod";
 pub const SPLIT: &str = "split";
 /// Two inputs to one output.
 pub const MERGE: &str = "merge";
+/// Passes audio through and sends it to a bus every track can hear.
+pub const FX_SEND: &str = "fx_send";
+/// Hears a bus, a block late.
+pub const FX_RECEIVE: &str = "fx_receive";
 /// A hosted CLAP plugin (its path is the module's `plugin`). Its seven
 /// knobs drive the plugin's first seven parameters, 0–1 across each one's
 /// range.
@@ -63,7 +67,7 @@ pub const BYPASS: &str = "bypass";
 pub const BYPASS_INDEX: u8 = 7;
 
 /// Fx modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 22] = [
+pub const MODULES: [(&str, &str); 24] = [
     (FX_IN, "in"),
     (EQ, "eq"),
     (COMP, "comp"),
@@ -84,6 +88,8 @@ pub const MODULES: [(&str, &str); 22] = [
     (LIMITER, "limiter"),
     (SPLIT, "split"),
     (MERGE, "mix"),
+    (FX_SEND, "send"),
+    (FX_RECEIVE, "receive"),
     (PLUGIN, "plugin"),
     (FX_OUT, "out"),
 ];
@@ -109,7 +115,8 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         FX_IN => &IN_PORTS,
         FX_OUT => &OUT_PORTS,
         EQ | DELAY | REVERB | HALL | FILTER_DELAY | DRIVE | LIMITER | FX_FILTER | CHORUS | FLANGER | PHASER
-        | TREMOLO | CRUSH | UTILITY | PLUGIN => &THROUGH,
+        | TREMOLO | CRUSH | UTILITY | PLUGIN | FX_SEND => &THROUGH,
+        FX_RECEIVE => &IN_PORTS,
         COMP | GATE => &COMP_PORTS,
         RING_MOD => &RING_PORTS,
         SPLIT => &SPLIT_PORTS,
@@ -263,6 +270,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         UTILITY => &UTILITY_P,
         RING_MOD => &RING_P,
         PLUGIN => &PLUGIN_P,
+        FX_SEND | FX_RECEIVE => &crate::bus::FX_BUS_P,
         _ => &[],
     }
 }

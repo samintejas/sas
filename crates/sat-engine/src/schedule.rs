@@ -713,8 +713,9 @@ impl ScheduleBuilder {
 
 /// How often lane-driven parameters are set, in timeline samples.
 pub const AUTO_STEP: i64 = 64;
-// the lane grid also keeps jobs within the fx-to-patch delay
+// the lane grid also keeps jobs within the fx-to-patch and bus delays
 const _: () = assert!(AUTO_STEP as usize <= crate::BACK_DELAY);
+const _: () = assert!(AUTO_STEP as usize <= crate::BUS_DELAY);
 
 /// A clip's lane for one parameter, as a [`ParamAuto`] plays it: points
 /// in samples from the clip's start.
@@ -1216,7 +1217,8 @@ impl Schedule {
             if !self.graph.back {
                 return self.run_nodes(Job { off, len, pos, recording }, pool);
             }
-            // an fx sending back to its patch: no job longer than the delay
+            // an fx sending back to its patch, or buses between tracks: no
+            // job longer than the delay
             let mut k = 0;
             while k < len {
                 let n = (len - k).min(crate::BACK_DELAY);
@@ -1240,9 +1242,15 @@ impl Schedule {
     }
 
     fn run_nodes(&mut self, job: Job, pool: Option<&mut Pool>) {
+        if let Some(b) = &self.graph.buses {
+            b.clear(job.len);
+        }
         match pool {
             Some(pool) if job.len >= MIN_PARALLEL_LEN => pool.run(&self.graph, job),
             _ => self.graph_mut().run_serial(job),
+        }
+        if let Some(b) = &self.graph.buses {
+            b.advance(job.len);
         }
     }
 

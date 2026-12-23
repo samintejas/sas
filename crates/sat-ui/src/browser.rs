@@ -54,6 +54,7 @@ pub fn module_cat(kind: &str) -> Option<&'static str> {
         i::RANDOM | i::SAMPLE_HOLD => "random",
         i::FOLD | i::RING | fx::DRIVE | fx::CRUSH | fx::RING_MOD => "shaper",
         i::MIXER | i::CV_MIX | i::SPREAD | fx::SPLIT | fx::MERGE | fx::UTILITY => "mix",
+        i::BUS_SEND | i::BUS_RECEIVE | fx::FX_SEND | fx::FX_RECEIVE => "mix",
         i::ATTEN | i::SLEW | fx::COMP | fx::LIMITER => "level",
         i::QUANTIZE => "pitch",
         i::COMPARE | i::LOGIC | i::CLOCK_DIV => "logic",
