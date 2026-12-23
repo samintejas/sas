@@ -2,7 +2,7 @@
 //! value maps to a height in its lane, and breakpoint edits as pure functions.
 
 use sat_doc::sat_time::Ticks;
-use sat_doc::{Breakpoint, Curve, Document, Lane, ParamTarget, TrackId};
+use sat_doc::{Breakpoint, Curve, Document, Lane, Op, ParamTarget, TrackId, TrackKind};
 use vello::kurbo::Rect;
 
 use crate::controls;
@@ -12,13 +12,51 @@ pub fn lane_targets(t: TrackId) -> [ParamTarget; 2] {
     [ParamTarget::Gain(t), ParamTarget::Pan(t)]
 }
 
+/// The sends `t` has or could have, one per return in order. A send is made
+/// (silent) when its lane is added.
+pub fn send_targets(doc: &Document, t: TrackId) -> Vec<ParamTarget> {
+    let sends = doc.tracks.get(&t).is_some_and(|x| matches!(x.kind, TrackKind::Track | TrackKind::Group));
+    if !sends {
+        return Vec::new();
+    }
+    crate::mixer::returns(doc).into_iter().map(|r| ParamTarget::SendLevel { track: t, target: r }).collect()
+}
+
+/// What the send to `ret` is called: its letter in the mixer and the
+/// return's name, "send a · hall".
+pub fn send_name(doc: &Document, ret: TrackId) -> String {
+    let i = crate::mixer::returns(doc).iter().position(|r| *r == ret).unwrap_or(0);
+    let name = doc.tracks.get(&ret).map_or("", |t| t.name.as_str());
+    format!("send {} · {name}", crate::mixer::send_letter(i))
+}
+
+/// The op that gives `target` something to drive, if it is a send its track
+/// does not have yet: the send, silent.
+pub fn missing_send(doc: &Document, target: &ParamTarget) -> Option<Op> {
+    match target {
+        ParamTarget::SendLevel { track, target: ret } if doc.base_value(target).is_none() => {
+            Some(Op::AddSend { track: *track, target: *ret, level_db: controls::SILENT_DB, pre_fader: false })
+        }
+        _ => None,
+    }
+}
+
 /// Everything on track `t` an arrangement lane can drive, as (target or
-/// heading, label), in order: gain and pan, then the track's macros and
-/// the parameters of its instrument and fx modules.
+/// heading, label), in order: gain, pan and sends, then the track's macros
+/// and the parameters of its instrument and fx modules.
 pub fn track_targets(doc: &Document, t: TrackId) -> Vec<(Option<ParamTarget>, String)> {
     let mut out: Vec<(Option<ParamTarget>, String)> =
         lane_targets(t).into_iter().map(|x| (Some(x.clone()), target_name(&x).to_string())).collect();
-    out.extend(crate::piano_roll::cc_targets(doc, t));
+    out.extend(send_targets(doc, t).into_iter().map(|x| {
+        let name = lane_name(doc, &x);
+        (Some(x), name)
+    }));
+    // the sends it has are among these too
+    let rest = crate::piano_roll::cc_targets(doc, t);
+    out.extend(rest.into_iter().filter(|(x, l)| match x {
+        Some(x) => !matches!(x, ParamTarget::SendLevel { .. }),
+        None => l != crate::piano_roll::SENDS,
+    }));
     out
 }
 

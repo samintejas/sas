@@ -186,6 +186,31 @@ fn sends_go_to_returns_and_vanish_with_them() {
 }
 
 #[test]
+fn a_vca_takes_tracks_and_lets_them_go_with_it() {
+    let mut f = fixture();
+    let (v, op) = Op::add_bus(TrackKind::Vca, "vca", None, 1);
+    f.h.apply("vca", [op]).unwrap();
+    assert!(f.h.doc().tracks[&v].fx_zones.is_empty(), "no audio, no patch");
+    f.h.apply("on", [Op::SetVca { id: f.track, vca: Some(v) }]).unwrap();
+    assert_eq!(f.h.doc().tracks[&f.track].vca, Some(v));
+    let json = serde_json::to_string(f.h.doc()).unwrap();
+    assert_eq!(serde_json::from_str::<Document>(&json).unwrap(), *f.h.doc());
+    let master = f.h.doc().master;
+    for bad in [
+        Op::SetVca { id: v, vca: Some(v) },
+        Op::SetVca { id: master, vca: Some(v) },
+        Op::SetVca { id: f.track, vca: Some(master) },
+        Op::AddSend { track: v, target: v, level_db: 0.0, pre_fader: false },
+        Op::AddFxZone { id: ZoneId::new(), track: v, index: 0 },
+        Op::SetTrackFlag { id: v, flag: TrackFlag::Arm, on: true },
+    ] {
+        assert!(f.h.apply("bad", [bad.clone()]).is_err(), "{bad:?}");
+    }
+    f.h.apply("rm", [Op::RemoveTrack { id: v }]).unwrap();
+    assert_eq!(f.h.doc().tracks[&f.track].vca, None);
+}
+
+#[test]
 fn value_changes_are_not_structural() {
     let mut f = fixture();
     let tx = f.h.apply("knob", [Op::SetValue { target: ParamTarget::Gain(f.track), value: -4.5 }]).unwrap();

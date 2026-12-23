@@ -23,6 +23,7 @@
 //! `SAT_FEEDBACK=1` cables the selected clip's patch vca back into its mixer (a feedback cable).
 //! `SAT_GROUP=closed|open|knobs` groups the selected clip's patch filter, vca and adsr (shown as one card, opened, or with four knobs and a port on its card).
 //! `SAT_BACK=1` cables a delay in the selected clip's track fx back into its patch mixer (a block late).
+//! `SAT_VCA=1` puts some of the demo's tracks on two VCAs; `SAT_MIXER_X=<px>` scrolls the mixer.
 //! `SAT_BUS=1` gives the selected clip's track fx a send to bus 2 and a comp whose side chain hears bus 1.
 //! `SAT_LIVE=1` plays the selected clip from a new euclid whose pulses an lfo moves (a live source).
 //! `SAT_LAYERS=1` gives the selected clip's sampler two more samplers of the same sound, and a note split
@@ -37,7 +38,7 @@
 //! `SAT_DOCK=outliner` puts the outliner in the left sidebar; `SAT_FOLDS=<mask>`
 //! folds inspector sections; `SAT_UI_SCALE` sets the interface scale (0.9).
 //! `SAT_LAUNCHER=0` hides the clip launcher beside the arrangement (shown, with the verse playing, by default);
-//! `SAT_TRACK_H` and `SAT_PX_PER_BAR` set the arrange zoom.
+//! `SAT_TRACK_H` and `SAT_PX_PER_BAR` set the arrange zoom, `SAT_ARRANGE_Y` its scroll.
 //! `SAT_SOURCE=<module name>` picks that source's tab in the clip panel (the selected clip's).
 //! `SAT_KEY=<root>,<scale>` sets the project key (indexes into the scale
 //! lists); `SAT_ROLL=<words>` sets the piano roll: `fold`, `inkey`, `menu`
@@ -84,6 +85,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         device: "built-in output".into(),
         sample_rate: 48000.0,
         latency_ms: 10.7,
+        compensation: (72, 1.5),
         buffer: Some(1024),
         frames: 1024,
         xruns: 0,
@@ -689,6 +691,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         demo.doc = h.doc().clone();
     }
+    if let Some(y) = std::env::var("SAT_ARRANGE_Y").ok().and_then(|v| v.parse().ok()) {
+        state.scroll_y = y;
+    }
+    if std::env::var_os("SAT_VCA").is_some() {
+        use sat_doc::{Curve, LaneId, Op, ParamTarget, TrackKind};
+        let named = |n: &str| demo.doc.tracks.values().find(|t| t.name == n).expect("a demo track").id;
+        let mut ops = Vec::new();
+        for (name, color, gain, on) in
+            [("low end", 1, -2.0, vec!["kit", "808"]), ("melody", 3, -5.0, vec!["arp", "lead", "bells"])]
+        {
+            let (v, op) = Op::add_bus(TrackKind::Vca, name, None, 99);
+            ops.extend([op, Op::SetTrackColor { id: v, color: sat_doc::Color(color) }]);
+            ops.push(Op::SetValue { target: ParamTarget::Gain(v), value: gain });
+            ops.extend(on.into_iter().map(|t| Op::SetVca { id: named(t), vca: Some(v) }));
+            let id = LaneId::new();
+            let at = |bar: i64, value: f32| sat_doc::Breakpoint {
+                tick: Ticks(bar * 4 * sat_doc::sat_time::PPQ),
+                value,
+                curve: Curve::Linear,
+            };
+            ops.push(Op::AddLane { id, target: ParamTarget::Gain(v) });
+            ops.push(Op::SetLanePoints {
+                id,
+                points: [at(0, gain - 14.0), at(6, gain), at(16, gain)].into_iter().collect(),
+            });
+        }
+        let mut h = sat_doc::History::new(demo.doc.clone(), 4);
+        h.apply("vcas", ops).unwrap();
+        demo.doc = h.doc().clone();
+    }
     if std::env::var_os("SAT_BUS").is_some() {
         use sat_doc::{Op, ParamTarget, PortRef};
         use sat_modules::{bus, fx};
@@ -959,7 +991,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         midi_map: std::env::var("SAT_MIDI_MAP").ok().map(|v| (!v.is_empty()).then_some(v)),
         ui_scale: scale_ui,
         panel,
-        mixer_scroll: 0.0,
+        mixer_scroll: std::env::var("SAT_MIXER_X").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
         levels: &levels,
         live_mods: &live_mods,
         edited: false,

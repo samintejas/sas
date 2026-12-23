@@ -126,7 +126,10 @@ pub const SYNTH_TRACK: &str = "track:synth";
 pub const GROUP: &str = "track:group";
 /// A return.
 pub const RETURN: &str = "track:return";
-const TRACKS: [(&str, &str); 3] = [(SYNTH_TRACK, "synth track"), (GROUP, "group"), (RETURN, "return")];
+/// A VCA.
+pub const VCA: &str = "track:vca";
+const TRACKS: [(&str, &str); 4] =
+    [(SYNTH_TRACK, "synth track"), (GROUP, "group"), (RETURN, "return"), (VCA, "vca fader")];
 
 /// The kind of track a track item adds.
 pub fn track_kind(item: &str) -> Option<TrackKind> {
@@ -134,6 +137,7 @@ pub fn track_kind(item: &str) -> Option<TrackKind> {
         SYNTH_TRACK => Some(TrackKind::Track),
         GROUP => Some(TrackKind::Group),
         RETURN => Some(TrackKind::Return),
+        VCA => Some(TrackKind::Vca),
         _ => None,
     }
 }

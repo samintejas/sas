@@ -81,7 +81,7 @@ pub struct ClipProps {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
     // --- tracks ---
-    /// Adds a track, group or return under `parent` at `index` (clamped).
+    /// Adds a track, group, return or VCA under `parent` at `index` (clamped).
     AddTrack {
         id: TrackId,
         kind: TrackKind,
@@ -105,9 +105,13 @@ pub enum Op {
     SetMonitor { id: TrackId, monitor: Monitor },
     /// Freezes a track to a render in the audio pool, or unfreezes it.
     SetFrozen { id: TrackId, frozen: Option<Frozen> },
+    /// Assigns a track, group or return to a VCA, or to none.
+    SetVca { id: TrackId, vca: Option<TrackId> },
     /// Adds a send to a return.
     AddSend { track: TrackId, target: TrackId, level_db: f32, pre_fader: bool },
-    /// Removes a send.
+    /// Takes a send before (or after) the fader.
+    SetSendPre { track: TrackId, target: TrackId, pre_fader: bool },
+    /// Removes a send, with its automation.
     RemoveSend { track: TrackId, target: TrackId },
 
     // --- grids and modules ---
@@ -160,7 +164,7 @@ pub enum Op {
     SetClipSource { clip: ClipId, module: ModuleId, on: bool },
     /// Makes a clip an audio clip (takes and comp), or a notes clip with `None`.
     SetClipAudio { clip: ClipId, audio: Option<AudioClip> },
-    /// Replaces a clip's envelope for its track's gain, pan, or a macro or
+    /// Replaces a clip's envelope for its track's gain, pan, a send, or a macro or
     /// module parameter on one of its grids (sorted by the
     /// reducer); no points removes it.
     SetClipEnvelope { clip: ClipId, target: ParamTarget, points: Vector<Breakpoint> },
@@ -190,7 +194,7 @@ pub enum Op {
     /// Puts a clip in a session slot, or empties it with `None`.
     SetSlot { scene: SceneId, track: TrackId, clip: Option<ClipId> },
     /// Makes a clip an automation clip for one of its track's parameters
-    /// (gain, pan, a macro or a module parameter), or a plain clip again
+    /// (gain, pan, a send, a macro or a module parameter), or a plain clip again
     /// with `None` (which empties its automation slots).
     SetClipAuto { clip: ClipId, target: Option<ParamTarget> },
     /// Puts an automation clip in its parameter's launcher slot in a
@@ -386,11 +390,28 @@ fn drop_auto_clips(d: &mut Document, gone: impl Fn(&ParamTarget) -> bool) {
     }
 }
 
+/// Removes everything that drives send `target`: its lane, automation
+/// clips, clip envelopes, snapshots and controller knob.
+fn drop_send_target(d: &mut Document, target: &ParamTarget) {
+    d.lanes.retain(|_, l| l.target != *target);
+    d.midi_map.retain(|_, t| t != target);
+    drop_auto_clips(d, |t| t == target);
+    d.clips.update_where(
+        |c| c.envelopes.contains_key(target) || c.snapshot.contains_key(target),
+        |c| {
+            c.envelopes.remove(target);
+            c.snapshot.remove(target);
+        },
+    );
+}
+
 /// Whether `target` is one of `track`'s own parameters a clip can carry:
-/// its gain or pan, or a macro or module parameter on one of its grids.
+/// its gain, pan or one of its sends, or a macro or module parameter on one
+/// of its grids.
 fn own_target(d: &Document, track: TrackId, target: &ParamTarget) -> bool {
     match target {
         ParamTarget::Gain(t) | ParamTarget::Pan(t) => *t == track,
+        ParamTarget::SendLevel { track: t, .. } => *t == track && d.base_value(target).is_some(),
         ParamTarget::Module { .. } | ParamTarget::Macro { .. } => d.target_track(target) == Some(track),
         _ => false,
     }
@@ -431,7 +452,13 @@ fn drop_track(d: &mut Document, id: TrackId) {
         drop_grid(d, g);
     }
     d.slots.retain(|(_, tr), _| *tr != id);
+    let senders: Vec<TrackId> =
+        d.tracks.values().filter(|t| t.sends.iter().any(|s| s.target == id)).map(|t| t.id).collect();
+    for s in senders {
+        drop_send_target(d, &ParamTarget::SendLevel { track: s, target: id });
+    }
     d.tracks.update_where(|t| t.sends.iter().any(|s| s.target == id), |t| t.sends.retain(|s| s.target != id));
+    d.tracks.update_where(|t| t.vca == Some(id), |t| t.vca = None);
     remove_from(children_mut(d, t.parent), &id);
     d.tracks.remove(&id);
 }
@@ -459,8 +486,8 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                 return Err(OpError::NotAllowed("there is only one master"));
             }
             check_parent(d, parent)?;
-            if kind == TrackKind::Return && parent.is_some() {
-                return Err(OpError::NotAllowed("returns live at the top level"));
+            if kind.top_level() && parent.is_some() {
+                return Err(OpError::NotAllowed("returns and VCAs live at the top level"));
             }
             let (src, ins) = match (kind.has_clips(), grids.source, grids.instrument) {
                 (true, Some(s), Some(i)) => (Some(s), Some(i)),
@@ -468,7 +495,11 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                 (false, None, None) => (None, None),
                 (false, _, _) => return Err(OpError::NotAllowed("only tracks have source and instrument grids")),
             };
-            let mut new_grids = vec![(grids.fx, ZoneKind::Fx)];
+            // a VCA passes no audio: it has no patch
+            let mut new_grids = Vec::new();
+            if kind.has_audio() {
+                new_grids.push((grids.fx, ZoneKind::Fx));
+            }
             if let (Some(s), Some(i)) = (src, ins) {
                 new_grids.push((s, ZoneKind::Source));
                 new_grids.push((i, ZoneKind::Instrument));
@@ -495,9 +526,10 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     sends: Vector::new(),
                     source_zone: src,
                     instrument_zone: ins,
-                    fx_zones: Vector::unit(grids.fx),
+                    fx_zones: if kind.has_audio() { Vector::unit(grids.fx) } else { Vector::new() },
                     armed: false,
                     monitor: if kind.has_clips() { Monitor::Auto } else { Monitor::Off },
+                    vca: None,
                     frozen: None,
                 },
             );
@@ -516,8 +548,8 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             if t.kind == TrackKind::Master {
                 return Err(OpError::NotAllowed("master cannot move"));
             }
-            if t.kind == TrackKind::Return && parent.is_some() {
-                return Err(OpError::NotAllowed("returns live at the top level"));
+            if t.kind.top_level() && parent.is_some() {
+                return Err(OpError::NotAllowed("returns and VCAs live at the top level"));
             }
             check_parent(d, parent)?;
             if let Some(p) = parent
@@ -576,10 +608,22 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             d.tracks.get_mut(&id).unwrap().frozen = frozen;
             Structure
         }
+        Op::SetVca { id, vca } => {
+            if !track(d, id)?.kind.takes_vca() {
+                return Err(OpError::NotAllowed("the master and VCAs take no VCA"));
+            }
+            if let Some(v) = vca
+                && track(d, v)?.kind != TrackKind::Vca
+            {
+                return Err(OpError::NotAllowed("not a VCA"));
+            }
+            d.tracks.get_mut(&id).unwrap().vca = vca;
+            Structure
+        }
         Op::AddSend { track: from, target, level_db, pre_fader } => {
             finite(level_db, "send level")?;
             let t = track(d, from)?;
-            if t.kind == TrackKind::Master || t.kind == TrackKind::Return && from == target {
+            if matches!(t.kind, TrackKind::Master | TrackKind::Vca) || t.kind == TrackKind::Return && from == target {
                 return Err(OpError::NotAllowed("cannot send from here"));
             }
             if track(d, target)?.kind != TrackKind::Return {
@@ -600,11 +644,20 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                 return Err(nf("send to", target));
             }
             d.tracks.get_mut(&from).unwrap().sends.retain(|s| s.target != target);
-            d.lanes.retain(|_, l| l.target != ParamTarget::SendLevel { track: from, target });
+            drop_send_target(d, &ParamTarget::SendLevel { track: from, target });
+            Structure
+        }
+        Op::SetSendPre { track: from, target, pre_fader } => {
+            track(d, from)?;
+            let t = d.tracks.get_mut(&from).unwrap();
+            let s = t.sends.iter_mut().find(|s| s.target == target).ok_or_else(|| nf("send to", target))?;
+            s.pre_fader = pre_fader;
             Structure
         }
         Op::AddFxZone { id, track: t, index } => {
-            track(d, t)?;
+            if !track(d, t)?.kind.has_audio() {
+                return Err(OpError::NotAllowed("a VCA has no fx"));
+            }
             check_grid_free(d, id)?;
             d.zones.insert(id, Zone::new(id, t, ZoneKind::Fx));
             insert_at(&mut d.tracks.get_mut(&t).unwrap().fx_zones, index, id);
@@ -970,7 +1023,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             let c = d.clips.get(&clip).ok_or_else(|| nf("clip", clip))?;
             if !own_target(d, c.track, &target) {
                 return Err(OpError::NotAllowed(
-                    "a clip carries envelopes for its own track's gain, pan, macros and module parameters",
+                    "a clip carries envelopes for its own track's gain, pan, sends, macros and module parameters",
                 ));
             }
             for p in points.iter() {
@@ -1158,7 +1211,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             if let Some(t) = &target {
                 if !own_target(d, c.track, t) {
                     return Err(OpError::NotAllowed(
-                        "an automation clip drives its own track's gain, pan, a macro or a module parameter",
+                        "an automation clip drives its own track's gain, pan, a send, a macro or a module parameter",
                     ));
                 }
                 if c.audio.is_some() || d.inlet_cable(clip).is_some() || !c.sources.is_empty() {

@@ -21,6 +21,7 @@ mod automation;
 mod bus;
 mod fx;
 mod instrument;
+mod latency;
 mod metronome;
 mod midi_in;
 mod monitor;
@@ -50,6 +51,7 @@ pub use onsets::{MIN_GAP_S, onsets};
 pub use parallel::{MAX_WORKERS, auto_workers, workers_for};
 pub use player::{AudioPlayer, AudioSeg, GRAIN, WarpMap};
 pub use sampler::{PlayMode, SLICE_BASE, Sample};
+pub use sat_dsp::loudness::{Loudness, LoudnessReading};
 pub use schedule::{AutoClips, AutoSpan, ClipAuto, ClipEnvelope, LaneLaunch, MOD_TERMS, ModCurve, ParamAuto, ParamMod};
 pub use schedule::{Buf, Meter, NodeId, NodeKind, Param, Schedule, ScheduleBuilder, ScheduleError, Strip, db_to_gain};
 pub use sequencer::SessionClip;
@@ -155,6 +157,9 @@ pub enum Command {
         /// Linear level.
         level: f32,
     },
+    /// Starts the integrated loudness and the true peak again (as Play and
+    /// CountIn do).
+    ResetLoudness,
     /// Counts in before playing: clicks for `len` samples (one every
     /// `step`, `per_bar` to the bar), then the transport starts. Recording
     /// can be switched on before it.
@@ -190,9 +195,25 @@ pub struct Telemetry {
     peak_r: AtomicU32,
     blocks: AtomicU32,
     count_in: AtomicI64,
+    /// Momentary, short-term and integrated loudness, and true peak.
+    loudness: [AtomicU32; 4],
 }
 
 impl Telemetry {
+    /// The master's loudness, once the engine measures it
+    /// ([`Engine::with_loudness`]).
+    pub fn loudness(&self) -> LoudnessReading {
+        let [momentary, short, integrated, peak] =
+            [0, 1, 2, 3].map(|i| f32::from_bits(self.loudness[i].load(Ordering::Relaxed)));
+        LoudnessReading { momentary, short, integrated, peak }
+    }
+
+    fn set_loudness(&self, r: LoudnessReading) {
+        for (a, v) in self.loudness.iter().zip([r.momentary, r.short, r.integrated, r.peak]) {
+            a.store(v.to_bits(), Ordering::Relaxed);
+        }
+    }
+
     /// Playhead in timeline samples.
     pub fn playhead(&self) -> i64 {
         self.playhead.load(Ordering::Relaxed)
@@ -243,6 +264,8 @@ pub struct Engine {
     /// Clicks starting in the block being run: (offset, downbeat).
     clicks: [(usize, bool); metronome::MAX_CLICKS],
     n_clicks: usize,
+    /// Measures what the schedule puts out (without the metronome).
+    loudness: Option<Box<Loudness>>,
     tel: Arc<Telemetry>,
 }
 
@@ -306,8 +329,10 @@ pub fn engine(sched: Schedule, capacity: usize) -> (Engine, EngineHandle) {
         count_in: None,
         clicks: [(0, false); metronome::MAX_CLICKS],
         n_clicks: 0,
+        loudness: None,
         tel: tel.clone(),
     };
+    tel.set_loudness(LoudnessReading::default());
     (e, EngineHandle { tx, garbage: grx, heard: hrx, tel })
 }
 
@@ -324,6 +349,19 @@ impl Engine {
             self.pool = Some(parallel::Pool::new(n, Arc::new(setup)));
         }
         self
+    }
+
+    /// Measures the output's loudness and true peak into the telemetry.
+    /// Call it before handing the engine to the audio thread: it allocates.
+    pub fn with_loudness(mut self) -> Engine {
+        self.loudness = Some(Box::new(Loudness::new(self.sched.sample_rate())));
+        self
+    }
+
+    fn reset_loudness(&mut self) {
+        if let Some(m) = &mut self.loudness {
+            m.reset();
+        }
     }
 
     /// Worker threads running beside the audio thread.
@@ -356,7 +394,11 @@ impl Engine {
                 Command::SetParam { node, param, value } => {
                     self.sched.set_param(node, param, value);
                 }
-                Command::Play => self.playing = true,
+                Command::Play => {
+                    self.playing = true;
+                    self.sched.wrap = None;
+                    self.reset_loudness();
+                }
                 Command::Stop => {
                     self.playing = false;
                     self.count_in = None;
@@ -364,6 +406,7 @@ impl Engine {
                 }
                 Command::Locate(p) => {
                     self.pos = p;
+                    self.sched.wrap = None;
                     self.sched.all_notes_off();
                 }
                 Command::SetLoop(r) => self.loop_range = r.filter(|(s, e)| e > s),
@@ -389,8 +432,10 @@ impl Engine {
                     self.click_on = on;
                     self.click_level = level.clamp(0.0, 2.0);
                 }
+                Command::ResetLoudness => self.reset_loudness(),
                 Command::CountIn { len, step, per_bar } => {
                     if !self.playing && len > 0 {
+                        self.reset_loudness();
                         self.count_in = Some(metronome::CountIn {
                             left: len,
                             done: 0,
@@ -434,21 +479,27 @@ impl Engine {
             let out = self.sched.output();
             left[done..done + n].copy_from_slice(&out.l[..n]);
             right[done..done + n].copy_from_slice(&out.r[..n]);
+            if let Some(m) = &mut self.loudness {
+                m.process(&out.l[..n], &out.r[..n], self.playing);
+            }
             // the metronome, after the master
             let mut from = 0;
             for i in 0..self.n_clicks {
                 let (at, accent) = self.clicks[i];
                 let at = at.min(n);
-                self.click.mix(&mut left[done + from..done + at], &mut right[done + from..done + at]);
+                self.mix_click(&mut left[done + from..done + at], &mut right[done + from..done + at]);
                 self.click.start(accent, self.click_level, self.sched.sample_rate());
                 from = at;
             }
-            self.click.mix(&mut left[done + from..done + n], &mut right[done + from..done + n]);
+            self.mix_click(&mut left[done + from..done + n], &mut right[done + from..done + n]);
             for k in done..done + n {
                 pl = pl.max(left[k].abs());
                 pr = pr.max(right[k].abs());
             }
             done += n;
+        }
+        if let Some(m) = &self.loudness {
+            self.tel.set_loudness(m.reading());
         }
         self.tel.count_in.store(self.count_in.map_or(0, |c| c.left), Ordering::Relaxed);
         self.tel.playhead.store(self.pos, Ordering::Relaxed);
@@ -456,6 +507,23 @@ impl Engine {
         self.tel.peak_l.store(pl.to_bits(), Ordering::Relaxed);
         self.tel.peak_r.store(pr.to_bits(), Ordering::Relaxed);
         self.tel.blocks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Adds the metronome, as late as the schedule's output is.
+    fn mix_click(&mut self, left: &mut [f32], right: &mut [f32]) {
+        if self.sched.latency() == 0 {
+            return self.click.mix(left, right);
+        }
+        const N: usize = 64;
+        for (l, r) in left.chunks_mut(N).zip(right.chunks_mut(N)) {
+            let (mut cl, mut cr) = ([0.0f32; N], [0.0f32; N]);
+            self.click.mix(&mut cl[..l.len()], &mut cr[..r.len()]);
+            for (k, (l, r)) in l.iter_mut().zip(r).enumerate() {
+                let (a, b) = self.sched.click_line.step(cl[k], cr[k]);
+                *l += a;
+                *r += b;
+            }
+        }
     }
 
     /// Runs one block of `n` frames, splitting it where the loop wraps.
@@ -508,6 +576,7 @@ impl Engine {
                 && self.pos >= e
             {
                 self.pos = s;
+                self.sched.wrap = Some((s, e));
             }
         }
     }
@@ -539,11 +608,14 @@ impl Engine {
 }
 
 /// Renders `frames` of `sched` offline from timeline sample `start`, in
-/// blocks of `block` frames. Returns (left, right).
+/// blocks of `block` frames. Returns (left, right), starting with what
+/// plays at `start` however late the schedule's output is.
 pub fn render(sched: Schedule, start: i64, frames: usize, block: usize) -> (Vec<f32>, Vec<f32>) {
     let (mut e, mut h) = engine(sched, 4);
     h.send(Command::Locate(start)).expect("fresh ring");
     h.send(Command::Play).expect("fresh ring");
+    let late = e.sched.latency();
+    let frames = frames + late;
     let mut l = vec![0.0; frames];
     let mut r = vec![0.0; frames];
     let block = block.max(1);
@@ -553,6 +625,8 @@ pub fn render(sched: Schedule, start: i64, frames: usize, block: usize) -> (Vec<
         e.process(&mut l[i..i + n], &mut r[i..i + n]);
         i += n;
     }
+    l.drain(..late);
+    r.drain(..late);
     (l, r)
 }
 
@@ -760,5 +834,33 @@ mod metronome_tests {
         h.send(Command::Stop).unwrap();
         run(&mut e, 3000);
         assert!(!e.tel.playing());
+    }
+
+    #[test]
+    fn loudness_is_measured_without_the_metronome_and_starts_again_with_play() {
+        let mut b = ScheduleBuilder::new(48_000.0, 256);
+        let s = NodeId(1);
+        b.node(s, NodeKind::Synth(Box::new(Synth::new(Vec::new(), Wave::Saw, 0.5))), vec![]);
+        b.clicks(ClickGrid::new(vec![(0, true), (1000, false)], 1000.0, 4, 1));
+        let (e, mut h) = engine(b.build(s).unwrap(), 16);
+        let mut e = e.with_loudness();
+        h.send(Command::Metronome { on: true, level: 1.0 }).unwrap();
+        h.send(Command::Play).unwrap();
+        run(&mut e, 48_000);
+        let quiet = h.telemetry().loudness();
+        assert_eq!(quiet, LoudnessReading::default(), "only the click sounds");
+        h.send(Command::Live { node: s, pitch: 60, velocity: 1.0, on: true }).unwrap();
+        run(&mut e, 48_000);
+        let r = h.telemetry().loudness();
+        assert!(r.momentary > -40.0 && r.integrated > -40.0 && r.peak > -40.0, "{r:?}");
+        // stopped, the total stays; playing again starts it again
+        h.send(Command::Stop).unwrap();
+        run(&mut e, 4 * 48_000);
+        let after = h.telemetry().loudness();
+        assert_eq!((after.integrated, after.peak), (r.integrated, r.peak));
+        assert!(after.short < -70.0);
+        h.send(Command::Play).unwrap();
+        run(&mut e, 256);
+        assert_eq!(h.telemetry().loudness().integrated, f32::NEG_INFINITY);
     }
 }

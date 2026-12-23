@@ -6,6 +6,7 @@
 use sat_theme::{Rgba, Theme};
 use vello::kurbo::{Point, Rect};
 
+use crate::mixer::Level;
 use crate::paint::{Align, Painter, TextStyle};
 
 /// The top of fader travel, in dB.
@@ -83,16 +84,39 @@ pub fn knob(p: &mut Painter<'_>, c: Point, size: f64, value: f64, color: Rgba) {
     p.line(Point::new(c.x + co * r0, c.y + s * r0), Point::new(c.x + co * r1, c.y + s * r1), 1.6, Rgba::hex(0xececec));
 }
 
-/// A two-bar stereo meter filling `r` (bars side by side, 2 px apart).
-pub fn meter(p: &mut Painter<'_>, r: Rect, l: f64, rr: f64) {
+/// A two-bar stereo meter filling `r` (bars side by side, 2 px apart): the
+/// RMS level solid, the peak above it fainter, and a line where it peaked.
+pub fn meter(p: &mut Painter<'_>, r: Rect, v: &Level) {
     let bw = ((r.width() - 2.0) / 2.0).max(1.0);
     let stops = [(0.0, Rgba::hex(0x4caf50)), (0.75, Rgba::hex(0xc9c040)), (1.0, Rgba::hex(0xe05a5a))];
-    for (i, v) in [l, rr].into_iter().enumerate() {
+    let faint = stops.map(|(o, c)| (o, c.mix(Rgba::hex(0x161616), 0.5)));
+    let sides = [(v.peak.0, v.rms.0, v.hold.0), (v.peak.1, v.rms.1, v.hold.1)];
+    for (i, (peak, rms, hold)) in sides.into_iter().enumerate() {
         let x = r.x0 + i as f64 * (bw + 2.0);
         let full = Rect::new(x, r.y0, x + bw, r.y1);
         p.rrect(full, 1.0, Rgba::hex(0x161616));
-        let h = r.height() * v.clamp(0.0, 1.0);
-        p.vgradient(Rect::new(x, r.y1 - h, x + bw, r.y1), full, 1.0, &stops);
+        let y = |v: f32| r.y1 - r.height() * meter_pos(v);
+        p.vgradient(Rect::new(x, y(peak), x + bw, r.y1), full, 1.0, &faint);
+        p.vgradient(Rect::new(x, y(rms.min(peak)), x + bw, r.y1), full, 1.0, &stops);
+        if hold > 0.0 {
+            let y = y(hold).min(r.y1 - 1.0);
+            let col = if hold > 1.0 { stops[2].1 } else { Rgba::hex(0xd8d8d8) };
+            p.rect(Rect::new(x, y, x + bw, y + 1.0), col);
+        }
+    }
+}
+
+/// The dB marks beside the meter at `r`, as many as fit.
+pub fn meter_scale(p: &mut Painter<'_>, r: Rect, color: Rgba) {
+    let mut last = f64::NEG_INFINITY;
+    for db in [0, -6, -12, -24, -36] {
+        let y = r.y1 - r.height() * fader_pos(db as f32);
+        if y - last < 11.0 {
+            continue;
+        }
+        last = y;
+        p.rect(Rect::new(r.x1 + 1.0, y - 0.5, r.x1 + 4.0, y + 0.5), color);
+        p.text(r.x1 + 6.0, y, &(-db).to_string(), &TextStyle::mono(8.5, color), Align::Left);
     }
 }
 

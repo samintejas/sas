@@ -4,10 +4,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, PoisonError};
 
 use crate::automation::Automation;
+use crate::latency::{Behind, Line};
 use crate::parallel::{Graph, Job, MIN_PARALLEL_LEN, Pool};
 use crate::synth::{Synth, SynthParam};
 
-/// A stereo peak meter a strip writes on the audio thread and the UI reads.
+/// A stereo meter a strip writes on the audio thread and the UI reads: peaks
+/// and the RMS level.
 ///
 /// The strip keeps the highest peak since the last [`Meter::take`], so the UI
 /// sees every transient however many blocks run between two frames.
@@ -15,7 +17,11 @@ use crate::synth::{Synth, SynthParam};
 pub struct Meter {
     l: AtomicU32,
     r: AtomicU32,
+    rms: (AtomicU32, AtomicU32),
 }
+
+/// How long the RMS level looks back (s).
+const RMS_SECS: f32 = 0.3;
 
 impl Meter {
     /// Folds in the peaks (linear, non-negative) of one block.
@@ -27,6 +33,17 @@ impl Meter {
         if r >= 0.0 && r.is_finite() {
             self.r.fetch_max(r.to_bits(), Ordering::Relaxed);
         }
+    }
+
+    /// Sets the RMS level (linear) now.
+    pub fn set_rms(&self, l: f32, r: f32) {
+        self.rms.0.store(l.to_bits(), Ordering::Relaxed);
+        self.rms.1.store(r.to_bits(), Ordering::Relaxed);
+    }
+
+    /// The RMS level (left, right), linear, over about the last 300 ms.
+    pub fn rms(&self) -> (f32, f32) {
+        (f32::from_bits(self.rms.0.load(Ordering::Relaxed)), f32::from_bits(self.rms.1.load(Ordering::Relaxed)))
     }
 
     /// The highest peaks (left, right) since the last call, then resets them.
@@ -45,12 +62,16 @@ pub struct NodeId(pub u128);
 pub enum Param {
     /// A strip's fader in dB.
     GainDb,
+    /// The fader of a strip's VCA in dB, on top of its own.
+    VcaDb,
     /// A strip's pan, -1 to 1.
     Pan,
     /// A strip's mute (value > 0.5 = muted).
     Mute,
     /// The gain of one input, linear (sends).
     InputGain(u16),
+    /// The gain of one input in dB: what a send's automation sets.
+    InputDb(u16),
     /// A synth parameter.
     Synth(SynthParam),
     /// A monitor's input channels (0 stereo, 1 first, 2 second).
@@ -115,18 +136,44 @@ impl Smooth {
 pub struct Input {
     /// Index of the source node; always lower than the reading node's.
     pub(crate) src: usize,
+    /// The source node's id, to carry state over a recompile.
+    id: NodeId,
     /// Linear gain.
     pub(crate) gain: Smooth,
+    /// The gain is automated: it glides a little every sample, so a render
+    /// comes out the same whatever the block sizes.
+    glide: bool,
+    /// Holds the source back until the node's latest input catches up.
+    line: Line,
 }
 
 impl Input {
     /// Adds `src` times the (ramping) gain into `out`.
     pub(crate) fn mix(&mut self, out: &mut Buf, src: &Buf, off: usize, len: usize) {
+        if self.line.len() == 0 {
+            return self.mix_from(out, off, len, |_, k| (src.l[k], src.r[k]));
+        }
+        self.mix_from(out, off, len, |line, k| line.step(src.l[k], src.r[k]));
+    }
+
+    fn mix_from(&mut self, out: &mut Buf, off: usize, len: usize, read: impl Fn(&mut Line, usize) -> (f32, f32)) {
+        if self.glide {
+            let (mut g, to) = (self.gain.cur, self.gain.target);
+            for k in off..off + len {
+                g += (to - g) * GAIN_GLIDE;
+                let (l, r) = read(&mut self.line, k);
+                out.l[k] += l * g;
+                out.r[k] += r * g;
+            }
+            self.gain.cur = g;
+            return;
+        }
         let (mut g, d) = self.gain.ramp(len);
         for k in off..off + len {
             g += d;
-            out.l[k] += src.l[k] * g;
-            out.r[k] += src.r[k] * g;
+            let (l, r) = read(&mut self.line, k);
+            out.l[k] += l * g;
+            out.r[k] += r * g;
         }
     }
 }
@@ -146,6 +193,11 @@ pub struct Strip {
     pub mute: bool,
     /// Gain automation in dB; overrides the base value while it has data at the playhead.
     pub gain_lane: Option<Automation>,
+    /// The fader of its VCA in dB, on top of its own (0: none).
+    pub vca_db: f32,
+    /// The VCA's gain automation in dB, in place of `vca_db` while it has
+    /// data at the playhead. It plays whatever the launcher does.
+    pub vca_lane: Option<Automation>,
     /// Pan automation (-1 to 1); overrides the base pan while it has data at the playhead.
     pub pan_lane: Option<Automation>,
     /// Post-fader peak meter, if anyone is watching.
@@ -173,6 +225,8 @@ pub struct Strip {
     /// The track's automation clips for its pan.
     pub pan_clips: AutoClips,
     gains: (Smooth, Smooth),
+    /// Mean square of what went out lately, for the meter.
+    ms: (f32, f32),
 }
 
 /// What one automation lane of a track has launched in the clip launcher:
@@ -277,6 +331,8 @@ impl Strip {
             pan,
             mute,
             gain_lane,
+            vca_db: 0.0,
+            vca_lane: None,
             pan_lane: None,
             meter: None,
             launcher: false,
@@ -289,10 +345,20 @@ impl Strip {
             gain_clips: AutoClips::default(),
             pan_clips: AutoClips::default(),
             gains: (Smooth::new(0.0), Smooth::new(0.0)),
+            ms: (0.0, 0.0),
         };
         let (l, r) = s.target_gains(None);
         s.gains = (Smooth::new(l), Smooth::new(r));
         s
+    }
+
+    /// Puts the strip on a VCA at `db`, with the VCA's gain lane.
+    pub fn with_vca(mut self, db: f32, lane: Option<Automation>) -> Strip {
+        self.vca_db = db;
+        self.vca_lane = lane;
+        let (l, r) = self.target_gains(None);
+        self.gains = (Smooth::new(l), Smooth::new(r));
+        self
     }
 
     /// Adds a pan automation lane.
@@ -363,16 +429,31 @@ impl Strip {
     /// The launched clip's key and the position inside it at timeline
     /// sample `pos`, while one plays and the automation follows the launcher.
     pub(crate) fn launched_clip(&self, pos: i64) -> Option<(u64, i64)> {
-        if !self.launcher {
+        let (launcher, playing) = self.launcher_at(pos);
+        if !launcher {
             return None;
         }
-        self.launched(pos).map(|(e, rel)| (e.key, rel))
+        self.launched_from(playing?, pos).map(|(e, rel)| (e.key, rel))
+    }
+
+    /// Whether the automation follows the launcher at timeline sample
+    /// `pos`, and the clip launched there with its start, counting a launch
+    /// whose sample has come (the strip itself may be behind it, waiting
+    /// for its audio).
+    pub(crate) fn launcher_at(&self, pos: i64) -> (bool, Option<(u64, i64)>) {
+        match self.pending {
+            Some((clip, at, takeover)) if pos >= at => (takeover, clip.map(|c| (c, at))),
+            _ => (self.launcher, self.playing),
+        }
     }
 
     /// The launched clip's envelopes and the position inside the clip at
     /// timeline sample `pos`, while one plays.
     fn launched(&self, pos: i64) -> Option<(&ClipEnvelope, i64)> {
-        let (key, start) = self.playing?;
+        self.launched_from(self.playing?, pos)
+    }
+
+    fn launched_from(&self, (key, start): (u64, i64), pos: i64) -> Option<(&ClipEnvelope, i64)> {
         let env = self.envelopes.iter().find(|e| e.key == key)?;
         let rel = pos - start;
         if rel < 0 || (!env.looped && rel >= env.len) {
@@ -384,7 +465,7 @@ impl Strip {
     /// Gain automation is read this block: the arrangement's lane, or the
     /// launched clip's gain envelope.
     fn gain_automated(&self, pos: i64) -> bool {
-        if !self.gain_clips.clips.is_empty() {
+        if !self.gain_clips.clips.is_empty() || self.vca_lane.is_some() {
             return true;
         }
         if self.launcher { self.launched(pos).is_some_and(|(e, _)| e.gain.is_some()) } else { self.gain_lane.is_some() }
@@ -418,7 +499,10 @@ impl Strip {
             (Some(p), Some(lane)) => lane.value_at(p).unwrap_or(self.gain_db),
             _ => self.gain_db,
         });
-        let g = db_to_gain(db);
+        let vca = pos.zip(self.vca_lane.as_ref()).and_then(|(p, l)| l.value_at(p)).unwrap_or(self.vca_db);
+        // apart from its own gain: a VCA all the way down is silence
+        // however far up the fader is
+        let g = if vca == 0.0 { db_to_gain(db) } else { db_to_gain(db) * db_to_gain(vca) };
         let pan = clip(self.pan_key, &self.pan_clips).unwrap_or_else(|| match (lane_pos, pan_lane) {
             (Some(p), Some(lane)) => lane.value_at(p).unwrap_or(self.pan),
             _ => self.pan,
@@ -428,7 +512,10 @@ impl Strip {
         (g * a.cos() * core::f32::consts::SQRT_2, g * a.sin() * core::f32::consts::SQRT_2)
     }
 
-    fn process(&mut self, b: &mut Buf, off: usize, len: usize, pos: Option<i64>) {
+    /// Processes `b[off..off + len]` with the playhead at `playhead` while
+    /// playing; `behind` says where in the song the audio then is.
+    fn process(&mut self, b: &mut Buf, off: usize, len: usize, playhead: Option<i64>, behind: Behind) {
+        let pos = playhead.map(|p| behind.at(p));
         // automated gain is read every sample and followed by a per-sample
         // glide (so jumps, at a hold point or a lane's ends, do not click),
         // which makes a render come out the same whatever the block sizes
@@ -450,25 +537,19 @@ impl Strip {
                 }
             }
         }
-        if let (Some(p), false) = (pos, self.mute)
+        if let (Some(from), Some(p), false) = (playhead, pos, self.mute)
             && self.gain_automated(p)
         {
-            let (mut pl, mut pr) = (0f32, 0f32);
             let (mut gl, mut gr) = (self.gains.0.cur, self.gains.1.cur);
             for (k, i) in (off..off + len).enumerate() {
-                let (tl, tr) = self.target_gains(Some(p + k as i64));
+                let (tl, tr) = self.target_gains(Some(behind.at(from + k as i64)));
                 gl += (tl - gl) * GAIN_GLIDE;
                 gr += (tr - gr) * GAIN_GLIDE;
                 b.l[i] *= gl;
                 b.r[i] *= gr;
-                pl = pl.max(b.l[i].abs());
-                pr = pr.max(b.r[i].abs());
             }
             self.gains.0 = Smooth::new(gl);
             self.gains.1 = Smooth::new(gr);
-            if let Some(m) = &self.meter {
-                m.record(pl, pr);
-            }
             return;
         }
         let (tl, tr) = self.target_gains(pos);
@@ -476,18 +557,27 @@ impl Strip {
         self.gains.1.set(tr);
         let (mut gl, dl) = self.gains.0.ramp(len);
         let (mut gr, dr) = self.gains.1.ramp(len);
-        let (mut pl, mut pr) = (0f32, 0f32);
         for i in off..off + len {
             gl += dl;
             gr += dr;
             b.l[i] *= gl;
             b.r[i] *= gr;
-            pl = pl.max(b.l[i].abs());
-            pr = pr.max(b.r[i].abs());
         }
-        if let Some(m) = &self.meter {
-            m.record(pl, pr);
+    }
+
+    /// Reads what it put out into its meter.
+    fn measure(&mut self, b: &Buf, off: usize, len: usize, sr: f32) {
+        let Some(m) = &self.meter else { return };
+        let level = |x: &[f32]| x.iter().fold((0f32, 0f32), |(p, s), v| (p.max(v.abs()), s + v * v));
+        let ((pl, sl), (pr, sr_)) = (level(&b.l[off..off + len]), level(&b.r[off..off + len]));
+        m.record(pl, pr);
+        let n = len.max(1) as f32;
+        let k = 1.0 - (-n / (RMS_SECS * sr)).exp();
+        for (ms, s) in [(&mut self.ms.0, sl), (&mut self.ms.1, sr_)] {
+            let s = s / n;
+            *ms += (if s.is_finite() { s } else { 0.0 } - *ms) * k;
         }
+        m.set_rms(self.ms.0.sqrt(), self.ms.1.sqrt());
     }
 }
 
@@ -521,15 +611,20 @@ pub struct Node {
     pub(crate) id: NodeId,
     pub(crate) kind: NodeKind,
     pub(crate) inputs: Vec<Input>,
+    /// How late its summed inputs are, in samples.
+    lat: usize,
 }
 
 impl Node {
     /// Processes the summed inputs in `out` for one job.
     pub(crate) fn process(&mut self, out: &mut Buf, input: &Buf, job: Job, sr: f64) {
-        let Job { off, len, pos, recording } = job;
+        let Job { off, len, pos, recording, wrap } = job;
         match &mut self.kind {
             NodeKind::Sum => {}
-            NodeKind::Strip(s) => s.process(out, off, len, pos),
+            NodeKind::Strip(s) => {
+                s.process(out, off, len, pos, Behind { lat: self.lat as i64, wrap });
+                s.measure(out, off, len, sr as f32);
+            }
             NodeKind::Synth(s) => s.process(out, off, len, pos, sr),
             NodeKind::Instrument(s) => s.process(out, off, len, pos, sr),
             NodeKind::Fx(s) => s.process(out, off, len),
@@ -682,22 +777,67 @@ impl ScheduleBuilder {
             new_index[old] = new;
         }
         let mut slots: Vec<Option<Pending>> = self.nodes.into_iter().map(Some).collect();
-        let nodes: Vec<Node> = order
+        let mut nodes: Vec<Node> = order
             .iter()
             .map(|&old| {
                 let p = slots[old].take().expect("each node once");
                 let inputs = p
                     .inputs
                     .iter()
-                    .map(|(src, g)| Input { src: new_index[find(*src).expect("checked")], gain: Smooth::new(*g) })
+                    .map(|(src, g)| Input {
+                        src: new_index[find(*src).expect("checked")],
+                        id: *src,
+                        gain: Smooth::new(*g),
+                        glide: false,
+                        line: Line::default(),
+                    })
                     .collect();
-                Node { id: p.id, kind: p.kind, inputs }
+                Node { id: p.id, kind: p.kind, inputs, lat: 0 }
             })
             .collect();
         let mut by_id: Vec<(NodeId, u32)> = nodes.iter().enumerate().map(|(i, n)| (n.id, i as u32)).collect();
         by_id.sort();
+        for a in &self.autos {
+            if let Param::InputDb(k) = a.param
+                && let Ok(i) = by_id.binary_search_by(|(id, _)| id.cmp(&a.node))
+                && let Some(inp) = nodes[by_id[i].1 as usize].inputs.get_mut(k as usize)
+            {
+                inp.glide = true;
+            }
+        }
+        // each node waits for its latest input
+        let mut late = vec![0usize; n];
+        for i in 0..n {
+            let node = &mut nodes[i];
+            node.lat = node.inputs.iter().map(|inp| late[inp.src]).max().unwrap_or(0);
+            for inp in &mut node.inputs {
+                inp.line = Line::new(node.lat - late[inp.src]);
+            }
+            late[i] = node.lat
+                + match &node.kind {
+                    NodeKind::Fx(f) => f.latency(),
+                    _ => 0,
+                };
+        }
+        let lat_of = |id: NodeId| by_id.binary_search_by(|(k, _)| k.cmp(&id)).map(|i| nodes[by_id[i].1 as usize].lat);
+        let mut autos = self.autos;
+        for a in &mut autos {
+            // a macro moves with the earliest knob it drives
+            a.lat = match a.param {
+                Param::ModSource(s) => {
+                    let driven = self.mods.iter().filter(|m| m.terms[..m.n].iter().any(|t| t.0 == s));
+                    driven.filter_map(|m| lat_of(m.node).ok()).min()
+                }
+                _ => lat_of(a.node).ok(),
+            }
+            .unwrap_or(0) as i64;
+        }
+        let latency = late[new_index[out_old]];
         Ok(Schedule {
-            autos: self.autos,
+            autos,
+            latency,
+            click_line: Line::new(latency),
+            wrap: None,
             mods: self.mods,
             sources: self.sources,
             mods_dirty: true,
@@ -771,6 +911,8 @@ pub struct ParamAuto {
     pub lane: Option<Automation>,
     /// The key of the parameter's automation lane in the launcher (0: none).
     pub lane_key: u64,
+    /// How far behind the playhead the node's audio is, in samples.
+    lat: i64,
     /// The value last set, while a lane plays.
     last: Option<f32>,
 }
@@ -785,7 +927,7 @@ impl ParamAuto {
         clips: Vec<ClipAuto>,
         spans: Vec<AutoSpan>,
     ) -> ParamAuto {
-        ParamAuto { strip, node, param, base, clips, spans, lane: None, lane_key: 0, last: None }
+        ParamAuto { strip, node, param, base, clips, spans, lane: None, lane_key: 0, lat: 0, last: None }
     }
 
     /// The same, with the arrangement's lane for the parameter.
@@ -935,6 +1077,11 @@ pub struct Schedule {
     by_id: Vec<(NodeId, u32)>,
     output: usize,
     clicks: crate::ClickGrid,
+    /// How late the output is, in samples, and the metronome's wait for it.
+    latency: usize,
+    pub(crate) click_line: Line,
+    /// The loop the playhead last came back round.
+    pub(crate) wrap: Option<(i64, i64)>,
     sample_rate: f64,
     max_block: usize,
 }
@@ -951,6 +1098,9 @@ impl Clone for Schedule {
             by_id: self.by_id.clone(),
             output: self.output,
             clicks: self.clicks.clone(),
+            latency: self.latency,
+            click_line: self.click_line.clone(),
+            wrap: self.wrap,
             sample_rate: self.sample_rate,
             max_block: self.max_block,
         }
@@ -992,6 +1142,12 @@ impl Schedule {
     /// The sample rate it was built for.
     pub fn sample_rate(&self) -> f64 {
         self.sample_rate
+    }
+
+    /// How late its output is, in samples: every track is held back to
+    /// line up with the one whose modules look furthest ahead.
+    pub fn latency(&self) -> usize {
+        self.latency
     }
 
     /// The largest block it processes in one go.
@@ -1039,7 +1195,12 @@ impl Schedule {
                 Some(inp) => inp.gain.set(v),
                 None => return false,
             },
+            (_, Param::InputDb(k)) => match node.inputs.get_mut(k as usize) {
+                Some(inp) => inp.gain.set(db_to_gain(v)),
+                None => return false,
+            },
             (NodeKind::Strip(s), Param::GainDb) => s.gain_db = v,
+            (NodeKind::Strip(s), Param::VcaDb) => s.vca_db = v,
             (NodeKind::Strip(s), Param::Pan) => s.pan = v,
             (NodeKind::Strip(s), Param::Mute) => s.mute = v > 0.5,
             (NodeKind::Synth(s), Param::Synth(sp)) => s.set_param(sp, v),
@@ -1054,6 +1215,8 @@ impl Schedule {
     /// Takes over per-node state (voices, smoothed gains) from the schedule
     /// it replaces, matching nodes by id. Allocation-free.
     pub fn adopt_state(&mut self, old: &mut Schedule) {
+        self.click_line.adopt(&mut old.click_line);
+        self.wrap = old.wrap;
         let (mut a, mut b) = (0, 0);
         while a < self.by_id.len() && b < old.by_id.len() {
             let (ia, ib) = (self.by_id[a], old.by_id[b]);
@@ -1062,6 +1225,13 @@ impl Schedule {
                 core::cmp::Ordering::Greater => b += 1,
                 core::cmp::Ordering::Equal => {
                     let (n, o) = (self.node_mut(ia.1 as usize), old.node_mut(ib.1 as usize));
+                    for inp in &mut n.inputs {
+                        // a send carries on from the level it was at
+                        if let Some(was) = o.inputs.iter_mut().find(|x| x.id == inp.id) {
+                            inp.gain.cur = was.gain.cur;
+                            inp.line.adopt(&mut was.line);
+                        }
+                    }
                     match (&mut n.kind, &mut o.kind) {
                         (NodeKind::Synth(n), NodeKind::Synth(o)) => n.adopt(o),
                         (NodeKind::Instrument(n), NodeKind::Instrument(o)) => n.adopt(o),
@@ -1069,6 +1239,7 @@ impl Schedule {
                         (NodeKind::Monitor(n), NodeKind::Monitor(o)) => n.adopt(o),
                         (NodeKind::Strip(n), NodeKind::Strip(o)) => {
                             n.gains = o.gains;
+                            n.ms = o.ms;
                             n.launcher = o.launcher;
                             n.playing = o.playing;
                             n.pending = o.pending;
@@ -1210,12 +1381,13 @@ impl Schedule {
     /// the device input at the same offsets.
     pub(crate) fn run(&mut self, off: usize, len: usize, pos: Option<i64>, recording: bool, pool: Option<&mut Pool>) {
         debug_assert!(off + len <= self.max_block);
+        let wrap = self.wrap;
         // workers help only where there are tasks to share
         let mut pool = pool.filter(|p| p.workers() > 0 && self.graph.shares());
         let Some(p0) = pos.filter(|_| !self.autos.is_empty() || !self.mods.is_empty()) else {
             self.run_mods();
             if !self.graph.back {
-                return self.run_nodes(Job { off, len, pos, recording }, pool);
+                return self.run_nodes(Job { off, len, pos, recording, wrap }, pool);
             }
             // an fx sending back to its patch, or buses between tracks: no
             // job longer than the delay
@@ -1223,7 +1395,7 @@ impl Schedule {
             while k < len {
                 let n = (len - k).min(crate::BACK_DELAY);
                 let p = pos.map(|p| p + k as i64);
-                self.run_nodes(Job { off: off + k, len: n, pos: p, recording }, pool.as_deref_mut());
+                self.run_nodes(Job { off: off + k, len: n, pos: p, recording, wrap }, pool.as_deref_mut());
                 k += n;
             }
             return;
@@ -1236,7 +1408,7 @@ impl Schedule {
             let n = ((AUTO_STEP - p.rem_euclid(AUTO_STEP)) as usize).min(len - k);
             self.run_autos(p);
             self.run_mods();
-            self.run_nodes(Job { off: off + k, len: n, pos: Some(p), recording }, pool.as_deref_mut());
+            self.run_nodes(Job { off: off + k, len: n, pos: Some(p), recording, wrap }, pool.as_deref_mut());
             k += n;
         }
     }
@@ -1261,12 +1433,14 @@ impl Schedule {
         if self.autos.is_empty() {
             return;
         }
-        let pos = pos - pos.rem_euclid(AUTO_STEP);
+        let grid = pos - pos.rem_euclid(AUTO_STEP);
+        let wrap = self.wrap;
         // taken out so parameters can be set while reading them (no allocation)
         let mut autos = std::mem::take(&mut self.autos);
         for a in &mut autos {
+            let pos = Behind { lat: a.lat, wrap }.at(grid);
             let (launched, launcher, lane) = match self.index_of(a.strip).map(|i| &self.node_mut(i).kind) {
-                Some(NodeKind::Strip(s)) => (s.launched_clip(pos), s.launcher, s.lane_clip(a.lane_key, pos)),
+                Some(NodeKind::Strip(s)) => (s.launched_clip(pos), s.launcher_at(pos).0, s.lane_clip(a.lane_key, pos)),
                 _ => (None, false, None),
             };
             match a.value(pos, launched, launcher, lane) {
@@ -1343,7 +1517,8 @@ mod tests {
         // -6.02 dB, centre pan: equal-power law gives unity per side at centre
         let mut s = Strip::new(-6.0206, 0.0, false, None).with_meter(m.clone());
         let mut b = Buf { l: vec![1.0; 64], r: vec![-1.0; 64] };
-        s.process(&mut b, 0, 64, None);
+        s.process(&mut b, 0, 64, None, Behind::default());
+        s.measure(&b, 0, 64, 48_000.0);
         let (l, r) = m.take();
         assert!((l - 0.5).abs() < 1e-3 && (r - 0.5).abs() < 1e-3, "{l} {r}");
     }
@@ -1393,20 +1568,20 @@ mod tests {
             }
         };
         s.launch(Some(7), 2000, true);
-        s.process(&mut b, 0, 64, Some(1000));
+        s.process(&mut b, 0, 64, Some(1000), Behind::default());
         assert_eq!(side(&s, 1000), 1, "before the launch lands, the arrangement plays");
-        s.process(&mut b, 0, 64, Some(1990));
+        s.process(&mut b, 0, 64, Some(1990), Behind::default());
         assert_eq!(side(&s, 2100), -1, "the clip's envelope plays from its start");
         assert_eq!(side(&s, 2600), 0);
         assert_eq!(side(&s, 3100), -1, "and loops with the clip");
         // a launch without takeover hands the automation back
         s.launch(None, 4000, false);
-        s.process(&mut b, 0, 64, Some(3990));
+        s.process(&mut b, 0, 64, Some(3990), Behind::default());
         assert_eq!(side(&s, 4100), 1);
         // and back to the arrangement drops everything
         s.launch(Some(7), 5000, true);
         s.back_to_arrangement();
-        s.process(&mut b, 0, 64, Some(4990));
+        s.process(&mut b, 0, 64, Some(4990), Behind::default());
         assert_eq!(side(&s, 5100), 1);
     }
 
@@ -1460,7 +1635,7 @@ mod tests {
         let (l, _) = s.target_gains(Some(1010));
         assert!(l < 0.01, "{l}");
         let mut b = Buf::new(64);
-        s.process(&mut b, 0, 64, Some(1000));
+        s.process(&mut b, 0, 64, Some(1000), Behind::default());
         assert_eq!(s.lanes[0].playing, Some((3, 1000)));
         // a recompiled strip takes the launch over
         let mut n = Strip::new(0.0, 0.0, false, None).with_auto_lanes(

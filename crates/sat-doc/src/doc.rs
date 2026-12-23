@@ -102,6 +102,7 @@ impl Document {
             fx_zones: Vector::unit(master_fx),
             armed: false,
             monitor: Monitor::Off,
+            vca: None,
             frozen: None,
         };
         let fx = Zone::new(master_fx, master, ZoneKind::Fx);

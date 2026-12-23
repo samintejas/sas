@@ -9,10 +9,13 @@ use sat_ui::fixture::{bars, fixture};
 const SR: f64 = 48_000.0;
 
 /// Plays from `from` like the app does: a schedule for blocks of 1024,
-/// device callbacks of `cb` frames, the loop off.
+/// device callbacks of `cb` frames, the loop off. Returns `frames` from
+/// when `from` is heard (live, the master's limiter makes it late).
 fn playback(d: &sat_ui::fixture::Demo, from: Ticks, cb: usize, frames: usize) -> Vec<f32> {
     let c = sat_compile::compile_with(&d.doc, SR, 1024, d.sounds.sounds()).unwrap();
     let start = c.sample(from);
+    let late = c.schedule.latency();
+    let frames = late + frames;
     let (mut e, mut h) = engine(c.schedule, 8);
     h.send(Command::Locate(start)).unwrap();
     h.send(Command::Play).unwrap();
@@ -28,7 +31,7 @@ fn playback(d: &sat_ui::fixture::Demo, from: Ticks, cb: usize, frames: usize) ->
         }
         i += n;
     }
-    l
+    l.split_off(late)
 }
 
 #[test]

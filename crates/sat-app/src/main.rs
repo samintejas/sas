@@ -101,8 +101,6 @@ use project::Project;
 
 const MAX_BLOCK: usize = 1024;
 const FALLBACK_RATE: f64 = 48_000.0;
-/// Meter fall-off in dB per second.
-const METER_FALL_DB: f32 = 24.0;
 /// Pixels of knob travel for its full range.
 const KNOB_TRAVEL: f64 = 160.0;
 const DOUBLE_CLICK: Duration = Duration::from_millis(350);
@@ -188,9 +186,11 @@ impl Playback {
         let (engine, mut handle) = sat_engine::engine(self.compiled.schedule.clone(), 256);
         // workers run tracks beside the callback, at its priority
         let workers = sat_engine::workers_for(self.threads.map(usize::from));
-        let engine = engine.with_workers(workers, || {
-            audio::promote();
-        });
+        let engine = engine
+            .with_workers(workers, || {
+                audio::promote();
+            })
+            .with_loudness();
         let _ = handle.send(Command::SetLoop(self.compiled.loop_samples(doc)));
         let at = self.compiled.tempo.tick_to_secs(here.0 as f64) * self.compiled.schedule.sample_rate();
         let _ = handle.send(Command::Locate(at.round() as i64));
@@ -211,6 +211,17 @@ impl Playback {
         }
         self.xruns_seen = 0;
         self.update_status();
+    }
+
+    /// Seconds from a moment of the song playing in the engine to hearing
+    /// it: the output's own, plus what delay compensation holds back.
+    fn latency(&self) -> f64 {
+        self.output.as_ref().map_or(0.0, |o| o.latency()) + self.compensation()
+    }
+
+    /// Seconds every track is held back to line up with the latest one.
+    fn compensation(&self) -> f64 {
+        self.compiled.schedule.latency() as f64 / self.compiled.schedule.sample_rate()
     }
 
     /// The status bar's audio text: device, rate, buffer and dropouts.
@@ -351,19 +362,19 @@ impl Playback {
         self.send(Command::Locate(s));
     }
 
-    /// Folds the engine's peaks since the last frame into `levels`, letting
-    /// them fall at [`METER_FALL_DB`] per second.
+    /// Brings the mixer's meters up to date with the engine, `dt` seconds
+    /// after the last time.
     fn update_levels(&self, doc: &Document, levels: &mut Levels, dt: f32) {
-        let fall = 10f32.powf(-METER_FALL_DB * dt / 20.0);
+        let running = self.handle.is_some();
         for t in doc.tracks.keys() {
-            let (pl, pr) = self.compiled.meter(*t).map(|m| m.take()).unwrap_or((0.0, 0.0));
-            let e = levels.entry(*t).or_insert((0.0, 0.0));
-            *e = (pl.max(e.0 * fall), pr.max(e.1 * fall));
-            if e.0 < 1e-4 && e.1 < 1e-4 {
-                *e = (0.0, 0.0);
-            }
+            let meter = self.compiled.meter(*t).filter(|_| running);
+            let (peak, rms) = meter.map(|m| (m.take(), m.rms())).unwrap_or_default();
+            levels.tracks.entry(*t).or_default().update(peak, rms, dt);
         }
-        levels.retain(|t, _| doc.tracks.contains_key(t));
+        if let Some(h) = &self.handle {
+            levels.loudness = h.telemetry().loudness();
+        }
+        levels.tracks.retain(|t, _| doc.tracks.contains_key(t));
     }
 }
 
@@ -634,6 +645,10 @@ enum Target {
     Lane(Option<TrackId>, Ticks),
     /// A track header.
     Header(TrackId),
+    /// The VCA for a track: none, one of these, or a new one.
+    Vca(TrackId, Vec<TrackId>),
+    /// A track's send to a return (its mixer knob).
+    Send(TrackId, TrackId),
     /// A song section.
     Section(sat_doc::SectionId),
     /// The lane picker for a track.
@@ -1013,7 +1028,7 @@ impl App {
         self.track_focus = false;
         self.bank.selected = first;
         self.mixer_scroll = 0.0;
-        self.levels.clear();
+        self.levels = Levels::new();
         self.roll = RollView {
             tool: self.roll.tool,
             snap: self.roll.snap,
@@ -1522,8 +1537,7 @@ impl App {
         }
         let tracks = if self.input.is_some() { tracks } else { Vec::new() };
         // what was sung at a moment lines up with what was heard then
-        let latency = self.input.as_ref().map_or(0.0, |i| i.latency())
-            + self.playback.output.as_ref().map_or(0.0, |o| o.latency());
+        let latency = self.input.as_ref().map_or(0.0, |i| i.latency()) + self.playback.latency();
         let doc = self.history.doc();
         let tempo = &self.playback.compiled.tempo;
         let here = self.playback.playhead();
@@ -1597,7 +1611,7 @@ impl App {
         let pb = &mut self.playback;
         let sr = pb.compiled.schedule.sample_rate();
         // a note is heard one buffer after it is played, plus the output's own delay
-        let comp = pb.output.as_ref().map_or(0.0, |o| o.buffer as f64 + o.latency() * sr);
+        let comp = pb.output.as_ref().map_or(0.0, |o| o.buffer as f64) + pb.latency() * sr;
         let tempo = &pb.compiled.tempo;
         let here = match &pb.handle {
             Some(h) => Ticks(tempo.sample_to_tick(h.telemetry().playhead() as f64, sr).round() as i64),
@@ -1758,7 +1772,7 @@ impl App {
         // a quarter second ahead, and the notes' own delay after
         let secs = |t: Ticks| tempo.tick_to_secs(t.0 as f64);
         let head = secs(rec.lin_head);
-        let comp = self.playback.output.as_ref().map_or(0.0, |o| o.buffer as f64 / sr + o.latency());
+        let comp = self.playback.output.as_ref().map_or(0.0, |o| o.buffer as f64 / sr) + self.playback.latency();
         if slot.made.is_none() && head >= secs(end) - 0.25 {
             let (track, scene, start) = (slot.track, slot.scene, slot.start);
             let notes = sat_ui::midi_record::slot_notes(&rec.lin, start, end, self.rec_quantize);
@@ -3079,6 +3093,15 @@ impl App {
             self.settings = Some(Section::Mappings);
             return;
         }
+        // a send knob: its own menu
+        if self.shell.and_then(|sl| sl.slot_at(pt)) == Some(Slot::Panel)
+            && self.panel == PanelView::Mixer
+            && let Some(MixHit::Knob(t, Knob::Send(ret))) = self.mixer.as_ref().map(|m| m.hit(pt))
+        {
+            self.select_track(t);
+            let rows = send_menu(self.history.doc(), t, ret);
+            return self.open_menu(rows, Target::Send(t, ret), pt);
+        }
         // a mixer strip or an outliner row: the track's menu
         let on_track = match self.shell.and_then(|sl| sl.slot_at(pt)) {
             Some(Slot::Panel) if self.panel == PanelView::Mixer => match self.mixer.as_ref().map(|m| m.hit(pt)) {
@@ -3657,6 +3680,16 @@ impl App {
                     }
                 }
             }
+            Act::Pick(n) if matches!(target, Target::Vca(..)) => {
+                let Target::Vca(t, vcas) = target else { return };
+                match (n as usize).checked_sub(1) {
+                    None => self.edit("take off its vca", vec![Op::SetVca { id: t, vca: None }]),
+                    Some(i) => match vcas.get(i) {
+                        Some(v) => self.edit("put on a vca", vec![Op::SetVca { id: t, vca: Some(*v) }]),
+                        None => self.add_track_with(TrackKind::Vca, None, |v| vec![Op::SetVca { id: t, vca: Some(v) }]),
+                    },
+                }
+            }
             Act::Pick(n) => {
                 if let Target::Lanes(t, picks) = target {
                     match picks.get(n as usize).cloned() {
@@ -3714,6 +3747,24 @@ impl App {
                     self.open_lane_picker(t, None);
                 }
             }
+            Act::AddLane | Act::SendPre | Act::RemoveSend if matches!(target, Target::Send(..)) => {
+                let Target::Send(track, ret) = target else { return };
+                let send = doc.tracks.get(&track).and_then(|t| t.sends.iter().find(|s| s.target == ret));
+                match (act, send) {
+                    (Act::AddLane, _) => {
+                        self.add_lane_for(track, ParamTarget::SendLevel { track, target: ret });
+                        self.view = MainView::Arrange;
+                    }
+                    (Act::SendPre, Some(s)) => {
+                        let pre_fader = !s.pre_fader;
+                        self.edit("send pre / post", vec![Op::SetSendPre { track, target: ret, pre_fader }]);
+                    }
+                    (Act::RemoveSend, Some(_)) => {
+                        self.edit("remove send", vec![Op::RemoveSend { track, target: ret }]);
+                    }
+                    _ => {}
+                }
+            }
             Act::RemoveLane => {
                 if let Target::AutoLane(lane) | Target::Points(lane, _) = target {
                     self.arrange.auto_sel = None;
@@ -3746,6 +3797,11 @@ impl App {
             Act::AddTrack => self.add_track_after(TrackKind::Track, Some(t)),
             Act::AddGroup => self.add_track_after(TrackKind::Group, Some(t)),
             Act::AddReturn => self.add_track(TrackKind::Return),
+            Act::AddVca => self.add_track(TrackKind::Vca),
+            Act::AssignVca => {
+                let (rows, vcas) = vca_menu(&doc, t);
+                self.open_menu(rows, Target::Vca(t, vcas), self.cursor);
+            }
             Act::MoveUp | Act::MoveDown => {
                 if let Some(op) = sat_ui::tracks::move_by(&doc, t, act == Act::MoveDown) {
                     self.edit("move track", vec![op]);
@@ -4040,6 +4096,7 @@ impl App {
                     RowSize::Track(t) => match self.history.doc().tracks.get(&t).map(|t| t.kind) {
                         Some(TrackKind::Group) => RowKind::Group,
                         Some(TrackKind::Return) => RowKind::Return,
+                        Some(TrackKind::Vca) => RowKind::Vca,
                         Some(TrackKind::Master) => RowKind::Master,
                         _ => RowKind::Track,
                     },
@@ -4133,6 +4190,10 @@ impl App {
                     let on = free(&x);
                     pick(&mut rows, automation::target_name(&x).to_string(), "", LanePick::Add(x), on);
                 }
+                for x in automation::send_targets(doc, t) {
+                    let on = free(&x);
+                    pick(&mut rows, automation::lane_name(doc, &x), "", LanePick::Add(x), on);
+                }
                 let mut heading = None;
                 for (x, label) in sat_ui::piano_roll::cc_targets(doc, t) {
                     match x {
@@ -4165,8 +4226,11 @@ impl App {
 
     /// Adds a lane for `target` under track `t` and shows the track's lanes.
     fn add_lane_for(&mut self, t: TrackId, target: ParamTarget) {
-        if automation::lane_of(self.history.doc(), &target).is_none() {
-            self.edit("add lane", vec![Op::AddLane { id: LaneId::new(), target }]);
+        let doc = self.history.doc();
+        if automation::lane_of(doc, &target).is_none() {
+            let mut ops: Vec<Op> = automation::missing_send(doc, &target).into_iter().collect();
+            ops.push(Op::AddLane { id: LaneId::new(), target });
+            self.edit("add lane", ops);
         }
         self.arrange.hidden_lanes.remove(&t);
     }
@@ -5092,6 +5156,12 @@ impl App {
                 self.edit("monitor", vec![Op::SetMonitor { id: t, monitor: next }]);
             }
             MixHit::Grid(t, kind) => self.open_grid(Some(t), kind),
+            MixHit::Peak(t) => {
+                if let Some(l) = self.levels.tracks.get_mut(&t) {
+                    l.reset();
+                }
+            }
+            MixHit::Loudness => self.playback.send(Command::ResetLoudness),
             MixHit::Strip(t) if double => self.open_track(t),
             MixHit::Strip(t) => self.select_track(t),
             MixHit::Nothing => {}
@@ -5615,6 +5685,12 @@ impl App {
         if let (Some(k), Some(n)) = (grid_kind, next) {
             let has = patch::grid_kinds(self.history.doc(), n).iter().any(|(gk, _)| *gk == k);
             self.open_grid(Some(n), if has { k } else { ZoneKind::Fx });
+        }
+        // the next track may have no patch (a VCA)
+        if let MainView::Grid(g) = self.view
+            && !self.history.doc().zones.contains_key(&g)
+        {
+            self.view = MainView::Arrange;
         }
     }
 
@@ -6655,6 +6731,7 @@ impl App {
             device: out.map_or(String::new(), |o| o.name.clone()),
             sample_rate: out.map_or(0.0, |o| o.sample_rate),
             latency_ms: out.map_or(0.0, |o| o.latency() * 1000.0),
+            compensation: (self.playback.compiled.schedule.latency(), self.playback.compensation() * 1000.0),
             buffer: self.buffer,
             frames: out.map_or(0, |o| o.buffer),
             xruns: out.map_or(0, |o| o.health.xruns()),
@@ -6910,29 +6987,42 @@ impl App {
     }
 
     /// Adds a track or group right after `after` (in its group), or where
-    /// [`App::add_track`] puts it; a return always goes after the returns.
+    /// [`App::add_track`] puts it; returns and VCAs go after their own.
     fn add_track_after(&mut self, kind: sat_doc::TrackKind, after: Option<TrackId>) {
+        self.add_track_with(kind, after, |_| Vec::new());
+    }
+
+    /// [`App::add_track_after`], with `more` ops for the new track in the
+    /// same undoable step.
+    fn add_track_with(
+        &mut self,
+        kind: sat_doc::TrackKind,
+        after: Option<TrackId>,
+        more: impl FnOnce(TrackId) -> Vec<Op>,
+    ) {
         use sat_doc::TrackKind;
         let doc = self.history.doc();
         let roots: Vec<TrackId> = doc.root.iter().copied().collect();
         let near = after
             .filter(|t| {
-                kind != TrackKind::Return
+                !kind.top_level()
                     && doc.tracks.get(t).is_some_and(|x| matches!(x.kind, TrackKind::Track | TrackKind::Group))
             })
             .and_then(|t| sat_ui::tracks::position(doc, t));
-        // tracks and groups before the returns, returns before the master
-        let index = match kind {
-            TrackKind::Return => roots.iter().take_while(|t| doc.tracks[t].kind != TrackKind::Master).count(),
-            _ => roots
-                .iter()
-                .take_while(|t| !matches!(doc.tracks[t].kind, TrackKind::Return | TrackKind::Master))
-                .count(),
-        };
+        // tracks and groups before the returns, returns before the VCAs
+        let index = roots
+            .iter()
+            .take_while(|t| match kind {
+                TrackKind::Vca => true,
+                TrackKind::Return => doc.tracks[t].kind != TrackKind::Vca,
+                _ => !doc.tracks[t].kind.top_level(),
+            })
+            .count();
         let n = doc.tracks.values().filter(|t| t.kind == kind).count() + 1;
         let name = match kind {
             TrackKind::Group => format!("group {n}"),
             TrackKind::Return => format!("return {n}"),
+            TrackKind::Vca => format!("vca {n}"),
             _ => format!("track {n}"),
         };
         let color = sat_doc::Color((doc.tracks.len() % 8) as u8);
@@ -6951,7 +7041,10 @@ impl App {
         if let Some(ins) = ins {
             ops.extend(sat_modules::instrument::default_patch_ops(ins, &[]).0);
         }
-        ops.extend(sat_modules::fx::chain(fx, &[]));
+        if kind.has_audio() {
+            ops.extend(sat_modules::fx::chain(fx, &[]));
+        }
+        ops.extend(more(id));
         self.edit("add track", ops);
         self.focus_track(id);
         self.track_focus = true;
@@ -7418,8 +7511,7 @@ impl App {
 
     fn metering(&self) -> bool {
         // a monitored input moves its meters even while stopped
-        self.levels.values().any(|(l, r)| *l > 0.0 || *r > 0.0)
-            || (self.input.is_some() && monitored(self.history.doc()))
+        self.levels.live() || (self.input.is_some() && monitored(self.history.doc()))
     }
 }
 
@@ -7601,8 +7693,6 @@ impl ApplicationHandler for App {
     }
 }
 
-/// The sounds of a project bundle; ones that cannot be read are reported
-/// and their samplers stay silent.
 /// The menu for a track (its header, mixer strip or outliner row).
 fn header_menu(doc: &Document, t: TrackId) -> Vec<ctx::Row> {
     let kind = doc.tracks[&t].kind;
@@ -7617,6 +7707,7 @@ fn header_menu(doc: &Document, t: TrackId) -> Vec<ctx::Row> {
         ctx::item("add track below", "ctrl t", Act::AddTrack),
         ctx::item("add group", "", Act::AddGroup),
         ctx::item("add return", "", Act::AddReturn),
+        ctx::item("add vca", "", Act::AddVca),
         ctx::Row::Line,
         can(sat_ui::tracks::move_by(doc, t, false).is_some(), "move up", "", Act::MoveUp),
         can(sat_ui::tracks::move_by(doc, t, true).is_some(), "move down", "", Act::MoveDown),
@@ -7624,10 +7715,42 @@ fn header_menu(doc: &Document, t: TrackId) -> Vec<ctx::Row> {
         can(matches!(kind, TrackKind::Track | TrackKind::Group), "show automation", "", Act::Automation),
         can(matches!(kind, TrackKind::Track | TrackKind::Group), "automate a parameter…", "", Act::AddLane),
         can(kind == TrackKind::Track, "freeze / unfreeze", "ctrl f", Act::Freeze),
-        ctx::item("open its patch", "double-click", Act::OpenTrack),
+        can(kind.takes_vca(), "vca…", "", Act::AssignVca),
+        can(kind.has_audio(), "open its patch", "double-click", Act::OpenTrack),
     ]
 }
 
+/// The menu that puts track `t` on a VCA, and the VCAs it lists.
+fn vca_menu(doc: &Document, t: TrackId) -> (Vec<ctx::Row>, Vec<TrackId>) {
+    let vcas = sat_ui::tracks::vcas(doc);
+    let on = doc.tracks[&t].vca;
+    let row = |label: &str, on: bool, n: usize| {
+        if on { ctx::off(label, "now") } else { ctx::item(label, "", Act::Pick(n as u16)) }
+    };
+    let mut rows = vec![ctx::Row::Heading(format!("{} · vca", doc.tracks[&t].name)), row("none", on.is_none(), 0)];
+    rows.extend(vcas.iter().enumerate().map(|(i, v)| row(&doc.tracks[v].name, on == Some(*v), i + 1)));
+    rows.push(ctx::Row::Line);
+    rows.push(row("new vca", false, vcas.len() + 1));
+    (rows, vcas)
+}
+
+/// The menu for track `t`'s send to `ret`.
+fn send_menu(doc: &Document, t: TrackId, ret: TrackId) -> Vec<ctx::Row> {
+    let send = doc.tracks[&t].sends.iter().find(|s| s.target == ret);
+    let has_lane = automation::lane_of(doc, &ParamTarget::SendLevel { track: t, target: ret }).is_some();
+    let can = |b: bool, label, act| if b { ctx::item(label, "", act) } else { ctx::off(label, "") };
+    let pre = if send.is_some_and(|s| s.pre_fader) { "take it after the fader" } else { "take it before the fader" };
+    vec![
+        ctx::Row::Heading(automation::send_name(doc, ret)),
+        if has_lane { ctx::off("automate", "added") } else { ctx::item("automate", "", Act::AddLane) },
+        can(send.is_some(), pre, Act::SendPre),
+        ctx::Row::Line,
+        can(send.is_some(), "remove send", Act::RemoveSend),
+    ]
+}
+
+/// The sounds of a project bundle; ones that cannot be read are reported
+/// and their samplers stay silent.
 fn load_sounds(bundle: &Path, doc: &Document) -> sat_disk::Pool {
     let mut pool = sat_disk::Pool::new();
     for (name, e) in pool.load(bundle, doc) {
@@ -7736,7 +7859,7 @@ fn main() {
         outline_layout: None,
         macro_folds: 0,
         mixer_scroll: 0.0,
-        levels: HashMap::new(),
+        levels: Levels::new(),
         playback,
         ctx: RenderContext::new(),
         gfx: None,

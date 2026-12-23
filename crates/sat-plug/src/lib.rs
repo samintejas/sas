@@ -3,7 +3,8 @@
 //! Plugins never load in the app. Each runs in a host process (the
 //! `sat-plughost` binary, or the app re-run with `--plughost`) and swaps
 //! audio with the engine through a shared-memory region in the same block,
-//! so hosting adds no latency. The engine writes a block's input, wakes the
+//! so hosting adds no latency of its own (a plugin that looks ahead says by
+//! how much when it loads, and the engine holds the other tracks back). The engine writes a block's input, wakes the
 //! host and waits for its output within a budget; a host that dies or
 //! hangs leaves its node silent and the rest of the set playing.
 //!
@@ -16,7 +17,7 @@
 //! each block as long as the plugin needs instead of dropping it.
 //!
 //! [`testplug`] is a crash-test plugin built into the host (as
-//! `builtin:crash-test`).
+//! `builtin:crash-test`; `builtin:late-test` is the same one, late).
 
 pub mod host;
 pub mod shm;
@@ -44,6 +45,9 @@ pub struct Hello {
     pub name: String,
     /// Its parameters, in order.
     pub params: Vec<ParamInfo>,
+    /// How late its output is, in samples, as it says once it is active.
+    #[serde(default)]
+    pub latency: u32,
 }
 
 /// A command to a host, sent as one JSON line on its stdin.
@@ -96,6 +100,9 @@ const CRASHED: u8 = 2;
 
 /// A host whose loop has not moved for this long is hung.
 pub const HANG_TIME: Duration = Duration::from_secs(1);
+
+/// The most latency (samples) a plugin is believed about.
+pub const MAX_LATENCY: u32 = 1 << 18;
 
 /// How long a host may take to load its plugin.
 pub const LOAD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -185,6 +192,7 @@ impl PlugHost {
             sent: [f32::NAN; MAX_PARAMS],
             first: true,
             offline: false,
+            latency: self.hello.latency.min(MAX_LATENCY) as usize,
         }
     }
 
@@ -276,6 +284,7 @@ pub struct Processor {
     sent: [f32; MAX_PARAMS],
     first: bool,
     offline: bool,
+    latency: usize,
 }
 
 impl Processor {
@@ -366,6 +375,10 @@ impl sat_engine::External for Processor {
         self.run(l, r, params);
     }
 
+    fn latency(&self) -> usize {
+        self.latency
+    }
+
     fn boxed_clone(&self) -> Box<dyn sat_engine::External> {
         Box::new(Processor {
             shm: self.shm.clone(),
@@ -373,6 +386,7 @@ impl sat_engine::External for Processor {
             sent: self.sent,
             first: true,
             offline: self.offline,
+            latency: self.latency,
         })
     }
 }

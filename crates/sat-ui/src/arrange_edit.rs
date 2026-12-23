@@ -559,13 +559,17 @@ pub fn cut_points(points: &[sat_doc::Breakpoint], start: Ticks, end: Ticks) -> V
 /// numbered after the first.
 fn auto_clip_name(doc: &Document, target: &ParamTarget) -> String {
     let base = crate::automation::lane_name(doc, target);
-    let base = base.rsplit(" · ").next().unwrap_or(&base).to_string();
+    let base = match target {
+        // "send a", not the return's name
+        ParamTarget::SendLevel { .. } => base.split(" · ").next().unwrap_or(&base).to_string(),
+        _ => base.rsplit(" · ").next().unwrap_or(&base).to_string(),
+    };
     let n = doc.auto_clips(target).count();
     if n == 0 { base } else { format!("{base} {}", n + 1) }
 }
 
-/// Ops for a new automation clip driving `target` (gain, pan, a macro or a
-/// module parameter of a track): looping, `length` long, holding `points`
+/// Ops for a new automation clip driving `target` (gain, pan, a send, a macro
+/// or a module parameter of a track): looping, `length` long, holding `points`
 /// (clip-relative). The parameter gets an automation lane if it has none,
 /// so the clip has a row to sit in. With `scene` the clip goes in the
 /// lane's launcher slot there. The new clip's id and the ops.
@@ -578,12 +582,7 @@ pub fn auto_clip_ops(
 ) -> Option<(ClipId, Vec<Op>)> {
     let track = doc.target_track(target)?;
     let tr = doc.tracks.get(&track).filter(|t| t.kind == TrackKind::Track)?;
-    if length <= Ticks::ZERO
-        || !matches!(
-            target,
-            ParamTarget::Gain(_) | ParamTarget::Pan(_) | ParamTarget::Module { .. } | ParamTarget::Macro { .. }
-        )
-    {
+    if length <= Ticks::ZERO || matches!(target, ParamTarget::Tempo) {
         return None;
     }
     let id = ClipId::new();

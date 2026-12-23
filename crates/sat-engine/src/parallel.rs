@@ -227,6 +227,8 @@ pub(crate) struct Job {
     pub(crate) len: usize,
     pub(crate) pos: Option<i64>,
     pub(crate) recording: bool,
+    /// The loop the playhead last came back round (see [`crate::latency`]).
+    pub(crate) wrap: Option<(i64, i64)>,
 }
 
 impl Graph {

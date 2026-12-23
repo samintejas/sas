@@ -1143,12 +1143,17 @@ pub fn sung(take: u32, flat: usize) -> sat_disk::Sample {
 /// Plausible meter levels for screenshots: each strip reads a little below
 /// its fader, armed and silent tracks read nothing.
 pub fn levels(doc: &Document) -> crate::mixer::Levels {
-    doc.tracks
+    let tracks = doc
+        .tracks
         .values()
         .filter(|t| !t.armed && !t.mixer.mute)
         .map(|t| {
             let peak = 10f32.powf((t.mixer.gain_db - 3.0) / 20.0);
-            (t.id, (peak, peak * 0.84))
+            // the 808 has gone over
+            let hot = if t.name == "808" { 5.6 } else { 1.0 };
+            (t.id, crate::mixer::Level::at(peak * hot, peak * hot * 0.84))
         })
-        .collect()
+        .collect();
+    let loudness = sat_engine::LoudnessReading { momentary: -10.8, short: -11.6, integrated: -12.4, peak: -0.4 };
+    crate::mixer::Levels { tracks, loudness }
 }

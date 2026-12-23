@@ -121,6 +121,26 @@ fn a_plugin_at_unity_sounds_exactly_like_the_dry_track() {
     assert!(worst < 1e-6, "differs by {worst}");
 }
 
+#[test]
+fn a_late_plugin_is_heard_in_time_with_the_other_tracks() {
+    let _s = serial();
+    let (d, m) = demo_with_plugin();
+    let late = sat_plug::testplug::LATE;
+    let exe = Path::new(env!("CARGO_BIN_EXE_sat-plughost"));
+    let host = PlugHost::spawn(exe, &[], "builtin:late-test", RATE, BLOCK).unwrap();
+    assert_eq!(host.hello.latency as usize, late);
+    let hosts = Offline(HashMap::from([(m, host)]));
+    let c = sat_compile::compile_with_plugins(&d.doc, RATE, BLOCK, d.sounds.sounds(), &hosts).unwrap();
+    let plain = sat_compile::compile_with_plugins(&d.doc, RATE, BLOCK, d.sounds.sounds(), &NoPlugins).unwrap();
+    let base = plain.schedule.latency();
+    assert_eq!(c.schedule.latency(), base + late);
+    drop(c);
+    let (dry, _) = play(&d.doc, d.sounds.sounds(), &NoPlugins, 200, None);
+    let (wet, _) = play(&d.doc, d.sounds.sounds(), &hosts, 200, None);
+    let worst = wet[base + late..].iter().zip(&dry[base..]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(worst < 1e-5, "differs by {worst}");
+}
+
 fn crash_mid_song(mode: f32, want: Status) {
     let _s = serial();
     let (d, m) = demo_with_plugin();
