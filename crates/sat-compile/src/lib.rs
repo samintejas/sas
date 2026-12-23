@@ -26,14 +26,14 @@ use std::sync::Arc;
 use sat_doc::sat_time::{PPQ, TempoMap, Ticks};
 use sat_doc::*;
 use sat_engine::{
-    AudioPlayer, AudioSeg, AutoClips, AutoCurve, AutoPoint, AutoSpan, Automation, ClipAuto, ClipEnvelope, Command,
-    FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel, Instrument, Keys, MAX_BACK, MAX_EXPORTS, MAX_FX, MAX_FX_REGS,
-    MAX_LANES, MAX_MODS, MAX_OUTS, MAX_PARAMS, MAX_REGS, Meter, ModCurve, ModTap, Monitor, MonitorMode, NONE, NodeId,
-    NodeKind, NoteEvent, Param, ParamAuto, ParamMod, Patch, Returns, Route, Sample, Schedule, ScheduleBuilder,
-    SessionClip, Strip, Synth, SynthParam, Taps, VKind, VModule, WarpMap, Wave, db_to_gain,
+    AudioPlayer, AudioSeg, AutoClips, AutoCurve, AutoPoint, AutoSpan, Automation, Buses, ClipAuto, ClipEnvelope,
+    Command, FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel, Instrument, Keys, MAX_BACK, MAX_BUS_READS,
+    MAX_EXPORTS, MAX_FX, MAX_FX_REGS, MAX_LANES, MAX_MODS, MAX_OUTS, MAX_PARAMS, MAX_REGS, Meter, ModCurve, ModTap,
+    Monitor, MonitorMode, NONE, NodeId, NodeKind, NoteEvent, Param, ParamAuto, ParamMod, Patch, Returns, Route, Sample,
+    Schedule, ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, Taps, VKind, VModule, WarpMap, Wave, db_to_gain,
 };
 use sat_modules::instrument as ins;
-use sat_modules::rack;
+use sat_modules::{bus, rack};
 
 /// Decoded sounds of the audio pool, by id. The compiler shares them into
 /// the schedule; it never loads files itself.
@@ -740,6 +740,42 @@ struct Link {
     /// most [`MAX_BACK`], in a stable order), and where they go.
     backs: Vec<PortRef>,
     returns: Option<Arc<Returns>>,
+    /// The project's buses, if it has sends.
+    bus: Option<Arc<BusPlan>>,
+}
+
+/// The project's buses and the lane each send writes: a cable into a
+/// voice-patch send, or an fx send.
+#[derive(Debug)]
+struct BusPlan {
+    buses: Arc<Buses>,
+    cables: HashMap<CableId, u8>,
+    fx: HashMap<ModuleId, u8>,
+}
+
+impl BusPlan {
+    fn of(doc: &Document) -> Option<BusPlan> {
+        let mut lanes = Vec::new();
+        let (mut cables, mut fx) = (HashMap::new(), HashMap::new());
+        for m in doc.modules.values().filter(|m| bus::is_send(&m.kind)) {
+            let b = bus::bus_of(m) as u8;
+            if m.kind == sat_modules::fx::FX_SEND {
+                if lanes.len() < sat_engine::MAX_BUS_SENDS {
+                    fx.insert(m.id, lanes.len() as u8);
+                    lanes.push(b);
+                }
+                continue;
+            }
+            let to = Endpoint::Port(PortRef::new(m.id, "in"));
+            for k in doc.cables.values().filter(|k| k.to == to) {
+                if lanes.len() < sat_engine::MAX_BUS_SENDS {
+                    cables.insert(k.id, lanes.len() as u8);
+                    lanes.push(b);
+                }
+            }
+        }
+        (!lanes.is_empty()).then(|| BusPlan { buses: Arc::new(Buses::new(lanes)), cables, fx })
+    }
 }
 
 impl Link {
@@ -757,6 +793,7 @@ impl Link {
         backs.dedup();
         backs.truncate(MAX_BACK);
         let returns = (!backs.is_empty()).then(|| Arc::new(Returns::new(backs.len())));
+        // the rest of the exports are left for sends to the buses
         let ins = |p: &PortRef| doc.modules.get(&p.module).is_some_and(|m| m.zone == ig);
         let mut exports: Vec<PortRef> = doc
             .cables_on(fg)
@@ -766,9 +803,9 @@ impl Link {
             .collect();
         exports.sort();
         exports.dedup();
-        exports.truncate(MAX_EXPORTS);
+        exports.truncate(MAX_EXPORTS / 2);
         let taps = (!exports.is_empty()).then(|| Arc::new(Taps::new(exports.len(), max_block)));
-        Link { exports, taps, lanes, backs, returns }
+        Link { exports, taps, lanes, backs, returns, bus: None }
     }
 
     /// The source modules whose CV the instrument zone's cables and routes
@@ -832,18 +869,31 @@ fn build_patch_ending(doc: &Document, grid: ZoneId, link: &Link, end: Option<&st
             foreign.push(p.module);
         }
     }
-    let nodes =
-        graph(doc, grid, |k| vkind(k).is_some(), MAX_MODS, MAX_REGS, &link.exports, &foreign, Some(&mut feedback));
+    // what the sends here send: each cable into one is a lane of the buses
+    let sent: Vec<(PortRef, u8)> = match &link.bus {
+        Some(plan) => doc
+            .cables_on(grid)
+            .filter_map(|k| Some((k.from.clone(), *plan.cables.get(&k.id)?)))
+            .filter(|(p, _)| doc.modules.get(&p.module).is_some_and(|m| m.zone == grid))
+            .collect(),
+        None => Vec::new(),
+    };
+    let mut extra = link.exports.clone();
+    extra.extend(sent.iter().map(|(p, _)| p.clone()));
+    let keep = |k: &str| vkind(k).is_some() || k == ins::BUS_RECEIVE;
+    let nodes = graph(doc, grid, keep, MAX_MODS, MAX_REGS, &extra, &foreign, Some(&mut feedback));
     let mut backs = false;
+    let mut bus_reads: Vec<u8> = Vec::new();
     for (m, i, o) in nodes {
         let lane = link.lanes.iter().position(|l| *l == m.id);
         let back = link.backs.iter().any(|p| p.module == m.id);
         let kind = match (lane, back) {
             (Some(_), _) => VKind::CvIn,
             (None, true) => VKind::BackIn,
+            _ if m.kind == ins::BUS_RECEIVE => VKind::BackIn,
             _ => vkind(&m.kind)?,
         };
-        backs |= kind == VKind::BackIn;
+        backs |= kind == VKind::BackIn && back;
         let mut vm = VModule::new(kind);
         for (j, r) in i.iter().take(4).enumerate() {
             vm.ins[j] = *r;
@@ -865,6 +915,23 @@ fn build_patch_ending(doc: &Document, grid: ZoneId, link: &Link, end: Option<&st
                     if let Some(s) = link.backs.iter().position(|b| b.module == m.id && b.port == q.key) {
                         p[j] = s as f32;
                     }
+                }
+                p
+            }
+            // a receive hears its bus, past the signals sent back
+            None if m.kind == ins::BUS_RECEIVE => {
+                let mut p = [-1.0; MAX_PARAMS];
+                let b = bus::bus_of(m) as u8;
+                let j = match bus_reads.iter().position(|x| *x == b) {
+                    Some(j) => Some(j),
+                    None if bus_reads.len() < MAX_BUS_READS && link.bus.is_some() => {
+                        bus_reads.push(b);
+                        Some(bus_reads.len() - 1)
+                    }
+                    None => None,
+                };
+                if let Some(j) = j {
+                    p[0] = (MAX_BACK + j) as f32;
                 }
                 p
             }
@@ -903,27 +970,45 @@ fn build_patch_ending(doc: &Document, grid: ZoneId, link: &Link, end: Option<&st
     routes.truncate(sat_engine::MAX_ROUTES);
     let tap = (!routes.is_empty()).then(|| Arc::new(ModTap::default()));
     // the outputs the fx zone reads, voices summed
-    let exports: Vec<u8> = link
-        .exports
-        .iter()
-        .map(|p| {
-            let Some(i) = slots.iter().position(|m| *m == p.module) else { return NONE };
-            sat_modules::ports(&doc.modules[&p.module].kind)
-                .iter()
-                .filter(|q| !q.input)
-                .position(|q| q.key == p.port)
-                .and_then(|k| out[i].outs.get(k).copied())
-                .unwrap_or(NONE)
-        })
-        .collect();
-    let (exports, taps) = if exports.iter().any(|r| *r != NONE) {
-        // an export that found no register reads as silence
-        (exports, link.taps.clone())
-    } else {
-        (Vec::new(), None)
+    let reg = |p: &PortRef| -> u8 {
+        let Some(i) = slots.iter().position(|m| *m == p.module) else { return NONE };
+        sat_modules::ports(&doc.modules[&p.module].kind)
+            .iter()
+            .filter(|q| !q.input)
+            .position(|q| q.key == p.port)
+            .and_then(|k| out[i].outs.get(k).copied())
+            .unwrap_or(NONE)
     };
+    let mut exports: Vec<u8> = link.exports.iter().map(reg).collect();
+    let taps = if exports.iter().any(|r| *r != NONE) {
+        // an export that found no register reads as silence
+        link.taps.clone()
+    } else {
+        exports.clear();
+        None
+    };
+    // then what the sends send
+    let mut sends = Vec::new();
+    for (p, lane) in &sent {
+        let r = reg(p);
+        if r == NONE {
+            continue;
+        }
+        let e = match exports.iter().position(|x| *x == r) {
+            Some(e) => e,
+            None if exports.len() < MAX_EXPORTS => {
+                exports.push(r);
+                exports.len() - 1
+            }
+            None => continue,
+        };
+        sends.push((e as u8, *lane));
+    }
     let returns = if backs { link.returns.clone() } else { None };
-    Some((Patch { mods: out, routes, routed: 0, tap, exports, taps, feedback, returns }, slots))
+    let buses =
+        (!sends.is_empty() || !bus_reads.is_empty()).then(|| link.bus.as_ref().map(|b| b.buses.clone())).flatten();
+    let patch = Patch { mods: out, routes, routed: 0, tap, exports, taps, feedback, returns, bus_reads, sends, buses };
+    Some((patch, slots))
 }
 
 fn fx_kind(kind: &str) -> Option<FxKind> {
@@ -951,6 +1036,8 @@ fn fx_kind(kind: &str) -> Option<FxKind> {
         f::UTILITY => FxKind::Utility,
         f::RING_MOD => FxKind::RingMod,
         f::PLUGIN => FxKind::External,
+        f::FX_SEND => FxKind::BusSend,
+        f::FX_RECEIVE => FxKind::BusRecv,
         _ => return None,
     })
 }
@@ -972,6 +1059,10 @@ struct FxBuild {
     routes: Vec<Route>,
     /// The register of each signal sent back to the patch.
     sends: Vec<u8>,
+    /// The lane each send module writes: (slot, lane).
+    lanes: Vec<(u8, u8)>,
+    /// Some module sends to or hears the buses.
+    bused: bool,
 }
 
 fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild> {
@@ -1043,7 +1134,13 @@ fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild>
                 .unwrap_or(NONE)
         })
         .collect();
-    Some(FxBuild { mods: out, slots, imports, routes, sends })
+    let lanes = link
+        .bus
+        .as_ref()
+        .map(|b| slots.iter().enumerate().filter_map(|(i, m)| Some((i as u8, *b.fx.get(m)?))).collect())
+        .unwrap_or_default();
+    let bused = out.iter().any(|m| matches!(m.kind, FxKind::BusSend | FxKind::BusRecv));
+    Some(FxBuild { mods: out, slots, imports, routes, sends, lanes, bused })
 }
 
 /// Live parameter targets of the modules in `slots`: every spec parameter,
@@ -1054,6 +1151,10 @@ fn module_targets(doc: &Document, slots: &[ModuleId]) -> Vec<(ParamTarget, Param
         let m = &doc.modules[id];
         let slot = slot as u8;
         for (index, s) in sat_modules::params_of(&m.kind).iter().take(MAX_PARAMS).enumerate() {
+            // a bus is fixed when compiled (see `sat_modules::shapes_notes`)
+            if s.key == bus::BUS && (bus::is_send(&m.kind) || bus::is_receive(&m.kind)) {
+                continue;
+            }
             let target = ParamTarget::Module { module: *id, param: s.key.into() };
             targets.push((target, Param::Module { slot, index: index as u8 }));
         }
@@ -1563,12 +1664,14 @@ fn compile_inner(
     #[allow(clippy::type_complexity)]
     let mut bus_inputs: HashMap<TrackId, Vec<(NodeId, f32, Option<TrackId>)>> = HashMap::new();
     let tick_to_sample = |t: Ticks| tempo.tick_to_sample(t, sample_rate).round() as i64;
+    let bus_plan = BusPlan::of(doc).map(Arc::new);
 
     for t in doc.tracks_in_order() {
         let tr = &doc.tracks[&t];
         let strip_id = nid(t, SALT_STRIP);
         // what the patch sends across to the fx zone
-        let link = Link::of(doc, tr, max_block);
+        let mut link = Link::of(doc, tr, max_block);
+        link.bus = bus_plan.clone();
         // the node feeding the strip (and pre-fader sends)
         let frozen = tr.frozen.and_then(|f| sounds.get(&f.audio).cloned());
         let pre: Option<NodeId> = match tr.kind {
@@ -1661,7 +1764,7 @@ fn compile_inner(
         let fx =
             if frozen.is_some() { None } else { tr.fx_zones.front().and_then(|g| build_fx_linked(doc, *g, &link)) };
         let pre = match (pre, fx) {
-            (Some(src), Some(FxBuild { mods: chain, slots, imports, routes, sends })) => {
+            (Some(src), Some(FxBuild { mods: chain, slots, imports, routes, sends, lanes, bused })) => {
                 let id = nid(t, SALT_FX);
                 for (target, param) in module_targets(doc, &slots) {
                     params.insert(target, (id, param, Conv::Same));
@@ -1683,6 +1786,9 @@ fn compile_inner(
                 }
                 if let Some(r) = &link.returns {
                     fx = fx.with_returns(r.clone(), sends);
+                }
+                if let Some(plan) = link.bus.as_ref().filter(|_| bused) {
+                    fx = fx.with_buses(plan.buses.clone(), lanes);
                 }
                 for (slot, m) in slots.iter().enumerate() {
                     if doc.modules[m].kind == sat_modules::fx::PLUGIN
@@ -1813,7 +1919,11 @@ mod tests {
     #[test]
     fn every_module_fits_its_engine() {
         for (k, _) in ins::MODULES {
+            // sends become exports and receives signals in, not modules
             if k == ins::DRUM_RACK || k == ins::SAMPLER || k == ins::BASS_808 || k == ins::NOTE_SPLIT {
+                continue;
+            }
+            if bus::is_send(k) || bus::is_receive(k) {
                 continue;
             }
             assert!(vkind(k).is_some(), "{k} has no voice module");

@@ -28,6 +28,10 @@ pub const VCA: &str = "vca";
 pub const LFO: &str = "lfo";
 /// Voice out: where each voice's audio leaves the patch.
 pub const VOICE_OUT: &str = "voice_out";
+/// Sends a control signal (voices summed) to a bus every track can hear.
+pub const BUS_SEND: &str = "bus_send";
+/// Hears a bus, a block late, as a control signal.
+pub const BUS_RECEIVE: &str = "bus_receive";
 /// The drum rack: each note it maps plays a drum sound (see [`crate::rack`]).
 /// The key is the drum synth's it grew out of, so older projects open.
 pub const DRUM_RACK: &str = "drum_synth";
@@ -159,7 +163,7 @@ const fn output(key: &'static str, kind: PortKind) -> PortSpec {
 const WAVES: &[&str] = &["sine", "tri", "saw", "square"];
 
 /// Instrument modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 26] = [
+pub const MODULES: [(&str, &str); 28] = [
     (NOTE_IN, "note in"),
     (VCO, "vco"),
     (NOISE, "noise"),
@@ -182,6 +186,8 @@ pub const MODULES: [(&str, &str); 26] = [
     (LOGIC, "logic"),
     (CLOCK_DIV, "clock div"),
     (CV_TO_NOTES, "cv to notes"),
+    (BUS_SEND, "send"),
+    (BUS_RECEIVE, "receive"),
     (NOTE_SPLIT, "note split"),
     (DRUM_RACK, "drum rack"),
     (BASS_808, "808"),
@@ -225,6 +231,8 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
     const CV_NOTES_PORTS: [PortSpec; 3] = [input("pitch", Mod), input("gate", Mod), output("notes", Notes)];
     const SPLIT_PORTS: [PortSpec; 5] =
         [input("notes", Notes), output("1", Notes), output("2", Notes), output("3", Notes), output("4", Notes)];
+    const SEND_PORTS: [PortSpec; 1] = [input("in", Mod)];
+    const RECEIVE_PORTS: [PortSpec; 1] = [output("out", Mod)];
     match kind {
         NOTE_IN => &NOTE_IN_PORTS,
         VCO => &VCO_PORTS,
@@ -250,6 +258,8 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         CV_TO_NOTES => &CV_NOTES_PORTS,
         NOTE_SPLIT => &SPLIT_PORTS,
         DRUM_RACK | BASS_808 | SAMPLER => &NOTES_ONLY,
+        BUS_SEND => &SEND_PORTS,
+        BUS_RECEIVE => &RECEIVE_PORTS,
         _ => &[],
     }
 }
@@ -382,6 +392,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         SPREAD => &SPREAD_P,
         CV_TO_NOTES => &CV_NOTES_P,
         NOTE_SPLIT => &SPLIT_P,
+        BUS_SEND | BUS_RECEIVE => &crate::bus::BUS_P,
         _ => &[],
     }
 }

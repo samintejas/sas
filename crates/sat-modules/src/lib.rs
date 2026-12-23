@@ -10,6 +10,7 @@
 
 #![warn(missing_docs)]
 
+pub mod bus;
 pub mod chords;
 pub mod drum;
 pub mod euclid;
@@ -533,13 +534,16 @@ fn upstream(doc: &Document, module: ModuleId, port: &str) -> Option<ModuleId> {
     doc.cables.values().find(|k| k.to == to).map(|k| k.from.module)
 }
 
-/// Does changing `target` change notes (so the schedule must be recompiled
-/// rather than sent a parameter event)?
+/// Does changing `target` change notes or a bus (so the schedule must be
+/// recompiled rather than sent a parameter event)?
 pub fn shapes_notes(doc: &Document, target: &ParamTarget) -> bool {
     match target {
-        ParamTarget::Module { module, .. } => {
-            doc.modules.get(module).is_some_and(|m| makes_notes(&m.kind) || m.kind == instrument::NOTE_SPLIT)
-        }
+        ParamTarget::Module { module, param } => doc.modules.get(module).is_some_and(|m| {
+            makes_notes(&m.kind)
+                || m.kind == instrument::NOTE_SPLIT
+                // a send's lane and a receive's signal are fixed when compiled
+                || (param == bus::BUS && (bus::is_send(&m.kind) || bus::is_receive(&m.kind)))
+        }),
         ParamTarget::Macro { zone: grid, index } => macros::drives_notes(doc, *grid, *index),
         _ => false,
     }

@@ -96,6 +96,9 @@ pub(crate) struct Graph {
     /// Some fx sends signals back to its patch, so jobs run at most
     /// [`crate::BACK_DELAY`] samples at a time.
     pub(crate) back: bool,
+    /// The project's buses, if any track uses them: the schedule silences
+    /// each job's samples before it and counts them after.
+    pub(crate) buses: Option<Arc<crate::Buses>>,
 }
 
 /// Gives copied nodes their own patch-to-fx signals: each patch's taps
@@ -141,6 +144,29 @@ fn relink(nodes: &mut [Node]) {
     }
 }
 
+/// Gives copied nodes their own buses (the same for all of them).
+fn relink_buses(nodes: &mut [Node], old: Option<&Arc<crate::Buses>>) -> Option<Arc<crate::Buses>> {
+    let old = old?;
+    let new = old.fresh();
+    for n in nodes.iter_mut() {
+        match &mut n.kind {
+            NodeKind::Fx(f) if f.buses().is_some_and(|b| Arc::ptr_eq(b, old)) => f.set_buses(new.clone()),
+            NodeKind::Instrument(i) if i.buses().is_some_and(|b| Arc::ptr_eq(&b, old)) => i.set_buses(new.clone()),
+            _ => {}
+        }
+    }
+    Some(new)
+}
+
+/// The buses the nodes use.
+fn buses_of(nodes: &[Node]) -> Option<Arc<crate::Buses>> {
+    nodes.iter().find_map(|n| match &n.kind {
+        NodeKind::Fx(f) => f.buses().cloned(),
+        NodeKind::Instrument(i) => i.buses(),
+        _ => None,
+    })
+}
+
 /// The voice banks among `nodes`.
 fn board<'a>(nodes: impl Iterator<Item = &'a Node>) -> Box<[Arc<Bank>]> {
     nodes
@@ -157,6 +183,7 @@ impl Clone for Graph {
         let read = |b: &RwLock<Buf>| RwLock::new(b.read().unwrap_or_else(PoisonError::into_inner).clone());
         let mut nodes: Vec<Node> = self.nodes.iter().map(lock).collect();
         relink(&mut nodes);
+        let buses = relink_buses(&mut nodes, self.buses.as_ref());
         let board = board(nodes.iter());
         let nodes = nodes.into_iter().map(primed).collect();
         Graph {
@@ -169,6 +196,7 @@ impl Clone for Graph {
             board,
             sample_rate: self.sample_rate,
             back: self.back,
+            buses,
         }
     }
 }
@@ -185,9 +213,11 @@ pub(crate) struct Job {
 impl Graph {
     pub(crate) fn new(nodes: Vec<Node>, tasks: Vec<Task>, max_block: usize, sample_rate: f64) -> Graph {
         let bufs = nodes.iter().map(|_| RwLock::new(Buf::new(max_block))).collect();
-        let back = nodes.iter().any(|n| matches!(&n.kind, NodeKind::Fx(f) if f.returns().is_some()));
+        let buses = buses_of(&nodes);
+        let back = buses.is_some() || nodes.iter().any(|n| matches!(&n.kind, NodeKind::Fx(f) if f.returns().is_some()));
         Graph {
             back,
+            buses,
             done: tasks.iter().map(|_| AtomicU64::new(0)).collect(),
             left: AtomicUsize::new(0),
             board: board(nodes.iter()),

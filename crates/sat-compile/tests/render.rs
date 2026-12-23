@@ -1176,3 +1176,72 @@ fn cables_back_in_a_voice_patch_feed_back_a_sample_late() {
     assert_eq!(sat_modules::feedback_cables(s.h.doc(), g).len(), 2);
     assert_eq!(sat_compile::build_patch(s.h.doc(), g).unwrap().0.feedback.len(), 2);
 }
+
+#[test]
+fn a_send_on_one_track_reaches_a_receive_on_another() {
+    use sat_modules::{bus, fx, instrument as ins};
+    let mut s = song();
+    let cable = |h: &mut History, a: PortRef, b: PortRef| {
+        let ops = sat_modules::patch(h.doc(), &a, &b, None).expect("the cable fits");
+        h.apply("cable", ops).unwrap();
+    };
+    let set = |h: &mut History, m: ModuleId, key: &str, v: f32| {
+        h.apply("set", [Op::SetValue { target: ParamTarget::Module { module: m, param: key.into() }, value: v }])
+            .unwrap();
+    };
+    // the kick's fx sends it to bus 3, the bass's comp hears it on its side chain
+    let kick_fx = s.h.doc().tracks[&s.drums].fx_zones[0];
+    let bass_fx = s.h.doc().tracks[&s.bass].fx_zones[0];
+    let (send, ops) = fx::insert(s.h.doc(), kick_fx, fx::FX_SEND);
+    s.h.apply("send", ops).unwrap();
+    let (comp, ops) = fx::insert(s.h.doc(), bass_fx, fx::COMP);
+    s.h.apply("comp", ops).unwrap();
+    set(&mut s.h, comp, "thresh", -40.0);
+    set(&mut s.h, comp, "ratio", 20.0);
+    let (recv, op) = sat_modules::add_module(s.h.doc(), bass_fx, fx::FX_RECEIVE, (0.0, 300.0));
+    s.h.apply("receive", [op]).unwrap();
+    cable(&mut s.h, PortRef::new(recv, "out"), PortRef::new(comp, "side"));
+    set(&mut s.h, recv, bus::BUS, 2.0);
+    let apart = render(s.h.doc(), 48_000);
+    assert!(sat_modules::shapes_notes(s.h.doc(), &ParamTarget::Module { module: send, param: bus::BUS.into() }));
+    set(&mut s.h, send, bus::BUS, 2.0);
+    let ducked = render(s.h.doc(), 48_000);
+    assert!(ducked.0.iter().all(|x| x.is_finite()));
+    assert!(rms(&ducked.0) < rms(&apart.0) * 0.95, "the kick ducks the bass: {} vs {}", rms(&ducked.0), rms(&apart.0));
+    assert_eq!(render(s.h.doc(), 48_000), ducked, "deterministic");
+    // a copied schedule has its own buses; other block sizes play the same
+    let c = compile(s.h.doc(), SR, BLOCK).unwrap();
+    assert_eq!(sat_engine::render(c.schedule.clone(), 0, 48_000, BLOCK), ducked);
+    assert_eq!(sat_engine::render(c.schedule, 0, 48_000, BLOCK), ducked);
+    let odd = compile(s.h.doc(), SR, 1000).unwrap();
+    assert_eq!(sat_engine::render(odd.schedule, 0, 48_000, 1000), ducked, "block size changes nothing");
+
+    // voice patches send and hear control signals: the lead's envelope
+    // bends the bass's oscillator
+    let lead = s.h.doc().tracks[&s.lead].instrument_zone.unwrap();
+    let bass = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    let (ops, lead_ids) = ins::default_patch_ops(lead, &[]);
+    s.h.apply("lead patch", ops).unwrap();
+    let (ops, bass_ids) = ins::default_patch_ops(bass, &[]);
+    s.h.apply("bass patch", ops).unwrap();
+    let (cv_send, op) = sat_modules::add_module(s.h.doc(), lead, ins::BUS_SEND, (300.0, 400.0));
+    s.h.apply("cv send", [op]).unwrap();
+    let (cv_recv, op) = sat_modules::add_module(s.h.doc(), bass, ins::BUS_RECEIVE, (0.0, 400.0));
+    s.h.apply("cv receive", [op]).unwrap();
+    cable(&mut s.h, PortRef::new(cv_recv, "out"), PortRef::new(bass_ids[1], "fm"));
+    set(&mut s.h, bass_ids[1], "fm", 0.5);
+    let alone = render(s.h.doc(), 96_000);
+    cable(&mut s.h, PortRef::new(lead_ids[5], "env"), PortRef::new(cv_send, "in"));
+    let (patch, _) = sat_compile::build_patch(s.h.doc(), bass).unwrap();
+    assert!(patch.buses.is_none(), "unlinked, no buses");
+    let bent = render(s.h.doc(), 96_000);
+    // nothing changes before the lead comes in, half way
+    assert!(bent.0[..48_000] == alone.0[..48_000]);
+    assert!(bent.0[48_000..] != alone.0[48_000..], "the lead's envelope reaches the bass");
+    assert_eq!(render(s.h.doc(), 96_000), bent, "deterministic");
+    let odd = compile(s.h.doc(), SR, 1000).unwrap();
+    assert_eq!(sat_engine::render(odd.schedule, 0, 96_000, 1000), bent, "block size changes nothing");
+    // on another bus the bass hears nothing
+    set(&mut s.h, cv_recv, bus::BUS, 5.0);
+    assert!(render(s.h.doc(), 96_000) == alone);
+}

@@ -23,6 +23,7 @@
 //! `SAT_FEEDBACK=1` cables the selected clip's patch vca back into its mixer (a feedback cable).
 //! `SAT_GROUP=closed|open|knobs` groups the selected clip's patch filter, vca and adsr (shown as one card, opened, or with four knobs and a port on its card).
 //! `SAT_BACK=1` cables a delay in the selected clip's track fx back into its patch mixer (a block late).
+//! `SAT_BUS=1` gives the selected clip's track fx a send to bus 2 and a comp whose side chain hears bus 1.
 //! `SAT_LIVE=1` plays the selected clip from a new euclid whose pulses an lfo moves (a live source).
 //! `SAT_LAYERS=1` gives the selected clip's sampler two more samplers of the same sound, and a note split
 //! sending each its own range of the track's source.
@@ -686,6 +687,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             h.apply("cable", ops).unwrap();
         }
+        demo.doc = h.doc().clone();
+    }
+    if std::env::var_os("SAT_BUS").is_some() {
+        use sat_doc::{Op, ParamTarget, PortRef};
+        use sat_modules::{bus, fx};
+        let track = demo.doc.clips[&demo.selected].track;
+        let fxz = demo.doc.tracks[&track].fx_zones[0];
+        let mut h = sat_doc::History::new(demo.doc.clone(), 4);
+        let (send, ops) = fx::insert(h.doc(), fxz, fx::FX_SEND);
+        h.apply("send", ops).unwrap();
+        let (comp, ops) = fx::insert(h.doc(), fxz, fx::COMP);
+        h.apply("comp", ops).unwrap();
+        let (x, y) = h.doc().modules[&comp].pos;
+        let (recv, op) = sat_modules::add_module(h.doc(), fxz, fx::FX_RECEIVE, (x - 200.0, y + 230.0));
+        h.apply("receive", [op]).unwrap();
+        let ops = sat_modules::patch(h.doc(), &PortRef::new(recv, "out"), &PortRef::new(comp, "side"), None).unwrap();
+        h.apply("cable", ops).unwrap();
+        let target = ParamTarget::Module { module: send, param: bus::BUS.into() };
+        h.apply("bus", [Op::SetValue { target, value: 1.0 }]).unwrap();
         demo.doc = h.doc().clone();
     }
     if std::env::var_os("SAT_LIVE").is_some() {
