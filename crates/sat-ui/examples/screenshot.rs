@@ -26,7 +26,7 @@
 //! `SAT_BUS=1` gives the selected clip's track fx a send to bus 2 and a comp whose side chain hears bus 1.
 //! `SAT_LIVE=1` plays the selected clip from a new euclid whose pulses an lfo moves (a live source).
 //! `SAT_LAYERS=1` gives the selected clip's sampler two more samplers of the same sound, and a note split
-//! sending each its own range of the track's source.
+//! sending each its own range of the track's source (`SAT_LAYERS=out`: the third plays into a reverb on its own out).
 //! `SAT_PRESET=name|menu` picks the selected clip's track's instrument modules for a preset and shows the name box
 //! (`name`), or lists three saved presets in the browser (`menu`, with `SAT_DOCK=browser`).
 //! `SAT_DOCK=<words>` sets the docked areas: `noleft`, `right` (the inspector in the
@@ -806,11 +806,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             h.apply("cable", ops).unwrap();
         }
-        for (i, m) in all.into_iter().enumerate() {
+        for (i, m) in all.iter().copied().enumerate() {
             let out = (i + 1).to_string();
             if let Some(ops) = sat_modules::patch(h.doc(), &PortRef::new(split, &out), &PortRef::new(m, "notes"), None)
             {
                 h.apply("cable", ops).unwrap();
+            }
+        }
+        // `SAT_LAYERS=out`: the high sampler plays into a reverb of its own
+        if std::env::var("SAT_LAYERS").is_ok_and(|v| v == "out") {
+            use sat_modules::fx;
+            let fxz = h.doc().tracks[&track].fx_zones[0];
+            let out = h.doc().modules_on(fxz).find(|m| m.kind == fx::FX_OUT).map(|m| m.id);
+            let (x, y) = h.doc().modules[&all[2]].pos;
+            let (verb, op) = sat_modules::add_module(h.doc(), fxz, fx::REVERB, (x + 300.0, y));
+            h.apply("reverb", [op]).unwrap();
+            for (a, b) in [(PortRef::new(all[2], "out"), PortRef::new(verb, "in"))]
+                .into_iter()
+                .chain(out.map(|o| (PortRef::new(verb, "out"), PortRef::new(o, "in"))))
+            {
+                if let Some(ops) = sat_modules::patch(h.doc(), &a, &b, None) {
+                    h.apply("cable", ops).unwrap();
+                }
             }
         }
         demo.doc = h.doc().clone();

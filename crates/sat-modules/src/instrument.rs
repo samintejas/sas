@@ -207,6 +207,8 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
     ];
     // instruments that play the track's notes themselves
     const NOTES_ONLY: [PortSpec; 1] = [input("notes", Notes)];
+    // a sampler or 808 can also play into the fx zone on its own
+    const OWN_OUT: [PortSpec; 2] = [input("notes", Notes), output("out", Audio)];
     const VCO_PORTS: [PortSpec; 3] = [input("pitch", Mod), input("fm", Mod), output("out", Audio)];
     const OUT_ONLY: [PortSpec; 1] = [output("out", Audio)];
     const MIXER_PORTS: [PortSpec; 4] = [input("1", Audio), input("2", Audio), input("3", Audio), output("out", Audio)];
@@ -257,7 +259,8 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         SPREAD => &SPREAD_PORTS,
         CV_TO_NOTES => &CV_NOTES_PORTS,
         NOTE_SPLIT => &SPLIT_PORTS,
-        DRUM_RACK | BASS_808 | SAMPLER => &NOTES_ONLY,
+        DRUM_RACK => &NOTES_ONLY,
+        BASS_808 | SAMPLER => &OWN_OUT,
         BUS_SEND => &SEND_PORTS,
         BUS_RECEIVE => &RECEIVE_PORTS,
         _ => &[],
