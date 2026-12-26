@@ -1423,6 +1423,16 @@ impl Schedule {
         true
     }
 
+    /// Moves dimension `dim` (bend in semitones, pressure or slide 0–1) of
+    /// the live note at `pitch` on an instrument node.
+    pub fn touch(&mut self, id: NodeId, pitch: u8, dim: usize, v: f32) {
+        if let Some(i) = self.index_of(id)
+            && let NodeKind::Instrument(s) = &mut self.node_mut(i).kind
+        {
+            s.touch(pitch, dim, v);
+        }
+    }
+
     /// Hands every track back to the arrangement.
     pub(crate) fn back_to_arrangement(&mut self) {
         for n in self.nodes_mut() {

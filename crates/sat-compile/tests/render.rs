@@ -1327,3 +1327,59 @@ fn oscillators_play_built_in_and_own_wavetables() {
     assert!(std::sync::Arc::ptr_eq(&a, &b));
     assert_eq!(a.frames(), 2);
 }
+
+#[test]
+fn notes_follow_their_curves_through_a_tempo_change() {
+    use sat_modules::instrument as ins;
+    let mut s = song();
+    let grid = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    let (ops, _) = ins::default_patch_ops(grid, &[]);
+    s.h.apply("patch", ops).unwrap();
+    let (p, _) =
+        s.h.doc().placements.values().map(|p| (*p, 0)).find(|(p, _)| s.h.doc().clips[&p.clip].track == s.bass).unwrap();
+    let module = sat_modules::editing_source(s.h.doc(), p.clip).unwrap();
+    let id = CurveId::new();
+    let at = |tick, value| Breakpoint { tick: Ticks(tick), value, curve: Curve::Linear };
+    let curves = NoteCurves { bend: vec![at(0, 0.0), at(1_920, 12.0)].into(), ..NoteCurves::default() };
+    let note = |curves| Note {
+        start: Ticks(0),
+        len: Ticks(3_840),
+        pitch: 48,
+        velocity: 1.0,
+        chance: 1.0,
+        expr: Expr { curves, ..Expr::NONE },
+    };
+    let mut play = |c: Option<CurveId>| {
+        s.h.apply("note", [Op::WritePattern { module, clip: p.clip, notes: vec![note(c)].into() }]).unwrap();
+        sat_compile::render_track(s.h.doc(), &Default::default(), SR, s.bass).unwrap().0
+    };
+    let plain = play(None);
+    assert_eq!(plain, play(Some(id)), "a curve that is not there bends nothing");
+    s.h.apply("curves", [Op::SetCurves { id, curves }]).unwrap();
+    let mut play = |c: Option<CurveId>| {
+        s.h.apply("note", [Op::WritePattern { module, clip: p.clip, notes: vec![note(c)].into() }]).unwrap();
+        let from = s.h.doc().tempo_map().unwrap().tick_to_sample(p.start, SR) as usize;
+        let to = s.h.doc().tempo_map().unwrap().tick_to_sample(p.start + Ticks(1_920), SR) as usize;
+        let l = sat_compile::render_track(s.h.doc(), &Default::default(), SR, s.bass).unwrap().0;
+        let cycles = |r: std::ops::Range<usize>| l[r].windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        (cycles(from..from + 6_000), cycles(to..to + 6_000))
+    };
+    let (flat, bent) = (play(None), play(Some(id)));
+    assert!(bent.0 < flat.0 * 5 / 4 + 2, "in tune at first: {bent:?} against {flat:?}");
+    assert!(bent.1 > flat.1 * 7 / 4, "an octave up by the third beat: {bent:?} against {flat:?}");
+    // slower from the note's start on: it still gets there on the third beat
+    let lane = s.h.doc().tempo_lane;
+    let bpm = |tick, value| Breakpoint { tick, value, curve: Curve::Hold };
+    let slow = vec![bpm(Ticks(0), 120.0), bpm(p.start + Ticks(960), 60.0)];
+    s.h.apply("tempo", [Op::SetLanePoints { id: lane, points: slow.into() }]).unwrap();
+    let mut play = |c: Option<CurveId>| {
+        s.h.apply("note", [Op::WritePattern { module, clip: p.clip, notes: vec![note(c)].into() }]).unwrap();
+        let to = s.h.doc().tempo_map().unwrap().tick_to_sample(p.start + Ticks(1_920), SR) as usize;
+        let l = sat_compile::render_track(s.h.doc(), &Default::default(), SR, s.bass).unwrap().0;
+        let cycles = |r: std::ops::Range<usize>| l[r].windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        (cycles(to - 48_000..to - 42_000), cycles(to..to + 6_000))
+    };
+    let (flat, bent) = (play(None), play(Some(id)));
+    assert!(bent.1 > flat.1 * 7 / 4, "{bent:?} against {flat:?}");
+    assert!(bent.0 < flat.0 * 5 / 3, "half way at the second beat: {bent:?} against {flat:?}");
+}

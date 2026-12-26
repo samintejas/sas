@@ -19,6 +19,7 @@ use std::sync::Arc;
 use sat_dsp::{Adsr, AdsrParams, db_gain};
 
 use crate::instrument::{MAX_PARAMS, MAX_VOICES};
+use crate::touch::{Touch, TouchCurves};
 
 /// A decoded sound: stereo, at its own sample rate.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -107,6 +108,7 @@ pub(crate) struct SVoice {
     /// Plays a slice (no loop, a short fade at the end).
     slice: bool,
     env: Adsr,
+    touch: Touch,
 }
 
 /// The sampler's state inside an instrument node.
@@ -159,7 +161,8 @@ impl Sampler {
         }
     }
 
-    pub(crate) fn start(&mut self, pitch: u8, rolled: crate::Rolled, len: i64, clock: u64, sr: f32) {
+    pub(crate) fn start(&mut self, e: &crate::NoteEvent, rolled: crate::Rolled, clock: u64, sr: f32) {
+        let (pitch, len) = (e.pitch, e.len);
         if self.sample.as_ref().is_none_or(|s| s.frames() == 0) {
             return;
         }
@@ -194,7 +197,22 @@ impl Sampler {
             end,
             slice,
             env: Adsr::default(),
+            touch: Touch::start(e),
         };
+    }
+
+    /// Moves the live-held voices at `pitch`.
+    pub(crate) fn touch_live(&mut self, pitch: u8, dim: usize, x: f32) {
+        for v in self.voices.iter_mut() {
+            if v.active && v.pitch == pitch as f32 && v.remaining > crate::LIVE_HOLD / 2 {
+                v.touch.set(dim, x);
+            }
+        }
+    }
+
+    /// Points the voices at the same curves in `new`.
+    pub(crate) fn remap(&mut self, old: &[TouchCurves], new: &[TouchCurves]) {
+        self.voices.iter_mut().for_each(|v| v.touch.remap(old, new));
     }
 
     /// Recomputes every voice's speed (tune and root change live).
@@ -207,8 +225,9 @@ impl Sampler {
         }
     }
 
-    /// One sample of every voice; returns the stereo sum.
-    pub(crate) fn next(&mut self, sr: f32) -> (f32, f32) {
+    /// One sample of every voice; returns the stereo sum. Its notes bend
+    /// along `curves`.
+    pub(crate) fn next(&mut self, curves: &[TouchCurves], sr: f32) -> (f32, f32) {
         let Some(s) = &self.sample else { return (0.0, 0.0) };
         let n = s.frames() as f64;
         let p = &self.params;
@@ -244,7 +263,7 @@ impl Sampler {
             }
             l += a * g * v.lr.0;
             r += b * g * v.lr.1;
-            v.pos += v.step;
+            v.pos += if v.touch.on { v.step * (v.touch.next(curves)[0] / 12.0).exp2() as f64 } else { v.step };
             if mode == PlayMode::Loop && held && v.pos >= n {
                 v.pos = ls + xf + (v.pos - n);
             }
@@ -315,6 +334,8 @@ mod tests {
             lane: 0,
             feed: 0,
             live: 0,
+            curves: 0,
+            into: 0,
         }];
         let mut i = Instrument::sampler(ev, Some(sine()), params(0.0));
         let v = render(&mut i, 48_000);
@@ -334,6 +355,8 @@ mod tests {
             lane: 0,
             feed: 0,
             live: 0,
+            curves: 0,
+            into: 0,
         }];
         let mut one = Instrument::sampler(short, Some(sine()), params(1.0));
         let v = render(&mut one, 60_000);
@@ -352,6 +375,8 @@ mod tests {
             lane: 0,
             feed: 0,
             live: 0,
+            curves: 0,
+            into: 0,
         }];
         let mut lp = Instrument::sampler(long, Some(sine()), p);
         let v = render(&mut lp, 100_000);
@@ -372,6 +397,8 @@ mod tests {
             lane: 0,
             feed: 0,
             live: 0,
+            curves: 0,
+            into: 0,
         }];
         let mut p = params(0.0);
         p[7] = 1.0;
@@ -394,6 +421,8 @@ mod tests {
                 lane: 0,
                 feed: 0,
                 live: 0,
+                curves: 0,
+                into: 0,
             }],
             None,
             p,
@@ -415,6 +444,8 @@ mod tests {
             lane: 0,
             feed: 0,
             live: 0,
+            curves: 0,
+            into: 0,
         };
         // slice 2 at 0, slice 0 later, and a note past the last slice that stays silent
         let ev = vec![note(0, SLICE_BASE + 2), note(20_000, SLICE_BASE), note(40_000, SLICE_BASE + 9)];

@@ -22,7 +22,7 @@ pub const INSPECTOR_W: f64 = 296.0;
 /// Height of the beat ruler.
 pub const BEATS_H: f64 = 20.0;
 /// Height of the lane under the notes.
-pub const VEL_H: f64 = 96.0;
+pub const VEL_H: f64 = 120.0;
 
 fn is_black(p: u8) -> bool {
     matches!(p % 12, 1 | 3 | 6 | 8 | 10)
@@ -321,6 +321,8 @@ pub struct RollView {
     pub cc: Option<ParamTarget>,
     /// The CC lane picker is open.
     pub cc_menu: bool,
+    /// How far the bend lane reaches, in semitones (wider if a note needs it).
+    pub bend: f32,
 }
 
 /// What the inspector beside the piano roll shows.
@@ -361,6 +363,12 @@ pub enum RollLane {
     Pan,
     /// Note gain.
     Gain,
+    /// Each note's pitch bend while it sounds.
+    Bend,
+    /// Each note's pressure while it sounds.
+    Pressure,
+    /// Each note's slide while it sounds.
+    Slide,
     /// The clip's gain envelope.
     EnvGain,
     /// The clip's pan envelope.
@@ -372,8 +380,17 @@ pub enum RollLane {
 
 impl RollLane {
     /// Every lane, in chooser order.
-    pub const ALL: [RollLane; 6] =
-        [RollLane::Velocity, RollLane::Pan, RollLane::Gain, RollLane::EnvGain, RollLane::EnvPan, RollLane::Cc];
+    pub const ALL: [RollLane; 9] = [
+        RollLane::Velocity,
+        RollLane::Pan,
+        RollLane::Gain,
+        RollLane::Bend,
+        RollLane::Pressure,
+        RollLane::Slide,
+        RollLane::EnvGain,
+        RollLane::EnvPan,
+        RollLane::Cc,
+    ];
 
     /// Its label in the chooser (envelope lanes also get an envelope icon).
     pub fn label(self) -> &'static str {
@@ -381,17 +398,29 @@ impl RollLane {
             RollLane::Velocity => "vel",
             RollLane::Pan | RollLane::EnvPan => "pan",
             RollLane::Gain | RollLane::EnvGain => "gain",
+            RollLane::Bend => "bend",
+            RollLane::Pressure => "press",
+            RollLane::Slide => "slide",
             RollLane::Cc => "cc",
+        }
+    }
+
+    /// For a lane of note curves, what they move.
+    pub fn dim(self) -> Option<Dim> {
+        match self {
+            RollLane::Bend => Some(Dim::Bend),
+            RollLane::Pressure => Some(Dim::Pressure),
+            RollLane::Slide => Some(Dim::Slide),
+            _ => None,
         }
     }
 
     /// The envelope target on `track`, for an envelope lane.
     pub fn target(self, track: TrackId) -> Option<ParamTarget> {
         match self {
-            RollLane::Velocity | RollLane::Pan | RollLane::Gain => None,
             RollLane::EnvGain => Some(ParamTarget::Gain(track)),
             RollLane::EnvPan => Some(ParamTarget::Pan(track)),
-            RollLane::Cc => None,
+            _ => None,
         }
     }
 
@@ -427,6 +456,7 @@ impl Default for RollView {
             quant: Quantize::default(),
             cc: None,
             cc_menu: false,
+            bend: 12.0,
         }
     }
 }
@@ -476,6 +506,20 @@ pub enum RollHit {
         /// Height in the lane, 0 (bottom) to 1 (top).
         pos: f64,
     },
+    /// A lane of note curves: the note sounding there (if any), the point
+    /// under the pointer, the clip-relative tick and the height (0–1).
+    Curve {
+        /// The note.
+        note: Option<usize>,
+        /// The point of its curve under the pointer.
+        index: Option<usize>,
+        /// Clip-relative tick.
+        tick: Ticks,
+        /// Height in the lane.
+        pos: f64,
+    },
+    /// The bend lane's range label: show more or less.
+    BendRange,
     /// The key button: open or close the key chooser.
     KeyButton,
     /// A root in the key chooser (0–11).
@@ -532,6 +576,21 @@ pub enum RollHit {
     Nothing,
 }
 
+/// A lane of note curves.
+#[derive(Debug, Clone)]
+pub struct CurveLane {
+    /// What they move.
+    pub dim: Dim,
+    /// How far a bend reaches in the lane, in semitones.
+    pub bend: f32,
+    /// The range label (bend only).
+    pub range: Option<Rect>,
+    /// The selected notes.
+    pub selected: Vec<usize>,
+    /// Each note's points on screen, by index into its curve.
+    pub points: Vec<Vec<(usize, Point)>>,
+}
+
 /// The clip panel's geometry for one clip.
 #[derive(Debug, Clone)]
 pub struct RollGeom {
@@ -560,7 +619,9 @@ pub struct RollGeom {
     /// The key chooser, when open: its panel, its roots and its scales.
     pub key_menu: Option<KeyMenu>,
     /// The lane chooser, left of the lane under the notes.
-    pub lanes: [(RollLane, Rect); 6],
+    pub lanes: [(RollLane, Rect); 9],
+    /// The note curves the lane edits.
+    pub curves: Option<CurveLane>,
     /// The CC lane picker, when open.
     pub cc_menu: Option<CcMenu>,
     /// The envelope the lane edits, with its points on screen.
@@ -855,6 +916,17 @@ pub fn geometry(
         });
         (t, pts)
     });
+    let curves = view.lane.dim().map(|dim| {
+        let bend = crate::note_curves::bend_range(doc, &notes, view.bend);
+        let v = layout.vel;
+        CurveLane {
+            dim,
+            bend,
+            range: (dim == Dim::Bend).then(|| Rect::new(v.x1 - 62.0, v.y0 + 3.0, v.x1 - 6.0, v.y0 + 19.0)),
+            selected: view.selected.clone(),
+            points: notes.iter().map(|n| crate::note_curves::on_screen(doc, &layout, n, dim, bend)).collect(),
+        }
+    });
     Some(RollGeom {
         clip: clip.id,
         module,
@@ -869,6 +941,7 @@ pub fn geometry(
         zoom,
         key_menu: view.key_menu.then(|| KeyMenu::new(key)),
         lanes,
+        curves,
         envelope,
         dice,
         ins_tabs: inspector_tabs(ins),
@@ -883,8 +956,8 @@ pub fn geometry(
 
 /// The lane chooser's buttons, stacked in the keyboard column beside the
 /// lane under the notes.
-fn lane_chooser(l: &RollLayout, area: Rect) -> [(RollLane, Rect); 6] {
-    let h = (l.vel.height() - 6.0) / 6.0;
+fn lane_chooser(l: &RollLayout, area: Rect) -> [(RollLane, Rect); 9] {
+    let h = (l.vel.height() - 6.0) / RollLane::ALL.len() as f64;
     RollLane::ALL.map(|k| {
         let i = RollLane::ALL.iter().position(|x| *x == k).unwrap() as f64;
         let y = l.vel.y0 + 3.0 + i * h;
@@ -1122,6 +1195,30 @@ impl RollGeom {
                 .map(|(i, _)| i);
             return RollHit::Envelope { index, tick: l.tick_at(pt.x), pos: env_pos(l, pt.y) };
         }
+        if let (true, Some(cl)) = (l.vel.contains(pt), &self.curves) {
+            if cl.range.is_some_and(|r| r.contains(pt)) {
+                return RollHit::BendRange;
+            }
+            let (tick, pos) = (l.tick_at(pt.x), env_pos(l, pt.y));
+            // the nearest point, of a selected note first
+            let near = cl
+                .points
+                .iter()
+                .enumerate()
+                .flat_map(|(n, ps)| ps.iter().map(move |(i, q)| (n, *i, q.distance(pt))))
+                .filter(|(.., d)| *d <= 6.0)
+                .min_by(|a, b| {
+                    let far = |x: &(usize, usize, f64)| !cl.selected.contains(&x.0);
+                    far(a).cmp(&far(b)).then(a.2.total_cmp(&b.2))
+                });
+            return match near {
+                Some((n, i, _)) => RollHit::Curve { note: Some(n), index: Some(i), tick, pos },
+                None => {
+                    let note = crate::note_curves::note_at(notes, &cl.selected, tick);
+                    RollHit::Curve { note, index: None, tick, pos }
+                }
+            };
+        }
         if l.vel.contains(pt) {
             let near = notes
                 .iter()
@@ -1184,6 +1281,54 @@ fn draw_envelope(
             p.circle(*q, 1.5, Rgba::hex(0x0e0e0e));
         }
     });
+}
+
+/// Draws the notes' curves in the lane under them, each across its note;
+/// the selected notes' stand out.
+fn draw_curves(p: &mut Painter<'_>, th: &Theme, doc: &Document, rl: &RollLayout, cl: &CurveLane, notes: &[Note]) {
+    use crate::note_curves as nc;
+    let c = &th.c;
+    let r = rl.vel;
+    let y = |v: f32| env_y(rl, nc::pos_of(cl.dim, v, cl.bend));
+    if cl.dim == Dim::Bend {
+        p.hline(r.x0, r.x1, y(0.0), c.text_secondary.alpha(0.35));
+    }
+    let any = cl.points.iter().any(|v| !v.is_empty());
+    p.clip(r, |p| {
+        let order = |sel: bool| (0..notes.len()).filter(move |i| cl.selected.contains(i) == sel);
+        for i in order(false).chain(order(true)) {
+            let n = &notes[i];
+            let (x0, x1) = (rl.x_of(n.start), rl.x_of(n.start + n.len));
+            if x1 < r.x0 || x0 > r.x1 {
+                continue;
+            }
+            let sel = cl.selected.contains(&i);
+            // the note's own stretch of the lane
+            let bg = Rect::new(x0 + 0.5, r.y0 + 1.0, (x1 - 0.5).max(x0 + 1.0), r.y1);
+            p.rect(bg, if sel { c.accent_primary.alpha(0.10) } else { Rgba::new(255, 255, 255, 5) });
+            let col =
+                if sel { c.text_max } else { c.accent_warning.alpha(if cl.selected.is_empty() { 1.0 } else { 0.5 }) };
+            let line = nc::line(doc, rl, n, cl.dim, y);
+            if line.len() > 1 {
+                p.polyline(&line, 1.5, col);
+            }
+            for (_, q) in &cl.points[i] {
+                p.circle(*q, 3.0, col);
+                p.circle(*q, 1.5, Rgba::hex(0x0e0e0e));
+            }
+        }
+    });
+    let hint = match (any, cl.dim) {
+        (true, _) => "drag points · double-click removes · alt: off the grid",
+        (false, Dim::Bend) => "click under a note to bend it while it sounds",
+        (false, Dim::Pressure) => "click under a note to draw its pressure (note in's pressure out)",
+        (false, Dim::Slide) => "click under a note to draw its slide (note in's slide out)",
+    };
+    let right = cl.range.map_or(r.x1 - 8.0, |q| q.x0 - 8.0);
+    p.text(right, r.y0 + 11.0, hint, &TextStyle::mono(9.5, c.text_secondary.alpha(0.7)), Align::Right);
+    if let Some(q) = cl.range {
+        button(p, th, q, &format!("±{:.0} st", cl.bend));
+    }
 }
 
 fn button(p: &mut Painter<'_>, th: &Theme, r: Rect, label: &str) {
@@ -1511,6 +1656,19 @@ pub fn draw(
                 p.rrect_stroke(nr.inset(-0.5), 1.5, 1.0, nc.alpha(0.8));
             }
         }
+        // how notes bend, over the notes
+        if !rl.fold {
+            p.clip(rl.grid, |p| {
+                for (i, n) in notes.iter().enumerate() {
+                    let mid = rl.y_of(n.pitch) + rh / 2.0;
+                    let line = crate::note_curves::line(doc, rl, n, Dim::Bend, |v| mid - v as f64 * rh);
+                    if line.len() > 1 {
+                        let col = if view.selected.contains(&i) { c.text_max } else { c.accent_primary };
+                        p.polyline(&line, 1.5, col);
+                    }
+                }
+            });
+        }
         if let Some(b) = view.rubber {
             p.rect(b, c.accent_primary.alpha(0.12));
             p.rrect_stroke(b, 0.0, 1.0, c.accent_primary.alpha(0.7));
@@ -1523,6 +1681,10 @@ pub fn draw(
             let has = match k {
                 // a dot marks a clip with any cc lane
                 RollLane::Cc => clip.envelopes.keys().any(|t| !matches!(t, ParamTarget::Gain(_) | ParamTarget::Pan(_))),
+                k if k.dim().is_some() => {
+                    let d = k.dim().unwrap();
+                    notes.iter().any(|n| doc.curves_of(&n.expr).is_some_and(|c| !c.get(d).is_empty()))
+                }
                 k => k.target(clip.track).is_some_and(|t| clip.envelopes.contains_key(&t)),
             };
             if on {
@@ -1560,6 +1722,9 @@ pub fn draw(
             let curves: Vec<Curve> =
                 clip.envelopes.get(t).map_or_else(Vec::new, |v| v.iter().map(|b| b.curve).collect());
             draw_envelope(p, th, doc, rl, t, pts, &curves, nc);
+        }
+        if let Some(cl) = &geom.curves {
+            draw_curves(p, th, doc, rl, cl, &notes);
         }
         p.clip(rl.vel, |p| {
             let Some(v) = view.lane.note_value() else { return };

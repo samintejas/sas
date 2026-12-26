@@ -321,6 +321,61 @@ fn note_expr(e: &sat_doc::Expr) -> sat_engine::NoteExpr {
     }
 }
 
+/// The curves a track's notes follow, each worked out once.
+struct CurveBook<'a> {
+    doc: &'a Document,
+    tempo: &'a TempoMap,
+    sr: f64,
+    /// By the curves and where in the song they start (0 while the tempo
+    /// never changes: they are then the same everywhere).
+    seen: HashMap<(sat_doc::CurveId, Ticks), u32>,
+    out: Vec<sat_engine::TouchCurves>,
+}
+
+impl<'a> CurveBook<'a> {
+    fn new(doc: &'a Document, tempo: &'a TempoMap, sr: f64) -> CurveBook<'a> {
+        CurveBook { doc, tempo, sr, seen: HashMap::new(), out: Vec::new() }
+    }
+
+    /// The curves of a note starting at `start`, as a note event names
+    /// them, and how far into them it starts.
+    fn of(&mut self, e: &sat_doc::Expr, start: Ticks) -> (u32, i64) {
+        let Some((id, c)) = e.curves.and_then(|id| Some((id, self.doc.curves.get(&id)?))) else { return (0, 0) };
+        if c.is_empty() {
+            return (0, 0);
+        }
+        let steady = self.doc.lanes.get(&self.doc.tempo_lane).is_none_or(|l| l.points.len() < 2);
+        let from = if steady { Ticks::ZERO } else { Ticks((start.0 - e.skip.0).max(0)) };
+        let at = |t: Ticks| self.tempo.tick_to_sample(t, self.sr).round() as i64;
+        let zero = at(from);
+        let into = at(from + e.skip) - zero;
+        if let Some(&n) = self.seen.get(&(id, from)) {
+            return (n, into);
+        }
+        let dims = sat_doc::Dim::ALL.map(|d| {
+            let points = c.get(d).iter().map(|p| AutoPoint {
+                at: at(from + p.tick) - zero,
+                value: p.value,
+                curve: auto_curve(p.curve),
+            });
+            Automation::new(points.collect())
+        });
+        let key = mix(id.0.as_u128() as u64 ^ (id.0.as_u128() >> 64) as u64 ^ mix(from.0 as u64));
+        self.out.push(sat_engine::TouchCurves { key, dims });
+        let n = self.out.len() as u32;
+        self.seen.insert((id, from), n);
+        (n, into)
+    }
+}
+
+fn auto_curve(c: Curve) -> AutoCurve {
+    match c {
+        Curve::Hold => AutoCurve::Hold,
+        Curve::Linear => AutoCurve::Linear,
+        Curve::Bend(b) => AutoCurve::Bend(b),
+    }
+}
+
 /// Expands one placement of a clip into timeline notes, looping the clip if
 /// it loops, honouring offset, length and note chance.
 pub fn placement_notes(doc: &Document, p: &Placement) -> Vec<TimelineNote> {
@@ -614,11 +669,7 @@ fn points_automation_with(
             .map(|p| AutoPoint {
                 at: tempo.tick_to_sample(p.tick, sr).round() as i64,
                 value: conv(p.value),
-                curve: match p.curve {
-                    Curve::Hold => AutoCurve::Hold,
-                    Curve::Linear => AutoCurve::Linear,
-                    Curve::Bend(b) => AutoCurve::Bend(b),
-                },
+                curve: auto_curve(p.curve),
             })
             .collect(),
     ))
@@ -1132,6 +1183,7 @@ fn build_patch_ending(doc: &Document, grid: ZoneId, link: &Link, end: Option<&st
         sends,
         buses,
         tables: Vec::new(),
+        curves: Arc::from([]),
     };
     Some((patch, slots))
 }
@@ -1471,6 +1523,7 @@ fn session_clips(
     tempo: &TempoMap,
     sample_rate: f64,
     lanes: &[ModuleId],
+    book: &mut CurveBook,
 ) -> Vec<SessionClip> {
     let at = |t: Ticks| tempo.tick_to_sample(t, sample_rate).round() as i64;
     let feeds = &sat_modules::feeds(doc, track);
@@ -1484,11 +1537,11 @@ fn session_clips(
                 length: c.length,
             };
             let lane_notes = lanes.iter().map(|m| placement_notes_of(doc, &p, *m));
-            let events = std::iter::once(placement_notes(doc, &p))
-                .chain(lane_notes)
-                .enumerate()
-                .flat_map(|(lane, notes)| {
-                    notes.into_iter().map(move |n| NoteEvent {
+            let mut events = Vec::new();
+            for (lane, notes) in std::iter::once(placement_notes(doc, &p)).chain(lane_notes).enumerate() {
+                for n in notes {
+                    let (curves, into) = book.of(&n.expr, n.start);
+                    events.push(NoteEvent {
                         at: at(n.start),
                         len: (at(n.end) - at(n.start)).max(1),
                         pitch: n.pitch,
@@ -1497,9 +1550,11 @@ fn session_clips(
                         lane: lane as u8,
                         feed: feed_of(feeds, n.source),
                         live: n.live,
-                    })
-                })
-                .collect();
+                        curves,
+                        into,
+                    });
+                }
+            }
             SessionClip { key: clip_key(c.id), events, len: at(c.length).max(1), looped: c.looped }
         })
         .collect()
@@ -1889,6 +1944,7 @@ fn compile_inner(
             }
             TrackKind::Track => {
                 let feeds = sat_modules::feeds(doc, t);
+                let mut book = CurveBook::new(doc, &tempo, sample_rate);
                 let mut events = Vec::new();
                 for p in doc.placements.values().filter(|p| doc.clips.get(&p.clip).is_some_and(|c| c.track == t)) {
                     let lanes = link.lanes.iter().map(|m| placement_notes_of(doc, p, *m));
@@ -1896,6 +1952,7 @@ fn compile_inner(
                         for n in notes {
                             let at = tick_to_sample(n.start);
                             let len = (tick_to_sample(n.end) - at).max(1);
+                            let (curves, into) = book.of(&n.expr, n.start);
                             events.push(NoteEvent {
                                 at,
                                 len,
@@ -1905,6 +1962,8 @@ fn compile_inner(
                                 lane: lane as u8,
                                 feed: feed_of(&feeds, n.source),
                                 live: n.live,
+                                curves,
+                                into,
                             });
                         }
                     }
@@ -1914,9 +1973,11 @@ fn compile_inner(
                     for (target, param) in targets {
                         params.insert(target, (id, param, Conv::Same));
                     }
-                    let clips = session_clips(doc, t, &tempo, sample_rate, &link.lanes);
+                    let clips = session_clips(doc, t, &tempo, sample_rate, &link.lanes, &mut book);
                     let kind = match kind {
-                        NodeKind::Instrument(i) => NodeKind::Instrument(Box::new(i.with_clips(clips))),
+                        NodeKind::Instrument(i) => {
+                            NodeKind::Instrument(Box::new(i.with_clips(clips).with_curves(book.out.into())))
+                        }
                         NodeKind::Synth(s) => NodeKind::Synth(Box::new(s.with_clips(clips))),
                         k => k,
                     };

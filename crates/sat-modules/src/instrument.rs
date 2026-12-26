@@ -221,12 +221,14 @@ pub const MODULES: [(&str, &str); 32] = [
 /// Ports of an instrument module kind.
 pub fn ports(kind: &str) -> &'static [PortSpec] {
     use PortKind::*;
-    const NOTE_IN_PORTS: [PortSpec; 6] = [
+    const NOTE_IN_PORTS: [PortSpec; 8] = [
         output("pitch", Mod),
         output("gate", Mod),
         output("vel", Mod),
         output("pan", Mod),
         output("gain", Mod),
+        output("pressure", Mod),
+        output("slide", Mod),
         input("notes", Notes),
     ];
     // instruments that play the track's notes themselves
@@ -587,7 +589,7 @@ pub fn bipolar_out(kind: &str, port: &str) -> bool {
             (kind, port),
             (ADSR, _)
                 | (LFO, "uni")
-                | (NOTE_IN, "gate" | "vel" | "gain")
+                | (NOTE_IN, "gate" | "vel" | "gain" | "pressure" | "slide")
                 | (COMPARE, _)
                 | (LOGIC, _)
                 | (CLOCK_DIV, _)

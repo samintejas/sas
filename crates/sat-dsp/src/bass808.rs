@@ -44,12 +44,19 @@ pub struct Bass808 {
     rel: f32,
     lp: f32,
     on: bool,
+    /// Bend on top of the pitch, in semitones.
+    pub bend: f32,
 }
 
 impl Bass808 {
     /// Whether it is sounding.
     pub fn sounding(&self) -> bool {
         self.on
+    }
+
+    /// Whether `pitch` is the note it is on (or sliding to).
+    pub fn plays(&self, pitch: f32) -> bool {
+        self.on && self.held > 0 && self.target == pitch
     }
 
     /// Plays `pitch` for `len` samples: a fresh hit, or a slide if a note
@@ -96,7 +103,7 @@ impl Bass808 {
         let g = if p.glide <= 0.0 { 0.0 } else { (-1.0 / (p.glide * sr)).exp() };
         self.pitch = self.target + g * (self.pitch - self.target);
         let punch = p.punch * (-t / 0.035).exp();
-        let hz = midi_hz(self.pitch + p.tune + punch);
+        let hz = midi_hz(self.pitch + self.bend + p.tune + punch);
         let body = self.osc.next(Shape::Sine, hz / sr, 0.0);
         let amp = (t / 0.002).min(1.0) * (-6.9 * t / p.decay.max(0.05)).exp();
         if amp < 1e-4 && self.held < 0 {

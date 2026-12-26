@@ -63,24 +63,37 @@ pub fn upgrade(doc: &mut Document) -> usize {
 /// How much taller a vco's card got when it was given a sync input and a
 /// pulse width.
 const VCO_GREW: f32 = 80.0;
+/// How much taller a note in's card got with its pressure and slide outs
+/// (added at the same time).
+const NOTE_IN_GREW: f32 = 44.0;
 /// Cards closer together than this sideways are in one column.
 const COLUMN: f32 = 172.0;
 
-/// Moves the modules under each vco from before it had a pulse width down
-/// by as much as its card grew, and gives it the width it had. The modules
-/// (kind, parameters, position) share a zone.
-pub(crate) fn make_room(mods: &mut [(&str, &mut im::OrdMap<String, f32>, &mut (f32, f32))]) {
-    let old = |m: &(&str, &mut im::OrdMap<String, f32>, &mut (f32, f32))| {
-        m.0 == crate::instrument::VCO && !m.1.contains_key("pw")
+/// A module's kind, parameters and place on the canvas.
+pub(crate) type Placed<'a> = (&'a str, &'a mut im::OrdMap<String, f32>, &'a mut (f32, f32));
+
+/// Moves the modules under each vco from before it had a pulse width (and
+/// under the note in beside it) down by as much as their cards grew, and
+/// gives the vco the width it had. The modules share a zone.
+pub(crate) fn make_room(mods: &mut [Placed]) {
+    use crate::instrument::{NOTE_IN, VCO};
+    let old = |m: &Placed| m.0 == VCO && !m.1.contains_key("pw");
+    if !mods.iter().any(old) {
+        return;
+    }
+    let grew = |m: &Placed| match m.0 {
+        NOTE_IN => NOTE_IN_GREW,
+        _ if old(m) => VCO_GREW,
+        _ => 0.0,
     };
-    let tall: Vec<(f32, f32)> = mods.iter().filter(|m| old(m)).map(|m| *m.2).collect();
+    let tall: Vec<((f32, f32), f32)> = mods.iter().map(|m| (*m.2, grew(m))).filter(|t| t.1 > 0.0).collect();
     for m in mods.iter_mut() {
         if old(m) {
             m.1.insert("pw".into(), 0.5);
         }
         let (x, y) = *m.2;
-        let over = tall.iter().filter(|(vx, vy)| (vx - x).abs() < COLUMN && *vy < y).count();
-        m.2.1 += VCO_GREW * over as f32;
+        let over = tall.iter().filter(|((tx, ty), _)| (tx - x).abs() < COLUMN && *ty < y);
+        m.2.1 += over.map(|t| t.1).sum::<f32>();
     }
 }
 

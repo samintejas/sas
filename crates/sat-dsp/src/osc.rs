@@ -531,6 +531,7 @@ mod tests {
 
     #[test]
     fn a_wavetable_reads_its_waves_without_aliasing() {
+        #[allow(clippy::needless_range_loop)]
         for i in 0..TABLES.len() - 1 {
             let t = Wavetable::built_in(i);
             assert_eq!(t.frames(), FRAMES);

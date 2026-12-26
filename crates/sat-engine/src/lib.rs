@@ -32,6 +32,7 @@ mod sampler;
 mod schedule;
 mod sequencer;
 mod synth;
+mod touch;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -56,6 +57,7 @@ pub use schedule::{AutoClips, AutoSpan, ClipAuto, ClipEnvelope, LaneLaunch, MOD_
 pub use schedule::{Buf, Meter, NodeId, NodeKind, Param, Schedule, ScheduleBuilder, ScheduleError, Strip, db_to_gain};
 pub use sequencer::{LaunchAt, SessionClip};
 pub use synth::{NoteEvent, NoteExpr, Rolled, Synth, SynthParam, Wave};
+pub use touch::{TOUCH_DIMS, TouchCurves};
 
 /// A message to the audio thread.
 // live targets travel inline: boxing them would free memory on the audio thread
@@ -350,7 +352,7 @@ impl EngineHandle {
 pub fn engine(sched: Schedule, capacity: usize) -> (Engine, EngineHandle) {
     let (tx, rx) = rtrb::RingBuffer::new(capacity.max(1));
     let (gtx, grx) = rtrb::RingBuffer::new(16);
-    let (htx, hrx) = rtrb::RingBuffer::new(4096);
+    let (htx, hrx) = rtrb::RingBuffer::new(16_384);
     let tel = Arc::new(Telemetry::default());
     let e = Engine {
         sched: Box::new(sched),
