@@ -19,9 +19,17 @@ use crate::cushion::Cushion;
 use crate::midi::{self, Stamped};
 
 /// MIDI messages one callback places; more wait for the next one.
-const MAX_MIDI: usize = 256;
+const MAX_MIDI: usize = 1024;
 /// MIDI timing resolution inside a callback, in frames.
 const MIDI_GRAIN: usize = 16;
+/// The same for a note's bend, pressure or slide: an expressive controller
+/// sends hundreds a second for every finger, and the voices glide between
+/// them anyway.
+const TOUCH_GRAIN: usize = 128;
+
+fn midi_grain(m: &sat_engine::MidiIn) -> usize {
+    if matches!(m, sat_engine::MidiIn::Touch { .. }) { TOUCH_GRAIN } else { MIDI_GRAIN }
+}
 
 /// The MIDI input for the callback: the ring and the clock its messages
 /// are stamped against.
@@ -248,7 +256,7 @@ fn open(dev: &cpal::Device, config: cpal::StreamConfig, max_block: usize, slot: 
                     while n_ev < MAX_MIDI
                         && let Ok(m) = rx.pop()
                     {
-                        events[n_ev] = (midi::offset(m.at_us, now, frames, sample_rate, MIDI_GRAIN), m.msg);
+                        events[n_ev] = (midi::offset(m.at_us, now, frames, sample_rate, midi_grain(&m.msg)), m.msg);
                         n_ev += 1;
                     }
                     // arrival order is time order, so offsets only grow; keep it so

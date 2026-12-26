@@ -45,7 +45,8 @@
 //! `SAT_KEY=<root>,<scale>` sets the project key (indexes into the scale
 //! lists); `SAT_ROLL=<words>` sets the piano roll: `fold`, `inkey`, `menu`
 //! (key chooser open), `zoom=<px per beat>`, `x0=<ticks>`, `row=<px>`, `gain` or `pan` (the lane under the notes shows that clip envelope),
-//! `npan`/`ngain` (note pan or gain lane), `random` (the inspector's randomize page, every play; with `now`, the
+//! `npan`/`ngain` (note pan or gain lane), `bend`/`press`/`slide` (that lane, some notes given curves),
+//! `random` (the inspector's randomize page, every play; with `now`, the
 //! scatter-once page with some amounts set), `rolled` (the clip's notes scattered once first) and `ranges` (the
 //! clip's notes given every-play ranges first); `quant` shows the quantize page; `cc` a cc lane, `ccmenu` its picker.
 //! `SAT_AUDIO=<words>` shows the "vox" audio clip's editor: `loop` swaps its audio for a generated two-bar
@@ -330,6 +331,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cc = Some(t);
         }
     }
+    // `bend`, `press` and `slide` show that lane, and give every third note
+    // of the clip curves of its own
+    if roll_has("bend") || roll_has("press") || roll_has("slide") {
+        use sat_doc::{Breakpoint, Curve, CurveId, NoteCurves, Op};
+        let clip = demo.doc.clips[&demo.selected].id;
+        let (module, notes) = sat_ui::piano_roll::clip_notes(&demo.doc, clip, None);
+        let mut notes = notes;
+        let mut ops = Vec::new();
+        for (k, n) in notes.iter_mut().enumerate().filter(|(k, _)| k % 3 == 1) {
+            let p = |x: f64, value: f32| Breakpoint {
+                tick: Ticks((n.len.0 as f64 * x) as i64),
+                value,
+                curve: Curve::Linear,
+            };
+            let up = if k % 2 == 0 { 2.0 } else { -5.0 };
+            let id = CurveId::new();
+            let curves = NoteCurves {
+                bend: vec![p(0.0, 0.0), p(0.4, 0.0), p(0.7, up), p(1.0, up * 0.8)].into(),
+                pressure: vec![p(0.0, 0.1), p(0.5, 0.9), p(1.0, 0.3)].into(),
+                slide: vec![p(0.0, 0.8), p(0.6, 0.2), p(1.0, 0.5)].into(),
+            };
+            ops.push(Op::SetCurves { id, curves });
+            n.expr.curves = Some(id);
+        }
+        ops.push(Op::WritePattern { module: module.unwrap(), clip, notes: notes.into() });
+        let mut h = sat_doc::History::new(demo.doc.clone(), 4);
+        h.apply("curves", ops).expect("curves apply");
+        demo.doc = h.doc().clone();
+    }
     let roll = RollView {
         cc,
         cc_menu: roll_has("ccmenu"),
@@ -362,6 +392,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             sat_ui::piano_roll::RollLane::Pan
         } else if roll_has("ngain") {
             sat_ui::piano_roll::RollLane::Gain
+        } else if roll_has("bend") {
+            sat_ui::piano_roll::RollLane::Bend
+        } else if roll_has("press") {
+            sat_ui::piano_roll::RollLane::Pressure
+        } else if roll_has("slide") {
+            sat_ui::piano_roll::RollLane::Slide
         } else if roll_has("cc") || roll_has("ccmenu") {
             sat_ui::piano_roll::RollLane::Cc
         } else {

@@ -534,7 +534,7 @@ fn upstream(doc: &Document, module: ModuleId, port: &str) -> Option<ModuleId> {
     doc.cables.values().find(|k| k.to == to).map(|k| k.from.module)
 }
 
-/// Does changing `target` change notes or a bus (so the schedule must be
+/// Does changing `target` change notes, a bus or a wavetable (so the schedule must be
 /// recompiled rather than sent a parameter event)?
 pub fn shapes_notes(doc: &Document, target: &ParamTarget) -> bool {
     match target {
@@ -543,6 +543,8 @@ pub fn shapes_notes(doc: &Document, target: &ParamTarget) -> bool {
                 || m.kind == instrument::NOTE_SPLIT
                 // a send's lane and a receive's signal are fixed when compiled
                 || (param == bus::BUS && (bus::is_send(&m.kind) || bus::is_receive(&m.kind)))
+                // so is the table an oscillator reads
+                || (param == instrument::TABLE && m.kind == instrument::WAVETABLE)
         }),
         ParamTarget::Macro { zone: grid, index } => macros::drives_notes(doc, *grid, *index),
         _ => false,

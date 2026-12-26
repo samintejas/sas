@@ -469,11 +469,31 @@ pub struct Expr {
     pub pan_range: f32,
     /// Gain range: ± this many dB, 0–12.
     pub gain_range: f32,
+    /// How pitch, pressure and slide move while the note sounds (see
+    /// [`crate::Document::curves`]). Copies of a note share them, so they
+    /// are never changed in place: an edit gives the note new ones.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub curves: Option<CurveId>,
+    /// How far into its curves the note starts (it was cut from a longer one).
+    #[serde(skip_serializing_if = "is_start")]
+    pub skip: Ticks,
+}
+
+fn is_start(t: &Ticks) -> bool {
+    *t == Ticks::ZERO
 }
 
 impl Expr {
     /// No expression and no randomness.
-    pub const NONE: Expr = Expr { pan: 0.0, gain_db: 0.0, vel_range: 0.0, pan_range: 0.0, gain_range: 0.0 };
+    pub const NONE: Expr = Expr {
+        pan: 0.0,
+        gain_db: 0.0,
+        vel_range: 0.0,
+        pan_range: 0.0,
+        gain_range: 0.0,
+        curves: None,
+        skip: Ticks::ZERO,
+    };
     /// Most gain cut and boost, in dB.
     pub const GAIN_DB: (f32, f32) = (-24.0, 12.0);
     /// Widest gain range, in dB.
@@ -496,6 +516,99 @@ impl Expr {
             && (0.0..=1.0).contains(&self.vel_range)
             && (0.0..=1.0).contains(&self.pan_range)
             && (0.0..=Expr::GAIN_RANGE).contains(&self.gain_range)
+            && self.skip.0 >= 0
+    }
+
+    /// The same expressions for the part of the note from `at` after its start.
+    pub fn from(mut self, at: Ticks) -> Expr {
+        if self.curves.is_some() {
+            self.skip = Ticks(self.skip.0 + at.0.max(0));
+        }
+        self
+    }
+}
+
+/// Something that moves while a note sounds, one curve each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Dim {
+    /// Pitch bend, in semitones.
+    Bend,
+    /// Pressure (aftertouch), 0–1.
+    Pressure,
+    /// Slide (a finger moving up the key), 0–1.
+    Slide,
+}
+
+impl Dim {
+    /// Every dimension, in the order the engine keeps them.
+    pub const ALL: [Dim; 3] = [Dim::Bend, Dim::Pressure, Dim::Slide];
+    /// Furthest a note bends either way, in semitones.
+    pub const MAX_BEND: f32 = 48.0;
+
+    /// Lowest and highest value.
+    pub fn range(self) -> (f32, f32) {
+        match self {
+            Dim::Bend => (-Dim::MAX_BEND, Dim::MAX_BEND),
+            Dim::Pressure | Dim::Slide => (0.0, 1.0),
+        }
+    }
+}
+
+/// How a note moves while it sounds: one curve per [`Dim`], its points in
+/// ticks from the note's start, holding its first value before the first
+/// point and its last after the last. A curve with no points is flat at 0.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NoteCurves {
+    /// Pitch bend in semitones.
+    #[serde(skip_serializing_if = "Vector::is_empty")]
+    pub bend: Vector<Breakpoint>,
+    /// Pressure, 0–1.
+    #[serde(skip_serializing_if = "Vector::is_empty")]
+    pub pressure: Vector<Breakpoint>,
+    /// Slide, 0–1.
+    #[serde(skip_serializing_if = "Vector::is_empty")]
+    pub slide: Vector<Breakpoint>,
+}
+
+impl NoteCurves {
+    /// The curve of `dim`.
+    pub fn get(&self, dim: Dim) -> &Vector<Breakpoint> {
+        match dim {
+            Dim::Bend => &self.bend,
+            Dim::Pressure => &self.pressure,
+            Dim::Slide => &self.slide,
+        }
+    }
+
+    /// The curve of `dim`, to change.
+    pub fn get_mut(&mut self, dim: Dim) -> &mut Vector<Breakpoint> {
+        match dim {
+            Dim::Bend => &mut self.bend,
+            Dim::Pressure => &mut self.pressure,
+            Dim::Slide => &mut self.slide,
+        }
+    }
+
+    /// Whether every curve is flat at 0.
+    pub fn is_empty(&self) -> bool {
+        Dim::ALL.iter().all(|d| self.get(*d).is_empty())
+    }
+
+    /// The value of `dim` at `at` after the note's start.
+    pub fn value(&self, dim: Dim, at: Ticks) -> f32 {
+        let c = self.get(dim);
+        let (Some(first), Some(last)) = (c.front(), c.last()) else { return 0.0 };
+        if at <= first.tick {
+            return first.value;
+        }
+        if at >= last.tick {
+            return last.value;
+        }
+        let i = c.iter().take_while(|p| p.tick <= at).count() - 1;
+        let (a, b) = (c[i], c[i + 1]);
+        let x = (at.0 - a.tick.0) as f32 / (b.tick.0 - a.tick.0).max(1) as f32;
+        a.value + (b.value - a.value) * a.curve.shape(x)
     }
 }
 
@@ -1105,6 +1218,18 @@ pub enum Curve {
     Linear,
     /// Bent line; tension -1 to 1 (0 = linear).
     Bend(f32),
+}
+
+impl Curve {
+    /// How far towards the next point's value the segment is at `x`, 0–1
+    /// of the way along it (as the engine plays it).
+    pub fn shape(self, x: f32) -> f32 {
+        match self {
+            Curve::Hold => 0.0,
+            Curve::Linear => x,
+            Curve::Bend(t) => x.powf(2f32.powf(3.0 * t.clamp(-1.0, 1.0))),
+        }
+    }
 }
 
 /// One automation breakpoint.
