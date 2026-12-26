@@ -256,6 +256,21 @@ impl Sampler {
     }
 }
 
+/// The wavetable in `sound`, kept for as long as the sound is loaded (a
+/// project is compiled on every edit).
+pub fn wavetable_of(sound: &Arc<Sample>) -> Option<Arc<sat_dsp::osc::Wavetable>> {
+    type Kept = Vec<(std::sync::Weak<Sample>, Option<Arc<sat_dsp::osc::Wavetable>>)>;
+    static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(Vec::new());
+    let mut kept = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    kept.retain(|(s, _)| s.strong_count() > 0);
+    if let Some((_, t)) = kept.iter().find(|(s, _)| std::ptr::eq(s.as_ptr(), Arc::as_ptr(sound))) {
+        return t.clone();
+    }
+    let t = sat_dsp::osc::Wavetable::from_samples(&sound.l).map(Arc::new);
+    kept.push((Arc::downgrade(sound), t.clone()));
+    t
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

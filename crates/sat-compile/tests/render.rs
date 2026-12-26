@@ -1288,3 +1288,42 @@ fn a_sampler_or_808_can_play_into_the_fx_on_its_own() {
     let diff = two.0.iter().zip(&own_track.0).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
     assert!(diff < 0.01, "the second 808 is turned down by the fx: {diff}");
 }
+
+#[test]
+fn oscillators_play_built_in_and_own_wavetables() {
+    use sat_modules::instrument as ins;
+    let mut s = song();
+    let grid = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    let (ops, ids) = ins::default_patch_ops(grid, &[]);
+    s.h.apply("patch", ops).unwrap();
+    let (osc, op) = sat_modules::add_module(s.h.doc(), grid, ins::WAVETABLE, (196.0, 300.0));
+    let from = Endpoint::Port(PortRef::new(ids[2], "in"));
+    let old = s.h.doc().cables.values().find(|k| k.to == from).unwrap().id;
+    let link = Op::Connect { id: CableId::new(), from: PortRef::new(osc, "out"), to: from };
+    s.h.apply("wavetable", [op, Op::Disconnect { id: old }, link]).unwrap();
+    let table = ParamTarget::Module { module: osc, param: ins::TABLE.into() };
+    assert!(sat_modules::shapes_notes(s.h.doc(), &table), "another table is another schedule");
+    let audio = AudioId::new();
+    let tone: Vec<f32> = (0..4096)
+        .map(|i| (i as f32 * std::f32::consts::TAU / 2048.0 * if i < 2048 { 1.0 } else { 3.0 }).sin())
+        .collect();
+    let mut sounds = sat_compile::Sounds::new();
+    sounds.insert(audio, std::sync::Arc::new(sat_engine::Sample::from_interleaved(48_000.0, 1, &tone)));
+    let play = |doc: &Document, sounds: &sat_compile::Sounds| {
+        let c = sat_compile::compile_with(doc, 48_000.0, 512, sounds).unwrap();
+        sat_engine::render(c.schedule, 0, 24_000, 512).0
+    };
+    let built_in = play(s.h.doc(), &sounds);
+    s.h.apply("own", [Op::SetValue { target: table.clone(), value: ins::OWN_TABLE as f32 }]).unwrap();
+    let silent = play(s.h.doc(), &sounds);
+    let file = AudioFile { id: audio, name: "t".into(), file: "t.wav".into(), rate: 48_000, channels: 1, frames: 4096 };
+    s.h.apply("wav", [Op::AddAudio { file }, Op::SetModuleAudio { module: osc, audio: Some(audio) }]).unwrap();
+    let own = play(s.h.doc(), &sounds);
+    assert!(rms(&built_in) > rms(&silent) && rms(&own) > rms(&silent));
+    assert_ne!(built_in, own);
+    // the table made from a sound is kept while the sound is
+    let sound = &sounds[&audio];
+    let (a, b) = (sat_engine::wavetable_of(sound).unwrap(), sat_engine::wavetable_of(sound).unwrap());
+    assert!(std::sync::Arc::ptr_eq(&a, &b));
+    assert_eq!(a.frames(), 2);
+}

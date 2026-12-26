@@ -1,5 +1,6 @@
 //! Instrument-grid modules: a voice patch (note in, oscillators, noise, mixer,
-//! filter, envelope, vca, lfo, voice out, plus audio shapers and control
+//! filter, envelope, vca, lfo, voice out, wavetable, unison, fm and string
+//! oscillators, plus audio shapers and control
 //! utilities: ring mod, folder, cv mix, attenuverter, quantizer, sample and
 //! hold, slew, random, comparator, logic, clock divider) that every voice runs, a drum
 //! rack that maps each note to a drum sound (see [`crate::rack`]), an 808 bass, or a sampler that plays a
@@ -67,6 +68,20 @@ pub const SPREAD: &str = "spread";
 /// Turns a pitch and a gate into notes for the drum rack, the 808 or the
 /// sampler: a note starts each time the gate goes high.
 pub const CV_TO_NOTES: &str = "cv_to_notes";
+/// Wavetable oscillator: morphs through the cycles of a built-in table or
+/// of a WAV file (its module's sound), alone or as a unison stack.
+pub const WAVETABLE: &str = "wavetable";
+/// The wavetable oscillator's parameter that picks its table (its last
+/// choice, [`OWN_TABLE`], is the module's own sound).
+pub const TABLE: &str = "table";
+/// [`TABLE`]'s value for the module's own sound.
+pub const OWN_TABLE: usize = sat_dsp::osc::TABLES.len() - 1;
+/// Unison oscillator: a stack of detuned basic shapes in stereo.
+pub const UNISON: &str = "unison";
+/// Fm operator: a sine at a ratio of the pitch, with feedback.
+pub const FM_OP: &str = "fm_op";
+/// Plucked string, or a tuned resonator for whatever is cabled in.
+pub const STRING: &str = "string";
 /// Splits notes by key: one notes input, [`SPLIT_OUTS`] notes outputs,
 /// each passing the notes in its own key range (parameters `lo1`/`hi1`
 /// to `lo4`/`hi4`), to send each part to its own sampler or 808.
@@ -79,6 +94,11 @@ pub const SPLIT_OUTS: usize = 4;
 /// sampler or an 808)?
 pub fn ranged(kind: &str) -> bool {
     kind == SAMPLER || kind == BASS_808
+}
+
+/// Does `kind` play a sound from the audio pool (see `Module::audio`)?
+pub fn takes_sound(kind: &str) -> bool {
+    kind == SAMPLER || kind == WAVETABLE
 }
 
 /// Is `kind` an instrument of its own (drum rack, sampler, 808) or a note
@@ -163,9 +183,13 @@ const fn output(key: &'static str, kind: PortKind) -> PortSpec {
 const WAVES: &[&str] = &["sine", "tri", "saw", "square"];
 
 /// Instrument modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 28] = [
+pub const MODULES: [(&str, &str); 32] = [
     (NOTE_IN, "note in"),
     (VCO, "vco"),
+    (WAVETABLE, "wavetable"),
+    (UNISON, "unison"),
+    (FM_OP, "fm op"),
+    (STRING, "string"),
     (NOISE, "noise"),
     (MIXER, "mixer"),
     (FILTER, "filter"),
@@ -209,14 +233,28 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
     const NOTES_ONLY: [PortSpec; 1] = [input("notes", Notes)];
     // a sampler or 808 can also play into the fx zone on its own
     const OWN_OUT: [PortSpec; 2] = [input("notes", Notes), output("out", Audio)];
-    const VCO_PORTS: [PortSpec; 3] = [input("pitch", Mod), input("fm", Mod), output("out", Audio)];
+    const VCO_PORTS: [PortSpec; 4] =
+        [input("pitch", Mod), input("fm", Mod), input("sync", Audio), output("out", Audio)];
+    const WAVETABLE_PORTS: [PortSpec; 6] = [
+        input("pitch", Mod),
+        input("fm", Mod),
+        input("pos", Mod),
+        output("out", Audio),
+        output("left", Audio),
+        output("right", Audio),
+    ];
+    const UNISON_PORTS: [PortSpec; 5] =
+        [input("pitch", Mod), input("fm", Mod), output("out", Audio), output("left", Audio), output("right", Audio)];
+    const FM_OP_PORTS: [PortSpec; 4] = [input("pitch", Mod), input("fm", Mod), input("amp", Mod), output("out", Audio)];
+    const STRING_PORTS: [PortSpec; 4] =
+        [input("in", Audio), input("pitch", Mod), input("gate", Mod), output("out", Audio)];
     const OUT_ONLY: [PortSpec; 1] = [output("out", Audio)];
     const MIXER_PORTS: [PortSpec; 4] = [input("1", Audio), input("2", Audio), input("3", Audio), output("out", Audio)];
     const FILTER_PORTS: [PortSpec; 3] = [input("in", Audio), input("cutoff", Mod), output("out", Audio)];
     const ADSR_PORTS: [PortSpec; 2] = [input("gate", Mod), output("env", Mod)];
     const VCA_PORTS: [PortSpec; 3] = [input("in", Audio), input("cv", Mod), output("out", Audio)];
     const LFO_PORTS: [PortSpec; 4] = [input("rate", Mod), input("sync", Mod), output("out", Mod), output("uni", Mod)];
-    const VOICE_OUT_PORTS: [PortSpec; 1] = [input("in", Audio)];
+    const VOICE_OUT_PORTS: [PortSpec; 2] = [input("in", Audio), input("right", Audio)];
     const CV_MIX_PORTS: [PortSpec; 4] = [input("1", Mod), input("2", Mod), input("3", Mod), output("out", Mod)];
     const ATTEN_PORTS: [PortSpec; 3] = [input("in", Mod), input("cv", Mod), output("out", Mod)];
     const QUANT_PORTS: [PortSpec; 4] = [input("pitch", Mod), input("cv", Mod), output("out", Mod), output("trig", Mod)];
@@ -238,6 +276,10 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
     match kind {
         NOTE_IN => &NOTE_IN_PORTS,
         VCO => &VCO_PORTS,
+        WAVETABLE => &WAVETABLE_PORTS,
+        UNISON => &UNISON_PORTS,
+        FM_OP => &FM_OP_PORTS,
+        STRING => &STRING_PORTS,
         NOISE => &OUT_ONLY,
         MIXER => &MIXER_PORTS,
         FILTER => &FILTER_PORTS,
@@ -271,14 +313,55 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
 pub fn params(kind: &str) -> &'static [ParamSpec] {
     const NOTE_IN_P: [ParamSpec; 2] =
         [p("voices", "voices", 1.0, 16.0, 8.0, Unit::Int), p("bend", "transpose", -24.0, 24.0, 0.0, Unit::Semis)];
-    const VCO_P: [ParamSpec; 5] = [
+    const VCO_P: [ParamSpec; 6] = [
         p("wave", "wave", 0.0, 3.0, 2.0, Unit::Choice(WAVES)),
         p("tune", "tune", -24.0, 24.0, 0.0, Unit::Semis),
         p("fine", "fine", -100.0, 100.0, 0.0, Unit::Cents),
         p("fm", "fm", 0.0, 1.0, 0.0, Unit::Percent),
         p("level", "level", 0.0, 1.0, 0.8, Unit::Percent),
+        p("pw", "width", 0.03, 0.97, 0.5, Unit::Percent),
     ];
-    const NOISE_P: [ParamSpec; 1] = [p("level", "level", 0.0, 1.0, 0.3, Unit::Percent)];
+    const WAVETABLE_P: [ParamSpec; 9] = [
+        p(TABLE, "table", 0.0, OWN_TABLE as f32, 0.0, Unit::Choice(sat_dsp::osc::TABLES)),
+        p("pos", "position", 0.0, 1.0, 0.0, Unit::Percent),
+        p("tune", "tune", -24.0, 24.0, 0.0, Unit::Semis),
+        p("fine", "fine", -100.0, 100.0, 0.0, Unit::Cents),
+        p("fm", "fm", 0.0, 1.0, 0.0, Unit::Percent),
+        p("voices", "unison", 1.0, 16.0, 1.0, Unit::Int),
+        p("detune", "detune", 0.0, 100.0, 15.0, Unit::Cents),
+        p("width", "width", 0.0, 1.0, 1.0, Unit::Percent),
+        p("level", "level", 0.0, 1.0, 0.8, Unit::Percent),
+    ];
+    const UNISON_P: [ParamSpec; 8] = [
+        p("wave", "wave", 0.0, 3.0, 2.0, Unit::Choice(WAVES)),
+        p("tune", "tune", -24.0, 24.0, 0.0, Unit::Semis),
+        p("fine", "fine", -100.0, 100.0, 0.0, Unit::Cents),
+        p("voices", "voices", 1.0, 16.0, 7.0, Unit::Int),
+        p("detune", "detune", 0.0, 100.0, 20.0, Unit::Cents),
+        p("blend", "blend", 0.0, 1.0, 0.8, Unit::Percent),
+        p("width", "width", 0.0, 1.0, 1.0, Unit::Percent),
+        p("level", "level", 0.0, 1.0, 0.8, Unit::Percent),
+    ];
+    const FM_OP_P: [ParamSpec; 5] = [
+        p("ratio", "ratio", 0.0, 22.0, 3.0, Unit::Choice(sat_dsp::osc::RATIO_NAMES)),
+        p("fine", "fine", -100.0, 100.0, 0.0, Unit::Cents),
+        p("fm", "fm", 0.0, 1.0, 0.3, Unit::Percent),
+        p("feedback", "feedback", 0.0, 1.0, 0.0, Unit::Percent),
+        p("level", "level", 0.0, 1.0, 0.8, Unit::Percent),
+    ];
+    const STRING_P: [ParamSpec; 7] = [
+        p("tune", "tune", -24.0, 24.0, 0.0, Unit::Semis),
+        p("fine", "fine", -100.0, 100.0, 0.0, Unit::Cents),
+        p("decay", "decay", 0.05, 20.0, 4.0, Unit::Seconds),
+        p("bright", "bright", 0.0, 1.0, 0.7, Unit::Percent),
+        p("pick", "pick at", 0.01, 0.5, 0.2, Unit::Percent),
+        p("pluck", "pluck", 0.0, 1.0, 0.8, Unit::Percent),
+        p("level", "level", 0.0, 1.0, 0.8, Unit::Percent),
+    ];
+    const NOISE_P: [ParamSpec; 2] = [
+        p("level", "level", 0.0, 1.0, 0.3, Unit::Percent),
+        p("color", "color", 0.0, 2.0, 0.0, Unit::Choice(&["white", "pink", "brown"])),
+    ];
     const MIXER_P: [ParamSpec; 3] = [
         p("g1", "1", -60.0, 6.0, 0.0, Unit::Db),
         p("g2", "2", -60.0, 6.0, -6.0, Unit::Db),
@@ -373,6 +456,10 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
     match kind {
         NOTE_IN => &NOTE_IN_P,
         VCO => &VCO_P,
+        WAVETABLE => &WAVETABLE_P,
+        UNISON => &UNISON_P,
+        FM_OP => &FM_OP_P,
+        STRING => &STRING_P,
         NOISE => &NOISE_P,
         MIXER => &MIXER_P,
         FILTER => &FILTER_P,
@@ -437,7 +524,7 @@ pub fn default_patch() -> (Vec<(&'static str, (f32, f32))>, Vec<(usize, &'static
         (FILTER, (392.0, 0.0)),
         (VCA, (588.0, 0.0)),
         (VOICE_OUT, (784.0, 0.0)),
-        (ADSR, (196.0, 230.0)),
+        (ADSR, (196.0, 270.0)),
     ];
     let cables = vec![
         (0, "pitch", 1, "pitch"),

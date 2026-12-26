@@ -10,6 +10,7 @@ pub mod bass808;
 pub mod drums;
 pub mod fx;
 pub mod loudness;
+pub mod osc;
 pub mod scale;
 
 use core::f32::consts::{PI, TAU};
@@ -50,6 +51,29 @@ impl Shape {
     }
 }
 
+impl Shape {
+    /// The shape at `phase` (0–1) as drawn, not band-limited; `pw` is a
+    /// square's pulse width (0–1), kept free of offset.
+    pub fn at(self, phase: f32, pw: f32) -> f32 {
+        match self {
+            Shape::Sine => (phase * TAU).sin(),
+            Shape::Triangle => 1.0 - 4.0 * (phase - 0.5).abs(),
+            Shape::Saw => 2.0 * phase - 1.0,
+            Shape::Square => (if phase < pw { 1.0 } else { -1.0 }) + (1.0 - 2.0 * pw),
+        }
+    }
+
+    /// The shape at `phase`, band-limited for `inc` cycles per sample.
+    pub fn smooth(self, phase: f32, inc: f32, pw: f32) -> f32 {
+        let y = self.at(phase, pw);
+        match self {
+            Shape::Saw => y - blep(phase, inc),
+            Shape::Square => y + blep(phase, inc) - blep((phase + (1.0 - pw)).rem_euclid(1.0), inc),
+            _ => y,
+        }
+    }
+}
+
 /// PolyBLEP residual for a discontinuity at phase 0, `dt` = phase increment.
 fn blep(t: f32, dt: f32) -> f32 {
     if dt <= 0.0 {
@@ -76,17 +100,13 @@ impl Osc {
     /// The next sample of `shape` at `inc` cycles per sample (`hz / sr`),
     /// with `pm` added to the phase (phase modulation, in cycles).
     pub fn next(&mut self, shape: Shape, inc: f32, pm: f32) -> f32 {
+        self.next_pw(shape, inc, pm, 0.5)
+    }
+
+    /// [`Osc::next`] with a square's pulse width `pw` (0–1).
+    pub fn next_pw(&mut self, shape: Shape, inc: f32, pm: f32, pw: f32) -> f32 {
         let inc = inc.clamp(0.0, 0.49);
-        let t = (self.phase + pm).rem_euclid(1.0);
-        let y = match shape {
-            Shape::Sine => (t * TAU).sin(),
-            Shape::Triangle => 1.0 - 4.0 * (t - 0.5).abs(),
-            Shape::Saw => 2.0 * t - 1.0 - blep(t, inc),
-            Shape::Square => {
-                let sq = if t < 0.5 { 1.0 } else { -1.0 };
-                sq + blep(t, inc) - blep((t + 0.5).rem_euclid(1.0), inc)
-            }
-        };
+        let y = shape.smooth((self.phase + pm).rem_euclid(1.0), inc, pw);
         self.phase += inc;
         if self.phase >= 1.0 {
             self.phase -= 1.0;
@@ -287,6 +307,33 @@ impl Noise {
     }
 }
 
+/// White noise turned pink or brown, keeping about the same loudness.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct NoiseColor {
+    s: [f32; 3],
+}
+
+impl NoiseColor {
+    /// `white` in `color` (0 white, 1 pink, 2 brown).
+    pub fn next(&mut self, white: f32, color: f32, sr: f32) -> f32 {
+        match color.round() as i32 {
+            1 => {
+                // three one-poles spaced along the slope (Paul Kellet's)
+                self.s[0] = 0.99765 * self.s[0] + white * 0.099_046;
+                self.s[1] = 0.963 * self.s[1] + white * 0.296_516_4;
+                self.s[2] = 0.57 * self.s[2] + white * 1.052_691_3;
+                (self.s[0] + self.s[1] + self.s[2] + white * 0.1848) * 0.25
+            }
+            2 => {
+                let c = (-TAU * 20.0 / sr).exp();
+                self.s[0] = c * self.s[0] + (1.0 - c * c).sqrt() * white;
+                self.s[0]
+            }
+            _ => white,
+        }
+    }
+}
+
 /// Equal-power pan gains (left, right) for `pan` in -1–1, unity at centre.
 pub fn pan_gains(pan: f32) -> (f32, f32) {
     let a = (pan.clamp(-1.0, 1.0) + 1.0) * core::f32::consts::FRAC_PI_4;
@@ -348,6 +395,21 @@ mod tests {
             e.next(false, &p, sr);
         }
         assert!(e.done());
+    }
+
+    #[test]
+    fn coloured_noise_loses_its_highs_but_not_its_level() {
+        let run = |color: f32| {
+            let (mut n, mut c) = (Noise::new(5), NoiseColor::default());
+            (0..96_000).map(|_| c.next(n.sample(), color, 48_000.0)).collect::<Vec<f32>>()
+        };
+        // how much changes from one sample to the next, against the level
+        let rough = |v: &[f32]| rms(&v.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>()) / rms(v);
+        let (w, p, b) = (run(0.0), run(1.0), run(2.0));
+        assert!(rough(&w) > rough(&p) * 1.5 && rough(&p) > rough(&b) * 3.0);
+        for v in [&p, &b] {
+            assert!((rms(v) / rms(&w)).log2().abs() < 1.0, "{} {}", rms(v), rms(&w));
+        }
     }
 
     #[test]

@@ -91,6 +91,28 @@ fn instrument_patches_drums_and_samplers_do_not_allocate() {
         pos: (0.0, 0.0),
     });
     s.h.apply("patch", ops).unwrap();
+    // every oscillator into the bass's filter and voice out
+    let mut osc = Vec::new();
+    for (i, kind) in [ins::WAVETABLE, ins::UNISON, ins::FM_OP, ins::STRING].into_iter().enumerate() {
+        let (m, op) = sat_modules::add_module(s.h.doc(), grid, kind, (200.0, 300.0 * (i + 1) as f32));
+        s.h.apply("osc", [op]).unwrap();
+        osc.push(m);
+    }
+    let cable = |a: ModuleId, pa: &str, b: ModuleId, pb: &str| Op::Connect {
+        id: CableId::new(),
+        from: PortRef::new(a, pa),
+        to: Endpoint::Port(PortRef::new(b, pb)),
+    };
+    s.h.apply(
+        "cables",
+        [
+            cable(osc[0], "out", osc[3], "in"),
+            cable(osc[2], "out", osc[1], "fm"),
+            cable(osc[1], "out", ids[1], "sync"),
+            cable(osc[3], "out", ids[4], "right"),
+        ],
+    )
+    .unwrap();
     // a looping sampler on the lead
     let lgrid = s.h.doc().tracks[&s.lead].instrument_zone.unwrap();
     let (smp, op) = sat_modules::add_module(s.h.doc(), lgrid, ins::SAMPLER, (0.0, 0.0));

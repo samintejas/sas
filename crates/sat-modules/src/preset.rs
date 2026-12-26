@@ -169,6 +169,12 @@ pub fn place(
     preset: &Preset,
     mut at: impl FnMut(ZoneId) -> (f32, f32),
 ) -> (Vec<ModuleId>, Vec<Op>) {
+    // presets saved with older, shorter cards
+    let mut preset = preset.clone();
+    let room = &mut preset.modules;
+    crate::upgrade::make_room(
+        &mut room.iter_mut().map(|m| (m.kind.as_str(), &mut m.params, &mut m.pos)).collect::<Vec<_>>(),
+    );
     let mut ops = Vec::new();
     let mut ids: Vec<Option<(ModuleId, ZoneId)>> = Vec::new();
     let mut corners: HashMap<ZoneId, (f32, f32)> = HashMap::new();

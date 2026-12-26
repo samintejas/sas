@@ -1128,7 +1128,7 @@ impl App {
             .grid
             .selected
             .filter(|id| {
-                doc.modules.get(id).is_some_and(|m| m.zone == grid && m.kind == sat_modules::instrument::SAMPLER)
+                doc.modules.get(id).is_some_and(|m| m.zone == grid && sat_modules::instrument::takes_sound(&m.kind))
             })
             .or_else(|| doc.modules_on(grid).find(|m| m.kind == sat_modules::instrument::SAMPLER).map(|m| m.id));
         self.load_sound(target, grid, path);
@@ -1152,6 +1152,13 @@ impl App {
             }
         };
         ops.push(Op::SetModuleAudio { module, audio: Some(file.id) });
+        // a wavetable oscillator reads its own sound from now on
+        if doc.modules.get(&module).is_some_and(|m| m.kind == sat_modules::instrument::WAVETABLE) {
+            ops.push(Op::SetValue {
+                target: ParamTarget::Module { module, param: sat_modules::instrument::TABLE.into() },
+                value: sat_modules::instrument::OWN_TABLE as f32,
+            });
+        }
         eprintln!("loaded {} ({} frames at {} Hz)", file.name, file.frames, file.rate);
         self.edit("load sound", ops);
         self.grid.selected = Some(module);

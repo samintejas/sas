@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use sat_doc::sat_time::{PPQ, TempoMap, Ticks};
 use sat_doc::*;
+use sat_dsp::osc::Wavetable;
 use sat_engine::{
     AudioClipSegs, AudioPlayer, AudioSeg, AutoClips, AutoCurve, AutoPoint, AutoSpan, Automation, Buses, ClipAuto,
     ClipEnvelope, Command, FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel, Instrument, Keys, LaunchAt, MAX_BACK,
@@ -654,6 +655,10 @@ fn vkind(kind: &str) -> Option<VKind> {
     Some(match kind {
         ins::NOTE_IN => VKind::NoteIn,
         ins::VCO => VKind::Vco,
+        ins::WAVETABLE => VKind::Wavetable,
+        ins::UNISON => VKind::Unison,
+        ins::FM_OP => VKind::FmOp,
+        ins::STRING => VKind::Pluck,
         ins::NOISE => VKind::Noise,
         ins::MIXER => VKind::Mixer,
         ins::FILTER => VKind::Filter,
@@ -799,6 +804,21 @@ fn edges_of<'d>(
 /// order (modules caught in a cycle are left out), with each module's slot.
 pub fn build_patch(doc: &Document, grid: ZoneId) -> Option<(Patch, Vec<ModuleId>)> {
     build_patch_linked(doc, grid, &Link::default())
+}
+
+/// The wavetables of the modules in `slots`: built in, or made from the
+/// module's own sound (silent until it has one).
+fn tables(doc: &Document, slots: &[ModuleId], sounds: &Sounds) -> Vec<(u8, Arc<Wavetable>)> {
+    let table = |m: &Module| {
+        let i = param_values(doc, m)[0].round().max(0.0) as usize;
+        if i < ins::OWN_TABLE { Some(Wavetable::built_in(i)) } else { sat_engine::wavetable_of(sounds.get(&m.audio?)?) }
+    };
+    slots
+        .iter()
+        .enumerate()
+        .filter_map(|(i, id)| Some((i as u8, doc.modules.get(id).filter(|m| m.kind == ins::WAVETABLE)?)))
+        .filter_map(|(i, m)| Some((i, table(m)?)))
+        .collect()
 }
 
 /// What a track's patch sends across to its fx zone: the instrument
@@ -1099,7 +1119,20 @@ fn build_patch_ending(doc: &Document, grid: ZoneId, link: &Link, end: Option<&st
     let returns = if backs { link.returns.clone() } else { None };
     let buses =
         (!sends.is_empty() || !bus_reads.is_empty()).then(|| link.bus.as_ref().map(|b| b.buses.clone())).flatten();
-    let patch = Patch { mods: out, routes, routed: 0, tap, exports, taps, feedback, returns, bus_reads, sends, buses };
+    let patch = Patch {
+        mods: out,
+        routes,
+        routed: 0,
+        tap,
+        exports,
+        taps,
+        feedback,
+        returns,
+        bus_reads,
+        sends,
+        buses,
+        tables: Vec::new(),
+    };
     Some((patch, slots))
 }
 
@@ -1291,7 +1324,8 @@ fn build_instrument(
     link: &Link,
 ) -> Option<(NodeKind, Vec<(ParamTarget, Param)>)> {
     let g = track.instrument_zone?;
-    if let Some((patch, slots)) = build_patch_linked(doc, g, link) {
+    if let Some((mut patch, slots)) = build_patch_linked(doc, g, link) {
+        patch.tables = tables(doc, &slots, sounds);
         let targets = module_targets(doc, &slots);
         if let Some(tap) = &patch.tap {
             let mut keys: Vec<(u8, u8)> = patch.routes.iter().map(|r| (r.module, r.param)).collect();
@@ -1302,13 +1336,13 @@ fn build_instrument(
                 taps.insert((id, key.to_string()), (tap.clone(), row));
             }
         }
-        let i = control(doc, track.id, g, link, Instrument::patch(events, patch));
+        let i = control(doc, track.id, g, link, sounds, Instrument::patch(events, patch));
         return Some((NodeKind::Instrument(Box::new(i)), targets));
     }
     if let Some(m) = doc.modules_on(g).find(|m| m.kind == ins::DRUM_RACK) {
         let v = param_values(doc, m);
         let i = Instrument::drums(events, v[0], v[1], v[2]).with_pads(&rack::engine_map(doc, m));
-        let i = control(doc, track.id, g, link, i);
+        let i = control(doc, track.id, g, link, sounds, i);
         let mut targets = module_targets(doc, &[m.id]);
         // every pad's parts play live, mapped or not
         for note in 0..128u8 {
@@ -1348,7 +1382,7 @@ fn build_instrument(
                 .collect();
             i = i.with_outs(t.clone(), &outs);
         }
-        let i = control(doc, track.id, g, link, i);
+        let i = control(doc, track.id, g, link, sounds, i);
         let ids: Vec<ModuleId> = natives.iter().map(|m| m.id).collect();
         let targets = module_targets(doc, &ids);
         return Some((NodeKind::Instrument(Box::new(i)), targets));
@@ -1390,7 +1424,7 @@ fn keys(doc: &Document, m: &Module, feeds: &[ModuleId]) -> Keys {
 /// `i`, also played by the CV to Notes module of `grid`'s patch modules
 /// (if there is one), and with the track's live knobs moved by them (see
 /// [`sat_modules::live`]).
-fn control(doc: &Document, track: TrackId, grid: ZoneId, link: &Link, i: Instrument) -> Instrument {
+fn control(doc: &Document, track: TrackId, grid: ZoneId, link: &Link, sounds: &Sounds, i: Instrument) -> Instrument {
     let space = sat_modules::live::space(doc, track);
     let end = (!space.is_live()).then_some(ins::CV_TO_NOTES);
     // the outputs moving live knobs need registers, as exports do
@@ -1398,6 +1432,7 @@ fn control(doc: &Document, track: TrackId, grid: ZoneId, link: &Link, i: Instrum
     exports.extend(space.knobs.iter().filter_map(|k| doc.mod_routes.get(&k.route)).map(|r| r.from.clone()));
     let link = Link { exports, taps: None, lanes: link.lanes.clone(), ..Link::default() };
     let Some((mut patch, slots)) = build_patch_ending(doc, grid, &link, end) else { return i };
+    patch.tables = tables(doc, &slots, sounds);
     // nothing reads a control patch's live knob values
     patch.tap = None;
     patch.exports.clear();
