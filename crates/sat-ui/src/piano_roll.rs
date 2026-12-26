@@ -22,7 +22,7 @@ pub const INSPECTOR_W: f64 = 296.0;
 /// Height of the beat ruler.
 pub const BEATS_H: f64 = 20.0;
 /// Height of the lane under the notes.
-pub const VEL_H: f64 = 120.0;
+pub const VEL_H: f64 = 106.0;
 
 fn is_black(p: u8) -> bool {
     matches!(p % 12, 1 | 3 | 6 | 8 | 10)

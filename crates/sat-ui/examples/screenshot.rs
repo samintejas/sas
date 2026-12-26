@@ -45,7 +45,8 @@
 //! `SAT_KEY=<root>,<scale>` sets the project key (indexes into the scale
 //! lists); `SAT_ROLL=<words>` sets the piano roll: `fold`, `inkey`, `menu`
 //! (key chooser open), `zoom=<px per beat>`, `x0=<ticks>`, `row=<px>`, `gain` or `pan` (the lane under the notes shows that clip envelope),
-//! `npan`/`ngain` (note pan or gain lane), `random` (the inspector's randomize page, every play; with `now`, the
+//! `npan`/`ngain` (note pan or gain lane), `bend`/`press`/`slide` (that lane, some notes given curves),
+//! `random` (the inspector's randomize page, every play; with `now`, the
 //! scatter-once page with some amounts set), `rolled` (the clip's notes scattered once first) and `ranges` (the
 //! clip's notes given every-play ranges first); `quant` shows the quantize page; `cc` a cc lane, `ccmenu` its picker.
 //! `SAT_AUDIO=<words>` shows the "vox" audio clip's editor: `loop` swaps its audio for a generated two-bar
