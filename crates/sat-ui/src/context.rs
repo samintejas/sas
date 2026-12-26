@@ -30,6 +30,16 @@ pub enum Act {
     RenameClip,
     ColorClip,
     OpenClip,
+    /// A copy that is the same clip: an edit to one shows in all.
+    DuplicateLinked,
+    /// A clip of its own in place of a linked copy.
+    MakeUnique,
+    /// How the clip launches, in the inspector.
+    LaunchSettings,
+    /// The slot emptied (the clip stays in the bank).
+    ClearSlot,
+    /// The clip deleted, wherever it plays.
+    DeleteClip,
     SelectAll,
     // time
     InsertTime,

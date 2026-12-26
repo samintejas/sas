@@ -78,6 +78,10 @@ pub enum Icon {
     Chord,
     /// A row of steps (drum sequencer).
     Steps,
+    /// Two chain links: a linked copy.
+    Link,
+    /// An arrow on from a dot: a follow action.
+    Follow,
 }
 
 /// Draws `icon` centred in `r`.
@@ -112,6 +116,18 @@ pub fn draw(p: &mut Painter<'_>, icon: Icon, r: Rect, c: Rgba) {
         Icon::ChevronDown => p.polyline(&[pt(-0.4, -0.2), pt(0.0, 0.2), pt(0.4, -0.2)], w, c),
         Icon::ChevronRight => p.polyline(&[pt(-0.2, -0.4), pt(0.2, 0.0), pt(-0.2, 0.4)], w, c),
         Icon::ChevronLeft => p.polyline(&[pt(0.2, -0.4), pt(-0.2, 0.0), pt(0.2, 0.4)], w, c),
+        Icon::Link => {
+            // two rings side by side, overlapping
+            for x in [-0.32, 0.32] {
+                let q = Rect::from_center_size(pt(x, 0.0), (1.0 * s, 0.72 * s));
+                p.rrect_stroke(q, 0.36 * s, w, c);
+            }
+        }
+        Icon::Follow => {
+            p.circle(pt(-0.65, 0.0), 0.2 * s, c);
+            p.line(pt(-0.3, 0.0), pt(0.7, 0.0), w, c);
+            p.polyline(&[pt(0.3, -0.42), pt(0.72, 0.0), pt(0.3, 0.42)], w, c);
+        }
         Icon::Plus => {
             p.line(pt(-0.5, 0.0), pt(0.5, 0.0), w, c);
             p.line(pt(0.0, -0.5), pt(0.0, 0.5), w, c);

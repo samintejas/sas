@@ -567,3 +567,33 @@ fn modulation_routes_stay_on_one_zone_and_go_with_their_modules() {
     f.h.apply("clear", [Op::SetModRoute { id, route: None }]).unwrap();
     assert!(f.h.doc().mod_routes.is_empty());
 }
+
+#[test]
+fn a_clips_launch_settings_are_checked_saved_and_copied() {
+    let mut f = fixture();
+    let clip = *f.h.doc().clips.keys().next().unwrap();
+    let scene = SceneId::new();
+    f.h.apply("scene", [Op::AddScene { id: scene, name: "b".into(), index: 0 }]).unwrap();
+    // a clip with nothing set writes nothing
+    assert!(!serde_json::to_string(&f.h.doc().clips[&clip]).unwrap().contains("launch"));
+    let follow = Follow { a: FollowAction::Scene(scene), b: FollowAction::Other, chance: 0.75, ..Follow::default() };
+    let launch =
+        ClipLaunch { mode: LaunchMode::Gate, quant: Some(LaunchQuant::Sixteenth), legato: true, follow: Some(follow) };
+    f.h.apply("launch", [Op::SetClipLaunch { clip, launch }]).unwrap();
+    let back = file::from_bytes(&file::to_bytes(f.h.doc()).unwrap()).unwrap();
+    assert_eq!(back.clips[&clip].launch, launch);
+    let bad = |follow| Op::SetClipLaunch { clip, launch: ClipLaunch { follow: Some(follow), ..launch } };
+    assert!(f.h.apply("bad", [bad(Follow { chance: 1.5, ..follow })]).is_err());
+    assert!(f.h.apply("bad", [bad(Follow { chance: f32::NAN, ..follow })]).is_err());
+    assert!(f.h.apply("bad", [bad(Follow { after: FollowAfter::Bars(0), ..follow })]).is_err());
+    let copy = ClipId::new();
+    let cable = f.h.doc().inlet_cable(clip).map(|_| CableId::new());
+    f.h.apply("copy", [Op::DuplicateClip { src: clip, id: copy, cable }]).unwrap();
+    assert_eq!(f.h.doc().clips[&copy].launch, launch);
+    // a jump to a scene that goes becomes nothing; undo brings both back
+    f.h.apply("rm", [Op::RemoveScene { id: scene }]).unwrap();
+    let left = f.h.doc().clips[&clip].launch.follow.unwrap();
+    assert_eq!((left.a, left.b), (FollowAction::None, FollowAction::Other));
+    f.h.undo();
+    assert_eq!(f.h.doc().clips[&clip].launch, launch);
+}

@@ -24,6 +24,8 @@
 //! `SAT_GROUP=closed|open|knobs` groups the selected clip's patch filter, vca and adsr (shown as one card, opened, or with four knobs and a port on its card).
 //! `SAT_BACK=1` cables a delay in the selected clip's track fx back into its patch mixer (a block late).
 //! `SAT_VCA=1` puts some of the demo's tracks on two VCAs; `SAT_MIXER_X=<px>` scrolls the mixer.
+//! `SAT_LAUNCH=1` gives a verse clip a follow action, about to bring the next clip, and opens its launch settings
+//! in the inspector (with `SAT_DOCK=right`).
 //! `SAT_BUS=1` gives the selected clip's track fx a send to bus 2 and a comp whose side chain hears bus 1.
 //! `SAT_LIVE=1` plays the selected clip from a new euclid whose pulses an lfo moves (a live source).
 //! `SAT_LAYERS=1` gives the selected clip's sampler two more samplers of the same sound, and a note split
@@ -905,19 +907,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => MainView::Arrange,
     };
     // in the clip launcher, the verse playing and the break queued on the drums
+    use sat_ui::session::Due;
     let mut session = sat_ui::session::SessionView::default();
     if launcher {
         let verse = demo.doc.scenes[1].id;
         for ((scene, track), clip) in demo.doc.slots.iter() {
             if *scene == verse {
                 session.playing.insert(*track, *clip);
+                session.scenes.insert(sat_ui::session::ColKey::Track(*track), verse);
                 session.started.insert(*track, sat_ui::demo::bars(4));
                 session.following.insert(*track);
             }
         }
         let brk = demo.doc.scenes[2].id;
         if let Some(((_, t), c)) = demo.doc.slots.iter().find(|((s, _), _)| *s == brk) {
-            session.queued.insert(*t, (Some(*c), sat_ui::demo::bars(8)));
+            session.queued.insert(*t, Due::new(Some(*c), sat_ui::demo::bars(8)).in_scene(Some(brk)));
         }
     }
     // SAT_ARRANGE=autoclip: the first automation clip plays in its lane, the riser waits for bar 9
@@ -925,7 +929,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let auto: Vec<_> = demo.doc.auto_slots.iter().map(|((s, x), c)| (*s, x.clone(), *c)).collect();
         for (scene, target, clip) in auto {
             if matches!(target, sat_doc::ParamTarget::Gain(_)) {
-                session.lane_queued.insert(target, (Some(clip), sat_ui::demo::bars(8)));
+                let due = Due::new(Some(clip), sat_ui::demo::bars(8)).in_scene(Some(scene));
+                session.lane_queued.insert(target, due);
             } else if session.lanes.is_empty() || Some(scene) == demo.doc.scenes.front().map(|s| s.id) {
                 session.lanes.insert(target.clone(), clip);
                 session.lane_started.insert(target, sat_ui::demo::bars(4));
@@ -936,8 +941,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if launcher && arrange_words.contains("stopq") {
         demo.doc.launch_quant = sat_doc::LaunchQuant::Bars4;
         if let Some(t) = demo.doc.tracks.values().find(|t| t.name == "808") {
-            session.queued.insert(t.id, (None, sat_ui::demo::bars(8)));
+            session.queued.insert(t.id, Due::new(None, sat_ui::demo::bars(8)));
         }
+    }
+    // SAT_LAUNCH=1: a verse clip's launch settings, its follow action about to bring the next clip
+    let launch = std::env::var("SAT_LAUNCH").ok();
+    if launch.is_some() {
+        use sat_doc::{ClipLaunch, Follow, FollowAction, FollowAfter, LaunchMode, LaunchQuant, Op, apply};
+        let (verse, brk) = (demo.doc.scenes[1].id, demo.doc.scenes[2].id);
+        let slots = &demo.doc.slots;
+        let differs =
+            |t: &sat_doc::TrackId| slots.get(&(verse, *t)).zip(slots.get(&(brk, *t))).is_some_and(|(a, b)| a != b);
+        let track = demo.doc.tracks_in_order().into_iter().find(differs).expect("a clip changes in the break");
+        let (now, next) = (demo.doc.slots[&(verse, track)], demo.doc.slots[&(brk, track)]);
+        let follow = Follow {
+            after: FollowAfter::Bars(4),
+            a: FollowAction::Next,
+            b: FollowAction::Scene(demo.doc.scenes[0].id),
+            chance: 0.75,
+        };
+        let launch =
+            ClipLaunch { follow: Some(follow), quant: Some(LaunchQuant::Beat), legato: true, ..Default::default() };
+        apply(&mut demo.doc, Op::SetClipLaunch { clip: now, launch }).unwrap();
+        let launch = ClipLaunch { mode: LaunchMode::Toggle, ..Default::default() };
+        apply(&mut demo.doc, Op::SetClipLaunch { clip: next, launch }).unwrap();
+        session.queued.clear();
+        session.queued.insert(track, Due::new(Some(next), sat_ui::demo::bars(8)).in_scene(Some(brk)));
+        state.selected_clip = Some(now);
+        state.selected_track = Some(track);
+        demo.selected = now;
     }
     // SAT_PALETTE=<query> draws the command palette open with that query
     let palette = std::env::var("SAT_PALETTE").ok().map(|query| sat_ui::palette::PaletteView { query, index: 0 });
@@ -984,7 +1016,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => None,
         },
         outline_scroll: 0.0,
-        macro_folds: std::env::var("SAT_FOLDS").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+        macro_folds: std::env::var("SAT_FOLDS").ok().and_then(|v| v.parse().ok()).unwrap_or(match launch {
+            Some(_) => 0,
+            None => sat_ui::macros::Fold::LAUNCH,
+        }),
         pointer: vello::kurbo::Point::new(700.0, 300.0),
         status: "built-in output @ 48000 Hz",
         midi: std::env::var("SAT_MIDI_LIT").ok().map(|v| v == "1"),

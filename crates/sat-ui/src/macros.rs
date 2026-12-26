@@ -66,6 +66,8 @@ pub enum MacroHit {
     Fold(u8),
     /// The modulation section.
     Mod(crate::mod_inspector::ModHit),
+    /// The clip's launch section.
+    Launch(crate::launch_inspector::LaunchHit),
     /// Nothing.
     Nothing,
 }
@@ -76,6 +78,8 @@ pub struct Fold;
 impl Fold {
     /// The track card.
     pub const TRACK: u8 = 1;
+    /// The clip's launch settings.
+    pub const LAUNCH: u8 = 16;
     /// A grid kind's section.
     pub fn grid(kind: ZoneKind) -> u8 {
         match kind {
@@ -111,6 +115,8 @@ pub struct MacroLayout {
     /// The modulation section, at the top while a patch knob or
     /// modulation source is in focus.
     pub mods: Option<crate::mod_inspector::ModSection>,
+    /// The selected clip's launch settings, under the track card.
+    pub launch: Option<crate::launch_inspector::LaunchSection>,
 }
 
 impl MacroLayout {
@@ -124,6 +130,14 @@ impl MacroLayout {
         }
         if let Some(h) = self.mods.as_ref().and_then(|m| m.hit(pt)) {
             return MacroHit::Mod(h);
+        }
+        if let Some(s) = &self.launch {
+            if Section::heading(s.rect).contains(pt) {
+                return MacroHit::Fold(Fold::LAUNCH);
+            }
+            if let Some(h) = s.hit(pt) {
+                return MacroHit::Launch(h);
+            }
         }
         for s in &self.sections {
             if s.open.contains(pt) {
@@ -177,15 +191,18 @@ pub fn layout(
     scroll: f64,
     folds: u8,
 ) -> MacroLayout {
-    layout_with(doc, track, on_screen, None, r, scroll, folds)
+    layout_with(doc, track, on_screen, None, None, r, scroll, folds)
 }
 
-/// [`layout`], with the modulation section for `focus` at the top.
+/// [`layout`], with the modulation section for `focus` at the top and the
+/// launch settings of `clip`.
+#[allow(clippy::too_many_arguments)]
 pub fn layout_with(
     doc: &Document,
     track: Option<TrackId>,
     on_screen: Option<ZoneId>,
     focus: Option<crate::mod_inspector::Focus>,
+    clip: Option<ClipId>,
     r: Rect,
     scroll: f64,
     folds: u8,
@@ -204,13 +221,18 @@ pub fn layout_with(
     let sec_h = |g: &ZoneId| if folds & fold_of(g) != 0 { FOLDED_H } else { full_h };
     let track_h = if folds & Fold::TRACK != 0 { FOLDED_H } else { TRACK_H };
     let mods_h = focus.map_or(0.0, |f| crate::mod_inspector::height(doc, f) + gap);
-    let content = 10.0 + mods_h + track_h + grids.iter().map(|g| gap + sec_h(g)).sum::<f64>() + 10.0;
+    let clip = clip.filter(|c| doc.clips.contains_key(c));
+    let launch_folded = folds & Fold::LAUNCH != 0;
+    let launch_h = clip.map_or(0.0, |c| crate::launch_inspector::height(doc, c, launch_folded) + gap);
+    let content = 10.0 + mods_h + track_h + launch_h + grids.iter().map(|g| gap + sec_h(g)).sum::<f64>() + 10.0;
     let max_scroll = (content - body.height()).max(0.0);
     let top = body.y0 + 10.0 - scroll.clamp(0.0, max_scroll);
     let mods = focus.map(|f| crate::mod_inspector::layout(doc, f, inner.x0, inner.x1, top));
     let top = top + mods_h;
     let track_card = Rect::new(inner.x0, top, inner.x1, top + track_h);
     let mut y = track_card.y1 + gap;
+    let launch = clip.map(|c| crate::launch_inspector::layout(doc, c, launch_folded, inner.x0, inner.x1, y));
+    y += launch_h;
     let sections = grids
         .iter()
         .map(|g| {
@@ -251,6 +273,7 @@ pub fn layout_with(
         fader,
         pan,
         mods,
+        launch,
     }
 }
 
@@ -273,12 +296,13 @@ pub fn draw(
     on_screen: Option<ZoneId>,
     learn: bool,
     focus: Option<crate::mod_inspector::Focus>,
+    clip: Option<ClipId>,
     scroll: f64,
     folds: u8,
     r: Rect,
 ) -> MacroLayout {
     let c = &th.c;
-    let l = layout_with(doc, track, on_screen, focus, r, scroll, folds);
+    let l = layout_with(doc, track, on_screen, focus, clip, r, scroll, folds);
     let tr = l.track.and_then(|t| doc.tracks.get(&t));
     let name = tr.map(|t| t.name.as_str()).unwrap_or("no track");
     let swatch = tr.map(|t| th.track(t.color.0));
@@ -309,7 +333,7 @@ pub fn draw(
 }
 
 /// A section heading's fold marker: a filled triangle, down when open.
-fn disclosure(p: &mut Painter<'_>, at: Point, folded: bool, col: Rgba) {
+pub(crate) fn disclosure(p: &mut Painter<'_>, at: Point, folded: bool, col: Rgba) {
     let mut b = vello::kurbo::BezPath::new();
     if folded {
         b.move_to(Point::new(at.x - 2.5, at.y - 4.5));
@@ -328,6 +352,9 @@ fn draw_body(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &MacroLayout, l
     let c = &th.c;
     if let Some(m) = &l.mods {
         crate::mod_inspector::draw(p, th, doc, m);
+    }
+    if let Some(s) = &l.launch {
+        crate::launch_inspector::draw(p, th, doc, s);
     }
     for s in &l.sections {
         let g = &doc.zones[&s.grid];

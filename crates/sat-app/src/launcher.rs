@@ -1,0 +1,477 @@
+//! Playing the clip launcher: presses on its slots, clips held down, and
+//! keeping what the interface shows in step with the engine.
+
+use sat_compile::SourcePart;
+use sat_doc::sat_time::Ticks;
+use sat_doc::*;
+use sat_engine::Command;
+use sat_ui::area::EditorType;
+use sat_ui::arrange::Rename;
+use sat_ui::context::{self as ctx, Act};
+use sat_ui::dock::Side;
+use sat_ui::launch_inspector::{self, LaunchHit};
+use sat_ui::links;
+use sat_ui::macros::Fold;
+use sat_ui::panel::PanelView;
+use sat_ui::session::{self, ColKey, Due, Part, Press, SessionHit};
+use vello::kurbo::{Point, Rect};
+
+use crate::{App, Target};
+
+/// A gate or repeat clip whose launch triangle is held down.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Held {
+    key: ColKey,
+    scene: SceneId,
+    clip: ClipId,
+    mode: LaunchMode,
+}
+
+/// A clip (or a stop) for a column, and the scene it is launched in.
+type Launch = (ColKey, Option<ClipId>, Option<SceneId>);
+
+impl App {
+    /// Brings the session up to date with the engine: moves it along when
+    /// the transport looped or was located, lands what is due, and sends
+    /// the follow actions that come next. Returns the playhead.
+    pub fn run_session(&mut self) -> Ticks {
+        let doc = self.history.doc();
+        let laps = self.playback.new_laps();
+        if laps > 0 {
+            let l = doc.loop_range;
+            self.session.wrapped(Ticks((l.end - l.start).0 * laps as i64));
+        }
+        let mut send: Vec<(ColKey, Option<Due>)> = Vec::new();
+        for (from, to) in std::mem::take(&mut self.playback.jumps) {
+            let moved = self.session.located(doc, from, to);
+            send.extend(moved.into_iter().map(|(k, d)| (k, Some(d))));
+        }
+        let now = self.playback.playhead();
+        self.session.advance(doc, now);
+        // a repeat clip held down starts over on every line
+        if let Some(h) = self.held.as_ref().filter(|h| h.mode == LaunchMode::Repeat)
+            && self.playback.playing
+            && self.session.queued_in(h.key.col()).is_none()
+            && self.session.plays(h.key.col(), Some(h.scene), h.clip)
+        {
+            let quant = match self.quant_of(h.clip) {
+                LaunchQuant::None => LaunchQuant::Sixteenth,
+                q => q,
+            };
+            let at = session::launch_line(doc, quant, now, true);
+            let due = Due::new(Some(h.clip), at).in_scene(Some(h.scene));
+            self.session.queue(h.key.clone(), due);
+            send.push((h.key.clone(), Some(due)));
+        }
+        send.extend(self.session.follow(doc, now));
+        for (k, due) in send {
+            match due {
+                Some(d) => {
+                    self.send_launch(&k, d);
+                }
+                None => self.cancel_launch(&k),
+            }
+        }
+        now
+    }
+
+    /// The line a clip's launches wait for: its own setting, or the project's.
+    fn quant_of(&self, clip: ClipId) -> LaunchQuant {
+        let doc = self.history.doc();
+        doc.clips.get(&clip).and_then(|c| c.launch.quant).unwrap_or(doc.launch_quant)
+    }
+
+    /// Sends a launch (or stop) to the engine; false if the column has
+    /// nothing to launch it on (a frozen track).
+    pub fn send_launch(&mut self, k: &ColKey, d: Due) -> bool {
+        let doc = self.history.doc();
+        let c = &self.playback.compiled;
+        let at = c.launch_at(d.at, d.phase);
+        let cmds: Vec<Command> = match k {
+            ColKey::Track(t) => {
+                let mut cmds = c.launches(*t, d.clip, at);
+                if !cmds.is_empty() {
+                    let takeover = d.clip.is_some_and(|c| session::takes_over(doc, c));
+                    cmds.extend(c.launch_envelopes(*t, d.clip, at, takeover));
+                }
+                cmds
+            }
+            ColKey::Lane(x) => doc.target_track(x).and_then(|t| c.launch_lane(x, t, d.clip, at)).into_iter().collect(),
+        };
+        if cmds.is_empty() {
+            return false;
+        }
+        self.playback.send_timed(cmds);
+        true
+    }
+
+    /// Drops the launch the engine has waiting in a column.
+    fn cancel_launch(&mut self, k: &ColKey) {
+        let c = &self.playback.compiled;
+        let cmds = match k {
+            ColKey::Track(t) => c.cancel(*t, None),
+            ColKey::Lane(x) => self.history.doc().target_track(x).map(|t| c.cancel(t, Some(x))).unwrap_or_default(),
+        };
+        for cmd in cmds {
+            self.playback.send(cmd);
+        }
+    }
+
+    /// Acts on a press in the clip launcher beside the arrangement.
+    pub fn session_hit(&mut self, hit: SessionHit, double: bool, pt: Point) {
+        self.run_session();
+        let doc = self.history.doc();
+        let lane_key = |id: LaneId| doc.lanes.get(&id).map(|l| ColKey::Lane(l.target.clone()));
+        if let (true, SessionHit::LaneStop(id, scene)) = (double, hit) {
+            // double-click an empty automation slot: a new clip to draw in
+            if let Some(l) = doc.lanes.get(&id) {
+                let target = l.target.clone();
+                return self.new_auto_clip(target, scene, Vec::new(), Ticks::quarters(16));
+            }
+        }
+        let launches: Vec<Launch> = match hit {
+            SessionHit::Launch(t, scene, c) => return self.press_clip(ColKey::Track(t), scene, c),
+            SessionHit::LaneLaunch(id, scene, c) => match lane_key(id) {
+                Some(k) => return self.press_clip(k, scene, c),
+                None => return,
+            },
+            SessionHit::LaneStop(id, _) => lane_key(id).map(|k| (k, None, None)).into_iter().collect(),
+            SessionHit::Group(g, scene) => self.scene_launches(scene, &session::tracks_of(doc, g)),
+            SessionHit::Scene(scene) => {
+                let columns: Vec<TrackId> =
+                    doc.tracks_in_order().into_iter().filter(|t| doc.tracks[t].kind == TrackKind::Track).collect();
+                self.scene_launches(scene, &columns)
+            }
+            SessionHit::Stop(t) => {
+                session::tracks_of(doc, t).into_iter().map(|t| (ColKey::Track(t), None, None)).collect()
+            }
+            SessionHit::Record(t, scene) => return self.record_slot(t, scene),
+            SessionHit::StopAll => {
+                let s = &self.session;
+                let tracks = s.playing.keys().chain(s.queued.keys()).map(|t| ColKey::Track(*t));
+                let lanes = s.lanes.keys().chain(s.lane_queued.keys()).map(|x| ColKey::Lane(x.clone()));
+                let all: std::collections::BTreeSet<ColKey> = tracks.chain(lanes).collect();
+                all.into_iter().map(|k| (k, None, None)).collect()
+            }
+            SessionHit::Select(_, c) => {
+                self.select_clip(c);
+                // dragged on, the clip goes where it is dropped (the
+                // arrangement, or another slot of its own)
+                self.bank_drag = Some((c, pt));
+                return;
+            }
+            SessionHit::BackToArrangement => return self.back_to_arrangement(),
+            SessionHit::AddScene => return self.add_scene(),
+            SessionHit::Quant => {
+                let quant = doc.launch_quant.next(self.mods.shift_key());
+                return self.edit("launch quantization", vec![Op::SetLaunchQuant { quant }]);
+            }
+            SessionHit::Nothing => return,
+        };
+        self.launch(launches, None);
+    }
+
+    /// What launching `scene` on `tracks` launches: the clip in each slot,
+    /// a stop where it is empty, and every automation lane of those tracks
+    /// with a clip in the scene, or playing one.
+    fn scene_launches(&self, scene: SceneId, tracks: &[TrackId]) -> Vec<Launch> {
+        let doc = self.history.doc();
+        let targets: std::collections::BTreeSet<ParamTarget> =
+            doc.clips.values().filter(|c| tracks.contains(&c.track)).filter_map(|c| c.auto.clone()).collect();
+        let lanes = targets.into_iter().map(ColKey::Lane).filter(|k| {
+            k.slot(doc, scene).is_some()
+                || self.session.playing_in(k.col()).is_some()
+                || self.session.queued_in(k.col()).is_some_and(|d| d.clip.is_some())
+        });
+        let columns = tracks.iter().map(|t| ColKey::Track(*t)).chain(lanes);
+        columns.map(|k| (k.slot(doc, scene), k)).map(|(c, k)| (k, c, c.map(|_| scene))).collect()
+    }
+
+    /// A press on a clip's launch triangle: what it does goes by the clip's
+    /// launch mode, and it waits for the clip's own quantization.
+    fn press_clip(&mut self, k: ColKey, scene: SceneId, clip: ClipId) {
+        self.select_clip(clip);
+        let doc = self.history.doc();
+        let quant = Some(self.quant_of(clip));
+        match self.session.press(doc, &k, Some(scene), clip) {
+            Press::Launch => {
+                let mode = doc.clips.get(&clip).map_or(LaunchMode::Trigger, |c| c.launch.mode);
+                if matches!(mode, LaunchMode::Gate | LaunchMode::Repeat) {
+                    self.held = Some(Held { key: k.clone(), scene, clip, mode });
+                }
+                self.launch(vec![(k, Some(clip), Some(scene))], quant);
+            }
+            Press::Stop => self.launch(vec![(k, None, None)], quant),
+            Press::Cancel => {
+                self.session.unqueue(&k);
+                self.cancel_launch(&k);
+            }
+        }
+    }
+
+    /// The mouse let go of a clip held down: a gate clip stops (or never
+    /// starts, if it was still waiting), a repeat clip plays on.
+    pub fn release_held(&mut self) {
+        if self.held.is_none() {
+            return;
+        }
+        self.run_session();
+        let Some(h) = self.held.take() else { return };
+        let col = h.key.col();
+        let waits = self.session.queued_in(col).is_some_and(|d| d.clip == Some(h.clip) && d.scene == Some(h.scene));
+        let plays = self.session.plays(col, Some(h.scene), h.clip);
+        if waits && (plays || h.mode == LaunchMode::Gate) {
+            self.session.unqueue(&h.key);
+            self.cancel_launch(&h.key);
+        }
+        if plays && h.mode == LaunchMode::Gate {
+            let quant = self.quant_of(h.clip);
+            self.launch(vec![(h.key, None, None)], Some(quant));
+        }
+    }
+
+    /// Launches clips (or stops, with `None`) in columns at the next line
+    /// of `quant` (the project's when `None`), starting the transport if it
+    /// is stopped (then they start now).
+    pub fn launch(&mut self, launches: Vec<Launch>, quant: Option<LaunchQuant>) {
+        if launches.is_empty() {
+            return;
+        }
+        let now = self.run_session();
+        let was_playing = self.playback.playing;
+        let doc = self.history.doc();
+        let at = session::launch_line(doc, quant.unwrap_or(doc.launch_quant), now, was_playing);
+        let mut starts = false;
+        for (k, clip, scene) in launches {
+            let due = self.session.due(self.history.doc(), &k, clip, scene, at);
+            if self.send_launch(&k, due) {
+                starts |= clip.is_some();
+                self.session.queue(k, due);
+            }
+        }
+        if !was_playing && starts {
+            self.playback.toggle();
+        }
+    }
+
+    /// Flips one half of a track's source switch: its clips or its
+    /// automation between the launcher and the arrangement. Clips handed
+    /// to the launcher with nothing launched are silent; back to the
+    /// arrangement, the track plays its arrangement clips again.
+    pub fn toggle_source(&mut self, t: TrackId, part: Part) {
+        let (set, sp) = match part {
+            Part::Clips => (&mut self.session.following, SourcePart::Clips),
+            Part::Automation => (&mut self.session.auto, SourcePart::Automation),
+        };
+        let launcher = !set.contains(&t);
+        if launcher {
+            set.insert(t);
+        } else {
+            set.remove(&t);
+        }
+        let at = self.playback.compiled.sample(self.playback.playhead());
+        if part == Part::Clips && !launcher {
+            self.session.forget(t);
+            // the launched clip's envelopes stop with it
+            self.session.auto.remove(&t);
+            if let Some(cmd) = self.playback.compiled.launch_envelopes(t, None, at, false) {
+                self.playback.send(cmd);
+            }
+        }
+        for cmd in self.playback.compiled.source(t, sp, launcher, at) {
+            self.playback.send(cmd);
+        }
+    }
+
+    /// Every track plays the arrangement again.
+    pub fn back_to_arrangement(&mut self) {
+        self.held = None;
+        self.playback.send(Command::BackToArrangement);
+        self.session.clear();
+    }
+}
+
+/// Which of a clip's launch settings an open list is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchList {
+    /// Its quantization.
+    Quant,
+    /// The first (0) or second follow action.
+    Action(usize),
+}
+
+/// The menu of the clip in a launcher slot.
+pub fn slot_menu(doc: &Document, clip: ClipId) -> Vec<ctx::Row> {
+    let looped = doc.clips.get(&clip).is_some_and(|c| c.looped);
+    let shared = links::uses(doc, clip) > 1;
+    vec![
+        ctx::item("launch settings", "", Act::LaunchSettings),
+        ctx::item("edit in the clip editor", "click", Act::OpenClip),
+        ctx::Row::Line,
+        ctx::item("duplicate", "", Act::Duplicate),
+        ctx::item("duplicate linked", "", Act::DuplicateLinked),
+        if shared { ctx::item("make unique", "", Act::MakeUnique) } else { ctx::off("make unique", "") },
+        ctx::Row::Line,
+        ctx::item("rename", "", Act::RenameClip),
+        ctx::item("colour", "", Act::ColorClip),
+        ctx::item(if looped { "loop clip off" } else { "loop clip on" }, "", Act::ToggleClipLoop),
+        ctx::Row::Line,
+        ctx::item("remove from slot", "", Act::ClearSlot),
+        ctx::item("delete clip", "", Act::DeleteClip),
+    ]
+}
+
+impl App {
+    /// Does what was picked in the menu of the clip in column `k`'s slot in
+    /// `scene`.
+    pub fn slot_act(&mut self, act: Act, k: ColKey, scene: SceneId) {
+        let doc = self.history.doc();
+        let Some(clip) = k.slot(doc, scene).and_then(|c| doc.clips.get(&c)) else { return };
+        let id = clip.id;
+        let update = |props| vec![Op::UpdateClip { id, props }];
+        match act {
+            Act::Duplicate | Act::DuplicateLinked => {
+                let linked = act == Act::DuplicateLinked;
+                if let Some((made, ops)) = links::duplicate_slot(doc, &k, scene, linked) {
+                    self.edit(if linked { "duplicate linked" } else { "duplicate clip" }, ops);
+                    self.select_clip(made);
+                }
+            }
+            Act::MakeUnique => {
+                if let Some((made, ops)) = links::unique_slot(doc, &k, scene) {
+                    self.edit("make unique", ops);
+                    self.select_clip(made);
+                }
+            }
+            Act::RenameClip => self.start_rename(Rename::Clip(id)),
+            Act::ColorClip => {
+                let color = Some(sat_ui::tracks::next_color(clip.color));
+                self.edit("clip colour", update(ClipProps { color, ..Default::default() }));
+            }
+            Act::ToggleClipLoop => {
+                let looped = Some(!clip.looped);
+                self.edit("loop clip", update(ClipProps { looped, ..Default::default() }));
+            }
+            Act::ClearSlot => self.edit("remove from slot", vec![k.set_slot(scene, None)]),
+            Act::DeleteClip => {
+                self.edit("delete clip", vec![Op::RemoveClip { id }]);
+                self.fix_selection();
+            }
+            Act::OpenClip => {
+                self.panel = PanelView::Clip;
+                self.dock.open_panel();
+            }
+            Act::LaunchSettings => self.show_launch_settings(),
+            _ => {}
+        }
+    }
+
+    /// Opens the inspector at the selected clip's launch settings.
+    pub fn show_launch_settings(&mut self) {
+        self.macro_folds &= !Fold::LAUNCH;
+        self.macro_scroll = 0.0;
+        self.dock.set_side_shows(Side::Left, EditorType::Inspector);
+        self.dock.set_side(Side::Left, true);
+    }
+
+    /// Changes a clip's launch settings.
+    fn set_launch(&mut self, clip: ClipId, label: &str, change: impl FnOnce(&mut ClipLaunch)) {
+        let Some(old) = self.history.doc().clips.get(&clip).map(|c| c.launch) else { return };
+        let mut launch = old;
+        change(&mut launch);
+        if launch != old {
+            self.edit(label, vec![Op::SetClipLaunch { clip, launch }]);
+        }
+    }
+
+    /// Changes a clip's follow action, if it has one.
+    fn set_follow(&mut self, clip: ClipId, change: impl FnOnce(&mut Follow)) {
+        self.set_launch(clip, "follow action", |l| {
+            if let Some(f) = &mut l.follow {
+                change(f);
+            }
+        });
+    }
+
+    /// A press on the inspector's launch section.
+    pub fn press_launch_section(&mut self, hit: LaunchHit, pt: Point, double: bool) {
+        let Some(sec) = self.macro_layout.as_ref().and_then(|l| l.launch.clone()) else { return };
+        let Some(k) = sec.controls else { return };
+        let clip = sec.clip;
+        match hit {
+            LaunchHit::Mode(m) => self.set_launch(clip, "launch mode", |l| l.mode = m),
+            LaunchHit::Legato => self.set_launch(clip, "legato", |l| l.legato = !l.legato),
+            LaunchHit::Follow => self.set_launch(clip, "follow action", |l| {
+                l.follow = if l.follow.is_some() { None } else { Some(Follow::default()) };
+            }),
+            LaunchHit::Count(by) => {
+                self.set_follow(clip, |f| f.after = f.after.with_count(f.after.count() as i32 + by));
+            }
+            LaunchHit::Bars(bars) => self.set_follow(clip, |f| {
+                let n = f.after.count();
+                f.after = if bars { FollowAfter::Bars(n) } else { FollowAfter::Loops(n) };
+            }),
+            LaunchHit::Quant => self.open_launch_list(clip, LaunchList::Quant, k.quant),
+            LaunchHit::Action(i) => {
+                if let Some(t) = &k.then {
+                    self.open_launch_list(clip, LaunchList::Action(i), t.actions[i]);
+                }
+            }
+            LaunchHit::Chance if double => self.set_follow(clip, |f| f.chance = 1.0),
+            LaunchHit::Chance => {
+                if let Some(t) = &k.then {
+                    self.history.begin_gesture("follow chance");
+                    self.chance_drag = Some((clip, t.chance));
+                    self.cursor = pt;
+                    self.chance_drag_to();
+                }
+            }
+        }
+    }
+
+    /// Follows the pointer on the chance bar.
+    pub fn chance_drag_to(&mut self) {
+        if let Some((clip, bar)) = self.chance_drag {
+            let chance = launch_inspector::chance_at(bar, self.cursor.x);
+            self.set_follow(clip, |f| f.chance = chance);
+        }
+    }
+
+    /// Opens the list for one of a clip's launch settings under its button.
+    fn open_launch_list(&mut self, clip: ClipId, list: LaunchList, button: Rect) {
+        let doc = self.history.doc();
+        let Some(l) = doc.clips.get(&clip).map(|c| c.launch) else { return };
+        let row = |name: String, on: bool, n: usize| {
+            ctx::item(if on { format!("{name}  \u{2713}") } else { name }, "", Act::Pick(n as u16))
+        };
+        let rows = match list {
+            LaunchList::Quant => {
+                let mut rows = vec![row(format!("project ({})", doc.launch_quant.label()), l.quant.is_none(), 0)];
+                rows.push(ctx::Row::Line);
+                let all = LaunchQuant::ALL.iter().enumerate();
+                rows.extend(all.map(|(i, q)| row(q.label().into(), l.quant == Some(*q), i + 1)));
+                rows
+            }
+            LaunchList::Action(i) => {
+                let now = l.follow.map(|f| if i == 0 { f.a } else { f.b });
+                let all = launch_inspector::actions(doc).into_iter().enumerate();
+                all.map(|(n, a)| row(launch_inspector::action_name(doc, a), now == Some(a), n)).collect()
+            }
+        };
+        self.open_menu(rows, Target::ClipLaunch(clip, list), Point::new(button.x0, button.y1 + 2.0));
+    }
+
+    /// Sets what was picked in a launch setting's list.
+    pub fn pick_launch(&mut self, clip: ClipId, list: LaunchList, n: usize) {
+        match list {
+            LaunchList::Quant => {
+                let quant = n.checked_sub(1).and_then(|i| LaunchQuant::ALL.get(i)).copied();
+                self.set_launch(clip, "clip quantization", |l| l.quant = quant);
+            }
+            LaunchList::Action(i) => {
+                let Some(a) = launch_inspector::actions(self.history.doc()).get(n).copied() else { return };
+                self.set_follow(clip, |f| *(if i == 0 { &mut f.a } else { &mut f.b }) = a);
+            }
+        }
+    }
+}

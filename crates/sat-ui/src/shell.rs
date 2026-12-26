@@ -696,8 +696,12 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
                 let track = f.arrange.selected_track;
                 let (scroll, folds) = (f.macro_scroll, f.macro_folds);
                 let focus = crate::mod_inspector::focus(f.doc, f.grid, on_screen);
+                // launching is the arrangement's: the patch leaves it out
+                let clip = f.arrange.selected_clip.filter(|_| on_screen.is_none());
                 p.clip(r, |p| {
-                    mc = Some(crate::macros::draw(p, th, f.doc, track, on_screen, f.learn, focus, scroll, folds, r))
+                    mc = Some(crate::macros::draw(
+                        p, th, f.doc, track, on_screen, f.learn, focus, clip, scroll, folds, r,
+                    ))
                 });
             }
             EditorType::Browser => {
