@@ -665,11 +665,10 @@ struct HandleAxis {
 /// A drag in a grid.
 #[derive(Debug, Clone)]
 enum PatchDrag {
-    /// Moving a module by its header.
-    Module { id: ModuleId, from: Point, start: (f32, f32) },
-    /// Moving a group's modules together, by its card or tab.
-    Group { from: Point, start: Vec<(ModuleId, (f32, f32))> },
-    /// Pulling a cable from an output; `detach` is the cable picked up off an inlet or input.
+    /// Moving cards: one by its header, those picked, or a group's by its
+    /// card or tab. From where on the canvas, and where each was.
+    Cards { from: Point, start: Vec<(ModuleId, (f32, f32))> },
+    /// Pulling a cable from an output, at `start` on the canvas; `detach` is the cable picked up off an inlet or input.
     Wire { from: PortRef, kind: PortKind, start: Point, detach: Option<CableId> },
     /// Panning the canvas.
     Pan { from: Point, start: Vec2 },
@@ -1183,6 +1182,8 @@ struct App {
     cc_gesture: Option<Instant>,
     pop_layout: Option<sat_ui::pop::PopLayout>,
     grid_drag: Option<PatchDrag>,
+    /// When the patch last panned by a card held at its edge.
+    edge_at: Option<Instant>,
     audio_drag: Option<AudioDrag>,
     audio_layout: Option<sat_ui::audio_edit::AudioEditLayout>,
     auto_layout: Option<sat_ui::auto_edit::AutoEditLayout>,
@@ -1347,6 +1348,7 @@ impl App {
             cc_gesture: None,
             pop_layout: None,
             grid_drag: None,
+            edge_at: None,
             space_pan: None,
             grid_back: None,
             grid_fit: false,
@@ -6907,7 +6909,7 @@ impl App {
         }
         // a click in another zone's region puts that zone in focus, where it is
         if l.canvas.contains(pt)
-            && let Some((_, z)) = l.zone_at(pt).filter(|(k, _)| *k != l.kind)
+            && let Some((_, z)) = l.zone_at(self.history.doc(), pt).filter(|(k, _)| *k != l.kind)
         {
             self.view = MainView::Grid(z);
         }
@@ -6939,16 +6941,23 @@ impl App {
                 }
                 self.grid.selected = Some(id);
                 self.edit_module(id, double);
-                if let Some(start) = self.history.doc().modules.get(&id).map(|m| m.pos) {
-                    self.history.begin_gesture("move module");
-                    self.grid_drag = Some(PatchDrag::Module { id, from: pt, start });
-                }
+                // the modules picked together move together
+                let doc = self.history.doc();
+                let ids = if self.grid.picked.is_empty() { vec![id] } else { self.grid.picked.clone() };
+                let start: Vec<_> = ids.iter().filter_map(|m| doc.modules.get(m).map(|md| (*m, md.pos))).collect();
+                self.history.begin_gesture("move module");
+                self.grid_drag = Some(PatchDrag::Cards { from: pt + self.grid.scroll, start });
             }
             PatchHit::Out(id, key) => {
                 let start = l.card(id).and_then(|c| c.outs.iter().find(|(k, _)| *k == key)).map_or(pt, |(_, p)| *p);
                 let kind = patch::port_kind(self.history.doc(), id, key);
                 self.grid.wire = Some((start, pt, kind));
-                self.grid_drag = Some(PatchDrag::Wire { from: PortRef::new(id, key), kind, start, detach: None });
+                self.grid_drag = Some(PatchDrag::Wire {
+                    from: PortRef::new(id, key),
+                    kind,
+                    start: start + self.grid.scroll,
+                    detach: None,
+                });
             }
             PatchHit::In(id, key) => {
                 // pick the cable up off the input; dropping it elsewhere repatches or unplugs it
@@ -6958,7 +6967,12 @@ impl App {
                     let start = l.wires.iter().find(|w| w.cable == k.id).map_or(pt, |w| w.from);
                     let kind = patch::port_kind(doc, id, key);
                     self.grid.wire = Some((start, pt, kind));
-                    self.grid_drag = Some(PatchDrag::Wire { from: k.from, kind, start, detach: Some(k.id) });
+                    self.grid_drag = Some(PatchDrag::Wire {
+                        from: k.from,
+                        kind,
+                        start: start + self.grid.scroll,
+                        detach: Some(k.id),
+                    });
                 } else {
                     self.grid.selected = Some(id);
                 }
@@ -7167,7 +7181,7 @@ impl App {
                     self.grid.picked = grp.members.iter().copied().collect();
                     self.grid.selected = grp.members.front().copied();
                     self.history.begin_gesture("move group");
-                    self.grid_drag = Some(PatchDrag::Group { from: pt, start });
+                    self.grid_drag = Some(PatchDrag::Cards { from: pt + self.grid.scroll, start });
                 }
             }
             PatchHit::Minimap => {}
@@ -7327,33 +7341,51 @@ impl App {
         self.open_editor();
     }
 
+    /// Pans the patch while a card or cable is held at its edge. When to
+    /// look again, while it does.
+    fn edge_pan(&mut self) -> Option<Instant> {
+        const EDGE: f64 = 24.0;
+        // screen px a second, right at the edge
+        const SPEED: f64 = 700.0;
+        if !matches!(self.grid_drag, Some(PatchDrag::Cards { .. } | PatchDrag::Wire { .. })) {
+            self.edge_at = None;
+            return None;
+        }
+        let r = self.grid_layout.as_ref()?.canvas;
+        let push = |at: f64, lo: f64, hi: f64| ((at - (hi - EDGE)).max(0.0) - (lo + EDGE - at).max(0.0)) / EDGE;
+        let v = Vec2::new(push(self.cursor.x, r.x0, r.x1), push(self.cursor.y, r.y0, r.y1));
+        let v = Vec2::new(v.x.clamp(-1.0, 1.0), v.y.clamp(-1.0, 1.0));
+        let now = Instant::now();
+        let dt = self.edge_at.replace(now).map_or(0.0, |t| (now - t).as_secs_f64().min(0.05));
+        let was = self.grid.scroll;
+        let to = was + v * (SPEED * dt / self.grid.zoom());
+        let to = Vec2::new(to.x.max(0.0), to.y.max(0.0));
+        // nothing to do: off the edge, or at the end of the canvas
+        if v == Vec2::ZERO || (to == was && dt > 0.0) {
+            self.edge_at = None;
+            return None;
+        }
+        self.grid.scroll = to;
+        self.grid_drag_to();
+        if let Some(g) = &self.gfx {
+            g.window.request_redraw();
+        }
+        Some(now + Duration::from_millis(8))
+    }
+
     fn grid_drag_to(&mut self) {
         let Some(d) = self.grid_drag.clone() else { return };
         let pt = self.grid_layout.as_ref().map_or(self.cursor, |l| l.to_world(self.cursor));
         match d {
-            PatchDrag::Module { id, from, start } => {
-                let pos = ((start.0 + (pt.x - from.x) as f32).max(0.0), (start.1 + (pt.y - from.y) as f32).max(0.0));
-                if self.history.doc().modules.get(&id).is_some_and(|m| m.pos != pos) {
-                    self.edit("move module", vec![Op::MoveModule { id, pos }]);
-                }
-            }
-            PatchDrag::Group { from, start } => {
-                let (dx, dy) = ((pt.x - from.x) as f32, (pt.y - from.y) as f32);
-                // the group keeps its shape: it stops where its first module would leave the canvas
-                let dx = start.iter().fold(dx, |d, (_, p)| d.max(-p.0));
-                let dy = start.iter().fold(dy, |d, (_, p)| d.max(-p.1));
-                let doc = self.history.doc();
-                let ops: Vec<Op> = start
-                    .iter()
-                    .map(|(id, p)| (*id, (p.0 + dx, p.1 + dy)))
-                    .filter(|(id, pos)| doc.modules.get(id).is_some_and(|m| m.pos != *pos))
-                    .map(|(id, pos)| Op::MoveModule { id, pos })
-                    .collect();
+            PatchDrag::Cards { from, start } => {
+                let Some(track) = self.grid_layout.as_ref().map(|l| l.track) else { return };
+                // `from` is on the canvas itself, so scrolling on the way counts
+                let ops = patch::drag_ops(self.history.doc(), track, &start, pt + self.grid.scroll - from);
                 if !ops.is_empty() {
-                    self.edit("move group", ops);
+                    self.edit("move module", ops);
                 }
             }
-            PatchDrag::Wire { start, kind, .. } => self.grid.wire = Some((start, pt, kind)),
+            PatchDrag::Wire { start, kind, .. } => self.grid.wire = Some((start - self.grid.scroll, pt, kind)),
             PatchDrag::Minimap => {
                 if let Some(m) = self.grid_layout.as_ref().and_then(|l| l.minimap.as_ref()) {
                     self.grid.scroll = m.scroll_at(self.cursor);
@@ -7418,44 +7450,36 @@ impl App {
                 self.edit("modulate", vec![Op::SetModRoute { id: route, route: None }]);
                 self.history.end_gesture();
             }
-            PatchDrag::Module { .. }
-            | PatchDrag::Group { .. }
+            PatchDrag::Cards { .. }
             | PatchDrag::PadNote { .. }
             | PatchDrag::Groove { .. }
             | PatchDrag::Handle { .. }
             | PatchDrag::Depth { .. } => self.history.end_gesture(),
             // patching between ports (on a source grid: into a note processor's input)
-            PatchDrag::Wire { from, detach, .. }
+            PatchDrag::Wire { from, kind, detach, .. }
                 if self.grid_layout.as_ref().is_some_and(|l| {
                     let doc = self.history.doc();
                     let zone = doc.modules.get(&from.module).and_then(|m| doc.zones.get(&m.zone));
-                    zone.is_some_and(|z| z.kind != ZoneKind::Source) || l.input_near(self.cursor).is_some()
+                    zone.is_some_and(|z| z.kind != ZoneKind::Source) || l.input_near(doc, self.cursor, None).is_some()
                 }) =>
             {
-                let target = self.grid_layout.as_ref().and_then(|l| l.input_near(self.cursor));
                 let doc = self.history.doc();
-                let mut ops = match target {
-                    Some((m, key)) => match sat_modules::patch(doc, &from, &PortRef::new(m, key), detach) {
-                        Some(ops) => ops,
-                        None => return, // the ports do not fit: leave everything as it was
-                    },
+                let near = |kind| self.grid_layout.as_ref().and_then(|l| l.input_near(doc, self.cursor, kind));
+                let target = near(Some(kind));
+                let ops = match target {
+                    Some((m, key)) => {
+                        let clip = self.arrange.selected_clip;
+                        match sat_modules::patch_in(doc, &from, &PortRef::new(m, key), detach, clip) {
+                            Some(ops) => ops,
+                            // no fit: everything stays as it was
+                            None => return self.say("that cable would run in a circle".into()),
+                        }
+                    }
+                    None if near(None).is_some() => {
+                        return self.say("that input takes another kind of signal".into());
+                    }
                     None => detach.map(|id| Op::Disconnect { id }).into_iter().collect(),
                 };
-                // a source newly feeding the instrument plays in the selected
-                // clip (or, with none of the track's selected, in all its clips)
-                if let Some((m, "notes")) = target
-                    && doc.modules.get(&m).is_some_and(|m| sat_modules::takes_notes(&m.kind))
-                    && let Some(track) =
-                        doc.modules.get(&from.module).and_then(|f| doc.zones.get(&f.zone)).map(|z| z.track)
-                    && !sat_modules::feeds(doc, track).contains(&from.module)
-                {
-                    let sel = self.arrange.selected_clip.filter(|c| doc.clips.get(c).is_some_and(|c| c.track == track));
-                    let clips: Vec<ClipId> = match sel {
-                        Some(c) => vec![c],
-                        None => doc.clips_on(track).filter(|c| c.audio.is_none()).map(|c| c.id).collect(),
-                    };
-                    ops.extend(clips.into_iter().map(|clip| Op::SetClipSource { clip, module: from.module, on: true }));
-                }
                 if !ops.is_empty() {
                     self.edit(if target.is_some() { "patch" } else { "unplug" }, ops);
                 }
@@ -8159,6 +8183,10 @@ impl App {
             let z = self.grid.zoom();
             self.grid.scroll =
                 Vec2::new((self.grid.scroll.x - dx / z).max(0.0), (self.grid.scroll.y - dy / z).max(0.0));
+            // what is held stays under the pointer
+            if matches!(self.grid_drag, Some(PatchDrag::Cards { .. } | PatchDrag::Wire { .. })) {
+                self.grid_drag_to();
+            }
             return;
         }
         let side = match self.shell.and_then(|sl| sl.slot_at(self.cursor)) {
@@ -8661,7 +8689,7 @@ impl App {
             g.window.request_redraw();
         }
         self.run_session();
-        let browsing = self.browse_tick();
+        let browsing = [self.browse_tick(), self.edge_pan()].into_iter().flatten().min();
         let v = self.history.version();
         if self.drag.is_none() && self.project.autosave(self.history.doc(), self.playback.pool.sounds(), v, false) {
             self.update_title();

@@ -719,7 +719,7 @@ mod patch {
                 assert!((l.to_world(head) - c.header.center()).hypot() < 1e-9);
                 for (k, at) in &c.ins {
                     if l.canvas.contains(l.to_view(*at)) {
-                        assert_eq!(l.input_near(l.to_view(*at)), Some((c.module, *k)));
+                        assert_eq!(l.input_near(&d.doc, l.to_view(*at), None), Some((c.module, *k)));
                     }
                 }
                 // zoomed out, cards are just a name and ports
@@ -808,7 +808,7 @@ mod patch {
         assert!(l.place.x1 < l.tidy.x0 && l.tidy.x1 <= l.percent.x0);
         let ins = l.cards.iter().find(|c| c.kind == sat_doc::ZoneKind::Instrument).unwrap();
         assert_eq!(
-            l.zone_at(Point::new(ins.rect.x0, ins.rect.y1 + 4.0)).map(|z| z.0),
+            l.zone_at(&d.doc, Point::new(ins.rect.x0, ins.rect.y1 + 4.0)).map(|z| z.0),
             Some(sat_doc::ZoneKind::Instrument)
         );
     }
@@ -928,8 +928,8 @@ mod patch {
         assert_eq!(key, "cutoff");
         assert_eq!(at.x, filter.rect.x0, "inputs on the left");
         assert_eq!(l.hit(at), PatchHit::In(filter.module, "cutoff"));
-        assert_eq!(l.input_near(Point::new(at.x - 10.0, at.y + 4.0)), Some((filter.module, "cutoff")));
-        assert_eq!(l.input_near(l.canvas.center() + Vec2::new(0.0, 200.0)), None);
+        assert_eq!(l.input_near(&d.doc, Point::new(at.x - 10.0, at.y + 4.0), None), Some((filter.module, "cutoff")));
+        assert_eq!(l.input_near(&d.doc, l.canvas.center() + Vec2::new(0.0, 200.0), None), None);
         assert_eq!(l.hit(ctl("cutoff").center()), PatchHit::Param(filter.module, "cutoff"));
         assert_eq!(l.hit(ctl("mode").rect.center()), PatchHit::Choice(filter.module, "mode"));
         let graph = filter.face.iter().find(|c| matches!(c.ctl, Ctl::Graph(_))).unwrap();
@@ -995,7 +995,7 @@ mod patch {
         assert!(l2.is_knob(filter, "cutoff") && l2.is_knob(vca, "level"));
         let port = c2.gports.iter().find(|g| g.module == filter && g.key == "cutoff").expect("the shown port");
         assert!(port.input);
-        assert_eq!(l2.input_near(l2.to_view(port.at)), Some((filter, "cutoff")));
+        assert_eq!(l2.input_near(&d.doc, l2.to_view(port.at), None), Some((filter, "cutoff")));
         // opened: every module again, with a name tab that closes it
         h.apply("open", [sat_doc::Op::SetGroup { id, group: Some(sat_doc::Group { open: true, ..group }) }]).unwrap();
         let l = layout(h.doc(), grid, area(), &view).unwrap();
@@ -1184,4 +1184,82 @@ fn overlapping_cards_part_and_the_rest_stay() {
     patch::part_all(&mut d.doc);
     assert!(patch::part(&d.doc, track).is_empty(), "once is enough");
     assert_ne!(d.doc.modules[&id].pos, d.doc.modules[&first.id].pos);
+}
+
+#[test]
+fn a_card_goes_anywhere_and_no_other_card_moves() {
+    use sat_ui::patch::{self, PatchView, layout};
+    use vello::kurbo::Vec2;
+    let mut d = sat_ui::demo::demo();
+    let track = d.doc.clips[&d.selected].track;
+    let t = &d.doc.tracks[&track];
+    let (source, ins, fx) = (t.source_zone.unwrap(), t.instrument_zone.unwrap(), t.fx_zones[0]);
+    let view = PatchView::default();
+    let area = Rect::new(0.0, 0.0, 1200.0, 700.0);
+    let at = |doc: &sat_doc::Document| -> std::collections::HashMap<_, _> {
+        layout(doc, ins, area, &view, None).unwrap().cards.iter().map(|c| (c.module, c.rect.origin())).collect()
+    };
+    let held = d.doc.modules_on(ins).next().unwrap().clone();
+    let start = [(held.id, held.pos)];
+    let before = at(&d.doc);
+    let onto = before[&d.doc.modules_on(fx).next().unwrap().id];
+    let left = before[&d.doc.modules_on(source).next().unwrap().id];
+    // into the effects, then back up over the sources, in one drag
+    for to in [onto, left] {
+        for op in patch::drag_ops(&d.doc, track, &start, to - before[&held.id]) {
+            sat_doc::apply(&mut d.doc, op).unwrap();
+        }
+        let now = at(&d.doc);
+        assert!((now[&held.id] - to).hypot() < 0.01, "it is where it was dropped");
+        for (m, p) in &before {
+            assert!(*m == held.id || (now[m] - *p).hypot() < 0.01, "{} stays", d.doc.modules[m].name);
+        }
+    }
+    // it stops at the canvas's corner
+    for op in patch::drag_ops(&d.doc, track, &start, Vec2::new(-1e5, -1e5)) {
+        sat_doc::apply(&mut d.doc, op).unwrap();
+    }
+    assert_eq!(at(&d.doc)[&held.id], area.origin() + Vec2::new(patch::MARGIN, patch::MARGIN));
+    // saved as it lies
+    let bytes = sat_doc::file::to_bytes(&d.doc).unwrap();
+    assert_eq!(at(&sat_doc::file::from_bytes(&bytes).unwrap()), at(&d.doc));
+    // a new module lands clear of every card, and moves none
+    let pos = d.doc.modules[&held.id].pos;
+    let (new, op) = sat_modules::add_module(&d.doc, ins, sat_modules::instrument::LFO, pos);
+    let still = at(&d.doc);
+    let mut ops = vec![op];
+    ops.extend(patch::part_new(&d.doc, &ops));
+    for op in ops {
+        sat_doc::apply(&mut d.doc, op).unwrap();
+    }
+    let l = layout(&d.doc, ins, area, &view, None).unwrap();
+    let card = l.card(new).unwrap().rect;
+    for c in l.cards.iter().filter(|c| c.module != new) {
+        assert_eq!(c.rect.origin(), still[&c.module]);
+        let o = c.rect.intersect(card);
+        assert!(o.width() <= 0.0 || o.height() <= 0.0);
+    }
+    // tidying lets the zones lay themselves out again
+    for op in patch::tidy(&d.doc, track) {
+        sat_doc::apply(&mut d.doc, op).unwrap();
+    }
+    assert!(!patch::by_hand(&d.doc, track));
+}
+
+#[test]
+fn zoomed_out_every_port_can_still_be_picked() {
+    use sat_ui::patch::{self, PatchHit, PatchView, layout};
+    let mut d = sat_ui::demo::demo();
+    let track = d.doc.clips[&d.selected].track;
+    let ins = d.doc.tracks[&track].instrument_zone.unwrap();
+    let pos = patch::free_pos(&d.doc, ins);
+    let (split, op) = sat_modules::add_module(&d.doc, ins, sat_modules::instrument::NOTE_SPLIT, pos);
+    sat_doc::apply(&mut d.doc, op).unwrap();
+    let area = Rect::new(0.0, 0.0, 9000.0, 3000.0);
+    for zoom in [0.3, 0.5, 1.0] {
+        let l = layout(&d.doc, ins, area, &PatchView { zoom, ..Default::default() }, None).unwrap();
+        for (k, at) in &l.card(split).unwrap().outs {
+            assert_eq!(l.hit(l.to_view(*at)), PatchHit::Out(split, k), "output {k} at {zoom}");
+        }
+    }
 }
