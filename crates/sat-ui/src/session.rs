@@ -721,10 +721,10 @@ pub fn draw_slot(
                 p.rect(bar, th.on_color.alpha(0.6));
             }
             if queued {
-                p.rrect_stroke(cell.inset(-0.5), 0.0, 1.0, if blink { c.accent_primary } else { c.border_default });
+                p.rrect_stroke(cell, 0.0, 1.0, if blink { c.accent_primary } else { c.border_default });
             }
             if sel {
-                p.rrect_stroke(cell.inset(-0.5), 0.0, 1.0, c.text_max);
+                p.rrect_stroke(cell, 0.0, 1.0, c.text_max);
             }
         }
         None if slot.recording => {
@@ -764,7 +764,7 @@ pub fn draw_slot(
                 None => c.border_default,
             };
             if stopping.is_some() {
-                p.rrect_stroke(cell.inset(-0.5), 0.0, 1.0, if blink { c.accent_primary } else { c.border_default });
+                p.rrect_stroke(cell, 0.0, 1.0, if blink { c.accent_primary } else { c.border_default });
             }
             p.rect(sq, col);
         }

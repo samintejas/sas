@@ -2090,7 +2090,7 @@ fn draw_sections(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeSt
         let r = Rect::new(r.x0, r.y0, r.x1 - 1.0, r.y1);
         p.rect(r, col.mix(th.c.bg_surface, if selected { 0.85 } else { 0.55 }));
         if selected {
-            p.rrect_stroke(r.inset(-0.5), 0.0, 1.0, c.text_max);
+            p.rrect_stroke(r, 0.0, 1.0, c.text_max);
         }
         let name = st.typing(Rename::Section(*id)).unwrap_or_else(|| sc.name.clone());
         let style = TextStyle::mono(10.5, if selected { c.text_max } else { c.text_strong });
@@ -2132,7 +2132,7 @@ fn draw_selection(p: &mut Painter<'_>, th: &Theme, st: &ArrangeState, cb: &ClipB
         draw_edge_handle(p, th, r, right);
     }
     if st.selection.contains(&cb.placement) {
-        p.rrect_stroke(r.inset(-1.0), 0.0, 2.0, c.accent_primary);
+        p.rrect_stroke(r, 0.0, 2.0, c.accent_primary);
         if r.width() > 24.0 {
             let cy = r.center().y + 4.0;
             for x in [r.x0 + 3.0, r.x1 - 5.0] {
@@ -2141,7 +2141,7 @@ fn draw_selection(p: &mut Painter<'_>, th: &Theme, st: &ArrangeState, cb: &ClipB
         }
     } else if st.selected_clip == Some(cb.clip) {
         let a = if st.selection.is_empty() { 1.0 } else { 0.45 };
-        p.rrect_stroke(r.inset(-0.5), 0.0, 1.0, c.accent_primary.alpha(a));
+        p.rrect_stroke(r, 0.0, 1.0, c.accent_primary.alpha(a));
     }
 }
 
