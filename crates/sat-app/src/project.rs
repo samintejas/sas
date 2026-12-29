@@ -12,6 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sat_doc::{Document, file};
 
+use crate::recover;
+
 /// How often an edited project is autosaved.
 pub const AUTOSAVE_EVERY: Duration = Duration::from_secs(120);
 /// Autosaves kept per project.
@@ -37,8 +39,8 @@ fn stamp() -> String {
 
 struct Job {
     dir: PathBuf,
-    doc: Document,
-    sounds: sat_disk::Sounds,
+    /// What to keep there; nothing once its project was saved.
+    work: Option<(Document, sat_disk::Sounds)>,
 }
 
 /// Writes autosaves on a background thread.
@@ -54,14 +56,21 @@ impl Autosaver {
         let worker = std::thread::Builder::new()
             .name("sat-autosave".into())
             .spawn(move || {
-                for job in rx {
+                for Job { dir, work } in rx {
+                    let Some((doc, sounds)) = work else {
+                        recover::clear(&dir);
+                        continue;
+                    };
                     // a backup is only whole with the sounds it plays
-                    if let Err(e) = sat_disk::write_sounds(&job.dir, &job.doc, &job.sounds) {
-                        eprintln!("autosave of sounds to {} failed: {e}", job.dir.display());
+                    if let Err(e) = sat_disk::write_sounds(&dir, &doc, &sounds) {
+                        eprintln!("autosave of sounds to {} failed: {e}", dir.display());
                     }
-                    match file::write_backup(&job.dir, &job.doc, &stamp(), BACKUPS_KEPT) {
-                        Ok(p) => eprintln!("autosaved {}", p.display()),
-                        Err(e) => eprintln!("autosave to {} failed: {e}", job.dir.display()),
+                    match file::write_backup(&dir, &doc, &stamp(), BACKUPS_KEPT) {
+                        Ok(p) => {
+                            eprintln!("autosaved {}", p.display());
+                            recover::mark(&dir);
+                        }
+                        Err(e) => eprintln!("autosave to {} failed: {e}", dir.display()),
                     }
                 }
             })
@@ -71,7 +80,15 @@ impl Autosaver {
 
     fn send(&self, dir: PathBuf, doc: Document, sounds: sat_disk::Sounds) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(Job { dir, doc, sounds });
+            let _ = tx.send(Job { dir, work: Some((doc, sounds)) });
+        }
+    }
+
+    /// `dir` was saved: nothing in it is unsaved once the autosaves queued
+    /// before have been written.
+    fn clear(&self, dir: &Path) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Job { dir: dir.to_path_buf(), work: None });
         }
     }
 
@@ -90,17 +107,42 @@ impl Drop for Autosaver {
     }
 }
 
-/// The open project's place on disk and its save state.
-/// Saves the document and every sound it uses that the bundle lacks.
-fn save_all(path: &Path, doc: &Document, sounds: &sat_disk::Sounds) -> Result<(), file::FileError> {
-    file::save_bundle(path, doc)?;
+/// Saves the document and every sound it uses that the bundle lacks: the
+/// sounds first, so the project never names one that is not there. Sounds
+/// that could not be read when the project opened are copied `from` its old
+/// bundle as they are.
+fn save_all(
+    path: &Path,
+    doc: &Document,
+    sounds: &sat_disk::Sounds,
+    from: Option<&Path>,
+) -> Result<(), file::FileError> {
+    file::make_bundle(path)?;
     sat_disk::write_sounds(path, doc, sounds).map_err(|e| match e {
         sat_disk::DiskError::Io(e) => file::FileError::Io(e),
         e => file::FileError::Io(std::io::Error::other(e.to_string())),
     })?;
-    Ok(())
+    if let Some(from) = from.filter(|f| *f != path) {
+        for f in doc.audio.values() {
+            let (old, new) = (sat_disk::path_in(from, f), sat_disk::path_in(path, f));
+            if !new.exists() && old.exists() {
+                std::fs::copy(old, new)?;
+            }
+        }
+    }
+    file::save_bundle(path, doc)
 }
 
+/// Brings a loaded document up to what this build edits.
+fn ready(mut doc: Document) -> Document {
+    // what this build no longer edits (the drum sequencer) is converted
+    sat_modules::upgrade::upgrade(&mut doc);
+    // and cards placed when they were narrower make room
+    sat_ui::patch::part_all(&mut doc);
+    doc
+}
+
+/// The open project's place on disk and its save state.
 pub struct Project {
     /// The bundle, once saved or opened.
     pub path: Option<PathBuf>,
@@ -110,21 +152,26 @@ pub struct Project {
     saved: u64,
     /// The history version last autosaved, and when.
     autosaved: (u64, Instant),
-    /// Where never-saved projects autosave.
+    /// Where this project autosaves while it was never saved.
     scratch: PathBuf,
+    /// The newest autosave of the project is of what is open.
+    kept: bool,
     autosaver: Autosaver,
 }
 
 impl Project {
     /// A project at `path` (or unsaved, with `name`), whose document is at `version`.
     pub fn new(path: Option<PathBuf>, name: String, version: u64) -> Project {
-        let scratch = dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("sat").join("autosave");
+        // a folder of its own, so one untitled song never replaces another's
+        let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+        let scratch = crate::places::data().join("autosave").join(format!("{name}-{secs}.{EXT}"));
         Project {
             path,
             name,
             saved: version,
             autosaved: (version, Instant::now()),
             scratch,
+            kept: false,
             autosaver: Autosaver::start(),
         }
     }
@@ -134,18 +181,32 @@ impl Project {
         version != self.saved
     }
 
+    /// Opens unsaved work that was found: it has edits to save, over the
+    /// project they were made in, or somewhere new.
+    pub fn recover(&mut self, f: &recover::Found) -> Result<Document, file::FileError> {
+        let doc = file::from_bytes(&std::fs::read(&f.backup)?)?;
+        let project = f.dir.join("project.sat").exists();
+        self.path = project.then(|| f.dir.clone());
+        self.name = f.name();
+        if !project {
+            self.scratch = f.dir.clone();
+        }
+        self.kept = true;
+        // no version is the saved one
+        self.saved = u64::MAX;
+        self.autosaved = (0, Instant::now());
+        Ok(ready(doc))
+    }
+
     /// Opens the bundle at `path`.
     pub fn open(&mut self, path: &Path, version: u64) -> Result<Document, file::FileError> {
-        let mut doc = file::load_bundle(path)?;
-        // what this build no longer edits (the drum sequencer) is converted
-        sat_modules::upgrade::upgrade(&mut doc);
-        // and cards placed when they were narrower make room
-        sat_ui::patch::part_all(&mut doc);
+        let doc = file::load_bundle(path)?;
         self.path = Some(path.to_path_buf());
         self.name = name_of(path);
+        self.kept = false;
         self.saved = version;
         self.autosaved = (version, Instant::now());
-        Ok(doc)
+        Ok(ready(doc))
     }
 
     /// Saves to the current bundle. Errors if the project has none yet.
@@ -158,8 +219,9 @@ impl Project {
         let path = self.path.clone().ok_or_else(|| {
             file::FileError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "project has no file yet"))
         })?;
-        save_all(&path, doc, sounds)?;
+        save_all(&path, doc, sounds, None)?;
         self.saved = version;
+        self.autosaver.clear(&path);
         Ok(path)
     }
 
@@ -172,7 +234,10 @@ impl Project {
         version: u64,
     ) -> Result<PathBuf, file::FileError> {
         let path = bundle_path(path);
-        save_all(&path, doc, sounds)?;
+        let old = self.autosave_dir();
+        save_all(&path, doc, sounds, Some(&old))?;
+        self.autosaver.clear(&old);
+        self.autosaver.clear(&path);
         self.name = name_of(&path);
         self.path = Some(path.clone());
         self.saved = version;
@@ -183,8 +248,13 @@ impl Project {
     pub fn autosave_dir(&self) -> PathBuf {
         match &self.path {
             Some(p) => p.clone(),
-            None => self.scratch.join(format!("{}.{EXT}", self.name)),
+            None => self.scratch.clone(),
         }
+    }
+
+    /// The folder with autosaves of what is open: that work is not lost.
+    pub fn kept(&self) -> Option<PathBuf> {
+        self.kept.then(|| self.autosave_dir())
     }
 
     /// Queues an autosave if the document changed since the last one and
@@ -196,6 +266,7 @@ impl Project {
         }
         self.autosaver.send(self.autosave_dir(), doc.clone(), sounds.clone());
         self.autosaved = (version, Instant::now());
+        self.kept = true;
         true
     }
 

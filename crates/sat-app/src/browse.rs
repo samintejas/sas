@@ -813,7 +813,9 @@ impl App {
 
     /// Asks for a folder of samples to list.
     fn add_folder(&mut self) {
-        let Some(path) = rfd::FileDialog::new().set_title("Add a folder of samples").pick_folder() else { return };
+        let Some(path) = crate::places::Dialog::new().set_title("Add a folder of samples").pick_folder() else {
+            return;
+        };
         if !self.browse.folders.contains(&path) {
             self.browse.folders.push(path.clone());
             self.prefs().save();

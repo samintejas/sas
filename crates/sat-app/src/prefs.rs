@@ -53,7 +53,7 @@ pub struct Prefs {
 }
 
 fn path() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("sat").join("settings"))
+    Some(crate::places::config()?.join("settings"))
 }
 
 fn side(name: &str) -> Option<EditorType> {

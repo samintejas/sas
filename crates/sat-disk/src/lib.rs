@@ -85,6 +85,7 @@ pub fn encode(path: &Path, s: &Sample) -> Result<(), DiskError> {
         }
         w.finalize()?;
     }
+    fs::File::options().write(true).open(&tmp)?.sync_all()?;
     fs::rename(&tmp, path)?;
     Ok(())
 }

@@ -16,6 +16,8 @@ pub enum Act {
     // project
     NewProject,
     OpenProject,
+    /// Open work that was never saved.
+    Recover,
     SaveProject,
     SaveAs,
     ExportSong,
