@@ -139,6 +139,8 @@ impl Project {
         let mut doc = file::load_bundle(path)?;
         // what this build no longer edits (the drum sequencer) is converted
         sat_modules::upgrade::upgrade(&mut doc);
+        // and cards placed when they were narrower make room
+        sat_ui::patch::part_all(&mut doc);
         self.path = Some(path.to_path_buf());
         self.name = name_of(path);
         self.saved = version;

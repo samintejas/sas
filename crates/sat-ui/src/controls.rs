@@ -66,6 +66,15 @@ pub fn pan_at(pos: f64) -> f32 {
     if v.abs() < 0.02 { 0.0 } else { (v * 100.0).round() / 100.0 }
 }
 
+/// A knob in the middle of `r` with its name over it and its value under,
+/// as on the module cards.
+pub fn knob_at(p: &mut Painter<'_>, th: &Theme, r: Rect, name: &str, pos: f64, value: &str, ink: Rgba) {
+    let c = r.center();
+    p.text(c.x, c.y - 23.0, name, &TextStyle::mono(9.5, th.c.text_secondary), Align::Center);
+    knob(p, th, c, 32.0, pos, ink);
+    p.text(c.x, c.y + 23.0, value, &TextStyle::mono(10.5, ink), Align::Center);
+}
+
 /// A rotary knob of diameter `size` centred at `c`, showing `value` (0–1)
 /// as an arc in `color`.
 pub fn knob(p: &mut Painter<'_>, th: &Theme, c: Point, size: f64, value: f64, color: Rgba) {

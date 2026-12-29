@@ -465,6 +465,28 @@ struct StepDrag {
     cell: bool,
 }
 
+/// A ring of the euclid's circle being pressed: released in place, a picked
+/// ring's step switches (another ring is just picked); dragged round, the
+/// ring turns.
+#[derive(Debug, Clone)]
+struct RingDrag {
+    module: ModuleId,
+    clip: ClipId,
+    lane: usize,
+    step: usize,
+    /// It was the picked ring already.
+    picked: bool,
+    dial: sat_ui::steps::Dial,
+    /// Its steps.
+    steps: usize,
+    /// Where round the circle the pointer was last, and how far it has gone.
+    last: f64,
+    turned: f64,
+    /// Steps turned so far, and whether it turned at all.
+    done: i64,
+    moved: bool,
+}
+
 /// Pixels a step setting's drag travels from 0 to 1.
 const STEP_TRAVEL: f64 = 120.0;
 
@@ -516,6 +538,17 @@ fn module_spec(doc: &Document, target: &ParamTarget) -> Option<&'static sat_modu
     sat_modules::spec(&doc.modules.get(module)?.kind, param)
 }
 
+/// One direction of a display's handle.
+#[derive(Debug, Clone)]
+struct HandleAxis {
+    /// The parameter, or the macro that drives it.
+    target: ParamTarget,
+    /// Where its knob was at the press (0-1).
+    start: f64,
+    /// The drag that turns the knob all the way, in px.
+    travel: f64,
+}
+
 /// A drag in a grid.
 #[derive(Debug, Clone)]
 enum PatchDrag {
@@ -533,6 +566,8 @@ enum PatchDrag {
     PadNote { module: ModuleId, note: u8, from: Point, start: u8 },
     /// Moving a groove's step: later to the right, louder up.
     Groove { module: ModuleId, step: usize, rect: Rect },
+    /// Moving a display's handle: what it sets sideways and up.
+    Handle { from: Point, x: Option<HandleAxis>, y: Option<HandleAxis> },
     /// Setting a modulation route's depth by its band: right is more, a
     /// row's width is the whole range.
     /// `up`: dragging up is more (a knob in mapping mode); `fresh`: the
@@ -705,6 +740,8 @@ enum AutoDrag {
 enum Target {
     /// A groove module's groove.
     Groove(ModuleId),
+    /// The ready-made progressions of a chord builder, for a clip.
+    Progression(ModuleId, ClipId),
     /// A folder of samples in the browser.
     Folder(PathBuf),
     /// The panel's +, for a track.
@@ -972,6 +1009,7 @@ struct App {
     steps: StepView,
     step_geom: Option<StepGeom>,
     step_drag: Option<StepDrag>,
+    ring_drag: Option<RingDrag>,
     chords: sat_ui::chords::ChordView,
     chord_geom: Option<sat_ui::chords::ChordGeom>,
     /// A chord sounding live: the track and its pitches, and whether a key
@@ -1093,7 +1131,8 @@ const NOTICE: Duration = Duration::from_secs(8);
 impl App {
     fn edit(&mut self, label: &str, ops: Vec<Op>) {
         // a setting shared with the whole project is changed there
-        let ops = sat_modules::shared::route(self.history.doc(), ops);
+        let mut ops = sat_modules::shared::route(self.history.doc(), ops);
+        ops.extend(patch::part_new(self.history.doc(), &ops));
         match self.history.apply(label, ops) {
             Ok(tx) => self.after_change(tx.is_structural(), &tx.changes),
             Err(e) => eprintln!("{label}: {e}"),
@@ -2330,6 +2369,9 @@ impl App {
         }
         if let Some(d) = self.step_drag.take() {
             self.end_step_drag(d);
+        }
+        if let Some(d) = self.ring_drag.take() {
+            self.end_ring_drag(d);
         }
         if self.roll_drag.take().is_some() {
             self.roll.rubber = None;
@@ -4037,6 +4079,14 @@ impl App {
                     self.edit("choose", vec![Op::SetValue { target, value: n as f32 }]);
                 }
             }
+            Act::Pick(n) if matches!(target, Target::Progression(..)) => {
+                let Target::Progression(module, clip) = target else { return };
+                let Some(len) = self.history.doc().clips.get(&clip).map(|c| c.length) else { return };
+                let v = sat_modules::chords::lay_out(sat_modules::chords::preset(n as usize), len);
+                self.chords.selected = None;
+                let op = sat_modules::chords::write(module, clip, v.into_iter().collect());
+                self.edit("progression", vec![op]);
+            }
             Act::Pick(n) if matches!(target, Target::Groove(_)) => {
                 if let Target::Groove(module) = target {
                     self.set_groove(module, n as usize);
@@ -5406,7 +5456,7 @@ impl App {
                     let c = l.card(r.module)?;
                     c.params
                         .iter()
-                        .find_map(|(k, _)| k.filter(|k| *k == r.param))
+                        .find_map(|(k, _)| (*k == r.param).then_some(*k))
                         .or_else(|| c.face.iter().find(|k| k.key == r.param).map(|k| k.key))
                         .map(|k| (r.module, k))
                 }),
@@ -5627,7 +5677,7 @@ impl App {
     }
 
     /// Keys 1–7 play the chord editor's triads (shift: sevenths, alt:
-    /// borrowed) while held. Returns true when the key was taken.
+    /// borrowed, both: ninths) while held. Returns true when the key was taken.
     fn chord_key(&mut self, event: &winit::event::KeyEvent) -> bool {
         use winit::keyboard::{KeyCode, PhysicalKey};
         // elsewhere the numbers pick what the window shows
@@ -5654,12 +5704,11 @@ impl App {
             KeyCode::Digit7 => 7,
             _ => return false,
         };
-        let row = if self.mods.alt_key() {
-            2
-        } else if self.mods.shift_key() {
-            1
-        } else {
-            0
+        let row = match (self.mods.shift_key(), self.mods.alt_key()) {
+            (false, false) => 0,
+            (true, false) => 1,
+            (true, true) => 2,
+            (false, true) => 3,
         };
         if event.repeat {
             return true;
@@ -5676,6 +5725,26 @@ impl App {
             g.window.request_redraw();
         }
         true
+    }
+
+    /// Opens the list of what `key` of a module can be, at `at`.
+    fn pick_choice(&mut self, id: ModuleId, key: &'static str, at: Point) {
+        let doc = self.history.doc();
+        let Some(m) = doc.modules.get(&id) else { return };
+        let Some(spec) = sat_modules::spec(&m.kind, key) else { return };
+        let sat_modules::Unit::Choice(names) = spec.unit else { return };
+        let now = sat_modules::macros::value(doc, id, key).unwrap_or(spec.default).round() as usize;
+        let rows = names.iter().enumerate().map(|(i, n)| {
+            let label = if i == now { format!("{n}  ✓") } else { n.to_string() };
+            ctx::item(label, "", ctx::Act::Pick(i as u16))
+        });
+        self.open_list(rows.collect(), at, Target::Choice(id, key));
+    }
+
+    /// Opens a list of rows at `at`.
+    fn open_list(&mut self, rows: Vec<ctx::Row>, at: Point, target: Target) {
+        let window = self.shell.map_or(Rect::ZERO, |sl| Rect::new(0.0, 0.0, sl.topbar.x1, sl.status.y1));
+        self.context = Some((ContextMenu::new(rows, at, window), target));
     }
 
     fn press_chords(&mut self, pt: Point, double: bool) {
@@ -5712,14 +5781,20 @@ impl App {
                 }
             }
             ChordHit::Lane => self.chords.selected = None,
-            ChordHit::Preset(d) => {
-                let n = chords::PROGRESSIONS.len() as i32;
-                self.chords.preset = (self.chords.preset as i32 + d).rem_euclid(n) as usize;
+            ChordHit::Drop(key) => {
+                if let Some((_, r)) = g.drops.iter().find(|(k, _)| *k == key) {
+                    self.pick_choice(module, key, Point::new(r.x0, r.y1 + 2.0));
+                }
             }
-            ChordHit::Apply => {
-                let v = chords::lay_out(chords::preset(self.chords.preset), len);
-                self.chords.selected = None;
-                write(self, "progression", v.into_iter().collect());
+            ChordHit::Presets => {
+                let row = |(i, p): (usize, &(&str, &[chords::Step]))| ctx::item(p.0, "", ctx::Act::Pick(i as u16));
+                let rows = chords::PROGRESSIONS.iter().enumerate().map(row).collect();
+                let at = g
+                    .buttons
+                    .iter()
+                    .find(|(h, _)| *h == ChordHit::Presets)
+                    .map_or(pt, |(_, r)| Point::new(r.x0, r.y1 + 2.0));
+                self.open_list(rows, at, Target::Progression(module, clip));
             }
             ChordHit::Write => self.chords.write = !self.chords.write,
             ChordHit::Clear => {
@@ -5845,7 +5920,28 @@ impl App {
                     vec![set(sat_modules::euclid::key(lane, "mute"), if muted { 0.0 } else { 1.0 })],
                 );
             }
-            StepHit::LaneName(lane) | StepHit::Dial(Some(lane)) => {
+            StepHit::Dial(Some((lane, step))) => {
+                let Some((dial, turns)) = &g.dial else { return };
+                let picked = self.steps.lane == lane;
+                if !picked {
+                    self.steps.step = None;
+                }
+                self.steps.lane = lane;
+                self.ring_drag = Some(RingDrag {
+                    module,
+                    clip,
+                    lane,
+                    step,
+                    picked,
+                    dial: dial.clone(),
+                    steps: turns[lane].0,
+                    last: dial.turns(pt),
+                    turned: 0.0,
+                    done: 0,
+                    moved: false,
+                });
+            }
+            StepHit::LaneName(lane) => {
                 if self.steps.lane != lane {
                     self.steps.step = None;
                 }
@@ -5881,6 +5977,11 @@ impl App {
             StepHit::Knob(param) => {
                 let target = ParamTarget::Module { module, param: param.into() };
                 self.begin_drag(target, Axis::Vertical { travel: KNOB_TRAVEL }, double);
+            }
+            StepHit::Drop(key) => {
+                if let Some((_, r)) = g.drops.iter().find(|(k, _)| *k == key) {
+                    self.pick_choice(module, key, Point::new(r.x0, r.y1 + 2.0));
+                }
             }
             StepHit::Mode => {
                 let want_fixed = g.mode.is_some_and(|r| pt.x >= r.center().x);
@@ -5952,6 +6053,42 @@ impl App {
         {
             let e = sat_doc::Step { ratchet: st.edit.ratchet % sat_doc::Step::MAX_RATCHET + 1, ..st.edit };
             self.edit("ratchet", sat_modules::euclid::set_step(doc, d.module, d.clip, e));
+        }
+    }
+
+    /// A pressed ring follows the pointer round the circle, a step at a time.
+    fn ring_drag_to(&mut self) {
+        let Some(mut d) = self.ring_drag.clone() else { return };
+        let at = d.dial.turns(self.cursor);
+        let by = at - d.last;
+        // the short way round, over the top too
+        d.turned += by - by.round();
+        d.last = at;
+        let want = (d.turned * d.steps as f64).round() as i64;
+        let step = want - d.done;
+        let first = !d.moved && step != 0;
+        d.moved |= first;
+        d.done = want;
+        let (module, clip, lane) = (d.module, d.clip, d.lane);
+        self.ring_drag = Some(d);
+        if first {
+            self.history.begin_gesture("turn ring");
+        }
+        if step == 0 || !sat_modules::generating(&self.history.doc().modules[&module]) {
+            return;
+        }
+        self.steps.step = None;
+        let ops = sat_modules::euclid::turn(self.history.doc(), module, clip, lane, step);
+        self.edit("turn ring", ops);
+    }
+
+    fn end_ring_drag(&mut self, d: RingDrag) {
+        if d.moved {
+            self.history.end_gesture();
+        } else if d.picked {
+            self.steps.step = Some(d.step);
+            let ops = sat_modules::euclid::toggle(self.history.doc(), d.module, d.clip, d.lane, d.step);
+            self.edit("step", ops);
         }
     }
 
@@ -6451,53 +6588,20 @@ impl App {
                 if key == sat_ui::face::PRESET {
                     return self.pick_groove(id, spt);
                 }
-                let doc = self.history.doc();
-                let Some(spec) = sat_modules::spec(&doc.modules[&id].kind, key) else { return };
-                let sat_modules::Unit::Choice(names) = spec.unit else { return };
-                let now = sat_modules::macros::value(doc, id, key).unwrap_or(spec.default);
-                let rows = names
-                    .iter()
-                    .enumerate()
-                    .map(|(i, n)| {
-                        let label = if i == now.round() as usize { format!("{n}  ✓") } else { n.to_string() };
-                        ctx::item(label, "", ctx::Act::Pick(i as u16))
-                    })
-                    .collect();
                 let at = l
                     .card(id)
                     .and_then(|c| c.face.iter().find(|k| k.key == key))
                     .map_or(spt, |k| l.to_view(Point::new(k.rect.x0, k.rect.y1 + 2.0)));
-                let window = self.shell.map_or(Rect::ZERO, |sl| Rect::new(0.0, 0.0, sl.topbar.x1, sl.status.y1));
-                self.context = Some((ContextMenu::new(rows, at, window), Target::Choice(id, key)));
+                self.pick_choice(id, key, at);
             }
             PatchHit::Graph(id) => {
                 self.grid.selected = Some(id);
-                let shown = |k: &&sat_ui::face::Control| matches!(k.ctl, sat_ui::face::Ctl::Graph(_));
-                let graph = l.card(id).and_then(|c| c.face.iter().find(shown)).copied();
-                if graph.is_some_and(|g| self.press_shared_graph(id, g.ctl, g.rect, pt, double)) {
-                    return;
-                }
-                let doc = self.history.doc();
-                let Some(m) = doc.modules.get(&id) else { return };
-                let Some(g) =
-                    l.card(id).and_then(|c| c.face.iter().find(|k| matches!(k.ctl, sat_ui::face::Ctl::Graph(_))))
-                else {
-                    return;
-                };
-                let near = sat_ui::face::handles(doc, m, g)
-                    .into_iter()
-                    .map(|(k, v, at)| ((at - pt).hypot(), k, v))
-                    .filter(|(d, ..)| *d <= 10.0)
-                    .min_by(|a, b| a.0.total_cmp(&b.0));
-                if let Some((_, key, vertical)) = near {
-                    let target = ParamTarget::Module { module: id, param: key.into() };
-                    let axis = if vertical {
-                        Axis::Vertical { travel: g.rect.height() - 12.0 }
-                    } else {
-                        Axis::Horizontal { travel: g.rect.width() }
-                    };
-                    self.grid.knob = Some((id, key));
-                    self.begin_drag(target, axis, double);
+                let under = l.to_world(spt);
+                let shown =
+                    |k: &&sat_ui::face::Control| matches!(k.ctl, sat_ui::face::Ctl::Graph(_)) && k.rect.contains(under);
+                let Some(g) = l.card(id).and_then(|c| c.face.iter().find(shown)).copied() else { return };
+                if !self.press_shared_graph(id, g.ctl, g.rect, pt, double) {
+                    self.press_display(id, g, pt, double);
                 }
             }
             PatchHit::Module(id) => {
@@ -6839,6 +6943,7 @@ impl App {
                     self.edit("modulation depth", vec![Op::SetModRoute { id: route, route: Some(r) }]);
                 }
             }
+            PatchDrag::Handle { from, x, y } => self.drag_display(from, x, y, pt),
             PatchDrag::Groove { module, step, rect } => self.drag_groove(module, step, rect, pt),
             PatchDrag::PadNote { module, note, from, start } => {
                 // eight pixels a semitone
@@ -6885,6 +6990,7 @@ impl App {
             | PatchDrag::Group { .. }
             | PatchDrag::PadNote { .. }
             | PatchDrag::Groove { .. }
+            | PatchDrag::Handle { .. }
             | PatchDrag::Depth { .. } => self.history.end_gesture(),
             // patching between ports (on a source grid: into a note processor's input)
             PatchDrag::Wire { from, detach, .. }
@@ -7671,8 +7777,6 @@ impl App {
                         let target = ParamTarget::Module { module: g.module, param };
                         self.edit(k, vec![Op::SetValue { target, value: nv }]);
                     }
-                } else {
-                    self.steps.scroll = (self.steps.scroll - dy).clamp(0.0, g.max_scroll);
                 }
             } else if let Some(g) = self.roll_geom.clone() {
                 let l = &g.layout;
@@ -7833,6 +7937,7 @@ impl ApplicationHandler for App {
                     || self.section_drag.is_some()
                     || self.auto_drag.is_some()
                     || self.step_drag.is_some()
+                    || self.ring_drag.is_some()
                     || self.bank_drag.is_some()
                     || self.browse.drag.is_some()
                     || self.tempo_drag.is_some()
@@ -7842,6 +7947,7 @@ impl ApplicationHandler for App {
                 self.tempo_drag_to();
                 self.drag_to();
                 self.step_drag_to();
+                self.ring_drag_to();
                 self.clip_drag_to();
                 self.sel_drag_to();
                 self.loop_drag_to();
@@ -8190,6 +8296,7 @@ fn main() {
         steps: StepView::default(),
         step_geom: None,
         step_drag: None,
+        ring_drag: None,
         chords: sat_ui::chords::ChordView::default(),
         chord_geom: None,
         live_chord: None,

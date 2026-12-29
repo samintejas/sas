@@ -35,8 +35,8 @@ pub const FLAM_VEL: f32 = 0.55;
 pub const PARAMS: [ParamSpec; 10] = [
     p("note", "note", 0.0, 127.0, 48.0, Unit::Note),
     p("steps", "steps", 1.0, 64.0, 16.0, Unit::Int),
-    p("hits", "pulses", 0.0, 64.0, 4.0, Unit::Int),
-    p("rot", "rot", 0.0, 63.0, 0.0, Unit::Int),
+    p("hits", "hits", 0.0, 64.0, 4.0, Unit::Int),
+    p("rot", "turn", 0.0, 63.0, 0.0, Unit::Int),
     p("acc", "acc", 0.0, 64.0, 0.0, Unit::Int),
     p("rate", "rate", 0.0, 3.0, 1.0, Unit::Choice(&RATE_LABELS)),
     p("gate", "gate", 0.05, 1.0, 0.5, Unit::Percent),
@@ -347,6 +347,42 @@ pub fn toggle(doc: &Document, module: ModuleId, clip: ClipId, lane: usize, step:
     set_step(doc, module, clip, Step { force, ..st.edit })
 }
 
+/// Ops that turn lane `lane` by `by` steps, later when it is above 0. Its
+/// hand edits turn with it, in every clip; steps set by hand on a lane that
+/// generates none turn in `clip` alone, whose steps they are.
+pub fn turn(doc: &Document, module: ModuleId, clip: ClipId, lane: usize, by: i64) -> Vec<Op> {
+    let Some(m) = doc.modules.get(&module) else { return Vec::new() };
+    let l = Params::lane(&crate::macros::resolved(doc, m), lane);
+    if by == 0 || lane >= lane_count(m) || l.rate.0 <= 0 {
+        return Vec::new();
+    }
+    let mut ops = Vec::new();
+    let plain = l.hits == 0;
+    if !plain {
+        let param = key(lane, "rot");
+        let value = (l.rot as i64 + by).rem_euclid(l.steps.max(1) as i64) as f32;
+        ops.push(Op::SetValue { target: ParamTarget::Module { module, param }, value });
+    }
+    for ((pm, c), pat) in doc.patterns.iter() {
+        if *pm != module || pat.steps.is_empty() || plain && *c != clip {
+            continue;
+        }
+        let Some(n) = doc.clips.get(c).map(|c| l.count(c.length).max(1) as i64) else { continue };
+        let steps: Vector<Step> = pat
+            .steps
+            .iter()
+            .map(|s| match s.lane as usize == lane {
+                true => Step { step: (s.step as i64 + by).rem_euclid(n) as u32, ..*s },
+                false => *s,
+            })
+            .collect();
+        if steps != pat.steps {
+            ops.push(Op::SetSteps { module, clip: *c, steps });
+        }
+    }
+    ops
+}
+
 /// Ops that add a lane playing `note`, set up as a euclid of `hits` over 16
 /// sixteenths. `None` when the euclid is full.
 pub fn add_lane(doc: &Document, module: ModuleId, note: u8, hits: usize) -> Option<Vec<Op>> {
@@ -580,6 +616,48 @@ mod tests {
         // a flam on the very first step moves the hit after its grace note
         let v = base.generate_lane(0, &[Step { flam: true, ..Step::at(0, 0) }], bar);
         assert_eq!(starts(&v)[..2], [0, FLAM.0]);
+    }
+
+    #[test]
+    fn turning_a_ring_takes_its_hand_edits_along() {
+        use sat_doc::*;
+        let mut h = History::new(Document::new(1), 50);
+        let (track, op) = Op::add_track("t", None, 0);
+        let Op::AddTrack { grids, .. } = &op else { unreachable!() };
+        let grid = grids.source.unwrap();
+        let (eu, add) = {
+            h.apply("t", [op]).unwrap();
+            crate::add_module(h.doc(), grid, crate::EUCLID, (0.0, 0.0))
+        };
+        let [a, b] = [ClipId::new(), ClipId::new()];
+        let clip = |id| Op::AddClip {
+            id,
+            track,
+            name: "c".into(),
+            color: Color(0),
+            length: Ticks(PPQ * 4),
+            looped: true,
+            seed: 0,
+        };
+        h.apply("m", [add, clip(a), clip(b)]).unwrap();
+        let set =
+            |k: &str, v: f32| Op::SetValue { target: ParamTarget::Module { module: eu, param: k.into() }, value: v };
+        h.apply("p", [set("steps", 16.0), set("hits", 4.0), set("rot", 15.0)]).unwrap();
+        let steps = |h: &History, c| -> Vec<u32> { super::edits(h.doc(), eu, c).iter().map(|s| s.step).collect() };
+        for (c, at) in [(a, 15), (b, 3)] {
+            h.apply("e", set_step(h.doc(), eu, c, Step { force: 1, ..Step::at(0, at) })).unwrap();
+        }
+        // a generated ring turns in every clip, round the end
+        let ops = turn(h.doc(), eu, a, 0, 2);
+        h.apply("turn", ops).unwrap();
+        assert_eq!(Params::lane(&h.doc().modules[&eu], 0).rot, 1);
+        assert_eq!((steps(&h, a), steps(&h, b)), (vec![1], vec![5]));
+        // plain steps belong to their clip
+        h.apply("plain", [set("hits", 0.0)]).unwrap();
+        let ops = turn(h.doc(), eu, a, 0, -2);
+        h.apply("turn", ops).unwrap();
+        assert_eq!((steps(&h, a), steps(&h, b)), (vec![15], vec![5]));
+        assert!(turn(h.doc(), eu, a, 0, 0).is_empty() && turn(h.doc(), eu, a, 9, 1).is_empty());
     }
 
     #[test]

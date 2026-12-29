@@ -126,7 +126,7 @@ pub const PARAMS: [ParamSpec; 12] = [
     p("scale", "scale", 0.0, 8.0, 0.0, Unit::Choice(&SCALE_LABELS)),
     p("octave", "octave", 1.0, 6.0, 4.0, Unit::Int),
     p("voicing", "voicing", 0.0, 4.0, 0.0, Unit::Choice(&VOICINGS)),
-    p("lead", "lead", 0.0, 1.0, 1.0, Unit::Choice(&OFF_ON)),
+    p("lead", "smooth", 0.0, 1.0, 1.0, Unit::Choice(&OFF_ON)),
     p("bass", "bass", 0.0, 2.0, 0.0, Unit::Choice(&BASS)),
     p("rhythm", "rhythm", 0.0, 9.0, 0.0, Unit::Choice(&RHYTHMS)),
     p("strum", "strum", 0.0, 3.0, 0.0, Unit::Choice(&STRUMS)),
@@ -340,16 +340,31 @@ pub fn borrowed_row(key: Key) -> Vec<Chord> {
     diatonic_row(par, 3).into_iter().filter(|c| !own.contains(c)).collect()
 }
 
-/// The pads the editor offers, row by row: the key's triads and sevenths on
-/// each degree (diatonic steps, which follow the scale), and the chords
-/// borrowed from the parallel key (fixed).
-pub fn pad_rows(key: Key) -> [Vec<Step>; 3] {
+/// The pads the editor offers, row by row: the key's triads, sevenths and
+/// ninths on each degree (diatonic steps, which follow the scale), and the
+/// chords borrowed from the parallel key (fixed).
+pub fn pad_rows(key: Key) -> [Vec<Step>; 4] {
     let n = key.degrees().len() as u8;
     [
         (0..n).map(|d| Step::Degree(d, 3)).collect(),
         (0..n).map(|d| Step::Degree(d, 4)).collect(),
+        (0..n).map(|d| Step::Degree(d, 5)).collect(),
         borrowed_row(key).into_iter().map(|c| Step::Fixed(c.root, c.quality)).collect(),
     ]
+}
+
+/// The degrees that usually follow each degree, best first.
+const FOLLOWS: [&[usize]; 7] =
+    [&[5, 3, 6, 2, 4], &[4, 6, 0], &[5, 3, 6, 0], &[0, 6, 4, 2], &[0, 5], &[6, 3, 2, 0], &[2, 0, 5]];
+
+/// How well chord `to` follows `from` in `key`: 1 for the most usual step,
+/// less for rarer ones, 0 for the rest and for chords from outside the key.
+pub fn follows(key: Key, from: Step, to: Step) -> f32 {
+    let at = |s: Step| key.degrees().iter().position(|d| *d == s.resolve(key).root);
+    let Step::Degree(..) = to else { return 0.0 };
+    let (Some(a), Some(b)) = (at(from), at(to)) else { return 0.0 };
+    let rank = FOLLOWS.get(a).and_then(|f| f.iter().position(|d| *d == b));
+    rank.map_or(0.0, |r| 1.0 - 0.2 * r as f32)
 }
 
 /// The chord's name in `key`, such as "am7" or "f#dim".
@@ -886,6 +901,19 @@ mod tests {
         let sw = generate(&Params { rhythm: 3, swing: 0.5, ..params() }, &slots, Ticks(BAR));
         let starts: Vec<i64> = sw.iter().step_by(3).take(3).map(|n| n.start.0).collect();
         assert_eq!(starts, [0, 480, 960], "eighths do not swing");
+    }
+
+    #[test]
+    fn the_dominant_leads_home() {
+        let d = |i| Step::Degree(i, 3);
+        assert_eq!(follows(C_MAJ, d(4), d(0)), 1.0);
+        assert!(follows(C_MAJ, d(4), d(5)) > follows(C_MAJ, d(4), d(3)));
+        // sevenths read like their triads, chords outside the key never lead
+        assert_eq!(follows(C_MAJ, Step::Fixed(7, quality::DOM7), Step::Degree(0, 5)), 1.0);
+        assert_eq!(follows(C_MAJ, d(4), Step::Fixed(10, quality::MAJ)), 0.0);
+        // every pad row stands on a degree
+        assert!(pad_rows(C_MAJ)[..3].iter().all(|r| r.len() == 7));
+        assert!(!pad_rows(C_MAJ)[3].is_empty());
     }
 
     #[test]

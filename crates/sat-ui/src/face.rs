@@ -1,27 +1,32 @@
 //! Module faces: the controls on a module's card. Numbers are rotary knobs,
 //! a handful of choices is a row of toggles (waves and filter types drawn as
-//! pictures), longer lists are dropdowns, and some modules get a display to
-//! tweak directly (an envelope's shape, a filter's response, an eq curve, a
-//! compressor's curve).
+//! pictures), longer lists are dropdowns, and most modules get a display of
+//! what they do to tweak directly (see [`crate::display`]).
 //!
-//! Generator sources (euclid, turing, chord builder, piano roll) keep their
-//! parameter rows: their real editors are in the bottom panel.
+//! Each kind has a layout of its own, as wide as it needs, but only two
+//! heights: a module with a display is [`FULL`], one of a few knobs is a
+//! row of them. The parts are the same on all.
 
 use sat_doc::{Document, Module};
 use sat_modules::Unit;
 use sat_modules::notefx::{GROOVE, SCALE};
 use sat_theme::{Rgba, Theme};
-use vello::kurbo::{BezPath, Point, Rect};
+use vello::kurbo::{Point, Rect};
 
 use crate::paint::{Align, Painter, TextStyle};
 use crate::patch::{LiveMods, PatchView, owner_color, shown_routes};
 
 /// Height of a row of knobs (label, knob, value).
 pub const KNOB_ROW_H: f64 = 58.0;
-/// Height of a row of toggles or dropdowns.
-pub const SEG_H: f64 = 26.0;
-/// Height of a display.
-pub const GRAPH_H: f64 = 58.0;
+/// Height of toggles and dropdowns.
+pub const SEG_H: f64 = 22.0;
+/// Height of the face of a module with a display.
+pub const FULL: f64 = 148.0;
+/// Width a knob takes, and the most it gets in a wide row.
+const CELL: f64 = 46.0;
+const CELL_MAX: f64 = 64.0;
+/// Space between a display and what is under it.
+const GAP: f64 = 6.0;
 /// Room for a parameter's name left of named toggles.
 const SEG_LABEL_W: f64 = 46.0;
 /// A knob's radius.
@@ -58,6 +63,46 @@ pub enum Graph {
     Eq,
     /// A compressor's transfer curve.
     Comp,
+    /// A gate's transfer curve.
+    Gate,
+    /// An oscillator's wave.
+    Wave,
+    /// A unison stack: each voice's detune, level and side.
+    Fan,
+    /// An fm operator's wave.
+    Fm,
+    /// A string pulled at its pick.
+    Pluck,
+    /// What a wave folder makes of a level.
+    Fold,
+    /// What a saturator makes of a level.
+    Drive,
+    /// A sine through a bit crusher.
+    Crush,
+    /// A chorus's delays swaying, left and right.
+    Chorus,
+    /// The comb a flanger cuts.
+    Comb,
+    /// The notches a phaser cuts.
+    Notches,
+    /// The level a tremolo leaves.
+    Tremolo,
+    /// An lfo's wave.
+    Lfo,
+    /// An 808's tail, and its pitch at the hit.
+    Bass,
+    /// A delay's echoes over time.
+    Echoes,
+    /// A reverb's tail over time.
+    Tail,
+    /// A wavetable's cycles; dragging moves through them.
+    Table,
+    /// A sampler's sound; dragging moves where notes start and loop.
+    Sound,
+    /// The notes a source plays in the clip.
+    Notes,
+    /// A euclid's rings.
+    Dial,
     /// A scale on an octave of keys; a click sets the root.
     Keys,
     /// A groove's sixteen steps: how late and how loud each plays.
@@ -75,6 +120,8 @@ pub enum Ctl {
     Drop,
     /// A display.
     Graph(Graph),
+    /// The name of the sound a module plays; a click loads another.
+    Load,
 }
 
 /// One control on a card: what it is, the parameter it sets (empty for a
@@ -99,7 +146,9 @@ impl Control {
     /// the parameter's name on the left).
     pub fn toggles(&self) -> Rect {
         match self.ctl {
-            Ctl::Seg(Glyphs::Text) => Rect::new(self.rect.x0 + SEG_LABEL_W, self.rect.y0, self.rect.x1, self.rect.y1),
+            Ctl::Seg(Glyphs::Text) if named(self.key) => {
+                Rect::new(self.rect.x0 + SEG_LABEL_W, self.rect.y0, self.rect.x1, self.rect.y1)
+            }
             _ => self.rect,
         }
     }
@@ -111,79 +160,209 @@ impl Control {
     }
 }
 
-/// A row of a face.
-#[derive(Debug, Clone, PartialEq)]
-enum Row {
-    Knobs(Vec<&'static str>),
-    Seg(&'static str, Glyphs),
-    Drops(Vec<&'static str>),
-    Graph(Graph),
+/// Do these toggles need their parameter's name beside them? (Waves, filter
+/// types and colours speak for themselves.)
+fn named(key: &str) -> bool {
+    matches!(key, "invert" | sat_modules::shared::MOVE)
 }
 
-/// Modules with a face (generators and plugins keep parameter rows).
+/// Modules with a face: all but plugins, drum racks and the ones with
+/// nothing to set.
 pub fn has_face(kind: &str) -> bool {
-    let notefx = sat_modules::notefx::MODULES.iter().any(|(k, _)| *k == kind);
-    (notefx || !sat_modules::SOURCES.iter().any(|(k, _)| *k == kind))
-        && kind != sat_modules::fx::PLUGIN
-        && !sat_modules::params_of(kind).is_empty()
+    kind != sat_modules::fx::PLUGIN
+        && kind != sat_modules::instrument::DRUM_RACK
+        && (!sat_modules::params_of(kind).is_empty() || kind == sat_modules::PIANO_ROLL)
 }
 
-fn graph_of(kind: &str) -> Option<Graph> {
+/// The display a kind has.
+pub fn graph_of(kind: &str) -> Option<Graph> {
     use sat_modules::{fx, instrument as ins};
+    Some(match kind {
+        ins::ADSR => Graph::Adsr,
+        ins::FILTER | fx::FX_FILTER => Graph::Filter,
+        ins::VCO => Graph::Wave,
+        ins::UNISON => Graph::Fan,
+        ins::FM_OP => Graph::Fm,
+        ins::STRING => Graph::Pluck,
+        ins::FOLD => Graph::Fold,
+        ins::LFO => Graph::Lfo,
+        ins::BASS_808 => Graph::Bass,
+        ins::WAVETABLE => Graph::Table,
+        ins::SAMPLER => Graph::Sound,
+        fx::EQ => Graph::Eq,
+        fx::COMP => Graph::Comp,
+        fx::GATE => Graph::Gate,
+        fx::DRIVE => Graph::Drive,
+        fx::CRUSH => Graph::Crush,
+        fx::CHORUS => Graph::Chorus,
+        fx::FLANGER => Graph::Comb,
+        fx::PHASER => Graph::Notches,
+        fx::TREMOLO => Graph::Tremolo,
+        fx::DELAY | fx::FILTER_DELAY => Graph::Echoes,
+        fx::REVERB | fx::HALL => Graph::Tail,
+        sat_modules::EUCLID => Graph::Dial,
+        sat_modules::PIANO_ROLL
+        | sat_modules::TURING
+        | sat_modules::chords::CHORD_BUILDER
+        | sat_modules::notefx::ARP => Graph::Notes,
+        _ => return None,
+    })
+}
+
+/// The parameters a card shows, in order: the generators keep the rest for
+/// their editors.
+fn shown(kind: &str) -> Vec<&'static str> {
     match kind {
-        ins::ADSR => Some(Graph::Adsr),
-        ins::FILTER | fx::FX_FILTER => Some(Graph::Filter),
-        fx::EQ => Some(Graph::Eq),
-        fx::COMP => Some(Graph::Comp),
-        _ => None,
+        sat_modules::EUCLID => vec!["steps", "hits", "rot", "acc", "note"],
+        sat_modules::TURING => vec!["change", "steps", "low", "range", "dens", "gate"],
+        sat_modules::chords::CHORD_BUILDER => vec!["voicing", "rhythm", "strum", "octave", "gate", "vel"],
+        SCALE | GROOVE => Vec::new(),
+        _ => sat_modules::params_of(kind).iter().map(|s| s.key).collect(),
     }
 }
 
-/// Toggles, then dropdowns, then the display, then knobs (rows of up to
-/// four, evened out).
-fn rows(kind: &str) -> Vec<Row> {
-    let specs = sat_modules::params_of(kind);
-    let mut out = Vec::new();
-    let mut drops = Vec::new();
-    let mut knobs = Vec::new();
-    for s in specs {
+/// A kind's toggles, dropdowns (with the widths they need) and knobs.
+struct Parts {
+    segs: Vec<(&'static str, Glyphs, f64)>,
+    drops: Vec<(&'static str, f64)>,
+    knobs: Vec<&'static str>,
+}
+
+fn parts(kind: &str) -> Parts {
+    let mut out = Parts { segs: Vec::new(), drops: Vec::new(), knobs: Vec::new() };
+    let longest = |names: &[&str]| names.iter().map(|n| n.chars().count()).max().unwrap_or(0) as f64;
+    for key in shown(kind) {
+        let Some(s) = sat_modules::spec(kind, key) else { continue };
         match s.unit {
             Unit::Choice(names) if names.len() <= 4 => {
-                let glyphs = if s.key == "wave" && names.iter().all(|n| ["sine", "tri", "saw", "square"].contains(n)) {
-                    Glyphs::Wave
+                let n = names.len() as f64;
+                if s.key == "wave" && names.iter().all(|n| ["sine", "tri", "saw", "square"].contains(n)) {
+                    out.segs.push((s.key, Glyphs::Wave, 25.0 * n));
                 } else if names == ["lp", "bp", "hp"] {
-                    Glyphs::Filter
+                    out.segs.push((s.key, Glyphs::Filter, 25.0 * n));
                 } else {
-                    Glyphs::Text
-                };
-                out.push(Row::Seg(s.key, glyphs));
+                    let label = if named(s.key) { SEG_LABEL_W } else { 0.0 };
+                    out.segs.push((s.key, Glyphs::Text, label + (longest(names) * 5.8 + 10.0) * n));
+                }
             }
-            Unit::Choice(_) => drops.push(s.key),
-            _ => knobs.push(s.key),
-        }
-    }
-    for pair in drops.chunks(2) {
-        out.push(Row::Drops(pair.to_vec()));
-    }
-    if let Some(g) = graph_of(kind) {
-        out.push(Row::Graph(g));
-    }
-    if !knobs.is_empty() {
-        let rows = knobs.len().div_ceil(4);
-        let per = knobs.len().div_ceil(rows);
-        for chunk in knobs.chunks(per) {
-            out.push(Row::Knobs(chunk.to_vec()));
+            Unit::Choice(names) => out.drops.push((s.key, (longest(names) * 6.4 + 24.0).min(104.0))),
+            _ => out.knobs.push(s.key),
         }
     }
     out
 }
 
-fn row_h(r: &Row) -> f64 {
-    match r {
-        Row::Knobs(_) => KNOB_ROW_H,
-        Row::Seg(..) | Row::Drops(_) => SEG_H,
-        Row::Graph(_) => GRAPH_H + 4.0,
+impl Parts {
+    /// The width of the toggles and dropdowns left of the knobs, with the
+    /// space after them: two dropdowns stand one over the other.
+    fn left(&self) -> f64 {
+        let segs: f64 = self.segs.iter().map(|s| s.2 + 8.0).sum();
+        let drops: f64 = self.drops.chunks(2).map(|c| c.iter().map(|d| d.1).fold(0.0, f64::max) + 8.0).sum();
+        segs + drops
     }
+
+    /// The width of the toggles and dropdowns in a row of their own.
+    fn flat(&self) -> f64 {
+        let w: f64 = self.segs.iter().map(|s| s.2 + 8.0).chain(self.drops.iter().map(|d| d.1 + 8.0)).sum();
+        (w - 8.0).max(0.0)
+    }
+
+    /// Do the toggles get a row to themselves? (Beside many knobs they
+    /// would make the card too wide.)
+    fn split(&self) -> bool {
+        self.left() > 0.0 && self.left() + self.knobs.len() as f64 * CELL > 300.0
+    }
+
+    /// Knobs in a row, and rows of them.
+    fn rows(&self, graph: bool) -> (usize, usize) {
+        let n = self.knobs.len();
+        let rows = if graph || n <= 5 { 1 } else { n.div_ceil(5).max(2) };
+        (n.div_ceil(rows).max(1), rows)
+    }
+}
+
+/// Toggles and dropdowns from `x0`, in the middle of a knob row at `y`.
+fn left_controls(out: &mut Vec<Control>, parts: &Parts, x0: f64, y: f64, h: f64) {
+    // two dropdowns stand over each other when there is the height
+    let pile = if h > 2.0 * SEG_H { 2 } else { 1 };
+    let mut x = x0;
+    let mid = y + (h - SEG_H) / 2.0;
+    for (key, g, w) in &parts.segs {
+        out.push(Control { ctl: Ctl::Seg(*g), key, rect: Rect::new(x, mid, x + w, mid + SEG_H) });
+        x += w + 8.0;
+    }
+    for pair in parts.drops.chunks(pile) {
+        let w = pair.iter().map(|d| d.1).fold(0.0, f64::max);
+        for (i, (key, _)) in pair.iter().enumerate() {
+            let at = if pair.len() == 1 { mid } else { y + (h - 2.0 * SEG_H - 4.0) / 2.0 + (SEG_H + 4.0) * i as f64 };
+            out.push(Control { ctl: Ctl::Drop, key, rect: Rect::new(x, at, x + w, at + SEG_H) });
+        }
+        x += w + 8.0;
+    }
+}
+
+/// Knobs spread between `x0` and `x1`, or against `x1` when something
+/// stands left of them.
+fn knob_row(out: &mut Vec<Control>, keys: &[&'static str], x0: f64, x1: f64, y: f64, right: bool) {
+    let n = keys.len().max(1) as f64;
+    let w = if right { CELL } else { ((x1 - x0) / n).min(CELL_MAX) };
+    let left = if right { x1 - w * n } else { (x0 + x1 - w * n) / 2.0 };
+    for (i, key) in keys.iter().enumerate() {
+        let r = Rect::new(left + w * i as f64, y, left + w * (i + 1) as f64, y + KNOB_ROW_H);
+        out.push(Control { ctl: Ctl::Knob, key, rect: r });
+    }
+}
+
+/// A sound's face: the wave on the left under its name, eight knobs right.
+fn sound_face(kind: &str, x0: f64, x1: f64, y: f64) -> Vec<Control> {
+    let c = |ctl, key, rect| Control { ctl, key, rect };
+    let mid = x0 + SOUND_W;
+    let mut out = Vec::new();
+    let parts = parts(kind);
+    if kind == sat_modules::instrument::WAVETABLE {
+        out.push(c(Ctl::Drop, "table", Rect::new(x0, y, x0 + 84.0, y + SEG_H)));
+        out.push(c(Ctl::Load, "", Rect::new(x0 + 88.0, y, mid, y + SEG_H)));
+        out.push(c(Ctl::Graph(Graph::Table), "", Rect::new(x0, y + SEG_H + 4.0, mid, y + FULL)));
+    } else {
+        out.push(c(Ctl::Load, "", Rect::new(x0, y, mid, y + SEG_H)));
+        out.push(c(Ctl::Graph(Graph::Sound), "", Rect::new(x0, y + SEG_H + 4.0, mid, y + FULL - SEG_H - 4.0)));
+        out.push(c(Ctl::Seg(Glyphs::Text), "mode", Rect::new(x0, y + FULL - SEG_H, mid, y + FULL)));
+    }
+    let (first, step) = (y + 6.0, FULL - KNOB_ROW_H - 10.0);
+    for (i, row) in parts.knobs.chunks(4).enumerate() {
+        knob_row(&mut out, row, mid + 8.0, x1, first + step * i as f64, false);
+    }
+    out
+}
+
+/// Width of a sound's wave.
+const SOUND_W: f64 = 208.0;
+
+/// A euclid's face: its rings, then the notes they play over the knobs of
+/// the first ring.
+fn euclid_face(x0: f64, x1: f64, y: f64) -> Vec<Control> {
+    let g = |g, r| Control { ctl: Ctl::Graph(g), key: "", rect: r };
+    let mid = x0 + FULL + GAP;
+    let top = FULL - KNOB_ROW_H - GAP;
+    let mut out =
+        vec![g(Graph::Dial, Rect::new(x0, y, x0 + FULL, y + FULL)), g(Graph::Notes, Rect::new(mid, y, x1, y + top))];
+    knob_row(&mut out, &shown(sat_modules::EUCLID), mid, x1, y + top + GAP, false);
+    out
+}
+
+/// An lfo's face, one row high: its wave over the toggles, then its knobs.
+fn lfo_face(x0: f64, x1: f64, y: f64) -> Vec<Control> {
+    let w = 100.0;
+    let mut out = vec![
+        Control { ctl: Ctl::Graph(Graph::Lfo), key: "", rect: Rect::new(x0, y, x0 + w, y + 33.0) },
+        Control {
+            ctl: Ctl::Seg(Glyphs::Wave),
+            key: "wave",
+            rect: Rect::new(x0, y + KNOB_ROW_H - SEG_H, x0 + w, y + KNOB_ROW_H),
+        },
+    ];
+    knob_row(&mut out, &["rate", "depth"], x0 + w + 8.0, x1, y, false);
+    out
 }
 
 /// A groove's preset dropdown (it sets every value, so it is no parameter).
@@ -231,13 +410,23 @@ fn groove_face(x0: f64, x1: f64, y: f64) -> Vec<Control> {
     out
 }
 
-/// The width of a module's card, for a face that wants its own.
-pub fn width(kind: &str) -> Option<f64> {
+/// The width of a module's face.
+pub fn width(kind: &str) -> f64 {
+    use sat_modules::instrument as ins;
     match kind {
-        SCALE => Some(200.0),
-        GROOVE => Some(368.0),
-        _ => None,
+        SCALE => return 184.0,
+        GROOVE => return 352.0,
+        ins::WAVETABLE | ins::SAMPLER => return SOUND_W + 8.0 + CELL * 4.0,
+        ins::LFO => return 108.0 + CELL * 2.0,
+        sat_modules::EUCLID => return FULL + GAP + CELL * 5.0,
+        sat_modules::PIANO_ROLL => return 232.0,
+        _ => {}
     }
+    let p = parts(kind);
+    let graph = graph_of(kind).is_some();
+    let knobs = p.rows(graph).0 as f64 * if p.knobs.is_empty() { 0.0 } else { CELL };
+    let w = if p.split() || p.knobs.is_empty() { p.flat().max(knobs) } else { p.left() + knobs };
+    w.max(if graph { 208.0 } else { 64.0 })
 }
 
 /// The height of a module's face.
@@ -245,58 +434,64 @@ pub fn height(kind: &str) -> f64 {
     match kind {
         SCALE => return KEYS_H + 66.0,
         GROOVE => return STEPS_H + KNOB_ROW_H + 8.0,
+        sat_modules::instrument::LFO => return KNOB_ROW_H + 6.0,
         _ => {}
     }
-    rows(kind).iter().map(row_h).sum::<f64>() + 4.0
+    if graph_of(kind).is_some() {
+        return FULL + 4.0;
+    }
+    let p = parts(kind);
+    let rows = if p.knobs.is_empty() { 0 } else { p.rows(false).1 };
+    let split = if p.split() || rows == 0 { SEG_H + GAP } else { 0.0 };
+    rows as f64 * KNOB_ROW_H + split + 6.0
 }
 
 /// Lays a module's face out between `x0` and `x1`, from `y`.
-pub fn layout(kind: &str, x0: f64, x1: f64, mut y: f64) -> Vec<Control> {
+pub fn layout(kind: &str, x0: f64, x1: f64, y: f64) -> Vec<Control> {
+    use sat_modules::instrument as ins;
+    let y = y + 4.0;
     match kind {
-        SCALE => return scale_face(x0, x1, y + 2.0),
-        GROOVE => return groove_face(x0, x1, y + 2.0),
+        SCALE => return scale_face(x0, x1, y),
+        GROOVE => return groove_face(x0, x1, y),
+        ins::WAVETABLE | ins::SAMPLER => return sound_face(kind, x0, x1, y),
+        ins::LFO => return lfo_face(x0, x1, y),
+        sat_modules::EUCLID => return euclid_face(x0, x1, y),
         _ => {}
     }
     let mut out = Vec::new();
-    y += 2.0;
-    for row in rows(kind) {
-        let h = row_h(&row);
-        match &row {
-            Row::Knobs(keys) => {
-                // a row of fewer knobs keeps a four-knob row's spacing, centred
-                let w = ((x1 - x0) / keys.len().max(3) as f64).min(52.0);
-                let left = (x0 + x1) / 2.0 - w * keys.len() as f64 / 2.0;
-                for (i, k) in keys.iter().enumerate() {
-                    let r = Rect::new(left + w * i as f64, y, left + w * (i + 1) as f64, y + h);
-                    out.push(Control { ctl: Ctl::Knob, key: k, rect: r });
-                }
-            }
-            Row::Seg(k, g) => {
-                out.push(Control { ctl: Ctl::Seg(*g), key: k, rect: Rect::new(x0, y + 2.0, x1, y + h - 3.0) });
-            }
-            Row::Drops(keys) => {
-                let w = (x1 - x0 + 4.0) / keys.len() as f64;
-                for (i, k) in keys.iter().enumerate() {
-                    let a = x0 + w * i as f64;
-                    out.push(Control { ctl: Ctl::Drop, key: k, rect: Rect::new(a, y + 2.0, a + w - 4.0, y + h - 3.0) });
-                }
-            }
-            Row::Graph(g) => {
-                out.push(Control { ctl: Ctl::Graph(*g), key: "", rect: Rect::new(x0, y + 2.0, x1, y + h - 2.0) });
-            }
-        }
-        y += h;
+    let parts = parts(kind);
+    let graph = graph_of(kind);
+    let (per, rows) = parts.rows(graph.is_some());
+    let bare = parts.knobs.is_empty() && parts.left() == 0.0;
+    // toggles on a row of their own stand over the knobs
+    let own_row = parts.split() || parts.knobs.is_empty() && parts.left() > 0.0;
+    let mut at = y;
+    if let Some(g) = graph {
+        let under = if bare { 0.0 } else { KNOB_ROW_H + GAP + if own_row { SEG_H + GAP } else { 0.0 } };
+        out.push(Control { ctl: Ctl::Graph(g), key: "", rect: Rect::new(x0, y, x1, y + FULL - under) });
+        at += FULL - under + GAP;
+    }
+    if own_row {
+        left_controls(&mut out, &parts, x0, at, SEG_H);
+        at += SEG_H + GAP;
+    } else {
+        left_controls(&mut out, &parts, x0, at, KNOB_ROW_H * rows as f64);
+    }
+    let beside = !own_row && parts.left() > 0.0;
+    let kx = if beside { x0 + parts.left() } else { x0 };
+    for (i, row) in parts.knobs.chunks(per).enumerate() {
+        knob_row(&mut out, row, kx, x1, at + KNOB_ROW_H * i as f64, beside);
     }
     out
 }
 
 /// A parameter's value (macros applied).
-fn value(doc: &Document, m: &Module, key: &str) -> f32 {
+pub(crate) fn value(doc: &Document, m: &Module, key: &str) -> f32 {
     let def = sat_modules::spec(&m.kind, key).map_or(0.0, |s| s.default);
     sat_modules::macros::value(doc, m.id, key).unwrap_or(def)
 }
 
-fn pos(doc: &Document, m: &Module, key: &str) -> f64 {
+pub(crate) fn pos(doc: &Document, m: &Module, key: &str) -> f64 {
     sat_modules::spec(&m.kind, key).map_or(0.0, |s| s.pos(value(doc, m, key))) as f64
 }
 
@@ -340,7 +535,11 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, controls:
             Ctl::Knob => draw_knob(p, th, cx, m, c),
             Ctl::Seg(g) => draw_seg(p, th, cx.doc, m, c, g),
             Ctl::Drop => draw_drop(p, th, cx.doc, m, c),
-            Ctl::Graph(g) => draw_graph(p, th, cx, m, c, g),
+            Ctl::Graph(Graph::Keys) => draw_keys(p, th, cx.doc, m, c.rect),
+            Ctl::Graph(Graph::Steps) => draw_steps(p, th, cx.doc, m, c.rect),
+            // the patch draws these: they show a clip, or a sound
+            Ctl::Graph(Graph::Notes | Graph::Dial | Graph::Sound | Graph::Table) | Ctl::Load => {}
+            Ctl::Graph(g) => crate::display::draw(p, th, cx, m, c.rect, g),
         }
     }
 }
@@ -355,7 +554,7 @@ fn draw_knob(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, k: &Cont
     let hot = cx.view.knob.is_some_and(|(mm, kk)| mm == m.id && kk == k.key);
     // label over the knob
     let label = TextStyle::mono(9.0, if hot { c.text_strong } else { c.text_secondary });
-    let name = if spec.label.len() > 6 { spec.label.replace(' ', "") } else { spec.label.to_string() };
+    let name = if spec.label.len() > 8 { spec.label.replace(' ', "") } else { spec.label.to_string() };
     p.text(ctr.x, k.rect.y0 + 6.0, &name, &label, Align::Center);
     // body, track, then the value arc (from the middle for centred values)
     p.circle(ctr, KNOB_R - 3.5, th.grey(0x20));
@@ -416,7 +615,13 @@ fn draw_knob(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, k: &Cont
 /// and no ".0" once it runs long ("-4.0 db" is "-4db").
 fn compact(s: &str) -> String {
     let t = s.replace(' ', "");
-    if t.chars().count() > 5 && t.contains(".0") && !t.contains(".0k") { t.replacen(".0", "", 1) } else { t }
+    if t.chars().count() <= 5 {
+        t
+    } else if let Some(k) = t.strip_suffix("0k") {
+        format!("{k}k")
+    } else {
+        t.replacen(".0", "", 1)
+    }
 }
 
 fn choices(m: &Module, key: &str) -> &'static [&'static str] {
@@ -450,21 +655,21 @@ fn draw_seg(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, s: &Con
     {
         p.text(s.rect.x0 + 2.0, t.center().y, spec.label, &TextStyle::mono(9.5, c.text_secondary), Align::Left);
     }
-    p.rrect(t, 4.0, c.bg_field);
+    p.rect(t, c.bg_field);
     let w = t.width() / n as f64;
     for (i, name) in names.iter().enumerate() {
         let r = Rect::new(t.x0 + w * i as f64, t.y0, t.x0 + w * (i + 1) as f64, t.y1);
         let on = i == sel;
         if on {
-            p.rrect(r.inset(-1.5), 3.0, c.bg_control);
+            p.rect(r, c.bg_control);
         }
         let col = if on { c.text_max } else { c.text_secondary };
         match g {
             Glyphs::Text | Glyphs::Words => {
                 p.text(r.center().x, r.center().y, name, &TextStyle::mono(9.5, col), Align::Center);
             }
-            Glyphs::Wave => wave_glyph(p, r.inset(-6.0), name, col),
-            Glyphs::Filter => filter_glyph(p, r.inset(-6.0), i, col),
+            Glyphs::Wave => wave_glyph(p, r.inset((-1.0, -6.0)), name, col),
+            Glyphs::Filter => filter_glyph(p, r.inset((-3.0, -6.0)), i, col),
         }
     }
 }
@@ -505,7 +710,7 @@ fn filter_glyph(p: &mut Painter<'_>, r: Rect, mode: usize, col: Rgba) {
         .map(|i| {
             let t = i as f64 / 24.0;
             let f = 10f64.powf(-1.2 + 2.4 * t);
-            let db = response(mode, f, 0.35);
+            let db = crate::display::response(mode, f, 0.35);
             Point::new(
                 r.x0 + 3.0 + (r.width() - 6.0) * t,
                 r.y0 + 2.0 + (-db / 30.0).clamp(0.0, 1.0) * (r.height() - 3.0),
@@ -515,75 +720,33 @@ fn filter_glyph(p: &mut Painter<'_>, r: Rect, mode: usize, col: Rgba) {
     p.polyline(&pts, 1.5, col);
 }
 
-/// A state variable filter's gain in dB at `f` times its cutoff.
-fn response(mode: usize, f: f64, res: f64) -> f64 {
-    let q = 0.6 + res * 6.0;
-    let den = ((1.0 - f * f).powi(2) + (f / q).powi(2)).sqrt();
-    let g = match mode {
-        0 => 1.0 / den,
-        1 => (f / q) / den,
-        _ => f * f / den,
-    };
-    20.0 * g.max(1e-6).log10()
-}
-
 fn draw_drop(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, d: &Control) {
-    let c = &th.c;
     let name = (d.key == PRESET).then(|| sat_modules::groove::of(doc, m).name);
     let spec = sat_modules::spec(&m.kind, d.key);
     if name.is_none() && spec.is_none() {
         return;
     }
-    p.rrect(d.rect, 4.0, c.bg_field);
-    let cy = d.rect.center().y;
     let v = name.unwrap_or_else(|| spec.map_or(String::new(), |s| s.show(value(doc, m, d.key))));
-    let label = spec.map_or("", |s| s.label);
-    // the label when there is room, else just the choice
-    if d.rect.width() > 110.0 {
-        p.text(d.rect.x0 + 7.0, cy, label, &TextStyle::mono(9.5, c.text_secondary), Align::Left);
-        p.text(d.rect.x1 - 16.0, cy, &v, &TextStyle::mono(10.5, c.text_max), Align::Right);
+    drop_box(p, th, d.rect, spec.map_or("", |s| s.label), &v);
+}
+
+/// A dropdown: what is chosen, with its name before it when there is room.
+pub(crate) fn drop_box(p: &mut Painter<'_>, th: &Theme, r: Rect, label: &str, v: &str) {
+    let c = &th.c;
+    p.rect(r, c.bg_field);
+    let cy = r.center().y;
+    if r.width() > 110.0 && !label.is_empty() {
+        p.text(r.x0 + 7.0, cy, label, &TextStyle::mono(9.5, c.text_secondary), Align::Left);
+        p.text(r.x1 - 16.0, cy, v, &TextStyle::mono(10.5, c.text_max), Align::Right);
     } else {
-        p.text_fit(d.rect.x0 + 7.0, cy, &v, &TextStyle::mono(10.5, c.text_max), d.rect.width() - 22.0);
+        p.text_fit(r.x0 + 7.0, cy, v, &TextStyle::mono(10.5, c.text_max), r.width() - 22.0);
     }
-    let (x, y) = (d.rect.x1 - 9.0, cy);
+    let (x, y) = (r.x1 - 9.0, cy);
     p.polyline(
         &[Point::new(x - 3.0, y - 1.5), Point::new(x, y + 1.5), Point::new(x + 3.0, y - 1.5)],
         1.2,
         c.text_secondary,
     );
-}
-
-/// A display's draggable handles: the parameter and whether it drags up and
-/// down (else sideways), and where the handle is.
-pub fn handles(doc: &Document, m: &Module, g: &Control) -> Vec<(&'static str, bool, Point)> {
-    let r = g.rect.inset(-6.0);
-    match g.ctl {
-        Ctl::Graph(Graph::Adsr) => {
-            let pts = adsr_points(doc, m, r);
-            vec![("a", false, pts[1]), ("d", false, pts[2]), ("s", true, pts[3]), ("r", false, pts[4])]
-        }
-        Ctl::Graph(Graph::Filter) => {
-            let x = r.x0 + r.width() * pos(doc, m, "cutoff");
-            vec![("cutoff", false, Point::new(x, r.y0 + r.height() * 0.4))]
-        }
-        Ctl::Graph(Graph::Comp) => {
-            let t = (value(doc, m, "thresh") as f64 + 60.0) / 60.0;
-            vec![("thresh", false, Point::new(r.x0 + r.width() * t, r.y1 - r.height() * t))]
-        }
-        _ => Vec::new(),
-    }
-}
-
-/// The envelope's corners: start, attack peak, decay end, sustain end, release end.
-fn adsr_points(doc: &Document, m: &Module, r: Rect) -> [Point; 5] {
-    let q = r.width() / 4.0;
-    let (a, d, s, rel) = (pos(doc, m, "a"), pos(doc, m, "d"), pos(doc, m, "s"), pos(doc, m, "r"));
-    let sy = r.y1 - r.height() * s;
-    let x1 = r.x0 + q * a.max(0.02);
-    let x2 = x1 + q * d.max(0.02);
-    let x3 = x2 + q * 0.8;
-    let x4 = x3 + q * rel.max(0.02);
-    [Point::new(r.x0, r.y1), Point::new(x1, r.y0), Point::new(x2, sy), Point::new(x3, sy), Point::new(x4, r.y1)]
 }
 
 /// The keys of an octave in `r`: each pitch class and its key, the white
@@ -682,126 +845,9 @@ fn draw_steps(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, r: Re
     }
 }
 
-fn draw_graph(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, gc: &Control, g: Graph) {
-    let c = &th.c;
-    let doc = cx.doc;
-    match g {
-        Graph::Keys => return draw_keys(p, th, doc, m, gc.rect),
-        Graph::Steps => return draw_steps(p, th, doc, m, gc.rect),
-        _ => {}
-    }
-    p.rrect(gc.rect, 4.0, th.c.bg_well);
-    let r = gc.rect.inset(-6.0);
-    // a faint grid
-    for i in 1..4 {
-        let x = r.x0 + r.width() * i as f64 / 4.0;
-        p.vline(x, gc.rect.y0 + 2.0, gc.rect.y1 - 2.0, th.tint(10));
-    }
-    let accent = c.accent_primary;
-    let curve = |p: &mut Painter<'_>, pts: &[Point], col: Rgba| {
-        // filled under, then the line
-        if let (Some(f), Some(l)) = (pts.first(), pts.last()) {
-            let mut path = BezPath::new();
-            path.move_to(Point::new(f.x, r.y1));
-            for q in pts {
-                path.line_to(*q);
-            }
-            path.line_to(Point::new(l.x, r.y1));
-            path.close_path();
-            p.path(&path, col.alpha(0.12));
-        }
-        p.polyline(pts, 1.5, col);
-    };
-    match g {
-        Graph::Adsr => {
-            let pts = adsr_points(doc, m, r);
-            curve(p, &pts, accent);
-        }
-        Graph::Filter => {
-            let mode = value(doc, m, "mode").round() as usize;
-            let res = value(doc, m, "res") as f64;
-            let draw_at = |p: &mut Painter<'_>, cut: f64, col: Rgba, fill: bool| {
-                let pts: Vec<Point> = (0..=48)
-                    .map(|i| {
-                        let t = i as f64 / 48.0;
-                        let db = response(mode, 10f64.powf(3.0 * (t - cut)), res);
-                        Point::new(r.x0 + r.width() * t, r.y0 + r.height() * (0.4 - db / 60.0).clamp(0.0, 1.0))
-                    })
-                    .collect();
-                if fill {
-                    curve(p, &pts, col);
-                } else {
-                    p.polyline(&pts, 1.0, col);
-                }
-            };
-            // where modulation has the cutoff now, faintly, then the knob's own
-            let live = cx.live.get(&(m.id, "cutoff".to_string()));
-            if let Some(v) = live.and_then(|v| v.first())
-                && let Some(rt) = doc.routes_to(m.id, "cutoff").next()
-            {
-                draw_at(p, *v as f64, owner_color(th, rt.from.module).alpha(0.8), false);
-            }
-            draw_at(p, pos(doc, m, "cutoff"), accent, true);
-        }
-        Graph::Eq => {
-            let (lo, mid, hi) =
-                (value(doc, m, "low") as f64, value(doc, m, "mid") as f64, value(doc, m, "high") as f64);
-            let fc = value(doc, m, "freq").max(1.0) as f64;
-            let pts: Vec<Point> = (0..=48)
-                .map(|i| {
-                    let t = i as f64 / 48.0;
-                    let f = 20.0 * 1000f64.powf(t);
-                    let db = lo / (1.0 + (f / 200.0).powi(2))
-                        + mid * (-(f / fc).log2().powi(2) * 0.8).exp()
-                        + hi * (f / 5000.0).powi(2) / (1.0 + (f / 5000.0).powi(2));
-                    Point::new(r.x0 + r.width() * t, r.center().y - db / 15.0 * r.height() / 2.0)
-                })
-                .collect();
-            p.hline(r.x0, r.x1, r.center().y, th.tint(24));
-            p.polyline(&pts, 1.5, accent);
-        }
-        Graph::Comp => {
-            let th_db = value(doc, m, "thresh") as f64;
-            let ratio = value(doc, m, "ratio").max(1.0) as f64;
-            let makeup = value(doc, m, "makeup") as f64;
-            let pt = |x_db: f64, y_db: f64| {
-                Point::new(
-                    r.x0 + r.width() * (x_db + 60.0) / 60.0,
-                    r.y1 - r.height() * ((y_db + 60.0) / 60.0).clamp(0.0, 1.0),
-                )
-            };
-            p.line(pt(-60.0, -60.0), pt(0.0, 0.0), 1.0, th.tint(24));
-            let pts = vec![
-                pt(-60.0, -60.0 + makeup),
-                pt(th_db, th_db + makeup),
-                pt(0.0, th_db + (0.0 - th_db) / ratio + makeup),
-            ];
-            p.polyline(&pts, 1.5, accent);
-        }
-        Graph::Keys | Graph::Steps => {}
-    }
-    for (_, _, at) in handles(doc, m, gc) {
-        p.circle(at, 3.5, c.text_max);
-        p.circle_stroke(at, 3.5, 1.0, th.c.bg_well);
-    }
-}
-
 /// Whether module `module`'s face has a control for `key` that is a knob.
 pub fn is_knob(controls: &[Control], key: &str) -> bool {
     controls.iter().any(|c| c.ctl == Ctl::Knob && c.key == key)
-}
-
-/// For tests and screenshots: which kinds get which rows (as words).
-pub fn describe(kind: &str) -> Vec<String> {
-    rows(kind)
-        .iter()
-        .map(|r| match r {
-            Row::Knobs(k) => format!("knobs {}", k.join(" ")),
-            Row::Seg(k, g) => format!("toggle {k} {g:?}"),
-            Row::Drops(k) => format!("dropdowns {}", k.join(" ")),
-            Row::Graph(g) => format!("display {g:?}"),
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -834,26 +880,35 @@ mod tests {
     }
 
     #[test]
-    fn every_patch_fx_and_note_module_gets_a_face() {
-        use sat_modules::{fx, instrument, notefx};
-        let kinds = instrument::MODULES.iter().chain(fx::MODULES.iter()).chain(notefx::MODULES.iter());
-        for (k, _) in kinds.filter(|(k, _)| *k != fx::PLUGIN) {
-            if sat_modules::params_of(k).is_empty() {
+    fn every_module_gets_a_face_that_fits() {
+        use sat_modules::{SOURCES, fx, instrument};
+        for (k, _) in instrument::MODULES.iter().chain(fx::MODULES.iter()).chain(SOURCES.iter()) {
+            if !has_face(k) {
                 continue;
             }
-            assert!(has_face(k), "{k}");
-            // every parameter has a control
-            let c = layout(k, 0.0, 156.0, 0.0);
-            for s in sat_modules::params_of(k) {
+            let w = width(k);
+            let c = layout(k, 0.0, w, 0.0);
+            // every parameter has a control, but for the generators', whose
+            // editors have the rest
+            let whole = ![sat_modules::EUCLID, sat_modules::TURING, sat_modules::chords::CHORD_BUILDER].contains(k);
+            for s in sat_modules::params_of(k).iter().filter(|_| whole) {
                 let shared =
                     s.key == sat_modules::shared::SHARE && share(k, Rect::new(0.0, 0.0, 156.0, 24.0)).is_some();
                 assert!(shared || c.iter().any(|c| c.key == s.key), "{k}.{}", s.key);
             }
-            assert!(c.iter().all(|c| c.rect.y1 <= height(k) + 0.5), "{k} fits its height");
+            for (i, a) in c.iter().enumerate() {
+                assert!(a.rect.y1 <= height(k) + 0.5 && a.rect.x0 >= -0.5 && a.rect.x1 <= w + 0.5, "{k} {a:?}");
+                for b in &c[i + 1..] {
+                    let o = a.rect.intersect(b.rect);
+                    assert!(o.width() <= 0.5 || o.height() <= 0.5, "{k}: {a:?} {b:?}");
+                }
+            }
+            assert!(w <= 420.0, "{k} is {w} wide");
         }
-        assert_eq!(describe("adsr"), ["display Adsr", "knobs a d s r"]);
-        assert_eq!(describe("filter")[..2], ["toggle mode Filter".to_string(), "display Filter".to_string()]);
-        assert!(describe("vco")[0].contains("Wave"));
-        assert!(!has_face(sat_modules::EUCLID));
+        let has = |k: &str, ctl| layout(k, 0.0, width(k), 0.0).iter().any(|c| c.ctl == ctl);
+        assert!(has("adsr", Ctl::Graph(Graph::Adsr)));
+        assert!(has("filter", Ctl::Seg(Glyphs::Filter)));
+        assert!(has("vco", Ctl::Seg(Glyphs::Wave)));
+        assert!(has(sat_modules::EUCLID, Ctl::Graph(Graph::Dial)));
     }
 }

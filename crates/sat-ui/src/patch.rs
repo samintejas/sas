@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 
 use sat_doc::*;
-use sat_modules::euclid::Params;
 use sat_modules::{PortKind, PortSpec};
 use sat_theme::{Rgba, Theme};
 use vello::kurbo::{Point, Rect, Vec2};
@@ -26,21 +25,12 @@ pub const PAD_ROW_H: f64 = 22.0;
 pub const HEADER_H: f64 = 26.0;
 /// Height of a port row.
 pub const PORT_H: f64 = 22.0;
-/// Height of a card's pattern preview.
-pub const PREVIEW_H: f64 = 34.0;
 /// Height of a parameter row.
 pub const PARAM_H: f64 = 20.0;
 /// How close (px) a click must be to a port.
 pub const PORT_GRAB: f64 = 9.0;
 /// Canvas margin before module position (0, 0).
 pub const MARGIN: f64 = 24.0;
-/// Parameters shown on a euclid card.
-pub const EUCLID_ROWS: [&str; 5] = ["steps", "hits", "rot", "acc", "note"];
-/// Parameters shown on a turing card.
-pub const TURING_ROWS: [&str; 5] = ["steps", "change", "low", "range", "scale"];
-/// Parameters shown on a chord builder card.
-pub const CHORD_ROWS: [&str; 5] = ["key", "octave", "voicing", "rhythm", "strum"];
-
 /// What the grid view shows besides the document.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PatchView {
@@ -156,6 +146,102 @@ pub fn tidy(doc: &Document, track: TrackId) -> Vec<Op> {
         }
     }
     ops
+}
+
+/// Moves that part `track`'s cards where they lie on each other, as they
+/// were placed for another size: what is right of one moves further right,
+/// what is under it further down. None when nothing overlaps.
+pub fn part(doc: &Document, track: TrackId) -> Vec<Op> {
+    const GAP: f64 = 24.0;
+    // cards this close side by side stand in one column
+    const COLUMN: f32 = 60.0;
+    let mut ops = Vec::new();
+    for (_, zone) in grid_kinds(doc, track) {
+        let mut mods: Vec<&Module> = doc.modules_on(zone).collect();
+        let rect = |m: &Module, pos: (f32, f32)| {
+            Rect::from_origin_size((pos.0 as f64, pos.1 as f64), (card_w(m), card_h(doc, m)))
+        };
+        let over = |a: Rect, b: Rect| {
+            let o = a.intersect(b);
+            o.width() > 0.0 && o.height() > 0.0
+        };
+        let clash =
+            mods.iter().enumerate().any(|(i, a)| mods[i + 1..].iter().any(|b| over(rect(a, a.pos), rect(b, b.pos))));
+        if !clash {
+            continue;
+        }
+        mods.sort_by(|a, b| a.pos.0.total_cmp(&b.pos.0).then(a.pos.1.total_cmp(&b.pos.1)));
+        let mut columns: Vec<Vec<&Module>> = Vec::new();
+        for m in mods {
+            match columns.last_mut().filter(|c| m.pos.0 - c[0].pos.0 < COLUMN) {
+                Some(c) => c.push(m),
+                None => columns.push(vec![m]),
+            }
+        }
+        let mut placed: Vec<Rect> = Vec::new();
+        let mut shift = 0.0f64;
+        for mut column in columns {
+            column.sort_by(|a, b| a.pos.1.total_cmp(&b.pos.1));
+            // down until each is clear of the one over it
+            let mut at: Vec<(&Module, Rect)> = Vec::new();
+            for m in column {
+                let mut r = rect(m, m.pos);
+                if let Some((_, up)) = at.last().filter(|(_, up)| r.y0 < up.y1) {
+                    r = r + Vec2::new(0.0, up.y1 + GAP - r.y0);
+                }
+                at.push((m, r));
+            }
+            // and the column right until all of it is clear of the others
+            loop {
+                let hits = at.iter().flat_map(|(_, r)| {
+                    let r = *r + Vec2::new(shift, 0.0);
+                    placed.iter().filter(move |q| over(r, **q)).map(move |q| q.x1 + GAP - r.x0)
+                });
+                match hits.fold(0.0, f64::max) {
+                    more if more > 0.0 => shift += more,
+                    _ => break,
+                }
+            }
+            for (m, r) in at {
+                let r = r + Vec2::new(shift, 0.0);
+                placed.push(r);
+                let pos = (r.x0 as f32, r.y0 as f32);
+                if pos != m.pos {
+                    ops.push(Op::MoveModule { id: m.id, pos });
+                }
+            }
+        }
+    }
+    ops
+}
+
+/// Room for the modules `ops` add (see [`part`]).
+pub fn part_new(doc: &Document, ops: &[Op]) -> Vec<Op> {
+    let mut tracks: Vec<TrackId> = Vec::new();
+    for op in ops {
+        if let Op::AddModule { grid, .. } = op
+            && let Some(t) = doc.zones.get(grid).map(|z| z.track)
+            && !tracks.contains(&t)
+        {
+            tracks.push(t);
+        }
+    }
+    if tracks.is_empty() {
+        return Vec::new();
+    }
+    let mut next = doc.clone();
+    if ops.iter().any(|op| sat_doc::apply(&mut next, op.clone()).is_err()) {
+        return Vec::new();
+    }
+    tracks.into_iter().flat_map(|t| part(&next, t)).collect()
+}
+
+/// Parts the cards of every track (see [`part`]).
+pub fn part_all(doc: &mut Document) {
+    let ops: Vec<Op> = doc.tracks.keys().flat_map(|t| part(doc, *t)).collect();
+    for op in ops {
+        let _ = sat_doc::apply(doc, op);
+    }
 }
 
 /// Height the controls in the canvas's bottom corners take.
@@ -307,8 +393,8 @@ pub struct Card {
     pub ins: Vec<(&'static str, Point)>,
     /// The pattern preview (source modules), or a sampler's waveform.
     pub preview: Option<Rect>,
-    /// Parameter rows: key (if draggable) and rect.
-    pub params: Vec<(Option<&'static str>, Rect)>,
+    /// Parameter rows: key and rect.
+    pub params: Vec<(&'static str, Rect)>,
     /// A drum rack's pad rows.
     pub pads: Vec<PadRow>,
     /// A drum rack's add-pad button.
@@ -522,17 +608,6 @@ pub struct PatchLayout {
     pub frames: Vec<GroupFrame>,
 }
 
-/// Does a card show the notes it plays? (A scale and a groove show what they
-/// do to them.)
-fn shows_notes(kind: &str) -> bool {
-    use sat_modules::notefx::{GROOVE, SCALE};
-    is_source(kind) && kind != SCALE && kind != GROOVE
-}
-
-fn is_source(kind: &str) -> bool {
-    sat_modules::SOURCES.iter().any(|(k, _)| *k == kind)
-}
-
 fn is_sampler(kind: &str) -> bool {
     kind == sat_modules::instrument::SAMPLER
 }
@@ -541,8 +616,9 @@ fn is_wavetable(kind: &str) -> bool {
     kind == sat_modules::instrument::WAVETABLE
 }
 
-/// Height of a scope's picture and its like, and of notes.
-pub const PICTURE_H: f64 = 96.0;
+/// Size of a scope's picture and its like, and of notes.
+pub const PICTURE_H: f64 = 152.0;
+const PICTURE_W: f64 = 236.0;
 
 fn is_plugin(kind: &str) -> bool {
     kind == sat_modules::fx::PLUGIN
@@ -580,17 +656,8 @@ pub struct PluginView {
 /// Plugin modules' plugins, by module.
 pub type PluginViews = std::collections::HashMap<ModuleId, PluginView>;
 
-/// Height of a sampler's waveform.
-pub const WAVE_H: f64 = 56.0;
-
-fn rows_of(m: &Module) -> Vec<Option<&'static str>> {
-    match m.kind.as_str() {
-        sat_modules::EUCLID => EUCLID_ROWS.iter().map(|k| Some(*k)).collect(),
-        sat_modules::TURING => TURING_ROWS.iter().map(|k| Some(*k)).collect(),
-        sat_modules::chords::CHORD_BUILDER => CHORD_ROWS.iter().map(|k| Some(*k)).collect(),
-        k if is_source(k) && sat_modules::params_of(k).is_empty() => vec![None],
-        k => sat_modules::params_of(k).iter().map(|s| Some(s.key)).collect(),
-    }
+fn rows_of(m: &Module) -> Vec<&'static str> {
+    sat_modules::params_of(&m.kind).iter().map(|s| s.key).collect()
 }
 
 /// Port rows of a card: inputs down the left, outputs down the right.
@@ -625,28 +692,76 @@ pub fn to_pos(canvas: Rect, scroll: Vec2, pt: Point) -> (f32, f32) {
 /// A card's height for module `m`.
 pub fn card_h(doc: &Document, m: &Module) -> f64 {
     let ports = port_rows(sat_modules::ports(&m.kind)) as f64;
-    let preview = if shows_notes(&m.kind) {
-        PREVIEW_H
-    } else if sat_modules::instrument::takes_sound(&m.kind) {
-        WAVE_H
-    } else if sat_modules::fx::for_panel(&m.kind) {
+    let preview = if sat_modules::fx::for_panel(&m.kind) {
         PICTURE_H
     } else if is_plugin(&m.kind) {
         PLUGIN_H
     } else {
-        4.0
+        0.0
     };
     let rows: f64 = if crate::face::has_face(&m.kind) {
         crate::face::height(&m.kind)
     } else {
-        rows_of(m).iter().map(|k| row_h(doc, m.id, *k)).sum()
+        rows_of(m).iter().map(|k| row_h(doc, m.id, k)).sum()
     };
-    HEADER_H + PORT_H * ports + preview + rows + pads_h(doc, m) + 10.0
+    let body = preview + rows + pads_h(doc, m);
+    // ports stand beside what the card shows, or over a list of rows
+    let body = if beside(m) { body.max(PORT_H * ports) } else { body + PORT_H * ports + 4.0 };
+    HEADER_H + body + 8.0
+}
+
+/// Do the ports stand left and right of what the card shows? (Over it on
+/// plugins and drum racks, which are lists.)
+fn beside(m: &Module) -> bool {
+    !is_plugin(&m.kind) && !sat_modules::rack::is_rack(m)
+}
+
+/// Is a side's only port named? (Not when its colour says it all.)
+fn named_port(key: &str) -> bool {
+    !matches!(key, "in" | "out" | "notes" | "env")
+}
+
+/// The room left and right of a card's face for its ports' names.
+fn gutters(m: &Module) -> (f64, f64) {
+    let side = |input: bool| {
+        let names: Vec<&str> = sat_modules::ports(&m.kind).iter().filter(|p| p.input == input).map(|p| p.key).collect();
+        if beside(m) && (names.len() > 1 || names.iter().any(|n| named_port(n))) {
+            names.iter().map(|n| n.chars().count()).max().unwrap_or(0) as f64 * 6.0 + 20.0
+        } else {
+            10.0
+        }
+    };
+    (side(true), side(false))
 }
 
 /// A card's width.
 pub fn card_w(m: &Module) -> f64 {
-    if sat_modules::rack::is_rack(m) { RACK_W } else { crate::face::width(&m.kind).unwrap_or(CARD_W) }
+    if sat_modules::rack::is_rack(m) {
+        return RACK_W;
+    }
+    if is_plugin(&m.kind) {
+        return CARD_W;
+    }
+    let (l, r) = gutters(m);
+    let face = if crate::face::has_face(&m.kind) {
+        crate::face::width(&m.kind)
+    } else if sat_modules::fx::for_panel(&m.kind) {
+        PICTURE_W
+    } else {
+        0.0
+    };
+    // the header's name and switches fit too
+    let kind = sat_modules::label_of(&m.kind);
+    let switches = if module_zone(&m.kind) == ZoneKind::Source { 22.0 } else { 0.0 }
+        + if sat_modules::fx::bypassable(&m.kind) { 28.0 } else { 0.0 }
+        + if maps(m) { 40.0 } else { 0.0 };
+    (l + face + r).max(36.0 + kind.chars().count() as f64 * 7.3 + switches + 8.0).round()
+}
+
+/// May the module have a map button?
+fn maps(m: &Module) -> bool {
+    let z = module_zone(&m.kind);
+    z != ZoneKind::Fx && sat_modules::ports(&m.kind).iter().any(|p| !p.input && p.kind == PortKind::Mod)
 }
 
 /// Height of a drum rack's pad rows and add button (0 for other modules).
@@ -685,8 +800,8 @@ const MAX_BANDS: usize = 3;
 /// A parameter row's height: a modulated knob keeps room under its value
 /// for a band per route (up to [`MAX_BANDS`]), so showing them never moves
 /// the card.
-fn row_h(doc: &Document, module: ModuleId, key: Option<&str>) -> f64 {
-    let n = key.map_or(0, |k| doc.routes_to(module, k).count().min(MAX_BANDS));
+fn row_h(doc: &Document, module: ModuleId, key: &str) -> f64 {
+    let n = doc.routes_to(module, key).count().min(MAX_BANDS);
     PARAM_H + if n > 0 { BAND_STEP * n as f64 + 2.0 } else { 0.0 }
 }
 
@@ -766,11 +881,11 @@ fn draw_mods(
     for (i, r) in shown {
         let b = band_rect(row, i);
         let col = owner_color(th, r.from.module);
-        p.rrect(b, 1.5, col.alpha(0.14));
+        p.rect(b, col.alpha(0.14));
         let d = r.depth as f64;
         let (a, z) = if bipolar(doc, r) { (base - d.abs(), base + d.abs()) } else { (base, base + d) };
         let (a, z) = (x(a.min(z)), x(a.max(z)));
-        p.rrect(Rect::new(a, b.y0, z.max(a + 1.5), b.y1), 1.5, col.alpha(0.85));
+        p.rect(Rect::new(a, b.y0, z.max(a + 1.5), b.y1), col.alpha(0.85));
         // the knob's base on the band
         p.rect(Rect::new(x(base) - 0.5, b.y0 - 1.0, x(base) + 0.5, b.y1 + 1.0), th.c.text_strong.alpha(0.7));
         for v in voices.into_iter().flatten() {
@@ -827,7 +942,7 @@ fn draw_mod_list(p: &mut Painter<'_>, th: &Theme, doc: &Document, view: &PatchVi
     if let Some(b) = card.map {
         let on = view.mapping.as_ref().is_some_and(|s| s.module == card.module);
         let col = owner_color(th, card.module);
-        p.rrect(b, 3.0, if on { col.alpha(0.85) } else { c.bg_control });
+        p.rect(b, if on { col.alpha(0.85) } else { c.bg_control });
         let tc = if on { c.bg_surface } else { col };
         p.text(b.center().x, b.center().y, "map", &TextStyle::mono(10.0, tc).medium(), Align::Center);
     }
@@ -841,7 +956,7 @@ fn draw_mod_list(p: &mut Painter<'_>, th: &Theme, doc: &Document, view: &PatchVi
     let Some(chip) = card.mod_chip else { return };
     let n = doc.routes_to_module(card.module).count();
     let open = view.open_mods.contains(&card.module);
-    p.rrect(chip, 3.0, if open { c.bg_control } else { c.bg_field });
+    p.rect(chip, if open { c.bg_control } else { c.bg_field });
     let label = match n {
         0 => "+ mod".to_string(),
         1 => "1 mod".to_string(),
@@ -876,10 +991,10 @@ fn draw_mod_list(p: &mut Painter<'_>, th: &Theme, doc: &Document, view: &PatchVi
         p.text_fit(row.rect.x0 + 13.0, ry, &text, &TextStyle::mono(10.5, c.text_strong), tw);
         // depth bar: from the middle, right for positive
         let d = row.depth;
-        p.rrect(d, 2.0, c.bg_field);
+        p.rect(d, c.bg_field);
         let mid = d.center().x;
         let to = mid + r.depth as f64 * d.width() / 2.0;
-        p.rrect(Rect::new(mid.min(to), d.y0, mid.max(to).max(mid.min(to) + 1.0), d.y1), 2.0, col.alpha(0.85));
+        p.rect(Rect::new(mid.min(to), d.y0, mid.max(to).max(mid.min(to) + 1.0), d.y1), col.alpha(0.85));
         p.rect(Rect::new(mid - 0.5, d.y0 - 1.5, mid + 0.5, d.y1 + 1.5), c.text_secondary.alpha(0.6));
         icons::draw(p, Icon::Close, row.remove.inset(-3.0), c.text_secondary);
     }
@@ -975,7 +1090,9 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
         ports.iter().filter(|p| p.input).enumerate().map(|(i, p)| (p.key, Point::new(rect.x0, row_y(i)))).collect();
     let outs: Vec<_> =
         ports.iter().filter(|p| !p.input).enumerate().map(|(i, p)| (p.key, Point::new(rect.x1, row_y(i)))).collect();
-    let mut y = header.y1 + PORT_H * port_rows(ports) as f64;
+    let mut y = header.y1 + if beside(m) { 0.0 } else { PORT_H * port_rows(ports) as f64 };
+    let (gl, gr) = gutters(m);
+    let inside = (rect.x0 + gl, rect.x1 - gr);
     if compact.is_some() {
         return Card {
             module: m.id,
@@ -1002,27 +1119,24 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
             gknobs: Vec::new(),
         };
     }
-    let sound = sat_modules::instrument::takes_sound(&m.kind);
     let picture = sat_modules::fx::for_panel(&m.kind);
-    let preview = if shows_notes(&m.kind) || sound || picture || is_plugin(&m.kind) {
-        let h = if sound {
-            WAVE_H
-        } else if picture {
-            PICTURE_H
-        } else if is_plugin(&m.kind) {
-            PLUGIN_H
-        } else {
-            PREVIEW_H
-        };
-        let r = Rect::new(rect.x0 + 8.0, y + 2.0, rect.x1 - 8.0, y + h - 2.0);
+    let mut preview = if picture || is_plugin(&m.kind) {
+        let h = if picture { PICTURE_H } else { PLUGIN_H };
+        let r = Rect::new(inside.0, y + 4.0, inside.1, y + h - 2.0);
         y += h;
         Some(r)
     } else {
-        y += 4.0;
+        y += if beside(m) { 0.0 } else { 4.0 };
         None
     };
     let face = if crate::face::has_face(&m.kind) {
-        let mut f = crate::face::layout(&m.kind, rect.x0 + 8.0, rect.x1 - 8.0, y);
+        let mut f = crate::face::layout(&m.kind, inside.0, inside.1, y);
+        // what shows a clip's notes or a sound is drawn here, not by the face
+        let own = |k: &&crate::face::Control| {
+            use crate::face::{Ctl, Graph};
+            matches!(k.ctl, Ctl::Graph(Graph::Notes | Graph::Sound | Graph::Table))
+        };
+        preview = preview.or(f.iter().find(own).map(|k| k.rect));
         f.extend(crate::face::share(&m.kind, header));
         y += crate::face::height(&m.kind);
         f
@@ -1169,8 +1283,7 @@ pub fn layout(
                 c.rings.push((r.id, k.key, k.center(), crate::face::ring_r(0)));
             }
         }
-        for (k, pr) in &c.params {
-            let Some(key) = k else { continue };
+        for (key, pr) in &c.params {
             for (i, r) in shown_routes(doc, view, c.module, key) {
                 c.mods.push((r.id, key, band_rect(*pr, i)));
             }
@@ -1505,18 +1618,20 @@ impl PatchLayout {
                 return PatchHit::ModDepth(*id);
             }
             if let Some(k) = c.face.iter().find(|k| k.rect.contains(pt)) {
-                use crate::face::Ctl;
+                use crate::face::{Ctl, Graph};
                 return match k.ctl {
                     Ctl::Knob => PatchHit::Param(c.module, k.key),
                     Ctl::Seg(_) => PatchHit::Choice(c.module, k.key),
                     Ctl::Drop => PatchHit::Dropdown(c.module, k.key),
+                    Ctl::Graph(Graph::Notes | Graph::Dial) => PatchHit::Module(c.module),
                     Ctl::Graph(_) => PatchHit::Graph(c.module),
+                    Ctl::Load => PatchHit::Sound(c.module),
                 };
             }
             if let Some((id, _, _)) = c.mods.iter().find(|(_, _, r)| r.inset((0.0, 1.5)).contains(pt)) {
                 return PatchHit::ModDepth(*id);
             }
-            if let Some((Some(k), _)) = c.params.iter().find(|(_, r)| r.contains(pt)) {
+            if let Some((k, _)) = c.params.iter().find(|(_, r)| r.contains(pt)) {
                 return PatchHit::Param(c.module, k);
             }
             if c.add_pad.is_some_and(|r| r.contains(pt)) {
@@ -1536,9 +1651,6 @@ impl PatchLayout {
                     return PatchHit::PadNote(c.module, row.note);
                 }
                 return PatchHit::Module(c.module);
-            }
-            if c.kind == ZoneKind::Instrument && c.preview.is_some_and(|r| r.contains(pt)) {
-                return PatchHit::Sound(c.module);
             }
             if c.kind == ZoneKind::Fx && c.preview.is_some_and(|r| r.contains(pt)) {
                 return PatchHit::Plugin(c.module);
@@ -1664,16 +1776,16 @@ fn focus(doc: &Document, l: &PatchLayout, selected: Option<ClipId>) -> Option<Cl
 /// A sampler's waveform, with where notes start and where the loop starts.
 fn draw_sound(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, sounds: &sat_disk::Pool, pv: Rect) {
     let c = &th.c;
-    p.rrect(pv, 3.0, th.c.bg_well);
+    p.rect(pv, th.c.bg_well);
     let name = sat_modules::instrument::sound_name(doc, m);
     let peaks = m.audio.and_then(|a| sounds.peaks(a, (pv.width() - 4.0).max(1.0) as usize));
     let small = TextStyle::mono(10.5, c.text_secondary);
-    let (Some(name), Some(peaks)) = (name, peaks) else {
-        let msg = if name.is_some() { "sound missing · click to load" } else { "click to load a wav" };
+    let (Some(_), Some(peaks)) = (name, peaks) else {
+        let msg = if name.is_some() { "sound missing" } else { "no sound yet" };
         p.text(pv.center().x, pv.center().y, msg, &small, Align::Center);
         return;
     };
-    let wave = Rect::new(pv.x0 + 2.0, pv.y0 + 14.0, pv.x1 - 2.0, pv.y1 - 3.0);
+    let wave = Rect::new(pv.x0 + 2.0, pv.y0 + 4.0, pv.x1 - 2.0, pv.y1 - 4.0);
     let (mid, half) = (wave.center().y, wave.height() / 2.0);
     let r = sat_modules::macros::resolved(doc, m);
     let at = |key: &str| r.params.get(key).copied().unwrap_or(0.0) as f64;
@@ -1696,10 +1808,37 @@ fn draw_sound(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, sound
         let x = wave.x0 + lf * wave.width();
         p.rect(Rect::new(x, wave.y0, wave.x1, wave.y0 + 2.0), c.accent_warning.alpha(0.8));
     }
-    p.text(pv.x0 + 5.0, pv.y0 + 8.0, name, &TextStyle::mono(10.5, c.text_strong), Align::Left);
-    if let Some(f) = m.audio.and_then(|a| doc.audio.get(&a)) {
+}
+
+/// The name of the sound a module plays, and how long it is: a click loads
+/// another.
+fn draw_load(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, r: Rect) {
+    use sat_modules::instrument as ins;
+    let c = &th.c;
+    p.rect(r, c.bg_field);
+    let cy = r.center().y;
+    let small = TextStyle::mono(9.5, c.text_secondary);
+    let own = m.kind != ins::WAVETABLE || value_of(doc, m, ins::TABLE).round() as usize >= ins::OWN_TABLE;
+    let mut room = r.width() - 14.0;
+    if let Some(f) = m.audio.filter(|_| own).and_then(|a| doc.audio.get(&a)) {
         let secs = f.frames as f64 / f.rate.max(1) as f64;
-        p.text(pv.x1 - 5.0, pv.y0 + 8.0, &format!("{secs:.2}s"), &small, Align::Right);
+        room -= p.text(r.x1 - 7.0, cy, &format!("{secs:.2}s"), &small, Align::Right) + 6.0;
+    }
+    match ins::sound_name(doc, m).filter(|_| own) {
+        Some(n) => p.text_fit(r.x0 + 7.0, cy, n, &TextStyle::mono(10.5, c.text_max), room),
+        None => p.text_fit(r.x0 + 7.0, cy, "load a wav", &TextStyle::mono(10.5, c.text_secondary), room),
+    };
+}
+
+fn value_of(doc: &Document, m: &Module, key: &str) -> f32 {
+    crate::face::value(doc, m, key)
+}
+
+/// The dots a display's handles show, over what the patch draws there.
+fn draw_handles(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, g: crate::face::Graph, r: Rect) {
+    for h in crate::display::handles(doc, m, g, r) {
+        p.circle(h.at, 3.5, th.c.bg_well);
+        p.circle_stroke(h.at, 3.0, 1.25, th.c.text_max);
     }
 }
 
@@ -1716,7 +1855,7 @@ fn draw_table(
 ) {
     use sat_modules::instrument as ins;
     let c = &th.c;
-    p.rrect(pv, 3.0, th.c.bg_well);
+    p.rect(pv, th.c.bg_well);
     let r = sat_modules::macros::resolved(doc, m);
     let at = |key: &str| r.params.get(key).copied().unwrap_or(0.0);
     let i = at(ins::TABLE).round().max(0.0) as usize;
@@ -1728,17 +1867,15 @@ fn draw_table(
         Some(sat_dsp::osc::Wavetable::built_in(i))
     };
     let Some(table) = table else {
-        p.text(pv.center().x, pv.center().y, "click to load a wav", &small, Align::Center);
+        p.text(pv.center().x, pv.center().y, "no sound yet", &small, Align::Center);
         return;
     };
     let moved = live.get(&(m.id, "pos".to_string())).and_then(|v| v.first()).copied();
     let pos = moved.unwrap_or(at("pos"));
-    let name = if own { ins::sound_name(doc, m).unwrap_or("") } else { "click to load a wav" };
-    p.text(pv.x0 + 5.0, pv.y0 + 8.0, name, &small, Align::Left);
     // the back cycles sit up and to the right
-    const ROWS: usize = 9;
-    let (dx, dy) = (18.0, 16.0);
-    let front = Rect::new(pv.x0 + 6.0, pv.y0 + 14.0 + dy, pv.x1 - 6.0 - dx, pv.y1 - 4.0);
+    const ROWS: usize = 20;
+    let (dx, dy) = (pv.width() * 0.2, pv.height() * 0.45);
+    let front = Rect::new(pv.x0 + 8.0, pv.y0 + 6.0 + dy, pv.x1 - 8.0 - dx, pv.y1 - 6.0);
     let line = |p: &mut Painter<'_>, z: f32, w: f64, col: Rgba| {
         let reader = table.at(z, 1.0 / 128.0);
         let (ox, oy) = (dx * z as f64, -dy * z as f64);
@@ -1754,7 +1891,8 @@ fn draw_table(
     };
     if table.frames() > 1 {
         for k in (0..ROWS).rev() {
-            line(p, k as f32 / (ROWS - 1) as f32, 1.0, th.tint(30));
+            let z = k as f32 / (ROWS - 1) as f32;
+            line(p, z, 1.0, th.tint(16 + ((1.0 - z) * 26.0) as u8));
         }
     }
     line(p, pos, 1.8, c.accent_primary);
@@ -1824,11 +1962,11 @@ pub fn draw(
         for f in &l.frames {
             let Some(g) = doc.groups.get(&f.group) else { continue };
             for r in &f.cards {
-                p.rrect(r.inflate(5.0, 5.0), 9.0, c.text_max.alpha(0.03));
-                p.rrect_stroke(r.inflate(5.0, 5.0), 9.0, 1.0, c.text_secondary.alpha(0.5));
+                p.rect(r.inflate(5.0, 5.0), c.text_max.alpha(0.03));
+                p.rrect_stroke(r.inflate(5.0, 5.0), 0.0, 1.0, c.text_secondary.alpha(0.5));
             }
-            p.rrect(f.label, 5.0, c.bg_control);
-            p.rrect_stroke(f.label.inset(-0.5), 5.0, 1.0, c.border_default);
+            p.rect(f.label, c.bg_control);
+            p.rrect_stroke(f.label.inset(-0.5), 0.0, 1.0, c.border_default);
             let style = TextStyle::mono(11.0, c.text_strong).medium();
             p.text_fit(f.label.x0 + 8.0, f.label.center().y, &g.name, &style, f.close.x0 - f.label.x0 - 12.0);
             icons::draw(p, Icon::ChevronUp, f.close.inset(2.0), c.text_secondary);
@@ -1908,13 +2046,13 @@ pub fn draw(
             let sel = view.selected == Some(m.id) || view.picked.contains(&m.id);
             let mine = chain.contains(&m.id);
             let r = card.rect;
-            p.rrect(r, 6.0, c.bg_surface);
+            p.rect(r, c.bg_surface);
             let (sw, scol) = match (sel, mine.then_some(fcol).flatten()) {
                 (true, _) => (1.5, c.accent_primary),
                 (false, Some(fc)) => (1.5, fc),
                 _ => (1.0, c.border_default),
             };
-            p.rrect_stroke(r.inset(-0.5), 6.0, sw, scol);
+            p.rrect_stroke(r.inset(-0.5), 0.0, sw, scol);
             if let Some(fc) = mine.then_some(fcol).flatten() {
                 // the clip's colour down the header's left edge
                 p.rect(Rect::new(r.x0 + 1.0, r.y0 + 6.0, r.x0 + 4.0, card.header.y1 - 4.0), fc);
@@ -1922,7 +2060,7 @@ pub fn draw(
             // the zone's colour: a tinted header with a bar along its top
             let zc = kind_color(card.kind);
             p.rect(Rect::new(r.x0 + 1.0, r.y0 + 1.0, r.x1 - 1.0, card.header.y1), zc.alpha(0.07));
-            p.rrect(Rect::new(r.x0 + 6.0, r.y0, r.x1 - 6.0, r.y0 + 2.0), 1.0, zc.alpha(0.9));
+            p.rect(Rect::new(r.x0, r.y0, r.x1, r.y0 + 2.0), zc.alpha(0.9));
             p.hline(r.x0 + 1.0, r.x1 - 1.0, card.header.y1, c.border_subtle);
             let hy = card.header.center().y;
             if let Some(g) = card.group.and_then(|g| doc.groups.get(&g)) {
@@ -1962,7 +2100,7 @@ pub fn draw(
                 // zoomed out: the name, big enough to read, and the ports
                 let size = compact_text(l.zoom);
                 let sq = size as f64 * 0.4;
-                p.rrect(Rect::new(r.x0 + 10.0, hy - sq, r.x0 + 10.0 + 2.0 * sq, hy + sq), 2.0, zc);
+                p.rect(Rect::new(r.x0 + 10.0, hy - sq, r.x0 + 10.0 + 2.0 * sq, hy + sq), zc);
                 let x = r.x0 + 10.0 + 3.0 * sq;
                 p.text_fit(x, hy, &m.name, &TextStyle::mono(size, c.text_max).medium(), r.x1 - 6.0 - x);
                 if sat_modules::fx::bypassed(m) {
@@ -1970,7 +2108,7 @@ pub fn draw(
                 }
                 continue;
             }
-            p.rrect(Rect::new(r.x0 + 10.0, hy - 5.0, r.x0 + 20.0, hy + 5.0), 2.0, zc);
+            p.rect(Rect::new(r.x0 + 10.0, hy - 5.0, r.x0 + 20.0, hy + 5.0), zc);
             p.text(r.x0 + 28.0, hy, &m.name, &TextStyle::mono(12.0, c.text_max).medium(), Align::Left);
             let kind = sat_modules::label_of(&m.kind);
             let right = card.map.or(card.power).or(card.plays).map_or(r.x1 - 10.0, |pw| pw.x0 - 6.0);
@@ -1997,19 +2135,35 @@ pub fn draw(
                     p.circle_stroke(ctr, 4.5, 1.5, c.text_secondary);
                 }
             }
-            for (k, at) in &card.outs {
+            let named =
+                |side: &[(&str, Point)]| !beside(m) || side.len() > 1 || side.iter().any(|(k, _)| named_port(k));
+            for (k, at) in card.outs.iter().filter(|_| named(&card.outs)) {
                 p.text(at.x - 12.0, at.y, k, &TextStyle::mono(11.0, c.text_secondary), Align::Right);
             }
-            for (k, at) in &card.ins {
+            for (k, at) in card.ins.iter().filter(|_| named(&card.ins)) {
                 p.text(at.x + 12.0, at.y, k, &TextStyle::mono(11.0, c.text_secondary), Align::Left);
             }
             // a sampler's sound
             if let Some(pv) = card.preview.filter(|_| is_sampler(&m.kind)) {
                 draw_sound(p, th, doc, m, sounds, pv);
+                draw_handles(p, th, doc, m, crate::face::Graph::Sound, pv);
             }
             // a wavetable's cycles
             if let Some(pv) = card.preview.filter(|_| is_wavetable(&m.kind)) {
                 draw_table(p, th, doc, m, sounds, live, pv);
+            }
+            if let Some(k) = card.face.iter().find(|k| k.ctl == crate::face::Ctl::Load) {
+                draw_load(p, th, doc, m, k.rect);
+            }
+            // a euclid's rings, as they play in the clip
+            let dial = |k: &&crate::face::Control| k.ctl == crate::face::Ctl::Graph(crate::face::Graph::Dial);
+            if let Some(k) = card.face.iter().find(dial) {
+                p.rect(k.rect, c.bg_well);
+                let clip = preview_clip(doc, m.id, selected_clip);
+                let rings = crate::steps::rings(doc, m, clip, 0, None);
+                let d = crate::steps::Dial::new(k.rect, rings.len());
+                let col = clip.and_then(|c| doc.clips.get(&c)).map_or(c.accent_warning, |c| th.track(c.color.0));
+                crate::steps::draw_dial(p, th, &d, &rings, col, None);
             }
             // what a scope and its like hear, or the notes written on it
             if let Some(pv) = card.preview.filter(|_| m.kind == sat_modules::fx::NOTES) {
@@ -2022,9 +2176,10 @@ pub fn draw(
             if let Some(pv) = card.preview.filter(|_| is_plugin(&m.kind)) {
                 draw_plugin(p, th, m, plugins.get(&m.id), pv);
             }
-            // preview
-            if let Some(pv) = card.preview.filter(|_| shows_notes(&m.kind)) {
-                p.rrect(pv, 3.0, th.c.bg_well);
+            // the notes a source plays
+            let notes = card.face.iter().any(|k| k.ctl == crate::face::Ctl::Graph(crate::face::Graph::Notes));
+            if let Some(pv) = card.preview.filter(|_| notes) {
+                p.rect(pv, th.c.bg_well);
                 let pc = preview_clip(doc, m.id, selected_clip);
                 match pc.and_then(|id| doc.clips.get(&id)) {
                     Some(clip) => {
@@ -2038,18 +2193,6 @@ pub fn draw(
                                 (pv.x0 + 3.0 + (n.start.0 + n.len.0) as f64 / len * (pv.width() - 6.0)).max(x0 + 2.0);
                             let y = pv.y1 - 5.0 - (n.pitch.saturating_sub(lo)) as f64 / span * (pv.height() - 10.0);
                             p.rect(Rect::new(x0, y - 1.0, x1 - 0.5, y + 1.0), c.accent_warning.alpha(0.9));
-                        }
-                    }
-                    None if m.kind == sat_modules::EUCLID => {
-                        let cyc = Params::of(&sat_modules::macros::resolved(doc, m)).cycle();
-                        let w = (pv.width() - 8.0) / cyc.len().max(1) as f64;
-                        for (i, (hit, acc)) in cyc.iter().enumerate() {
-                            let at = Point::new(pv.x0 + 4.0 + (i as f64 + 0.5) * w, pv.center().y);
-                            if *hit {
-                                p.circle(at, (w * 0.35).min(3.5), if *acc { c.text_max } else { c.accent_warning });
-                            } else {
-                                p.circle_stroke(at, (w * 0.3).min(3.0), 1.0, c.text_secondary.alpha(0.5));
-                            }
                         }
                     }
                     None => {
@@ -2075,27 +2218,27 @@ pub fn draw(
             }
             let pads = if card.pads.is_empty() { Vec::new() } else { sat_modules::rack::pads(doc, m) };
             for (i, (row, pad)) in card.pads.iter().zip(&pads).enumerate() {
-                p.rrect(row.note_rect, 3.0, c.bg_field);
+                p.rect(row.note_rect, c.bg_field);
                 let name = sat_modules::euclid::note_name(row.note);
                 let txt = TextStyle::mono(11.0, c.text_strong);
                 p.text(row.note_rect.center().x, row.note_rect.center().y, &name, &txt, Align::Center);
-                p.rrect(row.sound, 3.0, c.bg_control);
+                p.rect(row.sound, c.bg_control);
                 let sy = row.sound.center().y;
                 let dot = Rect::new(row.sound.x0 + 6.0, sy - 3.0, row.sound.x0 + 12.0, sy + 3.0);
                 // the same colour as the note's row in the drum sequencer
-                p.rrect(dot, 1.5, th.track(i as u8));
+                p.rect(dot, th.track(i as u8));
                 p.text(row.sound.x0 + 17.0, sy, pad.name(), &txt, Align::Left);
                 for (part, kr) in &row.knobs {
                     let spec = part.spec();
                     let v = pad.get(*part);
-                    p.rrect(*kr, 3.0, c.bg_field);
+                    p.rect(*kr, c.bg_field);
                     if *part == sat_modules::rack::Part::Pan || *part == sat_modules::rack::Part::Tune {
                         // centred: fill from the middle
                         let (a, b) = (kr.x0 + kr.width() * 0.5, kr.x0 + kr.width() * spec.pos(v));
                         p.rect(Rect::new(a.min(b), kr.y0, a.max(b).max(a.min(b) + 1.0), kr.y1), th.tint(18));
                     } else {
                         let fill = Rect::new(kr.x0, kr.y0, kr.x0 + kr.width() * spec.pos(v), kr.y1);
-                        p.rrect(fill, 3.0, th.tint(14));
+                        p.rect(fill, th.tint(14));
                     }
                     let style = TextStyle::mono(10.0, c.text_strong);
                     p.text(kr.center().x, kr.center().y, &spec.show(v), &style, Align::Center);
@@ -2103,7 +2246,7 @@ pub fn draw(
                 icons::draw(p, Icon::Close, row.remove.inset(-4.0), c.text_secondary);
             }
             if let Some(add) = card.add_pad {
-                p.rrect(add, 4.0, c.bg_control);
+                p.rect(add, c.bg_control);
                 icons::draw(p, Icon::Plus, add.inset(-5.0), c.text_strong);
             }
             if !card.face.is_empty() {
@@ -2112,85 +2255,47 @@ pub fn draw(
             }
             draw_mod_list(p, th, doc, view, card);
             // parameters
-            for (k, full) in &card.params {
+            for (key, full) in &card.params {
                 let full = *full;
                 let pr = &value_rect(full);
-                p.rrect(*pr, 3.0, c.bg_field);
-                match k {
-                    Some(key) => {
-                        let Some(spec) = sat_modules::spec(&m.kind, key) else { continue };
-                        let v = sat_modules::macros::value(doc, m.id, key).unwrap_or(spec.default);
-                        let bound = sat_modules::macros::bound(doc, m.id, key).map(|(i, _)| i);
-                        let mcol = kind_color(l.kind);
-                        let fill = Rect::new(pr.x0, pr.y0, pr.x0 + pr.width() * spec.pos(v), pr.y1);
-                        let tint = if bound.is_some() { mcol.alpha(0.16) } else { th.tint(14) };
-                        p.rrect(fill, 3.0, tint);
-                        // a plugin module's knobs are named after the plugin's parameters
-                        let pname = plugins
-                            .get(&m.id)
-                            .filter(|_| is_plugin(&m.kind))
-                            .and_then(|v| v.params.get(key[1..].parse::<usize>().ok()?.checked_sub(1)?));
-                        let lw = p.text(
-                            pr.x0 + 6.0,
-                            pr.center().y,
-                            pname.map_or(spec.label, |s| s.as_str()),
-                            &TextStyle::mono(11.0, c.text_secondary),
-                            Align::Left,
-                        );
-                        if let Some(i) = bound {
-                            // which macro drives it
-                            let bx = pr.x0 + 10.0 + lw;
-                            let badge = Rect::new(bx, pr.y0 + 3.0, bx + 24.0, pr.y1 - 3.0);
-                            p.rrect(badge, 3.0, mcol.alpha(0.25));
-                            let tag = format!("m{}", i + 1);
-                            p.text(
-                                badge.center().x,
-                                badge.center().y,
-                                &tag,
-                                &TextStyle::mono(9.5, mcol),
-                                Align::Center,
-                            );
-                        }
-                        // modulation over the base, and the live value while it plays
-                        let now = draw_mods(p, th, doc, view, live, m.id, key, full, spec.pos(v) as f64);
-                        let (shown, vcol) = match now {
-                            Some(pos) => (
-                                spec.at(pos as f64),
-                                doc.routes_to(m.id, key)
-                                    .next()
-                                    .map_or(c.text_strong, |r| owner_color(th, r.from.module)),
-                            ),
-                            None => (v, c.text_strong),
-                        };
-                        p.text(
-                            pr.x1 - 6.0,
-                            pr.center().y,
-                            &spec.show(shown),
-                            &TextStyle::mono(11.0, vcol),
-                            Align::Right,
-                        );
-                    }
-                    None => {
-                        // the clips of its track it plays in
-                        let track = doc.zones.get(&m.zone).map(|z| z.track);
-                        let n = track
-                            .map_or(0, |t| doc.clips_on(t).filter(|cl| clip_chain(doc, cl.id).contains(&m.id)).count());
-                        p.text(
-                            pr.x0 + 6.0,
-                            pr.center().y,
-                            "clips",
-                            &TextStyle::mono(11.0, c.text_secondary),
-                            Align::Left,
-                        );
-                        p.text(
-                            pr.x1 - 6.0,
-                            pr.center().y,
-                            &n.to_string(),
-                            &TextStyle::mono(11.0, c.text_strong),
-                            Align::Right,
-                        );
-                    }
+                p.rect(*pr, c.bg_field);
+                let Some(spec) = sat_modules::spec(&m.kind, key) else { continue };
+                let v = sat_modules::macros::value(doc, m.id, key).unwrap_or(spec.default);
+                let bound = sat_modules::macros::bound(doc, m.id, key).map(|(i, _)| i);
+                let mcol = kind_color(l.kind);
+                let fill = Rect::new(pr.x0, pr.y0, pr.x0 + pr.width() * spec.pos(v), pr.y1);
+                let tint = if bound.is_some() { mcol.alpha(0.16) } else { th.tint(14) };
+                p.rect(fill, tint);
+                // a plugin module's knobs are named after the plugin's parameters
+                let pname = plugins
+                    .get(&m.id)
+                    .filter(|_| is_plugin(&m.kind))
+                    .and_then(|v| v.params.get(key[1..].parse::<usize>().ok()?.checked_sub(1)?));
+                let lw = p.text(
+                    pr.x0 + 6.0,
+                    pr.center().y,
+                    pname.map_or(spec.label, |s| s.as_str()),
+                    &TextStyle::mono(11.0, c.text_secondary),
+                    Align::Left,
+                );
+                if let Some(i) = bound {
+                    // which macro drives it
+                    let bx = pr.x0 + 10.0 + lw;
+                    let badge = Rect::new(bx, pr.y0 + 3.0, bx + 24.0, pr.y1 - 3.0);
+                    p.rect(badge, mcol.alpha(0.25));
+                    let tag = format!("m{}", i + 1);
+                    p.text(badge.center().x, badge.center().y, &tag, &TextStyle::mono(9.5, mcol), Align::Center);
                 }
+                // modulation over the base, and the live value while it plays
+                let now = draw_mods(p, th, doc, view, live, m.id, key, full, spec.pos(v) as f64);
+                let (shown, vcol) = match now {
+                    Some(pos) => (
+                        spec.at(pos as f64),
+                        doc.routes_to(m.id, key).next().map_or(c.text_strong, |r| owner_color(th, r.from.module)),
+                    ),
+                    None => (v, c.text_strong),
+                };
+                p.text(pr.x1 - 6.0, pr.center().y, &spec.show(shown), &TextStyle::mono(11.0, vcol), Align::Right);
             }
             if sat_modules::fx::bypassed(m) {
                 let body = Rect::new(r.x0 + 1.0, card.header.y1 + 1.0, r.x1 - 1.0, r.y1 - 1.0);
@@ -2198,7 +2303,7 @@ pub fn draw(
             }
             // source modules that don't play the selected clip step back
             if !chain.is_empty() && !mine && !sel && card.kind == ZoneKind::Source {
-                p.rrect(r, 6.0, th.c.bg_base.alpha(0.55));
+                p.rect(r, th.c.bg_base.alpha(0.55));
             }
         }
     });
@@ -2247,8 +2352,8 @@ pub fn draw(
     let pct = format!("{:.0}%", l.zoom * 100.0);
     p.text(l.percent.center().x, cy, &pct, &TextStyle::mono(11.0, c.text_primary), Align::Center);
     if let (Some(r), Some(name)) = (l.naming, view.naming.as_ref()) {
-        p.rrect(r, 6.0, c.bg_surface);
-        p.rrect_stroke(r.inset(-0.5), 6.0, 1.0, c.accent_primary);
+        p.rect(r, c.bg_surface);
+        p.rrect_stroke(r.inset(-0.5), 0.0, 1.0, c.accent_primary);
         let cy = r.center().y;
         p.text(r.x0 + 12.0, cy, "preset", &TextStyle::mono(11.0, c.text_secondary), Align::Left);
         p.text(r.x0 + 70.0, cy, &format!("{name}|"), &TextStyle::mono(13.0, c.text_strong), Align::Left);
@@ -2366,9 +2471,9 @@ fn draw_plugin(p: &mut Painter<'_>, th: &Theme, m: &Module, view: Option<&Plugin
             }
         }
     };
-    p.rrect(r, 3.0, if bad { c.accent_danger.alpha(0.12) } else { c.bg_field });
+    p.rect(r, if bad { c.accent_danger.alpha(0.12) } else { c.bg_field });
     if bad {
-        p.rrect_stroke(r.inset(-0.5), 3.0, 1.0, c.accent_danger.alpha(0.5));
+        p.rrect_stroke(r.inset(-0.5), 0.0, 1.0, c.accent_danger.alpha(0.5));
     }
     p.text_fit(r.x0 + 8.0, r.center().y, &text, &TextStyle::mono(11.0, col), r.width() - 16.0);
 }

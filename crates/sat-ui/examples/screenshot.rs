@@ -43,7 +43,8 @@
 //! `SAT_LAUNCHER=0` hides the clip launcher beside the arrangement (shown, with the verse playing, by default),
 //! `SAT_TIMELINE=0` the timeline;
 //! `SAT_TRACK_H` and `SAT_PX_PER_BAR` set the arrange zoom, `SAT_ARRANGE_Y` its scroll.
-//! `SAT_SOURCE=<module name>` picks that source's tab in the clip panel (the selected clip's).
+//! `SAT_SOURCE=<module name>` picks that source's tab in the clip panel (the selected clip's); a module kind, such
+//! as `turing`, adds one first.
 //! `SAT_KEY=<root>,<scale>` sets the project key (indexes into the scale
 //! lists); `SAT_ROLL=<words>` sets the piano roll: `fold`, `inkey`
 //! (key chooser open), `zoom=<px per beat>`, `x0=<ticks>`, `row=<px>`, `gain` or `pan` (the lane under the notes shows that clip envelope),
@@ -155,7 +156,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         step_view.lane = num("lane").unwrap_or(0.0) as usize;
         step_view.step = num("step").map(|v| v as usize);
         step_view.page = num("page").unwrap_or(0.0) as usize;
-        step_view.scroll = num("scroll").unwrap_or(0.0);
         if words.split(',').any(|w| w.trim() == "edits") {
             let clip = demo.selected;
             let module = sat_modules::editing_source(&demo.doc, clip).unwrap();
@@ -438,8 +438,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     // SAT_SOURCE=<module name> picks that source's tab in the clip panel
     if let Ok(name) = std::env::var("SAT_SOURCE") {
+        // a kind of source the track lacks is added to it
+        let zone = demo.doc.tracks[&demo.doc.clips[&demo.selected].track].source_zone;
+        if let (Some(zone), Some((kind, _))) = (zone, sat_modules::SOURCES.iter().find(|(k, _)| *k == name)) {
+            let (id, op) = sat_modules::add_module(&demo.doc, zone, kind, (0.0, 260.0));
+            let on = sat_doc::Op::SetClipSource { clip: demo.selected, module: id, on: true };
+            let mut h = sat_doc::History::new(demo.doc.clone(), 4);
+            h.apply("add", [op, on]).unwrap();
+            demo.doc = h.doc().clone();
+            state.panel_source = Some(id);
+        }
         let sources = sat_modules::editing_sources(&demo.doc, demo.selected);
-        state.panel_source = sources.iter().map(|(m, _)| *m).find(|m| demo.doc.modules[m].name == name);
+        let named = sources.iter().map(|(m, _)| *m).find(|m| demo.doc.modules[m].name == name);
+        state.panel_source = state.panel_source.or(named);
     }
     // SAT_ARRANGE=<words>: `sel` selects every clip in bars 5–8, `range` draws a
     // time selection over bars 5–7 of the first three clip tracks, `drag`
@@ -925,7 +936,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let kinds: Vec<&str> = match which.as_str() {
             "fx" => sat_modules::fx::MODULES.iter().map(|(k, _)| *k).collect(),
-            "notes" => sat_modules::notefx::MODULES.iter().map(|(k, _)| *k).collect(),
+            "notes" => sat_modules::SOURCES.iter().map(|(k, _)| *k).collect(),
             _ => sat_modules::instrument::MODULES.iter().map(|(k, _)| *k).collect(),
         };
         let mut h = sat_doc::History::new(demo.doc.clone(), 4);
@@ -933,17 +944,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         h.apply("clear", old).unwrap();
         let (mut x, mut y, mut col_h) = (0.0f32, 0.0f32, 0.0f32);
         for k in kinds {
-            let (_, op) = sat_modules::add_module(h.doc(), zone, k, (x, y));
+            let (id, op) = sat_modules::add_module(h.doc(), zone, k, (x, y));
             h.apply("add", [op]).unwrap();
-            let m = h.doc().modules_on(zone).find(|m| m.pos == (x, y)).unwrap().clone();
+            let m = h.doc().modules[&id].clone();
+            if x + sat_ui::patch::card_w(&m) as f32 > 1330.0 {
+                (x, y, col_h) = (0.0, y + col_h + 16.0, 0.0);
+                h.apply("wrap", [sat_doc::Op::MoveModule { id, pos: (x, y) }]).unwrap();
+            }
             let ch = sat_ui::patch::card_h(h.doc(), &m) as f32;
             col_h = col_h.max(ch);
             x += sat_ui::patch::card_w(&m) as f32 + 16.0;
-            if x > 900.0 {
-                x = 0.0;
-                y += col_h + 16.0;
-                col_h = 0.0;
-            }
         }
         demo.doc = h.doc().clone();
     }

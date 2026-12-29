@@ -237,6 +237,12 @@ impl Painter<'_> {
         self.scene.stroke(&Stroke::new(width).with_caps(Cap::Round), Affine::IDENTITY, color(c), None, &a);
     }
 
+    /// An arc with square ends, for ones that stand side by side.
+    pub fn arc_flat(&mut self, center: Point, r: f64, start: f64, sweep: f64, width: f64, c: Rgba) {
+        let a = KArc::new(center, (r, r), start, sweep, 0.0);
+        self.scene.stroke(&Stroke::new(width).with_caps(Cap::Butt), Affine::IDENTITY, color(c), None, &a);
+    }
+
     /// A rounded rectangle filled with a vertical gradient. `stops` run from
     /// the bottom (0) to the top (1) of `full`, so a partly filled meter keeps
     /// its colours in place; `r` is the part to fill.

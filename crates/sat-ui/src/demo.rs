@@ -1072,6 +1072,7 @@ pub fn demo() -> Demo {
     }
     // built with the old drum sequencer: converted like an old project
     sat_modules::upgrade::upgrade(&mut doc);
+    crate::patch::part_all(&mut doc);
     Demo { doc, selected, sounds }
 }
 

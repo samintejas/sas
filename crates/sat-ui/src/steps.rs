@@ -1,10 +1,7 @@
-//! Step editors for the bottom panel: the euclid's lanes (a row of steps per
-//! lane, each with its own note, steps, pulses, rotation, rate and swing,
-//! beside a dial of every lane's ring and the selected step's settings) and
-//! the turing (knobs over one row of trigs, each showing its pitch).
-//!
-//! Both stretch to whatever height the panel has: euclid lanes share the
-//! room (scrolling when there are too many), the dial grows with it.
+//! Step editors for the bottom panel: the euclid's (one circle with a ring
+//! for each sound; beside it the picked ring's steps, its settings and the
+//! picked step's) and the turing's (knobs over one row of trigs, each
+//! showing its pitch). Both stretch to whatever height the panel has.
 
 use sat_doc::sat_time::{PPQ, Ticks};
 use sat_doc::*;
@@ -16,6 +13,7 @@ use vello::kurbo::{Point, Rect};
 
 use crate::arrange::TransportView;
 use crate::controls;
+use crate::icons::{self, Icon};
 use crate::paint::{Align, Painter, TextStyle};
 use crate::panel::TABS_H;
 use crate::piano_roll::{clip_bar, clip_playhead, tools_rect};
@@ -24,22 +22,23 @@ use crate::piano_roll::{clip_bar, clip_playhead, tools_rect};
 pub const PAGE: usize = 16;
 /// Ticks a page of euclid lanes spans: one bar.
 pub const PAGE_TICKS: Ticks = Ticks(PPQ * 4);
-/// Width of a generator's card (the turing's).
-pub const GEN_W: f64 = 300.0;
-/// Width of the euclid's dial card.
-pub const DIAL_W: f64 = 264.0;
-/// Shortest and tallest a lane row gets.
-pub const ROW_H: (f64, f64) = (22.0, 46.0);
-/// Height of the column labels above the lanes.
-pub const HEAD_H: f64 = 20.0;
-/// Height of the add-lane row.
-pub const ADD_H: f64 = 28.0;
-/// Width of a lane's name.
-pub const NAME_W: f64 = 84.0;
-/// Width of one lane setting.
-pub const FIELD_W: f64 = 40.0;
-/// The lane settings a row shows, in order.
-pub const FIELDS: [&str; 9] = ["note", "steps", "hits", "rot", "acc", "rate", "vel", "swing", "gate"];
+/// Width of the turing's knobs and choices.
+pub const GEN_W: f64 = 236.0;
+/// The turing's knobs, four in a row.
+const TURING_KNOBS: [&str; 7] = ["steps", "change", "low", "range", "dens", "gate", "vel"];
+/// The turing's choices, row by row under the knobs.
+const TURING_DROPS: [&[&str]; 2] = [&["key", "root", "scale"], &["rate", "reseed"]];
+/// Height of the row of numbers under the dial.
+pub const NUMS_H: f64 = 30.0;
+/// Height of the rings' names over the steps, and of the picked step's
+/// settings under them.
+pub const NAMES_H: f64 = 28.0;
+/// Width of the knobs beside the steps.
+pub const KNOBS_W: f64 = 112.0;
+/// The ring settings under the dial, and those on knobs.
+pub const NUMS: [&str; 3] = ["hits", "steps", "rot"];
+/// The ring settings on knobs, two to a row.
+pub const KNOBS: [&str; 6] = ["note", "rate", "vel", "gate", "acc", "swing"];
 
 /// What the step editors show besides the document.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -50,8 +49,6 @@ pub struct StepView {
     pub lane: usize,
     /// The step selected on that lane.
     pub step: Option<usize>,
-    /// How far the lanes are scrolled, in px.
-    pub scroll: f64,
 }
 
 /// A setting of the selected step, in the dial card's inspector.
@@ -133,23 +130,17 @@ pub struct Cell {
     pub rect: Rect,
 }
 
-/// One euclid lane's row.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LaneRow {
-    /// The lane.
+/// A ring's name over the steps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tab {
+    /// The ring.
     pub lane: usize,
-    /// The whole row.
-    pub row: Rect,
+    /// The whole tab (click to pick the ring).
+    pub rect: Rect,
     /// The mute dot.
     pub mute: Rect,
-    /// The name (click to select the lane).
-    pub name: Rect,
-    /// Its settings, by lane parameter key.
-    pub fields: Vec<(&'static str, Rect)>,
-    /// Visible steps: index from the start of the clip, and where.
-    pub cells: Vec<(usize, Rect)>,
-    /// The remove button.
-    pub remove: Rect,
+    /// The remove button, on the picked ring when there are others.
+    pub remove: Option<Rect>,
 }
 
 /// What is under a point in a step editor.
@@ -184,14 +175,17 @@ pub enum StepHit {
     LaneRemove(usize),
     /// The add-lane button.
     AddLane,
-    /// The dial (the lane whose ring is nearest, if any).
-    Dial(Option<usize>),
+    /// The dial: the ring under the pointer and the step of it (from the
+    /// start of the clip), if it is on one.
+    Dial(Option<(usize, usize)>),
     /// A setting of the selected step.
     Inspect(StepField),
     /// A page button.
     Page(usize),
     /// A generator knob, by parameter key.
     Knob(&'static str),
+    /// A choice, by parameter key.
+    Drop(&'static str),
     /// The generative / fixed switch.
     Mode,
     /// Clear hand edits.
@@ -221,22 +215,26 @@ pub struct StepGeom {
     pub pages: Vec<Rect>,
     /// Visible turing cells.
     pub cells: Vec<Cell>,
-    /// Euclid lane rows (visible ones).
-    pub lanes: Vec<LaneRow>,
-    /// Where lane rows are drawn (they are clipped to it).
-    pub lanes_area: Rect,
-    /// How far the lanes can scroll.
-    pub max_scroll: f64,
-    /// The add-lane button.
+    /// The rings' names.
+    pub tabs: Vec<Tab>,
+    /// The picked ring's settings, by lane parameter key.
+    pub fields: Vec<(&'static str, Rect)>,
+    /// The picked ring's steps on the page: index from the start of the
+    /// clip, and where.
+    pub steps_at: Vec<(usize, Rect)>,
+    /// The add-ring button.
     pub add_lane: Option<Rect>,
-    /// The dial: centre, and the radius of each lane's ring.
-    pub dial: Option<(Point, Vec<f64>)>,
+    /// The dial, and how many steps each ring has and where the turn it
+    /// shows starts.
+    pub dial: Option<(Dial, Vec<(usize, usize)>)>,
     /// The selected step's settings.
     pub inspect: Vec<(StepField, Rect)>,
     /// The selected lane (clamped).
     pub lane: usize,
     /// Generator knobs.
     pub knobs: Vec<(&'static str, Rect)>,
+    /// Generator choices.
+    pub drops: Vec<(&'static str, Rect)>,
     /// Generative / fixed switch.
     pub mode: Option<Rect>,
     /// Clear button.
@@ -251,44 +249,38 @@ impl StepGeom {
         if let Some(c) = self.cells.iter().find(|c| c.rect.contains(pt)) {
             return StepHit::Cell { step: c.step, pitch: c.pitch };
         }
-        if self.lanes_area.contains(pt)
-            && let Some(l) = self.lanes.iter().find(|l| l.row.contains(pt))
-        {
-            if let Some((step, _)) = l.cells.iter().find(|(_, r)| r.contains(pt)) {
-                return StepHit::LaneCell { lane: l.lane, step: *step };
-            }
-            if let Some((key, _)) = l.fields.iter().find(|(_, r)| r.contains(pt)) {
-                return StepHit::LaneField { lane: l.lane, key };
-            }
-            if l.mute.contains(pt) {
-                return StepHit::LaneMute(l.lane);
-            }
-            if l.remove.contains(pt) {
-                return StepHit::LaneRemove(l.lane);
-            }
-            return StepHit::LaneName(l.lane);
+        if let Some(t) = self.tabs.iter().find(|t| t.rect.contains(pt)) {
+            return if t.mute.contains(pt) {
+                StepHit::LaneMute(t.lane)
+            } else if t.remove.is_some_and(|r| r.contains(pt)) {
+                StepHit::LaneRemove(t.lane)
+            } else {
+                StepHit::LaneName(t.lane)
+            };
+        }
+        if let Some((step, _)) = self.steps_at.iter().find(|(_, r)| r.contains(pt)) {
+            return StepHit::LaneCell { lane: self.lane, step: *step };
+        }
+        if let Some((key, _)) = self.fields.iter().find(|(_, r)| r.contains(pt)) {
+            return StepHit::LaneField { lane: self.lane, key };
         }
         if let Some((f, _)) = self.inspect.iter().find(|(_, r)| r.contains(pt)) {
             return StepHit::Inspect(*f);
         }
-        if let Some((c, rings)) = &self.dial {
-            let d = (pt - *c).hypot();
-            let outer = rings.first().copied().unwrap_or(0.0);
-            if d <= outer + 10.0 {
-                let near = rings
-                    .iter()
-                    .enumerate()
-                    .min_by(|a, b| (a.1 - d).abs().total_cmp(&(b.1 - d).abs()))
-                    .filter(|(_, r)| (*r - d).abs() < 10.0)
-                    .map(|(i, _)| i);
-                return StepHit::Dial(near);
-            }
+        if let Some((d, turns)) = &self.dial
+            && (pt - d.center).hypot() <= d.rings.first().copied().unwrap_or(0.0) + 12.0
+        {
+            let ring = d.ring_at(pt);
+            return StepHit::Dial(ring.map(|i| (i, turns[i].1 + d.step_at(pt, turns[i].0))));
         }
         if let Some(i) = self.pages.iter().position(|r| r.contains(pt)) {
             return StepHit::Page(i);
         }
         if let Some((k, _)) = self.knobs.iter().find(|(_, r)| r.contains(pt)) {
             return StepHit::Knob(k);
+        }
+        if let Some((k, _)) = self.drops.iter().find(|(_, r)| r.contains(pt)) {
+            return StepHit::Drop(k);
         }
         let on = |r: Option<Rect>| r.is_some_and(|r| r.contains(pt));
         if on(self.add_lane) {
@@ -308,11 +300,6 @@ impl StepGeom {
     pub fn tick_of(&self, step: usize) -> Ticks {
         Ticks(step as i64 * self.rate.0)
     }
-
-    /// The lane row of `lane`, when it is visible.
-    pub fn lane_row(&self, lane: usize) -> Option<&LaneRow> {
-        self.lanes.iter().find(|l| l.lane == lane)
-    }
 }
 
 /// The source module whose notes `clip`'s editor edits (the source tab
@@ -320,24 +307,6 @@ impl StepGeom {
 pub fn source(doc: &Document, clip: ClipId, pick: Option<ModuleId>) -> Option<(&Module, Editor)> {
     let m = doc.modules.get(&crate::panel::panel_source(doc, clip, pick)?)?;
     Some((m, sat_modules::editor_of(&m.kind)))
-}
-
-/// Lays out `n` cells of a page across `x0..x1`, with a wider gap every beat.
-fn cell_xs(x0: f64, x1: f64, n: usize) -> Vec<(f64, f64)> {
-    let (gap, beat_gap) = (3.0, 8.0);
-    let beats = (n.saturating_sub(1) / 4) as f64;
-    let w = ((x1 - x0) - gap * (n.saturating_sub(1)) as f64 - (beat_gap - gap) * beats) / n.max(1) as f64;
-    let mut x = x0;
-    (0..n)
-        .map(|i| {
-            if i > 0 {
-                x += if i % 4 == 0 { beat_gap } else { gap };
-            }
-            let r = (x, x + w);
-            x += w;
-            r
-        })
-        .collect()
 }
 
 /// The name a lane shows: the drum rack pad its note plays, else the note.
@@ -392,14 +361,15 @@ pub fn geometry(
         page,
         pages,
         cells: Vec::new(),
-        lanes: Vec::new(),
-        lanes_area: Rect::ZERO,
-        max_scroll: 0.0,
+        tabs: Vec::new(),
+        fields: Vec::new(),
+        steps_at: Vec::new(),
         add_lane: None,
         dial: None,
         inspect: Vec::new(),
         lane: view.lane.min(lanes.len().saturating_sub(1)),
         knobs: Vec::new(),
+        drops: Vec::new(),
         mode: None,
         clear: None,
         bake: None,
@@ -409,29 +379,32 @@ pub fn geometry(
     g.bake = Some(Rect::new(right - 46.0, ty - 10.0, right, ty + 10.0));
     g.clear = Some(Rect::new(right - 96.0, ty - 10.0, right - 52.0, ty + 10.0));
     match editor {
-        Editor::Euclid => lay_out_lanes(&mut g, &lanes, clip.length, body, view),
+        Editor::Euclid => lay_out_rings(&mut g, doc, clip, &lanes, body),
         Editor::Turing => {
             let first = page * PAGE;
             let n = (steps - first).min(PAGE);
-            let card = Rect::new(body.x0 + 8.0, body.y0 + 8.0, body.x0 + GEN_W, body.y1 - 8.0);
-            let params = sat_modules::params_of(&m.kind);
-            let cols = params.len().div_ceil(2).max(1);
-            let kw = (card.width() - 16.0) / cols as f64;
-            let kh = ((card.height() - 40.0) / 2.0).clamp(40.0, 96.0);
-            for (i, p) in params.iter().enumerate() {
-                let (col, row) = ((i % cols) as f64, (i / cols) as f64);
-                let x = card.x0 + 8.0 + col * kw;
-                let y = card.y0 + 30.0 + row * kh;
-                g.knobs.push((p.key, Rect::new(x, y, x + kw, y + kh)));
+            let (kw, kh) = (GEN_W / 4.0, ((body.height() - 88.0) / 2.0).min(96.0));
+            for (i, k) in TURING_KNOBS.iter().enumerate() {
+                let (x, y) = (body.x0 + kw * (i % 4) as f64, body.y0 + 2.0 + kh * (i / 4) as f64);
+                g.knobs.push((k, Rect::new(x, y, x + kw, y + kh)));
+            }
+            let own = resolved.params.get("key").copied().unwrap_or(0.0) >= 0.5;
+            for (row, keys) in TURING_DROPS.iter().enumerate() {
+                let y = body.y1 - 27.0 - 42.0 * (TURING_DROPS.len() - 1 - row) as f64;
+                let w = (GEN_W - 16.0 + 4.0) / keys.len() as f64;
+                for (i, k) in keys.iter().enumerate().filter(|(_, k)| own || !matches!(**k, "root" | "scale")) {
+                    let x = body.x0 + 8.0 + w * i as f64;
+                    g.drops.push((k, Rect::new(x, y, x + w - 4.0, y + 22.0)));
+                }
             }
             let pitches = sat_modules::gen_steps(doc, m.id, clip.id).map(|s| s.pitches).unwrap_or_default();
-            let xs = cell_xs(card.x1 + 64.0, body.x1 - 16.0, PAGE);
-            let y0 = body.y0 + 12.0;
-            // the trigs take what the note names and legend leave
-            let h = (body.height() - 80.0).clamp(28.0, 220.0);
-            for (i, (a, b)) in xs.iter().take(n).enumerate() {
+            let x0 = body.x0 + GEN_W + 1.0;
+            let w = (body.x1 - x0) / PAGE as f64;
+            for i in 0..n {
                 let pitch = pitches.get(first + i).copied().unwrap_or(60);
-                g.cells.push(Cell { step: first + i, pitch, rect: Rect::new(*a, y0, *b, y0 + h) });
+                let x = x0 + w * i as f64;
+                let rect = Rect::new(x, body.y0, x + w - 1.0, body.y1);
+                g.cells.push(Cell { step: first + i, pitch, rect });
             }
         }
         Editor::PianoRoll | Editor::Chords => {}
@@ -439,86 +412,74 @@ pub fn geometry(
     Some(g)
 }
 
-/// Lays out the euclid's dial card and lane rows in `body`.
-fn lay_out_lanes(g: &mut StepGeom, lanes: &[Lane], len: Ticks, body: Rect, view: &StepView) {
-    // the dial card: rings over the selected step's settings
-    let card = Rect::new(body.x0 + 8.0, body.y0 + 8.0, body.x0 + DIAL_W, body.y1 - 8.0);
-    let insp_h = 56.0;
-    let room = (card.height() - 36.0 - insp_h).min(card.width() - 24.0);
-    if room > 40.0 {
-        let outer = room / 2.0;
-        let c = Point::new(card.center().x, card.y0 + 26.0 + outer);
-        let n = lanes.len();
-        let inner = outer * if n > 1 { 0.3 } else { 1.0 };
-        let gap = if n > 1 { (outer - inner) / (n - 1) as f64 } else { 0.0 };
-        g.dial = Some((c, (0..n).map(|i| outer - i as f64 * gap).collect()));
-    }
-    let iy = card.y1 - insp_h + 20.0;
-    let fw = (card.width() - 16.0) / StepField::ALL.len() as f64;
-    for (i, f) in StepField::ALL.iter().enumerate() {
-        let x = card.x0 + 8.0 + i as f64 * fw;
-        g.inspect.push((*f, Rect::new(x + 2.0, iy, x + fw - 2.0, iy + 30.0)));
-    }
-    // the lanes: share the height, scroll when they cannot
-    let x0 = card.x1 + 12.0;
-    let area = Rect::new(x0, body.y0 + 6.0 + HEAD_H, body.x1 - 8.0, body.y1 - 6.0 - ADD_H);
-    g.lanes_area = area;
-    let n = lanes.len().max(1) as f64;
-    let rh = (area.height() / n).clamp(ROW_H.0, ROW_H.1);
-    g.max_scroll = (rh * n - area.height()).max(0.0);
-    let scroll = view.scroll.clamp(0.0, g.max_scroll);
-    let cells_x0 = x0 + 18.0 + NAME_W + 6.0 + FIELD_W * FIELDS.len() as f64 + 12.0;
-    let cells_x1 = area.x1 - 30.0;
+/// Lays out the euclid's dial with its numbers, the picked ring's steps and
+/// knobs in `body`.
+fn lay_out_rings(g: &mut StepGeom, doc: &Document, clip: &Clip, lanes: &[Lane], body: Rect) {
+    let Some(l) = lanes.get(g.lane) else { return };
+    let size = (body.height() - NUMS_H).min(body.width() * 0.32).max(80.0);
+    let dial = Rect::new(body.x0, body.y0, body.x0 + size, body.y0 + size);
     let t0 = g.page as i64 * PAGE_TICKS.0;
-    let t1 = (t0 + PAGE_TICKS.0).min(len.0);
-    let px = (cells_x1 - cells_x0) / PAGE_TICKS.0 as f64;
-    for (i, l) in lanes.iter().enumerate() {
-        let y = area.y0 + i as f64 * rh - scroll;
-        if y + rh < area.y0 || y > area.y1 {
-            continue;
-        }
-        let row = Rect::new(x0, y, area.x1, y + rh);
-        let (cy, h) = (row.center().y, (rh - 6.0).min(26.0));
-        let fields = FIELDS
-            .iter()
-            .enumerate()
-            .map(|(j, k)| {
-                let fx = x0 + 18.0 + NAME_W + 6.0 + j as f64 * FIELD_W;
-                (*k, Rect::new(fx + 1.0, cy - h / 2.0, fx + FIELD_W - 1.0, cy + h / 2.0))
-            })
-            .collect();
-        let mut cells = Vec::new();
-        let rate = l.rate.0.max(1);
-        let first = (t0 + rate - 1) / rate;
-        let mut k = first;
-        while k * rate < t1 {
-            let a = cells_x0 + (k * rate - t0) as f64 * px;
-            let b = cells_x0 + (((k + 1) * rate).min(t0 + PAGE_TICKS.0) - t0) as f64 * px;
-            let pad = if b - a > 12.0 { 1.5 } else { 0.5 };
-            cells.push((k as usize, Rect::new(a + pad, row.y0 + 3.0, b - pad, row.y1 - 3.0)));
-            k += 1;
-        }
-        g.lanes.push(LaneRow {
-            lane: i,
-            row,
-            mute: Rect::new(x0, cy - 8.0, x0 + 16.0, cy + 8.0),
-            name: Rect::new(x0 + 18.0, row.y0, x0 + 18.0 + NAME_W, row.y1),
-            fields,
-            cells,
-            remove: Rect::new(area.x1 - 22.0, cy - 9.0, area.x1 - 4.0, cy + 9.0),
-        });
+    let turns = lanes
+        .iter()
+        .map(|l| {
+            let n = l.steps.max(1);
+            (n, (t0 / l.rate.0.max(1)) as usize / n * n)
+        })
+        .collect();
+    g.dial = Some((Dial::new(dial, lanes.len()), turns));
+    let w = size / NUMS.len() as f64;
+    for (i, k) in NUMS.iter().enumerate() {
+        let x = dial.x0 + w * i as f64;
+        g.fields.push((k, Rect::new(x, body.y1 - NUMS_H, x + w, body.y1)));
     }
-    let ay = (area.y0 + rh * n - scroll).min(area.y1) + 4.0;
-    g.add_lane = (lanes.len() < euclid::MAX_LANES).then(|| Rect::new(x0 + 18.0, ay, x0 + 18.0 + 92.0, ay + 20.0));
+    let knobs = Rect::new(body.x1 - KNOBS_W, body.y0, body.x1, body.y1);
+    let (kw, kh) = (KNOBS_W / 2.0, (knobs.height() / 3.0).min(84.0));
+    for (i, k) in KNOBS.iter().enumerate() {
+        let (x, y) = (knobs.x0 + kw * (i % 2) as f64, knobs.y0 + kh * (i / 2) as f64);
+        g.fields.push((k, Rect::new(x, y, x + kw, y + kh)));
+    }
+    // the names, narrower when there are too many to fit
+    let mid = Rect::new(dial.x1, body.y0, knobs.x0, body.y1);
+    let can_add = lanes.len() < euclid::MAX_LANES;
+    let wide = |i: usize| {
+        let name = lane_name(doc, clip.track, lanes[i].note).chars().count() as f64;
+        name * 6.8 + 30.0 + if i == g.lane && lanes.len() > 1 { 18.0 } else { 0.0 }
+    };
+    let total: f64 = (0..lanes.len()).map(wide).sum();
+    let room = mid.width() - if can_add { NAMES_H } else { 0.0 };
+    let own = wide(g.lane);
+    let squeeze = if total > room { (room - own) / (total - own).max(1.0) } else { 1.0 };
+    let mut x = mid.x0;
+    for i in 0..lanes.len() {
+        let w = if i == g.lane { own } else { wide(i) * squeeze };
+        let rect = Rect::new(x, mid.y0, x + w, mid.y0 + NAMES_H);
+        let remove = (i == g.lane && lanes.len() > 1).then(|| Rect::new(rect.x1 - 22.0, rect.y0, rect.x1, rect.y1));
+        g.tabs.push(Tab { lane: i, rect, mute: Rect::new(x, rect.y0, x + 20.0, rect.y1), remove });
+        x += w;
+    }
+    g.add_lane = can_add.then(|| Rect::new(x, mid.y0, x + NAMES_H, mid.y0 + NAMES_H));
+    // the page's steps, then the picked one's settings
+    let area = Rect::new(mid.x0 + 1.0, mid.y0 + NAMES_H, mid.x1, mid.y1 - NAMES_H);
+    let t1 = (t0 + PAGE_TICKS.0).min(clip.length.0);
+    let px = area.width() / PAGE_TICKS.0 as f64;
+    let rate = l.rate.0.max(1);
+    let mut k = (t0 + rate - 1) / rate;
+    while k * rate < t1 {
+        let a = area.x0 + (k * rate - t0) as f64 * px;
+        let b = area.x0 + (((k + 1) * rate).min(t0 + PAGE_TICKS.0) - t0) as f64 * px;
+        g.steps_at.push((k as usize, Rect::new(a, area.y0, b - 1.0, area.y1)));
+        k += 1;
+    }
+    let left = mid.x0 + 88.0;
+    let w = ((mid.x1 - left) / StepField::ALL.len() as f64).min(124.0);
+    for (i, f) in StepField::ALL.iter().enumerate() {
+        let x = left + w * i as f64;
+        g.inspect.push((*f, Rect::new(x, mid.y1 - NAMES_H, x + w, mid.y1)));
+    }
 }
 
 fn button(p: &mut Painter<'_>, th: &Theme, r: Rect, label: &str, on: bool) {
     crate::area::button(p, th, r, label, on);
-}
-
-fn label(p: &mut Painter<'_>, th: &Theme, x: f64, y: f64, k: &str, v: &str) -> f64 {
-    let w = p.text(x, y, k, &TextStyle::mono(11.0, th.c.text_secondary), Align::Left);
-    w + 6.0 + p.text(x + w + 6.0, y, v, &TextStyle::mono(12.0, th.c.text_strong), Align::Left) + 18.0
 }
 
 /// How a step looks.
@@ -595,17 +556,12 @@ pub fn draw(
     }
     button(p, th, clear, "clear", false);
     button(p, th, g.bake.unwrap(), "bake", false);
-    let mut x = mode.x1 + 18.0;
     match g.editor {
         Editor::Euclid => {
             let lanes = euclid::lanes(&sat_modules::macros::resolved(doc, m));
-            label(p, th, x, ty, "lanes", &lanes.len().to_string());
-            draw_lanes(p, th, doc, &g, clip_ref, &lanes, view, playhead, r);
+            draw_rings(p, th, doc, &g, clip_ref, &lanes, view, playhead, r);
         }
         Editor::Turing => {
-            let rate = format!("1/{}", PPQ * 4 / g.rate.0);
-            x += label(p, th, x, ty, "length", &g.steps.to_string());
-            label(p, th, x, ty, "rate", &rate);
             draw_turing(p, th, doc, &g, clip_ref, playhead.map(|t| (t.0 / g.rate.0) as usize), r);
         }
         Editor::PianoRoll | Editor::Chords => {}
@@ -653,7 +609,7 @@ fn lane_look(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_lanes(
+fn draw_rings(
     p: &mut Painter<'_>,
     th: &Theme,
     doc: &Document,
@@ -666,262 +622,298 @@ fn draw_lanes(
 ) {
     let c = &th.c;
     let m = &doc.modules[&g.module];
+    let Some(l) = lanes.get(g.lane) else { return };
     let generating = sat_modules::generating(m);
     let edits = euclid::edits(doc, g.module, g.clip);
     let fixed: Option<Vec<Note>> = (!generating).then(|| sat_modules::effective_notes(doc, g.module, g.clip));
-    let cycles: Vec<Vec<(bool, bool)>> = lanes.iter().map(|l| l.cycle()).collect();
+    let col = th.track(clip.color.0);
+    let body = Rect::new(r.x0, r.y0 + TABS_H, r.x1, r.y1);
+    let line = c.border_subtle;
+    // the circle, with the picked ring's name and count in the middle
+    let Some((dial, _)) = &g.dial else { return };
+    let from = g.page as i64 * PAGE_TICKS.0;
+    let now = lanes.iter().map(|l| playhead.map(|t| (t.0 / l.rate.0.max(1)) as usize % l.steps.max(1))).collect();
+    let rings = rings(doc, m, Some(g.clip), from, fixed.as_deref());
+    let base = |l: &Lane| (from / l.rate.0.max(1)) as usize / l.steps.max(1) * l.steps.max(1);
+    let step = view.step.and_then(|k| k.checked_sub(base(l))).filter(|k| *k < l.steps);
+    draw_dial(p, th, dial, &rings, col, Some(&DialView { ring: g.lane, step, now }));
+    let name = lane_name(doc, clip.track, l.note);
+    let hits = rings.get(g.lane).map_or(0, |(s, _)| s.iter().filter(|s| s.0).count());
+    let ctr = dial.center;
+    if dial.rings.last().is_some_and(|r| *r > 26.0) {
+        p.text(ctr.x, ctr.y - 8.0, &name, &TextStyle::mono(12.0, c.text_max).medium(), Align::Center);
+        let of = format!("{hits} of {}", l.steps);
+        p.text(ctr.x, ctr.y + 8.0, &of, &TextStyle::mono(10.5, c.text_secondary), Align::Center);
+    }
+    // the picked ring's settings: numbers under the circle, knobs right
+    let value = |k: &str| {
+        let key = euclid::key(g.lane, k);
+        sat_modules::macros::value(doc, g.module, &key).unwrap_or_else(|| euclid::spec(k).map_or(0.0, |s| s.default))
+    };
+    let lit = if generating { c.text_max } else { c.text_secondary };
+    for (k, f) in &g.fields {
+        let Some(spec) = euclid::spec(k) else { continue };
+        let v = value(k);
+        if NUMS.contains(k) {
+            let (x, cy) = (f.center().x, f.center().y);
+            p.text(x - 4.0, cy, spec.label, &TextStyle::mono(10.5, c.text_secondary), Align::Right);
+            p.text(x + 4.0, cy, &spec.show(v), &TextStyle::mono(13.0, lit).medium(), Align::Left);
+        } else {
+            crate::controls::knob_at(p, th, *f, spec.label, spec.pos(v), &spec.show(v), lit);
+        }
+    }
+    // the rings by name
+    let names_y = body.y0 + NAMES_H;
+    for t in &g.tabs {
+        let on = t.lane == g.lane;
+        let cy = t.rect.center().y;
+        let l = &lanes[t.lane];
+        let dot = Point::new(t.rect.x0 + 12.0, cy);
+        if l.mute {
+            p.circle_stroke(dot, 3.5, 1.2, c.text_secondary);
+        } else {
+            p.circle(dot, 3.5, if on { col } else { c.text_secondary });
+        }
+        let ink = if on { c.text_max } else { c.text_secondary };
+        let end = t.remove.map_or(t.rect.x1 - 4.0, |r| r.x0);
+        let x = t.rect.x0 + 21.0;
+        p.text_fit(x, cy, &lane_name(doc, clip.track, l.note), &TextStyle::mono(11.0, ink), end - x);
+        if let Some(x) = t.remove {
+            icons::draw(p, Icon::Close, x.inset((-6.0, -9.0)), c.text_secondary);
+        }
+        if on {
+            p.rect(Rect::new(t.rect.x0, names_y - 2.0, t.rect.x1, names_y), c.text_max);
+        }
+    }
+    if let Some(a) = g.add_lane {
+        icons::draw(p, Icon::Plus, a.inset(-8.0), c.text_strong);
+    }
+    // its steps: as high as they are loud
+    let cycle = l.cycle();
     let extra: Vec<Note> =
         doc.pattern(g.module, g.clip).map(|p| p.overrides.added.iter().copied().collect()).unwrap_or_default();
-    let col = |i: usize| th.track(i as u8);
-    let sel = g.lane;
-    let resolved = sat_modules::macros::resolved(doc, m);
-    // dial card
-    let body_y0 = r.y0 + TABS_H;
-    let card = Rect::new(r.x0 + 8.0, body_y0 + 8.0, r.x0 + DIAL_W, r.y1 - 8.0);
-    p.rrect(card, 6.0, c.bg_field);
-    p.rrect_stroke(card.inset(-0.5), 6.0, 1.0, c.border_default);
-    p.text(card.x0 + 12.0, card.y0 + 14.0, &m.name, &TextStyle::mono(12.0, c.text_max).medium(), Align::Left);
-    let sub = if generating { "generator + edits" } else { "fixed steps" };
-    p.text(card.x1 - 12.0, card.y0 + 14.0, sub, &TextStyle::mono(10.5, c.text_secondary), Align::Right);
-    if let Some((center, rings)) = &g.dial {
-        use std::f64::consts::{PI, TAU};
-        for (i, (l, rad)) in lanes.iter().zip(rings).enumerate().rev() {
-            let on = i == sel;
-            let lc = if l.mute { c.text_secondary } else { col(i) };
-            p.circle_stroke(*center, *rad, 1.0, th.tint(if on { 30 } else { 12 }));
-            let n = l.steps.max(1);
-            let at = |j: usize| {
-                let a = -PI / 2.0 + TAU * j as f64 / n as f64;
-                Point::new(center.x + a.cos() * rad, center.y + a.sin() * rad)
-            };
-            let spacing =
-                if rings.len() > 1 { (rings[0] - rings[rings.len() - 1]) / (rings.len() - 1) as f64 } else { 12.0 };
-            let dot = (TAU * rad / n as f64 * 0.32).min(spacing * 0.42).clamp(1.5, 6.0);
-            // the cycle as it plays where the page starts, hand edits and all
-            let base = ((g.page as i64 * PAGE_TICKS.0) / l.rate.0.max(1)) as usize / n * n;
-            let cyc: Vec<(bool, bool)> = (0..n)
-                .map(|j| {
-                    let (look, st) = lane_look(l, &cycles[i], i, base + j, &edits, fixed.as_deref());
-                    (look.on, st.is_some_and(|s| s.velocity >= 0.99) || (st.is_none() && look.velocity >= 0.99))
-                })
-                .collect();
-            if on {
-                let hits: Vec<Point> = (0..n).filter(|j| cyc[*j].0).map(at).collect();
-                if hits.len() > 1 {
-                    let mut pts = hits.clone();
-                    pts.push(hits[0]);
-                    p.polyline(&pts, 1.2, lc.alpha(0.5));
-                }
-            }
-            let cur = playhead.map(|t| (t.0 / l.rate.0.max(1)) as usize % n);
-            for (j, &(hit, acc)) in cyc.iter().enumerate() {
-                let pt = at(j);
-                if hit {
-                    p.circle(pt, dot, if on { lc } else { lc.alpha(0.6) });
-                    if acc {
-                        p.circle_stroke(pt, dot + 1.5, 1.0, c.text_max.alpha(0.8));
-                    }
-                } else {
-                    p.circle(pt, (dot * 0.45).max(1.0), th.tint(if on { 50 } else { 22 }));
-                }
-                if cur == Some(j) && on {
-                    p.circle_stroke(pt, dot + 3.0, 1.2, c.text_max);
-                }
-            }
-        }
-        if let Some(l) = lanes.get(sel) {
-            let name = lane_name(doc, clip.track, l.note);
-            let inner = rings.last().copied().unwrap_or(30.0);
-            if inner > 22.0 || rings.len() == 1 {
-                p.text(center.x, center.y - 7.0, &name, &TextStyle::mono(11.5, c.text_strong).medium(), Align::Center);
-                let ratio = format!("{}/{}", l.hits.min(l.steps), l.steps);
-                let ratio = if l.hits == 0 { format!("{} steps", l.steps) } else { ratio };
-                p.text(center.x, center.y + 8.0, &ratio, &TextStyle::mono(11.0, c.text_secondary), Align::Center);
-            }
+    for (k, sr) in &g.steps_at {
+        let (mut look, _) = lane_look(l, &cycle, g.lane, *k, &edits, fixed.as_deref());
+        let (a, b) = (*k as i64 * l.rate.0, (*k as i64 + 1) * l.rate.0);
+        look.extra = generating && extra.iter().any(|n| n.pitch == l.note && n.start.0 >= a && n.start.0 < b);
+        let cur = playhead.is_some_and(|t| t.0 / l.rate.0.max(1) == *k as i64);
+        let beat = a % PPQ == 0;
+        let hue = if l.mute { c.text_secondary } else { col };
+        step_bar(p, th, *sr, look, hue, cur, beat, view.step == Some(*k), *k + 1);
+        // where the ring comes round again
+        if *k > 0 && *k % l.steps.max(1) == 0 && l.steps != 16 {
+            p.vline(sr.x0 - 1.0, sr.y0, sr.y1, col);
         }
     }
-    // inspector: the selected step
-    let sel_state = view.step.filter(|_| generating).and_then(|k| {
-        lanes.get(sel).map(|l| {
-            l.state(&cycles[sel], sel as u16, k, edits.iter().find(|e| e.lane as usize == sel && e.step as usize == k))
-        })
+    // the picked step's settings, in the same row as the numbers
+    let state = view.step.filter(|_| generating).map(|k| {
+        let e = edits.iter().find(|e| e.lane as usize == g.lane && e.step as usize == k);
+        (k, l.state(&cycle, g.lane as u16, k, e))
     });
-    if let Some((_, first)) = g.inspect.first() {
-        let hy = first.y0 - 9.0;
-        let title = match (view.step, lanes.get(sel)) {
-            (Some(k), Some(l)) if generating => format!("step {} · {}", k + 1, lane_name(doc, clip.track, l.note)),
-            _ if !generating => "fixed: switch to generative to edit steps".into(),
-            _ => "click a step to edit it".into(),
-        };
-        p.text(card.x0 + 12.0, hy, &title, &TextStyle::mono(10.5, c.text_secondary), Align::Left);
-    }
-    for (f, fr) in &g.inspect {
-        let lc = col(sel);
-        let (val, pos) = match &sel_state {
-            Some(st) => (f.show(st), f.pos(st)),
-            None => ("-".into(), 0.0),
-        };
-        field(p, th, *fr, f.label(), &val, pos, sel_state.is_some().then_some(lc), *f == StepField::Flam);
-    }
-    // column labels
-    let head_y = g.lanes_area.y0 - HEAD_H / 2.0;
-    if let Some(l) = g.lanes.first() {
-        p.text(l.name.x0, head_y, "lane", &TextStyle::mono(10.5, c.text_secondary), Align::Left);
-        for (k, fr) in &l.fields {
-            let spec = euclid::spec(k).unwrap();
-            p.text(fr.center().x, head_y, spec.label, &TextStyle::mono(10.5, c.text_secondary), Align::Center);
-        }
-        if let Some((_, first)) = l.cells.first() {
-            let x1 = g.lanes_area.x1 - 30.0;
-            let w = (x1 - first.x0 + 1.5) / 4.0;
-            for b in 0..4 {
-                let x = first.x0 - 1.5 + b as f64 * w;
-                let t = format!("{}.{}", g.page + 1, b + 1);
-                p.text(x + 2.0, head_y, &t, &TextStyle::mono(10.5, c.text_secondary.alpha(0.7)), Align::Left);
+    let left = dial.center.x + (dial.center.x - body.x0);
+    let cy = body.y1 - NAMES_H / 2.0;
+    match &state {
+        Some((k, st)) => {
+            p.text(left + 12.0, cy, &format!("step {}", k + 1), &TextStyle::mono(11.0, c.text_strong), Align::Left);
+            for (f, fr) in &g.inspect {
+                let w = p.text(fr.x0, cy, f.label(), &TextStyle::mono(10.5, c.text_secondary), Align::Left);
+                p.text(fr.x0 + w + 6.0, cy, &f.show(st), &TextStyle::mono(11.0, c.text_max), Align::Left);
             }
         }
-    }
-    let area = g.lanes_area;
-    p.clip(Rect::new(area.x0, area.y0, area.x1, area.y1 + 1.0), |p| {
-        for row in &g.lanes {
-            let i = row.lane;
-            let l = &lanes[i];
-            let lc = if l.mute { c.text_secondary } else { col(i) };
-            let resolved_key = |k: &str| sat_modules::macros::value(doc, g.module, &euclid::key(i, k));
-            if i == sel {
-                p.rrect(row.row, 4.0, th.tint(8));
-            }
-            // mute dot
-            let mc = row.mute.center();
-            if l.mute {
-                p.circle_stroke(mc, 4.5, 1.2, c.text_secondary);
+        None => {
+            let hint = if generating {
+                "click a step to switch it, drag it up for velocity, drag a ring to turn it"
             } else {
-                p.circle(mc, 4.5, lc);
-            }
-            let size = if row.row.height() < 26.0 { 11.0 } else { 12.0 };
-            let name = lane_name(doc, clip.track, l.note);
-            let st = TextStyle::mono(size, if l.mute { c.text_secondary } else { c.text_strong });
-            p.text_fit(row.name.x0 + 4.0, row.name.center().y, &name, &st, NAME_W - 8.0);
-            for (k, fr) in &row.fields {
-                let spec = euclid::spec(k).unwrap();
-                let v = resolved_key(k)
-                    .unwrap_or_else(|| resolved.params.get(&euclid::key(i, k)).copied().unwrap_or(spec.default));
-                p.rrect(*fr, 3.0, c.bg_control);
-                let st = TextStyle::mono(11.0, if generating { c.text_strong } else { c.text_secondary });
-                p.text(fr.center().x, fr.center().y, &spec.show(v), &st, Align::Center);
-            }
-            // cycle starts: a tick where the lane's pattern comes round again
-            let n = l.steps.max(1);
-            for (k, cr) in &row.cells {
-                let (mut look, _) = lane_look(l, &cycles[i], i, *k, &edits, fixed.as_deref());
-                let (a, b) = (*k as i64 * l.rate.0, (*k as i64 + 1) * l.rate.0);
-                look.extra = generating && extra.iter().any(|n| n.pitch == l.note && n.start.0 >= a && n.start.0 < b);
-                let cur = playhead.is_some_and(|t| t.0 / l.rate.0.max(1) == *k as i64);
-                let beat = (*k as i64 * l.rate.0) % PPQ == 0;
-                lane_cell(p, th, *cr, look, lc, cur, beat, view.step == Some(*k) && i == sel);
-                if *k % n == 0 && n != 16 && *k > 0 {
-                    p.vline(cr.x0 - 1.5, cr.y0 - 2.0, cr.y1 + 2.0, lc.alpha(0.7));
-                }
-            }
-            // remove
-            let rc = row.remove.center();
-            let xc = c.text_secondary.alpha(if lanes.len() > 1 { 0.8 } else { 0.25 });
-            p.line(Point::new(rc.x - 4.0, rc.y - 4.0), Point::new(rc.x + 4.0, rc.y + 4.0), 1.2, xc);
-            p.line(Point::new(rc.x - 4.0, rc.y + 4.0), Point::new(rc.x + 4.0, rc.y - 4.0), 1.2, xc);
-        }
-    });
-    if let Some(a) = g.add_lane {
-        button(p, th, a, "+ lane", false);
-        let hint = "click: on/off · drag ↕: velocity · shift-click: flam · alt-click: ratchet";
-        let st = TextStyle::mono(10.5, c.text_secondary.alpha(0.8));
-        p.text_fit(a.x1 + 16.0, a.center().y, hint, &st, area.x1 - a.x1 - 24.0);
-    }
-    if g.max_scroll > 0.0 {
-        let k = area.height() / (area.height() + g.max_scroll);
-        let h = (area.height() * k).max(16.0);
-        let y = area.y0 + (area.height() - h) * (view.scroll.clamp(0.0, g.max_scroll) / g.max_scroll);
-        p.rrect(Rect::new(area.x1 + 2.0, y, area.x1 + 5.0, y + h), 1.5, th.tint(40));
-    }
-}
-
-/// A small value field with a fill showing `pos` (0–1).
-#[allow(clippy::too_many_arguments)]
-fn field(p: &mut Painter<'_>, th: &Theme, r: Rect, label: &str, val: &str, pos: f64, col: Option<Rgba>, toggle: bool) {
-    let c = &th.c;
-    p.rrect(r, 3.0, c.bg_control);
-    if let Some(col) = col {
-        if toggle {
-            if pos >= 0.5 {
-                p.rrect(r, 3.0, col.alpha(0.35));
-            }
-        } else {
-            let w = (r.width() - 4.0) * pos.clamp(0.0, 1.0);
-            p.rrect(Rect::new(r.x0 + 2.0, r.y1 - 4.0, r.x0 + 2.0 + w, r.y1 - 2.0), 1.0, col);
+                "fixed steps: switch to generative to turn rings and edit steps"
+            };
+            let right = g.fields.iter().map(|f| f.1.x0).fold(left, f64::max) - KNOBS_W / 2.0;
+            p.text_fit(left + 12.0, cy, hint, &TextStyle::mono(10.5, c.text_secondary), right - left - 20.0);
         }
     }
-    let st = TextStyle::mono(9.5, c.text_secondary);
-    p.text(r.center().x, r.y0 + 8.0, label, &st, Align::Center);
-    let st = TextStyle::mono(11.0, if col.is_some() { c.text_strong } else { c.text_secondary.alpha(0.6) });
-    p.text(r.center().x, r.y1 - 10.0, val, &st, Align::Center);
+    // hairlines between the parts
+    let right = body.x1 - KNOBS_W;
+    p.vline(left, body.y0, body.y1, line);
+    p.vline(right, body.y0, body.y1, line);
+    p.hline(body.x0, left, body.y1 - NUMS_H, line);
+    p.hline(left, right, names_y, line);
+    p.hline(left, right, body.y1 - NAMES_H, line);
 }
 
-/// One euclid step.
-#[allow(clippy::too_many_arguments)]
-fn lane_cell(p: &mut Painter<'_>, th: &Theme, r: Rect, l: Look, col: Rgba, current: bool, beat: bool, selected: bool) {
-    let c = &th.c;
-    let base = if current {
-        th.grey(0x30)
-    } else if beat {
-        th.grey(0x1d)
-    } else {
-        th.grey(0x16)
+/// One step of a ring: does it play, and how loud.
+pub type RingStep = (bool, f32);
+
+/// The steps of each ring of euclid `m`, one turn of it, as they play in
+/// `clip` with its hand edits: the turn that `from` (in ticks) falls in.
+/// The second of each pair is false on muted rings.
+pub fn rings(
+    doc: &Document,
+    m: &Module,
+    clip: Option<ClipId>,
+    from: i64,
+    fixed: Option<&[Note]>,
+) -> Vec<(Vec<RingStep>, bool)> {
+    let edits = clip.map(|c| euclid::edits(doc, m.id, c)).unwrap_or_default();
+    let lanes = euclid::lanes(&sat_modules::macros::resolved(doc, m));
+    let ring = |(i, l): (usize, &Lane)| {
+        let n = l.steps.max(1);
+        let base = (from / l.rate.0.max(1)) as usize / n * n;
+        let cycle = l.cycle();
+        let step = |j| {
+            let (look, _) = lane_look(l, &cycle, i, base + j, &edits, fixed);
+            (look.on, look.velocity)
+        };
+        ((0..n).map(step).collect(), !l.mute)
     };
-    p.rrect(r, 3.0, base);
-    if l.on {
-        // velocity fills from the bottom; chance fades it
-        let k = (0.3 + 0.7 * l.velocity.clamp(0.0, 1.0)) as f64;
-        let fill = col.alpha(0.35 + 0.65 * l.chance.clamp(0.0, 1.0));
-        p.rrect(Rect::new(r.x0, r.y1 - r.height() * k, r.x1, r.y1), 3.0, fill);
-        p.rrect(r, 3.0, col.alpha(0.18));
-        if l.velocity >= 0.99 {
-            p.rrect_stroke(r.inset(-1.0), 2.5, 1.0, c.text_max.alpha(0.8));
+    lanes.iter().enumerate().map(ring).collect()
+}
+
+/// Where a euclid's rings are: the first lane's outside.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dial {
+    /// The middle.
+    pub center: Point,
+    /// Each ring's radius.
+    pub rings: Vec<f64>,
+}
+
+impl Dial {
+    /// `n` rings that fill `r`.
+    pub fn new(r: Rect, n: usize) -> Dial {
+        let m = r.width().min(r.height());
+        let outer = m / 2.0 - if m > 180.0 { 14.0 } else { 9.0 };
+        let inner = outer * 0.36;
+        let gap = ((outer - inner) / n.saturating_sub(1).max(1) as f64).min(if m > 180.0 { 26.0 } else { 14.0 });
+        Dial { center: r.center(), rings: (0..n).map(|i| outer - i as f64 * gap).collect() }
+    }
+
+    /// The space between two rings.
+    pub fn gap(&self) -> f64 {
+        match self.rings[..] {
+            [a, b, ..] => a - b,
+            _ => 26.0,
         }
-        if l.ratchet > 1 && r.width() > 8.0 {
-            let n = l.ratchet as usize;
-            let w = (r.width() - 6.0) / n as f64;
-            for j in 1..n {
-                let x = r.x0 + 3.0 + j as f64 * w;
-                p.vline(x, r.y0 + 3.0, r.y1 - 3.0, th.c.bg_base);
+    }
+
+    /// The ring nearest to `pt`, if it is on one.
+    pub fn ring_at(&self, pt: Point) -> Option<usize> {
+        let d = (pt - self.center).hypot();
+        let reach = (self.gap() / 2.0).clamp(4.0, 14.0);
+        let near = self.rings.iter().enumerate().min_by(|a, b| (a.1 - d).abs().total_cmp(&(b.1 - d).abs()))?;
+        ((near.1 - d).abs() <= reach + if near.0 == 0 { 6.0 } else { 0.0 }).then_some(near.0)
+    }
+
+    /// The step of a ring of `n` at `pt`: the first is at the top.
+    pub fn step_at(&self, pt: Point, n: usize) -> usize {
+        let n = n.max(1);
+        (self.turns(pt) * n as f64).round() as usize % n
+    }
+
+    /// How far round `pt` is, clockwise from the top (0-1).
+    pub fn turns(&self, pt: Point) -> f64 {
+        let d = pt - self.center;
+        (d.y.atan2(d.x) / std::f64::consts::TAU + 0.25).rem_euclid(1.0)
+    }
+}
+
+/// What the big dial shows that a card's doesn't: the picked ring, the
+/// step picked on it, and where each ring's playhead is.
+#[derive(Debug, Clone, Default)]
+pub struct DialView {
+    /// The picked ring.
+    pub ring: usize,
+    /// The picked step of it.
+    pub step: Option<usize>,
+    /// The step playing on each ring.
+    pub now: Vec<Option<usize>>,
+}
+
+/// Draws a euclid's rings: an arc for each step, thick where it plays and
+/// as bright as it is loud.
+pub fn draw_dial(
+    p: &mut Painter<'_>,
+    th: &Theme,
+    d: &Dial,
+    rings: &[(Vec<RingStep>, bool)],
+    col: Rgba,
+    view: Option<&DialView>,
+) {
+    use std::f64::consts::{PI, TAU};
+    let c = &th.c;
+    let gap = d.gap();
+    for (i, ((steps, on), rad)) in rings.iter().zip(&d.rings).enumerate() {
+        let picked = view.is_none_or(|v| v.ring == i);
+        // the picked ring stands out; on a card they are all alike
+        let wide = match view {
+            Some(_) if picked => (gap * 0.78).min(17.0),
+            Some(_) => (gap * 0.45).min(9.0),
+            None => (gap * 0.62).min(9.0),
+        };
+        let n = steps.len().max(1);
+        let turn = TAU / n as f64;
+        // steps stay apart, however many there are
+        let half = (turn / 2.0 - 1.2 / rad).max(turn * 0.28);
+        let hue = if *on && picked { col } else { c.text_secondary };
+        let now = view.and_then(|v| v.now.get(i).copied().flatten());
+        for (j, (hit, vel)) in steps.iter().enumerate() {
+            let a = turn * j as f64 - PI / 2.0;
+            let (w, col) = match (*hit, now == Some(j)) {
+                (true, true) => (wide, c.text_max),
+                (true, false) => (wide, hue.alpha(0.35 + 0.65 * vel.clamp(0.0, 1.0))),
+                (false, true) => (wide * 0.6, th.tint(80)),
+                (false, false) if view.is_some() && picked => (wide, th.tint(16)),
+                (false, false) => (1.0, th.tint(if gap < 7.0 { 26 } else { 44 })),
+            };
+            p.arc_flat(d.center, *rad, a - half, half * 2.0, w, col);
+            if picked && view.is_some_and(|v| v.step == Some(j)) {
+                p.arc_flat(d.center, rad + wide / 2.0 + 2.5, a - half, half * 2.0, 2.0, c.text_max);
             }
+        }
+    }
+}
+
+/// One step of the picked ring: a bar as high as it is loud, on its number.
+#[allow(clippy::too_many_arguments)]
+fn step_bar(
+    p: &mut Painter<'_>,
+    th: &Theme,
+    r: Rect,
+    l: Look,
+    col: Rgba,
+    current: bool,
+    beat: bool,
+    picked: bool,
+    number: usize,
+) {
+    let c = &th.c;
+    p.rect(r, if current { th.tint(26) } else { th.tint(if beat { 14 } else { 7 }) });
+    let foot = r.y1 - 16.0;
+    let ink = if picked { c.text_max } else { c.text_secondary };
+    if r.width() > 14.0 || number % 4 == 1 {
+        p.text(r.x0 + 4.0, r.y1 - 8.0, &number.to_string(), &TextStyle::mono(9.5, ink), Align::Left);
+    }
+    if l.on {
+        let h = (foot - r.y0 - 4.0) * l.velocity.clamp(0.03, 1.0) as f64;
+        // a nudged step stands that much off its place
+        let x = l.nudge as f64 * r.width();
+        let bar = Rect::new((r.x0 + x).max(r.x0 - r.width() / 2.0), foot - h, r.x1 + x, foot);
+        // fainter the less likely it plays
+        let fill = col.alpha(0.2 + 0.35 * l.chance.clamp(0.0, 1.0));
+        let n = l.ratchet.max(1) as usize;
+        let w = (bar.width() + 1.0) / n as f64;
+        for j in 0..n {
+            let b = Rect::new(bar.x0 + w * j as f64, bar.y0, bar.x0 + w * (j + 1) as f64 - 1.0, bar.y1);
+            p.rect(b, fill);
+            p.rect(Rect::new(b.x0, b.y0, b.x1, b.y0 + 3.0), if current { c.text_max } else { col });
         }
         if l.flam {
-            p.rect(Rect::new(r.x0 + 2.0, r.y0 + 3.0, r.x0 + 4.0, r.y1 - 3.0), c.text_max.alpha(0.85));
+            p.rect(Rect::new(bar.x0 + 2.0, bar.y0 + 5.0, bar.x0 + 4.0, foot), col);
         }
-        if l.chance < 1.0 && r.height() > 18.0 && r.width() > 22.0 {
-            let st = TextStyle::mono(9.0, c.text_max.alpha(0.85));
-            p.text(r.center().x, r.y0 + 7.0, &format!("{}%", (l.chance * 100.0).round()), &st, Align::Center);
+        if l.chance < 1.0 && r.width() > 24.0 {
+            let st = TextStyle::mono(9.0, c.text_strong);
+            p.text(r.center().x, foot - 8.0, &format!("{}%", (l.chance * 100.0).round()), &st, Align::Center);
         }
-    } else {
-        p.rrect_stroke(r.inset(-0.5), 3.0, 1.0, th.tint(14));
     }
-    if l.nudge != 0.0 {
-        let x = r.center().x + l.nudge as f64 * r.width();
-        p.rect(Rect::new(x - 1.0, r.y1 - 3.0, x + 1.0, r.y1 - 1.0), c.text_max);
-    }
-    if l.added {
-        p.circle(Point::new(r.x1 - 5.0, r.y0 + 5.0), 2.0, c.accent_warning);
-    }
-    if l.extra {
-        p.circle_stroke(Point::new(r.x0 + 6.0, r.y0 + 6.0), 2.5, 1.0, c.accent_warning);
-    }
-    if l.removed {
-        p.line(Point::new(r.x0 + 4.0, r.y1 - 4.0), Point::new(r.x1 - 4.0, r.y0 + 4.0), 1.2, c.text_secondary);
-    }
-    if selected {
-        p.rrect_stroke(r.inset(1.0), 3.5, 1.5, c.accent_primary);
-    } else if current && l.on {
-        p.rrect_stroke(r.inset(0.5), 3.0, 1.5, c.text_max);
-    }
+    edit_mark(p, th, r, l);
 }
 
 fn draw_turing(
@@ -935,8 +927,7 @@ fn draw_turing(
 ) {
     let c = &th.c;
     let m = &doc.modules[&g.module];
-    let generating = sat_modules::generating(m);
-    let tools_y1 = r.y0 + TABS_H;
+    let body = Rect::new(r.x0, r.y0 + TABS_H, r.x1, r.y1);
     let notes = sat_modules::effective_notes(doc, g.module, g.clip);
     let pat = doc.pattern(g.module, g.clip);
     let look = |step: usize, pitch: u8| -> Look {
@@ -951,81 +942,53 @@ fn draw_turing(
             ..Look::default()
         }
     };
-    // generator card
-    let card = Rect::new(r.x0 + 8.0, tools_y1 + 8.0, r.x0 + GEN_W, r.y1 - 8.0);
-    p.rrect(card, 6.0, c.bg_field);
-    p.rrect_stroke(card.inset(-0.5), 6.0, 1.0, c.border_default);
-    p.text(card.x0 + 12.0, card.y0 + 16.0, &m.name, &TextStyle::mono(12.0, c.text_max).medium(), Align::Left);
-    let sub = if generating { "generator + edits" } else { "fixed steps" };
-    p.text(card.x1 - 12.0, card.y0 + 16.0, sub, &TextStyle::mono(11.0, c.text_secondary), Align::Right);
     let col = th.track(clip_ref.color.0);
-    for (key, kr) in &g.knobs {
-        let spec = sat_modules::spec(&m.kind, key).unwrap();
-        let v = sat_modules::macros::value(doc, m.id, key).unwrap_or(spec.default);
-        let kc = if generating { col } else { c.text_secondary };
-        p.text(kr.center().x, kr.y0 + 6.0, spec.label, &TextStyle::mono(10.5, c.text_secondary), Align::Center);
-        let size = (kr.height() - 30.0).clamp(18.0, 44.0);
-        controls::knob(p, th, Point::new(kr.center().x, kr.y0 + 14.0 + size / 2.0), size, spec.pos(v), kc);
-        let vy = (kr.y0 + 20.0 + size).min(kr.y1 - 4.0);
-        p.text(kr.center().x, vy, &spec.show(v), &TextStyle::mono(11.0, c.text_strong), Align::Center);
+    let value = |k: &str| {
+        let spec = sat_modules::spec(&m.kind, k).unwrap();
+        (spec, sat_modules::macros::value(doc, m.id, k).unwrap_or(spec.default))
+    };
+    // the knobs only shape a pattern that still generates
+    let ink = if sat_modules::generating(m) { c.text_strong } else { c.text_secondary };
+    for (k, kr) in &g.knobs {
+        let (spec, v) = value(k);
+        controls::knob_at(p, th, *kr, spec.label, spec.pos(v), &spec.show(v), ink);
     }
-    let Some(first) = g.cells.first() else { return };
-    let y = first.rect.center().y;
-    p.text(card.x1 + 16.0, y, "trigs", &TextStyle::mono(11.0, c.text_secondary), Align::Left);
-    let ny = first.rect.y1 + 16.0;
-    p.text(card.x1 + 16.0, ny, "note", &TextStyle::mono(11.0, c.text_secondary), Align::Left);
-    // each step has a pitch: a tick shows how high
+    for (k, dr) in &g.drops {
+        let (spec, v) = value(k);
+        p.text_fit(dr.x0, dr.y0 - 8.0, spec.label, &TextStyle::mono(9.5, c.text_secondary), dr.width());
+        crate::face::drop_box(p, th, *dr, "", &spec.show(v));
+    }
+    p.vline(body.x0 + GEN_W, body.y0, body.y1, c.border_default);
+    // each step stands as high as its pitch
     let (lo, hi) = g.cells.iter().fold((127u8, 0u8), |(a, b), c| (a.min(c.pitch), b.max(c.pitch)));
+    let span = (hi.max(lo) - lo).max(12) as f64;
     for cell in &g.cells {
         let l = look(cell.step, cell.pitch);
-        step_cell(p, th, cell, l, col, cur == Some(cell.step));
-        if hi > lo {
-            let k = (cell.pitch - lo) as f64 / (hi - lo) as f64;
-            let y = cell.rect.y1 - 6.0 - k * (cell.rect.height() - 12.0);
-            let tick = if l.on { c.text_max.alpha(0.85) } else { c.text_secondary.alpha(0.45) };
-            p.rect(Rect::new(cell.rect.x0 + 5.0, y - 1.0, cell.rect.x1 - 5.0, y + 1.0), tick);
+        let r = cell.rect;
+        let now = cur == Some(cell.step);
+        p.rect(r, if now { th.tint(26) } else { th.tint(if cell.step % 4 == 0 { 14 } else { 7 }) });
+        let foot = r.y1 - 18.0;
+        let y = foot - 6.0 - (cell.pitch.saturating_sub(lo)) as f64 / span * (foot - r.y0 - 16.0);
+        if l.on {
+            p.rect(Rect::new(r.x0, y, r.x1, foot), col.alpha(0.12 + 0.35 * l.velocity.clamp(0.0, 1.0)));
+            p.rect(Rect::new(r.x0, y, r.x1, y + 3.0), if now { c.text_max } else { col });
+        } else {
+            p.rect(Rect::new(r.x0, y, r.x1, y + 1.0), th.tint(50));
         }
-        let st = TextStyle::mono(10.5, if l.on { c.text_strong } else { c.text_secondary.alpha(0.5) });
-        p.text(cell.rect.center().x, ny, &note_name(cell.pitch), &st, Align::Center);
-    }
-    // legend
-    let ly = r.y1 - 18.0;
-    let mut lx = card.x1 + 64.0;
-    for (k, colr) in [("hit", col), ("accent", c.text_max), ("added", c.accent_warning), ("removed", c.text_secondary)]
-    {
-        p.rrect(Rect::new(lx, ly - 4.0, lx + 8.0, ly + 4.0), 2.0, colr);
-        lx += 14.0 + p.text(lx + 14.0, ly, k, &TextStyle::mono(10.5, c.text_secondary), Align::Left) + 16.0;
+        let ink = if l.on { c.text_strong } else { c.text_secondary.alpha(0.6) };
+        p.text_fit(r.x0 + 4.0, r.y1 - 9.0, &note_name(cell.pitch), &TextStyle::mono(9.5, ink), r.width() - 12.0);
+        edit_mark(p, th, r, l);
     }
 }
 
-fn step_cell(p: &mut Painter<'_>, th: &Theme, cell: &Cell, l: Look, col: Rgba, current: bool) {
-    let c = &th.c;
-    let r = cell.rect;
-    let beat = cell.step % 4 == 0;
-    let base = if current {
-        th.grey(0x30)
-    } else if beat {
-        th.grey(0x1d)
-    } else {
-        th.grey(0x16)
-    };
-    p.rrect(r, 3.0, base);
-    if l.on {
-        let k = 0.35 + 0.65 * l.velocity.clamp(0.0, 1.0);
-        p.rrect(r, 3.0, col.mix(th.c.bg_surface, k));
-        if l.velocity >= 0.99 {
-            p.rrect_stroke(r.inset(-1.0), 2.5, 1.0, c.text_max.alpha(0.8));
-        }
-    } else {
-        p.rrect_stroke(r.inset(-0.5), 3.0, 1.0, th.tint(14));
-    }
+/// The dot on a step set by hand: filled where one was put, open where one
+/// was taken away.
+fn edit_mark(p: &mut Painter<'_>, th: &Theme, r: Rect, l: Look) {
+    let at = Point::new(r.x1 - 6.0, r.y1 - 8.0);
     if l.added {
-        p.circle(Point::new(r.x1 - 5.0, r.y0 + 5.0), 2.5, c.accent_warning);
+        p.circle(at, 2.0, th.c.accent_warning);
     }
     if l.removed {
-        p.line(Point::new(r.x0 + 4.0, r.y1 - 4.0), Point::new(r.x1 - 4.0, r.y0 + 4.0), 1.2, c.text_secondary);
-    }
-    if current && l.on {
-        p.rrect_stroke(r.inset(0.5), 3.0, 1.5, c.text_max);
+        p.circle_stroke(at, 2.0, 1.0, th.c.accent_warning);
     }
 }

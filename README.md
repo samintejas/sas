@@ -23,16 +23,18 @@ The chord builder is a source that plays a chord progression in a key,
 like a chord-progression plugin: each clip holds its own progression,
 stored relative to the key (diatonic chords by scale degree, so they follow
 the scale; borrowed chords fixed), and the key is the project's or its own.
-Its editor shows the key's triads, sevenths and the chords borrowed from
-the parallel key as pads, sixteen common progressions to lay over the clip,
-and the progression as a lane of chords to select, invert, move an octave,
-lengthen or remove. Its knobs set octave, voicing (close, drop 2, drop 3,
-spread, open), voice leading, a bass note, the rhythm (held, pulsed,
-off-beat, charleston, push, arps), strum, gate, velocity and swing. A pad
-plays its chord live while held (and with write on, adds it or replaces the
-selected chord); keys 1 to 7 play the triads, with shift the sevenths and
-with alt the borrowed chords. "to piano roll" drops the clip's chords into
-a piano roll as notes and feeds the clip from it.
+Its editor has a circle of fifths (the key's chords lit, the best next ones
+marked), the key's triads, sevenths and ninths and the chords borrowed from
+the parallel key as pads, a bar under each pad for how well it follows the
+current chord, sixteen common progressions to lay over the clip, and the
+progression with the notes each chord plays, to select, invert, move an
+octave, lengthen or remove. Its choices and knobs set voicing (close, drop 2,
+drop 3, spread, open), the rhythm (held, pulsed, off-beat, charleston, push,
+arps), strum, a bass note, voice leading (smooth), octave, gate, velocity and
+swing. A chord plays live while held (and with write on, is added or replaces
+the selected chord); keys 1 to 7 play the triads, with shift the sevenths,
+with alt the borrowed chords and with both the ninths. The clip's settings
+write its chords down in a piano roll as notes.
 Phase 4 (instrument + fx grids) is done: each track's instrument grid is a
 patchable voice (note in, vco, noise, mixer, filter, adsr, vca, lfo, voice out,
 ring mod, wavefolder, and control utilities: cv mix, attenuverter, quantizer,
@@ -372,10 +374,11 @@ the budget the demo set takes, per callback size:
 | mixer: a group's arrow | fold its tracks away, in the mixer and the track list alike |
 | a parameter row with a macro badge (m1–m16) | drag it to play its macro |
 | fx grid: + module, the power icon, dragging between ports | add an effect just before out (an empty grid gets its in and out), bypass it, reroute (split, mix, side chain) |
-| euclid: a lane's settings, its dot, + lane, x | drag note, steps, pulses, rotation, accents, rate, velocity, swing or gate; mute it; add a lane (the next drum rack pad); remove it. A lane with 0 pulses is a plain step row |
+| euclid: click a ring, a step on it, drag it | pick that sound; put a hit there or take it away; turn the ring (its hand edits come along). The row under the circle drags hits, steps and turn; the names over the steps pick, mute, add and remove sounds; the knobs on the right set note, rate, velocity, gate, accents and swing. A sound with 0 hits is a plain step row |
 | euclid: click a step, drag it up or down, Shift-click, Alt-click, the bar buttons | force it on or off, set its velocity, flam it, ratchet it (2, 3, 4 hits), show another bar |
-| euclid: the dial card's fields, wheel over the dial | set the selected step's velocity, chance, ratchet, nudge, flam (double-click resets); turn the selected lane's pulses (Shift: rotation) |
-| turing: drag a knob, click a step | change steps, change, low, range, scale, dens, rate, gate, vel or reseed; add or remove that step's note as a hand edit |
+| euclid: the row under the steps, wheel over the circle | set the selected step's velocity, chance, ratchet, nudge, flam (double-click resets); change the picked ring's hits (Shift: turn) |
+| turing: drag a knob, pick from a list, click a step | change steps, change, low, range, density, gate, velocity, key, rate or reseed; add or remove that step's note as a hand edit. Each step stands as high as its pitch |
+| a module's display: drag its handles | shape it where you see it: a filter's cutoff and resonance, an envelope's stages, an eq's bands, a delay's time and feedback, and so on. Click a sampler's or wavetable's sound name to load a file |
 | euclid: clear, bake, generative / fixed | drop the hand edits, fix generator and edits into plain steps, switch between them |
 | wheel, Shift+wheel, Ctrl+wheel | scroll tracks (or the mixer), scroll time, zoom |
 | arrange: Alt+wheel, Alt+Shift+wheel, drag a header's bottom edge (double-click resets) | every row taller or shorter, only the row under the pointer, resize that row (track or automation lane); tall clips show their length, velocity, octave lines and automation |
