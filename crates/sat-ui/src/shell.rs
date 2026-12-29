@@ -287,6 +287,8 @@ pub struct Frame<'a> {
     pub drag_clip: Option<DragClip>,
     /// The automation clip editor's point being dragged.
     pub auto_point: Option<usize>,
+    /// Whether stretched audio is still being rendered.
+    pub stretching: bool,
     /// An open right-click menu.
     pub context: Option<&'a crate::context::ContextMenu>,
 }
@@ -671,7 +673,8 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
                         })
                     }
                     _ if audio.is_some() => {
-                        ae = audio.and_then(|c| crate::audio_edit::draw(p, th, f.doc, c, f.sounds, sl.panel))
+                        ae = audio
+                            .and_then(|c| crate::audio_edit::draw(p, th, f.doc, c, f.sounds, f.stretching, sl.panel))
                     }
                     Some(sat_modules::Editor::Euclid | sat_modules::Editor::Turing) => {
                         sg = steps::draw(p, th, f.doc, clip, pick, f.steps, &f.transport, sl.panel)

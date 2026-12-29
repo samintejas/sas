@@ -42,6 +42,7 @@ dirs = "6"
 hound = "3.5"
 thread-priority = "3"
 midir = "0.11"
+midly = { version = "0.5.3", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -51,3 +52,7 @@ all = { level = "warn", priority = -1 }
 
 [profile.release]
 debug = 1
+
+# offline work on sounds is far too slow unoptimised
+[profile.dev.package.sat-dsp]
+opt-level = 3

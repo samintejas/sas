@@ -44,6 +44,8 @@ pub struct WarpMap {
     pub points: Vec<(i64, f64)>,
     /// Time stretch (pitch kept) rather than varispeed.
     pub stretch: bool,
+    /// Frequency factor of a stretched sound (1 as it is, 2 an octave up).
+    pub pitch: f64,
     /// Timeline samples where the sound's transients land, rising. The
     /// stretcher starts its grains afresh at each, so hits stay sharp.
     pub onsets: Vec<i64>,
@@ -78,6 +80,7 @@ impl WarpMap {
         if !self.stretch {
             return sound.at(self.frame_at(t as f64));
         }
+        let ratio = ratio * self.pitch;
         let i = self.onsets.partition_point(|&o| o <= t);
         let anchor = i.checked_sub(1).map(|k| self.onsets[k]);
         let (mut l, mut r) = self.grains(sound, anchor, t, ratio);
@@ -551,7 +554,8 @@ mod tests {
     }
 
     fn warped(sound: Arc<Sample>, len: i64, speed: f64, stretch: bool) -> AudioPlayer {
-        let map = WarpMap { points: vec![(0, 0.0), (len, len as f64 * speed)], stretch, onsets: Vec::new() };
+        let map =
+            WarpMap { points: vec![(0, 0.0), (len, len as f64 * speed)], stretch, pitch: 1.0, onsets: Vec::new() };
         AudioPlayer::new(vec![AudioSeg {
             at: 0,
             len,

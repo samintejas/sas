@@ -89,6 +89,51 @@ pub fn encode(path: &Path, s: &Sample) -> Result<(), DiskError> {
     Ok(())
 }
 
+/// A stereo 32-bit float WAV written as it is rendered, so that many long
+/// ones can be written at once without keeping them in memory.
+pub struct WavOut {
+    w: hound::WavWriter<io::BufWriter<fs::File>>,
+    tmp: PathBuf,
+    path: PathBuf,
+    loud: bool,
+}
+
+impl WavOut {
+    /// Starts the file at `path`; it appears there once finished.
+    pub fn create(path: &Path, rate: u32) -> Result<WavOut, DiskError> {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: rate.max(1),
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let tmp = path.with_extension("wav.tmp");
+        Ok(WavOut { w: hound::WavWriter::create(&tmp, spec)?, tmp, path: path.into(), loud: false })
+    }
+
+    /// Adds samples.
+    pub fn write(&mut self, l: &[f32], r: &[f32]) -> Result<(), DiskError> {
+        for (l, r) in l.iter().zip(r) {
+            self.loud |= *l != 0.0 || *r != 0.0;
+            self.w.write_sample(*l)?;
+            self.w.write_sample(*r)?;
+        }
+        Ok(())
+    }
+
+    /// Finishes the file and puts it in place, unless nothing but silence
+    /// was written: then no file is left. Returns whether one is.
+    pub fn finish(self) -> Result<bool, DiskError> {
+        self.w.finalize()?;
+        if self.loud {
+            fs::rename(&self.tmp, &self.path)?;
+        } else {
+            fs::remove_file(&self.tmp)?;
+        }
+        Ok(self.loud)
+    }
+}
+
 /// A file name for a new sound: its name made safe, plus part of its id.
 fn file_name(name: &str, id: AudioId) -> String {
     let safe: String = name

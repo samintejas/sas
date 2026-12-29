@@ -17,6 +17,18 @@ pub enum Act {
     SaveAs,
     ExportSong,
     ExportLoop,
+    /// A WAV for each part of the mix, groups as one.
+    ExportStems,
+    /// A WAV for every track.
+    ExportTracks,
+    /// The arrangement's notes as a MIDI file.
+    ExportMidi,
+    /// A sound or a MIDI file onto new tracks.
+    Import,
+    /// The clip's notes as a MIDI file.
+    ClipMidi,
+    /// The audio clip written down as notes.
+    ClipToMidi,
     // clips
     Split,
     Duplicate,

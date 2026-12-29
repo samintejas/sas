@@ -591,6 +591,14 @@ impl Engine {
         }
     }
 
+    /// What strip or bus `node` put out in the last block processed, for
+    /// renders that keep more than the mix, and how many samples late it
+    /// is. Call it after [`Engine::process`] with no more frames than one
+    /// block holds.
+    pub fn node_output(&mut self, node: NodeId) -> Option<(&Buf, usize)> {
+        self.sched.node_output(node)
+    }
+
     /// Runs one block of `n` frames, splitting it where the loop wraps.
     fn run_block(&mut self, n: usize) {
         let mut off = 0;

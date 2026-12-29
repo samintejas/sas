@@ -998,11 +998,36 @@ pub struct AudioClip {
 /// How a warped clip changes speed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum WarpMode {
-    /// Time stretch: pitch stays, speed follows the tempo.
+    /// Time stretch in grains cut at the sound's transients, which stay
+    /// sharp: for drums and loops.
     #[default]
     Stretch,
+    /// Time stretch in grains that follow the wave: for one voice at a
+    /// time, such as singing or a bass.
+    Tones,
+    /// Time stretch partial by partial: for chords and whole mixes.
+    Complex,
     /// Varispeed: pitch follows the speed, like a tape.
     Repitch,
+}
+
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+
+impl WarpMode {
+    /// Every mode, as listed in menus.
+    pub const ALL: [WarpMode; 4] = [WarpMode::Stretch, WarpMode::Tones, WarpMode::Complex, WarpMode::Repitch];
+
+    /// How it is shown.
+    pub fn label(self) -> &'static str {
+        match self {
+            WarpMode::Stretch => "beats",
+            WarpMode::Tones => "tones",
+            WarpMode::Complex => "complex",
+            WarpMode::Repitch => "repitch",
+        }
+    }
 }
 
 /// A pin: the source time `secs` (seconds into the take, after its offset)
@@ -1021,18 +1046,31 @@ pub struct WarpMarker {
 pub struct Warp {
     /// Tempo the source was played at.
     pub bpm: f32,
-    /// Stretch or repitch.
+    /// How it changes speed.
     #[serde(default)]
     pub mode: WarpMode,
+    /// Pitch shift in semitones (up to [`Warp::MAX_PITCH`] either way); a
+    /// repitched clip has the pitch its speed gives it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pitch: f32,
     /// Pins, increasing in both tick and secs.
     #[serde(default)]
     pub markers: Vector<WarpMarker>,
 }
 
 impl Warp {
+    /// Most semitones a clip can be shifted, up or down.
+    pub const MAX_PITCH: f32 = 24.0;
+
     /// A warp at `bpm` with no pins.
     pub fn at(bpm: f32) -> Warp {
-        Warp { bpm, mode: WarpMode::Stretch, markers: Vector::new() }
+        Warp { bpm, mode: WarpMode::Stretch, pitch: 0.0, markers: Vector::new() }
+    }
+
+    /// The frequency factor heard besides that of the speed: 1 unless it
+    /// is shifted (a repitched clip never is).
+    pub fn pitch_factor(&self) -> f64 {
+        if self.mode == WarpMode::Repitch || self.pitch == 0.0 { 1.0 } else { 2f64.powf(self.pitch as f64 / 12.0) }
     }
 
     /// Seconds of source per tick at the source tempo.
@@ -1116,6 +1154,7 @@ impl Warp {
     pub fn valid(&self) -> bool {
         self.bpm.is_finite()
             && (20.0..=999.0).contains(&self.bpm)
+            && (-Warp::MAX_PITCH..=Warp::MAX_PITCH).contains(&self.pitch)
             && self.markers.iter().all(|p| p.secs.is_finite())
             && self.markers.iter().zip(self.markers.iter().skip(1)).all(|(a, b)| a.tick < b.tick && a.secs < b.secs)
     }
