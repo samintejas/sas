@@ -51,13 +51,23 @@ fn stems(doc: &sat_doc::Document, which: sat_compile::Stems) -> Vec<(sat_doc::Tr
     let mut out: Vec<_> = tracks.iter().map(|t| (*t, Vec::new())).collect();
     let (sounds, stretches) = (sat_compile::Sounds::new(), sat_compile::Stretches::new());
     let span = (Ticks::ZERO, sat_compile::song_end(doc), true);
-    let len = sat_compile::render_stems(doc, &sounds, &sat_compile::NoPlugins, &stretches, SR, span, &tracks, {
-        let out = &mut out;
-        move |k, l, _| {
-            out[k].1.extend_from_slice(l);
-            Ok::<(), sat_compile::CompileError>(())
-        }
-    })
+    let len = sat_compile::render_stems(
+        doc,
+        &sounds,
+        &sat_compile::NoPlugins,
+        &stretches,
+        SR,
+        span,
+        &tracks,
+        &sat_compile::Progress::new(),
+        {
+            let out = &mut out;
+            move |k, l, _| {
+                out[k].1.extend_from_slice(l);
+                Ok::<(), sat_compile::CompileError>(())
+            }
+        },
+    )
     .unwrap();
     assert!(out.iter().all(|s| s.1.len() == len), "stems are equally long");
     out

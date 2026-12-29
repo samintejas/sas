@@ -93,10 +93,21 @@ pub fn encode(path: &Path, s: &Sample) -> Result<(), DiskError> {
 /// A stereo 32-bit float WAV written as it is rendered, so that many long
 /// ones can be written at once without keeping them in memory.
 pub struct WavOut {
-    w: hound::WavWriter<io::BufWriter<fs::File>>,
+    w: Option<hound::WavWriter<io::BufWriter<fs::File>>>,
     tmp: PathBuf,
     path: PathBuf,
     loud: bool,
+    finished: bool,
+}
+
+impl Drop for WavOut {
+    /// One given up half way leaves nothing behind.
+    fn drop(&mut self) {
+        if !self.finished {
+            self.w = None;
+            let _ = fs::remove_file(&self.tmp);
+        }
+    }
 }
 
 impl WavOut {
@@ -109,28 +120,38 @@ impl WavOut {
             sample_format: hound::SampleFormat::Float,
         };
         let tmp = path.with_extension("wav.tmp");
-        Ok(WavOut { w: hound::WavWriter::create(&tmp, spec)?, tmp, path: path.into(), loud: false })
+        Ok(WavOut {
+            w: Some(hound::WavWriter::create(&tmp, spec)?),
+            tmp,
+            path: path.into(),
+            loud: false,
+            finished: false,
+        })
     }
 
     /// Adds samples.
     pub fn write(&mut self, l: &[f32], r: &[f32]) -> Result<(), DiskError> {
+        let Some(w) = &mut self.w else { return Ok(()) };
         for (l, r) in l.iter().zip(r) {
             self.loud |= *l != 0.0 || *r != 0.0;
-            self.w.write_sample(*l)?;
-            self.w.write_sample(*r)?;
+            w.write_sample(*l)?;
+            w.write_sample(*r)?;
         }
         Ok(())
     }
 
     /// Finishes the file and puts it in place, unless nothing but silence
     /// was written: then no file is left. Returns whether one is.
-    pub fn finish(self) -> Result<bool, DiskError> {
-        self.w.finalize()?;
+    pub fn finish(mut self) -> Result<bool, DiskError> {
+        if let Some(w) = self.w.take() {
+            w.finalize()?;
+        }
         if self.loud {
             fs::rename(&self.tmp, &self.path)?;
         } else {
             fs::remove_file(&self.tmp)?;
         }
+        self.finished = true;
         Ok(self.loud)
     }
 }
@@ -162,6 +183,22 @@ pub struct Pool {
     sounds: Sounds,
     overviews: HashMap<AudioId, Vec<(f32, f32)>>,
     onsets: HashMap<AudioId, Vec<u64>>,
+}
+
+/// A sound with what the pool keeps beside it worked out, which takes a
+/// moment for a long one (any thread can do it).
+#[derive(Debug, Clone)]
+pub struct Ready {
+    sample: Arc<Sample>,
+    overview: Vec<(f32, f32)>,
+    onsets: Vec<u64>,
+}
+
+impl Ready {
+    /// Works them out for `sample`.
+    pub fn new(sample: Sample) -> Ready {
+        Ready { overview: overview(&sample), onsets: sat_engine::onsets(&sample, 0.5), sample: Arc::new(sample) }
+    }
 }
 
 /// Frames per entry of a sound's overview.
@@ -215,30 +252,35 @@ impl Pool {
 
     /// Adds a frozen track render; it is saved in the bundle's `freeze/`
     /// folder rather than `audio/`.
-    pub fn add_frozen(&mut self, name: &str, sample: Sample) -> AudioFile {
-        let mut f = self.add(name, sample);
+    pub fn add_frozen(&mut self, name: &str, sound: Ready) -> AudioFile {
+        let mut f = self.add_ready(AudioId::new(), name, sound);
         f.file = format!("{FREEZE_DIR}/{}", f.file);
         f
     }
 
     /// Like [`Pool::add`] with a fixed id, for reproducible projects.
     pub fn add_with_id(&mut self, id: AudioId, name: &str, sample: Sample) -> AudioFile {
+        self.add_ready(id, name, Ready::new(sample))
+    }
+
+    fn add_ready(&mut self, id: AudioId, name: &str, sound: Ready) -> AudioFile {
+        let sample = &sound.sample;
         let f = AudioFile {
             id,
             name: name.into(),
             file: file_name(name, id),
             rate: sample.rate.round().max(1.0) as u32,
-            channels: if is_mono(&sample) { 1 } else { 2 },
+            channels: if is_mono(sample) { 1 } else { 2 },
             frames: sample.frames() as u64,
         };
-        self.insert(id, sample);
+        self.insert(id, sound);
         f
     }
 
-    fn insert(&mut self, id: AudioId, sample: Sample) {
-        self.overviews.insert(id, overview(&sample));
-        self.onsets.insert(id, sat_engine::onsets(&sample, 0.5));
-        self.sounds.insert(id, Arc::new(sample));
+    fn insert(&mut self, id: AudioId, sound: Ready) {
+        self.overviews.insert(id, sound.overview);
+        self.onsets.insert(id, sound.onsets);
+        self.sounds.insert(id, sound.sample);
     }
 
     /// Where a sound's transients start, in frames (see [`sat_engine::onsets`]).
@@ -268,7 +310,7 @@ impl Pool {
                 continue;
             }
             match decode(&path_in(bundle, f)) {
-                Ok(s) => self.insert(f.id, s),
+                Ok(s) => self.insert(f.id, Ready::new(s)),
                 Err(e) => failed.push((f.name.clone(), e)),
             }
         }

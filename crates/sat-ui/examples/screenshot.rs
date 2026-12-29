@@ -1149,6 +1149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pop,
         pointer: vello::kurbo::Point::new(700.0, 300.0),
         status: "built-in output @ 48000 Hz",
+        job: None,
         midi: std::env::var("SAT_MIDI_LIT").ok().map(|v| v == "1"),
         midi_map: std::env::var("SAT_MIDI_MAP").ok().map(|v| (!v.is_empty()).then_some(v)),
         ui_scale: scale_ui,

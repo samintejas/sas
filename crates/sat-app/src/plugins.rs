@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use sat_doc::{Document, ModuleId};
 use sat_plug::{PlugHost, Status};
@@ -77,26 +78,24 @@ impl Hosts {
         h
     }
 
-    /// Hosts for an offline render of `doc` that start where these live
-    /// plugins are now (their current state, not the last saved one).
-    pub fn render_copy(&mut self, doc: &Document, rate: f64) -> Hosts {
-        let mut r = Hosts::for_render(doc, rate, self.bundle.as_deref());
-        let tmp = std::env::temp_dir().join(format!("sat-render-{}.state", std::process::id()));
+    /// Where the live plugins are now (their current state, not the last
+    /// saved one), for an offline render to start its own from.
+    pub fn now(&mut self) -> Now {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        let mut now = Now { bundle: self.bundle.clone(), states: Vec::new() };
         for (id, slot) in &mut self.slots {
             let Some(live) = slot.host.as_mut() else { continue };
             if live.status() != Status::Running {
                 continue;
             }
-            let Some(copy) = r.slots.get_mut(id).and_then(|s| s.host.as_mut()) else { continue };
             // a plugin without state support renders from its knobs alone
-            if live.save_state(&tmp).is_ok()
-                && let Err(e) = copy.load_state(&tmp)
-            {
-                eprintln!("plugin {}: {e}", live.hello.name);
+            let tmp = std::env::temp_dir().join(format!("sat-render-{}-{n}-{id}.state", std::process::id()));
+            if live.save_state(&tmp).is_ok() {
+                now.states.push((*id, tmp));
             }
         }
-        let _ = std::fs::remove_file(&tmp);
-        r
+        now
     }
 
     /// Sets the bundle plugin states are saved in and restored from.
@@ -234,6 +233,34 @@ impl Hosts {
     }
 }
 
+/// The states of a project's plugins at one moment.
+pub struct Now {
+    bundle: Option<PathBuf>,
+    states: Vec<(ModuleId, PathBuf)>,
+}
+
+impl Now {
+    /// Starts hosts from here for an offline render of `doc`.
+    pub fn start(&self, doc: &Document, rate: f64) -> Hosts {
+        let mut r = Hosts::for_render(doc, rate, self.bundle.as_deref());
+        for (id, state) in &self.states {
+            let Some(copy) = r.slots.get_mut(id).and_then(|s| s.host.as_mut()) else { continue };
+            if let Err(e) = copy.load_state(state) {
+                eprintln!("plugin {}: {e}", copy.hello.name);
+            }
+        }
+        r
+    }
+}
+
+impl Drop for Now {
+    fn drop(&mut self) {
+        for (_, state) in &self.states {
+            let _ = std::fs::remove_file(state);
+        }
+    }
+}
+
 impl sat_compile::Plugins for Hosts {
     fn processor(&self, module: ModuleId) -> Option<Box<dyn sat_engine::External>> {
         let h = self.slots.get(&module)?.host.as_ref()?;
@@ -286,7 +313,7 @@ mod tests {
         opened.sync(&doc, 48_000.0, 256);
         assert!(!opened.down(m));
         // renders get hosts of their own, offline
-        let mut render = opened.render_copy(&doc, 48_000.0);
+        let mut render = opened.now().start(&doc, 48_000.0);
         assert!(render.offline && !render.down(m));
         std::fs::remove_dir_all(&bundle).ok();
     }
