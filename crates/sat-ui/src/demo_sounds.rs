@@ -349,9 +349,64 @@ pub fn sounds(bar: f32) -> &'static Sounds {
     })
 }
 
+/// The samples the browser offers without any files: name, what it is for
+/// and words that describe it.
+pub const SAMPLES: [(&str, &[&str]); 14] = [
+    ("kick", &["one-shots", "drums", "dark"]),
+    ("rim", &["one-shots", "drums", "warm"]),
+    ("snare", &["one-shots", "drums", "bright"]),
+    ("clap", &["one-shots", "drums", "bright"]),
+    ("closed hat", &["one-shots", "drums", "bright"]),
+    ("open hat", &["one-shots", "drums", "bright"]),
+    ("low tom", &["one-shots", "drums", "warm"]),
+    ("crash", &["one-shots", "drums", "bright"]),
+    ("ride", &["one-shots", "drums", "bright"]),
+    ("riser", &["transitions", "long", "bright"]),
+    ("downlifter", &["transitions", "long", "dark"]),
+    ("impact", &["transitions", "dark"]),
+    ("reversed crash", &["transitions", "bright"]),
+    ("vinyl", &["transitions", "long", "texture"]),
+];
+
+/// Sample `i` of [`SAMPLES`] on its own. The first call makes the sounds.
+pub fn sample(i: usize) -> Sample {
+    let s = sounds(60.0 / 104.0 * 4.0);
+    let hit = |pad: &str| {
+        let k = KIT.iter().position(|x| *x == pad).expect("kit pad");
+        let from = s.slices[k] as usize;
+        let to = s.slices.get(k + 1).map_or(s.kit.l.len(), |x| *x as usize);
+        Sample { rate: s.kit.rate, l: s.kit.l[from..to].to_vec(), r: s.kit.r[from..to].to_vec() }
+    };
+    match SAMPLES[i].0 {
+        "closed hat" => hit("ch hat"),
+        "open hat" => hit("op hat"),
+        "riser" => s.riser.clone(),
+        "downlifter" => s.downlifter.clone(),
+        "impact" => s.impact.clone(),
+        "reversed crash" => s.reverse.clone(),
+        "vinyl" => s.vinyl.clone(),
+        pad => hit(pad),
+    }
+}
+
+/// The picture of sample `i`.
+pub fn sample_overview(i: usize) -> &'static [(f32, f32)] {
+    static MADE: [OnceLock<Vec<(f32, f32)>>; SAMPLES.len()] = [const { OnceLock::new() }; SAMPLES.len()];
+    MADE[i].get_or_init(|| sat_disk::overview(&sample(i)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_browser_sample_is_heard() {
+        for (i, (name, _)) in SAMPLES.iter().enumerate() {
+            let s = sample(i);
+            assert!(s.l.len() > 1000 && s.l.len() == s.r.len(), "{name}");
+            assert!(s.l.iter().fold(0f32, |a, v| a.max(v.abs())) > 0.2, "{name}");
+        }
+    }
 
     #[test]
     fn kit_pads_sound_and_fx_are_finite() {

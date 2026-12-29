@@ -187,6 +187,8 @@ pub struct Frame<'a> {
     /// A clip dragged out of the bank: the clip, the pointer, and where it
     /// would land (and whether it can).
     pub drag_clip: Option<DragClip>,
+    /// Something dragged out of the browser.
+    pub drag_item: Option<crate::browser::DragItem>,
     /// The automation clip editor's point being dragged.
     pub auto_point: Option<usize>,
     /// Whether stretched audio is still being rendered.
@@ -509,7 +511,7 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
                 });
             }
             EditorType::Browser => {
-                p.clip(r, |p| br = Some(crate::browser::draw(p, th, f.browser, r)));
+                p.clip(r, |p| br = Some(crate::browser::draw(p, th, f.doc, f.sounds, f.browser, r)));
             }
             _ => p.clip(r, |p| bk = Some(crate::bank::draw(p, th, f.doc, f.bank, r))),
         }
@@ -525,6 +527,9 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
         let ghost =
             Rect::new(at.x - 20.0, at.y - 12.0, at.x - 20.0 + crate::bank::CARD_W, at.y - 12.0 + crate::bank::CARD_H);
         crate::bank::draw_card(&mut p, th, f.doc, clip, ghost, true);
+    }
+    if let Some(d) = &f.drag_item {
+        crate::browser::draw_drag(&mut p, th, d);
     }
     let pl = f.palette.map(|v| crate::palette::draw(&mut p, th, f.doc, v, Rect::new(0.0, 0.0, w, h)));
     if let Some(m) = f.context {

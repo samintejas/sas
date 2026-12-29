@@ -43,6 +43,7 @@
 //! (or the loop) to a WAV file without opening a window.
 
 mod audio;
+mod browse;
 mod cushion;
 mod export;
 mod input;
@@ -75,7 +76,7 @@ use sat_ui::arrange::{
 use sat_ui::arrange_edit::{self, Span};
 use sat_ui::automation;
 use sat_ui::bank::{BankHit, BankLayout, BankView};
-use sat_ui::browser::{BrowserHit, BrowserLayout, BrowserView};
+use sat_ui::browser::{BrowserLayout, BrowserView};
 use sat_ui::context::{self as ctx, Act, ContextMenu};
 use sat_ui::controls::{self, SILENT_DB};
 use sat_ui::dock::{Dock, DockButton, Handle, Side, Zoom};
@@ -695,6 +696,8 @@ enum AutoDrag {
 /// What a right-click menu was opened on.
 #[derive(Debug, Clone)]
 enum Target {
+    /// A folder of samples in the browser.
+    Folder(PathBuf),
     /// The toolbar's snap.
     Snap,
     /// The toolbar's launch quantization.
@@ -979,6 +982,8 @@ struct App {
     /// The browser's search, folds and selection, and its layout.
     browser: BrowserView,
     browser_layout: Option<BrowserLayout>,
+    /// What is being tried, heard or dragged out of the browser.
+    browse: browse::Browse,
     /// The settings window's section, when open, and its layout.
     settings: Option<Section>,
     settings_layout: Option<SettingsLayout>,
@@ -1216,8 +1221,13 @@ impl App {
             Ok(f) => f,
             Err(e) => return self.say(format!("cannot load {}: {e}", path.display())),
         };
-        let (near, at) = (self.arrange.selected_track, self.insert_point());
-        let Some(p) = sat_ui::import::audio_clip_ops(self.history.doc(), &file, near, at) else { return };
+        self.place_audio(file, self.arrange.selected_track, self.insert_point());
+    }
+
+    /// Places `file` as an audio clip at `at`, on `near` if it can go there.
+    fn place_audio(&mut self, file: sat_doc::AudioFile, near: Option<TrackId>, at: Ticks) {
+        let doc = self.history.doc();
+        let Some(p) = sat_ui::import::audio_clip_ops(doc, &file, near, at) else { return };
         self.edit("import audio", p.ops);
         self.arrange.selection = [p.placement].into();
         self.select_clip(p.clip);
@@ -1331,10 +1341,18 @@ impl App {
     fn load_sound(&mut self, module: Option<ModuleId>, grid: sat_doc::ZoneId, path: &Path) {
         let file = match self.playback.pool.import(path) {
             Ok(f) => f,
-            Err(e) => return eprintln!("cannot load {}: {e}", path.display()),
+            Err(e) => return self.say(format!("cannot load {}: {e}", path.display())),
         };
+        self.load_file(module, grid, file);
+    }
+
+    /// [`App::load_sound`] for a sound already in the pool.
+    fn load_file(&mut self, module: Option<ModuleId>, grid: sat_doc::ZoneId, file: sat_doc::AudioFile) {
         let doc = self.history.doc();
-        let mut ops = vec![Op::AddAudio { file: file.clone() }];
+        let mut ops = Vec::new();
+        if !doc.audio.contains_key(&file.id) {
+            ops.push(Op::AddAudio { file: file.clone() });
+        }
         let module = match module {
             Some(m) => m,
             None => {
@@ -1604,6 +1622,8 @@ impl App {
             .bank_drag
             .filter(|(_, from)| (self.cursor - *from).hypot() > 4.0)
             .map(|(c, _)| (c, self.cursor, self.drop_target(c).map(|(r, ok, _)| (r, ok))));
+        self.browse_view();
+        let drag_item = self.browser_ghost();
         let settings = self.settings.map(|s| self.settings_view(s));
         let live_mods = self.live_mods();
         let Some(g) = &mut self.gfx else { return };
@@ -1665,6 +1685,7 @@ impl App {
             settings: settings.as_ref(),
             file_menu: matches!(self.context, Some((_, Target::File(_)))),
             drag_clip,
+            drag_item,
             auto_point: match &self.audio_drag {
                 Some(AudioDrag::AutoPoint { index, .. }) => Some(*index),
                 _ => None,
@@ -1705,7 +1726,8 @@ impl App {
         }
         self.bank_layout = drawn.bank;
         if let Some(b) = &drawn.browser {
-            self.browser.scroll = self.browser.scroll.min(b.max_scroll);
+            self.browser.scroll = b.scroll;
+            self.browser.reveal = false;
         }
         self.browser_layout = drawn.browser;
         self.settings_layout = drawn.settings;
@@ -2956,8 +2978,9 @@ impl App {
             self.commit_rename();
         }
         let Some(sl) = self.shell else { return };
-        // a press anywhere but the browser's search field ends typing there
+        // a press anywhere but in the browser takes the keys away from it
         self.browser.typing = false;
+        self.browser.focus = false;
         if let Some(h) = sl.handle_at(pt) {
             if double {
                 match h {
@@ -3242,6 +3265,9 @@ impl App {
             self.select_track(t);
             let rows = send_menu(self.history.doc(), t, ret);
             return self.open_menu(rows, Target::Send(t, ret), pt);
+        }
+        if let Some((rows, target)) = self.browser_menu(pt) {
+            return self.open_menu(rows, target, pt);
         }
         // a mixer strip: the track's menu
         let on_track = match self.shell.and_then(|sl| sl.slot_at(pt)) {
@@ -3645,6 +3671,7 @@ impl App {
         let capture = self.capture_target.take();
         match (act, &target) {
             (act, Target::Slot(k, scene)) => return self.slot_act(act, k.clone(), *scene),
+            (Act::RemoveFolder, Target::Folder(path)) => return self.remove_folder(path),
             (Act::Pick(n), Target::Snap) => {
                 if let Some(s) = sat_ui::arrange::SNAPS.get(n as usize) {
                     self.arrange.snap = *s;
@@ -3966,7 +3993,9 @@ impl App {
                     None => self.edit("take off its vca", vec![Op::SetVca { id: t, vca: None }]),
                     Some(i) => match vcas.get(i) {
                         Some(v) => self.edit("put on a vca", vec![Op::SetVca { id: t, vca: Some(*v) }]),
-                        None => self.add_track_with(TrackKind::Vca, None, |v| vec![Op::SetVca { id: t, vca: Some(v) }]),
+                        None => {
+                            self.add_track_with(TrackKind::Vca, None, |_, v| vec![Op::SetVca { id: t, vca: Some(v) }])
+                        }
                     },
                 }
             }
@@ -4233,8 +4262,10 @@ impl App {
         }
         self.dock.set_side(Side::Left, true);
         self.browser.query.clear();
+        self.browser.like = None;
         self.browser.scroll = 0.0;
         self.browser.typing = true;
+        self.browser.focus = true;
     }
 
     /// Opens a closed group, or closes an opened one.
@@ -4292,7 +4323,6 @@ impl App {
     fn load_presets(&mut self) {
         self.presets = presets::load();
         self.browser.presets = self.presets.iter().map(|p| p.name.clone()).collect();
-        self.browser.selected_preset = None;
     }
 
     /// The track a zone belongs to.
@@ -7093,6 +7123,8 @@ impl App {
             count_in: self.count_in,
             rec_quantize: self.rec_quantize,
             overdub: self.overdub,
+            folders: self.browse.folders.clone(),
+            saved: self.browser.saved.clone(),
             dock,
         }
     }
@@ -7150,39 +7182,10 @@ impl App {
         self.prefs().save();
     }
 
-    /// A press in the browser.
-    fn press_browser(&mut self, pt: Point, double: bool) {
-        let Some(l) = self.browser_layout.clone() else { return };
-        match l.hit(&self.browser, pt) {
-            BrowserHit::Search => self.browser.typing = true,
-            BrowserHit::Clear => {
-                self.browser.query.clear();
-                self.browser.typing = true;
-            }
-            BrowserHit::Fold(c) => self.browser.toggle(c),
-            BrowserHit::Item(c, kind) if double => self.add_from_browser(c, kind),
-            BrowserHit::Item(_, kind) => self.browser.selected = Some(kind),
-            BrowserHit::Add(c, kind) => {
-                self.browser.selected = Some(kind);
-                self.add_from_browser(c, kind);
-            }
-            BrowserHit::Preset(n) if double => self.add_preset(n),
-            BrowserHit::Preset(n) => {
-                self.browser.selected = None;
-                self.browser.selected_preset = Some(n);
-            }
-            BrowserHit::AddPreset(n) => {
-                self.browser.selected_preset = Some(n);
-                self.add_preset(n);
-            }
-            BrowserHit::Nothing => {}
-        }
-    }
-
-    /// Adds saved preset `n` to the selected track, each module in its own
-    /// zone, and shows the patch with the new modules picked.
-    fn add_preset(&mut self, n: usize) {
-        let (Some(p), Some(t)) = (self.presets.get(n).cloned(), self.arrange.selected_track) else { return };
+    /// Adds saved preset `n` to track `t`, each module in its own zone, and
+    /// shows the patch with the new modules picked.
+    fn add_preset(&mut self, n: usize, t: TrackId) {
+        let Some(p) = self.presets.get(n).cloned() else { return };
         let doc = self.history.doc();
         let (made, ops) = sat_modules::preset::place(doc, t, &p, |zone| patch::free_pos(doc, zone));
         let Some(first) = made.first().copied() else { return };
@@ -7196,76 +7199,6 @@ impl App {
         self.update_title();
     }
 
-    /// Keys while the browser's search field has them; true if used.
-    fn browser_key(&mut self, key: &Key, ctrl: bool) -> bool {
-        let b = &mut self.browser;
-        match key {
-            Key::Named(NamedKey::Escape) => {
-                if b.query.is_empty() {
-                    b.typing = false;
-                } else {
-                    b.query.clear();
-                }
-            }
-            Key::Named(NamedKey::Enter) => {
-                b.typing = false;
-                // enter adds the only match, or the first one
-                let first =
-                    self.browser_layout.as_ref().and_then(|l| l.items.first()).map(|i| (i.cat, i.kind, i.preset));
-                match first {
-                    Some((_, _, Some(n))) => self.add_preset(n),
-                    Some((c, kind, None)) => {
-                        self.browser.selected = Some(kind);
-                        self.add_from_browser(c, kind);
-                    }
-                    None => {}
-                }
-            }
-            Key::Named(NamedKey::Backspace) => {
-                b.query.pop();
-            }
-            Key::Named(NamedKey::Space) => b.query.push(' '),
-            Key::Character(c) if !ctrl => {
-                b.query.push_str(&c.to_lowercase());
-                b.scroll = 0.0;
-            }
-            _ => return false,
-        }
-        true
-    }
-
-    /// Adds a browser item: a new track, or a module into its zone of the
-    /// patch shown (else the selected track's), then shows that patch.
-    fn add_from_browser(&mut self, cat: sat_ui::browser::Category, kind: &'static str) {
-        if let Some(t) = sat_ui::browser::track_kind(kind) {
-            return self.add_track(t);
-        }
-        if cat == sat_ui::browser::Category::Presets {
-            return;
-        }
-        let gk = patch::module_zone(kind);
-        // the patch shown takes it, else the selected track
-        let shown = match self.view {
-            MainView::Grid(_) => self.grid_layout.as_ref().map(|l| l.track),
-            _ => None,
-        };
-        let Some(t) = shown.or(self.arrange.selected_track) else { return };
-        let doc = self.history.doc();
-        let Some((_, g)) = patch::grid_kinds(doc, t).into_iter().find(|(k, _)| *k == gk) else { return };
-        let (id, ops) = if gk == ZoneKind::Fx {
-            sat_modules::fx::insert(doc, g, kind)
-        } else {
-            let pos = patch::free_pos(doc, g);
-            let (id, op) = sat_modules::add_module(doc, g, kind, pos);
-            (id, vec![op])
-        };
-        self.edit("add module", ops);
-        self.show_grid(g);
-        self.grid.selected = Some(id);
-        self.grid.picked.clear();
-        self.update_title();
-    }
-
     /// Adds a track (with the default voice patch), group or return after
     /// the last of its kind at the top level, and selects it.
     fn add_track(&mut self, kind: sat_doc::TrackKind) {
@@ -7275,7 +7208,7 @@ impl App {
     /// Adds a track or group right after `after` (in its group), or where
     /// [`App::add_track`] puts it; returns and VCAs go after their own.
     fn add_track_after(&mut self, kind: sat_doc::TrackKind, after: Option<TrackId>) {
-        self.add_track_with(kind, after, |_| Vec::new());
+        self.add_track_with(kind, after, |_, _| Vec::new());
     }
 
     /// [`App::add_track_after`], with `more` ops for the new track in the
@@ -7284,7 +7217,7 @@ impl App {
         &mut self,
         kind: sat_doc::TrackKind,
         after: Option<TrackId>,
-        more: impl FnOnce(TrackId) -> Vec<Op>,
+        more: impl FnOnce(&Document, TrackId) -> Vec<Op>,
     ) {
         use sat_doc::TrackKind;
         let doc = self.history.doc();
@@ -7330,7 +7263,9 @@ impl App {
         if kind.has_audio() {
             ops.extend(sat_modules::fx::chain(fx, &[]));
         }
-        ops.extend(more(id));
+        let mut staged = arrange_edit::Batch::new(doc);
+        staged.push(ops.clone());
+        ops.extend(more(staged.doc(), id));
         self.edit("add track", ops);
         self.focus_track(id);
         self.track_focus = true;
@@ -7457,7 +7392,7 @@ impl App {
             self.settings = Some(Section::Interface);
             return;
         }
-        if self.browser.typing && self.browser_key(key, ctrl) {
+        if self.browser_key(key, ctrl) {
             return;
         }
         if (self.mods.control_key() || self.mods.super_key())
@@ -7569,6 +7504,7 @@ impl App {
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("t") => {
                 self.add_track_after(sat_doc::TrackKind::Track, self.arrange.selected_track)
             }
+            Key::Character(c) if ctrl && !shift && c.eq_ignore_ascii_case("f") => self.search_browser(),
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("f") => {
                 if let Some(t) = self.arrange.selected_track {
                     self.toggle_freeze(t);
@@ -7820,6 +7756,7 @@ impl ApplicationHandler for App {
                     || self.auto_drag.is_some()
                     || self.step_drag.is_some()
                     || self.bank_drag.is_some()
+                    || self.browse.drag.is_some()
                     || self.tempo_drag.is_some()
                     || self.dock_drag.is_some();
                 self.dock_drag_to();
@@ -7866,6 +7803,7 @@ impl ApplicationHandler for App {
                     {
                         self.drop_clip(clip);
                     }
+                    self.drop_browser();
                     self.end_drag();
                     self.update_title();
                 }
@@ -7888,7 +7826,10 @@ impl ApplicationHandler for App {
             WindowEvent::DroppedFile(path) => self.bring_in(&path),
             WindowEvent::KeyboardInput { event, .. } if self.chord_key(&event) => {}
             WindowEvent::KeyboardInput { event, .. } if self.space_key(&event) => {}
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed && !event.repeat => {
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed
+                    && (!event.repeat || self.browser_repeats(&event.logical_key)) =>
+            {
                 self.key(&event.logical_key);
             }
             _ => dirty = false,
@@ -7929,6 +7870,7 @@ impl ApplicationHandler for App {
             g.window.request_redraw();
         }
         self.run_session();
+        let browsing = self.browse_tick();
         let v = self.history.version();
         if self.drag.is_none() && self.project.autosave(self.history.doc(), self.playback.pool.sounds(), v, false) {
             self.update_title();
@@ -7939,7 +7881,8 @@ impl ApplicationHandler for App {
             if let Some(g) = &self.gfx {
                 g.window.request_redraw();
             }
-            el.set_control_flow(ControlFlow::WaitUntil(self.last_frame + Duration::from_millis(8)));
+            let next = self.last_frame + Duration::from_millis(8);
+            el.set_control_flow(ControlFlow::WaitUntil(browsing.map_or(next, |b| b.min(next))));
         } else {
             // wake for the next autosave, the MIDI port scan and the
             // activity light going out
@@ -7949,7 +7892,7 @@ impl ApplicationHandler for App {
             // and look for stretched audio still being rendered
             let audio = (self.playback.stretches.waiting() > 0).then(|| Instant::now() + Duration::from_millis(30));
             let notice = self.notice.as_ref().map(|n| n.1 + NOTICE);
-            let wakes = [self.project.next_autosave(v), Some(midi.next_wake()), light, idle, audio, notice];
+            let wakes = [self.project.next_autosave(v), Some(midi.next_wake()), light, idle, audio, notice, browsing];
             let at = wakes.into_iter().flatten().min();
             el.set_control_flow(at.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
         }
@@ -7977,7 +7920,7 @@ fn header_menu(doc: &Document, t: TrackId) -> Vec<ctx::Row> {
         ctx::Row::Line,
         can(matches!(kind, TrackKind::Track | TrackKind::Group), "show automation", "", Act::Automation),
         can(matches!(kind, TrackKind::Track | TrackKind::Group), "automate a parameter…", "", Act::AddLane),
-        can(kind == TrackKind::Track, "freeze / unfreeze", "ctrl f", Act::Freeze),
+        can(kind == TrackKind::Track, "freeze / unfreeze", "ctrl shift f", Act::Freeze),
         can(kind.takes_vca(), "vca…", "", Act::AssignVca),
         can(kind.has_audio(), "open its patch", "double-click", Act::OpenTrack),
     ]
@@ -8131,6 +8074,7 @@ fn main() {
     arrange.snap = prefs.snap;
     arrange.launcher = prefs.launcher;
     arrange.timeline = prefs.timeline;
+    let browse = browse::Browse::new(prefs.folders.clone());
     let mut app = App {
         project,
         history: History::new(doc, 500),
@@ -8183,9 +8127,11 @@ fn main() {
         bank_layout: None,
         browser: BrowserView {
             presets: presets::load().into_iter().map(|p| p.name).collect(),
+            saved: prefs.saved.clone(),
             ..BrowserView::default()
         },
         browser_layout: None,
+        browse,
         settings: None,
         settings_layout: None,
         bank_drag: None,
@@ -8230,6 +8176,7 @@ fn main() {
         quit: false,
         notice: None,
     };
+    app.scan_folders();
     let el = EventLoop::new().expect("event loop");
     app.playback.set_click(prefs.metronome, prefs.click_db);
     let proxy = el.create_proxy();

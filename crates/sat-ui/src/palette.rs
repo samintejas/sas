@@ -107,7 +107,7 @@ pub fn entries(doc: &Document) -> Vec<Entry> {
         out.push(Entry { label: format!("{name} · select"), hint: "[ ]", action: Action::Select(t) });
         if tr.kind == TrackKind::Track {
             let what = if tr.frozen.is_some() { "unfreeze" } else { "freeze" };
-            out.push(Entry { label: format!("{name} · {what}"), hint: "ctrl f", action: Action::Freeze(t) });
+            out.push(Entry { label: format!("{name} · {what}"), hint: "ctrl shift f", action: Action::Freeze(t) });
         }
         if tr.kind != TrackKind::Master {
             out.push(Entry { label: format!("{name} · delete track"), hint: "del", action: Action::DeleteTrack(t) });

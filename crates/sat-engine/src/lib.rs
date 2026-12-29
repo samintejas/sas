@@ -28,6 +28,7 @@ mod monitor;
 mod onsets;
 mod parallel;
 mod player;
+mod preview;
 mod sampler;
 mod schedule;
 mod sequencer;
@@ -51,6 +52,7 @@ pub use monitor::{InputChannel, Monitor, MonitorMode};
 pub use onsets::{MIN_GAP_S, onsets};
 pub use parallel::{MAX_WORKERS, auto_workers, workers_for};
 pub use player::{AudioClipSegs, AudioPlayer, AudioSeg, GRAIN, WarpMap};
+pub use preview::Preview;
 pub use sampler::{PlayMode, SLICE_BASE, Sample, wavetable_of};
 pub use sat_dsp::loudness::{Loudness, LoudnessReading};
 pub use schedule::{AutoClips, AutoSpan, ClipAuto, ClipEnvelope, LaneLaunch, MOD_TERMS, ModCurve, ParamAuto, ParamMod};
@@ -175,6 +177,10 @@ pub enum Command {
     /// Starts the integrated loudness and the true peak again (as Play and
     /// CountIn do).
     ResetLoudness,
+    /// Plays a sound on its own after the master, from its start (in place
+    /// of one still playing), or stops it with `None`: how a sound file is
+    /// heard before it is in the project.
+    Preview(Option<Box<Preview>>),
     /// Counts in before playing: clicks for `len` samples (one every
     /// `step`, `per_bar` to the bar), then the transport starts. Recording
     /// can be switched on before it.
@@ -303,6 +309,9 @@ pub struct Engine {
     click: metronome::Click,
     click_on: bool,
     click_level: f32,
+    preview: Option<Box<Preview>>,
+    /// Previews done with, for the control thread to drop.
+    heard_out: rtrb::Producer<Box<Preview>>,
     count_in: Option<metronome::CountIn>,
     /// Clicks starting in the block being run: (offset, downbeat).
     clicks: [(usize, bool); metronome::MAX_CLICKS],
@@ -317,6 +326,7 @@ pub struct EngineHandle {
     tx: rtrb::Producer<Command>,
     garbage: rtrb::Consumer<Box<Schedule>>,
     heard: rtrb::Consumer<Heard>,
+    previews: rtrb::Consumer<Box<Preview>>,
     tel: Arc<Telemetry>,
 }
 
@@ -332,11 +342,14 @@ impl EngineHandle {
         self.tx.push(cmd).map_err(|rtrb::PushError::Full(c)| c)
     }
 
-    /// Drops schedules the engine has finished with. Call it regularly off
+    /// Drops schedules and previews the engine has finished with. Call it regularly off
     /// the audio thread.
     pub fn collect_garbage(&mut self) -> usize {
         let mut n = 0;
         while self.garbage.pop().is_ok() {
+            n += 1;
+        }
+        while self.previews.pop().is_ok() {
             n += 1;
         }
         n
@@ -353,6 +366,7 @@ pub fn engine(sched: Schedule, capacity: usize) -> (Engine, EngineHandle) {
     let (tx, rx) = rtrb::RingBuffer::new(capacity.max(1));
     let (gtx, grx) = rtrb::RingBuffer::new(16);
     let (htx, hrx) = rtrb::RingBuffer::new(16_384);
+    let (ptx, prx) = rtrb::RingBuffer::new(64);
     let tel = Arc::new(Telemetry::default());
     let e = Engine {
         sched: Box::new(sched),
@@ -373,6 +387,8 @@ pub fn engine(sched: Schedule, capacity: usize) -> (Engine, EngineHandle) {
         click: metronome::Click::default(),
         click_on: false,
         click_level: 0.5,
+        preview: None,
+        heard_out: ptx,
         count_in: None,
         clicks: [(0, false); metronome::MAX_CLICKS],
         n_clicks: 0,
@@ -380,7 +396,7 @@ pub fn engine(sched: Schedule, capacity: usize) -> (Engine, EngineHandle) {
         tel: tel.clone(),
     };
     tel.set_loudness(LoudnessReading::default());
-    (e, EngineHandle { tx, garbage: grx, heard: hrx, tel })
+    (e, EngineHandle { tx, garbage: grx, heard: hrx, previews: prx, tel })
 }
 
 impl Engine {
@@ -487,6 +503,12 @@ impl Engine {
                     self.click_on = on;
                     self.click_level = level.clamp(0.0, 2.0);
                 }
+                Command::Preview(p) => {
+                    if let Some(old) = core::mem::replace(&mut self.preview, p) {
+                        // a full ring means nobody collects: see `retire`
+                        let _ = self.heard_out.push(old);
+                    }
+                }
                 Command::ResetLoudness => self.reset_loudness(),
                 Command::CountIn { len, step, per_bar } => {
                     if !self.playing && len > 0 {
@@ -555,6 +577,12 @@ impl Engine {
                 from = at;
             }
             self.mix_click(&mut left[done + from..done + n], &mut right[done + from..done + n]);
+            if let Some(p) = &mut self.preview
+                && !p.mix(&mut left[done..done + n], &mut right[done..done + n], self.sched.sample_rate())
+                && let Some(old) = self.preview.take()
+            {
+                let _ = self.heard_out.push(old);
+            }
             for k in done..done + n {
                 pl = pl.max(left[k].abs());
                 pr = pr.max(right[k].abs());

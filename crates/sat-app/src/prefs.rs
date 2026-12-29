@@ -2,7 +2,7 @@
 //! and drawing start, and the docked layout. A plain `key = value` file in
 //! the user's config folder, so it is easy to read and to reset by hand.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use sat_doc::sat_time::Ticks;
@@ -44,6 +44,10 @@ pub struct Prefs {
     pub overdub: bool,
     /// MIDI inputs switched on or off, by name (unlisted ones keep their default).
     pub midi_inputs: BTreeMap<String, bool>,
+    /// The folders of samples in the browser.
+    pub folders: Vec<PathBuf>,
+    /// What is starred in the browser.
+    pub saved: BTreeSet<String>,
     /// The docked layout.
     pub dock: Dock,
 }
@@ -75,6 +79,8 @@ impl Prefs {
             rec_quantize: None,
             overdub: false,
             midi_inputs: BTreeMap::new(),
+            folders: Vec::new(),
+            saved: BTreeSet::new(),
             dock: Dock::default(),
         }
     }
@@ -139,6 +145,11 @@ impl Prefs {
                         .map(|(n, on)| (n.trim().to_string(), on))
                         .collect()
                 }
+                // a line for each
+                "browser_folder" if !v.is_empty() => p.folders.push(v.into()),
+                "browser_saved" if !v.is_empty() => {
+                    p.saved.insert(v.into());
+                }
                 "left_open" => p.dock.left_open = flag.unwrap_or(p.dock.left_open),
                 "panel_open" => p.dock.panel_open = flag.unwrap_or(p.dock.panel_open),
                 "left_w" => p.dock.left_w = num.map_or(p.dock.left_w, |w| w.clamp(160.0, 900.0)),
@@ -155,11 +166,17 @@ impl Prefs {
     /// The settings as text.
     pub fn to_text(&self) -> String {
         let d = &self.dock;
+        let folders = self.folders.iter().filter_map(|f| Some(("browser_folder", f.to_str()?)));
+        let lists: String = folders
+            .chain(self.saved.iter().map(|s| ("browser_saved", s.as_str())))
+            .filter(|(_, v)| !v.contains('\n'))
+            .map(|(k, v)| format!("{k} = {v}\n"))
+            .collect();
         format!(
             "# sat settings\ntheme = {}\nui_scale = {:.2}\nsnap = {}\nlauncher = {}\ntimeline = {}\nnote_len = {}\nstop_returns = {}\naudio_buffer = {}\nengine_threads = {}\n\
              left_open = {}\nleft_w = {:.0}\nleft_shows = {}\n\
              panel_open = {}\nroll_h = {:.0}\nmidi_inputs = {}\n\
-             metronome = {}\nclick_db = {}\ncount_in = {}\nrec_quantize = {}\noverdub = {}\n",
+             metronome = {}\nclick_db = {}\ncount_in = {}\nrec_quantize = {}\noverdub = {}\n{lists}",
             self.look.label(),
             self.ui_scale,
             self.snap.map_or("off".to_string(), |t| t.0.to_string()),
@@ -219,6 +236,8 @@ mod tests {
             rec_quantize: None,
             overdub: false,
             midi_inputs: BTreeMap::new(),
+            folders: Vec::new(),
+            saved: BTreeSet::new(),
             dock: Dock::default(),
         }
     }
@@ -235,6 +254,8 @@ mod tests {
         p.dock.left_shows = EditorType::Browser;
         p.dock.left_w = 300.0;
         p.dock.panel_open = false;
+        p.folders = vec!["/music/one = two".into(), "/kits".into()];
+        p.saved = ["s:reese", "f:/kits/a.wav"].map(String::from).into();
         p.metronome = true;
         p.click_db = -12;
         p.count_in = 2;

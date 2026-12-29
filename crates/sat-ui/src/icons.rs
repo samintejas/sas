@@ -98,6 +98,24 @@ pub enum Icon {
     Timeline,
     /// A minus.
     Minus,
+    /// A tick (what suits).
+    Check,
+    /// A star (save).
+    Star,
+    /// A filled star (saved).
+    StarFull,
+    /// A module: a box with ports.
+    Module,
+    /// A sine wave (sounds).
+    Wave,
+    /// Notes on lines (patterns).
+    Notes,
+    /// Upright bars (samples).
+    Bars,
+    /// Two waves alike (more like this).
+    Alike,
+    /// Two arrows meeting (close all folders).
+    FoldAll,
 }
 
 /// Draws `icon` centred in `r`.
@@ -343,6 +361,61 @@ pub fn draw(p: &mut Painter<'_>, icon: Icon, r: Rect, c: Rgba) {
             }
         }
         Icon::Minus => p.line(pt(-0.5, 0.0), pt(0.5, 0.0), w, c),
+        Icon::Check => p.polyline(&[pt(-0.65, 0.05), pt(-0.2, 0.5), pt(0.65, -0.45)], w, c),
+        Icon::Star | Icon::StarFull => {
+            let star: Vec<Point> = (0..=10)
+                .map(|k| {
+                    let a = std::f64::consts::PI * k as f64 / 5.0 - std::f64::consts::FRAC_PI_2;
+                    let r = if k % 2 == 0 { 0.8 } else { 0.36 };
+                    pt(r * a.cos(), r * a.sin() + 0.06)
+                })
+                .collect();
+            if icon == Icon::StarFull {
+                let mut b = BezPath::new();
+                b.move_to(star[0]);
+                star[1..].iter().for_each(|q| b.line_to(*q));
+                b.close_path();
+                p.path(&b, c);
+            } else {
+                p.polyline(&star, 1.1, c);
+            }
+        }
+        Icon::Module => {
+            p.rrect_stroke(Rect::new(cx - 0.8 * s, cy - 0.6 * s, cx + 0.8 * s, cy + 0.6 * s), 0.0, w, c);
+            for x in [-0.36, 0.0, 0.36] {
+                p.circle(pt(x, 0.0), 0.11 * s, c);
+            }
+        }
+        Icon::Wave | Icon::Alike => {
+            let wave = |mid: f64, high: f64| -> Vec<Point> {
+                (0..=20)
+                    .map(|k| {
+                        let t = k as f64 / 20.0;
+                        pt(-0.8 + 1.6 * t, mid - high * (std::f64::consts::TAU * t).sin())
+                    })
+                    .collect()
+            };
+            if icon == Icon::Wave {
+                p.polyline(&wave(0.0, 0.55), w, c);
+            } else {
+                p.polyline(&wave(-0.35, 0.28), w, c);
+                p.polyline(&wave(0.35, 0.28), w, c);
+            }
+        }
+        Icon::Notes => {
+            for (x0, x1, y) in [(-0.75, -0.1, -0.5), (-0.25, 0.5, 0.0), (0.1, 0.8, 0.5)] {
+                p.line(pt(x0, y), pt(x1, y), 1.6, c);
+            }
+        }
+        Icon::Bars => {
+            for (x, h) in [(-0.7, 0.2), (-0.35, 0.55), (0.0, 0.3), (0.35, 0.75), (0.7, 0.25)] {
+                p.line(pt(x, -h), pt(x, h), w, c);
+            }
+        }
+        Icon::FoldAll => {
+            p.polyline(&[pt(-0.45, -0.75), pt(0.0, -0.3), pt(0.45, -0.75)], w, c);
+            p.polyline(&[pt(-0.45, 0.75), pt(0.0, 0.3), pt(0.45, 0.75)], w, c);
+        }
         Icon::Dice => {
             let q = Rect::new(cx - 0.75 * s, cy - 0.75 * s, cx + 0.75 * s, cy + 0.75 * s);
             p.rrect_stroke(q, 0.25 * s, 1.2, c);
