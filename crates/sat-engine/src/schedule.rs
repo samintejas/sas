@@ -1,6 +1,7 @@
 //! The flat, pre-compiled processing schedule.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
 
 use crate::automation::Automation;
@@ -648,9 +649,41 @@ pub enum NodeKind {
     Monitor(Box<crate::Monitor>),
 }
 
+/// Louder than this (+120 dB) out of a node means something ran away. Every
+/// gain on a track turned up at once stays under it.
+const RUNAWAY: f32 = 1e6;
+
+/// Nodes shut off because what they put out was no sound any more, for the
+/// control thread to see. A schedule and its copies share one.
+#[derive(Debug, Default)]
+pub struct Alarm {
+    shut: AtomicU32,
+    node: [AtomicU64; 2],
+}
+
+impl Alarm {
+    fn raise(&self, id: NodeId) {
+        self.node[0].store(id.0 as u64, Ordering::Relaxed);
+        self.node[1].store((id.0 >> 64) as u64, Ordering::Relaxed);
+        self.shut.fetch_add(1, Ordering::Release);
+    }
+
+    /// The node shut off last, if any was since the last call.
+    pub fn take(&self) -> Option<NodeId> {
+        (self.shut.swap(0, Ordering::Acquire) > 0).then(|| {
+            let [lo, hi] = [0, 1].map(|i| self.node[i].load(Ordering::Relaxed) as u128);
+            NodeId(lo | (hi << 64))
+        })
+    }
+}
+
 /// A node in the schedule.
 #[derive(Debug, Clone)]
 pub struct Node {
+    /// It ran away or failed: silent until a new schedule replaces it, which
+    /// then starts it afresh.
+    shut: bool,
+    alarm: Arc<Alarm>,
     pub(crate) id: NodeId,
     pub(crate) kind: NodeKind,
     pub(crate) inputs: Vec<Input>,
@@ -659,8 +692,28 @@ pub struct Node {
 }
 
 impl Node {
-    /// Processes the summed inputs in `out` for one job.
+    /// Processes the summed inputs in `out` for one job. A node that puts
+    /// out something that is not a number, or far too much, or panics, is
+    /// shut off: on its own it would spoil every node after it for good.
     pub(crate) fn process(&mut self, out: &mut Buf, input: &Buf, job: Job, sr: f64) {
+        let span = job.off..job.off + job.len;
+        if !self.shut {
+            let ran = catch_unwind(AssertUnwindSafe(|| self.run(out, input, job, sr))).is_ok();
+            // a fader or a bus only passes on what others made
+            let made = !matches!(self.kind, NodeKind::Sum | NodeKind::Strip(_));
+            // (a comparison with NaN is false)
+            let sane = |x: &[f32]| !made || x.iter().all(|v| v.abs() < RUNAWAY);
+            if ran && sane(&out.l[span.clone()]) && sane(&out.r[span.clone()]) {
+                return;
+            }
+            self.shut = true;
+            self.alarm.raise(self.id);
+        }
+        out.l[span.clone()].fill(0.0);
+        out.r[span].fill(0.0);
+    }
+
+    fn run(&mut self, out: &mut Buf, input: &Buf, job: Job, sr: f64) {
         let Job { off, len, pos, recording, wrap } = job;
         match &mut self.kind {
             NodeKind::Sum => {}
@@ -820,6 +873,7 @@ impl ScheduleBuilder {
             new_index[old] = new;
         }
         let mut slots: Vec<Option<Pending>> = self.nodes.into_iter().map(Some).collect();
+        let alarm = Arc::new(Alarm::default());
         let mut nodes: Vec<Node> = order
             .iter()
             .map(|&old| {
@@ -835,7 +889,7 @@ impl ScheduleBuilder {
                         line: Line::default(),
                     })
                     .collect();
-                Node { id: p.id, kind: p.kind, inputs, lat: 0 }
+                Node { shut: false, alarm: alarm.clone(), id: p.id, kind: p.kind, inputs, lat: 0 }
             })
             .collect();
         let mut by_id: Vec<(NodeId, u32)> = nodes.iter().enumerate().map(|(i, n)| (n.id, i as u32)).collect();
@@ -877,6 +931,7 @@ impl ScheduleBuilder {
         }
         let latency = late[new_index[out_old]];
         Ok(Schedule {
+            alarm,
             autos,
             latency,
             click_line: Line::new(latency),
@@ -1111,6 +1166,7 @@ impl ParamMod {
 /// never allocates.
 #[derive(Debug)]
 pub struct Schedule {
+    alarm: Arc<Alarm>,
     autos: Vec<ParamAuto>,
     mods: Vec<ParamMod>,
     /// Modulation source values, by index.
@@ -1135,6 +1191,7 @@ impl Clone for Schedule {
     /// A copy with its own nodes and state (the graph is not shared).
     fn clone(&self) -> Schedule {
         Schedule {
+            alarm: self.alarm.clone(),
             autos: self.autos.clone(),
             mods: self.mods.clone(),
             sources: self.sources.clone(),
@@ -1187,6 +1244,11 @@ impl Schedule {
     /// The sample rate it was built for.
     pub fn sample_rate(&self) -> f64 {
         self.sample_rate
+    }
+
+    /// Tells which node was shut off, on this schedule or a copy of it.
+    pub fn alarm(&self) -> &Alarm {
+        &self.alarm
     }
 
     /// How late its output is, in samples: every track is held back to
@@ -1276,6 +1338,17 @@ impl Schedule {
                             inp.gain.cur = was.gain.cur;
                             inp.line.adopt(&mut was.line);
                         }
+                    }
+                    if o.shut {
+                        // whatever broke is left behind; what plays is not
+                        match (&mut n.kind, &mut o.kind) {
+                            (NodeKind::Synth(n), NodeKind::Synth(o)) => n.seq_mut().adopt(o.seq_mut()),
+                            (NodeKind::Instrument(n), NodeKind::Instrument(o)) => n.seq_mut().adopt(o.seq_mut()),
+                            _ => {}
+                        }
+                        a += 1;
+                        b += 1;
+                        continue;
                     }
                     match (&mut n.kind, &mut o.kind) {
                         (NodeKind::Synth(n), NodeKind::Synth(o)) => n.adopt(o),

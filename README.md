@@ -398,6 +398,12 @@ left unsaved by a crash, a power cut or a quit is offered when the app next
 starts, and stays in the File menu until it is saved. If something goes wrong
 inside while you work, the action it happened in is dropped, the work is
 autosaved and the app carries on; details go to `crash.log` in the data folder.
+
+If the audio device goes away (unplugged, or the sound server restarts),
+playback stops where it is and the app looks for a device until there is one
+again. A track whose sound runs away (endless feedback, a broken number, a bug
+in an effect) is silenced on its own, started again, and named in the status
+bar; the other tracks play on.
 The app's tests play it at random (`sat-app/src/monkey.rs`); for a long run:
 `SAT_MONKEY=0..200 SAT_MONKEY_STEPS=1500 cargo test -p sat-app random_use`. On
 Linux you need `libasound2-dev` and `libxkbcommon-dev` to build; the file

@@ -17,6 +17,7 @@ use sat_dsp::drums::{self, Kit, Pad};
 use sat_dsp::osc::{self, StringParams, Unison, Wavetable};
 use sat_dsp::{Adsr, AdsrParams, Mode, Noise, NoiseColor, Osc, Shape, Svf, db_gain, pan_gains, scale};
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
@@ -2414,7 +2415,13 @@ impl Bank {
         if g >= GROUPS {
             return false;
         }
-        self.run_group(g);
+        // whoever is helping, the patch must not wait for this group for ever
+        if catch_unwind(AssertUnwindSafe(|| self.run_group(g))).is_err() {
+            // heard by nobody: the node is shut off for it
+            let mut group = lock(&self.groups[g]);
+            group.sounding = true;
+            group.l[0] = f32::NAN;
+        }
         self.left.fetch_sub(1, Ordering::Release);
         true
     }

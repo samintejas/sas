@@ -125,6 +125,22 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(350);
 /// so more fits in one window.
 const UI_SCALE: f64 = 0.9;
 
+/// An output whose callback has not run for this long is given up.
+const OUTPUT_HANGS: Duration = Duration::from_secs(4);
+/// How soon a device is looked for again.
+const OUTPUT_RETRY: Duration = Duration::from_secs(2);
+
+/// How the output is doing.
+#[derive(Debug, Clone, Copy, Default)]
+struct OutputWatch {
+    /// The callback count, and when it last moved.
+    calls: u32,
+    moved: Option<Instant>,
+    /// With no output: when to look for one again, and how often that was.
+    next: Option<Instant>,
+    tries: u32,
+}
+
 /// Audio and transport, tied to one compiled schedule.
 struct Playback {
     handle: Option<EngineHandle>,
@@ -164,6 +180,10 @@ struct Playback {
     located: (u32, Ticks),
     /// Moves of the playhead (from, to) the session has not followed yet.
     jumps: Vec<(Ticks, Ticks)>,
+    /// The output being looked after.
+    watch: OutputWatch,
+    /// When tracks that ran away were last started again.
+    restarts: Vec<Instant>,
     /// What went wrong and has not been shown yet.
     trouble: Option<String>,
     /// Tests run the engine by hand instead of in a device.
@@ -209,12 +229,63 @@ impl Playback {
             laps: 0,
             located: (0, Ticks::ZERO),
             jumps: Vec::new(),
+            watch: OutputWatch::default(),
+            restarts: Vec::new(),
             trouble: None,
             #[cfg(test)]
             bench: None,
         };
         p.open_output(doc, buffer);
         p
+    }
+
+    /// Opens the output again, at the rate the device now runs at.
+    fn reopen(&mut self, doc: &Document, buffer: Option<u32>) {
+        let rate = audio::device_rate().unwrap_or(self.compiled.schedule.sample_rate());
+        if rate != self.compiled.schedule.sample_rate() {
+            self.compile_at(doc, rate);
+        }
+        self.open_output(doc, buffer);
+    }
+
+    /// Looks after the output: one that has ended or hangs is given up, and
+    /// a device is looked for now and then until there is one. Says what
+    /// changed.
+    fn watch_output(&mut self, doc: &Document, buffer: Option<u32>) -> Option<String> {
+        let now = Instant::now();
+        if let Some(out) = &self.output {
+            let calls = out.health.calls();
+            if calls != self.watch.calls || self.watch.moved.is_none() {
+                self.watch.calls = calls;
+                self.watch.moved = Some(now);
+            }
+            let hangs = self.watch.moved.is_some_and(|t| now.duration_since(t) > OUTPUT_HANGS);
+            if !out.health.lost() && !hangs {
+                return None;
+            }
+            // carry on from here, on the clock, without sound
+            let here = self.playhead();
+            self.output = None;
+            self.handle = None;
+            self.playing = false;
+            self.clock = Some((now, here));
+            self.status = "no audio (looking for a device)".into();
+            self.watch = OutputWatch { next: Some(now + OUTPUT_RETRY), tries: 0, ..OutputWatch::default() };
+            return Some("the audio device went away; looking for another".into());
+        }
+        if self.playing || self.watch.next.is_some_and(|t| now < t) {
+            return None;
+        }
+        // less and less often: looking takes a moment
+        self.watch.next = Some(now + OUTPUT_RETRY * (1 << self.watch.tries.min(4)));
+        self.watch.tries += 1;
+        if self.watch.tries == 1 || audio::device_rate().is_none() {
+            return None;
+        }
+        self.reopen(doc, buffer);
+        let out = self.output.as_ref()?;
+        self.watch = OutputWatch::default();
+        Some(format!("audio is back on {}", out.name))
     }
 
     /// (Re)opens the output with a callback of `buffer` frames, on a fresh
@@ -262,6 +333,7 @@ impl Playback {
             }
         }
         self.xruns_seen = 0;
+        self.watch.moved = None;
         self.update_status();
     }
 
@@ -335,7 +407,26 @@ impl Playback {
 
     /// Recompiles after a structural edit and swaps the new schedule in.
     fn recompile(&mut self, doc: &Document) {
-        let rate = self.compiled.schedule.sample_rate();
+        self.compile_at(doc, self.compiled.schedule.sample_rate());
+    }
+
+    /// Restarts a track whose sound ran away or failed, unless it keeps
+    /// doing it: then it stays silent until something is changed. Says so.
+    fn restart_shut(&mut self, doc: &Document) -> Option<String> {
+        let node = self.compiled.schedule.alarm().take()?;
+        let name = sat_compile::track_of(doc, node).and_then(|t| doc.tracks.get(&t)).map_or("a track", |t| &t.name);
+        let now = Instant::now();
+        self.restarts.retain(|t| now.duration_since(*t) < Duration::from_secs(10));
+        if self.restarts.len() >= 3 {
+            return Some(format!("{name} keeps running away (too much feedback?): silent until you change it"));
+        }
+        self.restarts.push(now);
+        let said = format!("{name} ran away and was started again (too much feedback?)");
+        self.recompile(doc);
+        Some(said)
+    }
+
+    fn compile_at(&mut self, doc: &Document, rate: f64) {
         self.hosts.sync(doc, rate, MAX_BLOCK);
         let sounds = self.pool.sounds();
         match sat_compile::compile_with_plugins(doc, rate, MAX_BLOCK, sounds, &self.hosts, &self.stretches) {
@@ -7533,7 +7624,7 @@ impl App {
                 self.buffer = b;
                 self.input = None;
                 self.input_failed = false;
-                self.playback.open_output(self.history.doc(), b);
+                self.playback.reopen(self.history.doc(), b);
                 // the fresh engine plays the arrangement
                 self.session.clear();
             }
@@ -7544,7 +7635,7 @@ impl App {
                 self.playback.threads = t;
                 self.input = None;
                 self.input_failed = false;
-                self.playback.open_output(self.history.doc(), self.buffer);
+                self.playback.reopen(self.history.doc(), self.buffer);
                 self.session.clear();
             }
             SettingsHit::MidiInput(i, on) => self.playback.midi.set_on(i, on),
@@ -8148,6 +8239,36 @@ impl App {
         }
     }
 
+    /// Keeps sound going: reopens an output that went away, and starts
+    /// tracks that ran away again.
+    fn watch_audio(&mut self) {
+        // (tests run the engine themselves)
+        if !cfg!(test)
+            && let Some(s) = self.playback.watch_output(self.history.doc(), self.buffer)
+        {
+            if self.rec.is_some() && self.playback.output.is_none() {
+                // what was recorded so far is kept
+                self.stop_recording();
+            }
+            // a fresh engine plays the arrangement, and hears a fresh input
+            self.session.clear();
+            self.input = None;
+            self.input_failed = false;
+            self.playback.trouble = Some(s);
+        }
+        if self.input.as_ref().is_some_and(|i| i.lost()) {
+            if self.rec.is_some() {
+                self.stop_recording();
+            }
+            self.input = None;
+            self.input_failed = true;
+            self.playback.trouble = Some("the audio input went away".into());
+        }
+        if let Some(s) = self.playback.restart_shut(self.history.doc()) {
+            self.playback.trouble = Some(s);
+        }
+    }
+
     fn metering(&self) -> bool {
         // a monitored input moves its meters even while stopped
         self.levels.live() || (self.input.is_some() && monitored(self.history.doc()))
@@ -8371,6 +8492,7 @@ impl App {
             g.window.request_redraw();
         }
         self.sync_live();
+        self.watch_audio();
         if let Some(t) = self.playback.trouble.take() {
             self.say(t);
             if let Some(g) = &self.gfx {

@@ -295,6 +295,15 @@ fn nid(t: TrackId, salt: u128) -> NodeId {
     NodeId(t.0.as_u128() ^ (salt << 64))
 }
 
+/// The track whose sound node `id` makes or shapes.
+pub fn track_of(doc: &Document, id: NodeId) -> Option<TrackId> {
+    // only the salt in the middle differs
+    doc.tracks.keys().copied().find(|t| {
+        let x = t.0.as_u128() ^ id.0;
+        x as u64 == 0 && (x >> 64) < 1 << 32
+    })
+}
+
 /// Deterministic hash for note chance (splitmix64).
 fn mix(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
