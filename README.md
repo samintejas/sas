@@ -94,11 +94,11 @@ plays (`dens`). Its seed comes from the project seed and the clip, so it
 plays and exports the same every time; with `reseed` on, every time round a
 looping clip plays a fresh phrase from (clip seed, loop count). Its step
 editor shows each step's pitch, and hand edits, clear and bake work as on
-the euclid. The demo has a reseeding turing track over its second half. Ctrl+F (or "freeze"
+the euclid. The demo has a reseeding turing track over its second half. Ctrl+Shift+F (or "freeze"
 in the palette) freezes the selected track: its sources are rendered
 through its fx into the bundle's `freeze/` folder and played in place of
 them, which spares the CPU and sounds the same (fader, pan, sends and
-automation stay live). The patch is kept, so Ctrl+F again unfreezes it.
+automation stay live). The patch is kept, so Ctrl+Shift+F again unfreezes it.
 Monitored input passes through a small cushion between the input and
 output clocks, so it no longer crackles when their buffer sizes differ, and
 audio clips fade out over 5 ms when the transport stops in them. Phase 6 is
@@ -278,7 +278,15 @@ the budget the demo set takes, per callback size:
 | a mixer strip's src / ins / fx buttons, double-click a strip, a track header or a session column header | open that track's grid (double-click opens a track's instrument, a bus's fx) |
 | click a mixer strip, or a track in the list beside a grid, while a grid is shown | the grid follows to that track (its fx grid if it has none of that kind); the list's m / s buttons mute and solo |
 | Esc in a grid with nothing selected | back to the arrangement or session it was opened from |
-| browser: click the search field and type, enter, double-click or + | filter, add the first match / the item to the selected track (into the grid where it belongs) or add a track |
+| Ctrl+F | search the browser: words match names, folders and tags (`dark bass`); down or Enter takes the best find |
+| browser: click a row, its arrow, the up / down, right / left keys | pick it, open or close its folder (a module opens to its ready-made settings), walk the tree, open / close or go out to the folder it is in |
+| browser: pick a sound, a note pattern, a sample | a sound is put on the selected track at once and played (or heard in the playing song); a pattern plays its notes on the track; a sample plays on its own |
+| browser: pick a module's setting with a module of that kind selected in the patch | try it on that module |
+| browser: Enter, double-click, or the button at the foot | keep what is being tried, or add it: a module behind the one selected in the patch, a pattern as a clip in the first free scene, a short sample in the track's sampler, a long one as an audio clip; on a new track if the selected one can't take it |
+| browser: put back, or Esc | the track as it was before the try; picking something else, another track or another tab does the same, any other edit keeps it |
+| drag from the browser | onto a track, a scene's slot, a time in the song, the empty space under the tracks (a new track), the patch canvas, or a module (a setting loads into one of its kind, a module goes in behind it, a sample into a sampler) |
+| browser: the star, the two waves at the foot | list it under saved; show the sounds or patterns most like it |
+| browser: samples, add a folder…; right-click the folder | list a folder of WAV files from the disk; take it out again |
 | top bar: sidebar icon, file, search, sliders | show or hide the left sidebar, open the File menu, the command palette, settings (also ctrl ,) |
 | settings › interface › theme | carbon light (the default), carbon, graphite or dark |
 | session: + scene, + track | add a scene or a track in the empty rows and columns |
@@ -303,7 +311,7 @@ the budget the demo set takes, per callback size:
 | Ctrl+Z, Ctrl+Shift+Z | undo, redo |
 | Ctrl+O, Ctrl+S, Ctrl+Shift+S, Ctrl+N, Ctrl+Q | open, save, save as, new, quit (Cmd on macOS) |
 | Ctrl+R, Ctrl+Shift+R | export the song (with its tail) or the loop range to WAV |
-| Ctrl+F | freeze the selected track (render its sources and fx to audio), or unfreeze it |
+| Ctrl+Shift+F | freeze the selected track (render its sources and fx to audio), or unfreeze it |
 | drop a `.sat` folder on the window | open it |
 | drop a `.wav` on the window, or file: import audio or midi… | place it as an audio clip at the insert point (else the playhead), warped if its name gives a tempo; several go one after another. Dropped on a patch it loads into the track's sampler instead, adding one if there is none |
 | drop a `.mid` on the window | lay it out on new tracks from the insert point, one for each channel |

@@ -2168,6 +2168,25 @@ pub fn draw(
     Some(l)
 }
 
+/// Draws the card of `module`, alone in `doc`, with its corner at `at`,
+/// scaled by `zoom`: how the browser shows a module.
+pub fn draw_alone(p: &mut Painter<'_>, th: &Theme, doc: &Document, module: ModuleId, zoom: f64, at: Point) {
+    let Some(m) = doc.modules.get(&module) else { return };
+    let room = Rect::new(0.0, 0.0, 2000.0, 2000.0);
+    let mut scene = vello::Scene::new();
+    let (sounds, plugins, live) = (sat_disk::Pool::new(), PluginViews::default(), LiveMods::new());
+    let l = {
+        let mut p = Painter { scene: &mut scene, fonts: p.fonts };
+        draw(&mut p, th, doc, m.zone, &PatchView::default(), None, &sounds, &plugins, &live, room)
+    };
+    let Some(r) = l.as_ref().and_then(|l| l.card(module)).map(|c| c.rect) else { return };
+    let t = vello::kurbo::Affine::translate(at.to_vec2())
+        * vello::kurbo::Affine::scale(zoom)
+        * vello::kurbo::Affine::translate(-r.origin().to_vec2());
+    let shown = Rect::from_origin_size(at, r.size() * zoom);
+    p.clip(shown, |p| p.scene.append(&scene, Some(t)));
+}
+
 /// The zone a module kind goes in.
 pub fn module_zone(kind: &str) -> ZoneKind {
     if sat_modules::SOURCES.iter().any(|(k, _)| *k == kind) {

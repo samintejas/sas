@@ -287,7 +287,9 @@ pub fn audio_clip_ops(doc: &Document, file: &AudioFile, near: Option<TrackId>, a
         let mut clips = doc.clips_on(*t).filter(|c| !c.is_auto()).peekable();
         tr.kind == TrackKind::Track && if clips.peek().is_some() { clips.all(|c| c.audio.is_some()) } else { !patched }
     };
-    let mut ops = vec![Op::AddAudio { file: file.clone() }];
+    // a sound that is in the project already is used again
+    let new = !doc.audio.contains_key(&file.id);
+    let mut ops: Vec<Op> = new.then(|| Op::AddAudio { file: file.clone() }).into_iter().collect();
     let near = near.filter(|t| doc.tracks.contains_key(t));
     let (track, color) = match near.filter(plain) {
         Some(t) => (t, doc.tracks[&t].color),

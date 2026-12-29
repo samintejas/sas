@@ -80,6 +80,7 @@ fn renders_the_arrange_view() {
         settings: None,
         file_menu: false,
         drag_clip: None,
+        drag_item: None,
         auto_point: None,
         stretching: false,
     };
@@ -157,6 +158,7 @@ fn renders_the_mixer() {
         settings: None,
         file_menu: false,
         drag_clip: None,
+        drag_item: None,
         auto_point: None,
         stretching: false,
     };

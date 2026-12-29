@@ -16,6 +16,7 @@ pub mod drum;
 pub mod euclid;
 pub mod fx;
 pub mod instrument;
+pub mod library;
 pub mod live;
 pub mod macros;
 pub mod notefx;

@@ -5,7 +5,9 @@
 //! A clip name selects that clip and shows it in the bottom panel. A fourth
 //! argument `grid` shows the selected clip's source grid instead of the arrangement.
 //! `SAT_PALETTE=<query>` draws the command palette open with that query.
-//! `SAT_BROWSER_QUERY=<text>` types a search into the browser (with `SAT_DOCK=browser`).
+//! `SAT_BROWSER_QUERY=<text>` types a search into the browser (with `SAT_DOCK=browser`);
+//! `SAT_BROWSER=<key>[,<key>...]` opens those folders of its tree and picks the last (as in
+//! `modules>instruments>m:wavetable`), `SAT_BROWSER_TRY=1` as if it were being tried.
 //! `SAT_GRID_CLIPS=<n>` adds n clips to the selected clip's track (to fill the clip dock);
 //! `SAT_GRID_SCROLL=<px>` scrolls the clip dock. `SAT_FOLD=<mask>` folds patch regions
 //! (1 source, 2 instrument, 4 fx). `SAT_ZOOM=<zoom>` zooms the patch canvas (scrolled to its start).
@@ -1048,6 +1050,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_or(0.0, |g| sat_ui::patch::jump_x(&sat_ui::patch::spans(&demo.doc, g.track, folded), z)),
         _ => 0.0,
     };
+    // the browser, with folders open and something picked
+    let mut browser = sat_ui::browser::BrowserView {
+        query: std::env::var("SAT_BROWSER_QUERY").unwrap_or_default(),
+        typing: std::env::var_os("SAT_BROWSER_QUERY").is_some(),
+        trying: std::env::var_os("SAT_BROWSER_TRY").is_some(),
+        focus: true,
+        reveal: true,
+        action: "add to lead".into(),
+        saved: ["s:reese", "n:tresillo"].map(String::from).into(),
+        suits: sat_ui::browser::suits(&demo.doc, state.selected_track, state.selected_clip, None),
+        presets: if preset_word.as_deref() == Some("menu") {
+            vec!["chop kit".into(), "drum split".into(), "wobble bass".into()]
+        } else {
+            Vec::new()
+        },
+        ..Default::default()
+    };
+    if preset_word.as_deref() == Some("menu") {
+        browser.set_open("saved", true);
+    }
+    for key in std::env::var("SAT_BROWSER").iter().flat_map(|v| v.split(',')) {
+        for (i, _) in key.match_indices('>') {
+            browser.set_open(&key[..i], true);
+        }
+        browser.set_open(key, true);
+        browser.at = Some(key.into());
+    }
     let frame = Frame {
         context: None,
         doc: &demo.doc,
@@ -1111,21 +1140,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         session: &session,
         palette: palette.as_ref(),
         bank: &sat_ui::bank::BankView::default(),
-        browser: &sat_ui::browser::BrowserView {
-            query: std::env::var("SAT_BROWSER_QUERY").unwrap_or_default(),
-            typing: std::env::var_os("SAT_BROWSER_QUERY").is_some(),
-            selected: Some(sat_ui::browser::SYNTH_TRACK),
-            presets: if preset_word.as_deref() == Some("menu") {
-                vec!["chop kit".into(), "drum split".into(), "wobble bass".into()]
-            } else {
-                Vec::new()
-            },
-            selected_preset: (preset_word.as_deref() == Some("menu")).then_some(2),
-            ..Default::default()
-        },
+        browser: &browser,
         settings: settings.as_ref(),
         file_menu: false,
         drag_clip: None,
+        drag_item: None,
         auto_point: None,
         stretching: false,
     };

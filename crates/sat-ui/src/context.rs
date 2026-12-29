@@ -10,6 +10,8 @@ use crate::paint::{Align, Painter, TextStyle};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(missing_docs)]
 pub enum Act {
+    /// Take a folder of samples out of the browser.
+    RemoveFolder,
     // project
     NewProject,
     OpenProject,
