@@ -107,28 +107,37 @@ output clocks, so it no longer crackles when their buffer sizes differ, and
 audio clips fade out over 5 ms when the transport stops in them. Phase 6 is
 done.
 
-Phase 7 (CLAP hosting) has started. The "plugin" fx module hosts a CLAP
-plugin: click its header to pick a `.clap` file, and its first seven
-parameters appear on the module's knobs, under the plugin's own names.
+Phase 7 (plugins): CLAP and VST3 instruments and effects. The browser's plugins
+folder lists the installed ones (found in the usual folders and in
+`CLAP_PATH`, in the background and remembered between runs), by instruments
+and effects; "add a plugin file…", or dropping one on the window, takes one from
+anywhere else. One installed in both formats is listed once, as CLAP. A plugin is a
+module in the patch like any other. An instrument plays the track's notes
+with their bends, pressure and slide, takes the place of a synth patch, and
+sits beside samplers; effects go anywhere in the fx. "window" on the card
+opens the plugin's own window, which stays above the app. The card has knobs
+for its first seven parameters; right-click one to have it turn the parameter
+last moved in the window, or any other. The knobs can be automated and
+modulated like the rest. What is done in a window can be undone, and is in
+saves, autosaves and presets.
 Plugins never load in the app. Each runs in a host process (`sat-plughost`,
 or the app re-run as `sat --plughost`) and swaps audio with the engine
 through shared memory in the same block, so hosting adds no latency. If the
 host has not answered within half a block, that block is silent (a dropout)
 and the set carries on. A plugin that crashes or hangs leaves its module
-silent, marked "crashed · reload" or "not responding · reload", while the
-rest of the set keeps playing; click it to start a fresh host. The
-`sat-testplug` crate builds a crash-test plugin (a gain that panics,
-aborts, hangs or leaks on request) as a real `.clap` library, and the same
-plugin is built into the host as `builtin:crash-test`. Saving the project
-saves each plugin's state (through the CLAP state extension) in the
-bundle's `plugins/` folder; it comes back when the project opens and when
-a crashed plugin is reloaded, and the module's knobs then set the
-parameters they show. Export and freeze render through hosts of their own,
-started for the render with the live plugins' current state, which wait
-for every block instead of dropping late ones, so plugins are in the
-render as they are heard. For now each plugin module gets its own host
-process, autosaves do not include plugin state, and there are no plugin
-editor windows. The gate test
+silent and says so on its card, while the rest of the set keeps playing;
+click it to start it again as it was. The `sat-testplug` crate builds test
+plugins (a gain that panics, aborts, hangs or leaks on request, and a small
+synth with a window) as a real `.clap` library, which is a small VST3 synth
+too; the CLAP ones are also built into the host as `builtin:crash-test` and `builtin:synth-test`.
+A plugin's state is a file named after its contents, and the document holds
+the name; projects keep the states they use in the bundle's `plugins/`
+folder. Export and freeze render through hosts of their own, started for the
+render with the live plugins' current state, which wait for every block
+instead of dropping late ones, so plugins are in the render as they are
+heard. Each plugin module has its own host process. On Linux plugin windows
+need X11 (or Xwayland). Not there yet: side-chain inputs, more than one
+stereo output, and a plugin's own notes. The gate test
 (`cargo test -p sat-plug --test gate`) plays a set with the crash-test
 plugin on one track, makes it panic and then hang mid-song, and checks that
 every block still arrives on time and the other tracks play on. The arrange view, piano roll and mixer from
@@ -205,8 +214,8 @@ its own without its group's fx. Silent parts get no file.
 | `sat-modules` | built-in modules and their parameter specs: source modules (which editor each opens, the euclid generator, the drum kit, the hand-edit layer), instrument and fx modules, the default voice patch, fx chains and insertion, patching rules | in progress |
 | `sat-theme` | Dots design tokens (`assets/dots/tokens.json`) generated into a Rust `Palette`, the app's themes (`Look`), plus spacing, radius and type scales | done |
 | `sat-ui` | vello + parley painter, top bar, arrange view, source grid, piano roll, step editors, mixer, shared controls (faders, knobs, meters), hit-testing, headless GPU rendering | in progress |
-| `sat-plug` | CLAP hosting: host processes, the shared-memory block exchange with a time budget, crash and hang detection, the crash-test plugin | in progress |
-| `sat-testplug` | the crash-test plugin as a `.clap` library | done |
+| `sat-plug` | CLAP and VST3 hosting: host processes, the shared-memory block exchange with a time budget, notes and song position, plugin windows, crash and hang detection, finding installed plugins, the test plugins | in progress |
+| `sat-testplug` | the test plugins as a `.clap` and `.vst3` library | done |
 | `sat-app` | the `sat` binary: winit window, vello surface, cpal output running the engine, mixing gestures with undo, open / save / autosave, WAV and stem export (also headless), MIDI file import and export | in progress |
 
 ## Phase 1 gate
@@ -231,7 +240,7 @@ Each phase ends with a gate you can run.
 4. **Instrument + fx grids**: built-in synth, sampler and fx modules, macros. Gate: a full song made with built-in modules only.
 5. **Session + recording**: scenes, recorder module, takes, comps, fades, crossfades. Gate: record, comp and crossfade a vocal.
 6. **Generative + export**: seeded generators, hand-edit layer, freeze, offline render. Gate: export matches the last playback sample for sample.
-7. **CLAP hosting**. Gate: a plugin crash leaves the set playing.
+7. **Plugin hosting** (CLAP and VST3). Gate: a plugin crash leaves the set playing.
 
 ## The document in one paragraph
 

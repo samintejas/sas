@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 
 use crate::instrument::Bank;
 use crate::schedule::{Buf, Node, NodeKind};
+use crate::transport::Transport;
 
 /// How long a worker spins for the next job before it parks.
 const SPIN: Duration = Duration::from_micros(200);
@@ -229,6 +230,8 @@ pub(crate) struct Job {
     pub(crate) recording: bool,
     /// The loop the playhead last came back round (see [`crate::latency`]).
     pub(crate) wrap: Option<(i64, i64)>,
+    /// Where the song is, for plugins.
+    pub(crate) song: Transport,
 }
 
 impl Graph {

@@ -9,6 +9,18 @@ fn dir() -> Option<PathBuf> {
     Some(crate::places::config()?.join("presets"))
 }
 
+/// The states of a preset's plugins, by name.
+fn states(p: &Preset) -> impl Iterator<Item = &str> {
+    p.modules.iter().filter_map(|p| p.plugin_state.as_deref())
+}
+
+/// Takes in the states of `p`'s plugins, before it is placed.
+pub fn ready(p: &Preset) {
+    if let Some(d) = dir() {
+        crate::states::read(&d.join(crate::states::DIR), states(p));
+    }
+}
+
 /// Every preset that reads, by name.
 pub fn load() -> Vec<Preset> {
     let Some(d) = dir() else { return Vec::new() };
@@ -34,6 +46,7 @@ pub fn file_name(name: &str) -> String {
 pub fn save(p: &Preset) -> std::io::Result<()> {
     let d = dir().ok_or_else(|| std::io::Error::other("no config folder"))?;
     std::fs::create_dir_all(&d)?;
+    crate::states::write(&d.join(crate::states::DIR), states(p))?;
     std::fs::write(d.join(file_name(&p.name)), preset::to_json(p))
 }
 

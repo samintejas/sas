@@ -86,6 +86,12 @@ pub fn from_bytes(bytes: &[u8]) -> Result<Document, FileError> {
     Ok(doc)
 }
 
+/// The text in `project.sat` bytes, to look for a name in without reading
+/// the whole document.
+pub fn text(bytes: &[u8]) -> Result<String, FileError> {
+    Ok(String::from_utf8_lossy(&zstd::decode_all(bytes)?).into_owned())
+}
+
 /// Upgrades a document from schema `from` to `from + 1`.
 fn migrate(from: u32, mut doc: Value) -> Result<Value, String> {
     match from {

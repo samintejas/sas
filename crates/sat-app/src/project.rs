@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sat_doc::{Document, file};
 
-use crate::recover;
+use crate::{recover, states};
 
 /// How often an edited project is autosaved.
 pub const AUTOSAVE_EVERY: Duration = Duration::from_secs(120);
@@ -39,8 +39,9 @@ fn stamp() -> String {
 
 struct Job {
     dir: PathBuf,
-    /// What to keep there; nothing once its project was saved.
-    work: Option<(Document, sat_disk::Sounds)>,
+    doc: Document,
+    /// Its sounds, to keep both there; nothing once the project was saved.
+    sounds: Option<sat_disk::Sounds>,
     /// A recording kept on its own until this has been written.
     take: Option<PathBuf>,
 }
@@ -58,11 +59,15 @@ impl Autosaver {
         let worker = std::thread::Builder::new()
             .name("sat-autosave".into())
             .spawn(move || {
-                for Job { dir, work, take } in rx {
-                    let Some((doc, sounds)) = work else {
+                for Job { dir, doc, sounds, take } in rx {
+                    let Some(sounds) = sounds else {
                         recover::clear(&dir);
+                        states::tidy(&dir, &doc);
                         continue;
                     };
+                    if let Err(e) = states::write(&dir.join(states::DIR), states::of(&doc)) {
+                        eprintln!("autosave of plugins to {} failed: {e}", dir.display());
+                    }
                     // a backup is only whole with the sounds it plays
                     let wrote = sat_disk::write_sounds(&dir, &doc, &sounds);
                     let whole = wrote.is_ok();
@@ -87,15 +92,15 @@ impl Autosaver {
 
     fn send(&self, dir: PathBuf, doc: Document, sounds: sat_disk::Sounds, take: Option<PathBuf>) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(Job { dir, work: Some((doc, sounds)), take });
+            let _ = tx.send(Job { dir, doc, sounds: Some(sounds), take });
         }
     }
 
-    /// `dir` was saved: nothing in it is unsaved once the autosaves queued
-    /// before have been written.
-    fn clear(&self, dir: &Path) {
+    /// `doc` was saved in `dir`: nothing in it is unsaved once the autosaves
+    /// queued before have been written.
+    fn clear(&self, dir: &Path, doc: &Document) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(Job { dir: dir.to_path_buf(), work: None, take: None });
+            let _ = tx.send(Job { dir: dir.to_path_buf(), doc: doc.clone(), sounds: None, take: None });
         }
     }
 
@@ -125,6 +130,7 @@ fn save_all(
     from: Option<&Path>,
 ) -> Result<(), file::FileError> {
     file::make_bundle(path)?;
+    states::write(&path.join(states::DIR), states::of(doc))?;
     sat_disk::write_sounds(path, doc, sounds).map_err(|e| match e {
         sat_disk::DiskError::Io(e) => file::FileError::Io(e),
         e => file::FileError::Io(std::io::Error::other(e.to_string())),
@@ -140,8 +146,9 @@ fn save_all(
     file::save_bundle(path, doc)
 }
 
-/// Brings a loaded document up to what this build edits.
-fn ready(mut doc: Document) -> Document {
+/// Brings a document loaded from `bundle` up to what this build edits.
+fn ready(bundle: &Path, mut doc: Document) -> Document {
+    states::open(bundle, &mut doc);
     // what this build no longer edits (the drum sequencer) is converted
     sat_modules::upgrade::upgrade(&mut doc);
     // and cards placed when they were narrower make room
@@ -202,7 +209,7 @@ impl Project {
         // no version is the saved one
         self.saved = u64::MAX;
         self.autosaved = (0, Instant::now());
-        Ok(ready(doc))
+        Ok(ready(&f.dir, doc))
     }
 
     /// Opens the bundle at `path`.
@@ -213,7 +220,7 @@ impl Project {
         self.kept = false;
         self.saved = version;
         self.autosaved = (version, Instant::now());
-        Ok(ready(doc))
+        Ok(ready(path, doc))
     }
 
     /// Saves to the current bundle. Errors if the project has none yet.
@@ -228,7 +235,7 @@ impl Project {
         })?;
         save_all(&path, doc, sounds, None)?;
         self.saved = version;
-        self.autosaver.clear(&path);
+        self.autosaver.clear(&path, doc);
         Ok(path)
     }
 
@@ -243,8 +250,8 @@ impl Project {
         let path = bundle_path(path);
         let old = self.autosave_dir();
         save_all(&path, doc, sounds, Some(&old))?;
-        self.autosaver.clear(&old);
-        self.autosaver.clear(&path);
+        self.autosaver.clear(&old, doc);
+        self.autosaver.clear(&path, doc);
         self.name = name_of(&path);
         self.path = Some(path.clone());
         self.saved = version;

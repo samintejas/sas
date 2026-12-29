@@ -102,7 +102,7 @@ fn rms(x: &[f32]) -> f32 {
 
 fn host() -> PlugHost {
     let exe = Path::new(env!("CARGO_BIN_EXE_sat-plughost"));
-    PlugHost::spawn(exe, &[], "builtin:crash-test", RATE, BLOCK).unwrap()
+    PlugHost::spawn(exe, &[], "builtin:crash-test", &[], RATE, BLOCK).unwrap()
 }
 
 #[test]
@@ -127,7 +127,7 @@ fn a_late_plugin_is_heard_in_time_with_the_other_tracks() {
     let (d, m) = demo_with_plugin();
     let late = sat_plug::testplug::LATE;
     let exe = Path::new(env!("CARGO_BIN_EXE_sat-plughost"));
-    let host = PlugHost::spawn(exe, &[], "builtin:late-test", RATE, BLOCK).unwrap();
+    let host = PlugHost::spawn(exe, &[], "builtin:late-test", &[], RATE, BLOCK).unwrap();
     assert_eq!(host.hello.latency as usize, late);
     let hosts = Offline(HashMap::from([(m, host)]));
     let c =

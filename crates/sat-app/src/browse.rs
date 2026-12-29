@@ -90,7 +90,7 @@ impl App {
     }
 
     /// Does the browser show?
-    fn browsing(&self) -> bool {
+    pub(super) fn browsing(&self) -> bool {
         self.dock.side_of(EditorType::Browser).is_some()
     }
 
@@ -220,6 +220,7 @@ impl App {
                     self.pick(row.key, None);
                 }
                 Some(Item::AddFolder) => self.add_folder(),
+                Some(Item::AddPlugin) => self.add_plugin_file(),
                 Some(item) if double => self.keep(&item),
                 Some(item) => {
                     self.browse.drag = Some((item.clone(), pt));
@@ -501,6 +502,12 @@ impl App {
         self.add_item(item, place);
     }
 
+    /// Adds `item` on a new track.
+    #[cfg(test)]
+    pub(super) fn add_new(&mut self, item: &Item) {
+        self.add_item(item, Place::NewTrack);
+    }
+
     /// Adds `item` at `place`.
     fn add_item(&mut self, item: &Item, place: Place) {
         if item.is_sample() {
@@ -595,25 +602,58 @@ impl App {
             self.grid.selected = Some(*m);
             return self.edit("load settings", ops);
         }
+        let plug = if let Item::Plugin(p) = item { Some(p.clone()) } else { None };
+        // an instrument takes another's place, and an effect an empty one's
+        if let (Place::Module(m), Some(p)) = (&place, &plug)
+            && self.swaps(*m, kind)
+        {
+            let m = *m;
+            self.grid.selected = Some(m);
+            self.edit("change plugin", hosting::plug_ops(m, p));
+            return self.playback.hosts.pick(m);
+        }
+        let doc = self.history.doc();
         let (after, at) = match place {
             Place::Module(m) => (Some(m), None),
             Place::Canvas(_, pos) => (None, Some(pos)),
             Place::Track(t) if self.browse_track() == Some(t) => (self.patch_module().map(|m| m.id), None),
             _ => (None, None),
         };
+        // in the patch an instrument goes beside the others
+        let alone = !matches!(self.view, MainView::Grid(_));
+        let free = at.is_none();
+        let room = |doc: &Document, t: TrackId, id: ModuleId| match doc.tracks[&t].instrument_zone {
+            Some(z) if hosting::plays(kind) => hosting::room_ops(doc, z, id, alone, free),
+            _ => Vec::new(),
+        };
         let mut made = None;
         match track {
             Some(t) => {
-                if let Some((id, ops)) = module_ops(doc, t, kind, setting, after, at) {
+                if let Some((id, mut ops)) = module_ops(doc, t, kind, setting, after, at) {
                     made = Some(id);
-                    self.edit("add module", ops);
+                    ops.extend(room(doc, t, id));
+                    if let Some(p) = &plug {
+                        ops.extend(hosting::plug_ops(id, p));
+                    }
+                    self.edit(if plug.is_some() { "add plugin" } else { "add module" }, ops);
                 }
             }
-            None => self.add_track_with(TrackKind::Track, self.arrange.selected_track, |doc, t| {
-                let Some((id, ops)) = module_ops(doc, t, kind, setting, None, None) else { return Vec::new() };
-                made = Some(id);
-                ops
-            }),
+            None => {
+                let near = self.arrange.selected_track;
+                self.add_track_with(TrackKind::Track, near, |doc, t| {
+                    let Some((id, mut ops)) = module_ops(doc, t, kind, setting, None, None) else { return Vec::new() };
+                    ops.extend(room(doc, t, id));
+                    if let Some(p) = &plug {
+                        ops.extend(hosting::plug_ops(id, p));
+                        ops.push(Op::RenameTrack { id: t, name: p.name.to_lowercase() });
+                    }
+                    made = Some(id);
+                    ops
+                });
+            }
+        }
+        if let Some(id) = made.filter(|_| plug.is_some()) {
+            self.playback.hosts.pick(id);
         }
         if let Some((z, pos)) = made.and_then(|m| self.history.doc().modules.get(&m)).map(|m| (m.zone, m.pos)) {
             // a patch already showing stays where it is scrolled to
@@ -629,6 +669,12 @@ impl App {
             self.bring_into_view(track, z, pos);
         }
         self.update_title();
+    }
+
+    /// Does a plugin of `kind` dropped on `m` go in place of what is there?
+    fn swaps(&self, m: ModuleId, kind: &str) -> bool {
+        let there = self.history.doc().modules.get(&m).filter(|m| m.kind == kind);
+        there.is_some_and(|m| hosting::plays(kind) || m.plugin.is_none())
     }
 
     /// Pans the patch of `track` so that the card at `pos` in `zone` shows.
@@ -735,6 +781,7 @@ impl App {
                 let row = picked.or_else(|| if typing { self.browser.best(doc) } else { None });
                 match row {
                     Some(r) if r.item == Some(Item::AddFolder) => self.add_folder(),
+                    Some(r) if r.item == Some(Item::AddPlugin) => self.add_plugin_file(),
                     Some(r) => match r.item {
                         Some(item) => {
                             if self.browser.at.as_ref() != Some(&r.key) {
@@ -800,6 +847,9 @@ impl App {
         }
         let l = self.browser_layout.as_ref()?;
         let BrowserHit::Row(row, _) = l.hit(&self.browser, pt) else { return None };
+        if row.key == browser::PLUGINS {
+            return Some((vec![ctx::item("look for new plugins", "", Act::FindPlugins)], Target::Plugins));
+        }
         let f = self.browse.folders.iter().find(|f| row.key == format!("samples>{}", f.display()))?;
         Some((vec![ctx::item("remove from the browser", "", Act::RemoveFolder)], Target::Folder(f.clone())))
     }
@@ -891,6 +941,7 @@ impl App {
                 let kind = &doc.modules.get(&c.module)?.kind;
                 let ok = match item {
                     Item::Setting(i) if SETTINGS[*i].kind == kind => true,
+                    Item::Plugin(p) if self.swaps(c.module, p.kind()) => true,
                     _ if item.is_sample() => takes_sound(kind),
                     _ => item.kind().is_some_and(|k| follows(doc, c.module, k)),
                 };

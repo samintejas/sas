@@ -283,6 +283,8 @@ mod tests {
             pos: (0.0, 0.0),
             audio: None,
             plugin: None,
+            plugin_state: None,
+            plugin_knobs: Default::default(),
             slices: Default::default(),
             text: String::new(),
         }

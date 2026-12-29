@@ -13,6 +13,12 @@ use crate::paint::{Align, Painter, TextStyle};
 pub enum Act {
     /// Take a folder of samples out of the browser.
     RemoveFolder,
+    /// Look for installed plugins again.
+    FindPlugins,
+    /// A plugin knob turns the parameter moved last.
+    TurnLast,
+    /// A plugin knob turns another parameter, from a list.
+    TurnOther,
     // project
     NewProject,
     OpenProject,

@@ -31,6 +31,7 @@ rfd.workspace = true
 dirs.workspace = true
 midir.workspace = true
 midly.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

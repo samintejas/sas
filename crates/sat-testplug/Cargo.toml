@@ -1,6 +1,6 @@
 [package]
 name = "sat-testplug"
-description = "The sat crash-test plugin as a real CLAP library, to load through dlopen"
+description = "The sat crash-test plugin and a small VST3 one as a real library, to load through dlopen"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,9 +14,13 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 sat-plug.workspace = true
 clap-sys = "0.6"
+vst3 = "0.3"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
+
+[dev-dependencies]
+sat-engine.workspace = true

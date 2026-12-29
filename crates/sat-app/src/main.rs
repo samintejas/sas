@@ -46,6 +46,7 @@ mod audio;
 mod browse;
 mod cushion;
 mod export;
+mod hosting;
 mod input;
 mod jobs;
 mod launcher;
@@ -63,6 +64,7 @@ mod quick;
 mod recent;
 mod recover;
 mod shared;
+mod states;
 mod takes;
 
 use std::collections::HashMap;
@@ -197,14 +199,12 @@ impl Playback {
     fn start(
         doc: &Document,
         pool: sat_disk::Pool,
-        bundle: Option<&Path>,
         buffer: Option<u32>,
         threads: Option<u8>,
         midi_inputs: std::collections::BTreeMap<String, bool>,
     ) -> Playback {
         let rate = audio::device_rate().unwrap_or(FALLBACK_RATE);
         let mut hosts = plugins::Hosts::default();
-        hosts.set_bundle(bundle);
         hosts.sync(doc, rate, MAX_BLOCK);
         let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
         let stretches = sat_compile::Stretches::in_background((cores / 2).clamp(1, 3));
@@ -326,6 +326,7 @@ impl Playback {
         #[cfg(not(test))]
         match audio::start(engine, MAX_BLOCK, buffer, Some(feed)) {
             Ok(out) => {
+                sat_plug::set_buffer(out.buffer as usize);
                 self.handle = Some(handle);
                 self.output = Some(out);
             }
@@ -864,6 +865,8 @@ enum Target {
     Progression(ModuleId, ClipId),
     /// A folder of samples in the browser.
     Folder(PathBuf),
+    /// The browser's folder of plugins.
+    Plugins,
     /// The panel's +, for a track.
     QuickAdd(TrackId),
     /// A macro in the panel.
@@ -891,6 +894,10 @@ enum Target {
     ModSource { zone: sat_doc::ZoneId, module: Option<ModuleId>, knob: Option<&'static str>, sources: Vec<PortRef> },
     /// A new modulation's knob, for `source`.
     ModKnob { zone: sat_doc::ZoneId, source: PortRef, knobs: Vec<(ModuleId, &'static str)> },
+    /// What a plugin's knob turns: one of these parameters.
+    Turn(ModuleId, &'static str, Vec<sat_doc::PluginKnob>),
+    /// The same, first the group it is in.
+    TurnGroup(ModuleId, &'static str, Vec<String>),
     /// What scales a route ("via"): none, or one of these outputs.
     Via(ModRouteId, Vec<PortRef>),
     /// Empty timeline on a track (or over the time selection).
@@ -1254,6 +1261,10 @@ struct App {
     jobs: jobs::Jobs,
     job_drawn: Option<u32>,
     quit_warned: bool,
+    /// The installed plugins being looked for, and what the last change in
+    /// a plugin's window became.
+    finder: hosting::Finder,
+    plug_step: Option<hosting::Step>,
 }
 
 /// How long a notice stays in the status bar.
@@ -1261,15 +1272,9 @@ const NOTICE: Duration = Duration::from_secs(8);
 
 impl App {
     /// The app showing `doc`, before it has a window.
-    fn new(
-        doc: Document,
-        project: Project,
-        selected: Option<ClipId>,
-        pool: sat_disk::Pool,
-        bundle: Option<&Path>,
-    ) -> App {
+    fn new(doc: Document, project: Project, selected: Option<ClipId>, pool: sat_disk::Pool) -> App {
         let saved = prefs::Prefs::load(prefs::Prefs::defaults());
-        let playback = Playback::start(&doc, pool, bundle, saved.buffer, saved.threads, saved.midi_inputs);
+        let playback = Playback::start(&doc, pool, saved.buffer, saved.threads, saved.midi_inputs);
         let mut arrange = ArrangeState {
             selected_clip: selected,
             selected_track: selected.and_then(|c| doc.clips.get(&c)).map(|c| c.track),
@@ -1390,6 +1395,8 @@ impl App {
             jobs: jobs::Jobs::default(),
             job_drawn: None,
             quit_warned: false,
+            finder: Default::default(),
+            plug_step: None,
         };
         app.playback.set_click(prefs.metronome, prefs.click_db);
         app
@@ -1507,6 +1514,7 @@ impl App {
         if self.rec.is_some() {
             self.stop_recording();
         }
+        self.settle_plugins();
         let v = self.history.version();
         if self.project.autosave(self.history.doc(), self.playback.pool.sounds(), v, true) {
             eprintln!("unsaved changes kept in {}", self.project.autosave_dir().join("backups").display());
@@ -1556,6 +1564,7 @@ impl App {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         match ext.as_str() {
             "mid" | "midi" => self.import_midi(path),
+            "clap" | "vst3" => self.add_plugin(path),
             "wav" if matches!(self.view, MainView::Grid(_)) => self.drop_sound(path),
             "wav" => self.import_audio(path),
             _ => self.open_path(path),
@@ -1674,9 +1683,9 @@ impl App {
         // never over the stems of an earlier export
         let names = std::iter::once(name.clone()).chain((2..).map(|n| format!("{name} {n}")));
         let Some(dir) = names.map(|n| dir.join(n)).find(|p| !p.exists()) else { return };
-        let (doc, sounds, stretches, rate, plugins) = self.render_copy();
+        let (doc, sounds, stretches, rate) = self.render_copy();
         self.jobs.add("exporting stems".into(), jobs::For::Export, move |p| {
-            let plugins = plugins.start(&doc, rate);
+            let plugins = plugins::Hosts::for_render(&doc, rate);
             export::export_stems(&doc, &sounds, &plugins, &stretches, rate, export::Span::Song, stems, &dir, p)
                 .map(|(n, _)| jobs::Done::Said(format!("exported {n} stems to {}", dir.display())))
                 .map_err(|e| format!("export failed: {e}"))
@@ -1684,12 +1693,13 @@ impl App {
     }
 
     /// All that a render on another thread needs, as it is now: the
-    /// project, its sounds, what is already stretched, the rate and the
-    /// plugins' states.
-    fn render_copy(&mut self) -> (Document, sat_disk::Sounds, sat_compile::Stretches, f64, plugins::Now) {
+    /// project (with the plugins' states), its sounds, what is already
+    /// stretched and the rate.
+    fn render_copy(&mut self) -> (Document, sat_disk::Sounds, sat_compile::Stretches, f64) {
+        self.settle_plugins();
         let p = &mut self.playback;
         let rate = p.compiled.schedule.sample_rate();
-        (self.history.doc().clone(), p.pool.sounds().clone(), p.stretches.copy(), rate, p.hosts.now())
+        (self.history.doc().clone(), p.pool.sounds().clone(), p.stretches.copy(), rate)
     }
 
     /// Takes in what jobs came to. Returns whether anything changed.
@@ -1800,23 +1810,6 @@ impl App {
         self.open_menu(rows, Target::WarpMode(clip), at);
     }
 
-    /// Asks for a `.clap` file and hosts it in plugin module `id`, with the
-    /// module's knobs at the plugin's defaults.
-    fn load_plugin(&mut self, id: ModuleId) {
-        let dialog = places::Dialog::new().set_title("Load a CLAP plugin").add_filter("CLAP plugin", &["clap"]);
-        let Some(path) = dialog.pick_file() else { return };
-        let path = path.to_string_lossy().into_owned();
-        // start the host first, so the first schedule already plays the defaults
-        let rate = self.playback.compiled.schedule.sample_rate();
-        self.playback.hosts.start(id, &path, rate, MAX_BLOCK, false);
-        let mut ops = vec![Op::SetModulePlugin { module: id, plugin: Some(path) }];
-        for (i, v) in self.playback.hosts.defaults(id).into_iter().take(7).enumerate() {
-            let target = ParamTarget::Module { module: id, param: format!("p{}", i + 1) };
-            ops.push(Op::SetValue { target, value: v });
-        }
-        self.edit("load plugin", ops);
-    }
-
     fn open(&mut self) {
         let mut dialog = places::Dialog::new().set_title("Open a sat project (.sat folder)");
         if let Some(dir) = self.project.path.as_ref().and_then(|p| p.parent()) {
@@ -1843,7 +1836,6 @@ impl App {
     fn show_project(&mut self, doc: Document, bundle: &Path, done: String) {
         let (pool, missing) = load_sounds(bundle, &doc);
         self.playback.pool = pool;
-        self.playback.hosts.set_bundle(Some(bundle));
         self.load(doc);
         self.say(missing_sounds(&missing).unwrap_or(done));
     }
@@ -1955,11 +1947,11 @@ impl App {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
         self.project = Project::new(None, "untitled".into(), 0);
         self.playback.pool = sat_disk::Pool::new();
-        self.playback.hosts.set_bundle(None);
         self.load(Document::new(seed as u64));
     }
 
     fn save(&mut self, choose: bool) {
+        self.settle_plugins();
         let v = self.history.version();
         let res = if self.project.path.is_some() && !choose {
             self.project.save(self.history.doc(), self.playback.pool.sounds(), v)
@@ -1977,12 +1969,8 @@ impl App {
         };
         match res {
             Ok(p) => {
-                let lost = self.playback.hosts.save_states(&p);
                 self.remember_recent(&p);
-                self.say(match lost.first() {
-                    Some(e) => format!("saved, but not the state of a plugin: {e}"),
-                    None => format!("saved {}", p.display()),
-                });
+                self.say(format!("saved {}", p.display()));
             }
             Err(e) => self.say(format!("NOT saved: {e}")),
         }
@@ -2002,9 +1990,9 @@ impl App {
         }
         let name = tr.name.clone();
         let was = Box::new(jobs::Heard::of(doc, t));
-        let (doc, sounds, stretches, rate, plugins) = self.render_copy();
+        let (doc, sounds, stretches, rate) = self.render_copy();
         self.jobs.add(format!("freezing {name}"), jobs::For::Freeze(t, was), move |p| {
-            let plugins = plugins.start(&doc, rate);
+            let plugins = plugins::Hosts::for_render(&doc, rate);
             let (l, r) = sat_compile::render_track_with(&doc, &sounds, &plugins, &stretches, rate, t, p)
                 .map_err(|e| format!("cannot freeze {name}: {e}"))?;
             Ok(jobs::Done::Frozen(sat_disk::Ready::new(sat_disk::Sample { rate: rate as f32, l, r })))
@@ -2025,9 +2013,9 @@ impl App {
             dialog = dialog.set_directory(dir);
         }
         let Some(path) = dialog.save_file() else { return };
-        let (doc, sounds, stretches, rate, plugins) = self.render_copy();
+        let (doc, sounds, stretches, rate) = self.render_copy();
         self.jobs.add(format!("exporting the {what}"), jobs::For::Export, move |p| {
-            let plugins = plugins.start(&doc, rate);
+            let plugins = plugins::Hosts::for_render(&doc, rate);
             export::export(&doc, &sounds, &plugins, &stretches, rate, span, &path, p)
                 .map(|secs| jobs::Done::Said(format!("exported {} ({secs:.1} s)", path.display())))
                 .map_err(|e| format!("export failed: {e}"))
@@ -3840,13 +3828,18 @@ impl App {
                 ctx::off("map to a macro", "16 mapped")
             };
             let mut rows = vec![row];
-            if doc.modules.get(&m).is_some_and(|x| patch::mod_knobs(&x.kind).contains(&key)) {
+            if doc.modules.get(&m).is_some_and(|x| patch::mod_knobs(x).contains(&key)) {
                 rows.insert(0, ctx::item("modulation\u{2026}", "", Act::Modulation));
             }
             if let Some(g) = doc.group_of(m).filter(|_| self.grid_layout.as_ref().is_some_and(|l| l.is_knob(m, key))) {
                 let shown = g.knobs.iter().any(|(x, k)| *x == m && k == key);
                 let label = if shown { "hide knob from group card" } else { "show knob on group card" };
                 rows.push(ctx::item(label, "", Act::ToggleOnGroup));
+            }
+            let turns = self.plugin_knob_rows(m, key);
+            if !turns.is_empty() {
+                rows.push(ctx::Row::Line);
+                rows.extend(turns);
             }
             return self.open_menu(rows, Target::Knob(m, key), pt);
         }
@@ -4214,6 +4207,19 @@ impl App {
         match (act, &target) {
             (act, Target::Slot(k, scene)) => return self.slot_act(act, k.clone(), *scene),
             (Act::RemoveFolder, Target::Folder(path)) => return self.remove_folder(path),
+            (Act::FindPlugins, _) => return self.find_plugins(),
+            (Act::TurnLast, Target::Knob(m, key)) => return self.turn_last(*m, key),
+            (Act::TurnOther, Target::Knob(m, key)) => return self.open_turns(*m, key, None),
+            (Act::Pick(i), Target::TurnGroup(m, key, groups)) => {
+                let group = groups.get(i as usize).cloned();
+                return self.open_turns(*m, key, group.as_deref());
+            }
+            (Act::Pick(i), Target::Turn(m, key, params)) => {
+                if let Some(p) = params.get(i as usize) {
+                    self.turn(*m, key, p.clone());
+                }
+                return;
+            }
             (act, Target::QuickAdd(_) | Target::QuickMacro(_) | Target::QuickCard(..)) => {
                 return self.quick_act(act, &target);
             }
@@ -4891,6 +4897,7 @@ impl App {
         if name.is_empty() {
             return;
         }
+        self.settle_plugins();
         let p = sat_modules::preset::capture(self.history.doc(), &self.preset_ids, &name);
         if let Err(e) = presets::save(&p) {
             return self.say(format!("preset {name} not saved: {e}"));
@@ -6792,8 +6799,8 @@ impl App {
             if m.kind == sat_modules::instrument::VOICE_OUT {
                 continue;
             }
-            for key in patch::mod_knobs(&m.kind) {
-                let label = sat_modules::spec(&m.kind, key).map_or(key, |s| s.label);
+            for key in patch::mod_knobs(m) {
+                let label = sat_modules::param_label(m, key);
                 let done = doc.routes_to(m.id, key).any(|r| r.from == source);
                 let text = if module.is_some() { label.to_string() } else { format!("{} \u{b7} {label}", m.name) };
                 let text = if done { format!("{text}  \u{2713}") } else { text };
@@ -7141,18 +7148,7 @@ impl App {
             }
             PatchHit::Plugin(id) => {
                 self.grid.selected = Some(id);
-                let doc = self.history.doc();
-                match doc.modules.get(&id).and_then(|m| m.plugin.clone()) {
-                    // a crashed or hung plugin restarts (its knobs are in the document)
-                    Some(path) if self.playback.hosts.error(id).is_none() => {
-                        if self.playback.hosts.down(id) {
-                            let rate = self.playback.compiled.schedule.sample_rate();
-                            self.playback.hosts.start(id, &path, rate, MAX_BLOCK, true);
-                            self.playback.recompile(self.history.doc());
-                        }
-                    }
-                    _ => self.load_plugin(id),
-                }
+                self.press_plugin(id);
             }
             PatchHit::Bypass(id) => self.toggle_bypass(id),
             PatchHit::Plays(m) => {
@@ -7809,6 +7805,7 @@ impl App {
     /// shows the patch with the new modules picked.
     fn add_preset(&mut self, n: usize, t: TrackId) {
         let Some(p) = self.presets.get(n).cloned() else { return };
+        presets::ready(&p);
         let doc = self.history.doc();
         let (made, ops) = sat_modules::preset::place(doc, t, &p, |zone| patch::free_pos(doc, zone));
         let Some(first) = made.first().copied() else { return };
@@ -8606,7 +8603,18 @@ impl App {
                 ElementState::Released => self.released(),
             },
             // a release over another window never comes
-            WindowEvent::Focused(false) => self.release_held(),
+            WindowEvent::Focused(on) => {
+                if !on {
+                    self.release_held();
+                }
+                let grabbed = !on && self.playback.hosts.grabbed();
+                if let Some(g) = self.gfx.as_ref().filter(|_| grabbed) {
+                    g.window.focus_window();
+                    return;
+                }
+                // plugin windows stay over this one, not over other programs
+                self.playback.hosts.front(on);
+            }
             WindowEvent::CursorLeft { .. } => dirty = false,
             WindowEvent::MouseWheel { delta, .. } => {
                 let (dx, dy) = match delta {
@@ -8688,8 +8696,12 @@ impl App {
         {
             g.window.request_redraw();
         }
+        let (plugs, plugs_at) = self.run_plugins();
+        if plugs && let Some(g) = &self.gfx {
+            g.window.request_redraw();
+        }
         self.run_session();
-        let browsing = [self.browse_tick(), self.edge_pan()].into_iter().flatten().min();
+        let browsing = [self.browse_tick(), self.edge_pan(), plugs_at].into_iter().flatten().min();
         let v = self.history.version();
         if self.drag.is_none() && self.project.autosave(self.history.doc(), self.playback.pool.sounds(), v, false) {
             self.update_title();
@@ -8876,7 +8888,7 @@ fn main() {
     if args.export.is_some() || args.stems.is_some() {
         let span = args.span.unwrap_or(export::Span::Song);
         let rate = args.rate.unwrap_or(FALLBACK_RATE);
-        let plugins = plugins::Hosts::for_render(&doc, rate, args.project.as_deref());
+        let plugins = plugins::Hosts::for_render(&doc, rate);
         let (stretches, progress) = (sat_compile::Stretches::new(), sat_compile::Progress::new());
         let done = |r: Result<String, String>| match r {
             Ok(what) => eprintln!("exported {what} at {rate} Hz)"),
@@ -8892,14 +8904,16 @@ fn main() {
         if let Some(dir) = &args.stems {
             let stems = if args.tracks { sat_compile::Stems::Tracks } else { sat_compile::Stems::Groups };
             // plugins start afresh, as they do for the mix
-            let plugins = plugins::Hosts::for_render(&doc, rate, args.project.as_deref());
+            let plugins = plugins::Hosts::for_render(&doc, rate);
             let r = export::export_stems(&doc, pool.sounds(), &plugins, &stretches, rate, span, stems, dir, &progress);
             done(r.map(|(n, secs)| format!("{n} stems to {} ({secs:.1} s", dir.display())));
         }
         return;
     }
-    let mut app = App::new(doc, project, selected, pool, args.project.as_deref());
+    let mut app = App::new(doc, project, selected, pool);
     app.scan_folders();
+    app.find_plugins();
+    states::sweep();
     if let Some(s) = missing_sounds(&missing) {
         app.say(s);
     }
@@ -8909,6 +8923,8 @@ fn main() {
         let _ = proxy.send_event(());
     });
     el.run_app(&mut app).expect("run");
+    drop(app);
+    states::clear();
 }
 
 #[cfg(test)]

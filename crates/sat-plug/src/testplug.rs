@@ -13,6 +13,11 @@
 //!
 //! A second plugin, `builtin:late-test`, is the same with its output
 //! [`LATE`] samples late, which it reports as its latency.
+//!
+//! A third, `builtin:synth-test`, is an instrument: each note is a constant
+//! of its velocity on the left (`key / 128 + tuning` on the right) from the
+//! sample it starts at to the one it ends at. Its `leak` parameter instead
+//! makes it move its own `gain` to that many dB, as if by hand.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
@@ -20,9 +25,18 @@ use std::ptr;
 use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::entry::clap_plugin_entry;
 use clap_sys::events::{
-    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, clap_event_param_value, clap_input_events, clap_output_events,
+    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_EXPRESSION, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON,
+    CLAP_EVENT_PARAM_VALUE, CLAP_NOTE_EXPRESSION_TUNING, clap_event_note, clap_event_note_expression,
+    clap_event_param_value, clap_input_events, clap_output_events,
 };
+use clap_sys::ext::audio_ports::{
+    CLAP_AUDIO_PORT_IS_MAIN, CLAP_EXT_AUDIO_PORTS, CLAP_PORT_STEREO, clap_audio_port_info, clap_plugin_audio_ports,
+};
+use clap_sys::ext::gui::{CLAP_EXT_GUI, clap_plugin_gui, clap_window};
 use clap_sys::ext::latency::{CLAP_EXT_LATENCY, clap_plugin_latency};
+use clap_sys::ext::note_ports::{
+    CLAP_EXT_NOTE_PORTS, CLAP_NOTE_DIALECT_CLAP, clap_note_port_info, clap_plugin_note_ports,
+};
 use clap_sys::ext::params::{CLAP_EXT_PARAMS, clap_param_info, clap_plugin_params};
 use clap_sys::ext::state::{CLAP_EXT_STATE, clap_plugin_state};
 use clap_sys::factory::plugin_factory::{CLAP_PLUGIN_FACTORY_ID, clap_plugin_factory};
@@ -38,6 +52,9 @@ pub const ID: &CStr = c"sat.test.crash";
 
 /// The id of the plugin that is late.
 pub const LATE_ID: &CStr = c"sat.test.late";
+
+/// The id of the instrument.
+pub const SYNTH_ID: &CStr = c"sat.test.synth";
 
 /// Its latency in samples.
 pub const LATE: usize = 300;
@@ -88,6 +105,33 @@ static LATE_DESCRIPTOR: clap_plugin_descriptor = clap_plugin_descriptor {
     features: &FEATURES.0 as *const _ as *const *const c_char,
 };
 
+/// The built-in plugin called `name` after `builtin:`.
+pub(crate) fn named(name: &str) -> Option<&'static clap_plugin_descriptor> {
+    match name {
+        "crash-test" => Some(&DESCRIPTOR),
+        "late-test" => Some(&LATE_DESCRIPTOR),
+        "synth-test" => Some(&SYNTH_DESCRIPTOR),
+        _ => None,
+    }
+}
+
+struct SynthFeatures([*const c_char; 3]);
+unsafe impl Sync for SynthFeatures {}
+static SYNTH_FEATURES: SynthFeatures = SynthFeatures([c"instrument".as_ptr(), c"synthesizer".as_ptr(), ptr::null()]);
+
+static SYNTH_DESCRIPTOR: clap_plugin_descriptor = clap_plugin_descriptor {
+    clap_version: CLAP_VERSION,
+    id: SYNTH_ID.as_ptr(),
+    name: c"sat synth test".as_ptr(),
+    vendor: c"sat".as_ptr(),
+    url: c"".as_ptr(),
+    manual_url: c"".as_ptr(),
+    support_url: c"".as_ptr(),
+    version: c"1.0.0".as_ptr(),
+    description: c"A square per note, and what it is told about the song".as_ptr(),
+    features: &SYNTH_FEATURES.0 as *const _ as *const *const c_char,
+};
+
 /// The entry point a host looks up.
 pub static ENTRY: clap_plugin_entry = clap_plugin_entry {
     clap_version: CLAP_VERSION,
@@ -124,6 +168,9 @@ struct Plugin {
     leaked: Vec<Vec<u8>>,
     /// What the late plugin holds back, per channel (empty: not late).
     held: [std::collections::VecDeque<f32>; 2],
+    /// The instrument's sounding notes (id, key, velocity, tuning), if it
+    /// is one.
+    notes: Option<Vec<(i32, i16, f64, f64)>>,
 }
 
 unsafe extern "C" fn entry_init(_path: *const c_char) -> bool {
@@ -142,13 +189,14 @@ unsafe extern "C" fn entry_get_factory(id: *const c_char) -> *const c_void {
 }
 
 unsafe extern "C" fn factory_count(_f: *const clap_plugin_factory) -> u32 {
-    2
+    3
 }
 
 unsafe extern "C" fn factory_descriptor(_f: *const clap_plugin_factory, index: u32) -> *const clap_plugin_descriptor {
     match index {
         0 => &DESCRIPTOR,
         1 => &LATE_DESCRIPTOR,
+        2 => &SYNTH_DESCRIPTOR,
         _ => ptr::null(),
     }
 }
@@ -159,9 +207,10 @@ unsafe extern "C" fn factory_create(
     id: *const c_char,
 ) -> *const clap_plugin {
     // SAFETY: the host passes a nul-terminated id.
-    let (desc, late) = match (!id.is_null()).then(|| unsafe { CStr::from_ptr(id) }) {
-        Some(i) if i == ID => (&DESCRIPTOR, 0),
-        Some(i) if i == LATE_ID => (&LATE_DESCRIPTOR, LATE),
+    let (desc, late, synth) = match (!id.is_null()).then(|| unsafe { CStr::from_ptr(id) }) {
+        Some(i) if i == ID => (&DESCRIPTOR, 0, false),
+        Some(i) if i == LATE_ID => (&LATE_DESCRIPTOR, LATE, false),
+        Some(i) if i == SYNTH_ID => (&SYNTH_DESCRIPTOR, 0, true),
         _ => return ptr::null(),
     };
     let p = Box::new(Plugin {
@@ -182,6 +231,7 @@ unsafe extern "C" fn factory_create(
         values: INFO.map(|i| i.3),
         leaked: Vec::new(),
         held: std::array::from_fn(|_| vec![0.0; late].into()),
+        notes: synth.then(Vec::new),
     });
     let raw = Box::into_raw(p);
     // SAFETY: just allocated; clap is the first field, so the plugin
@@ -220,7 +270,7 @@ unsafe extern "C" fn plugin_start(_p: *const clap_plugin) -> bool {
 
 unsafe extern "C" fn plugin_noop(_p: *const clap_plugin) {}
 
-unsafe extern "C" fn plugin_extension(_p: *const clap_plugin, id: *const c_char) -> *const c_void {
+unsafe extern "C" fn plugin_extension(p: *const clap_plugin, id: *const c_char) -> *const c_void {
     // SAFETY: the host passes a nul-terminated id.
     if id.is_null() {
         return ptr::null();
@@ -228,8 +278,149 @@ unsafe extern "C" fn plugin_extension(_p: *const clap_plugin, id: *const c_char)
     match unsafe { CStr::from_ptr(id) } {
         i if i == CLAP_EXT_PARAMS => &PARAMS as *const _ as *const c_void,
         i if i == CLAP_EXT_LATENCY => &LATENCY as *const _ as *const c_void,
+        i if i == CLAP_EXT_GUI => &GUI as *const _ as *const c_void,
+        i if i == CLAP_EXT_AUDIO_PORTS => &PORTS as *const _ as *const c_void,
+        // SAFETY: the host's plugin.
+        i if i == CLAP_EXT_NOTE_PORTS && unsafe { this(p) }.notes.is_some() => &NOTES as *const _ as *const c_void,
         i if i == CLAP_EXT_STATE => &STATE as *const _ as *const c_void,
         _ => ptr::null(),
+    }
+}
+
+static PORTS: clap_plugin_audio_ports = clap_plugin_audio_ports { count: Some(ports_count), get: Some(ports_get) };
+
+unsafe extern "C" fn ports_count(p: *const clap_plugin, input: bool) -> u32 {
+    // SAFETY: the host's plugin.
+    !(input && unsafe { this(p) }.notes.is_some()) as u32
+}
+
+unsafe extern "C" fn ports_get(_p: *const clap_plugin, i: u32, _in: bool, info: *mut clap_audio_port_info) -> bool {
+    // SAFETY: the host passes a writable info struct.
+    let x = unsafe { &mut *info };
+    x.id = 0;
+    x.name = [0; clap_sys::string_sizes::CLAP_NAME_SIZE];
+    x.flags = CLAP_AUDIO_PORT_IS_MAIN;
+    x.channel_count = 2;
+    x.port_type = CLAP_PORT_STEREO.as_ptr();
+    x.in_place_pair = clap_sys::id::CLAP_INVALID_ID;
+    i == 0
+}
+
+/// An empty window: enough to open and close one.
+static GUI: clap_plugin_gui = clap_plugin_gui {
+    is_api_supported: Some(gui_supported),
+    get_preferred_api: None,
+    create: Some(gui_supported),
+    destroy: Some(plugin_noop),
+    set_scale: None,
+    get_size: Some(gui_size),
+    can_resize: None,
+    get_resize_hints: None,
+    adjust_size: None,
+    set_size: None,
+    set_parent: Some(gui_parent),
+    set_transient: None,
+    suggest_title: None,
+    show: None,
+    hide: None,
+};
+
+unsafe extern "C" fn gui_supported(_p: *const clap_plugin, _api: *const c_char, floating: bool) -> bool {
+    !floating
+}
+
+unsafe extern "C" fn gui_size(_p: *const clap_plugin, w: *mut u32, h: *mut u32) -> bool {
+    // SAFETY: the host gives room for both.
+    unsafe { (*w, *h) = (320, 200) };
+    true
+}
+
+unsafe extern "C" fn gui_parent(_p: *const clap_plugin, _w: *const clap_window) -> bool {
+    true
+}
+
+static NOTES: clap_plugin_note_ports = clap_plugin_note_ports { count: Some(notes_count), get: Some(notes_get) };
+
+unsafe extern "C" fn notes_count(_p: *const clap_plugin, input: bool) -> u32 {
+    input as u32
+}
+
+unsafe extern "C" fn notes_get(_p: *const clap_plugin, i: u32, input: bool, info: *mut clap_note_port_info) -> bool {
+    // SAFETY: the host passes a writable info struct.
+    let x = unsafe { &mut *info };
+    x.id = 0;
+    x.supported_dialects = CLAP_NOTE_DIALECT_CLAP;
+    x.preferred_dialect = CLAP_NOTE_DIALECT_CLAP;
+    x.name = [0; clap_sys::string_sizes::CLAP_NAME_SIZE];
+    i == 0 && input
+}
+
+/// The instrument's block: every sample hears the notes on at it.
+///
+/// # Safety
+/// `pr` must be the host's, with one stereo output.
+unsafe fn synth(pl: &mut Plugin, pr: &clap_process) {
+    // SAFETY: per the caller; the host's own event list and buffers.
+    unsafe {
+        let list = &*pr.in_events;
+        let n = list.size.map_or(0, |f| f(pr.in_events));
+        let out = &*pr.audio_outputs;
+        let (l, r) = (*out.data32, *out.data32.add(1));
+        let gain = 10f64.powf(pl.values[GAIN as usize] / 20.0);
+        let notes = pl.notes.as_mut().expect("an instrument");
+        let mut next = 0;
+        for k in 0..pr.frames_count {
+            while next < n {
+                let e = list.get.map_or(ptr::null(), |f| f(pr.in_events, next));
+                if (*e).time > k {
+                    break;
+                }
+                next += 1;
+                match (*e).type_ {
+                    CLAP_EVENT_NOTE_ON => {
+                        let e = &*(e as *const clap_event_note);
+                        notes.push((e.note_id, e.key, e.velocity, 0.0));
+                    }
+                    CLAP_EVENT_NOTE_OFF => {
+                        let e = &*(e as *const clap_event_note);
+                        notes.retain(|x| x.0 != e.note_id);
+                    }
+                    CLAP_EVENT_NOTE_EXPRESSION => {
+                        let e = &*(e as *const clap_event_note_expression);
+                        let tuned = notes.iter_mut().filter(|x| x.0 == e.note_id);
+                        if e.expression_id == CLAP_NOTE_EXPRESSION_TUNING {
+                            tuned.for_each(|x| x.3 = e.value);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            *l.add(k as usize) = (notes.iter().map(|x| x.2).sum::<f64>() * gain) as f32;
+            *r.add(k as usize) = (notes.iter().map(|x| x.1 as f64 / 128.0 + x.3).sum::<f64>() * gain) as f32;
+        }
+        let to = pl.values[LEAK as usize];
+        if to != 0.0 && pl.values[GAIN as usize] != to {
+            pl.values[GAIN as usize] = to;
+            let e = clap_event_param_value {
+                header: clap_sys::events::clap_event_header {
+                    size: size_of::<clap_event_param_value>() as u32,
+                    time: 0,
+                    space_id: CLAP_CORE_EVENT_SPACE_ID,
+                    type_: CLAP_EVENT_PARAM_VALUE,
+                    flags: 0,
+                },
+                param_id: GAIN,
+                cookie: ptr::null_mut(),
+                note_id: -1,
+                port_index: -1,
+                channel: -1,
+                key: -1,
+                value: to,
+            };
+            if let Some(push) = (*pr.out_events).try_push {
+                push(pr.out_events, &e.header);
+            }
+        }
     }
 }
 
@@ -319,6 +510,11 @@ unsafe extern "C" fn plugin_process(p: *const clap_plugin, process: *const clap_
             std::thread::sleep(std::time::Duration::from_secs(1));
         },
         _ => {}
+    }
+    if pl.notes.is_some() {
+        // SAFETY: the host's process struct.
+        unsafe { synth(pl, pr) };
+        return CLAP_PROCESS_CONTINUE;
     }
     let leak = pl.values[LEAK as usize].round() as usize;
     if leak > 0 {

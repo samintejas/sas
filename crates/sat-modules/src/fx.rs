@@ -56,8 +56,9 @@ pub const MERGE: &str = "merge";
 pub const FX_SEND: &str = "fx_send";
 /// Hears a bus, a block late.
 pub const FX_RECEIVE: &str = "fx_receive";
-/// A hosted CLAP plugin (its path is the module's `plugin`). Its seven
-/// knobs drive the plugin's first seven parameters, 0–1 across each one's
+/// A hosted plugin (its path is the module's `plugin`). Its seven
+/// knobs drive the plugin parameters named by `plugin_knobs` (none named:
+/// its first seven), 0–1 across each one's
 /// range.
 pub const PLUGIN: &str = "clap";
 
@@ -262,15 +263,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         [p("freq", "freq", 1.0, 5000.0, 200.0, Unit::Hz), p("mix", "mix", 0.0, 1.0, 0.5, Unit::Percent)];
     const SPLIT_P: [ParamSpec; 1] = [p("balance", "a · b", 0.0, 1.0, 0.5, Unit::Percent)];
     const MERGE_P: [ParamSpec; 2] = [p("g1", "1", -60.0, 6.0, 0.0, Unit::Db), p("g2", "2", -60.0, 6.0, 0.0, Unit::Db)];
-    const PLUGIN_P: [ParamSpec; 7] = [
-        p("p1", "p1", 0.0, 1.0, 0.5, Unit::Percent),
-        p("p2", "p2", 0.0, 1.0, 0.5, Unit::Percent),
-        p("p3", "p3", 0.0, 1.0, 0.5, Unit::Percent),
-        p("p4", "p4", 0.0, 1.0, 0.5, Unit::Percent),
-        p("p5", "p5", 0.0, 1.0, 0.5, Unit::Percent),
-        p("p6", "p6", 0.0, 1.0, 0.5, Unit::Percent),
-        p("p7", "p7", 0.0, 1.0, 0.5, Unit::Percent),
-    ];
+    use crate::instrument::PLUGIN_P;
     match kind {
         FX_IN => &IN_P,
         FX_OUT => &OUT_P,
@@ -293,7 +286,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         GATE => &GATE_P,
         UTILITY => &UTILITY_P,
         RING_MOD => &RING_P,
-        PLUGIN => &PLUGIN_P,
+        PLUGIN => &PLUGIN_P[1..],
         FX_SEND | FX_RECEIVE => &crate::bus::FX_BUS_P,
         _ => &[],
     }

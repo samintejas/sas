@@ -157,7 +157,7 @@ impl ModSection {
 /// What a route's knob is called: "filter · cutoff".
 pub fn knob_name(doc: &Document, module: ModuleId, param: &str) -> String {
     let Some(m) = doc.modules.get(&module) else { return param.to_string() };
-    let label = sat_modules::spec(&m.kind, param).map_or(param, |s| s.label);
+    let label = sat_modules::param_label(m, param);
     format!("{} \u{b7} {label}", m.name)
 }
 

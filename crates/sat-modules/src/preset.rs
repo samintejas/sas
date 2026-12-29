@@ -53,6 +53,12 @@ pub struct Part {
     /// Its plugin's path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin: Option<String>,
+    /// The state its plugin is in (see `sat_doc::Module::plugin_state`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_state: Option<String>,
+    /// What its plugin knobs turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_knobs: Vec<sat_doc::PluginKnob>,
     /// Slice starts in its sound.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slices: Vec<u64>,
@@ -100,6 +106,8 @@ pub fn capture(doc: &Document, ids: &[ModuleId], name: &str) -> Preset {
                 pos: (m.pos.0 - c.0, m.pos.1 - c.1),
                 audio: m.audio,
                 plugin: m.plugin.clone(),
+                plugin_state: m.plugin_state.clone(),
+                plugin_knobs: m.plugin_knobs.iter().cloned().collect(),
                 slices: m.slices.iter().copied().collect(),
                 text: m.text.clone(),
             }
@@ -208,6 +216,8 @@ pub fn place(
         }
         if p.plugin.is_some() {
             ops.push(Op::SetModulePlugin { module: id, plugin: p.plugin.clone() });
+            ops.push(Op::SetPluginState { module: id, state: p.plugin_state.clone() });
+            ops.push(Op::SetPluginKnobs { module: id, knobs: p.plugin_knobs.iter().cloned().collect() });
         }
         if !p.text.is_empty() {
             ops.push(Op::SetModuleText { module: id, text: p.text.clone() });

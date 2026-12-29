@@ -40,6 +40,9 @@ pub const DRUM_RACK: &str = "drum_synth";
 pub const BASS_808: &str = "bass_808";
 /// A self-contained sampler: plays its module's sound (see `Module::audio`).
 pub const SAMPLER: &str = "sampler";
+/// A hosted plugin instrument: `level` and seven knobs that turn plugin
+/// parameters, as the plugin effect's do (see [`crate::fx::PLUGIN`]).
+pub const PLUGIN_SYNTH: &str = "plugin_synth";
 /// Control-voltage mixer: adds up to three signals (an adder).
 pub const CV_MIX: &str = "cv_mix";
 /// Attenuverter: scales, inverts and offsets a signal.
@@ -91,9 +94,9 @@ pub const NOTE_SPLIT: &str = "key_split";
 pub const SPLIT_OUTS: usize = 4;
 
 /// Can `kind` be one of several instruments layered on a track (a
-/// sampler or an 808)?
+/// sampler, an 808 or a plugin)?
 pub fn ranged(kind: &str) -> bool {
-    kind == SAMPLER || kind == BASS_808
+    matches!(kind, SAMPLER | BASS_808 | PLUGIN_SYNTH)
 }
 
 /// Does `kind` play a sound from the audio pool (see `Module::audio`)?
@@ -183,7 +186,7 @@ const fn output(key: &'static str, kind: PortKind) -> PortSpec {
 const WAVES: &[&str] = &["sine", "tri", "saw", "square"];
 
 /// Instrument modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 32] = [
+pub const MODULES: [(&str, &str); 33] = [
     (NOTE_IN, "note in"),
     (VCO, "vco"),
     (WAVETABLE, "wavetable"),
@@ -216,6 +219,7 @@ pub const MODULES: [(&str, &str); 32] = [
     (DRUM_RACK, "drum rack"),
     (BASS_808, "808"),
     (SAMPLER, "sampler"),
+    (PLUGIN_SYNTH, "plugin instrument"),
 ];
 
 /// Ports of an instrument module kind.
@@ -304,11 +308,37 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         CV_TO_NOTES => &CV_NOTES_PORTS,
         NOTE_SPLIT => &SPLIT_PORTS,
         DRUM_RACK => &NOTES_ONLY,
-        BASS_808 | SAMPLER => &OWN_OUT,
+        BASS_808 | SAMPLER | PLUGIN_SYNTH => &OWN_OUT,
         BUS_SEND => &SEND_PORTS,
         BUS_RECEIVE => &RECEIVE_PORTS,
         _ => &[],
     }
+}
+
+/// A plugin instrument's parameters; a plugin effect has all but the level.
+pub(crate) const PLUGIN_P: [ParamSpec; 8] = [
+    p("level", "level", -60.0, 12.0, 0.0, Unit::Db),
+    p("p1", "p1", 0.0, 1.0, 0.5, Unit::Percent),
+    p("p2", "p2", 0.0, 1.0, 0.5, Unit::Percent),
+    p("p3", "p3", 0.0, 1.0, 0.5, Unit::Percent),
+    p("p4", "p4", 0.0, 1.0, 0.5, Unit::Percent),
+    p("p5", "p5", 0.0, 1.0, 0.5, Unit::Percent),
+    p("p6", "p6", 0.0, 1.0, 0.5, Unit::Percent),
+    p("p7", "p7", 0.0, 1.0, 0.5, Unit::Percent),
+];
+
+/// How many knobs a plugin module has for its plugin's parameters.
+pub const PLUGIN_KNOBS: usize = 7;
+
+/// Does `kind` host a plugin, as an effect or an instrument?
+pub fn hosts_plugin(kind: &str) -> bool {
+    kind == PLUGIN_SYNTH || kind == crate::fx::PLUGIN
+}
+
+/// Which of a plugin module's knobs `param` is, if it is one.
+pub fn plugin_knob(param: &str) -> Option<usize> {
+    let n: usize = param.strip_prefix('p')?.parse().ok()?;
+    (1..=PLUGIN_KNOBS).contains(&n).then(|| n - 1)
 }
 
 /// Parameters of an instrument module kind, in engine order.
@@ -472,6 +502,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         DRUM_RACK => &DRUM_P,
         BASS_808 => &BASS_808_P,
         SAMPLER => &SAMPLER_P,
+        PLUGIN_SYNTH => &PLUGIN_P,
         CV_MIX => &CV_MIX_P,
         ATTEN => &ATTEN_P,
         QUANTIZE => &QUANT_P,
@@ -502,7 +533,7 @@ pub fn label(doc: &sat_doc::Document, grid: sat_doc::ZoneId) -> Option<String> {
     if mods.iter().any(|m| m.kind == VOICE_OUT) {
         return Some("synth patch".into());
     }
-    if let Some(m) = mods.iter().find(|m| m.kind == DRUM_RACK || m.kind == BASS_808) {
+    if let Some(m) = mods.iter().find(|m| matches!(m.kind.as_str(), DRUM_RACK | BASS_808 | PLUGIN_SYNTH)) {
         return Some(m.name.clone());
     }
     if let Some(m) = mods.iter().find(|m| m.kind == SAMPLER) {

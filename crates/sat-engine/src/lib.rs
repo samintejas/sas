@@ -28,12 +28,14 @@ mod monitor;
 mod onsets;
 mod parallel;
 mod player;
+mod plugged;
 mod preview;
 mod sampler;
 mod schedule;
 mod sequencer;
 mod synth;
 mod touch;
+mod transport;
 mod watch;
 
 use std::sync::Arc;
@@ -63,6 +65,7 @@ pub use schedule::{AutoClips, AutoSpan, ClipAuto, ClipEnvelope, LaneLaunch, MOD_
 pub use sequencer::{LaunchAt, SessionClip};
 pub use synth::{NoteEvent, NoteExpr, Rolled, Synth, SynthParam, Wave};
 pub use touch::{TOUCH_DIMS, TouchCurves};
+pub use transport::{PlugEvent, Transport};
 pub use watch::{WATCH_FRAMES, WATCH_LEVELS, WATCH_STEP, Watch};
 
 /// A message to the audio thread.

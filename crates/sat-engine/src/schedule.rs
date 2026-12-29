@@ -9,6 +9,7 @@ use crate::latency::{Behind, Line};
 use crate::parallel::{Graph, Job, MIN_PARALLEL_LEN, Pool};
 use crate::sequencer::LaunchAt;
 use crate::synth::{Synth, SynthParam};
+use crate::transport::Transport;
 
 /// A stereo meter a strip writes on the audio thread and the UI reads: peaks
 /// and the RMS level.
@@ -714,7 +715,9 @@ impl Node {
     }
 
     fn run(&mut self, out: &mut Buf, input: &Buf, job: Job, sr: f64) {
-        let Job { off, len, pos, recording, wrap } = job;
+        let Job { off, len, pos, recording, wrap, song } = job;
+        // a node that hears its input late is told where that was
+        let song = song.moved(-(self.lat as f64), sr);
         match &mut self.kind {
             NodeKind::Sum => {}
             NodeKind::Strip(s) => {
@@ -722,8 +725,8 @@ impl Node {
                 s.measure(out, off, len, sr as f32);
             }
             NodeKind::Synth(s) => s.process(out, off, len, pos, sr),
-            NodeKind::Instrument(s) => s.process(out, off, len, pos, sr),
-            NodeKind::Fx(s) => s.process(out, off, len),
+            NodeKind::Instrument(s) => s.process(out, off, len, pos, sr, &song),
+            NodeKind::Fx(s) => s.process(out, off, len, &song),
             NodeKind::Audio(s) => s.process(out, off, len, pos, sr),
             NodeKind::Monitor(s) => s.process(out, input, off, len, pos.is_some(), recording),
         }
@@ -933,6 +936,7 @@ impl ScheduleBuilder {
             late[i] = node.lat
                 + match &node.kind {
                     NodeKind::Fx(f) => f.latency(),
+                    NodeKind::Instrument(i) => i.latency(),
                     _ => 0,
                 };
         }
@@ -962,6 +966,7 @@ impl ScheduleBuilder {
             graph: Arc::new(Graph::new(nodes, tasks, self.max_block, self.sample_rate)),
             by_id,
             output: new_index[out_old],
+            song: self.clicks.transport(0, self.sample_rate),
             clicks: self.clicks,
             sample_rate: self.sample_rate,
             max_block: self.max_block,
@@ -1198,6 +1203,8 @@ pub struct Schedule {
     by_id: Vec<(NodeId, u32)>,
     output: usize,
     clicks: crate::ClickGrid,
+    /// Where the song last was.
+    song: Transport,
     /// How late the output is, in samples, and the metronome's wait for it.
     latency: usize,
     pub(crate) click_line: Line,
@@ -1220,6 +1227,7 @@ impl Clone for Schedule {
             by_id: self.by_id.clone(),
             output: self.output,
             clicks: self.clicks.clone(),
+            song: self.song,
             latency: self.latency,
             click_line: self.click_line.clone(),
             wrap: self.wrap,
@@ -1343,6 +1351,7 @@ impl Schedule {
     /// it replaces, matching nodes by id. Allocation-free.
     pub fn adopt_state(&mut self, old: &mut Schedule) {
         self.click_line.adopt(&mut old.click_line);
+        self.song = old.song;
         self.wrap = old.wrap;
         let (mut a, mut b) = (0, 0);
         while a < self.by_id.len() && b < old.by_id.len() {
@@ -1567,12 +1576,14 @@ impl Schedule {
     pub(crate) fn run(&mut self, off: usize, len: usize, pos: Option<i64>, recording: bool, pool: Option<&mut Pool>) {
         debug_assert!(off + len <= self.max_block);
         let wrap = self.wrap;
+        let mut song = Transport { playing: 0, ..self.song };
         // workers help only where there are tasks to share
         let mut pool = pool.filter(|p| p.workers() > 0 && self.graph.shares());
         let Some(p0) = pos.filter(|_| !self.autos.is_empty() || !self.mods.is_empty()) else {
             self.run_mods();
             if !self.graph.back {
-                return self.run_nodes(Job { off, len, pos, recording, wrap }, pool);
+                self.locate(&mut song, pos, recording);
+                return self.run_nodes(Job { off, len, pos, recording, wrap, song }, pool);
             }
             // an fx sending back to its patch, or buses between tracks: no
             // job longer than the delay
@@ -1580,7 +1591,8 @@ impl Schedule {
             while k < len {
                 let n = (len - k).min(crate::BACK_DELAY);
                 let p = pos.map(|p| p + k as i64);
-                self.run_nodes(Job { off: off + k, len: n, pos: p, recording, wrap }, pool.as_deref_mut());
+                self.locate(&mut song, p, recording);
+                self.run_nodes(Job { off: off + k, len: n, pos: p, recording, wrap, song }, pool.as_deref_mut());
                 k += n;
             }
             return;
@@ -1593,9 +1605,20 @@ impl Schedule {
             let n = ((AUTO_STEP - p.rem_euclid(AUTO_STEP)) as usize).min(len - k);
             self.run_autos(p);
             self.run_mods();
-            self.run_nodes(Job { off: off + k, len: n, pos: Some(p), recording, wrap }, pool.as_deref_mut());
+            self.locate(&mut song, Some(p), recording);
+            self.run_nodes(Job { off: off + k, len: n, pos: Some(p), recording, wrap, song }, pool.as_deref_mut());
             k += n;
         }
+    }
+
+    /// Works out where the song is for a job at `pos` (stopped: where it
+    /// last was).
+    fn locate(&mut self, song: &mut Transport, pos: Option<i64>, recording: bool) {
+        if let Some(p) = pos {
+            *song = self.clicks.transport(p, self.sample_rate);
+            song.recording = recording as u32;
+        }
+        self.song = *song;
     }
 
     fn run_nodes(&mut self, job: Job, pool: Option<&mut Pool>) {

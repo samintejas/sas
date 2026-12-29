@@ -56,18 +56,7 @@ pub const MODULES: [(&str, &[&str]); 8] = {
         ),
         (
             "instruments",
-            &[
-                i::WAVETABLE,
-                i::VCO,
-                i::UNISON,
-                i::FM_OP,
-                i::STRING,
-                i::NOISE,
-                i::SAMPLER,
-                i::BASS_808,
-                i::DRUM_RACK,
-                fx::PLUGIN,
-            ],
+            &[i::WAVETABLE, i::VCO, i::UNISON, i::FM_OP, i::STRING, i::NOISE, i::SAMPLER, i::BASS_808, i::DRUM_RACK],
         ),
         (
             "filter and modulation",
@@ -135,6 +124,34 @@ pub enum Item {
     File(PathBuf),
     /// Pick another folder of samples.
     AddFolder,
+    /// A plugin installed on this computer.
+    Plugin(std::sync::Arc<Plug>),
+    /// Pick a plugin file that is somewhere else.
+    AddPlugin,
+}
+
+/// An installed plugin.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Plug {
+    /// How a module names it (see `sat_doc::Module::plugin`).
+    pub spec: String,
+    /// Its name.
+    pub name: String,
+    /// Who made it.
+    pub vendor: String,
+    /// It plays notes; an effect if not.
+    pub instrument: bool,
+}
+
+impl Plug {
+    fn id(&self) -> String {
+        format!("c:{}:{}", if self.instrument { "i" } else { "e" }, self.spec)
+    }
+
+    /// The module that hosts it.
+    pub fn kind(&self) -> &'static str {
+        if self.instrument { sat_modules::instrument::PLUGIN_SYNTH } else { sat_modules::fx::PLUGIN }
+    }
 }
 
 impl Item {
@@ -148,7 +165,8 @@ impl Item {
             Item::Pattern(i) => format!("n:{}", PATTERNS[*i].name),
             Item::Built(i) => format!("b:{}", demo_sounds::SAMPLES[*i].0),
             Item::File(p) => format!("f:{}", p.to_str()?),
-            Item::Preset(_) | Item::InProject(_) | Item::AddFolder => return None,
+            Item::Plugin(x) => x.id(),
+            Item::Preset(_) | Item::InProject(_) | Item::AddFolder | Item::AddPlugin => return None,
         })
     }
 
@@ -178,6 +196,8 @@ impl Item {
             Item::InProject(id) => doc.audio.get(id).map_or_else(String::new, |a| a.name.clone()),
             Item::File(p) => stem(p),
             Item::AddFolder => "add a folder…".into(),
+            Item::Plugin(x) => x.name.clone(),
+            Item::AddPlugin => "add a plugin file…".into(),
         }
     }
 
@@ -196,8 +216,19 @@ impl Item {
         match self {
             Item::Module(k) => Some(k),
             Item::Setting(i) => Some(SETTINGS[*i].kind),
+            Item::Plugin(x) => Some(x.kind()),
             _ => None,
         }
+    }
+
+    /// Is it a module as it comes, marked with its zone's colour?
+    fn lone(&self) -> bool {
+        matches!(self, Item::Module(_) | Item::Plugin(_))
+    }
+
+    /// Does it ask for a file, rather than add something?
+    pub fn asks(&self) -> bool {
+        matches!(self, Item::AddFolder | Item::AddPlugin)
     }
 
     /// Is it a sound recording?
@@ -301,6 +332,8 @@ pub struct BrowserView {
     pub saved: BTreeSet<String>,
     /// The user's sample folders.
     pub folders: Vec<Folder>,
+    /// The plugins installed here, by name.
+    pub plugins: Vec<std::sync::Arc<Plug>>,
     /// What suits the selected track or module: a heading and the items.
     pub suits: Option<(String, Vec<Item>)>,
     /// Show only what is like this.
@@ -328,6 +361,7 @@ impl Default for BrowserView {
             presets: Vec::new(),
             saved: BTreeSet::new(),
             folders: Vec::new(),
+            plugins: Vec::new(),
             suits: None,
             like: None,
             trying: false,
@@ -363,6 +397,7 @@ fn leaf(doc: &Document, item: Item) -> Node {
     let key = item.id().unwrap_or_else(|| match &item {
         Item::Preset(n) => format!("p:{n}"),
         Item::InProject(id) => format!("a:{}", id.0),
+        Item::AddPlugin => "add plugin".into(),
         _ => "add".into(),
     });
     Node { key, label: item.label(doc), item: Some(item), kids: Vec::new() }
@@ -415,6 +450,36 @@ fn alike(a: &Item, b: &Item) -> usize {
     x.iter().filter(|t| y.contains(t)).count() + usize::from(!x.is_empty() && x.first() == y.first())
 }
 
+/// The key of the folder with the installed plugins.
+pub const PLUGINS: &str = "plugins";
+/// More plugins than this are in folders by who made them.
+const LONG_LIST: usize = 24;
+
+fn plugins(view: &BrowserView, doc: &Document) -> Vec<Node> {
+    let mut out = Vec::new();
+    for (label, instrument) in [("instruments", true), ("effects", false)] {
+        let all: Vec<_> = view.plugins.iter().filter(|p| p.instrument == instrument).collect();
+        let put = |p: &std::sync::Arc<Plug>| leaf(doc, Item::Plugin(p.clone()));
+        let kids = if all.len() > LONG_LIST {
+            let mut makers: std::collections::BTreeMap<String, Vec<Node>> = Default::default();
+            for p in all {
+                let who = if p.vendor.is_empty() { "other" } else { p.vendor.trim() };
+                makers.entry(who.to_string()).or_default().push(put(p));
+            }
+            let mut dirs: Vec<Node> = makers.into_iter().map(|(who, kids)| dir(&who, who.clone(), kids)).collect();
+            dirs.sort_by_key(|d| d.label.to_lowercase());
+            dirs
+        } else {
+            all.into_iter().map(put).collect()
+        };
+        if !kids.is_empty() {
+            out.push(dir(label, label, kids));
+        }
+    }
+    out.push(leaf(doc, Item::AddPlugin));
+    out
+}
+
 fn tree(view: &BrowserView, doc: &Document) -> Vec<Node> {
     if let Some(like) = &view.like {
         let mut found: Vec<(usize, Item)> = (0..SOUNDS.len())
@@ -432,10 +497,12 @@ fn tree(view: &BrowserView, doc: &Document) -> Vec<Node> {
         out.push(dir("suits", label.clone(), items.iter().map(|x| leaf(doc, x.clone())).collect()));
     }
     let mut saved: Vec<Node> = view.presets.iter().map(|n| leaf(doc, Item::Preset(n.clone()))).collect();
-    saved.extend(view.saved.iter().filter_map(|id| Item::from_id(id)).map(|x| leaf(doc, x)));
+    let plugin = |id: &str| view.plugins.iter().find(|p| p.id() == id).cloned().map(Item::Plugin);
+    saved.extend(view.saved.iter().filter_map(|id| Item::from_id(id).or_else(|| plugin(id))).map(|x| leaf(doc, x)));
     out.push(dir("saved", "saved", saved));
     let mods = MODULES.iter().map(|(n, kinds)| dir(n, *n, kinds.iter().map(|k| module(doc, k)).collect())).collect();
     out.push(dir("modules", "modules", mods));
+    out.push(dir(PLUGINS, "plugins", plugins(view, doc)));
     out.push(dir("sounds", "sounds", by_use(doc, (0..SOUNDS.len()).map(Item::Sound))));
     out.push(dir("notes", "notes", by_use(doc, (0..PATTERNS.len()).map(Item::Pattern))));
     let mut samples = by_use(doc, (0..demo_sounds::SAMPLES.len()).map(Item::Built));
@@ -471,12 +538,13 @@ pub fn rows(view: &BrowserView, doc: &Document) -> Vec<Row> {
 /// The words `n` is found by: the folders it is in, its name and its tags.
 fn found_by(n: &Node, above: &str) -> String {
     let tags = n.item.as_ref().map_or(&[][..], |x| x.tags());
-    format!("{above} {} {}", n.label.to_lowercase(), tags.join(" "))
+    let maker = if let Some(Item::Plugin(p)) = &n.item { p.vendor.to_lowercase() } else { String::new() };
+    format!("{above} {} {} {maker}", n.label.to_lowercase(), tags.join(" "))
 }
 
 fn finds(words: &[&str], n: &Node, above: &str) -> bool {
     let text = found_by(n, above);
-    (n.item.as_ref().is_some_and(|x| *x != Item::AddFolder) && words.iter().all(|w| text.contains(w)))
+    (n.item.as_ref().is_some_and(|x| !x.asks()) && words.iter().all(|w| text.contains(w)))
         || n.kids.iter().any(|k| finds(words, k, &text))
 }
 
@@ -526,7 +594,7 @@ impl BrowserView {
 
     /// The picked item.
     pub fn item(&self, doc: &Document) -> Option<Item> {
-        self.picked(doc)?.item.filter(|x| *x != Item::AddFolder)
+        self.picked(doc)?.item.filter(|x| !x.asks())
     }
 
     fn go(&mut self, key: String) {
@@ -806,8 +874,8 @@ impl Foot {
     fn new(view: &BrowserView, item: Item, all: Rect) -> Foot {
         let inner = all.width() - 24.0;
         let pic = match &item {
-            x if x.kind().is_some() => card_size(x.kind().unwrap(), inner).1,
-            Item::Preset(_) => 0.0,
+            Item::Module(_) | Item::Setting(_) => card_size(item.kind().unwrap_or_default(), inner).1,
+            Item::Preset(_) | Item::Plugin(_) => 0.0,
             _ => PICTURE_H,
         };
         // a short window keeps its tree and leaves the picture out
@@ -845,6 +913,7 @@ fn root_icon(key: &str) -> Icon {
         "modules" => Icon::Module,
         "sounds" | "like" => Icon::Wave,
         "notes" => Icon::Notes,
+        PLUGINS => Icon::Expand,
         _ => Icon::Bars,
     }
 }
@@ -888,7 +957,7 @@ pub fn draw(
                 icons::draw(p, ic, Rect::from_center_size(Point::new(x + 6.0, cy), (14.0, 14.0)), c.text_strong);
                 x += 20.0;
                 style = TextStyle::sans(12.5, c.text_max).medium();
-            } else if let Some(Item::Module(k)) = row.item {
+            } else if let Some(k) = row.item.as_ref().filter(|x| x.lone()).and_then(Item::kind) {
                 p.rect(Rect::new(x, cy - 3.5, x + 7.0, cy + 3.5), zone_col(k));
                 x += 13.0;
             } else if folder {
@@ -1027,7 +1096,11 @@ fn about(sounds: &sat_disk::Pool, item: &Item) -> String {
             p.parent().and_then(|p| p.file_name()).map_or_else(String::new, |n| n.to_string_lossy().into())
         }
         Item::Module(k) => zone_word(k).into(),
-        Item::AddFolder => String::new(),
+        Item::Plugin(x) => {
+            let what = if x.instrument { "instrument" } else { "effect" };
+            if x.vendor.is_empty() { what.into() } else { format!("{what}, {}", x.vendor.trim()) }
+        }
+        Item::AddFolder | Item::AddPlugin => String::new(),
     }
 }
 
@@ -1084,7 +1157,7 @@ fn draw_picture(
                 draw_wave(p, ov, r, ink);
             }
         }
-        Item::Preset(_) | Item::AddFolder => {}
+        Item::Preset(_) | Item::Plugin(_) | Item::AddFolder | Item::AddPlugin => {}
     }
 }
 
@@ -1152,13 +1225,49 @@ mod tests {
     }
 
     #[test]
+    fn plugins_are_listed_by_what_they_do_and_found_by_who_made_them() {
+        let doc = Document::new(1);
+        let plug = |i: usize, instrument, vendor: &str| {
+            std::sync::Arc::new(Plug {
+                spec: format!("/p/{i}.clap|{i}"),
+                name: format!("plug {i:02}"),
+                vendor: vendor.into(),
+                instrument,
+            })
+        };
+        let mut v = BrowserView {
+            open: ["plugins", "plugins>instruments", "plugins>effects"].map(String::from).into(),
+            ..Default::default()
+        };
+        let labels = |v: &BrowserView| rows(v, &doc).into_iter().map(|r| r.label).collect::<Vec<_>>();
+        assert!(labels(&v).contains(&"add a plugin file…".to_string()));
+        v.plugins = vec![plug(0, true, "ann")];
+        v.plugins.extend((1..40).map(|i| plug(i, false, if i % 2 == 0 { "bob" } else { "cat" })));
+        let l = labels(&v);
+        assert!(l.contains(&"plug 00".into()) && l.contains(&"bob".into()) && !l.contains(&"plug 02".into()));
+        v.query = "bob".into();
+        let found: Vec<_> = rows(&v, &doc).into_iter().filter_map(|r| r.item).collect();
+        assert_eq!(found.len(), 19);
+        assert_eq!(found[0].kind(), Some(sat_modules::fx::PLUGIN));
+        // starred, it is kept by its file and shown while it is installed
+        v.query.clear();
+        v.star(&found[0]);
+        v.open = ["saved".to_string()].into();
+        assert!(labels(&v).contains(&"plug 02".into()));
+        v.plugins.clear();
+        assert!(!labels(&v).contains(&"plug 02".into()));
+    }
+
+    #[test]
     fn every_module_is_listed_once() {
         for z in [ZoneKind::Source, ZoneKind::Instrument, ZoneKind::Fx] {
             for (k, _) in sat_modules::catalogue(z) {
                 use sat_modules::{fx, instrument as i};
                 // a patch's ends come with every track
                 let end = [i::NOTE_IN, i::VOICE_OUT, fx::FX_IN, fx::FX_OUT].contains(k);
-                assert_eq!(all_kinds().filter(|x| x == k).count(), usize::from(!end), "{k}");
+                // and plugins are listed one by one
+                let listed = !end && !i::hosts_plugin(k);
+                assert_eq!(all_kinds().filter(|x| x == k).count(), usize::from(listed), "{k}");
             }
         }
         for s in SETTINGS {
@@ -1184,7 +1293,7 @@ mod tests {
         assert_eq!(glass.depth, 3);
         assert_eq!(glass.item.as_ref().and_then(|i| i.kind()), Some(sat_modules::instrument::WAVETABLE));
         v.close_all();
-        assert_eq!(labels(&v, &doc), ["saved", "modules", "sounds", "notes", "samples"]);
+        assert_eq!(labels(&v, &doc), ["saved", "modules", "plugins", "sounds", "notes", "samples"]);
     }
 
     #[test]
