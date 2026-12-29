@@ -192,6 +192,12 @@ const GRAPHITE: Base = Base {
 };
 
 impl Theme {
+    /// The way back to the arrangement: shown only while something has
+    /// left the timeline for the launcher.
+    pub fn back(&self) -> Rgba {
+        Rgba::hex(if self.light { 0xb04a00 } else { 0xf0913a })
+    }
+
     /// The theme of a look.
     pub fn of(look: Look) -> Theme {
         match look {

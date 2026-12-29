@@ -18,6 +18,10 @@ pub struct Prefs {
     pub ui_scale: f64,
     /// The arrangement's snap, `None` off.
     pub snap: Option<Ticks>,
+    /// The clip launcher shows in the song view.
+    pub launcher: bool,
+    /// The timeline shows in the song view.
+    pub timeline: bool,
     /// The length a drawn note starts at.
     pub note_len: Ticks,
     /// Stopping returns the playhead to where play started (Shift+Space
@@ -59,6 +63,8 @@ impl Prefs {
             look: sat_theme::Look::default(),
             ui_scale: crate::UI_SCALE,
             snap: Some(Ticks(sat_doc::sat_time::PPQ * 4)),
+            launcher: true,
+            timeline: true,
             note_len: Ticks::sixteenths(1),
             stop_returns: true,
             buffer: crate::audio::DEFAULT_BUFFER,
@@ -94,6 +100,8 @@ impl Prefs {
                 "theme" => p.look = sat_theme::Look::named(v).unwrap_or(p.look),
                 "ui_scale" => p.ui_scale = num.map_or(p.ui_scale, |s| s.clamp(0.7, 1.4)),
                 "snap" => p.snap = if v == "off" { None } else { v.parse().ok().map(Ticks).or(p.snap) },
+                "launcher" => p.launcher = flag.unwrap_or(p.launcher),
+                "timeline" => p.timeline = flag.unwrap_or(p.timeline),
                 "note_len" => p.note_len = v.parse().ok().filter(|t| *t > 0).map_or(p.note_len, Ticks),
                 "stop_returns" => p.stop_returns = flag.unwrap_or(p.stop_returns),
                 "audio_buffer" => {
@@ -139,6 +147,8 @@ impl Prefs {
                 _ => {}
             }
         }
+        // one of the two always shows
+        p.timeline |= !p.launcher;
         p
     }
 
@@ -146,13 +156,15 @@ impl Prefs {
     pub fn to_text(&self) -> String {
         let d = &self.dock;
         format!(
-            "# sat settings\ntheme = {}\nui_scale = {:.2}\nsnap = {}\nnote_len = {}\nstop_returns = {}\naudio_buffer = {}\nengine_threads = {}\n\
+            "# sat settings\ntheme = {}\nui_scale = {:.2}\nsnap = {}\nlauncher = {}\ntimeline = {}\nnote_len = {}\nstop_returns = {}\naudio_buffer = {}\nengine_threads = {}\n\
              left_open = {}\nleft_w = {:.0}\nleft_shows = {}\n\
              panel_open = {}\nroll_h = {:.0}\nmidi_inputs = {}\n\
              metronome = {}\nclick_db = {}\ncount_in = {}\nrec_quantize = {}\noverdub = {}\n",
             self.look.label(),
             self.ui_scale,
             self.snap.map_or("off".to_string(), |t| t.0.to_string()),
+            self.launcher,
+            self.timeline,
             self.note_len.0,
             self.stop_returns,
             self.buffer.map_or("default".to_string(), |n| n.to_string()),
@@ -195,6 +207,8 @@ mod tests {
             look: sat_theme::Look::default(),
             ui_scale: 0.9,
             snap: Some(Ticks(3840)),
+            launcher: false,
+            timeline: true,
             note_len: Ticks(240),
             stop_returns: true,
             buffer: Some(1024),

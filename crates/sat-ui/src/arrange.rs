@@ -12,11 +12,14 @@ use crate::paint::{Align, Painter, TextStyle};
 use crate::session::{Col, SessionHit, SessionView};
 
 /// Width of the track header column.
-pub const HEADER_W: f64 = 196.0;
-/// Height of the ruler (loop strip, section lane, bar numbers).
-pub const RULER_H: f64 = 64.0;
-/// Height of the section lane in the ruler, below the loop strip.
+pub const HEADER_W: f64 = 204.0;
+/// Height of the ruler (section lane, loop strip, bar numbers).
+pub const RULER_H: f64 = 48.0;
+/// Height of the section lane at the top of the ruler.
 pub const SECTION_H: f64 = 20.0;
+/// Width of the column left of the timeline that holds the arrows back to
+/// the arrangement.
+pub const GUTTER_W: f64 = 20.0;
 /// Height of the arrange toolbar row.
 pub const TOOLBAR_H: f64 = crate::area::HEADER_H;
 
@@ -67,6 +70,10 @@ pub struct ArrangeState {
     pub track_h: f64,
     /// The clip launcher shows beside the timeline (session slots per track row).
     pub launcher: bool,
+    /// The timeline shows; without it the launcher takes the whole width.
+    pub timeline: bool,
+    /// Sideways scroll of the launcher in px.
+    pub launch_x: f64,
     /// Rows resized one at a time (by dragging a header's bottom edge):
     /// their own height, in px. Other rows use the defaults.
     pub sizes: BTreeMap<RowSize, f64>,
@@ -185,7 +192,7 @@ pub const MIN_ROW_H: f64 = 24.0;
 pub fn size_range(kind: RowKind) -> (f64, f64) {
     match kind {
         RowKind::Track => TRACK_H_RANGE,
-        RowKind::Group => (30.0, TRACK_H_RANGE.1),
+        RowKind::Group => (MIN_ROW_H, TRACK_H_RANGE.1),
         RowKind::Return | RowKind::Vca | RowKind::Master | RowKind::Lane(_) => (MIN_ROW_H, TRACK_H_RANGE.1),
     }
 }
@@ -213,8 +220,9 @@ pub const TRACK_H_RANGE: (f64, f64) = (28.0, 240.0);
 /// Smallest and largest px per bar (horizontal zoom).
 pub const PX_PER_BAR_RANGE: (f64, f64) = (8.0, 2000.0);
 
-/// The arrange snap settings the toolbar cycles through.
-pub const SNAPS: [Option<Ticks>; 4] = [Some(Ticks(PPQ * 4)), Some(Ticks(PPQ)), Some(Ticks(PPQ / 4)), None];
+/// The arrange snap settings the toolbar offers.
+pub const SNAPS: [Option<Ticks>; 5] =
+    [Some(Ticks(PPQ * 4)), Some(Ticks(PPQ)), Some(Ticks(PPQ / 2)), Some(Ticks(PPQ / 4)), None];
 
 /// The snap after `s` in [`SNAPS`].
 pub fn next_snap(s: Option<Ticks>) -> Option<Ticks> {
@@ -227,6 +235,7 @@ pub fn snap_label(s: Option<Ticks>) -> &'static str {
     match s {
         Some(t) if t.0 == PPQ * 4 => "1 bar",
         Some(t) if t.0 == PPQ => "1 beat",
+        Some(t) if t.0 == PPQ / 2 => "1/8",
         Some(t) if t.0 == PPQ / 4 => "1/16",
         Some(_) => "grid",
         None => "off",
@@ -256,6 +265,8 @@ impl Default for ArrangeState {
             auto_box: None,
             track_h: TRACK_H,
             launcher: true,
+            timeline: true,
+            launch_x: 0.0,
             sizes: BTreeMap::new(),
             zoom_back: Vec::new(),
             hover_edge: None,
@@ -323,6 +334,16 @@ impl Row {
     /// A track row too short for its instrument line: just the name line.
     pub fn compact(&self) -> bool {
         self.kind == RowKind::Track && self.clip_h < 40.0
+    }
+
+    /// The centres of its header's lines: the name's, and the numbers' when
+    /// the row is tall enough for two.
+    pub fn lines(&self) -> (f64, Option<f64>) {
+        if self.clip_h < 40.0 {
+            return (self.y + self.clip_h / 2.0, None);
+        }
+        let one = self.y + (self.clip_h / 2.0 - 10.0).min(20.0);
+        (one, Some(one + 20.0))
     }
 
     /// The key its own height is kept under.
@@ -399,9 +420,25 @@ pub enum Hit {
     },
     /// A track header (outside its controls).
     Header(TrackId),
-    /// A half of a header's source switch: the track's clips or its
-    /// automation, from the launcher or the arrangement.
-    Source(TrackId, crate::session::Part),
+    /// A group header's chevron: fold it, or open it.
+    Fold(TrackId),
+    /// A header's mute button.
+    Mute(TrackId),
+    /// A header's solo button.
+    Solo(TrackId),
+    /// A header's record arm button.
+    Arm(TrackId),
+    /// A header's volume: a number to drag up and down.
+    Volume(TrackId),
+    /// A header's pan: a number to drag up and down.
+    Pan(TrackId),
+    /// The arrow that takes a track (a group: all of it) back to the
+    /// arrangement; `None` is the one for the whole song.
+    Back(Option<TrackId>),
+    /// The arrow that takes an automation lane back to the arrangement.
+    BackLane(LaneId),
+    /// The button above the headers that adds a track.
+    AddTrack,
     /// A take lane of an audio clip, at a clip time.
     Take {
         /// The placement.
@@ -431,8 +468,8 @@ pub enum Hit {
         /// The right edge (else the left).
         right: bool,
     },
-    /// The toolbar's snap button.
-    Snap,
+    /// A toolbar button.
+    Tool(Tool),
     /// A track header's automation button: show, hide or start its lanes.
     AutoToggle(TrackId),
     /// A lane header's +: add the track's next lane.
@@ -502,8 +539,16 @@ pub struct ArrangeLayout {
     pub clips: Vec<ClipBox>,
     /// Take lanes of visible audio clip placements.
     pub takes: Vec<TakeBox>,
-    /// The toolbar's snap button.
-    pub snap: Rect,
+    /// The toolbar's buttons.
+    pub tools: Vec<(Tool, Rect)>,
+    /// The column of arrows back to the arrangement (below the ruler).
+    pub gutter: Rect,
+    /// The arrow for the whole song, above the column.
+    pub back_all: Rect,
+    /// The button that adds a track, above the headers.
+    pub add_track: Rect,
+    /// Width of a scene's column.
+    pub slot_w: f64,
     /// Visible automation lanes.
     pub autos: Vec<AutoBox>,
     /// The clip launcher beside the timeline, when shown (below the ruler).
@@ -518,8 +563,6 @@ pub struct ArrangeLayout {
     pub add_scene: Option<Rect>,
     /// The launcher's "stop all" button, in the ruler band.
     pub stop_all: Option<Rect>,
-    /// The launcher's launch quantization button, in the ruler band.
-    pub launch_q: Option<Rect>,
     origin: Ticks,
     px_per_tick: f64,
 }
@@ -552,8 +595,8 @@ pub enum LoopPart {
     New,
 }
 
-/// Height of the loop strip at the top of the ruler.
-pub const LOOP_STRIP_H: f64 = 17.0;
+/// Height of the loop strip in the ruler, below the section lane.
+pub const LOOP_STRIP_H: f64 = 10.0;
 
 /// How close to a breakpoint a press grabs it, in px.
 pub const POINT_GRAB: f64 = 6.0;
@@ -567,24 +610,67 @@ pub const EDGE_GRAB_OUT: f64 = 4.0;
 /// How close to a header's bottom edge a press resizes its row, in px.
 pub const ROW_EDGE_GRAB: f64 = 4.0;
 
-/// Where the toolbar's snap button is in an arrange tile at `bounds`.
-pub fn snap_button(bounds: Rect) -> Rect {
-    let ty = bounds.y0 + TOOLBAR_H / 2.0;
-    Rect::new(bounds.x1 - 74.0, ty - 10.0, bounds.x1 - 8.0, ty + 10.0)
+/// The buttons in the song view's toolbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    /// What launches wait for (with the launcher shown).
+    Launch,
+    /// Shows or hides the launcher.
+    Launcher,
+    /// Shows or hides the timeline.
+    Timeline,
+    /// The grid clip edits snap to (with the timeline shown).
+    Snap,
+    /// Zooms time out.
+    ZoomOut,
+    /// Fits the song in the timeline, tracks at their default heights.
+    Fit,
+    /// Zooms time in.
+    ZoomIn,
+}
+
+/// The toolbar of a song view at `bounds`, right to left: the timeline's
+/// zoom and snap, what shows, and the launcher's quantization.
+pub fn tools(bounds: Rect, launcher: bool, timeline: bool) -> Vec<(Tool, Rect)> {
+    let cy = bounds.y0 + TOOLBAR_H / 2.0;
+    // words before the two menus, where there is room for them
+    let word = if bounds.width() >= 560.0 { 1.0 } else { 0.0 };
+    let mut out = Vec::new();
+    let mut x = bounds.x1 - 6.0;
+    let mut put = |t: Tool, w: f64, gap: f64| {
+        out.push((t, Rect::new(x - w, cy - 10.0, x, cy + 10.0)));
+        x -= w + gap;
+    };
+    if timeline {
+        put(Tool::ZoomIn, 24.0, 0.0);
+        put(Tool::Fit, 32.0, 0.0);
+        put(Tool::ZoomOut, 24.0, 12.0);
+        put(Tool::Snap, 64.0, 12.0 + 38.0 * word);
+    }
+    put(Tool::Timeline, 26.0, 0.0);
+    put(Tool::Launcher, 26.0, 12.0);
+    if launcher {
+        put(Tool::Launch, 70.0, 0.0);
+    }
+    out
 }
 
 /// Width of a scene column in the launcher beside the timeline.
-pub const SLOT_W: f64 = 92.0;
+pub const SLOT_W: f64 = 84.0;
+/// Widest a scene column gets when the launcher has the view to itself.
+pub const SLOT_W_MAX: f64 = 220.0;
+/// Width of the column after the scenes: stop all, and a new scene.
+pub const ADD_W: f64 = 26.0;
 
 /// Default height of the clip part of a track row.
-pub const TRACK_H: f64 = 72.0;
+pub const TRACK_H: f64 = 56.0;
 
 fn row_height(kind: RowKind) -> f64 {
     match kind {
         RowKind::Track => TRACK_H,
-        RowKind::Group => 42.0,
+        RowKind::Group => 30.0,
         RowKind::Return | RowKind::Vca | RowKind::Master => 30.0,
-        RowKind::Lane(_) => 48.0,
+        RowKind::Lane(_) => 42.0,
     }
 }
 
@@ -593,28 +679,30 @@ impl ArrangeLayout {
     pub fn new(doc: &Document, st: &ArrangeState, bounds: Rect) -> ArrangeLayout {
         let top = bounds.y0 + TOOLBAR_H;
         let hx = bounds.x0 + HEADER_W;
-        // the launcher takes up to half the width beside the headers
-        let lw = if st.launcher {
-            ((doc.scenes.len() as f64 + 0.5) * SLOT_W + 8.0).min(((bounds.x1 - hx) * 0.5).max(0.0))
-        } else {
-            0.0
-        };
-        let ruler = Rect::new(hx + lw, top, bounds.x1, top + RULER_H);
+        // the launcher takes up to half the width beside the headers, or
+        // all of it when the timeline is hidden
+        let room = (bounds.x1 - hx - GUTTER_W).max(0.0);
+        let n = doc.scenes.len() as f64;
+        let slot_w = if st.timeline { SLOT_W } else { ((room - ADD_W) / n.max(1.0)).floor().clamp(SLOT_W, SLOT_W_MAX) };
+        let lw = if st.launcher { (n * slot_w + ADD_W).min(if st.timeline { room * 0.5 } else { room }) } else { 0.0 };
+        let gutter = Rect::new(hx + lw, top + RULER_H, hx + lw + GUTTER_W, bounds.y1);
+        let tx = if st.timeline { gutter.x1 } else { bounds.x1 };
+        let ruler = Rect::new(tx, top, bounds.x1, top + RULER_H);
         let headers = Rect::new(bounds.x0, top + RULER_H, hx, bounds.y1);
-        let timeline = Rect::new(hx + lw, top + RULER_H, bounds.x1, bounds.y1);
+        let timeline = Rect::new(tx, top + RULER_H, bounds.x1, bounds.y1);
         let launcher = st.launcher.then(|| Rect::new(hx, top + RULER_H, hx + lw, bounds.y1));
-        let scene_heads = if st.launcher {
-            doc.scenes
-                .iter()
-                .enumerate()
-                .map(|(i, sc)| {
-                    let x = hx + 4.0 + i as f64 * SLOT_W;
-                    (sc.id, Rect::new(x, top + RULER_H - 26.0, x + SLOT_W - 4.0, top + RULER_H - 4.0))
-                })
-                .collect()
+        // scenes scroll sideways when they do not fit
+        let launch_x = st.launch_x.clamp(0.0, (n * slot_w + ADD_W - lw).max(0.0));
+        let scene_heads: Vec<_> = if st.launcher {
+            let head = |i: usize| {
+                let x = hx + i as f64 * slot_w - launch_x;
+                Rect::new(x, top + SECTION_H, x + slot_w - 1.0, top + RULER_H - 1.0)
+            };
+            doc.scenes.iter().enumerate().map(|(i, sc)| (sc.id, head(i))).collect()
         } else {
             Vec::new()
         };
+        let corner = |y0: f64, y1: f64| launcher.map(|l| Rect::new(l.x1 - ADD_W, top + y0, l.x1 - 1.0, top + y1));
         let px_per_tick = st.px_per_bar / (PPQ * 4) as f64;
         let mut rows = Vec::new();
         let mut y = timeline.y0 - st.scroll_y;
@@ -676,19 +764,17 @@ impl ArrangeLayout {
             rows,
             clips: Vec::new(),
             takes: Vec::new(),
-            snap: snap_button(bounds),
+            tools: tools(bounds, st.launcher, st.timeline),
+            gutter,
+            back_all: Rect::new(gutter.x0, top, gutter.x1, top + RULER_H),
+            add_track: Rect::new(bounds.x0, top, hx, top + RULER_H),
+            slot_w,
             autos: Vec::new(),
             launcher,
-            section_lane: Rect::new(ruler.x0, ruler.y0 + LOOP_STRIP_H, ruler.x1, ruler.y0 + LOOP_STRIP_H + SECTION_H),
+            section_lane: Rect::new(ruler.x0, ruler.y0, ruler.x1, ruler.y0 + SECTION_H),
             sections: Vec::new(),
-            add_scene: launcher.map(|_| {
-                let x = hx + 4.0 + doc.scenes.len() as f64 * SLOT_W;
-                Rect::new(x, top + RULER_H - 26.0, x + SLOT_W * 0.5 - 4.0, top + RULER_H - 4.0)
-            }),
-            stop_all: launcher.map(|l| Rect::new(l.x1 - 24.0, top + 3.0, l.x1 - 6.0, top + 15.0)),
-            launch_q: launcher
-                .filter(|l| l.width() > 200.0)
-                .map(|l| Rect::new(l.x0 + 96.0, top + 2.0, (l.x0 + 196.0).min(l.x1 - 32.0), top + 17.0)),
+            add_scene: corner(SECTION_H, RULER_H - 1.0),
+            stop_all: corner(0.0, SECTION_H),
             scene_heads,
             origin: st.origin,
             px_per_tick,
@@ -698,13 +784,13 @@ impl ArrangeLayout {
             .iter()
             .map(|sc| {
                 let r = layout.section_lane;
-                (sc.id, Rect::new(layout.x_of(sc.start), r.y0 + 2.0, layout.x_of(sc.end()), r.y1 - 2.0))
+                (sc.id, Rect::new(layout.x_of(sc.start), r.y0, layout.x_of(sc.end()), r.y1))
             })
             .filter(|(_, r)| r.x1 > ruler.x0 && r.x0 < ruler.x1)
             .collect();
         let mut clips = Vec::new();
         let mut takes = Vec::new();
-        for p in doc.placements.values() {
+        for p in doc.placements.values().filter(|_| st.timeline) {
             let Some(c) = doc.clips.get(&p.clip) else { continue };
             let track = match st.drag_rows {
                 0 => Some(c.track),
@@ -729,10 +815,9 @@ impl ArrangeLayout {
                 continue;
             }
             let lanes = if c.is_auto() { 0 } else { take_lanes(doc, row.track) };
-            let bottom = if lanes > 0 { row.y + row.clip_h - 3.0 } else { row.y + row.h - 4.0 };
-            let top = if c.is_auto() { row.y + 2.0 } else { row.y + 4.0 };
-            let bottom = if c.is_auto() { row.y + row.h - 3.0 } else { bottom };
-            let rect = Rect::new(x0 + 1.0, top, x1 - 1.0, bottom);
+            // edge to edge: a hairline to the row below and the clip after
+            let bottom = if lanes > 0 { row.y + row.clip_h - 1.0 } else { row.y + row.h - 1.0 };
+            let rect = Rect::new(x0, row.y, (x1 - 1.0).max(x0 + 1.0), bottom);
             let fades = c.audio.as_ref().map(|a| {
                 // a fade ends where its length in clip time falls on the timeline
                 let fin = layout.x_of(p.start + a.fade_in - p.offset).clamp(rect.x0, rect.x1);
@@ -862,14 +947,36 @@ impl ArrangeLayout {
 
     /// The session slot rectangle of scene column `i` on `row`.
     pub fn slot_rect(&self, row: &Row, i: usize) -> Option<Rect> {
-        let l = self.launcher?;
-        let x = l.x0 + 4.0 + i as f64 * SLOT_W;
-        Some(Rect::new(x, row.y + 3.0, x + SLOT_W - 4.0, row.y + row.clip_h - 3.0))
+        self.launcher?;
+        let (_, head) = self.scene_heads.get(i)?;
+        Some(Rect::new(head.x0, row.y, head.x1, row.y + row.clip_h - 1.0))
+    }
+
+    /// The part of the launcher its scenes scroll in (from the ruler band down).
+    pub fn scenes_view(&self) -> Option<Rect> {
+        self.launcher.map(|l| Rect::new(l.x0, self.back_all.y0, l.x1 - ADD_W, l.y1))
     }
 
     /// What is under `pt`; with `doc`, the launcher's slots resolve to their clips.
     pub fn hit_with(&self, doc: Option<&Document>, pt: Point) -> Hit {
-        if let Some((s, _)) = self.scene_heads.iter().find(|(_, r)| r.contains(pt)) {
+        if let Some((t, _)) = self.tools.iter().find(|(_, r)| r.contains(pt)) {
+            return Hit::Tool(*t);
+        }
+        if self.add_track.contains(pt) {
+            return Hit::AddTrack;
+        }
+        if self.back_all.contains(pt) {
+            return Hit::Back(None);
+        }
+        if self.gutter.contains(pt) {
+            return match self.row_at(pt.y) {
+                Some(Row { track, kind: RowKind::Track | RowKind::Group, .. }) => Hit::Back(Some(*track)),
+                Some(Row { kind: RowKind::Lane(id), .. }) => Hit::BackLane(*id),
+                _ => Hit::Nothing,
+            };
+        }
+        let scenes = self.scenes_view().is_some_and(|r| r.contains(pt));
+        if let Some((s, _)) = self.scene_heads.iter().find(|(_, r)| scenes && r.contains(pt)) {
             return Hit::Session(SessionHit::Scene(*s));
         }
         if self.add_scene.is_some_and(|r| r.contains(pt)) {
@@ -878,13 +985,10 @@ impl ArrangeLayout {
         if self.stop_all.is_some_and(|r| r.contains(pt)) {
             return Hit::Session(SessionHit::StopAll);
         }
-        if self.launch_q.is_some_and(|r| r.contains(pt)) {
-            return Hit::Session(SessionHit::Quant);
-        }
         if let (Some(l), Some(doc)) = (self.launcher, doc)
             && l.contains(pt)
         {
-            let Some(row) = self.row_at(pt.y) else { return Hit::Nothing };
+            let Some(row) = self.row_at(pt.y).filter(|_| scenes) else { return Hit::Nothing };
             let Some((i, (scene, _))) =
                 self.scene_heads.iter().enumerate().find(|(_, (_, h))| (h.x0..h.x1).contains(&pt.x))
             else {
@@ -912,12 +1016,9 @@ impl ArrangeLayout {
                 _ => SessionHit::Nothing,
             });
         }
-        if self.snap.contains(pt) {
-            return Hit::Snap;
-        }
         if self.ruler.contains(pt) {
             if let Some(doc) = doc
-                && pt.y < self.ruler.y0 + LOOP_STRIP_H
+                && (self.section_lane.y1..self.section_lane.y1 + LOOP_STRIP_H).contains(&pt.y)
             {
                 return Hit::LoopStrip(self.loop_part(doc, pt.x), self.tick_at(pt.x));
             }
@@ -987,20 +1088,22 @@ impl ArrangeLayout {
             let hc = header_controls(row, self.headers);
             let t = row.track;
             let inside = |r: Option<Rect>| r.is_some_and(|r| r.contains(pt));
-            if inside(hc.auto) {
-                return Hit::AutoToggle(t);
-            }
-            if inside(hc.lane_add) {
-                return Hit::LaneAdd(t);
+            for (r, hit) in [
+                (hc.fold, Hit::Fold(t)),
+                (hc.mute, Hit::Mute(t)),
+                (hc.solo, Hit::Solo(t)),
+                (hc.arm, Hit::Arm(t)),
+                (hc.auto, Hit::AutoToggle(t)),
+                (hc.volume, Hit::Volume(t)),
+                (hc.pan, Hit::Pan(t)),
+                (hc.lane_add, Hit::LaneAdd(t)),
+            ] {
+                if inside(r) {
+                    return hit;
+                }
             }
             if let (true, RowKind::Lane(id)) = (inside(hc.lane_remove), row.kind) {
                 return Hit::LaneRemove(id);
-            }
-            if inside(hc.clips_src) {
-                return Hit::Source(t, crate::session::Part::Clips);
-            }
-            if inside(hc.auto_src) {
-                return Hit::Source(t, crate::session::Part::Automation);
             }
             return Hit::Header(t);
         }
@@ -1014,76 +1117,233 @@ impl ArrangeLayout {
 /// The controls in a header.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct HeaderControls {
+    /// A group's chevron.
+    pub fold: Option<Rect>,
+    /// Mute.
+    pub mute: Option<Rect>,
+    /// Solo.
+    pub solo: Option<Rect>,
+    /// Record arm.
+    pub arm: Option<Rect>,
     /// The automation button: show, hide or start the track's lanes.
     pub auto: Option<Rect>,
-    /// The source switch's clips half: launcher or arrangement.
-    pub clips_src: Option<Rect>,
-    /// The source switch's automation half: launcher or arrangement.
-    pub auto_src: Option<Rect>,
+    /// The volume, in dB.
+    pub volume: Option<Rect>,
+    /// The pan.
+    pub pan: Option<Rect>,
+    /// The level meter, upright at the header's right edge.
+    pub meter: Option<Rect>,
     /// A lane header's add-lane button.
     pub lane_add: Option<Rect>,
     /// A lane header's remove-lane button.
     pub lane_remove: Option<Rect>,
 }
 
-/// The header controls of `row` in the header column `headers`. Mute,
-/// solo, arm, monitoring and the fader live in the mixer; a header names
-/// the track and says where its clips and automation come from.
+/// Width of the level meter at a header's right edge.
+pub const METER_W: f64 = 9.0;
+/// How far each group inside a group is set in: the width its rail takes.
+pub const RAIL_W: f64 = 7.0;
+
+/// The header controls of `row` in the header column `headers`: mute, solo,
+/// arm and automation as icons, volume and pan as numbers to drag under
+/// them, and the level beside them. A low row keeps the icons only.
 pub fn header_controls(row: &Row, headers: Rect) -> HeaderControls {
-    let (x1, y0, y1) = (headers.x1, row.y, row.y + row.h);
+    let y0 = row.y;
+    let x1 = headers.x1 - METER_W - 5.0;
+    let icon = |k: f64, cy: f64| {
+        let x = x1 - (4.0 - k) * 20.0;
+        Some(Rect::new(x, cy - 9.0, x + 20.0, cy + 9.0))
+    };
+    let num = |x0: f64, x1: f64, cy: f64| Some(Rect::new(x0, cy - 8.0, x1, cy + 8.0));
+    let meter = Some(Rect::new(headers.x1 - METER_W, y0, headers.x1, y0 + row.clip_h - 1.0));
+    let (one, two) = row.lines();
+    let mut hc = HeaderControls::default();
     match row.kind {
-        RowKind::Group => {
-            let cy = y0 + 17.0;
-            HeaderControls { auto: Some(Rect::new(x1 - 30.0, cy - 9.0, x1 - 10.0, cy + 9.0)), ..Default::default() }
-        }
         RowKind::Track => {
-            let cy = if row.compact() { y0 + row.clip_h / 2.0 } else { y0 + 17.0 };
-            // the source switch is a pair of icons; the lanes button lines
-            // up with a group's
-            let icon = |x: f64| Some(Rect::new(x, cy - 9.0, x + 20.0, cy + 9.0));
-            HeaderControls {
-                auto: icon(x1 - 30.0),
-                clips_src: icon(x1 - 78.0),
-                auto_src: icon(x1 - 57.0),
-                ..Default::default()
+            hc = HeaderControls {
+                mute: icon(0.0, one),
+                solo: icon(1.0, one),
+                arm: icon(2.0, one),
+                auto: icon(3.0, one),
+                meter,
+                ..hc
+            };
+            if let Some(cy) = two {
+                hc.volume = num(x1 - 78.0, x1 - 36.0, cy);
+                hc.pan = num(x1 - 34.0, x1, cy);
             }
         }
-        RowKind::Return | RowKind::Vca | RowKind::Master => HeaderControls::default(),
+        RowKind::Group | RowKind::Return | RowKind::Vca | RowKind::Master => {
+            if row.kind == RowKind::Group {
+                let x = headers.x0 + RAIL_W * row.depth as f64;
+                hc.fold = Some(Rect::new(x, y0, x + 25.0, y0 + row.clip_h - 1.0));
+            }
+            if row.kind != RowKind::Master {
+                hc.mute = icon(0.0, one);
+                hc.solo = icon(1.0, one);
+            }
+            match two {
+                // room for a second line: as a track's header
+                Some(cy) => {
+                    hc.volume = num(x1 - 78.0, x1 - 36.0, cy);
+                    hc.pan = (row.kind != RowKind::Vca).then(|| num(x1 - 34.0, x1, cy)).flatten();
+                    hc.auto = (row.kind == RowKind::Group).then(|| icon(3.0, one)).flatten();
+                }
+                None => hc.volume = num(x1 - 39.0, x1, one),
+            }
+            hc.meter = meter.filter(|_| row.kind != RowKind::Vca);
+        }
         RowKind::Lane(_) => {
-            let cy = (y0 + y1) / 2.0;
-            let small = |x: f64| Some(Rect::new(x, cy - 9.0, x + 18.0, cy + 9.0));
-            HeaderControls { lane_add: small(x1 - 50.0), lane_remove: small(x1 - 28.0), ..Default::default() }
+            hc.lane_add = icon(2.0, y0 + row.h / 2.0);
+            hc.lane_remove = icon(3.0, y0 + row.h / 2.0);
         }
     }
+    hc
 }
 
 fn track_label(doc: &Document, t: &Track) -> String {
     match t.kind {
         TrackKind::Track => {
             let ins = t.instrument_zone.and_then(|g| sat_modules::instrument::label(doc, g));
-            let ins = ins.unwrap_or_else(|| "empty".into());
+            let audio = || doc.clips_on(t.id).any(|c| c.audio.is_some());
+            let ins = ins.unwrap_or_else(|| if audio() { "audio" } else { "empty" }.into());
             if t.frozen.is_some() { format!("frozen · {ins}") } else { ins }
         }
         _ => String::new(),
     }
 }
 
-/// Draws a small square toggle button ("m", "s") in `r`.
-fn small_button(p: &mut Painter<'_>, th: &Theme, r: Rect, label: &str, on: Option<Rgba>) -> Rect {
-    let cy = r.center().y;
-    match on {
-        Some(c) => {
-            p.rrect(r, 3.0, c.alpha(0.16));
-            p.rrect_stroke(r.inset(-0.5), 3.0, 1.0, c.alpha(0.6));
-            p.text(r.center().x, cy, label, &TextStyle::mono(11.0, c), Align::Center);
-        }
-        None => {
-            p.rrect(r, 3.0, th.c.bg_control);
-            p.rrect_stroke(r.inset(-0.5), 3.0, 1.0, th.c.border_strong.alpha(0.55));
-            p.text(r.center().x, cy, label, &TextStyle::mono(11.0, th.c.text_primary), Align::Center);
+/// A header's icon button: no box, tinted in its colour while on.
+fn icon_button(p: &mut Painter<'_>, th: &Theme, r: Option<Rect>, icon: Icon, on: Option<Rgba>) {
+    let Some(r) = r else { return };
+    if let Some(col) = on {
+        p.rect(r.inset(-1.0), col.alpha(0.16));
+    }
+    icons::draw(p, icon, Rect::from_center_size(r.center(), (14.0, 14.0)), on.unwrap_or(th.c.text_secondary));
+}
+
+/// A header's number: volume or pan, dragged up and down.
+fn number(p: &mut Painter<'_>, th: &Theme, r: Option<Rect>, text: &str, strong: bool) {
+    let Some(r) = r else { return };
+    p.rrect(r, 2.0, th.c.bg_control);
+    let col = if strong { th.c.text_strong } else { th.c.text_secondary };
+    p.text(r.center().x, r.center().y, text, &TextStyle::mono(10.5, col), Align::Center);
+}
+
+/// Pan as a header shows it: `c`, or how far to a side.
+pub fn fmt_pan(pan: f32) -> String {
+    let n = (pan * 100.0).round() as i32;
+    match n {
+        0 => "c".into(),
+        n if n < 0 => format!("{}l", -n),
+        n => format!("{n}r"),
+    }
+}
+
+/// Every how many bars the ruler numbers one, for bars `w` px wide.
+pub fn label_every(w: f64) -> i64 {
+    let mut n = 1;
+    while w * (n as f64) < 34.0 && n < 1024 {
+        n *= 2;
+    }
+    n
+}
+
+/// The rails at the left of a track's rows: one for each group it is in
+/// (outermost first), and for a group its own. A track in no group shows
+/// its own colour.
+fn rails(th: &Theme, doc: &Document, t: TrackId) -> Vec<Rgba> {
+    let col = |t: &Track| th.track(t.color.0);
+    let Some(track) = doc.tracks.get(&t) else { return Vec::new() };
+    let mut out = Vec::new();
+    if track.kind == TrackKind::Group || track.parent.is_none() {
+        out.push(col(track));
+    }
+    let mut up = track.parent;
+    while let Some(g) = up.and_then(|g| doc.tracks.get(&g)) {
+        out.push(col(g));
+        up = g.parent;
+    }
+    out.reverse();
+    out
+}
+
+/// Draws the toolbar above the ruler.
+fn draw_tools(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState, l: &ArrangeLayout) -> f64 {
+    let c = &th.c;
+    let mut left = l.bounds.x1;
+    for (t, r) in &l.tools {
+        let cy = r.center().y;
+        left = left.min(r.x0);
+        let word = l.bounds.width() >= 560.0;
+        let mut menu = |label: &str, before: &str| {
+            p.rrect(*r, 2.0, c.bg_control);
+            p.text(r.x0 + 7.0, cy, label, &TextStyle::mono(11.0, c.text_strong), Align::Left);
+            let v = Rect::new(r.x1 - 16.0, cy - 5.0, r.x1 - 6.0, cy + 5.0);
+            icons::draw(p, Icon::ChevronDown, v, c.text_secondary);
+            if word {
+                let st = TextStyle::mono(11.0, c.text_secondary);
+                let w = p.text(r.x0 - 8.0, cy, before, &st, Align::Right);
+                left = left.min(r.x0 - 8.0 - w);
+            }
+        };
+        match t {
+            Tool::Launch => menu(doc.launch_quant.label(), "launch"),
+            Tool::Snap => menu(snap_label(st.snap), "snap"),
+            Tool::Launcher | Tool::Timeline => {
+                let (icon, on) =
+                    if *t == Tool::Launcher { (Icon::Slots, st.launcher) } else { (Icon::Timeline, st.timeline) };
+                if on {
+                    p.rect(*r, c.bg_control);
+                }
+                let ink = if on { c.text_max } else { c.text_secondary };
+                icons::draw(p, icon, Rect::from_center_size(r.center(), (14.0, 14.0)), ink);
+            }
+            Tool::ZoomOut | Tool::ZoomIn => {
+                let icon = if *t == Tool::ZoomIn { Icon::Plus } else { Icon::Minus };
+                icons::draw(p, icon, Rect::from_center_size(r.center(), (12.0, 12.0)), c.text_primary);
+            }
+            Tool::Fit => {
+                p.text(r.center().x, cy, "fit", &TextStyle::mono(11.0, c.text_primary), Align::Center);
+            }
         }
     }
-    r
+    left
+}
+
+/// The column of arrows back to the arrangement: one for each track or
+/// group that has left it, and one for the song at the top.
+fn draw_gutter(p: &mut Painter<'_>, th: &Theme, doc: &Document, session: &SessionView, l: &ArrangeLayout) {
+    let c = &th.c;
+    let col = th.back();
+    let arrow = |p: &mut Painter<'_>, r: Rect| {
+        p.rect(r, col.alpha(0.14));
+        icons::draw(p, Icon::BackToArrangement, Rect::from_center_size(r.center(), (13.0, 13.0)), col);
+    };
+    p.rect(l.back_all, c.bg_surface);
+    if session.any_launcher() {
+        arrow(p, l.back_all);
+    }
+    p.hline(l.back_all.x0, l.back_all.x1, l.back_all.y1 - 1.0, c.border_default);
+    p.clip(l.gutter, |p| {
+        p.rect(l.gutter, c.bg_base);
+        for row in &l.rows {
+            let r = Rect::new(l.gutter.x0, row.y, l.gutter.x1, row.y + row.h - 1.0);
+            let on = match row.kind {
+                RowKind::Track | RowKind::Group => session.away(doc, row.track),
+                RowKind::Lane(id) => doc.lanes.get(&id).is_some_and(|x| {
+                    session.lanes.contains_key(&x.target) || session.lane_queued.contains_key(&x.target)
+                }),
+                _ => false,
+            };
+            if on {
+                arrow(p, r);
+            }
+            p.hline(r.x0, r.x1, r.y1, c.border_subtle);
+        }
+    });
+    p.vline(l.gutter.x0 - 1.0, l.back_all.y0, l.gutter.y1, c.border_default);
+    p.vline(l.gutter.x1 - 1.0, l.back_all.y0, l.gutter.y1, c.border_default);
 }
 
 /// Draws the arrange view.
@@ -1096,61 +1356,48 @@ pub fn draw(
     tr: &TransportView,
     sounds: &sat_disk::Pool,
     session: &SessionView,
+    levels: &crate::mixer::Levels,
     l: &ArrangeLayout,
 ) {
     let c = &th.c;
     let b = l.bounds;
     crate::area::region(p, th, b);
 
-    // area header: editor type, what is in the song, snap and zoom
+    // toolbar: what is in the song, what shows, launch, snap and zoom
     let (_, hx) = crate::area::header(p, th, b);
-    let ty = b.y0 + TOOLBAR_H / 2.0;
     let tracks = doc.tracks.values().filter(|t| t.kind == TrackKind::Track).count();
-    let bars = doc.placements.values().map(|pl| pl.start.0 + pl.length.0).max().unwrap_or(0).max(0).div_euclid(PPQ * 4);
-    let note_end = if session.any_launcher() { crate::session::back_button(b).x0 } else { snap_button(b).x0 - 52.0 };
-    crate::area::note(p, th, hx, ty, &format!("{tracks} tracks · {bars} bars"), note_end - 12.0 - hx);
-    let snap = l.snap;
-    p.rrect(snap, 5.0, c.neutral_3);
-    p.rrect_stroke(snap.inset(-0.5), 5.0, 1.0, c.border_default);
-    p.text(snap.x0 + 8.0, ty, snap_label(st.snap), &TextStyle::mono(12.0, c.text_strong), Align::Left);
-    icons::draw(p, Icon::ChevronDown, Rect::new(snap.x1 - 20.0, ty - 6.0, snap.x1 - 8.0, ty + 6.0), c.text_secondary);
-    p.text(snap.x0 - 10.0, ty, "snap", &TextStyle::mono(12.0, c.text_secondary), Align::Right);
+    let end = doc.placements.values().map(|pl| pl.start + pl.length).max().unwrap_or(Ticks::ZERO);
+    let meter = doc.meter_map().unwrap_or_default();
+    let at = meter.bar_beat(end);
+    let bars = at.bar + i64::from(at.beat > 0 || at.tick.0 > 0);
+    let left = draw_tools(p, th, doc, st, l);
+    crate::area::note(p, th, hx, b.y0 + TOOLBAR_H / 2.0, &format!("{tracks} tracks · {bars} bars"), left - 12.0 - hx);
 
-    // header column above the ruler
-    let hr = Rect::new(b.x0, l.ruler.y0, b.x0 + HEADER_W, l.ruler.y1);
-    p.rect(hr, c.bg_surface);
-    icons::draw(p, Icon::Plus, Rect::new(hr.x1 - 26.0, hr.y1 - 26.0, hr.x1 - 12.0, hr.y1 - 12.0), c.text_secondary);
+    // the button that adds a track, over the headers
+    let at = l.add_track;
+    p.rect(at, c.bg_surface);
+    icons::draw(p, Icon::Plus, Rect::from_center_size((at.x0 + 17.0, at.center().y), (15.0, 15.0)), c.text_primary);
+    p.text(at.x0 + 31.0, at.center().y, "track", &TextStyle::mono(12.0, c.text_primary), Align::Left);
+    p.hline(at.x0, at.x1, at.y1 - 1.0, c.border_default);
 
     // timeline background, grid
-    p.rect(l.timeline, c.bg_base);
-    let bar_ticks = PPQ * 4;
-    let first_bar = (l.tick_at(l.timeline.x0).0.div_euclid(bar_ticks)).max(0);
-    let last_bar = l.tick_at(l.timeline.x1).0.div_euclid(bar_ticks) + 1;
+    p.rect(Rect::new(l.gutter.x0, l.ruler.y0, b.x1, b.y1), c.bg_base);
+    let first_bar = meter.bar_beat(l.tick_at(l.timeline.x0)).bar.max(0);
+    let last_bar = meter.bar_beat(l.tick_at(l.timeline.x1)).bar + 1;
     p.clip(Rect::new(l.ruler.x0, l.ruler.y0, l.timeline.x1, l.timeline.y1), |p| {
         let lr = doc.loop_range;
         // ruler
         p.rect(l.ruler, c.bg_surface);
         p.hline(l.ruler.x0, l.ruler.x1, l.ruler.y1 - 1.0, c.border_default);
-        let strip = Rect::new(l.ruler.x0, l.ruler.y0 + 3.0, l.ruler.x1, l.ruler.y0 + 15.0);
         {
             // the brace shows dimmed while the loop is off, so it can still be dragged
             let (x0, x1) = (l.x_of(lr.start), l.x_of(lr.end));
-            let band = Rect::new(x0, strip.y0, x1, strip.y1);
-            let (fill, edge, text) = if lr.enabled {
-                (th.grey(0x3a), c.text_strong, c.text_max)
-            } else {
-                (th.grey(0x26), c.text_secondary.alpha(0.6), c.text_secondary)
-            };
-            p.rect(band, fill);
-            p.rect(Rect::new(x0, strip.y0, x0 + 2.0, strip.y1 + 3.0), edge);
-            p.rect(Rect::new(x1 - 2.0, strip.y0, x1, strip.y1 + 3.0), edge);
-            let len = lr.end.0 - lr.start.0;
-            let label = if len % bar_ticks == 0 {
-                format!("loop {} bars", len / bar_ticks)
-            } else {
-                format!("loop {:.2} bars", len as f64 / bar_ticks as f64)
-            };
-            p.text(x0 + 8.0, band.center().y, &label, &TextStyle::mono(10.0, text), Align::Left);
+            let y = l.section_lane.y1;
+            let col = if lr.enabled { c.text_max } else { c.text_disabled };
+            p.rect(Rect::new(x0, y, x1, y + 3.0), col);
+            for x in [x0, x1 - 2.0] {
+                p.rect(Rect::new(x, y, x + 2.0, y + 8.0), col);
+            }
         }
         if let Some(ts) = st.time_sel.as_ref().filter(|t| t.is_range()) {
             let (x0, x1) = (l.x_of(ts.start), l.x_of(ts.end));
@@ -1158,21 +1405,34 @@ pub fn draw(
         }
         draw_sections(p, th, doc, st, l);
         for bar in first_bar..=last_bar {
-            let x = l.x_of(Ticks(bar * bar_ticks));
-            p.vline(x, l.ruler.y1 - 22.0, l.ruler.y1, c.border_default);
-            p.text(
-                x + 5.0,
-                l.ruler.y1 - 12.0,
-                &(bar + 1).to_string(),
-                &TextStyle::mono(11.0, c.text_primary),
-                Align::Left,
-            );
-            for beat in 1..4 {
-                let bx = l.x_of(Ticks(bar * bar_ticks + beat * PPQ));
-                p.vline(bx, l.ruler.y1 - 5.0, l.ruler.y1, c.border_subtle);
-                p.vline(bx, l.timeline.y0, l.timeline.y1, th.tint(6));
+            let start = meter.bar_start(bar);
+            let sig = meter.sig_at(start);
+            let x = l.x_of(start);
+            let w = l.x_of(start + sig.bar_len()) - x;
+            let changes = bar > 0 && doc.meter.iter().any(|m| m.tick == start);
+            let every = label_every(w);
+            if bar % every == 0 || changes {
+                p.vline(x, l.ruler.y1 - 15.0, l.ruler.y1, c.border_default);
+                let st = TextStyle::mono(10.5, c.text_primary);
+                let nw = p.text(x + 4.0, l.ruler.y1 - 9.0, &(bar + 1).to_string(), &st, Align::Left);
+                if changes {
+                    // where the metre changes, the new one beside the number
+                    let text = format!("{}/{}", sig.num, sig.den);
+                    let st = TextStyle::mono(9.5, c.accent_primary);
+                    p.text(x + 9.0 + nw, l.ruler.y1 - 9.0, &text, &st, Align::Left);
+                }
+                p.vline(x, l.timeline.y0, l.timeline.y1, c.border_subtle);
+            } else if w >= 6.0 {
+                p.vline(x, l.timeline.y0, l.timeline.y1, th.tint(8));
             }
-            p.vline(x, l.timeline.y0, l.timeline.y1, c.border_subtle);
+            // beats, once they are far enough apart to read
+            if w >= 10.0 * sig.num as f64 {
+                for beat in 1..sig.num as i64 {
+                    let bx = l.x_of(start + Ticks(beat * sig.beat_len().0));
+                    p.vline(bx, l.ruler.y1 - 4.0, l.ruler.y1, c.border_subtle);
+                    p.vline(bx, l.timeline.y0, l.timeline.y1, th.tint(6));
+                }
+            }
         }
         // section boundaries run down the timeline
         for sc in doc.sections.iter() {
@@ -1194,13 +1454,7 @@ pub fn draw(
                 Rect::new(l.timeline.x0, l.timeline.y0, x0, l.timeline.y1),
                 Rect::new(x1, l.timeline.y0, l.timeline.x1, l.timeline.y1),
             ] {
-                p.rect(r, th.shade(40));
-            }
-            for x in [x0, x1] {
-                for k in 0..((l.timeline.height() / 6.0) as i64) {
-                    let y = l.timeline.y0 + k as f64 * 6.0;
-                    p.rect(Rect::new(x.floor(), y, x.floor() + 1.0, y + 3.0), c.text_secondary.alpha(0.5));
-                }
+                p.rect(r, th.shade(14));
             }
         }
     });
@@ -1212,7 +1466,7 @@ pub fn draw(
             if row.y + row.h < l.timeline.y0 || row.y > b.y1 {
                 continue;
             }
-            draw_row(p, th, doc, st, session, l, row);
+            draw_row(p, th, doc, st, levels, l, row);
         }
     });
     // what lies on the timeline stays inside it: clips scrolled past its
@@ -1246,24 +1500,25 @@ pub fn draw(
         }
         // playhead
         let x = l.x_of(tr.playhead);
-        if x >= l.timeline.x0 && x <= l.timeline.x1 {
+        if x >= l.timeline.x0 && x < l.timeline.x1 {
             p.vline(x, l.timeline.y0, l.timeline.y1, c.text_max);
         }
     });
     if l.launcher.is_some() {
         draw_launcher(p, th, doc, st, tr, session, l);
     }
+    draw_gutter(p, th, doc, session, l);
     let x = l.x_of(tr.playhead);
-    if x >= l.timeline.x0 && x <= l.timeline.x1 {
-        p.vline(x, l.ruler.y0 + 16.0, l.ruler.y1, c.text_max);
+    if x >= l.timeline.x0 && x < l.timeline.x1 {
+        p.vline(x, l.section_lane.y1, l.ruler.y1, c.text_max);
         let mut tri = vello::kurbo::BezPath::new();
-        tri.move_to((x - 5.0, l.ruler.y1 - 12.0));
-        tri.line_to((x + 6.0, l.ruler.y1 - 12.0));
-        tri.line_to((x + 0.5, l.ruler.y1 - 4.0));
+        tri.move_to((x - 4.5, l.section_lane.y1));
+        tri.line_to((x + 5.5, l.section_lane.y1));
+        tri.line_to((x + 0.5, l.section_lane.y1 + 7.0));
         tri.close_path();
         p.path(&tri, c.text_max);
     }
-    p.vline(l.headers.x1, l.ruler.y0, b.y1, c.border_default);
+    p.vline(l.headers.x1 - 1.0, l.ruler.y0, b.y1, c.border_default);
 }
 
 fn draw_row(
@@ -1271,7 +1526,7 @@ fn draw_row(
     th: &Theme,
     doc: &Document,
     st: &ArrangeState,
-    session: &SessionView,
+    levels: &crate::mixer::Levels,
     l: &ArrangeLayout,
     row: &Row,
 ) {
@@ -1279,165 +1534,136 @@ fn draw_row(
     let t = &doc.tracks[&row.track];
     let tc = th.track(t.color.0);
     let hr = Rect::new(l.headers.x0, row.y, l.headers.x1, row.y + row.h);
-    let lane = Rect::new(l.timeline.x0, row.y, l.timeline.x1, row.y + row.h);
-    let selected = st.selected_track == Some(row.track) && row.kind == RowKind::Track;
-    let indent = 14.0 + 10.0 * row.depth as f64;
+    let lane = Rect::new(l.gutter.x1, row.y, l.timeline.x1, row.y + row.h);
+    let selected = st.selected_track == Some(row.track) && !matches!(row.kind, RowKind::Lane(_));
     let hc = header_controls(row, l.headers);
+    let (one, two) = row.lines();
+    let rails = rails(th, doc, row.track);
+    // past the rails: a number or a chevron, then the name
+    let mark = hr.x0 + 4.0 + RAIL_W * rails.len().saturating_sub(1) as f64;
+    let name_x = mark + 22.0;
+    let is_lane = matches!(row.kind, RowKind::Lane(_));
+    p.rect(hr, if selected { c.text_max.mix(c.bg_surface, 0.07) } else { c.bg_surface });
+
+    let name = st.typing(Rename::Track(t.id)).unwrap_or_else(|| t.name.clone());
+    let name_w = |to: Option<Rect>| to.map_or(hr.x1 - METER_W, |r| r.x0) - 4.0 - name_x;
+    let style = TextStyle::sans(12.5, c.text_strong).medium();
     match row.kind {
-        RowKind::Track | RowKind::Group => {
-            p.rect(hr, if selected { c.bg_raised } else { c.bg_surface });
-            p.rect(Rect::new(hr.x0, hr.y0, hr.x0 + 4.0, hr.y1), tc);
-            if row.kind == RowKind::Group {
-                let cy = hr.y0 + 17.0;
-                let open = !st.collapsed.contains(&row.track);
-                icons::draw(
-                    p,
-                    if open { Icon::ChevronDown } else { Icon::ChevronRight },
-                    Rect::new(hr.x0 + indent - 2.0, cy - 5.0, hr.x0 + indent + 8.0, cy + 5.0),
-                    c.text_secondary,
-                );
-                let w = p.text(
-                    hr.x0 + indent + 16.0,
-                    cy,
-                    &st.typing(Rename::Track(t.id)).unwrap_or_else(|| t.name.clone()),
-                    &TextStyle::sans(13.0, c.text_strong).medium(),
-                    Align::Left,
-                );
-                let badge = Rect::new(hr.x0 + indent + 24.0 + w, cy - 8.0, hr.x0 + indent + 40.0 + w, cy + 8.0);
-                p.rrect(badge, 8.0, c.bg_fill);
-                p.text(
-                    badge.center().x,
-                    cy,
-                    &t.children.len().to_string(),
-                    &TextStyle::mono(10.0, c.text_secondary),
-                    Align::Center,
-                );
-                draw_auto_button(p, th, doc, st, &hc, t);
-                // children summary: one bar per child track's placements,
-                // thicker as the row grows
-                let kids: Vec<&Track> = t.children.iter().map(|k| &doc.tracks[k]).collect();
-                let n = kids.len().max(1) as f64;
-                let band = (row.h - 16.0) / n;
-                let bar_h = (band - 3.0).clamp(3.0, 14.0);
-                p.clip(lane.intersect(l.timeline), |p| {
-                    for (i, k) in kids.iter().enumerate() {
-                        let y = row.y + 8.0 + band * i as f64 + (band - bar_h) / 2.0;
-                        for pl in doc.placements.values() {
-                            if doc.clips.get(&pl.clip).is_some_and(|cl| cl.track == k.id) {
-                                let (x0, x1) = (l.x_of(pl.start), l.x_of(pl.start + pl.length));
-                                let r = Rect::new(x0 + 1.0, y, x1 - 1.0, y + bar_h);
-                                p.rrect(r, 2.0, th.track(k.color.0).alpha(0.85));
-                            }
-                        }
-                    }
-                });
-            } else {
-                let cy = if row.compact() { hr.y0 + row.clip_h / 2.0 } else { hr.y0 + 17.0 };
-                let name_w = hc.auto.map_or(hr.width(), |r| r.x0 - 6.0 - hr.x0 - indent);
-                let name = st.typing(Rename::Track(t.id)).unwrap_or_else(|| t.name.clone());
-                p.text_fit(hr.x0 + indent, cy, &name, &TextStyle::sans(13.0, c.text_strong).medium(), name_w);
-                if !row.compact() {
-                    p.text_fit(
-                        hr.x0 + indent,
-                        hr.y0 + 35.0,
-                        &track_label(doc, t),
-                        &TextStyle::sans(11.5, c.text_secondary),
-                        hr.width() - indent - 12.0,
-                    );
-                }
-                draw_auto_button(p, th, doc, st, &hc, t);
-                draw_source_switch(p, th, &hc, session, row.track);
-                draw_take_names(p, th, doc, st, row, hr);
+        RowKind::Track => {
+            let n = doc.tracks_in_order().into_iter().filter(|x| doc.tracks[x].kind == TrackKind::Track);
+            let n = n.take_while(|x| *x != row.track).count() + 1;
+            let ink = tc.mix(c.text_max, 0.75);
+            let cy = row.y + row.clip_h.min(56.0) / 2.0;
+            p.text(mark + 11.0, cy, &n.to_string(), &TextStyle::mono(10.0, ink), Align::Center);
+            p.text_fit(name_x, one, &name, &style, name_w(hc.mute));
+            if let Some(cy) = two {
+                let st = TextStyle::sans(11.0, c.text_secondary);
+                p.text_fit(name_x, cy, &track_label(doc, t), &st, name_w(hc.volume));
             }
-            if selected {
-                p.rrect_stroke(hr.inset(-1.0), 0.0, 1.0, c.accent_primary_border);
-            }
-            p.hline(hr.x0, lane.x1, hr.y1 - 1.0, c.border_default);
+            draw_take_names(p, th, doc, st, row, hr);
         }
-        RowKind::Return | RowKind::Vca | RowKind::Master | RowKind::Lane(_) => {
-            let auto_bg = c.bg_base;
-            p.rect(hr, auto_bg);
-            p.rect(Rect::new(hr.x0, hr.y0, hr.x0 + 4.0, hr.y1), tc.alpha(0.45));
-            p.rect(lane, th.shade(64));
-            let cy = hr.center().y;
-            let target = match row.kind {
-                RowKind::Lane(id) => doc.lanes.get(&id).map(|l| l.target.clone()),
-                _ => Some(ParamTarget::Gain(row.track)),
-            };
-            let label = match row.kind {
+        RowKind::Group => {
+            let icon = if st.collapsed.contains(&row.track) { Icon::ChevronRight } else { Icon::ChevronDown };
+            icons::draw(p, icon, Rect::from_center_size((mark + 11.0, one), (11.0, 11.0)), c.text_primary);
+            // its name, then how many tracks and groups it holds
+            let count = t.children.len().to_string();
+            let small = TextStyle::mono(10.0, c.text_secondary);
+            let room = name_w(hc.mute) - p.fonts.measure(&count, &small) as f64 - 5.0;
+            let w = (p.fonts.measure(&name, &style) as f64).min(room.max(0.0));
+            p.text_fit(name_x, one, &name, &style, room);
+            p.text(name_x + w + 6.0, one, &count, &small, Align::Left);
+        }
+        RowKind::Return | RowKind::Vca | RowKind::Master => {
+            let small = TextStyle::mono(10.0, c.text_secondary);
+            match row.kind {
                 RowKind::Return => {
-                    let letter = (b'a'
-                        + doc
-                            .tracks_in_order()
-                            .iter()
-                            .filter(|x| doc.tracks[x].kind == TrackKind::Return)
-                            .position(|x| *x == row.track)
-                            .unwrap_or(0) as u8) as char;
-                    let badge = Rect::new(hr.x0 + 12.0, cy - 8.0, hr.x0 + 26.0, cy + 8.0);
-                    p.rrect(badge, 3.0, c.bg_fill);
-                    p.text(
-                        badge.center().x,
-                        cy,
-                        &letter.to_string(),
-                        &TextStyle::mono(10.0, c.text_secondary),
-                        Align::Center,
-                    );
-                    p.text(hr.x0 + 34.0, cy, &t.name, &TextStyle::sans(12.5, c.text_strong).medium(), Align::Left);
-                    "gain"
+                    let i = crate::mixer::returns(doc).iter().position(|x| *x == row.track).unwrap_or(0);
+                    p.text(mark + 11.0, one, &crate::mixer::send_letter(i).to_string(), &small, Align::Center);
                 }
-                RowKind::Vca => {
-                    let name = st.typing(Rename::Track(t.id)).unwrap_or_else(|| t.name.clone());
-                    let w = hr.x1 - 112.0 - (hr.x0 + 12.0);
-                    p.text_fit(hr.x0 + 12.0, cy, &name, &TextStyle::sans(12.5, c.text_strong).medium(), w);
-                    "vca gain"
+                RowKind::Vca => icons::draw(
+                    p,
+                    Icon::Sliders,
+                    Rect::from_center_size((mark + 11.0, one), (11.0, 11.0)),
+                    c.text_secondary,
+                ),
+                _ => icons::draw(
+                    p,
+                    Icon::Pulse,
+                    Rect::from_center_size((mark + 11.0, one), (11.0, 11.0)),
+                    c.text_secondary,
+                ),
+            }
+            let name = if row.kind == RowKind::Master { "master" } else { &name };
+            p.text_fit(name_x, one, name, &style, name_w(hc.mute.or(hc.volume)));
+        }
+        RowKind::Lane(id) => {
+            let name = doc.lanes.get(&id).map_or_else(String::new, |x| crate::automation::lane_name(doc, &x.target));
+            let st = TextStyle::mono(10.5, c.text_secondary);
+            p.text_fit(name_x, hr.center().y, &name, &st, name_w(hc.lane_add));
+            // + only while the track has a lane left to add
+            let more = crate::automation::track_targets(doc, row.track)
+                .iter()
+                .filter_map(|(x, _)| x.as_ref())
+                .any(|x| crate::automation::lane_of(doc, x).is_none());
+            for (r, ic) in [(hc.lane_add.filter(|_| more), Icon::Plus), (hc.lane_remove, Icon::Close)] {
+                if let Some(r) = r {
+                    icons::draw(p, ic, Rect::from_center_size(r.center(), (10.0, 10.0)), c.text_secondary);
                 }
-                RowKind::Master => {
-                    icons::draw(
-                        p,
-                        Icon::Pulse,
-                        Rect::new(hr.x0 + 12.0, cy - 6.0, hr.x0 + 24.0, cy + 6.0),
-                        c.text_secondary,
-                    );
-                    p.text(hr.x0 + 32.0, cy, "master", &TextStyle::sans(12.5, c.text_strong).medium(), Align::Left);
-                    "level"
-                }
-                _ => {
-                    let name = target.as_ref().map_or_else(String::new, |x| crate::automation::lane_name(doc, x));
-                    let x0 = hr.x0 + indent + 10.0;
-                    let w = hc.lane_add.map_or(hr.x1, |r| r.x0) - 6.0 - x0;
-                    p.text_fit(x0, cy, &name, &TextStyle::mono(11.0, c.text_secondary), w);
-                    // + only while the track has a lane left to add
-                    let more = crate::automation::track_targets(doc, row.track)
-                        .iter()
-                        .filter_map(|(x, _)| x.as_ref())
-                        .any(|x| crate::automation::lane_of(doc, x).is_none());
-                    let add = hc.lane_add.filter(|_| more);
-                    for (r, ic) in [(add, Icon::Plus), (hc.lane_remove, Icon::Close)] {
-                        if let Some(r) = r {
-                            p.rrect(r, 3.0, c.bg_control);
-                            icons::draw(p, ic, r.inset(-5.0), c.text_secondary);
+            }
+        }
+    }
+
+    // what every kind of track shares: its icons, numbers and level
+    if !is_lane {
+        let muted = t.mixer.mute;
+        let speaker = if muted { Icon::Muted } else { Icon::Speaker };
+        icon_button(p, th, hc.mute, speaker, muted.then_some(c.accent_danger));
+        icon_button(p, th, hc.solo, Icon::Headphones, t.mixer.solo.then_some(th.source));
+        icon_button(p, th, hc.arm, if t.armed { Icon::Record } else { Icon::Ring }, t.armed.then_some(c.accent_danger));
+        let lanes = crate::automation::has_lanes(doc, t.id) && !st.hidden_lanes.contains(&t.id);
+        icon_button(p, th, hc.auto, Icon::Pulse, lanes.then_some(c.accent_primary));
+        number(p, th, hc.volume, &crate::controls::fmt_db(t.mixer.gain_db), true);
+        number(p, th, hc.pan, &fmt_pan(t.mixer.pan), t.mixer.pan != 0.0);
+        if let Some(m) = hc.meter {
+            p.vline(m.x0 - 1.0, hr.y0, hr.y1, c.border_subtle);
+            crate::controls::slim_meter(p, th, m, &levels.tracks.get(&t.id).copied().unwrap_or_default());
+        }
+    }
+
+    // the timeline part
+    match row.kind {
+        RowKind::Group => {
+            // one bar per child track's placements, stacked
+            let kids = crate::session::tracks_of(doc, row.track);
+            let n = kids.len().max(1) as f64;
+            let band = (row.clip_h - 3.0) / n;
+            let h = (band - 1.0).clamp(1.0, 12.0);
+            p.clip(lane.intersect(l.timeline), |p| {
+                for (i, k) in kids.iter().enumerate() {
+                    let y = row.y + 1.0 + band * i as f64;
+                    let col = th.track(doc.tracks[k].color.0).mix(c.bg_base, 0.85);
+                    for pl in doc.placements.values() {
+                        if doc.clips.get(&pl.clip).is_some_and(|cl| cl.track == *k && !cl.is_auto()) {
+                            let (x0, x1) = (l.x_of(pl.start), l.x_of(pl.start + pl.length));
+                            p.rect(Rect::new(x0, y, x1 - 1.0, y + h), col);
                         }
                     }
-                    ""
                 }
-            };
-            if !label.is_empty() {
-                let field = Rect::new(hr.x1 - 120.0, cy - 10.0, hr.x1 - 40.0, cy + 10.0);
-                p.rrect(field, 5.0, c.bg_control);
-                p.rrect_stroke(field.inset(-0.5), 5.0, 1.0, c.border_default);
-                p.text(field.x0 + 8.0, cy, label, &TextStyle::mono(11.0, c.text_primary), Align::Left);
-                icons::draw(
-                    p,
-                    Icon::ChevronDown,
-                    Rect::new(field.x1 - 16.0, cy - 4.0, field.x1 - 6.0, cy + 4.0),
-                    c.text_secondary,
-                );
-            }
+            });
+        }
+        RowKind::Track => {}
+        _ => {
             if let Some(a) = l.autos.iter().find(|a| (a.rect.y0 - row.y).abs() < 0.5) {
                 p.clip(lane.intersect(l.timeline), |p| draw_automation(p, th, doc, st, a));
             }
-            p.hline(hr.x0, lane.x1, hr.y1 - 1.0, c.border_subtle);
         }
+    }
+    p.hline(hr.x0, lane.x1, hr.y1 - 1.0, c.border_subtle);
+    // the rails last, over the hairlines: a group's runs unbroken down
+    // everything in it
+    for (i, col) in rails.iter().enumerate() {
+        let x = hr.x0 + RAIL_W * i as f64;
+        p.rect(Rect::new(x, hr.y0, x + 4.0, hr.y1), *col);
     }
 }
 
@@ -1455,50 +1681,33 @@ fn draw_launcher(
     let Some(lr) = l.launcher else { return };
     let c = &th.c;
     let band = Rect::new(lr.x0, l.ruler.y0, lr.x1, l.ruler.y1);
+    let scenes = Rect::new(lr.x0, band.y0, lr.x1 - ADD_W, lr.y1);
     let blink = (tr.playhead.0 / (PPQ / 2)) % 2 == 0;
     p.rect(band, c.bg_surface);
-    p.hline(band.x0, band.x1, band.y1 - 1.0, c.border_default);
-    p.text(band.x0 + 8.0, band.y0 + 9.0, "clip launcher", &TextStyle::mono(10.0, c.text_secondary), Align::Left);
-    p.clip(band, |p| {
+    p.clip(band.intersect(scenes), |p| {
         for (id, h) in &l.scene_heads {
             let name = doc.scenes.iter().find(|s| s.id == *id).map_or("", |s| s.name.as_str());
             let clips: Vec<(TrackId, ClipId)> =
                 doc.slots.iter().filter(|((s, _), _)| s == id).map(|((_, t), c)| (*t, *c)).collect();
             let on = !clips.is_empty() && clips.iter().all(|(t, c)| session.plays(Col::Track(*t), Some(*id), *c));
-            p.rrect(*h, 3.0, if on { c.bg_control } else { c.bg_fill });
-            let tri = Rect::new(h.x0 + 6.0, h.center().y - 4.5, h.x0 + 15.0, h.center().y + 4.5);
+            let tri = Rect::from_center_size((h.x0 + 11.0, h.center().y), (9.0, 9.0));
             icons::draw(p, Icon::Play, tri, if on { c.accent_primary } else { c.text_secondary });
-            p.text_fit(h.x0 + 20.0, h.center().y, name, &TextStyle::mono(11.0, c.text_strong), h.width() - 24.0);
-        }
-        if let Some(a) = l.add_scene {
-            p.rrect(a, 3.0, c.bg_surface.alpha(0.7));
-            p.rrect_stroke(a.inset(-0.5), 3.0, 1.0, c.border_subtle);
-            icons::draw(
-                p,
-                Icon::Plus,
-                Rect::new(a.center().x - 5.0, a.center().y - 5.0, a.center().x + 5.0, a.center().y + 5.0),
-                c.text_secondary,
-            );
-        }
-        if let Some(q) = l.launch_q {
-            // how long launches wait; click for the next setting
-            p.rrect(q, 3.0, c.bg_control);
-            p.rrect_stroke(q.inset(-0.5), 3.0, 1.0, c.border_default);
-            let cy = q.center().y;
-            p.text(q.x0 + 6.0, cy, "launch", &TextStyle::mono(10.0, c.text_secondary), Align::Left);
-            let label = doc.launch_quant.label();
-            p.text(q.x1 - 16.0, cy, label, &TextStyle::mono(10.5, c.text_strong), Align::Right);
-            icons::draw(p, Icon::ChevronDown, Rect::new(q.x1 - 13.0, cy - 4.0, q.x1 - 5.0, cy + 4.0), c.text_secondary);
-        }
-        if let Some(s) = l.stop_all {
-            let any = !session.playing.is_empty();
-            let sq = Rect::new(s.center().x - 4.0, s.center().y - 4.0, s.center().x + 4.0, s.center().y + 4.0);
-            p.rect(sq, if any { c.text_max } else { c.text_secondary.alpha(0.6) });
+            p.text_fit(h.x0 + 22.0, h.center().y, name, &TextStyle::mono(11.0, c.text_strong), h.width() - 26.0);
+            p.vline(h.x1, h.y0, h.y1, c.border_subtle);
         }
     });
+    p.hline(band.x0, band.x1, band.y1 - 1.0, c.border_default);
+    if let Some(a) = l.add_scene {
+        icons::draw(p, Icon::Plus, Rect::from_center_size(a.center(), (11.0, 11.0)), c.text_secondary);
+    }
+    if let Some(s) = l.stop_all {
+        let any = !session.playing.is_empty() || !session.lanes.is_empty();
+        let sq = Rect::from_center_size(s.center(), (7.0, 7.0));
+        p.rect(sq, if any { c.text_max } else { c.text_disabled });
+    }
     let body = Rect::new(lr.x0, lr.y0, lr.x1, lr.y1);
-    p.clip(body, |p| {
-        p.rect(body, c.bg_base);
+    p.rect(body, c.bg_base);
+    p.clip(body.intersect(scenes), |p| {
         for row in &l.rows {
             if row.y + row.h < lr.y0 || row.y > lr.y1 {
                 continue;
@@ -1551,7 +1760,6 @@ fn draw_launcher(
                 }
                 RowKind::Lane(id) if doc.tracks.get(&row.track).is_some_and(|t| t.kind.has_clips()) => {
                     let Some(lane) = doc.lanes.get(&id) else { continue };
-                    p.rect(strip, th.shade(24));
                     for (i, (scene, _)) in l.scene_heads.iter().enumerate() {
                         let Some(cell) = l.slot_rect(row, i) else { continue };
                         let clip = doc.auto_slots.get(&(*scene, lane.target.clone())).and_then(|id| doc.clips.get(id));
@@ -1591,8 +1799,6 @@ fn draw_launcher(
                     let kids = crate::session::tracks_of(doc, row.track);
                     for (i, (scene, _)) in l.scene_heads.iter().enumerate() {
                         let Some(cell) = l.slot_rect(row, i) else { continue };
-                        let cell = Rect::new(cell.x0, cell.y0, cell.x1, cell.y0 + (row.clip_h - 6.0).min(26.0));
-                        p.rrect(cell, 1.0, c.bg_surface.alpha(0.6));
                         let n = kids.len().max(1) as f64;
                         let w = (cell.width() - 26.0) / n;
                         for (k, t) in kids.iter().enumerate() {
@@ -1603,54 +1809,21 @@ fn draw_launcher(
                                 p.rect(Rect::new(x, cell.center().y - 2.5, x + w - 2.0, cell.center().y + 2.5), col);
                             }
                         }
-                        let tri =
-                            Rect::new(cell.x0 + 6.0, cell.center().y - 4.5, cell.x0 + 15.0, cell.center().y + 4.5);
+                        let tri = Rect::from_center_size((cell.x0 + 11.0, cell.center().y), (9.0, 9.0));
                         icons::draw(p, Icon::Play, tri, c.text_secondary);
                     }
                 }
-                _ => p.rect(strip, th.shade(40)),
+                _ => {}
             }
             p.hline(strip.x0, strip.x1, strip.y1 - 1.0, c.border_subtle);
         }
     });
-    p.vline(lr.x1, l.ruler.y0, lr.y1, c.border_default);
-}
-
-/// The two halves of a track's source switch: "clip" and "auto", lit
-/// (accent) while that part comes from the launcher, dim while it plays
-/// the arrangement.
-fn draw_source_switch(p: &mut Painter<'_>, th: &Theme, hc: &HeaderControls, session: &SessionView, t: TrackId) {
-    let c = &th.c;
-    let (Some(a), Some(b)) = (hc.clips_src, hc.auto_src) else { return };
-    // one pill holding both halves; a half lit in the accent plays from the launcher
-    let pill = a.union(b);
-    p.rrect(pill, 4.0, c.bg_control);
-    p.rrect_stroke(pill.inset(-0.5), 4.0, 1.0, c.border_default);
-    for (r, icon, on) in
-        [(a, Icon::Clip, session.following.contains(&t)), (b, Icon::Envelope, session.auto.contains(&t))]
-    {
-        if on {
-            p.rrect(r, 4.0, c.accent_primary.alpha(0.2));
-            p.rrect_stroke(r.inset(-0.5), 4.0, 1.0, c.accent_primary.alpha(0.8));
+    // scene columns, down through every row
+    p.clip(body.intersect(scenes), |p| {
+        for (_, h) in &l.scene_heads {
+            p.vline(h.x1, body.y0, body.y1, c.border_subtle);
         }
-        icons::draw(p, icon, r.inset(-4.0), if on { c.accent_primary } else { c.text_secondary });
-    }
-}
-
-/// The automation button: lit while the track's lanes show.
-fn draw_auto_button(
-    p: &mut Painter<'_>,
-    th: &Theme,
-    doc: &Document,
-    st: &ArrangeState,
-    hc: &HeaderControls,
-    t: &Track,
-) {
-    let Some(r) = hc.auto else { return };
-    let has = crate::automation::has_lanes(doc, t.id);
-    let on = has && !st.hidden_lanes.contains(&t.id);
-    small_button(p, th, r, "", on.then_some(th.c.accent_primary));
-    icons::draw(p, Icon::Pulse, r.inset(-5.0), if on { th.c.accent_primary } else { th.c.text_primary });
+    });
 }
 
 /// Draws a lane: its curve between breakpoints and, outside them, the
@@ -1720,7 +1893,7 @@ fn draw_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState,
     let col = if frozen { col.mix(Rgba::hex(0xa9c7d8), 0.45) } else { col };
     let r = cb.rect;
     let header_h = 17.0;
-    p.rrect(r, 4.0, col.mix(th.c.bg_surface, 0.16));
+    p.rect(r, col.mix(th.c.bg_surface, 0.2));
     p.clip(r, |p| {
         p.rect(Rect::new(r.x0, r.y0, r.x1, r.y0 + header_h), col);
         p.text_fit(
@@ -1741,8 +1914,9 @@ fn draw_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState,
         // a tall clip says how long it is and how it loops
         let tall = r.height() >= TALL_CLIP_H;
         if tall && r.width() > 140.0 {
-            let bars = clip.length.0 as f64 / (PPQ * 4) as f64;
-            let len = if clip.length.0 % (PPQ * 4) == 0 { format!("{bars:.0} bar") } else { format!("{bars:.2} bar") };
+            let bar = crate::song::bar_at(doc, pl.start).1.0;
+            let bars = clip.length.0 as f64 / bar as f64;
+            let len = if clip.length.0 % bar == 0 { format!("{bars:.0} bar") } else { format!("{bars:.2} bar") };
             let info = if clip.looped { format!("{len} · loop") } else { len };
             let ink = th.on_color.alpha(0.7);
             p.text(r.x1 - 6.0, r.y0 + header_h / 2.0, &info, &TextStyle::mono(10.0, ink), Align::Right);
@@ -1815,7 +1989,6 @@ fn draw_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState,
             );
         }
     });
-    p.rrect_stroke(r.inset(-0.5), 4.0, 1.0, col.alpha(0.7));
     draw_selection(p, th, st, cb);
 }
 
@@ -1827,8 +2000,7 @@ fn draw_auto_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeS
     let Some(pl) = doc.placements.get(&cb.placement) else { return };
     let col = th.track(clip.color.0);
     let r = cb.rect;
-    p.rrect(r, 3.0, c.bg_base);
-    p.rrect(r, 3.0, col.alpha(0.30));
+    p.rect(r, col.mix(c.bg_base, 0.3));
     p.clip(r, |p| {
         let len = clip.length.0.max(1);
         let mut k = (pl.offset.0 / len + 1) * len;
@@ -1854,7 +2026,6 @@ fn draw_auto_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeS
         let name = st.typing(Rename::Clip(clip.id)).unwrap_or_else(|| clip.name.clone());
         p.text_fit(r.x0 + 5.0, r.y0 + 8.0, &name, &TextStyle::mono(10.0, c.text_strong), r.width() - 10.0);
     });
-    p.rrect_stroke(r.inset(-0.5), 3.0, 1.0, col.alpha(0.9));
     draw_selection(p, th, st, cb);
 }
 
@@ -1916,11 +2087,10 @@ fn draw_sections(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeSt
         let Some(sc) = doc.sections.iter().find(|s| s.id == *id) else { continue };
         let col = th.track(sc.color.0);
         let selected = st.selected_section == Some(*id);
-        let r = Rect::new(r.x0 + 1.0, r.y0, r.x1 - 1.0, r.y1);
-        p.rrect(r, 3.0, col.mix(th.c.bg_surface, if selected { 0.15 } else { 0.55 }));
-        p.rect(Rect::new(r.x0, r.y0, r.x0 + 2.0, r.y1), col);
+        let r = Rect::new(r.x0, r.y0, r.x1 - 1.0, r.y1);
+        p.rect(r, col.mix(th.c.bg_surface, if selected { 0.85 } else { 0.55 }));
         if selected {
-            p.rrect_stroke(r.inset(-0.5), 3.0, 1.0, c.text_max);
+            p.rrect_stroke(r.inset(-0.5), 0.0, 1.0, c.text_max);
         }
         let name = st.typing(Rename::Section(*id)).unwrap_or_else(|| sc.name.clone());
         let style = TextStyle::mono(10.5, if selected { c.text_max } else { c.text_strong });
@@ -1962,7 +2132,7 @@ fn draw_selection(p: &mut Painter<'_>, th: &Theme, st: &ArrangeState, cb: &ClipB
         draw_edge_handle(p, th, r, right);
     }
     if st.selection.contains(&cb.placement) {
-        p.rrect_stroke(r.inset(1.0), 4.0, 2.0, c.accent_primary);
+        p.rrect_stroke(r.inset(-1.0), 0.0, 2.0, c.accent_primary);
         if r.width() > 24.0 {
             let cy = r.center().y + 4.0;
             for x in [r.x0 + 3.0, r.x1 - 5.0] {
@@ -1970,9 +2140,8 @@ fn draw_selection(p: &mut Painter<'_>, th: &Theme, st: &ArrangeState, cb: &ClipB
             }
         }
     } else if st.selected_clip == Some(cb.clip) {
-        let w = if st.selection.is_empty() { 2.0 } else { 1.0 };
         let a = if st.selection.is_empty() { 1.0 } else { 0.45 };
-        p.rrect_stroke(r.inset(1.0), 4.0, w, c.accent_primary.alpha(a));
+        p.rrect_stroke(r.inset(-0.5), 0.0, 1.0, c.accent_primary.alpha(a));
     }
 }
 
@@ -2014,7 +2183,7 @@ fn draw_take_names(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &Arrange
     let c = &th.c;
     for (i, take) in a.takes.iter().enumerate().take(lanes) {
         let y = row.y + row.clip_h + i as f64 * TAKE_H;
-        let lane = Rect::new(hr.x0 + 14.0, y, hr.x1 - 12.0, y + TAKE_H - 1.0);
+        let lane = Rect::new(hr.x0 + 26.0, y, hr.x1 - METER_W - 5.0, y + TAKE_H - 1.0);
         let used = a.comp.iter().any(|s| s.take as usize == i);
         if used {
             p.rect(lane, th.track(doc.tracks[&row.track].color.0).alpha(0.16));
@@ -2087,10 +2256,13 @@ fn draw_audio_clip(
     let r = cb.rect;
     let origin = (pl.start.0 - pl.offset.0) as f64;
     let gain = 10f32.powf(a.gain_db / 20.0);
-    p.rrect(r, 3.0, col.mix(th.c.bg_surface, 0.38));
+    // as a notes clip: its name on its colour, the waveform under it
+    let header_h = 17.0f64.min(r.height());
+    p.rect(r, col.mix(th.c.bg_surface, 0.2));
+    p.rect(Rect::new(r.x0, r.y0, r.x1, r.y0 + header_h), col);
     p.clip(r, |p| {
         // the comp's waveform, take by take
-        let (cy, half) = (r.center().y + 2.0, (r.height() - 8.0) / 2.0);
+        let (cy, half) = ((r.y0 + header_h + r.y1) / 2.0, (r.height() - header_h - 4.0).max(2.0) / 2.0);
         for (x, ct0, ct1) in columns(l, pl, r, 1.0) {
             let Some(take) = a.take_at(Ticks(ct0.floor() as i64)).and_then(|i| a.takes.get(i as usize)) else {
                 continue;
@@ -2102,6 +2274,7 @@ fn draw_audio_clip(
         }
         // comp boundaries: a crossfade, and the take that starts there
         let xf = a.xfade_ms as f64 / 1000.0 / 2.0;
+        let st = TextStyle::sans(11.5, th.on_color).medium();
         for (k, seg) in a.comp.iter().enumerate() {
             let b = seg.start.0 as f64;
             let x = l.x_of_f(origin + b);
@@ -2119,7 +2292,7 @@ fn draw_audio_clip(
                 let next = a.comp.get(k + 1).map_or(clip.length.0 as f64, |n| n.start.0 as f64);
                 let w = l.x_of_f(origin + next) - x - 14.0;
                 if w > 14.0 {
-                    p.text_fit(x.max(r.x0) + 6.0, r.y0 + 9.0, &t.name, &TextStyle::sans(10.5, c.text_max), w);
+                    p.text_fit(x.max(r.x0) + 6.0, r.y0 + header_h / 2.0, &t.name, &st, w);
                 }
             }
         }
@@ -2141,7 +2314,6 @@ fn draw_audio_clip(
             }
         }
     });
-    p.rrect_stroke(r.inset(-0.5), 3.0, 1.0, col.alpha(0.7));
     draw_selection(p, th, st, cb);
 }
 

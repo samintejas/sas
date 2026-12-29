@@ -264,11 +264,15 @@ impl SessionView {
         self.next.remove(k);
     }
 
-    /// Forgets what a track plays and waits for: it is back with the
+    /// Forgets what a column plays and waits for: it is back with the
     /// arrangement.
-    pub fn forget(&mut self, t: TrackId) {
-        self.queued.remove(&t);
-        self.stop(&ColKey::Track(t));
+    pub fn forget(&mut self, k: &ColKey) {
+        self.unqueue(k);
+        self.stop(k);
+        if let ColKey::Track(t) = k {
+            self.following.remove(t);
+            self.auto.remove(t);
+        }
     }
 
     /// Puts a launch in the queue, in place of what waited there. The
@@ -461,6 +465,15 @@ impl SessionView {
             || !self.lane_queued.is_empty()
     }
 
+    /// Whether anything on `t` (its clips, its automation or one of its
+    /// lanes) has left the arrangement for the launcher; for a group, on
+    /// any track in it.
+    pub fn away(&self, doc: &Document, t: TrackId) -> bool {
+        let on = |x: TrackId| x == t || doc.is_within(x, t);
+        self.following.iter().chain(&self.auto).chain(self.queued.keys()).any(|x| on(*x))
+            || self.lanes.keys().chain(self.lane_queued.keys()).any(|x| doc.target_track(x).is_some_and(on))
+    }
+
     /// The clip playing in a column.
     pub fn playing_in(&self, col: Col<'_>) -> Option<ClipId> {
         match col {
@@ -553,33 +566,6 @@ pub fn launch_line(doc: &Document, quant: LaunchQuant, playhead: Ticks, playing:
     if l.enabled && l.end > l.start && playhead < l.end { next.min(l.end) } else { next }
 }
 
-/// Where "back to arrangement" sits in the arrange toolbar of the main
-/// area `r`, left of the snap control (shown while any track takes its
-/// clips or automation from the launcher): the global switch back.
-pub fn back_button(r: Rect) -> Rect {
-    let s = crate::arrange::snap_button(r);
-    Rect::new(s.x0 - 52.0 - s.height() * 1.4, s.y0, s.x0 - 52.0, s.y1)
-}
-
-/// Draws "back to arrangement" in the main area `r`.
-pub fn draw_back(p: &mut Painter<'_>, th: &Theme, r: Rect) {
-    let c = &th.c;
-    let b = back_button(r);
-    p.rrect(b, 4.0, c.bg_base);
-    p.rrect(b, 4.0, c.accent_primary.alpha(0.18));
-    p.rrect_stroke(b.inset(-0.5), 4.0, 1.0, c.accent_primary);
-    crate::icons::draw(p, crate::icons::Icon::BackToArrangement, b.inset(-4.0), c.accent_primary);
-}
-
-/// What a track takes from the launcher or the arrangement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Part {
-    /// Its notes and audio.
-    Clips,
-    /// Its automation.
-    Automation,
-}
-
 /// What is under a point in the clip launcher.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SessionHit {
@@ -602,12 +588,8 @@ pub enum SessionHit {
     LaneStop(LaneId, SceneId),
     /// Stop every clip.
     StopAll,
-    /// Every track plays the arrangement again.
-    BackToArrangement,
     /// Add a scene.
     AddScene,
-    /// The launch quantization button: the next setting (shift: the one before).
-    Quant,
     /// Nothing.
     Nothing,
 }
@@ -680,10 +662,9 @@ pub fn draw_slot(
             let next = view.next.get(&col.key()).filter(soon).map(|n| n.due);
             let queued = view.queued_in(col).or(next).is_some_and(|d| here(&d));
             let sel = selected_clip == Some(clip.id);
-            p.rrect(cell, 1.0, if playing { ccol.alpha(0.85) } else { ccol.alpha(0.28) });
+            p.rect(cell, if playing { ccol.mix(c.bg_base, 0.88) } else { ccol.mix(c.bg_base, 0.3) });
             let play_w = PLAY_W.min(cell.height().max(16.0));
             let play_r = Rect::new(cell.x0, cell.y0, cell.x0 + play_w, cell.y1);
-            p.rrect(play_r, 1.0, th.shade(if playing { 60 } else { 40 }));
             let tri = Rect::new(
                 play_r.center().x - 5.0,
                 cell.center().y - 5.0,
@@ -691,7 +672,7 @@ pub fn draw_slot(
                 cell.center().y + 5.0,
             );
             let tcol = if playing {
-                c.text_max
+                th.on_color
             } else if queued && blink {
                 c.accent_primary
             } else {
@@ -701,7 +682,7 @@ pub fn draw_slot(
             let ink = if playing { th.on_color } else { c.text_strong };
             if playing && matches!(col, Col::Track(t) if view.overdub.contains(&t)) {
                 // overdubbing: the launch area turns red
-                p.rrect(play_r, 1.0, c.accent_danger.alpha(0.85));
+                p.rect(play_r, c.accent_danger);
                 icons::draw(p, Icon::Play, tri, c.text_max);
             }
             // a clip carrying automation shows a small envelope at its right
@@ -722,11 +703,11 @@ pub fn draw_slot(
             }
             let tag_w = if tall { env_w + live_w } else { cell.x1 - 4.0 - mark_x };
             p.text_fit(
-                cell.x0 + play_w + 6.0,
+                cell.x0 + play_w + 1.0,
                 cell.center().y,
                 slot.typing.unwrap_or(&clip.name),
-                &TextStyle::mono(11.0, ink),
-                cell.width() - play_w - 10.0 - tag_w,
+                &TextStyle::sans(11.5, ink),
+                cell.width() - play_w - 4.0 - tag_w,
             );
             if env_w > 0.0 {
                 let r = Rect::new(cell.x1 - 17.0, cell.center().y - 6.0, cell.x1 - 5.0, cell.center().y + 6.0);
@@ -736,26 +717,21 @@ pub fn draw_slot(
                 // how far through its loop the clip is
                 let len = clip.length.0.max(1) as f64;
                 let f = ((transport.playhead.0 - start.0) as f64).rem_euclid(len) / len;
-                let bar = Rect::new(
-                    cell.x0 + play_w,
-                    cell.y1 - 3.0,
-                    cell.x0 + play_w + (cell.width() - play_w) * f,
-                    cell.y1 - 1.0,
-                );
+                let bar = Rect::new(cell.x0, cell.y1 - 2.0, cell.x0 + cell.width() * f, cell.y1);
                 p.rect(bar, th.on_color.alpha(0.6));
             }
             if queued {
-                p.rrect_stroke(cell.inset(-0.5), 3.0, 1.0, if blink { c.accent_primary } else { c.border_default });
+                p.rrect_stroke(cell.inset(-0.5), 0.0, 1.0, if blink { c.accent_primary } else { c.border_default });
             }
             if sel {
-                p.rrect_stroke(cell.inset(-0.5), 1.0, 1.5, c.text_max);
+                p.rrect_stroke(cell.inset(-0.5), 0.0, 1.0, c.text_max);
             }
         }
         None if slot.recording => {
             // recording: red, the dot blinking until recording starts
             let start = view.recording.map_or(Ticks::ZERO, |(_, _, s)| s);
             let waiting = transport.playhead < start || transport.count_in.is_some();
-            p.rrect(cell, 1.0, c.accent_danger.alpha(0.55));
+            p.rect(cell, c.accent_danger.alpha(0.55));
             let dot = Rect::new(cell.x0 + 6.0, cell.center().y - 5.0, cell.x0 + 16.0, cell.center().y + 5.0);
             let lit = !waiting || blink;
             icons::draw(p, Icon::Record, dot, if lit { c.text_max } else { c.accent_danger });
@@ -769,19 +745,17 @@ pub fn draw_slot(
         }
         None if slot.armed => {
             // an armed track's empty slot records
-            p.rrect(cell, 1.0, c.bg_surface.alpha(0.45));
             let r =
                 Rect::new(cell.center().x - 5.0, cell.center().y - 5.0, cell.center().x + 5.0, cell.center().y + 5.0);
             icons::draw(p, Icon::Record, r, c.accent_danger.alpha(0.75));
         }
         None => {
-            p.rrect(cell, 1.0, c.bg_surface.alpha(0.45));
             // empty slots stop the track: bright while it plays something
             // to stop, blinking once a stop is queued (until it lands)
             let stopping = view.queued_in(col).filter(|d| d.clip.is_none());
             let live = view.playing_in(col).is_some() || view.queued_in(col).is_some_and(|d| d.clip.is_some());
             let sq =
-                Rect::new(cell.center().x - 4.0, cell.center().y - 4.0, cell.center().x + 4.0, cell.center().y + 4.0);
+                Rect::new(cell.center().x - 3.0, cell.center().y - 3.0, cell.center().x + 3.0, cell.center().y + 3.0);
             let col = match stopping {
                 Some(_) if blink => c.accent_primary,
                 Some(_) => c.text_max,
@@ -790,7 +764,7 @@ pub fn draw_slot(
                 None => c.border_default,
             };
             if stopping.is_some() {
-                p.rrect_stroke(cell.inset(-0.5), 1.0, 1.0, if blink { c.accent_primary } else { c.border_default });
+                p.rrect_stroke(cell.inset(-0.5), 0.0, 1.0, if blink { c.accent_primary } else { c.border_default });
             }
             p.rect(sq, col);
         }

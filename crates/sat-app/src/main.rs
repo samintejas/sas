@@ -69,7 +69,9 @@ use sat_doc::{
 use sat_engine::{Command, EngineHandle};
 use sat_modules::{Editor, PortKind};
 use sat_ui::area::{EditorType, Slot};
-use sat_ui::arrange::{ArrangeLayout, ArrangeState, Hit, LoopPart, Rename, RowKind, RowSize, TimeSel, TransportView};
+use sat_ui::arrange::{
+    ArrangeLayout, ArrangeState, Hit, LoopPart, Rename, RowKind, RowSize, TimeSel, Tool as SongTool, TransportView,
+};
 use sat_ui::arrange_edit::{self, Span};
 use sat_ui::automation;
 use sat_ui::bank::{BankHit, BankLayout, BankView};
@@ -693,6 +695,14 @@ enum AutoDrag {
 /// What a right-click menu was opened on.
 #[derive(Debug, Clone)]
 enum Target {
+    /// The toolbar's snap.
+    Snap,
+    /// The toolbar's launch quantization.
+    LaunchQuant,
+    /// The metre in force at a tick.
+    Metre(Ticks),
+    /// The button that adds a track.
+    NewTrack,
     /// The selected clips.
     Clips,
     /// A module's dropdown: its choices.
@@ -3023,6 +3033,9 @@ impl App {
                 }
                 return;
             }
+            if bar.metre.contains(pt) {
+                return self.open_metre_menu(bar.metre);
+            }
             match shell::top_buttons(sl.topbar).into_iter().find(|(_, r)| r.contains(pt)) {
                 Some((TopButton::Side, _)) => self.dock.toggle_side(Side::Left),
                 Some((TopButton::File, r)) => self.open_file_menu(r),
@@ -3034,12 +3047,6 @@ impl App {
         }
         if matches!(self.view, MainView::Grid(_)) {
             return self.press_grid(pt, double);
-        }
-        if let Some(sl) = self.shell
-            && self.session.any_launcher()
-            && sat_ui::session::back_button(sl.arrange).contains(pt)
-        {
-            return self.back_to_arrangement();
         }
         let Some(layout) = self.layout.clone() else { return };
         let hit = layout.hit_with(Some(self.history.doc()), pt);
@@ -3092,8 +3099,7 @@ impl App {
                 self.commit_rename();
                 self.arrange.selected_section = None;
                 if double {
-                    let bar = Ticks::quarters(4);
-                    let at = Ticks(at.0 - at.0.rem_euclid(bar.0)).max(Ticks::ZERO);
+                    let (at, bar) = sat_ui::song::bar_at(self.history.doc(), at.max(Ticks::ZERO));
                     if let Some((id, ops)) = sat_ui::song::add_section(self.history.doc(), at, Ticks(bar.0 * 8)) {
                         self.edit("add section", ops);
                         self.arrange.selected_section = Some(id);
@@ -3109,7 +3115,37 @@ impl App {
             Hit::LaneAdd(t) => self.open_lane_picker(t, None),
             Hit::LaneRemove(id) => self.remove_lane(id),
             hit @ (Hit::AutoPoint { .. } | Hit::AutoLane { .. }) => self.press_lane(hit, double),
-            Hit::Snap => self.arrange.snap = sat_ui::arrange::next_snap(self.arrange.snap),
+            Hit::Tool(t) => self.press_tool(t, &layout),
+            Hit::AddTrack => {
+                let rows = vec![
+                    ctx::item("track", "ctrl t", Act::AddTrack),
+                    ctx::item("group", "", Act::AddGroup),
+                    ctx::item("return", "", Act::AddReturn),
+                    ctx::item("vca", "", Act::AddVca),
+                ];
+                self.menu_under(rows, Target::NewTrack, layout.add_track);
+            }
+            Hit::Back(None) => {
+                if self.session.any_launcher() {
+                    self.back_to_arrangement();
+                }
+            }
+            Hit::Back(Some(t)) => self.track_back(t),
+            Hit::BackLane(id) => {
+                if let Some(x) = self.history.doc().lanes.get(&id).map(|l| l.target.clone()) {
+                    self.lane_back(x);
+                }
+            }
+            Hit::Fold(t) => {
+                if !self.arrange.collapsed.remove(&t) {
+                    self.arrange.collapsed.insert(t);
+                }
+            }
+            Hit::Mute(t) => self.toggle_flag(t, TrackFlag::Mute),
+            Hit::Solo(t) => self.toggle_flag(t, TrackFlag::Solo),
+            Hit::Arm(t) => self.toggle_flag(t, TrackFlag::Arm),
+            Hit::Volume(t) => self.begin_drag(ParamTarget::Gain(t), Axis::Vertical { travel: KNOB_TRAVEL }, double),
+            Hit::Pan(t) => self.begin_drag(ParamTarget::Pan(t), Axis::Vertical { travel: KNOB_TRAVEL }, double),
             Hit::Lane(t, at) if double && layout.row_at(pt.y).is_some_and(|r| r.kind == RowKind::Track) => {
                 self.draw_clip(t, at)
             }
@@ -3133,8 +3169,7 @@ impl App {
                 self.history.begin_gesture("fade");
                 self.audio_drag = Some(AudioDrag::Fade { clip, origin, out });
             }
-            Hit::Source(t, part) => self.toggle_source(t, part),
-            Hit::Header(t) if double && !self.on_group_chevron(t, pt) => self.open_track(t),
+            Hit::Header(t) if double => self.open_track(t),
             Hit::Header(t) => {
                 // a track header selects the track, not its clips (as in Live)
                 self.arrange.selection.clear();
@@ -3142,15 +3177,6 @@ impl App {
                 self.arrange.selected_section = None;
                 self.focus_track(t);
                 self.track_focus = true;
-                let row = layout.rows.iter().find(|r| r.track == t);
-                let is_group = self.history.doc().tracks[&t].kind == TrackKind::Group;
-                // clicking a group's chevron area folds it
-                if is_group
-                    && row.is_some_and(|r| pt.x < layout.headers.x0 + 40.0 && pt.y < r.y + 28.0)
-                    && !self.arrange.collapsed.remove(&t)
-                {
-                    self.arrange.collapsed.insert(t);
-                }
             }
             Hit::Ruler(t) => {
                 // a click locates (on release); a drag zooms and scrolls
@@ -3381,7 +3407,14 @@ impl App {
                 }
                 (rows, Target::Lane(is_track.then_some(t), at))
             }
-            Hit::Header(t) | Hit::AutoToggle(t) | Hit::Source(t, _) => {
+            Hit::Header(t)
+            | Hit::AutoToggle(t)
+            | Hit::Fold(t)
+            | Hit::Mute(t)
+            | Hit::Solo(t)
+            | Hit::Arm(t)
+            | Hit::Volume(t)
+            | Hit::Pan(t) => {
                 self.arrange.selection.clear();
                 self.arrange.time_sel = None;
                 self.focus_track(t);
@@ -3530,6 +3563,61 @@ impl App {
         self.edit("remove lane", ops);
     }
 
+    /// A menu that drops down from the button at `r`.
+    fn menu_under(&mut self, rows: Vec<ctx::Row>, target: Target, r: Rect) {
+        self.open_menu(rows, target, Point::new(r.x0, r.y1 + 2.0));
+    }
+
+    /// Presses a button of the song view's toolbar.
+    fn press_tool(&mut self, t: SongTool, l: &ArrangeLayout) {
+        let Some(r) = l.tools.iter().find(|(x, _)| *x == t).map(|(_, r)| *r) else { return };
+        let pick = |on: bool, label: &str, n: usize| ctx::item(label, if on { "now" } else { "" }, Act::Pick(n as u16));
+        let st = &mut self.arrange;
+        let mid = (l.timeline.x0 + l.timeline.x1) / 2.0;
+        match t {
+            // one of the two always shows: hiding the last brings the other back
+            SongTool::Launcher => {
+                st.launcher = !st.launcher;
+                st.timeline |= !st.launcher;
+            }
+            SongTool::Timeline => {
+                st.timeline = !st.timeline;
+                st.launcher |= !st.timeline;
+            }
+            SongTool::ZoomIn => st.zoom_at(1.5, mid, l.timeline.x0),
+            SongTool::ZoomOut => st.zoom_at(1.0 / 1.5, mid, l.timeline.x0),
+            SongTool::Fit => {
+                st.reset_heights();
+                let (start, end) = sat_ui::arrange::song_span(self.history.doc());
+                st.zoom_to(start, end, l.timeline.width());
+            }
+            SongTool::Snap => {
+                let now = st.snap;
+                let rows = sat_ui::arrange::SNAPS.iter().enumerate();
+                let rows = rows.map(|(i, s)| pick(*s == now, sat_ui::arrange::snap_label(*s), i)).collect();
+                self.menu_under(rows, Target::Snap, r);
+            }
+            SongTool::Launch => {
+                let now = self.history.doc().launch_quant;
+                let rows = sat_doc::LaunchQuant::ALL.iter().enumerate();
+                let rows = rows.map(|(i, q)| pick(*q == now, q.label(), i)).collect();
+                self.menu_under(rows, Target::LaunchQuant, r);
+            }
+        }
+    }
+
+    /// The metres, under the top bar's metre: the one picked goes in where
+    /// the playhead is, from the last change on.
+    fn open_metre_menu(&mut self, r: Rect) {
+        let at = self.playback.playhead();
+        let now = self.history.doc().meter_map().unwrap_or_default().sig_at(at);
+        let rows = sat_ui::song::METRES.iter().enumerate().map(|(i, (n, d))| {
+            let hint = if (now.num, now.den) == (*n, *d) { "now" } else { "" };
+            ctx::item(format!("{n}/{d}"), hint, Act::Pick(i as u16))
+        });
+        self.menu_under(rows.collect(), Target::Metre(at), r);
+    }
+
     fn open_menu(&mut self, rows: Vec<ctx::Row>, target: Target, pt: Point) {
         let window = self.shell.map_or(Rect::ZERO, |sl| Rect::new(0.0, 0.0, sl.topbar.x1, sl.status.y1));
         self.context = Some((ContextMenu::new(rows, pt, window), target));
@@ -3557,6 +3645,36 @@ impl App {
         let capture = self.capture_target.take();
         match (act, &target) {
             (act, Target::Slot(k, scene)) => return self.slot_act(act, k.clone(), *scene),
+            (Act::Pick(n), Target::Snap) => {
+                if let Some(s) = sat_ui::arrange::SNAPS.get(n as usize) {
+                    self.arrange.snap = *s;
+                }
+                return;
+            }
+            (Act::Pick(n), Target::LaunchQuant) => {
+                if let Some(quant) = sat_doc::LaunchQuant::ALL.get(n as usize) {
+                    self.edit("launch quantization", vec![Op::SetLaunchQuant { quant: *quant }]);
+                }
+                return;
+            }
+            (Act::Pick(n), Target::Metre(at)) => {
+                if let Some((num, den)) = sat_ui::song::METRES.get(n as usize) {
+                    let sig = sat_doc::sat_time::TimeSig { num: *num, den: *den };
+                    let op = sat_ui::song::set_metre(self.history.doc(), *at, sig);
+                    self.edit("metre", vec![op]);
+                }
+                return;
+            }
+            (act, Target::NewTrack) => {
+                let near = self.arrange.selected_track;
+                return match act {
+                    Act::AddTrack => self.add_track_after(TrackKind::Track, near),
+                    Act::AddGroup => self.add_track_after(TrackKind::Group, near),
+                    Act::AddReturn => self.add_track(TrackKind::Return),
+                    Act::AddVca => self.add_track(TrackKind::Vca),
+                    _ => {}
+                };
+            }
             (Act::Pick(n), Target::ClipLaunch(clip, list)) => return self.pick_launch(*clip, *list, n as usize),
             _ => {}
         }
@@ -3687,8 +3805,7 @@ impl App {
                     Target::Lane(_, at) => at,
                     _ => self.playback.playhead(),
                 };
-                let bar = Ticks::quarters(4);
-                let at = Ticks(at.0 - at.0.rem_euclid(bar.0)).max(Ticks::ZERO);
+                let (at, bar) = sat_ui::song::bar_at(&doc, at.max(Ticks::ZERO));
                 match sat_ui::song::add_section(&doc, at, Ticks(bar.0 * 8)) {
                     Some((id, ops)) => {
                         self.edit("add section", ops);
@@ -3981,7 +4098,7 @@ impl App {
     /// `t` on the arrange snap (a sixteenth when snap is off, none with Alt).
     fn snap_tick(&self, t: Ticks) -> Ticks {
         let snap = if self.mods.alt_key() { None } else { Some(self.arrange.snap.unwrap_or(Ticks::sixteenths(1))) };
-        arrange_edit::snap_round(t, snap).max(Ticks::ZERO)
+        sat_ui::song::snap_round(self.history.doc(), t, snap).max(Ticks::ZERO)
     }
 
     /// Draws the time selection to the pointer, selecting the clips in it.
@@ -4008,9 +4125,9 @@ impl App {
         let doc = self.history.doc();
         let s = doc.sections.iter().find(|s| s.id == d.id)?;
         let t = l.tick_at(self.cursor.x);
-        let bar = Ticks::quarters(4).0;
+        let bar = sat_ui::song::bar_at(doc, t.max(Ticks::ZERO)).1.0;
         let mut options: Vec<Ticks> = doc.sections.iter().flat_map(|x| [x.start, x.end()]).collect();
-        options.push(Ticks((t.0 as f64 / bar as f64).round() as i64 * bar).max(Ticks::ZERO));
+        options.push(sat_ui::song::snap_round(doc, t.max(Ticks::ZERO), Some(sat_ui::song::BAR_SNAP)));
         // boundaries win within half a bar
         let best = options
             .into_iter()
@@ -4288,7 +4405,7 @@ impl App {
         let Some(d) = self.loop_drag else { return };
         let Some(l) = self.layout.as_ref() else { return };
         let t = self.snap_tick(l.tick_at(self.cursor.x));
-        let min = Ticks(self.arrange.snap.unwrap_or(Ticks::sixteenths(1)).0.max(1));
+        let min = sat_ui::song::snap_len(self.history.doc(), t, self.arrange.snap);
         let from = d.from;
         let range = match d.part {
             LoopPart::Start => sat_doc::LoopRange { start: t.min(from.end - min), ..from },
@@ -4604,7 +4721,7 @@ impl App {
                 let delta = l.tick_at(self.cursor.x).0 - l.tick_at(press.x).0;
                 // the grabbed clip snaps; the others keep their distance to it
                 let first = items.iter().map(|(_, s)| s.start.0).min().unwrap_or(0);
-                let shift = (arrange_edit::moved(from, delta, snap).start.0 - from.start.0).max(-first);
+                let shift = (arrange_edit::moved(doc, from, delta, snap).start.0 - from.start.0).max(-first);
                 let ops: Vec<Op> = items
                     .iter()
                     .filter(|(id, s)| doc.placements.get(id).is_some_and(|p| p.start.0 != s.start.0 + shift))
@@ -4618,7 +4735,7 @@ impl App {
             ClipDrag::Trim { placement, from, x, right } => {
                 let Some(clip) = doc.placements.get(&placement).and_then(|p| doc.clips.get(&p.clip)) else { return };
                 let delta = l.tick_at(self.cursor.x).0 - l.tick_at(x).0;
-                let span = arrange_edit::trimmed(from, clip, right, delta, snap);
+                let span = arrange_edit::trimmed(doc, from, clip, right, delta, snap);
                 if doc.placements.get(&placement).is_some_and(|p| Span::of(p) != span) {
                     self.edit("clip", vec![span.op(placement)]);
                 }
@@ -4712,10 +4829,10 @@ impl App {
     /// Double-click on an empty lane: a new looping clip there, a bar (or one
     /// snap step, if longer) long, fed by the track's first source module.
     fn draw_clip(&mut self, track: TrackId, at: Ticks) {
-        let bar = Ticks::quarters(4);
-        let step = self.arrange.snap.unwrap_or(Ticks::sixteenths(1)).0.max(1);
-        let start = Ticks(at.0 - at.0.rem_euclid(step));
-        let length = bar.max(self.arrange.snap.unwrap_or(bar));
+        let doc = self.history.doc();
+        let snap = self.arrange.snap.unwrap_or(Ticks::sixteenths(1));
+        let start = sat_ui::song::snap_floor(doc, at, Some(snap));
+        let length = sat_ui::song::bar_at(doc, start).1;
         let Some((id, mut ops)) = self.new_clip_ops(track, length) else { return };
         let pid = PlacementId::new();
         ops.push(Op::AddPlacement { id: pid, clip: id, start, offset: Ticks::ZERO, length });
@@ -4767,8 +4884,8 @@ impl App {
                 if double {
                     // at the playhead, on the clip's own track
                     let at = self.playback.playhead();
-                    let step = self.arrange.snap.unwrap_or(Ticks::sixteenths(1)).0.max(1);
-                    self.place_clip(c, Ticks(at.0 - at.0.rem_euclid(step)));
+                    let snap = self.arrange.snap.unwrap_or(Ticks::sixteenths(1));
+                    self.place_clip(c, sat_ui::song::snap_floor(self.history.doc(), at, Some(snap)));
                 } else {
                     self.bank_drag = Some((c, pt));
                 }
@@ -4778,7 +4895,8 @@ impl App {
                 self.bank.selected = None;
             }
             BankHit::Add(t) => {
-                if let Some((id, ops)) = self.new_clip_ops(t, Ticks::quarters(4)) {
+                let bar = sat_ui::song::bar_at(self.history.doc(), Ticks::ZERO).1;
+                if let Some((id, ops)) = self.new_clip_ops(t, bar) {
                     self.edit("new clip", ops);
                     self.select_clip(id);
                     self.bank.selected = Some(id);
@@ -4831,7 +4949,8 @@ impl App {
                         return None;
                     }
                     let any = l.row_at(pt.y)?;
-                    let start = arrange_edit::snap_round(l.tick_at(pt.x - 20.0), self.arrange.snap).max(Ticks::ZERO);
+                    let start =
+                        sat_ui::song::snap_round(doc, l.tick_at(pt.x - 20.0), self.arrange.snap).max(Ticks::ZERO);
                     let r = Rect::new(l.x_of(start), any.y + 2.0, l.x_of(start + c.length), any.y + any.h - 3.0);
                     return Some((r, row.is_some(), Drop::Arrange(start)));
                 }
@@ -4849,8 +4968,8 @@ impl App {
                 }
                 let row = l.row_at(pt.y).filter(|r| r.kind == RowKind::Track)?;
                 // the card is held 20 px in from its left edge
-                let start = arrange_edit::snap_round(l.tick_at(pt.x - 20.0), self.arrange.snap).max(Ticks::ZERO);
-                let r = Rect::new(l.x_of(start), row.y + 4.0, l.x_of(start + c.length), row.y + row.h - 4.0);
+                let start = sat_ui::song::snap_round(doc, l.tick_at(pt.x - 20.0), self.arrange.snap).max(Ticks::ZERO);
+                let r = Rect::new(l.x_of(start), row.y, l.x_of(start + c.length), row.y + row.h - 1.0);
                 Some((r, row.track == c.track, Drop::Arrange(start)))
             }
             MainView::Grid(_) => None,
@@ -4939,7 +5058,8 @@ impl App {
             self.arrange.selection.iter().filter_map(|id| doc.placements.get(id)).copied().collect();
         let point = self.arrange.time_sel.clone();
         let range = point.clone().filter(|t| t.is_range());
-        let step = self.arrange.snap.unwrap_or(Ticks::sixteenths(1)).0;
+        let near = sel.iter().map(|p| p.start).min().unwrap_or(self.playback.playhead());
+        let step = sat_ui::song::snap_len(&doc, near, self.arrange.snap).0;
         let ch = |c: &str| matches!(key, Key::Character(k) if ctrl && k.eq_ignore_ascii_case(c));
         if ch("a") {
             self.arrange.selection = doc.placements.keys().copied().collect();
@@ -5183,6 +5303,7 @@ impl App {
                     _ if matches!(self.view_drag, Some(ViewDrag::RowEdge { .. })) => CursorIcon::RowResize,
                     _ if matches!(self.view_drag, Some(ViewDrag::Ruler { moved: true, .. })) => CursorIcon::ZoomIn,
                     Some(Hit::RowEdge(_)) => CursorIcon::RowResize,
+                    Some(Hit::Volume(_) | Hit::Pan(_)) => CursorIcon::NsResize,
                     _ => CursorIcon::Default,
                 }
             }
@@ -5195,18 +5316,6 @@ impl App {
             }
         }
         redraw
-    }
-
-    /// Whether `pt` is on group `t`'s fold chevron in the arrange headers.
-    fn on_group_chevron(&self, t: TrackId, pt: Point) -> bool {
-        let Some(layout) = &self.layout else { return false };
-        let is_group = self.history.doc().tracks.get(&t).is_some_and(|t| t.kind == TrackKind::Group);
-        is_group
-            && layout
-                .rows
-                .iter()
-                .find(|r| r.track == t)
-                .is_some_and(|r| pt.x < layout.headers.x0 + 40.0 && pt.y < r.y + 28.0)
     }
 
     fn press_panel(&mut self, sl: ShellLayout, pt: Point, double: bool) {
@@ -6909,7 +7018,6 @@ impl App {
             section,
             look: self.look,
             ui_scale: self.ui_scale,
-            snap: self.arrange.snap,
             note_len: self.note_len,
             stop_returns: self.stop_returns,
             device: out.map_or(String::new(), |o| o.name.clone()),
@@ -6973,6 +7081,8 @@ impl App {
             look: self.look,
             ui_scale: self.ui_scale,
             snap: self.arrange.snap,
+            launcher: self.arrange.launcher,
+            timeline: self.arrange.timeline,
             note_len: self.note_len,
             stop_returns: self.stop_returns,
             buffer: self.buffer,
@@ -7000,7 +7110,6 @@ impl App {
             SettingsHit::ScaleDown => self.ui_scale = (self.ui_scale - 0.05).max(0.7),
             SettingsHit::ScaleUp => self.ui_scale = (self.ui_scale + 0.05).min(1.4),
             SettingsHit::ResetLayout => self.dock = Dock::default(),
-            SettingsHit::Snap(s) => self.arrange.snap = s,
             SettingsHit::NoteLen(n) => self.note_len = n,
             SettingsHit::StopReturns(b) => self.stop_returns = b,
             SettingsHit::Buffer(b) => {
@@ -7602,6 +7711,14 @@ impl App {
             if let Some(l) = &self.layout {
                 self.arrange.zoom_at(k, self.cursor.x.max(l.timeline.x0), l.timeline.x0);
             }
+        } else if (self.mods.shift_key() || dx.abs() > dy.abs())
+            && let Some(l) = self.layout.as_ref()
+            && let Some(lr) = l.launcher.filter(|r| r.x0 <= self.cursor.x && self.cursor.x < r.x1)
+        {
+            // over the launcher: its scenes
+            let d = if self.mods.shift_key() && dx == 0.0 { dy } else { dx };
+            let all = self.history.doc().scenes.len() as f64 * l.slot_w + sat_ui::arrange::ADD_W;
+            self.arrange.launch_x = (self.arrange.launch_x - d).clamp(0.0, (all - lr.width()).max(0.0));
         } else if self.mods.shift_key() || dx.abs() > dy.abs() {
             let d = if self.mods.shift_key() { dy } else { dx };
             let ticks_per_px = 3840.0 / self.arrange.px_per_bar;
@@ -8012,6 +8129,8 @@ fn main() {
     // the settings kept from the last run
     let prefs = prefs::Prefs::load(prefs::Prefs { snap: arrange.snap, ..prefs::Prefs::defaults() });
     arrange.snap = prefs.snap;
+    arrange.launcher = prefs.launcher;
+    arrange.timeline = prefs.timeline;
     let mut app = App {
         project,
         history: History::new(doc, 500),

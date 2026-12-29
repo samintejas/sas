@@ -13,7 +13,7 @@ use sat_ui::launch_inspector::{self, LaunchHit};
 use sat_ui::links;
 use sat_ui::macros::Fold;
 use sat_ui::panel::PanelView;
-use sat_ui::session::{self, ColKey, Due, Part, Press, SessionHit};
+use sat_ui::session::{self, ColKey, Due, Press, SessionHit};
 use vello::kurbo::{Point, Rect};
 
 use crate::{App, Target};
@@ -160,12 +160,7 @@ impl App {
                 self.bank_drag = Some((c, pt));
                 return;
             }
-            SessionHit::BackToArrangement => return self.back_to_arrangement(),
             SessionHit::AddScene => return self.add_scene(),
-            SessionHit::Quant => {
-                let quant = doc.launch_quant.next(self.mods.shift_key());
-                return self.edit("launch quantization", vec![Op::SetLaunchQuant { quant }]);
-            }
             SessionHit::Nothing => return,
         };
         self.launch(launches, None);
@@ -254,33 +249,51 @@ impl App {
         }
     }
 
-    /// Flips one half of a track's source switch: its clips or its
-    /// automation between the launcher and the arrangement. Clips handed
-    /// to the launcher with nothing launched are silent; back to the
-    /// arrangement, the track plays its arrangement clips again.
-    pub fn toggle_source(&mut self, t: TrackId, part: Part) {
-        let (set, sp) = match part {
-            Part::Clips => (&mut self.session.following, SourcePart::Clips),
-            Part::Automation => (&mut self.session.auto, SourcePart::Automation),
-        };
-        let launcher = !set.contains(&t);
-        if launcher {
-            set.insert(t);
-        } else {
-            set.remove(&t);
+    /// Track `t` (or every track in group `t`) plays the arrangement
+    /// again, at once: what it had launched stops, and its automation and
+    /// automation clips give way to its lanes.
+    pub fn track_back(&mut self, t: TrackId) {
+        self.run_session();
+        let doc = self.history.doc();
+        if !self.session.away(doc, t) {
+            return;
+        }
+        let s = &self.session;
+        let tracks: Vec<TrackId> = session::tracks_of(doc, t);
+        let lanes = s.lanes.keys().chain(s.lane_queued.keys());
+        let lanes: std::collections::BTreeSet<ParamTarget> =
+            lanes.filter(|x| doc.target_track(x).is_some_and(|x| doc.is_within(x, t))).cloned().collect();
+        for x in lanes {
+            self.lane_back(x);
         }
         let at = self.playback.compiled.sample(self.playback.playhead());
-        if part == Part::Clips && !launcher {
-            self.session.forget(t);
+        for t in tracks {
+            let k = ColKey::Track(t);
+            self.cancel_launch(&k);
+            self.session.forget(&k);
+            let c = &self.playback.compiled;
             // the launched clip's envelopes stop with it
-            self.session.auto.remove(&t);
-            if let Some(cmd) = self.playback.compiled.launch_envelopes(t, None, at, false) {
+            let mut cmds: Vec<Command> = c.launch_envelopes(t, None, at, false).into_iter().collect();
+            cmds.extend(c.source(t, SourcePart::Clips, false, at));
+            cmds.extend(c.source(t, SourcePart::Automation, false, at));
+            for cmd in cmds {
                 self.playback.send(cmd);
             }
+            if self.held.as_ref().is_some_and(|h| h.key == k) {
+                self.held = None;
+            }
         }
-        for cmd in self.playback.compiled.source(t, sp, launcher, at) {
-            self.playback.send(cmd);
+    }
+
+    /// The automation lane of `target` follows the arrangement again, at once.
+    pub fn lane_back(&mut self, target: ParamTarget) {
+        let k = ColKey::Lane(target);
+        if self.session.playing_in(k.col()).is_none() && self.session.queued_in(k.col()).is_none() {
+            return;
         }
+        self.cancel_launch(&k);
+        self.send_launch(&k, Due::new(None, self.playback.playhead()));
+        self.session.forget(&k);
     }
 
     /// Every track plays the arrangement again.

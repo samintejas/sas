@@ -87,22 +87,87 @@ fn position_display() {
 }
 
 #[test]
-fn headers_name_the_track_and_switch_its_source() {
+fn headers_mix_the_track_where_it_is() {
     use sat_ui::arrange::header_controls;
-    use sat_ui::session::Part;
     let (d, l) = layout();
     let row = *l.rows.iter().find(|r| r.kind == RowKind::Track).unwrap();
     let hc = header_controls(&row, l.headers);
     let t = row.track;
-    assert_eq!(l.hit(hc.clips_src.unwrap().center()), Hit::Source(t, Part::Clips));
-    assert_eq!(l.hit(hc.auto_src.unwrap().center()), Hit::Source(t, Part::Automation));
-    assert_eq!(l.hit(hc.auto.unwrap().center()), Hit::AutoToggle(t));
+    for (r, hit) in [
+        (hc.mute, Hit::Mute(t)),
+        (hc.solo, Hit::Solo(t)),
+        (hc.arm, Hit::Arm(t)),
+        (hc.auto, Hit::AutoToggle(t)),
+        (hc.volume, Hit::Volume(t)),
+        (hc.pan, Hit::Pan(t)),
+    ] {
+        let r = r.unwrap();
+        assert_eq!(l.hit(r.center()), hit);
+        assert!(r.x1 < hc.meter.unwrap().x0, "clear of the meter at the edge");
+    }
     // the name area is still the header
-    assert_eq!(l.hit(Point::new(l.headers.x0 + 20.0, row.y + 17.0)), Hit::Header(t));
-    // returns and master have no controls: those live in the mixer
+    assert_eq!(l.hit(Point::new(l.headers.x0 + 30.0, row.y + 17.0)), Hit::Header(t));
+    // a group folds at its chevron and mixes as a track does
+    let g = *l.rows.iter().find(|r| r.kind == RowKind::Group).unwrap();
+    let gc = header_controls(&g, l.headers);
+    assert_eq!(l.hit(gc.fold.unwrap().center()), Hit::Fold(g.track));
+    assert_eq!(l.hit(gc.volume.unwrap().center()), Hit::Volume(g.track));
+    assert_eq!(gc.mute.unwrap().x0, hc.mute.unwrap().x0, "icons line up down the list");
+    // the master has a level, and nothing to mute or solo
     let master = *l.rows.last().unwrap();
-    assert_eq!(header_controls(&master, l.headers), Default::default());
+    let mc = header_controls(&master, l.headers);
     assert_eq!(master.track, d.doc.master);
+    assert!(mc.mute.is_none() && mc.solo.is_none() && mc.arm.is_none() && mc.volume.is_some());
+}
+
+#[test]
+fn the_toolbar_shows_the_launcher_the_timeline_or_both() {
+    use sat_ui::arrange::{GUTTER_W, Tool, tools};
+    let d = fixture();
+    let at = Rect::new(0.0, 0.0, 1400.0, 700.0);
+    let l =
+        |launcher, timeline| ArrangeLayout::new(&d.doc, &ArrangeState { launcher, timeline, ..Default::default() }, at);
+    let both = l(true, true);
+    for (t, r) in &both.tools {
+        assert_eq!(both.hit(r.center()), Hit::Tool(*t));
+    }
+    let has = |l: &ArrangeLayout, t| l.tools.iter().any(|(x, _)| *x == t);
+    let song = l(false, true);
+    assert!(song.launcher.is_none() && !has(&song, Tool::Launch) && has(&song, Tool::Snap));
+    assert_eq!(song.timeline.x0, song.headers.x1 + GUTTER_W);
+    let clips = l(true, false);
+    assert!(clips.clips.is_empty() && clips.timeline.width() == 0.0 && !has(&clips, Tool::Snap));
+    assert!(clips.slot_w > both.slot_w, "the scenes take the room");
+    // buttons never overlap, however narrow the view
+    for w in [360.0, 559.0, 560.0, 1400.0] {
+        let t = tools(Rect::new(0.0, 0.0, w, 700.0), true, true);
+        assert!(t.windows(2).all(|p| p[1].1.x1 <= p[0].1.x0) && t.iter().all(|(_, r)| r.x0 >= 0.0), "{w}");
+    }
+}
+
+#[test]
+fn arrows_back_to_the_arrangement_for_the_song_a_group_a_track_and_a_lane() {
+    let (d, l) = layout();
+    assert_eq!(l.hit(l.back_all.center()), Hit::Back(None));
+    assert_eq!(l.hit(l.add_track.center()), Hit::AddTrack);
+    let x = l.gutter.center().x;
+    for row in l.rows.iter().filter(|r| r.y + r.h < l.gutter.y1) {
+        let hit = l.hit(Point::new(x, row.y + row.h / 2.0));
+        match row.kind {
+            RowKind::Track | RowKind::Group => assert_eq!(hit, Hit::Back(Some(row.track))),
+            RowKind::Lane(id) => assert_eq!(hit, Hit::BackLane(id)),
+            _ => assert_eq!(hit, Hit::Nothing),
+        }
+    }
+    // a group is away while any track in it is
+    let mut s = sat_ui::session::SessionView::default();
+    let group = d.doc.root[0];
+    let kid = d.doc.tracks[&group].children[0];
+    assert!(!s.away(&d.doc, group));
+    s.following.insert(kid);
+    assert!(s.away(&d.doc, group) && s.away(&d.doc, kid) && s.any_launcher());
+    s.forget(&sat_ui::session::ColKey::Track(kid));
+    assert!(!s.away(&d.doc, group) && !s.any_launcher());
 }
 
 #[test]
@@ -113,15 +178,16 @@ fn track_height_zoom_scales_rows_and_goes_compact() {
     let row = l.rows.iter().find(|r| r.kind == RowKind::Track).unwrap();
     assert_eq!(row.clip_h, 120.0);
     assert!(!row.compact());
-    let clip = l.clips.iter().find(|c| (c.rect.y0 - row.y - 4.0).abs() < 0.5).unwrap();
+    let clip = l.clips.iter().find(|c| (c.rect.y0 - row.y).abs() < 0.5).unwrap();
     assert!(clip.rect.height() > 100.0, "clips grow with the row");
     let short = ArrangeState { track_h: 30.0, ..Default::default() };
     let l = ArrangeLayout::new(&d.doc, &short, Rect::new(0.0, 0.0, 1400.0, 700.0));
     let row = l.rows.iter().find(|r| r.kind == RowKind::Track).unwrap();
     assert!(row.compact());
     let hc = sat_ui::arrange::header_controls(row, l.headers);
-    assert!((hc.clips_src.unwrap().center().y - (row.y + row.clip_h / 2.0)).abs() < 0.5, "one centred line");
-    assert_eq!(l.hit(hc.clips_src.unwrap().center()), Hit::Source(row.track, sat_ui::session::Part::Clips));
+    assert!((hc.mute.unwrap().center().y - (row.y + row.clip_h / 2.0)).abs() < 0.5, "one centred line");
+    assert!(hc.volume.is_none(), "the numbers wait for a taller row");
+    assert_eq!(l.hit(hc.mute.unwrap().center()), Hit::Mute(row.track));
 }
 
 #[test]
@@ -132,7 +198,7 @@ fn the_launcher_sits_between_headers_and_timeline_and_hits_slots() {
     let l = ArrangeLayout::new(&d.doc, &st, Rect::new(0.0, 0.0, 1400.0, 700.0));
     let lr = l.launcher.unwrap();
     assert_eq!(lr.x0, l.headers.x1);
-    assert_eq!(l.timeline.x0, lr.x1, "the timeline starts after the launcher");
+    assert_eq!(l.timeline.x0, lr.x1 + sat_ui::arrange::GUTTER_W, "then the arrows, then the timeline");
     assert_eq!(l.scene_heads.len(), d.doc.scenes.len());
     let (s1, head) = l.scene_heads[0];
     assert_eq!(l.hit_with(Some(&d.doc), head.center()), Hit::Session(SessionHit::Scene(s1)));

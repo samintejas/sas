@@ -106,6 +106,22 @@ pub fn meter(p: &mut Painter<'_>, th: &Theme, r: Rect, v: &Level) {
     }
 }
 
+/// A slim upright stereo meter filling `r` edge to edge, for track headers.
+pub fn slim_meter(p: &mut Painter<'_>, th: &Theme, r: Rect, v: &Level) {
+    let stops = [(0.0, Rgba::hex(0x2f9e57)), (0.75, Rgba::hex(0xc9b23a)), (1.0, Rgba::hex(0xe05a5a))];
+    let w = ((r.width() - 1.0) / 2.0).floor();
+    for (i, (peak, hold)) in [(v.peak.0, v.hold.0), (v.peak.1, v.hold.1)].into_iter().enumerate() {
+        let x = r.x0 + i as f64 * (w + 1.0);
+        let full = Rect::new(x, r.y0, x + w, r.y1);
+        let y = |v: f32| r.y1 - r.height() * meter_pos(v);
+        p.vgradient(Rect::new(x, y(peak), x + w, r.y1), full, 0.0, &stops);
+        if hold > 0.0 {
+            let y = y(hold).min(r.y1 - 1.0);
+            p.rect(Rect::new(x, y, x + w, y + 1.0), if hold > 1.0 { stops[2].1 } else { th.c.text_secondary });
+        }
+    }
+}
+
 /// The dB marks beside the meter at `r`, as many as fit.
 pub fn meter_scale(p: &mut Painter<'_>, r: Rect, color: Rgba) {
     let mut last = f64::NEG_INFINITY;
