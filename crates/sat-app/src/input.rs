@@ -154,9 +154,12 @@ where
     f32: FromSample<T>,
 {
     let lost = rings.lost.clone();
+    let errors = Arc::new(crate::audio::Errors::default());
+    let ok = errors.clone();
     dev.build_input_stream(
         config,
         move |data: &[T], info: &cpal::InputCallbackInfo| {
+            ok.fine();
             let ts = info.timestamp();
             rings.latency_us.store(ts.callback.duration_since(ts.capture).as_micros() as u32, Ordering::Relaxed);
             for frame in data.chunks_exact(channels.max(1)) {
@@ -175,7 +178,11 @@ where
             | cpal::ErrorKind::HostUnavailable
             | cpal::ErrorKind::StreamInvalidated => lost.store(true, Ordering::Relaxed),
             cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied => {}
-            _ => eprintln!("input error: {e}"),
+            _ => {
+                if errors.add(&e) {
+                    lost.store(true, Ordering::Relaxed);
+                }
+            }
         },
         None,
     )
