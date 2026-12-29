@@ -24,6 +24,21 @@ pub fn section_at(doc: &Document, t: Ticks) -> Option<&Section> {
     doc.sections.iter().find(|s| s.start <= t && t < s.end())
 }
 
+/// The slowest and fastest tempo the top bar sets, in bpm.
+pub const TEMPOS: (f32, f32) = (20.0, 400.0);
+
+/// The tempo at `t` set to `bpm`: the tempo point in force there changes,
+/// the rest of the song's tempo stays as it is.
+pub fn set_tempo(doc: &Document, t: Ticks, bpm: f32) -> Op {
+    let lane = doc.tempo_lane();
+    let mut points = lane.points.clone();
+    let i = points.iter().take_while(|p| p.tick <= t).count().saturating_sub(1);
+    if let Some(p) = points.get_mut(i) {
+        p.value = (bpm.clamp(TEMPOS.0, TEMPOS.1) * 100.0).round() / 100.0;
+    }
+    Op::SetLanePoints { id: lane.id, points }
+}
+
 /// Every clip track.
 fn all_tracks(doc: &Document) -> BTreeSet<TrackId> {
     ae::clip_tracks(doc).into_iter().collect()
@@ -358,6 +373,23 @@ mod tests {
         let mut v: Vec<_> = doc.placements.values().map(|p| (p.start, p.start + p.length)).collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn setting_the_tempo_changes_the_point_in_force() {
+        let mut h = sat_doc::History::new(Document::new(1), 10);
+        let id = h.doc().tempo_lane;
+        let at = |t: i64, v: f32| Breakpoint { tick: Ticks(t), value: v, curve: Curve::Hold };
+        let points = Vector::from(vec![at(0, 100.0), at(PPQ * 16, 140.0)]);
+        h.apply("tempo", vec![Op::SetLanePoints { id, points }]).unwrap();
+        let op = set_tempo(h.doc(), Ticks(PPQ), 96.004);
+        h.apply("tempo", vec![op]).unwrap();
+        let map = h.doc().tempo_map().unwrap();
+        assert!((map.bpm_at(Ticks(PPQ)) - 96.0).abs() < 1e-3);
+        assert!((map.bpm_at(Ticks(PPQ * 20)) - 140.0).abs() < 1e-3);
+        let op = set_tempo(h.doc(), Ticks(PPQ * 20), 9000.0);
+        h.apply("tempo", vec![op]).unwrap();
+        assert_eq!(h.doc().tempo_map().unwrap().bpm_at(Ticks(PPQ * 20)) as f32, TEMPOS.1);
     }
 
     #[test]

@@ -12,6 +12,8 @@ use sat_ui::dock::Dock;
 /// The settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prefs {
+    /// The theme.
+    pub look: sat_theme::Look,
     /// The interface scale.
     pub ui_scale: f64,
     /// The arrangement's snap, `None` off.
@@ -54,6 +56,7 @@ impl Prefs {
     /// The settings before any are changed.
     pub fn defaults() -> Prefs {
         Prefs {
+            look: sat_theme::Look::default(),
             ui_scale: crate::UI_SCALE,
             snap: Some(Ticks(sat_doc::sat_time::PPQ * 4)),
             note_len: Ticks::sixteenths(1),
@@ -88,6 +91,7 @@ impl Prefs {
                 _ => None,
             };
             match k {
+                "theme" => p.look = sat_theme::Look::named(v).unwrap_or(p.look),
                 "ui_scale" => p.ui_scale = num.map_or(p.ui_scale, |s| s.clamp(0.7, 1.4)),
                 "snap" => p.snap = if v == "off" { None } else { v.parse().ok().map(Ticks).or(p.snap) },
                 "note_len" => p.note_len = v.parse().ok().filter(|t| *t > 0).map_or(p.note_len, Ticks),
@@ -142,10 +146,11 @@ impl Prefs {
     pub fn to_text(&self) -> String {
         let d = &self.dock;
         format!(
-            "# sat settings\nui_scale = {:.2}\nsnap = {}\nnote_len = {}\nstop_returns = {}\naudio_buffer = {}\nengine_threads = {}\n\
+            "# sat settings\ntheme = {}\nui_scale = {:.2}\nsnap = {}\nnote_len = {}\nstop_returns = {}\naudio_buffer = {}\nengine_threads = {}\n\
              left_open = {}\nleft_w = {:.0}\nleft_shows = {}\n\
              panel_open = {}\nroll_h = {:.0}\nmidi_inputs = {}\n\
              metronome = {}\nclick_db = {}\ncount_in = {}\nrec_quantize = {}\noverdub = {}\n",
+            self.look.label(),
             self.ui_scale,
             self.snap.map_or("off".to_string(), |t| t.0.to_string()),
             self.note_len.0,
@@ -187,6 +192,7 @@ mod tests {
 
     fn defaults() -> Prefs {
         Prefs {
+            look: sat_theme::Look::default(),
             ui_scale: 0.9,
             snap: Some(Ticks(3840)),
             note_len: Ticks(240),
@@ -206,6 +212,7 @@ mod tests {
     #[test]
     fn round_trips_and_ignores_junk() {
         let mut p = defaults();
+        p.look = sat_theme::Look::Graphite;
         p.ui_scale = 1.1;
         p.snap = None;
         p.stop_returns = false;

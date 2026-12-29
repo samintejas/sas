@@ -717,7 +717,7 @@ fn draw_lanes(
         for (i, (l, rad)) in lanes.iter().zip(rings).enumerate().rev() {
             let on = i == sel;
             let lc = if l.mute { c.text_secondary } else { col(i) };
-            p.circle_stroke(*center, *rad, 1.0, Rgba::new(255, 255, 255, if on { 30 } else { 12 }));
+            p.circle_stroke(*center, *rad, 1.0, th.tint(if on { 30 } else { 12 }));
             let n = l.steps.max(1);
             let at = |j: usize| {
                 let a = -PI / 2.0 + TAU * j as f64 / n as f64;
@@ -751,7 +751,7 @@ fn draw_lanes(
                         p.circle_stroke(pt, dot + 1.5, 1.0, c.text_max.alpha(0.8));
                     }
                 } else {
-                    p.circle(pt, (dot * 0.45).max(1.0), Rgba::new(255, 255, 255, if on { 50 } else { 22 }));
+                    p.circle(pt, (dot * 0.45).max(1.0), th.tint(if on { 50 } else { 22 }));
                 }
                 if cur == Some(j) && on {
                     p.circle_stroke(pt, dot + 3.0, 1.2, c.text_max);
@@ -818,7 +818,7 @@ fn draw_lanes(
             let lc = if l.mute { c.text_secondary } else { col(i) };
             let resolved_key = |k: &str| sat_modules::macros::value(doc, g.module, &euclid::key(i, k));
             if i == sel {
-                p.rrect(row.row, 4.0, Rgba::new(255, 255, 255, 8));
+                p.rrect(row.row, 4.0, th.tint(8));
             }
             // mute dot
             let mc = row.mute.center();
@@ -869,7 +869,7 @@ fn draw_lanes(
         let k = area.height() / (area.height() + g.max_scroll);
         let h = (area.height() * k).max(16.0);
         let y = area.y0 + (area.height() - h) * (view.scroll.clamp(0.0, g.max_scroll) / g.max_scroll);
-        p.rrect(Rect::new(area.x1 + 2.0, y, area.x1 + 5.0, y + h), 1.5, Rgba::new(255, 255, 255, 40));
+        p.rrect(Rect::new(area.x1 + 2.0, y, area.x1 + 5.0, y + h), 1.5, th.tint(40));
     }
 }
 
@@ -899,11 +899,11 @@ fn field(p: &mut Painter<'_>, th: &Theme, r: Rect, label: &str, val: &str, pos: 
 fn lane_cell(p: &mut Painter<'_>, th: &Theme, r: Rect, l: Look, col: Rgba, current: bool, beat: bool, selected: bool) {
     let c = &th.c;
     let base = if current {
-        Rgba::hex(0x303030)
+        th.grey(0x30)
     } else if beat {
-        Rgba::hex(0x1d1d1d)
+        th.grey(0x1d)
     } else {
-        Rgba::hex(0x161616)
+        th.grey(0x16)
     };
     p.rrect(r, 3.0, base);
     if l.on {
@@ -920,7 +920,7 @@ fn lane_cell(p: &mut Painter<'_>, th: &Theme, r: Rect, l: Look, col: Rgba, curre
             let w = (r.width() - 6.0) / n as f64;
             for j in 1..n {
                 let x = r.x0 + 3.0 + j as f64 * w;
-                p.vline(x, r.y0 + 3.0, r.y1 - 3.0, Rgba::hex(0x0d0d0d));
+                p.vline(x, r.y0 + 3.0, r.y1 - 3.0, th.c.bg_base);
             }
         }
         if l.flam {
@@ -931,7 +931,7 @@ fn lane_cell(p: &mut Painter<'_>, th: &Theme, r: Rect, l: Look, col: Rgba, curre
             p.text(r.center().x, r.y0 + 7.0, &format!("{}%", (l.chance * 100.0).round()), &st, Align::Center);
         }
     } else {
-        p.rrect_stroke(r.inset(-0.5), 3.0, 1.0, Rgba::new(255, 255, 255, 14));
+        p.rrect_stroke(r.inset(-0.5), 3.0, 1.0, th.tint(14));
     }
     if l.nudge != 0.0 {
         let x = r.center().x + l.nudge as f64 * r.width();
@@ -994,7 +994,7 @@ fn draw_turing(
         let kc = if generating { col } else { c.text_secondary };
         p.text(kr.center().x, kr.y0 + 6.0, spec.label, &TextStyle::mono(10.5, c.text_secondary), Align::Center);
         let size = (kr.height() - 30.0).clamp(18.0, 44.0);
-        controls::knob(p, Point::new(kr.center().x, kr.y0 + 14.0 + size / 2.0), size, spec.pos(v), kc);
+        controls::knob(p, th, Point::new(kr.center().x, kr.y0 + 14.0 + size / 2.0), size, spec.pos(v), kc);
         let vy = (kr.y0 + 20.0 + size).min(kr.y1 - 4.0);
         p.text(kr.center().x, vy, &spec.show(v), &TextStyle::mono(11.0, c.text_strong), Align::Center);
     }
@@ -1032,21 +1032,21 @@ fn step_cell(p: &mut Painter<'_>, th: &Theme, cell: &Cell, l: Look, col: Rgba, c
     let r = cell.rect;
     let beat = cell.step % 4 == 0;
     let base = if current {
-        Rgba::hex(0x303030)
+        th.grey(0x30)
     } else if beat {
-        Rgba::hex(0x1d1d1d)
+        th.grey(0x1d)
     } else {
-        Rgba::hex(0x161616)
+        th.grey(0x16)
     };
     p.rrect(r, 3.0, base);
     if l.on {
         let k = 0.35 + 0.65 * l.velocity.clamp(0.0, 1.0);
-        p.rrect(r, 3.0, col.mix(Rgba::hex(0x111111), k));
+        p.rrect(r, 3.0, col.mix(th.c.bg_surface, k));
         if l.velocity >= 0.99 {
             p.rrect_stroke(r.inset(-1.0), 2.5, 1.0, c.text_max.alpha(0.8));
         }
     } else {
-        p.rrect_stroke(r.inset(-0.5), 3.0, 1.0, Rgba::new(255, 255, 255, 14));
+        p.rrect_stroke(r.inset(-0.5), 3.0, 1.0, th.tint(14));
     }
     if l.added {
         p.circle(Point::new(r.x1 - 5.0, r.y0 + 5.0), 2.5, c.accent_warning);

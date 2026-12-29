@@ -3,7 +3,7 @@
 //! right. Changes take effect at once and are kept between runs.
 
 use sat_doc::sat_time::{PPQ, Ticks};
-use sat_theme::Theme;
+use sat_theme::{Look, Theme};
 use vello::kurbo::{Point, Rect};
 
 use crate::icons::{self, Icon};
@@ -99,6 +99,8 @@ pub fn note_lengths() -> [(Ticks, &'static str); 4] {
 pub struct SettingsView {
     /// The open section.
     pub section: Section,
+    /// The theme.
+    pub look: Look,
     /// The interface scale.
     pub ui_scale: f64,
     /// The arrangement's snap.
@@ -191,6 +193,8 @@ pub const THREADS: [Option<u8>; 5] = [Some(1), Some(2), Some(4), Some(8), None];
 pub enum SettingsHit {
     /// A section in the list.
     Section(Section),
+    /// A theme.
+    Look(Look),
     /// An interface scale preset.
     Scale(f64),
     /// One scale step down.
@@ -277,17 +281,21 @@ impl SettingsLayout {
         let mut rows = Vec::new();
         match view.section {
             Section::Interface => {
-                rows.push(("interface scale", "ctrl = / ctrl - / ctrl 0", row(0)));
-                let presets = segments(x1, row(0), 52.0, &SCALES);
+                rows.push(("theme", "", row(0)));
+                for (l, r) in segments(x1, row(0), 84.0, &Look::ALL) {
+                    controls.push((SettingsHit::Look(l), r));
+                }
+                rows.push(("interface scale", "ctrl = / ctrl - / ctrl 0", row(1)));
+                let presets = segments(x1, row(1), 52.0, &SCALES);
                 let x0 = presets[0].1.x0;
                 for (s, r) in presets {
                     controls.push((SettingsHit::Scale(s), r));
                 }
-                let cy = row(0);
+                let cy = row(1);
                 controls.push((SettingsHit::ScaleUp, Rect::new(x0 - 32.0, cy - 12.0, x0 - 8.0, cy + 12.0)));
                 controls.push((SettingsHit::ScaleDown, Rect::new(x0 - 60.0, cy - 12.0, x0 - 36.0, cy + 12.0)));
-                rows.push(("layout", "sidebars, panel and sizes", row(1)));
-                controls.push((SettingsHit::ResetLayout, Rect::new(x1 - 112.0, row(1) - 12.0, x1, row(1) + 12.0)));
+                rows.push(("layout", "sidebars, panel and sizes", row(2)));
+                controls.push((SettingsHit::ResetLayout, Rect::new(x1 - 112.0, row(2) - 12.0, x1, row(2) + 12.0)));
             }
             Section::Audio => {
                 rows.push(("output device", "", row(0)));
@@ -337,7 +345,7 @@ impl SettingsLayout {
                 for (q, r) in segments(x1, row(3), 52.0, &rec_grids().map(|(q, _)| q)) {
                     controls.push((SettingsHit::RecQuantize(q), r));
                 }
-                rows.push(("midi recording", "the + next to record", row(4)));
+                rows.push(("midi recording", "right-click record for these", row(4)));
                 for (b, r) in segments(x1, row(4), 80.0, &[false, true]) {
                     controls.push((SettingsHit::Overdub(b), r));
                 }
@@ -384,12 +392,12 @@ pub const KEYS: [(&str, &str); 27] = [
     ("ctrl m", "midi map mode"),
     ("l", "loop on / off"),
     ("ctrl k", "command palette"),
-    ("ctrl 1 … 5", "arrange, patch zones"),
+    ("1  3", "clip editor, mixer"),
+    ("4", "patch / back to the song"),
     ("[  ]", "previous / next track"),
     ("tab", "clip editor / mixer"),
     ("ctrl j", "show / hide the panel"),
     ("ctrl b", "left sidebar"),
-    ("ctrl alt b", "right sidebar"),
     ("ctrl space", "maximize the area"),
     ("ctrl =  -  0", "interface scale"),
     ("ctrl ,", "settings"),
@@ -409,6 +417,7 @@ pub const KEYS: [(&str, &str); 27] = [
 
 fn label(view: &SettingsView, h: SettingsHit) -> (String, bool) {
     match h {
+        SettingsHit::Look(l) => (l.label().into(), view.look == l),
         SettingsHit::Scale(s) => (format!("{:.0}%", s * 100.0), (view.ui_scale - s).abs() < 0.005),
         SettingsHit::ScaleDown => ("−".into(), false),
         SettingsHit::ScaleUp => ("+".into(), false),
@@ -629,6 +638,7 @@ mod tests {
     fn view(section: Section) -> SettingsView {
         SettingsView {
             section,
+            look: Look::default(),
             ui_scale: 0.9,
             snap: Some(Ticks(PPQ)),
             stop_returns: true,

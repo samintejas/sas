@@ -287,9 +287,9 @@ fn draw_knob(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, k: &Cont
     let name = if spec.label.len() > 6 { spec.label.replace(' ', "") } else { spec.label.to_string() };
     p.text(ctr.x, k.rect.y0 + 6.0, &name, &label, Align::Center);
     // body, track, then the value arc (from the middle for centred values)
-    p.circle(ctr, KNOB_R - 3.5, Rgba::hex(0x202020));
-    p.circle_stroke(ctr, KNOB_R - 3.5, 1.0, Rgba::new(255, 255, 255, 22));
-    p.arc(ctr, KNOB_R, ARC_START, ARC_SWEEP, 2.5, Rgba::new(255, 255, 255, 26));
+    p.circle(ctr, KNOB_R - 3.5, th.grey(0x20));
+    p.circle_stroke(ctr, KNOB_R - 3.5, 1.0, th.tint(22));
+    p.arc(ctr, KNOB_R, ARC_START, ARC_SWEEP, 2.5, th.tint(26));
     let centred = spec.min < 0.0 && spec.max > 0.0;
     let from = if centred { 0.5 } else { 0.0 };
     let col = if bound { cx.macro_color } else { c.text_strong };
@@ -500,12 +500,12 @@ fn adsr_points(doc: &Document, m: &Module, r: Rect) -> [Point; 5] {
 fn draw_graph(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, gc: &Control, g: Graph) {
     let c = &th.c;
     let doc = cx.doc;
-    p.rrect(gc.rect, 4.0, Rgba::hex(0x101010));
+    p.rrect(gc.rect, 4.0, th.c.bg_well);
     let r = gc.rect.inset(-6.0);
     // a faint grid
     for i in 1..4 {
         let x = r.x0 + r.width() * i as f64 / 4.0;
-        p.vline(x, gc.rect.y0 + 2.0, gc.rect.y1 - 2.0, Rgba::new(255, 255, 255, 10));
+        p.vline(x, gc.rect.y0 + 2.0, gc.rect.y1 - 2.0, th.tint(10));
     }
     let accent = c.accent_primary;
     let curve = |p: &mut Painter<'_>, pts: &[Point], col: Rgba| {
@@ -567,7 +567,7 @@ fn draw_graph(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, gc: &Co
                     Point::new(r.x0 + r.width() * t, r.center().y - db / 15.0 * r.height() / 2.0)
                 })
                 .collect();
-            p.hline(r.x0, r.x1, r.center().y, Rgba::new(255, 255, 255, 24));
+            p.hline(r.x0, r.x1, r.center().y, th.tint(24));
             p.polyline(&pts, 1.5, accent);
         }
         Graph::Comp => {
@@ -580,7 +580,7 @@ fn draw_graph(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, gc: &Co
                     r.y1 - r.height() * ((y_db + 60.0) / 60.0).clamp(0.0, 1.0),
                 )
             };
-            p.line(pt(-60.0, -60.0), pt(0.0, 0.0), 1.0, Rgba::new(255, 255, 255, 24));
+            p.line(pt(-60.0, -60.0), pt(0.0, 0.0), 1.0, th.tint(24));
             let pts = vec![
                 pt(-60.0, -60.0 + makeup),
                 pt(th_db, th_db + makeup),
@@ -591,7 +591,7 @@ fn draw_graph(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, gc: &Co
     }
     for (_, _, at) in handles(doc, m, gc) {
         p.circle(at, 3.5, c.text_max);
-        p.circle_stroke(at, 3.5, 1.0, Rgba::hex(0x101010));
+        p.circle_stroke(at, 3.5, 1.0, th.c.bg_well);
     }
 }
 

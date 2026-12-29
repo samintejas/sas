@@ -33,7 +33,6 @@ pub mod midi_record;
 pub mod mixer;
 pub mod mod_inspector;
 pub mod note_curves;
-pub mod outliner;
 pub mod paint;
 pub mod palette;
 pub mod panel;

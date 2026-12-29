@@ -36,8 +36,7 @@
 //! sidebar; `macros` also shows it), `collapsed`, `max` (panel maximized), `focus`
 //! (main view zoomed), `tall` (a 480 px panel). Every editor shares the panel's
 //! height (`tall`, or `SAT_PANEL_H=<px>`). `SAT_STEPS` sets the euclid editor (see below).
-//! `SAT_MENU=main|panel|left` draws that area's editor-type menu open.
-//! `SAT_DOCK=outliner` puts the outliner in the left sidebar; `SAT_FOLDS=<mask>`
+//! `SAT_FOLDS=<mask>`
 //! folds inspector sections; `SAT_UI_SCALE` sets the interface scale (0.9).
 //! `SAT_LAUNCHER=0` hides the clip launcher beside the arrangement (shown, with the verse playing, by default);
 //! `SAT_TRACK_H` and `SAT_PX_PER_BAR` set the arrange zoom, `SAT_ARRANGE_Y` its scroll.
@@ -82,6 +81,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // SAT_SETTINGS=interface|audio|midi|editing|keys draws the settings window open
     let settings = std::env::var("SAT_SETTINGS").ok().map(|s| sat_ui::settings::SettingsView {
         section: sat_ui::settings::Section::ALL.into_iter().find(|x| x.label() == s).unwrap_or_default(),
+        look: sat_theme::Look::default(),
         ui_scale: 0.9,
         snap: Some(sat_doc::sat_time::Ticks(sat_doc::sat_time::PPQ * 4)),
         note_len: sat_doc::sat_time::Ticks(sat_doc::sat_time::PPQ / 4),
@@ -124,8 +124,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         left_open: !has("noleft"),
         left_shows: if has("right") || view == "macros" {
             sat_ui::area::EditorType::Inspector
-        } else if has("outliner") {
-            sat_ui::area::EditorType::Outliner
         } else if has("browser") {
             sat_ui::area::EditorType::Browser
         } else {
@@ -425,8 +423,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         row_h: roll_val("row").and_then(|v| v.parse().ok()).unwrap_or(sat_ui::piano_roll::ROW_H),
         ..Default::default()
     };
-    let theme =
-        if std::env::var_os("SAT_LIGHT").is_some() { sat_theme::Theme::light() } else { sat_theme::Theme::dark() };
+    // SAT_THEME="carbon light"|carbon|graphite|dark
+    let look = std::env::var("SAT_THEME").ok().and_then(|n| sat_theme::Look::named(&n)).unwrap_or_default();
+    let theme = sat_theme::Theme::of(look);
     let mut fonts = Fonts::new();
     let mut scene = vello::Scene::new();
     // SAT_LAUNCHER=1 shows the clip launcher beside the arrangement (with
@@ -1061,14 +1060,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         dock,
         macro_scroll: 0.0,
-        focus: sat_ui::area::Slot::Panel,
-        menu: match std::env::var("SAT_MENU").as_deref() {
-            Ok("main") => Some(sat_ui::area::Slot::Main),
-            Ok("panel") => Some(sat_ui::area::Slot::Panel),
-            Ok("left") => Some(sat_ui::area::Slot::Left),
-            _ => None,
-        },
-        outline_scroll: 0.0,
         macro_folds: std::env::var("SAT_FOLDS").ok().and_then(|v| v.parse().ok()).unwrap_or(match launch {
             Some(_) => 0,
             None => sat_ui::macros::Fold::LAUNCH,

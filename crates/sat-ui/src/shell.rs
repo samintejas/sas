@@ -9,7 +9,7 @@ use vello::kurbo::{Point, Rect};
 
 use crate::area::{EditorType, Slot};
 use crate::arrange::{self, ArrangeLayout, ArrangeState, TransportView};
-use crate::dock::{self, Dock, DockButton, GAP, GRAB, Handle, Side, Zoom};
+use crate::dock::{self, Dock, GAP, GRAB, Handle, Side, Zoom};
 use crate::icons::{self, Icon};
 use crate::mixer::{self, Levels, MixerLayout};
 use crate::paint::{Align, Fonts, Painter, TextStyle};
@@ -19,44 +19,9 @@ use crate::piano_roll::{self, RollGeom, RollView};
 use crate::steps::{self, StepGeom, StepView};
 
 /// Height of the top bar.
-pub const TOPBAR_H: f64 = 30.0;
-/// Width of the icon strips at the window's left and right edges.
-pub const STRIP_W: f64 = 0.0;
-/// Height of the status bar along the bottom.
-pub const STATUS_H: f64 = 22.0;
-
-/// What an icon in an edge strip opens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StripTarget {
-    /// A sidebar.
-    Side(Side),
-    /// The bottom panel.
-    Panel,
-}
-
-/// The icons in the edge strips: each opens an editor in its space (or
-/// closes it when it is already open there), like Blender's editor tabs.
-/// The left strip opens editors in the left sidebar and, at its foot, the
-/// bottom panel.
-pub fn strip_buttons(sl: &ShellLayout) -> Vec<(StripTarget, EditorType, Rect)> {
-    if sl.strip_left.width() < 8.0 {
-        // the control bar and status bar carry these now
-        return Vec::new();
-    }
-    let b = |r: Rect, k: f64, from_bottom: bool| {
-        let y = if from_bottom { r.y1 - 6.0 - (k + 1.0) * 30.0 } else { r.y0 + 6.0 + k * 30.0 };
-        Rect::new(r.x0 + 4.0, y, r.x1 - 4.0, y + 26.0)
-    };
-    let sides = [EditorType::Browser, EditorType::Bank, EditorType::Outliner, EditorType::Inspector];
-    let mut out = Vec::new();
-    for (k, ty) in sides.iter().enumerate() {
-        out.push((StripTarget::Side(Side::Left), *ty, b(sl.strip_left, k as f64, false)));
-    }
-    for (k, ty) in [EditorType::Mixer, EditorType::Clip].iter().enumerate() {
-        out.push((StripTarget::Panel, *ty, b(sl.strip_left, k as f64, true)));
-    }
-    out
-}
+pub const TOPBAR_H: f64 = 34.0;
+/// Height of the bar along the bottom.
+pub const STATUS_H: f64 = 24.0;
 
 /// What the main area shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -68,147 +33,90 @@ pub enum MainView {
     Grid(ZoneId),
 }
 
-/// The view buttons in the top bar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ViewButton {
-    /// Arrange view.
-    Arrange,
-    /// The selected track's source grid.
-    SourceGrid,
-    /// The selected track's instrument grid.
-    Instrument,
-    /// Fx grid (later).
-    Fx,
-}
-
-/// The top bar's other buttons.
+/// The top bar's buttons beside the transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopButton {
+    /// Show or hide the left sidebar.
+    Side,
     /// The File menu: new, open, open recent, save, save as, export.
     File,
-    /// Show or hide the browser in the left sidebar.
-    Browser,
-    /// The audio engine: opens the audio settings.
-    Engine,
-    /// MIDI map mode: click a control, then move a knob on a controller.
-    MidiMap,
-    /// Undo.
-    Undo,
-    /// Redo.
-    Redo,
+    /// Find or add: the command palette.
+    Find,
     /// The settings window.
     Settings,
 }
 
-/// Width of the top bar's file button.
-const FILE_W: f64 = 40.0;
-
-/// Height of a control in the control bar.
-const CTRL_H: f64 = 22.0;
+/// Height of a control in the top bar.
+const CTRL_H: f64 = 24.0;
 
 fn ctrl(cy: f64, x0: f64, x1: f64) -> Rect {
     Rect::new(x0, cy - CTRL_H / 2.0, x1, cy + CTRL_H / 2.0)
 }
 
-/// The control bar's tempo and metre fields.
-pub fn fields(topbar: Rect) -> (Rect, Rect) {
+/// Where the top bar's buttons beside the transport are.
+pub fn top_buttons(topbar: Rect) -> [(TopButton, Rect); 4] {
     let cy = topbar.center().y;
-    let x = topbar.x0 + 40.0 + FILE_W + 4.0;
-    (ctrl(cy, x, x + 74.0), ctrl(cy, x + 78.0, x + 124.0))
-}
-
-/// The control bar's position and loop-length fields.
-pub fn transport_fields(topbar: Rect) -> (Rect, Rect) {
-    let cy = topbar.center().y;
-    let m = topbar.center().x;
-    (ctrl(cy, m - 170.0, m - 72.0), ctrl(cy, m + 82.0, m + 144.0))
-}
-
-/// Where the top bar's other buttons are.
-pub fn top_buttons(topbar: Rect) -> [(TopButton, Rect); 7] {
-    let cy = topbar.center().y;
-    let rx = topbar.x1 - 6.0;
-    let metre = fields(topbar).1;
+    let (x0, x1) = (topbar.x0 + 5.0, topbar.x1 - 5.0);
     [
-        (TopButton::File, ctrl(cy, topbar.x0 + 6.0, topbar.x0 + 6.0 + FILE_W)),
-        (TopButton::Browser, ctrl(cy, topbar.x0 + 10.0 + FILE_W, topbar.x0 + 36.0 + FILE_W)),
-        (TopButton::Engine, ctrl(cy, metre.x1 + 32.0, metre.x1 + 58.0)),
-        (TopButton::MidiMap, ctrl(cy, rx - 116.0, rx - 82.0)),
-        (TopButton::Undo, ctrl(cy, rx - 78.0, rx - 52.0)),
-        (TopButton::Redo, ctrl(cy, rx - 52.0, rx - 26.0)),
-        (TopButton::Settings, ctrl(cy, rx - 26.0, rx)),
+        (TopButton::Side, ctrl(cy, x0, x0 + 28.0)),
+        (TopButton::File, ctrl(cy, x0 + 30.0, x0 + 66.0)),
+        (TopButton::Find, ctrl(cy, x1 - 58.0, x1 - 30.0)),
+        (TopButton::Settings, ctrl(cy, x1 - 28.0, x1)),
     ]
-}
-
-/// The metronome button, right after the metre field.
-pub fn metronome_button(topbar: Rect) -> Rect {
-    let metre = fields(topbar).1;
-    ctrl(topbar.center().y, metre.x1 + 4.0, metre.x1 + 30.0)
 }
 
 /// A transport button in the top bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportButton {
-    /// Stop (and back to the start when stopped).
-    Stop,
     /// Play or pause.
     Play,
+    /// Stop (and back to the start when stopped).
+    Stop,
     /// Record onto the armed tracks.
     Record,
-    /// MIDI recording adds to the clips there (on) or replaces them.
-    Overdub,
     /// Loop on or off.
     Loop,
+    /// The metronome on or off.
+    Metronome,
 }
 
-/// Where the top bar's transport buttons are.
-pub fn transport_buttons(topbar: Rect) -> [(TransportButton, Rect); 5] {
+/// The middle of the top bar: the transport buttons, the position, then
+/// tempo, metre and metronome, centred as one group.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Transport {
+    /// The buttons.
+    pub buttons: [(TransportButton, Rect); 5],
+    /// The song position.
+    pub pos: Rect,
+    /// The tempo: drag it up or down.
+    pub tempo: Rect,
+    /// The metre.
+    pub metre: Rect,
+}
+
+/// Lays out the middle of the top bar.
+pub fn transport(topbar: Rect) -> Transport {
     use TransportButton::*;
     let cy = topbar.center().y;
-    let m = topbar.center().x;
-    [
-        (Stop, ctrl(cy, m - 38.0, m - 12.0)),
-        (Play, ctrl(cy, m - 66.0, m - 40.0)),
-        (Record, ctrl(cy, m - 10.0, m + 16.0)),
-        (Overdub, ctrl(cy, m + 18.0, m + 44.0)),
-        (Loop, ctrl(cy, m + 52.0, m + 78.0)),
-    ]
-}
-
-/// Where the top bar's view buttons are: arrange, then the selected
-/// track's three grids.
-pub fn view_buttons(topbar: Rect) -> [(ViewButton, Rect); 2] {
-    use ViewButton::*;
-    let cy = topbar.center().y;
-    let mut x = dock_buttons(topbar)[0].1.x0 - 12.0 - 2.0 * 26.0 - 6.0;
-    [Arrange, Instrument].map(|b| {
-        let r = ctrl(cy, x, x + 26.0);
-        x += if b == Arrange { 32.0 } else { 26.0 };
-        (b, r)
-    })
+    // four buttons, the position, tempo, metre, metronome
+    let w = 4.0 * 30.0 + 124.0 + 88.0 + 40.0 + 30.0;
+    let x = (topbar.center().x - w / 2.0).round();
+    let b = |i: f64| ctrl(cy, x + i * 30.0, x + i * 30.0 + 28.0);
+    let pos = ctrl(cy, x + 126.0, x + 238.0);
+    let tempo = ctrl(cy, pos.x1 + 6.0, pos.x1 + 94.0);
+    let metre = ctrl(cy, tempo.x1, tempo.x1 + 40.0);
+    let met = ctrl(cy, metre.x1 + 2.0, metre.x1 + 30.0);
+    Transport {
+        buttons: [(Play, b(0.0)), (Stop, b(1.0)), (Record, b(2.0)), (Loop, b(3.0)), (Metronome, met)],
+        pos,
+        tempo,
+        metre,
+    }
 }
 
 /// A clip dragged out of the bank: the clip, the pointer, and where it
 /// would land (and whether it can).
 pub type DragClip = (sat_doc::ClipId, vello::kurbo::Point, Option<(Rect, bool)>);
-
-/// The top bar's layout toggles: left sidebar, bottom panel.
-pub fn dock_buttons(topbar: Rect) -> [(DockButton, Rect); 2] {
-    let cy = topbar.center().y;
-    let x1 = top_buttons(topbar)[3].1.x0 - 12.0;
-    let mut k = 2.0;
-    [DockButton::Left, DockButton::Panel].map(|b| {
-        let x = x1 - k * 26.0;
-        k -= 1.0;
-        (b, ctrl(cy, x, x + 26.0))
-    })
-}
-
-/// The top bar's search box, which opens the command palette.
-pub fn search_box(topbar: Rect) -> Rect {
-    let x1 = view_buttons(topbar)[0].1.x0 - 12.0;
-    ctrl(topbar.center().y, x1 - 92.0, x1)
-}
 
 /// Everything the shell needs to draw a frame.
 pub struct Frame<'a> {
@@ -224,12 +132,6 @@ pub struct Frame<'a> {
     pub dock: Dock,
     /// Vertical scroll of the inspector.
     pub macro_scroll: f64,
-    /// The area with focus (where the last press was).
-    pub focus: Slot,
-    /// The area whose editor-type menu is open.
-    pub menu: Option<Slot>,
-    /// Vertical scroll of the outliner.
-    pub outline_scroll: f64,
     /// The inspector's folded sections (see [`crate::macros::Fold`]).
     pub macro_folds: u8,
     /// The pointer, for the status bar's hints.
@@ -318,10 +220,6 @@ pub struct Drawn {
     pub macros: Option<crate::macros::MacroLayout>,
     /// The command palette, when open.
     pub palette: Option<crate::palette::PaletteLayout>,
-    /// The editor-type menu, when open.
-    pub menu: Option<crate::area::MenuLayout>,
-    /// The outliner, when a sidebar shows it.
-    pub outline: Option<crate::outliner::OutlineLayout>,
     /// The clip bank, when a sidebar shows it.
     pub bank: Option<crate::bank::BankLayout>,
     /// The browser, when a sidebar shows it.
@@ -338,13 +236,10 @@ pub struct ShellLayout {
     /// The main view (arrange, session or a grid); zero height while the
     /// bottom panel is maximized.
     pub arrange: Rect,
-    /// Bottom panel; just its tab bar when collapsed, zero height while the
-    /// main view is zoomed.
+    /// Bottom panel; zero height when closed or while the main view is zoomed.
     pub panel: Rect,
     /// Left sidebar (clip bank), when it shows.
     pub left: Option<Rect>,
-    /// The icon strip at the left edge.
-    pub strip_left: Rect,
     /// The status bar along the bottom.
     pub status: Rect,
     /// The dock the layout was made from.
@@ -356,9 +251,8 @@ impl ShellLayout {
     pub fn new(w: f64, h: f64, dock: &Dock) -> ShellLayout {
         let topbar = Rect::new(0.0, 0.0, w, TOPBAR_H);
         let status = Rect::new(0.0, h - STATUS_H, w, h);
-        let strip_left = Rect::new(0.0, TOPBAR_H, STRIP_W, status.y0);
-        let (y0, y1) = (TOPBAR_H + GAP, status.y0 - GAP);
-        let (x0, x1) = (strip_left.x1, w);
+        let (y0, y1) = (TOPBAR_H, status.y0);
+        let (x0, x1) = (0.0, w);
         // the main view keeps some width when the sidebar is wide
         let room = (x1 - x0 - GAP - 360.0).max(0.0);
         let lw = if dock.side_open(Side::Left) { dock.left_w.min(room) } else { 0.0 };
@@ -370,15 +264,16 @@ impl ShellLayout {
             Some(Zoom::Panel) => (Rect::new(cx0, y0, cx1, y0), Rect::new(cx0, y0, cx1, y1)),
             None => {
                 let ph = if dock.panel_open {
-                    dock.panel_h.min(y1 - y0 - dock::MAIN_MIN).max(crate::panel::TABS_H)
+                    dock.panel_h.min(y1 - y0 - dock::MAIN_MIN).max(crate::panel::TABS_H * 2.0)
                 } else {
-                    crate::panel::TABS_H
+                    0.0
                 };
                 let panel = Rect::new(cx0, y1 - ph, cx1, y1);
-                (Rect::new(cx0, y0, cx1, panel.y0 - GAP), panel)
+                let gap = if ph > 0.0 { GAP } else { 0.0 };
+                (Rect::new(cx0, y0, cx1, panel.y0 - gap), panel)
             }
         };
-        ShellLayout { topbar, arrange, panel, left, strip_left, status, dock: *dock }
+        ShellLayout { topbar, arrange, panel, left, status, dock: *dock }
     }
 
     /// The rectangle of an area, when it shows.
@@ -435,175 +330,94 @@ pub fn format_pos(doc: &Document, t: Ticks) -> String {
     format!("{:03}.{:02}.{:02}", bb.bar + 1, bb.beat + 1, bb.tick.0 / (PPQ / 4) + 1)
 }
 
-/// A value field in the control bar: an inset box with the value, a dim
-/// unit after it.
-fn field(p: &mut Painter<'_>, th: &Theme, r: Rect, value: &str, unit: &str, lit: bool) {
+/// A bare top-bar button: its icon alone, in a wash under the pointer.
+fn bar_button(p: &mut Painter<'_>, th: &Theme, r: Rect, icon: Icon, ink: Rgba, hover: bool) {
     let c = &th.c;
-    p.rect(r, c.bg_base);
-    p.rect_stroke_px(r, c.border_subtle);
-    let col = if lit { c.accent_primary } else { c.text_max };
-    let st = TextStyle::mono(11.5, col);
-    if unit.is_empty() {
-        p.text(r.center().x, r.center().y, value, &st, Align::Center);
-    } else {
-        let us = TextStyle::sans(10.0, c.text_secondary);
-        let uw = p.text(r.x1 - 6.0, r.center().y, unit, &us, Align::Right);
-        p.text(r.x1 - 10.0 - uw, r.center().y, value, &st, Align::Right);
+    if hover {
+        p.rrect(r, 3.0, c.bg_hover);
     }
+    icons::draw(p, icon, Rect::from_center_size(r.center(), (15.0, 15.0)), ink);
 }
 
-/// A flat control-bar button: lit with the accent when on, a step lighter
-/// under the pointer.
-fn bar_button(p: &mut Painter<'_>, th: &Theme, r: Rect, icon: Icon, on: Option<Rgba>, hover: bool) {
-    let c = &th.c;
-    let ink = match on {
-        Some(col) => {
-            p.rect(r, col.alpha(0.2));
-            col
-        }
-        None if hover => {
-            p.rect(r, c.bg_control);
-            c.text_max
-        }
-        None => c.text_strong,
-    };
-    icons::draw(p, icon, Rect::from_center_size(r.center(), (13.0, 13.0)), ink);
-}
-
-/// The control bar, in the manner of Live's: the browser and tempo on the
-/// left, the transport in the middle, the views, layout and edits on the
-/// right. Flat, one row, no frames around groups.
+/// The top bar: sidebar and file on the left, the transport and a large
+/// song position in the middle, find and settings on the right. No frames.
 fn topbar(p: &mut Painter<'_>, th: &Theme, f: &Frame<'_>, r: Rect) {
     let c = &th.c;
     p.rect(r, c.bg_surface);
-    p.hline(r.x0, r.x1, r.y1 - 1.0, c.bg_base);
+    p.hline(r.x0, r.x1, r.y1 - 1.0, c.border_default);
     let cy = r.center().y;
     let hover = |b: Rect| b.contains(f.pointer);
-    let sep = |p: &mut Painter<'_>, x: f64| p.vline(x, cy - 8.0, cy + 8.0, c.border_default);
-    let tops = top_buttons(r);
-    let browsing = f.dock.side_open(Side::Left) && f.dock.side_shows(Side::Left) == EditorType::Browser;
-    // the File menu
-    let fb = tops[0].1;
-    if hover(fb) || f.file_menu {
-        p.rect(fb, c.bg_control);
+    for (b, br) in top_buttons(r) {
+        match b {
+            TopButton::Side => {
+                let on = f.dock.side_open(Side::Left);
+                if hover(br) {
+                    p.rrect(br, 3.0, c.bg_hover);
+                }
+                dock::draw_glyph(p, br, on, if on { c.text_strong } else { c.text_secondary });
+            }
+            TopButton::File => {
+                if hover(br) || f.file_menu {
+                    p.rrect(br, 3.0, c.bg_hover);
+                }
+                p.text(br.center().x, cy, "file", &TextStyle::sans(12.0, c.text_strong), Align::Center);
+            }
+            TopButton::Find => bar_button(p, th, br, Icon::Search, c.text_primary, hover(br)),
+            TopButton::Settings => {
+                let ink = if f.settings.is_some() { c.accent_primary } else { c.text_primary };
+                bar_button(p, th, br, Icon::Settings, ink, hover(br));
+            }
+        }
     }
-    let fc = if f.file_menu { c.text_strong } else { c.text_secondary };
-    p.text(fb.center().x, cy, "file", &TextStyle::sans(11.0, fc), Align::Center);
-    p.vline(fb.x1 + 2.0, cy - 8.0, cy + 8.0, c.border_default);
-    bar_button(p, th, tops[1].1, Icon::Folder, browsing.then_some(c.accent_primary), hover(tops[1].1));
-    // tempo and metre
     let t = &f.transport;
+    let l = transport(r);
+    for (b, br) in l.buttons {
+        let (ic, ink) = match b {
+            TransportButton::Play => (Icon::Play, if t.playing { c.accent_success } else { c.text_strong }),
+            TransportButton::Stop => (Icon::Stop, c.text_strong),
+            TransportButton::Record => (Icon::Record, if t.recording { c.accent_danger } else { c.text_primary }),
+            TransportButton::Loop => {
+                (Icon::Loop, if f.doc.loop_range.enabled { c.accent_primary } else { c.text_disabled })
+            }
+            TransportButton::Metronome => {
+                (Icon::Metronome, if t.metronome { c.accent_primary } else { c.text_disabled })
+            }
+        };
+        bar_button(p, th, br, ic, ink, hover(br));
+    }
+    // overdub: a small plus by the record dot
+    if t.overdub {
+        let b = l.buttons[2].1;
+        let r = Rect::new(b.x1 - 10.0, b.y0 + 3.0, b.x1 - 2.0, b.y0 + 11.0);
+        icons::draw(p, Icon::Plus, r, c.accent_danger);
+    }
+    match t.count_in {
+        Some(n) => {
+            let st = TextStyle::mono(13.0, c.accent_danger).medium();
+            p.text(l.pos.center().x, cy, &format!("count in {n}"), &st, Align::Center);
+        }
+        None => {
+            let st = TextStyle::mono(18.0, c.text_max).medium();
+            p.text(l.pos.center().x, cy, &format_pos(f.doc, t.playhead), &st, Align::Center);
+        }
+    }
     let bpm = f.doc.tempo_map().map(|m| m.bpm_at(t.playhead)).unwrap_or(120.0);
     let sig = f.doc.meter_map().map(|m| m.sig_at(t.playhead)).unwrap_or(sat_doc::sat_time::TimeSig::FOUR_FOUR);
-    let (tempo, metre) = fields(r);
-    field(p, th, tempo, &format!("{bpm:.2}"), "bpm", false);
-    field(p, th, metre, &format!("{} / {}", sig.num, sig.den), "", false);
-    let mb = metronome_button(r);
-    bar_button(p, th, mb, Icon::Metronome, f.transport.metronome.then_some(c.accent_primary), hover(mb));
-    bar_button(p, th, tops[2].1, Icon::Pulse, None, hover(tops[2].1));
-    sep(p, tops[2].1.x1 + 8.0);
-    // transport: position, play, stop, record, loop, loop length
-    let (pos, looplen) = transport_fields(r);
-    match t.count_in {
-        Some(n) => field(p, th, pos, &format!("count in {n}"), "", true),
-        None => field(p, th, pos, &format_pos(f.doc, t.playhead), "", t.playing),
+    if hover(l.tempo) {
+        p.rrect(l.tempo, 3.0, c.bg_hover);
     }
-    let lp = f.doc.loop_range;
-    for (b, br) in transport_buttons(r) {
-        let (ic, on) = match b {
-            TransportButton::Play => (Icon::Play, t.playing.then_some(c.accent_success)),
-            TransportButton::Stop => (Icon::Stop, None),
-            TransportButton::Record => (Icon::Record, t.recording.then_some(c.accent_danger)),
-            TransportButton::Overdub => (Icon::Plus, t.overdub.then_some(c.accent_danger)),
-            TransportButton::Loop => (Icon::Loop, lp.enabled.then_some(c.accent_primary)),
-        };
-        if b == TransportButton::Record && on.is_none() {
-            if hover(br) {
-                p.rect(br, c.bg_control);
-            }
-            icons::draw(p, ic, Rect::from_center_size(br.center(), (13.0, 13.0)), c.accent_danger.alpha(0.8));
-        } else {
-            bar_button(p, th, br, ic, on, hover(br));
-        }
-    }
-    let bars = f.doc.meter_map().map_or(0.0, |m| {
-        let a = m.bar_beat(lp.start);
-        let b = m.bar_beat(lp.end);
-        (b.bar - a.bar) as f64
-    });
-    let len = if bars >= 1.0 { format!("{bars:.0}") } else { "-".into() };
-    field(p, th, looplen, &len, "bars", lp.enabled);
-    // right: search, views, layout, edits, settings
-    let search = search_box(r);
-    p.rect(search, c.bg_base);
-    p.rect_stroke_px(search, c.border_subtle);
-    icons::draw(p, Icon::Search, Rect::new(search.x0 + 7.0, cy - 5.5, search.x0 + 18.0, cy + 5.5), c.text_secondary);
-    let k = if cfg!(target_os = "macos") { "cmd k" } else { "ctrl k" };
-    p.text(search.x1 - 7.0, cy, k, &TextStyle::mono(10.0, c.text_secondary), Align::Right);
-    let active = match f.view {
-        MainView::Arrange => ViewButton::Arrange,
-        MainView::Grid(_) => ViewButton::Instrument,
-    };
-    let views = view_buttons(r);
-    sep(p, views[0].1.x0 - 6.0);
-    for (b, br) in views {
-        let ty = match b {
-            ViewButton::Arrange => EditorType::Arrange,
-            ViewButton::SourceGrid => EditorType::SourceGrid,
-            ViewButton::Instrument => EditorType::InstrumentGrid,
-            ViewButton::Fx => EditorType::FxGrid,
-        };
-        bar_button(p, th, br, ty.icon(), (b == active).then_some(c.accent_primary), hover(br));
-        if b == ViewButton::Arrange {
-            sep(p, br.x1 + 3.0);
-        }
-    }
-    let docks = dock_buttons(r);
-    sep(p, docks[0].1.x0 - 6.0);
-    for (b, br) in docks {
-        let on = match b {
-            DockButton::Left => f.dock.side_open(Side::Left),
-            DockButton::Panel => f.dock.zoom != Some(Zoom::Main) && f.dock.panel_open,
-        };
-        if hover(br) {
-            p.rect(br, c.bg_control);
-        }
-        dock::draw_glyph(p, b, br.inset(-2.0), on, if on { c.text_strong } else { c.text_secondary });
-    }
-    sep(p, tops[3].1.x0 - 6.0);
-    // MIDI map mode, a text button as Live's "MIDI" switch
-    let mr = tops[3].1;
-    let on = f.midi_map.is_some();
-    if on {
-        p.rect(mr, c.accent_primary.alpha(0.2));
-    } else if hover(mr) {
-        p.rect(mr, c.bg_control);
-    }
-    let ink = if on {
-        c.accent_primary
-    } else if hover(mr) {
-        c.text_max
-    } else {
-        c.text_strong
-    };
-    p.text(mr.center().x, mr.center().y, "midi", &TextStyle::mono(11.0, ink), Align::Center);
-    for (b, br) in &tops[4..] {
-        let ic = match b {
-            TopButton::Undo => Icon::Undo,
-            TopButton::Redo => Icon::Redo,
-            _ => Icon::Gear,
-        };
-        let open = *b == TopButton::Settings && f.settings.is_some();
-        bar_button(p, th, *br, ic, open.then_some(c.accent_primary), hover(*br));
-    }
+    let uw = p.text(l.tempo.x1 - 8.0, cy, "bpm", &TextStyle::mono(11.0, c.text_secondary), Align::Right);
+    let st = TextStyle::mono(13.0, c.text_strong);
+    p.text(l.tempo.x1 - 14.0 - uw, cy, &format!("{bpm:.2}"), &st, Align::Right);
+    p.text(l.metre.center().x, cy, &format!("{}/{}", sig.num, sig.den), &st, Align::Center);
 }
 
 /// Draws a whole frame of `w`×`h` logical pixels into `scene`.
 pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: f64, h: f64) -> Drawn {
     let mut p = Painter { scene, fonts };
     let sl = ShellLayout::new(w, h, &f.dock);
-    // the window shows through the gaps between areas as thin dividers
-    p.rect(Rect::new(0.0, 0.0, w, h), th.c.bg_overlay);
+    // the window shows through the gaps between areas as hairlines
+    p.rect(Rect::new(0.0, 0.0, w, h), th.c.border_default);
     topbar(&mut p, th, f, sl.topbar);
     let al = ArrangeLayout::new(f.doc, f.arrange, sl.arrange);
     let mut gl = None;
@@ -632,9 +446,6 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
             }
         }
     }
-    if sl.main_shown() {
-        crate::area::finish(&mut p, th, sl.arrange);
-    }
     let mut ml = None;
     let mut rl = None;
     let mut ae = None;
@@ -643,22 +454,12 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
     let mut cg = None;
     let mut mc = None;
     let mut bk = None;
-    let mut ol = None;
     let mut br = None;
     let on_screen = match f.view {
         MainView::Grid(g) => Some(g),
         MainView::Arrange => None,
     };
-    if sl.panel.height() > 0.0 && !sl.panel_open() {
-        // collapsed: the header, to click and bring it back
-        p.clip(sl.panel, |p| {
-            let (bar, x) = crate::panel::draw_bar(p, th, sl.panel, f.panel);
-            let hint = if cfg!(target_os = "macos") { "cmd j: open" } else { "ctrl j: open" };
-            p.text(x, bar.center().y, hint, &TextStyle::mono(11.0, th.c.text_secondary), Align::Left);
-            dock::draw_panel_buttons(p, th, sl.panel, &f.dock);
-        });
-        crate::area::finish(&mut p, th, sl.panel);
-    } else if sl.panel.height() > 0.0 {
+    if sl.panel.height() > 0.0 {
         p.clip(sl.panel, |p| match f.panel {
             PanelView::Clip => {
                 let clip = f.arrange.selected_clip;
@@ -689,8 +490,6 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
                 ml = Some(mixer::draw(p, th, f.doc, f.arrange.selected_track, f.levels, f.mixer_scroll, sl.panel))
             }
         });
-        p.clip(sl.panel, |p| dock::draw_panel_buttons(p, th, sl.panel, &f.dock));
-        crate::area::finish(&mut p, th, sl.panel);
     }
     for (side, r) in [(Side::Left, sl.left)] {
         let Some(r) = r else { continue };
@@ -708,23 +507,13 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
                 });
             }
             EditorType::Browser => {
-                let track = f.arrange.selected_track.and_then(|t| f.doc.tracks.get(&t)).map(|t| t.name.as_str());
-                p.clip(r, |p| br = Some(crate::browser::draw(p, th, f.browser, track, r)));
-            }
-            EditorType::Outliner => {
-                let (folded, sel, scroll) = (&f.arrange.collapsed, f.arrange.selected_track, f.outline_scroll);
-                p.clip(r, |p| ol = Some(crate::outliner::draw(p, th, f.doc, folded, sel, scroll, r)));
+                p.clip(r, |p| br = Some(crate::browser::draw(p, th, f.browser, r)));
             }
             _ => p.clip(r, |p| bk = Some(crate::bank::draw(p, th, f.doc, f.bank, r))),
         }
-        crate::area::finish(&mut p, th, r);
+        dock::draw_side_tabs(&mut p, th, r, f.dock.side_shows(side), f.pointer);
     }
-    strips(&mut p, th, f, &sl);
     status_bar(&mut p, th, f, &sl);
-    // the area with focus: where keys go
-    if let Some(r) = sl.slot_rect(f.focus).filter(|r| r.height() > 0.0) {
-        crate::area::focus(&mut p, th, r);
-    }
     if let Some((clip, at, target)) = f.drag_clip {
         if let Some((r, ok)) = target {
             let col = if ok { th.c.accent_primary } else { th.c.accent_danger };
@@ -735,13 +524,6 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
             Rect::new(at.x - 20.0, at.y - 12.0, at.x - 20.0 + crate::bank::CARD_W, at.y - 12.0 + crate::bank::CARD_H);
         crate::bank::draw_card(&mut p, th, f.doc, clip, ghost, true);
     }
-    let menu = f.menu.and_then(|slot| {
-        let r = sl.slot_rect(slot).filter(|r| r.height() > 0.0)?;
-        let ty = editor_in(f.doc, f.view, f.panel, &f.dock, slot);
-        let m = crate::area::MenuLayout::new(slot, crate::area::pill_rect(r, ty), Rect::new(0.0, 0.0, w, h));
-        crate::area::draw_menu(&mut p, th, &m, ty);
-        Some(m)
-    });
     let pl = f.palette.map(|v| crate::palette::draw(&mut p, th, f.doc, v, Rect::new(0.0, 0.0, w, h)));
     if let Some(m) = f.context {
         crate::context::draw(&mut p, th, m, f.pointer);
@@ -760,147 +542,85 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
         macros: mc,
         palette: pl,
         bank: bk,
-        outline: ol,
         browser: br,
         settings: st,
-        menu,
     }
 }
 
-/// Draws the edge strips' icons, the open ones lit.
-fn strips(p: &mut Painter<'_>, th: &Theme, f: &Frame<'_>, sl: &ShellLayout) {
-    let c = &th.c;
-    if sl.strip_left.width() < 8.0 {
-        return;
-    }
-    p.rect(sl.strip_left, c.bg_base);
-    let d = &f.dock;
-    for (target, ty, r) in strip_buttons(sl) {
-        let on = match target {
-            StripTarget::Side(s) => d.side_open(s) && d.side_shows(s) == ty,
-            StripTarget::Panel => sl.panel_open() && f.panel.editor() == ty,
-        };
-        if on {
-            p.rrect(r, 6.0, c.bg_raised);
-            let bar = Rect::new(r.x0 - 4.0, r.y0 + 6.0, r.x0 - 2.0, r.y1 - 6.0);
-            p.rect(bar, c.accent_primary);
-        }
-        let col = if on { c.text_max } else { c.text_secondary };
-        icons::draw(p, ty.icon(), Rect::from_center_size(r.center(), (15.0, 15.0)), col);
-    }
-    // a rule between the sidebar editors and the bottom panel's
-    let y = strip_buttons(sl)
-        .iter()
-        .filter(|(t, _, _)| *t == StripTarget::Panel)
-        .map(|(_, _, r)| r.y0)
-        .fold(f64::MAX, f64::min);
-    p.hline(sl.strip_left.x0 + 9.0, sl.strip_left.x1 - 9.0, y - 6.0, c.border_default);
+/// A button at the right end of the bottom bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BottomButton {
+    /// Show an editor in the bottom panel, or close it when it shows there.
+    Show(PanelView),
+    /// Open the selected track's patch, or go back to the song.
+    Patch,
 }
 
-/// What the status bar says about the area under the pointer.
-fn hint(ty: EditorType) -> &'static str {
-    match ty {
-        EditorType::Arrange => {
-            "drag clips (up or down to other tracks) · shift-click adds · drag empty space to select a range · ctrl e split · ctrl c / v · ctrl d duplicate · drag the loop brace · right-click for more"
-        }
-        EditorType::SourceGrid | EditorType::InstrumentGrid | EditorType::FxGrid => {
-            "drag from an out port to an in port of the same colour · drag a wire off to unplug · delete removes a module"
-        }
-        EditorType::Clip => {
-            "click to draw · drag to move, edges to resize · double-click deletes · ctrl wheel: zoom · alt wheel: row height · shift wheel: scroll"
-        }
-        EditorType::Mixer => {
-            "drag faders and knobs · shift: fine · double-click resets · src / ins / fx open patch zones"
-        }
-        EditorType::Bank => "drag a clip onto its lane or a slot · double-click places it at the playhead · + new clip",
-        EditorType::Inspector => "drag a macro · learn maps the next touched parameter · click a heading to fold it",
-        EditorType::Outliner => "click selects · double-click opens the track · chevrons fold groups · m / s",
-        EditorType::Browser => "click the search field to type · double-click or + adds to the selected track",
-    }
-}
-
-/// The status bar's detail-view selector at its right end, as in Live:
-/// what the bottom panel shows.
-pub fn status_tabs(sl: &ShellLayout) -> [(PanelView, Rect); 2] {
+/// Where the bottom bar's buttons are: what the panel shows, then the
+/// expand icon in the corner.
+pub fn bottom_buttons(sl: &ShellLayout) -> [(BottomButton, Rect); 3] {
     let r = sl.status;
-    let (y0, y1) = (r.y0 + 3.0, r.y1 - 3.0);
-    let x1 = r.x1 - 6.0;
-    [(PanelView::Clip, Rect::new(x1 - 112.0, y0, x1 - 56.0, y1)), (PanelView::Mixer, Rect::new(x1 - 56.0, y0, x1, y1))]
+    let x = r.x1 - 34.0;
+    [
+        (BottomButton::Show(PanelView::Clip), Rect::new(x - 142.0, r.y0 + 1.0, x - 76.0, r.y1)),
+        (BottomButton::Show(PanelView::Mixer), Rect::new(x - 76.0, r.y0 + 1.0, x, r.y1)),
+        (BottomButton::Patch, Rect::new(x, r.y0 + 1.0, r.x1, r.y1)),
+    ]
 }
 
-/// Draws the status bar: hints for the area under the pointer, then the
-/// project and the audio device.
+/// Draws the bottom bar: the project and the audio device on the left (map
+/// mode says what it waits for there), what the panel shows on the right.
 fn status_bar(p: &mut Painter<'_>, th: &Theme, f: &Frame<'_>, sl: &ShellLayout) {
     let c = &th.c;
     let r = sl.status;
-    p.rect(r, c.bg_base);
-    p.hline(r.x0, r.x1, r.y0, c.border_subtle);
-    let cy = r.center().y;
-    let st = TextStyle::sans(11.0, c.text_secondary);
-    let keys = "ctrl space maximize · ctrl j panel · ctrl k commands";
-    // the detail view: what the bottom panel shows
-    let tabs = status_tabs(sl);
-    for (v, tr) in tabs {
-        let on = sl.panel_open() && f.panel == v;
+    p.rect(r, c.bg_surface);
+    p.hline(r.x0, r.x1, r.y0, c.border_default);
+    let cy = r.center().y + 0.5;
+    let buttons = bottom_buttons(sl);
+    for (b, br) in buttons {
+        let on = match b {
+            BottomButton::Show(v) => sl.panel_open() && f.panel == v,
+            BottomButton::Patch => matches!(f.view, MainView::Grid(_)),
+        };
         if on {
-            p.rect(tr, c.accent_primary.alpha(0.2));
-        } else if tr.contains(f.pointer) {
-            p.rect(tr, c.bg_control);
+            p.rect(br, c.bg_press);
+        } else if br.contains(f.pointer) {
+            p.rect(br, c.bg_hover);
         }
-        let col = if on { c.accent_primary } else { c.text_strong };
-        icons::draw(p, v.editor().icon(), Rect::new(tr.x0 + 7.0, cy - 5.0, tr.x0 + 17.0, cy + 5.0), col);
-        p.text(tr.x0 + 22.0, cy, v.editor().label(), &TextStyle::sans(11.0, col), Align::Left);
+        let ink = if on { c.accent_primary } else { c.text_strong };
+        match b {
+            BottomButton::Show(v) => {
+                icons::draw(p, v.editor().icon(), Rect::new(br.x0 + 11.0, cy - 6.0, br.x0 + 23.0, cy + 6.0), ink);
+                p.text(br.x0 + 28.0, cy, v.editor().label(), &TextStyle::sans(12.0, ink), Align::Left);
+            }
+            BottomButton::Patch => icons::draw(p, Icon::Expand, Rect::from_center_size(br.center(), (14.0, 14.0)), ink),
+        }
     }
-    // the selected track, then the project and the device
-    let mut rx = tabs[0].1.x0 - 12.0;
-    if let Some(t) = f.arrange.selected_track.and_then(|t| f.doc.tracks.get(&t)) {
-        let w = p.text(rx, cy, &t.name, &TextStyle::sans(11.0, c.text_strong), Align::Right);
-        p.rect(Rect::new(rx - w - 14.0, cy - 4.0, rx - w - 6.0, cy + 4.0), th.track(t.color.0));
-        rx -= w + 26.0;
-        p.vline(rx + 6.0, cy - 6.0, cy + 6.0, c.border_default);
-    }
-    // the MIDI light, as in Live's top right
+    let mut x = r.x0 + 10.0;
+    let mut x1 = buttons[0].1.x0 - 12.0;
+    // the MIDI light
     if let Some(lit) = f.midi {
         let col = if lit { c.accent_primary } else { c.text_secondary };
-        let w = p.text(rx, cy, "midi", &TextStyle::mono(10.0, col), Align::Right);
-        let dot = Rect::new(rx - w - 12.0, cy - 3.0, rx - w - 6.0, cy + 3.0);
-        p.rrect(dot, 3.0, if lit { c.accent_primary } else { c.border_default });
-        rx -= w + 22.0;
-        p.vline(rx + 6.0, cy - 6.0, cy + 6.0, c.border_default);
+        let w = p.text(x1, cy, "midi", &TextStyle::mono(11.0, col), Align::Right);
+        let dot = Rect::new(x1 - w - 12.0, cy - 3.0, x1 - w - 6.0, cy + 3.0);
+        p.rrect(dot, 3.0, if lit { c.accent_primary } else { c.border_strong });
+        x1 -= w + 24.0;
     }
-    let edited = if f.edited { " •" } else { "" };
-    let right = format!("{}{edited} · {} · {:.0}%", f.name, f.status, f.ui_scale * 100.0);
-    let rw = p.text(rx, cy, &right, &st, Align::Right) + (r.x1 - rx) - 12.0;
-    let slot = sl.slot_at(f.pointer).unwrap_or(f.focus);
-    let ty = editor_in(f.doc, f.view, f.panel, &f.dock, slot);
-    let x = r.x0 + 12.0;
-    let label = if f.midi_map.is_some() { "midi map" } else { ty.label() };
-    let lw = p.text(x, cy, label, &TextStyle::sans(11.0, c.accent_primary).medium(), Align::Left);
-    let room = r.x1 - 24.0 - rw - (x + lw + 10.0);
-    let text = match &f.midi_map {
-        // map mode says what it waits for instead of the area's hints
-        Some(Some(name)) => format!("{name} · move a knob or fader on your controller to map it · esc done"),
-        Some(None) => "click a knob, fader or macro, then move a control on your controller · esc done".to_string(),
-        None => format!("{} · {keys}", hint(ty)),
-    };
-    let st = if f.midi_map.is_some() { TextStyle::sans(11.0, c.text_strong) } else { st };
-    p.text_fit(x + lw + 10.0, cy, &text, &st, room);
-}
-
-/// What the main view shows, as an editor type.
-pub fn main_editor(_doc: &Document, view: MainView) -> EditorType {
-    match view {
-        MainView::Arrange => EditorType::Arrange,
-        MainView::Grid(_) => EditorType::InstrumentGrid,
-    }
-}
-
-/// What the area `slot` shows.
-pub fn editor_in(doc: &Document, view: MainView, panel: PanelView, d: &Dock, slot: Slot) -> EditorType {
-    match slot {
-        Slot::Main => main_editor(doc, view),
-        Slot::Panel => panel.editor(),
-        Slot::Left => d.side_shows(Side::Left),
+    let small = TextStyle::mono(11.0, c.text_secondary);
+    match &f.midi_map {
+        Some(picked) => {
+            let label = TextStyle::sans(12.0, c.accent_primary).medium();
+            x += p.text(x, cy, "midi map", &label, Align::Left) + 10.0;
+            let text = match picked {
+                Some(name) => format!("{name} · move a knob or fader on your controller to map it · esc done"),
+                None => "click a knob, fader or macro, then move a control on your controller · esc done".into(),
+            };
+            p.text_fit(x, cy, &text, &TextStyle::sans(12.0, c.text_strong), x1 - x);
+        }
+        None => {
+            let edited = if f.edited { " •" } else { "" };
+            p.text_fit(x, cy, &format!("{}{edited} · {}", f.name, f.status), &small, x1 - x);
+        }
     }
 }
 

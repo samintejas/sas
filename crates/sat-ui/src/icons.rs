@@ -42,6 +42,10 @@ pub enum Icon {
     Search,
     /// Gear.
     Gear,
+    /// Two sliders lying down (settings).
+    Settings,
+    /// Arrows to two corners (open the patch).
+    Expand,
     /// Pencil.
     Pencil,
     /// Pointer arrow.
@@ -50,8 +54,6 @@ pub enum Icon {
     Pulse,
     /// Power switch (bypass).
     Power,
-    /// A tree of rows (outliner).
-    Tree,
     /// Cards (clip bank).
     Cards,
     /// A knob (inspector).
@@ -186,6 +188,18 @@ pub fn draw(p: &mut Painter<'_>, icon: Icon, r: Rect, c: Rgba) {
                 p.line(pt(0.45 * a.cos(), 0.45 * a.sin()), pt(0.7 * a.cos(), 0.7 * a.sin()), 1.6, c);
             }
         }
+        Icon::Settings => {
+            for (y, x) in [(-0.38, -0.25), (0.38, 0.25)] {
+                p.line(pt(-0.65, y), pt(0.65, y), w, c);
+                p.line(pt(x, y - 0.26), pt(x, y + 0.26), w, c);
+            }
+        }
+        Icon::Expand => {
+            p.polyline(&[pt(0.1, -0.65), pt(0.65, -0.65), pt(0.65, -0.1)], w, c);
+            p.polyline(&[pt(-0.1, 0.65), pt(-0.65, 0.65), pt(-0.65, 0.1)], w, c);
+            p.line(pt(0.65, -0.65), pt(0.12, -0.12), w, c);
+            p.line(pt(-0.65, 0.65), pt(-0.12, 0.12), w, c);
+        }
         Icon::Pencil => {
             p.line(pt(-0.5, 0.5), pt(0.45, -0.45), 2.0, c);
             p.line(pt(-0.6, 0.6), pt(-0.45, 0.45), 1.0, c);
@@ -215,15 +229,6 @@ pub fn draw(p: &mut Painter<'_>, icon: Icon, r: Rect, c: Rgba) {
                 .collect();
             p.polyline(&pts, w, c);
             p.line(pt(0.0, -0.7), pt(0.0, -0.1), w, c);
-        }
-        Icon::Tree => {
-            for (i, x) in [-0.6, -0.25, -0.25, -0.6].iter().enumerate() {
-                let y = -0.55 + i as f64 * 0.37;
-                p.circle(pt(*x, y), 0.09 * s, c);
-                p.line(pt(x + 0.2, y), pt(0.65, y), w, c);
-            }
-            p.line(pt(-0.6, -0.45), pt(-0.6, 0.0), 1.0, c);
-            p.line(pt(-0.6, -0.18), pt(-0.35, -0.18), 1.0, c);
         }
         Icon::Cards => {
             for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {

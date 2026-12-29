@@ -65,7 +65,7 @@ pub fn tab(p: &mut Painter<'_>, th: &Theme, x: f64, r: Rect, icon: Option<Icon>,
 
 /// Draws the panel background and its area header; returns the header bar
 /// and the x where view-specific content can start.
-pub fn draw_bar(p: &mut Painter<'_>, th: &Theme, r: Rect, view: PanelView) -> (Rect, f64) {
+pub fn draw_bar(p: &mut Painter<'_>, th: &Theme, r: Rect) -> (Rect, f64) {
     crate::area::region(p, th, r);
-    crate::area::header(p, th, r, view.editor())
+    crate::area::header(p, th, r)
 }

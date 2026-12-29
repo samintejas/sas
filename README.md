@@ -44,7 +44,7 @@ track's fx grid (eq, comp with side chain, gate with key input, drive,
 crush, filter, chorus, flanger, phaser, tremolo/auto-pan, ring mod, delay,
 reverb, utility, limiter, split and mix) runs between its sound and its strip, buses and the
 master included. Every grid has 16 macros: each drives one or more of its
-grid's parameters over a range, and the inspector (right sidebar) shows the
+grid's parameters over a range, and the inspector (a tab of the left sidebar) shows the
 selected track's macros with its fader and pan. Knobs, macros and bypass
 switches change the sound live while it plays. The demo song is made with
 built-in modules only (its vocal is a sampler playing a generated "ah"),
@@ -200,7 +200,7 @@ its own without its group's fx. Silent parts get no file.
 | `sat-compile` | document → schedule: track tree, solo, sends, placements and looping clips, audio clip comps, instrument patches, samplers and fx chains from their grids, live parameter mapping, offline render with tail, stems | done |
 | `sat-disk` | WAV import and export (hound), the open project's pool of decoded sounds, writing sounds into the bundle, waveform peaks | in progress |
 | `sat-modules` | built-in modules and their parameter specs: source modules (which editor each opens, the euclid generator, the drum kit, the hand-edit layer), instrument and fx modules, the default voice patch, fx chains and insertion, patching rules | in progress |
-| `sat-theme` | Dots design tokens (`assets/dots/tokens.json`) generated into a Rust `Palette`, plus spacing, radius and type scales | done |
+| `sat-theme` | Dots design tokens (`assets/dots/tokens.json`) generated into a Rust `Palette`, the app's themes (`Look`), plus spacing, radius and type scales | done |
 | `sat-ui` | vello + parley painter, top bar, arrange view, source grid, piano roll, step editors, mixer, shared controls (faders, knobs, meters), hit-testing, headless GPU rendering | in progress |
 | `sat-plug` | CLAP hosting: host processes, the shared-memory block exchange with a time budget, crash and hang detection, the crash-test plugin | in progress |
 | `sat-testplug` | the crash-test plugin as a `.clap` library | done |
@@ -266,31 +266,29 @@ the budget the demo set takes, per callback size:
 | Keys and mouse | Does |
 |---|---|
 | Space, Shift+Space, Home, `l` | play, or stop and go back to where play started (clicking the ruler while playing moves that point); pause where it is; back to the start; loop on / off. Settings › editing swaps Space and Shift+Space |
-| top bar: stop, play, record, loop | stop (again: back to the start), play / pause, record onto the armed tracks (arming the selected track if none is; starts the transport; again: stop recording, keep playing), loop on / off |
+| top bar: play, stop, record, loop, metronome | play / pause, stop (again: back to the start), record onto the armed tracks (arming the selected track if none is; starts the transport; again: stop recording, keep playing), loop on / off, clicks on / off; right-click record or the metronome for count-in, record quantize and overdub |
+| top bar: drag the tempo, double-click it | change the tempo at the playhead (Shift: hundredths); type one (a bare number in the palette is a tempo) |
 | an armed track's in / auto / off | monitor its input always, while stopped or recording, or never |
 | audio clip panel: drag gain, fade in, fade out, xfade, bpm or pitch up / down, double-click | change it (shift for fine steps), reset it |
-| Ctrl+K (Cmd+K), or the search box | the command palette: type part of a track's name and what to open (`bass fx`, `vox ins`, `mixer`), arrows and Enter to run |
-| Ctrl+1 to Ctrl+5 | session, arrangement, and the selected track's source, instrument or fx grid |
+| Ctrl+K (Cmd+K), or the top bar's search icon | the command palette: type part of a track's name and what to open (`bass fx`, `vox ins`, `mixer`, `96` for a tempo), arrows and Enter to run |
+| 1, 3, 4, or the bottom bar's buttons | show the clip editor or the mixer in the bottom panel (again: close it); open the selected track's patch, or go back to the song. While the chord editor has the focus the numbers play its chords |
+| the tabs at the top of the left sidebar | clips, browser, or the inspector with the selected track's macros |
 | `[` / `]`, Alt+Up / Alt+Down | select the previous / next track; in a grid, show the previous / next track's grid of the same kind |
-| a grid's ‹ › buttons and source / instrument / fx tabs | step to a neighbouring track's grid, or switch to another of this track's grids |
+| the patch header's ‹ › buttons | step to a neighbouring track's patch |
 | a mixer strip's src / ins / fx buttons, double-click a strip, a track header or a session column header | open that track's grid (double-click opens a track's instrument, a bus's fx) |
 | click a mixer strip, or a track in the list beside a grid, while a grid is shown | the grid follows to that track (its fx grid if it has none of that kind); the list's m / s buttons mute and solo |
-| Esc in a grid with nothing selected, or its back button | back to the arrangement or session it was opened from |
-| an area's editor-type button (left of its header) | swap what the area shows: arrange, session or a grid in the main view; clip editor or mixer in the bottom panel; clip bank or inspector in either sidebar |
-| the icon strips at the window's left and right edges | open the browser, clip bank, outliner or inspector in that side's sidebar (click again to close); the icons at the foot of the left strip open the mixer or clip editor in the bottom panel |
-| outliner: chevron, m / s, click, double-click | fold a group (the arrangement folds with it), mute / solo, select, open the track |
+| Esc in a grid with nothing selected | back to the arrangement or session it was opened from |
 | browser: click the search field and type, enter, double-click or + | filter, add the first match / the item to the selected track (into the grid where it belongs) or add a track |
-| top bar: folder, gear, undo / redo, pulse | show the browser, open settings (also ctrl ,), undo / redo, audio settings |
-| status bar: clip / mixer (right end) | show that editor in the bottom panel, or collapse it when it already shows |
+| top bar: sidebar icon, file, search, sliders | show or hide the left sidebar, open the File menu, the command palette, settings (also ctrl ,) |
+| settings › interface › theme | carbon light (the default), carbon, graphite or dark |
 | session: + scene, + track | add a scene or a track in the empty rows and columns |
 | a section heading in the inspector or a track heading in the clip bank | fold it away or back |
 | Ctrl+= / Ctrl+- / Ctrl+0 | interface scale up / down / back to 90% (a window opens a little under the display's scale so more fits) |
 | Tab | switch the bottom panel between the clip editor and the mixer (a collapsed panel opens) |
-| the bottom panel's height | each editor keeps its own: the piano roll, audio editor and mixer remember the height you drag them to, step editors fit their content; the panel eases between them |
 | drag the bottom panel's top edge or a sidebar's inner edge | resize it; dragged far enough it collapses or closes; double-click the edge to collapse or close |
-| Ctrl+J, or the panel's chevron | collapse the bottom panel to its tab bar, or open it |
-| Ctrl+B / Ctrl+Alt+B, or the top bar's layout buttons | show or hide the clip bank (left sidebar) / the inspector with the selected track's macros (right sidebar) |
-| Ctrl+Space, or double-click the panel's tab bar | maximize the area under the pointer: the bottom panel over the main view, or the main view over everything; again restores |
+| Ctrl+J | close the bottom panel, or open it |
+| Ctrl+B | show or hide the left sidebar |
+| Ctrl+Space, or double-click the panel's header | maximize the area under the pointer: the bottom panel over the main view, or the main view over everything; again restores |
 | drag a fader or knob | set level, pan or a send (Shift for fine steps, double-click to reset); one drag is one undo step |
 | right-click a mixer strip's send knob | automate it, or take it before / after the fader |
 | click a strip's peak number or clip light, or the loudness readout | reset it |
@@ -333,7 +331,6 @@ the budget the demo set takes, per callback size:
 | piano roll: the quantise button, Q, the inspector's quantize page | quantize the selection (all notes when none is selected) to 1/32–1/4 or 1/16 and 1/8 triplets, by a strength, with swing on the off-beats, starts and/or ends, and an optional humanize that loosens timing and velocity afterwards |
 | piano roll: the lane chooser (vel, pan, gain, and the clip's gain and pan envelopes), alt-drag a note stem | edit each note's velocity, pan or gain; alt-drag sets the range around it that a value is picked from every time the note plays (the engine rolls it per play, so loops never repeat exactly) |
 | piano roll: the dice button, the inspector's randomize page | every play: set the selected notes' (or all notes') velocity, pan and gain ranges and chance with sliders; now: scatter velocity, chance, timing (up to a grid step), length, pitch (up to an octave, or seven degrees in key), pan and gain once, in one undo step; double-click a slider to turn it off |
-| top bar view buttons, "open source grid", "‹ arrange" | switch between the session, the arrangement and the selected track's source, instrument or fx grid |
 | session: a clip's triangle, a scene, a group's cell | launch it on the next bar (starting the transport if stopped); a scene launches its row and stops tracks with an empty slot |
 | session: a clip's name, an empty slot or stop button, stop all, back to arrangement | select it, stop that track (or group), stop everything, play the arrangement again |
 | source grid: drag a module's header, drag a parameter row, drag the canvas or wheel | move the module, change the value, pan |
@@ -344,7 +341,7 @@ the budget the demo set takes, per callback size:
 | an audio clip's take lane: click, or drag along it | play that take over the comp segment under the click, or over the dragged range (snapped to sixteenths) |
 | an audio clip's square fade handles | drag the fade in or out |
 | sampler: click its waveform | load a WAV (white line: where notes start; amber: where the loop starts) |
-| inspector (right sidebar): drag a macro, learn, click an empty macro, open | play it; map the next touched parameter (in any grid or the euclid editor) to a free macro, click a macro to clear it; start learning; show that grid |
+| inspector (a tab of the left sidebar): drag a macro, learn, click an empty macro, open | play it; map the next touched parameter (in any grid or the euclid editor) to a free macro, click a macro to clear it; start learning; show that grid |
 | a parameter row with a macro badge (m1–m16) | drag it to play its macro |
 | fx grid: + module, the power icon, dragging between ports | add an effect just before out (an empty grid gets its in and out), bypass it, reroute (split, mix, side chain) |
 | euclid: a lane's settings, its dot, + lane, x | drag note, steps, pulses, rotation, accents, rate, velocity, swing or gate; mute it; add a lane (the next drum rack pad); remove it. A lane with 0 pulses is a plain step row |

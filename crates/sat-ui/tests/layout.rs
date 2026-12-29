@@ -732,7 +732,6 @@ mod patch {
         assert_eq!(l.hit(eu.params[1].1.center()), PatchHit::Param(eu.module, "hits"));
         assert_eq!(l.hit(eu.preview.unwrap().center()), PatchHit::Module(eu.module));
         assert!(cards[1].plays.is_none(), "the unwired euclid feeds nothing");
-        assert_eq!(l.hit(l.back.center()), PatchHit::Back);
         assert_eq!(l.hit(l.add_module.center()), PatchHit::AddModule);
         assert_eq!(l.hit(Point::new(l.canvas.x1 - 400.0, l.canvas.y1 - 60.0)), PatchHit::Canvas);
         // one canvas: no tabs, strip, track list or clip list
@@ -1088,4 +1087,49 @@ fn zoom_to_a_range_fills_the_timeline_and_goes_back() {
     let t = tick_at(&st, 700.0);
     st.zoom_at(2.0, 700.0, x0);
     assert!((tick_at(&st, 700.0) - t).abs() < 2.0);
+}
+
+mod shell_bars {
+    use sat_ui::area::EditorType;
+    use sat_ui::dock::{Dock, side_tabs};
+    use sat_ui::shell::{ShellLayout, bottom_buttons, top_buttons, transport};
+    use vello::kurbo::Rect;
+
+    fn apart(rects: &[Rect], within: Rect) {
+        for (i, a) in rects.iter().enumerate() {
+            assert!(a.x0 >= within.x0 && a.x1 <= within.x1 && a.y0 >= within.y0 && a.y1 <= within.y1, "{a:?}");
+            assert!(rects[i + 1..].iter().all(|b| a.intersect(*b).is_zero_area()), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn bar_buttons_never_overlap_even_in_a_narrow_window() {
+        for w in [900.0, 1440.0, 2560.0] {
+            let sl = ShellLayout::new(w, 900.0, &Dock::default());
+            let t = transport(sl.topbar);
+            let mut top: Vec<Rect> = top_buttons(sl.topbar).iter().map(|(_, r)| *r).collect();
+            top.extend(t.buttons.iter().map(|(_, r)| *r));
+            top.extend([t.pos, t.tempo, t.metre]);
+            apart(&top, sl.topbar);
+            apart(&bottom_buttons(&sl).map(|(_, r)| r), sl.status);
+        }
+    }
+
+    #[test]
+    fn a_closed_panel_leaves_its_room_to_the_song() {
+        let open = ShellLayout::new(1440.0, 900.0, &Dock::default());
+        let shut = ShellLayout::new(1440.0, 900.0, &Dock { panel_open: false, ..Dock::default() });
+        assert!(open.panel_open() && !shut.panel_open());
+        assert_eq!(shut.panel.height(), 0.0);
+        assert_eq!(shut.arrange.y1, shut.status.y0);
+    }
+
+    #[test]
+    fn the_sidebar_tabs_fill_its_top() {
+        let left = ShellLayout::new(1440.0, 900.0, &Dock::default()).left.unwrap();
+        let tabs = side_tabs(left);
+        assert_eq!(tabs[0].0, EditorType::Bank);
+        assert_eq!((tabs[0].1.x0, tabs.last().unwrap().1.x1), (left.x0, left.x1));
+        apart(&tabs.iter().map(|(_, r)| *r).collect::<Vec<_>>(), left);
+    }
 }

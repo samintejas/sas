@@ -1,12 +1,11 @@
 //! Docked panels around the main view, in the manner of VS Code and Blender.
 //!
 //! - The **bottom panel** holds the editors that gain from room: the clip
-//!   editor and the mixer. Drag its top edge to resize it, collapse it to its
-//!   tab bar (ctrl j, or its chevron), or maximize it over the main view
-//!   (ctrl space over it, or its maximize button).
-//! - The **left sidebar** holds the clip bank, a list that reads best tall and
-//!   narrow, next to the lanes its clips are dragged onto (ctrl b).
-//!   It can also show the browser, the outliner or the inspector (macros).
+//!   editor and the mixer. The bottom bar's buttons show them; drag its top
+//!   edge to resize it, close it with ctrl j, or maximize it over the main
+//!   view with ctrl space over it.
+//! - The **left sidebar** holds the clips, next to the lanes they are dragged
+//!   onto (ctrl b), or the browser or the inspector, by the tabs at its top.
 //!
 //! The sidebar resizes from its inner edge and closes when dragged narrow.
 //! Ctrl space over the main view zooms it to fill the window; again restores.
@@ -15,12 +14,11 @@ use sat_theme::{Rgba, Theme};
 use vello::kurbo::{Point, Rect};
 
 use crate::area::EditorType;
-use crate::icons::{self, Icon};
-use crate::paint::{Painter, TextStyle};
+use crate::paint::{Align, Painter, TextStyle};
 use crate::panel::TABS_H;
 
 /// Gap between docked areas; the resize handles sit in it.
-pub const GAP: f64 = 2.0;
+pub const GAP: f64 = 1.0;
 /// How far either side of a gap a press grabs its handle.
 pub const GRAB: f64 = 3.0;
 /// Narrowest a sidebar can be; dragged below `SIDE_CLOSE` it closes.
@@ -86,7 +84,7 @@ pub struct Dock {
     pub left_open: bool,
     /// Its width.
     pub left_w: f64,
-    /// The bottom panel is open; collapsed, only its header shows.
+    /// The bottom panel is open; closed, the main view has its room.
     pub panel_open: bool,
     /// Its height as drawn: the height of the editor shown.
     pub panel_h: f64,
@@ -229,39 +227,44 @@ impl Dock {
                     // dragging a maximized panel's edge brings the main view back
                     self.zoom = None;
                 }
-                let ph = h - GAP - pt.y;
+                let ph = h - crate::shell::STATUS_H - pt.y;
                 self.panel_open = ph >= PANEL_CLOSE;
                 if self.panel_open {
-                    self.panel_h = ph.clamp(PANEL_MIN, (h - crate::shell::TOPBAR_H - MAIN_MIN).max(PANEL_MIN));
+                    self.panel_h = ph.clamp(
+                        PANEL_MIN,
+                        (h - crate::shell::TOPBAR_H - crate::shell::STATUS_H - MAIN_MIN).max(PANEL_MIN),
+                    );
                 }
             }
         }
     }
 }
 
-/// The bottom panel's own buttons, at the right of its tab bar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PanelButton {
-    /// Maximize over the main view, or restore.
-    Maximize,
-    /// Collapse to the tab bar, or open.
-    Collapse,
+/// The left sidebar's tabs, for a sidebar at `r`, sharing its width.
+pub fn side_tabs(r: Rect) -> Vec<(EditorType, Rect)> {
+    let all = EditorType::choices(crate::area::Slot::Left);
+    let w = r.width() / all.len() as f64;
+    let x = |i: usize| (r.x0 + i as f64 * w).round();
+    all.iter().enumerate().map(|(i, t)| (*t, Rect::new(x(i), r.y0, x(i + 1), r.y0 + TABS_H))).collect()
 }
 
-/// Where the bottom panel's buttons are, for a panel at `r`.
-pub fn panel_buttons(r: Rect) -> [(PanelButton, Rect); 2] {
-    let cy = r.y0 + TABS_H / 2.0;
-    let b = |x1: f64| Rect::new(x1 - 26.0, cy - 11.0, x1, cy + 11.0);
-    [(PanelButton::Maximize, b(r.x1 - 38.0)), (PanelButton::Collapse, b(r.x1 - 8.0))]
+/// Draws the left sidebar's tabs, `shown` underlined.
+pub fn draw_side_tabs(p: &mut Painter<'_>, th: &Theme, r: Rect, shown: EditorType, pointer: Point) {
+    let c = &th.c;
+    p.rect(Rect::new(r.x0, r.y0, r.x1, r.y0 + TABS_H), c.bg_surface);
+    p.hline(r.x0, r.x1, r.y0 + TABS_H - 1.0, c.border_default);
+    for (t, tr) in side_tabs(r) {
+        let on = t == shown;
+        let col = if on || tr.contains(pointer) { c.text_max } else { c.text_secondary };
+        let label = if t == EditorType::Bank { "clips" } else { t.label() };
+        p.text(tr.center().x, tr.center().y, label, &TextStyle::sans(12.0, col), Align::Center);
+        if on {
+            p.rect(Rect::new(tr.x0, tr.y1 - 2.0, tr.x1, tr.y1), c.accent_primary);
+        }
+    }
 }
 
-/// A sidebar's close button, for a sidebar at `r`.
-pub fn close_button(r: Rect) -> Rect {
-    let cy = r.y0 + TABS_H / 2.0;
-    Rect::new(r.x1 - 34.0, cy - 11.0, r.x1 - 8.0, cy + 11.0)
-}
-
-/// The layout toggles in the top bar, left of the search box.
+/// The docked areas a shortcut or command shows and hides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockButton {
     /// The left sidebar.
@@ -270,108 +273,16 @@ pub enum DockButton {
     Panel,
 }
 
-/// Draws a small layout glyph: a window outline with the toggled area
-/// filled when it shows.
-pub fn draw_glyph(p: &mut Painter<'_>, b: DockButton, r: Rect, on: bool, c: Rgba) {
-    let w = Rect::from_center_size(r.center(), (16.0, 13.0));
-    p.rrect_stroke(w, 2.5, 1.0, c);
-    let part = match b {
-        DockButton::Left => Rect::new(w.x0, w.y0, w.x0 + 5.0, w.y1),
-        DockButton::Panel => Rect::new(w.x0, w.y1 - 4.5, w.x1, w.y1),
-    };
+/// Draws the sidebar glyph: a window outline, its left part filled when the
+/// sidebar shows.
+pub fn draw_glyph(p: &mut Painter<'_>, r: Rect, on: bool, c: Rgba) {
+    let w = Rect::from_center_size(r.center(), (14.0, 11.0));
+    p.rrect_stroke(w, 1.0, 1.2, c);
     if on {
-        p.rrect(part, 2.0, c);
+        p.rect(Rect::new(w.x0, w.y0, w.x0 + 5.0, w.y1), c);
     } else {
-        match b {
-            DockButton::Left => p.vline(part.x1, w.y0, w.y1, c),
-            DockButton::Panel => p.hline(w.x0, w.x1, part.y0, c),
-        }
+        p.vline(w.x0 + 5.0, w.y0, w.y1, c);
     }
-}
-
-/// A small square button with a hover-free outline.
-pub fn small_button(p: &mut Painter<'_>, th: &Theme, r: Rect) {
-    p.rrect(r, 5.0, th.c.bg_control);
-    p.rrect_stroke(r.inset(-0.5), 5.0, 1.0, th.c.border_default);
-}
-
-/// Draws the bottom panel's maximize and collapse buttons over its tab bar.
-pub fn draw_panel_buttons(p: &mut Painter<'_>, th: &Theme, r: Rect, dock: &Dock) {
-    let c = &th.c;
-    for (b, br) in panel_buttons(r) {
-        small_button(p, th, br);
-        let k = br.center();
-        match b {
-            PanelButton::Maximize if dock.zoom == Some(Zoom::Panel) => {
-                // restore: two overlapping windows
-                p.rrect_stroke(Rect::new(k.x - 5.0, k.y - 2.0, k.x + 3.0, k.y + 5.0), 1.5, 1.0, c.text_strong);
-                p.polyline(
-                    &[
-                        Point::new(k.x - 2.0, k.y - 3.5),
-                        Point::new(k.x - 2.0, k.y - 5.0),
-                        Point::new(k.x + 5.5, k.y - 5.0),
-                        Point::new(k.x + 5.5, k.y + 2.0),
-                        Point::new(k.x + 4.0, k.y + 2.0),
-                    ],
-                    1.0,
-                    c.text_strong,
-                );
-            }
-            PanelButton::Maximize => {
-                p.rrect_stroke(Rect::from_center_size(k, (11.0, 10.0)), 1.5, 1.0, c.text_strong);
-                p.hline(k.x - 5.5, k.x + 5.5, k.y - 2.5, c.text_strong);
-            }
-            PanelButton::Collapse => {
-                let open = dock.panel_open && dock.zoom != Some(Zoom::Main);
-                let s = if open { 1.0 } else { -1.0 };
-                p.polyline(
-                    &[
-                        Point::new(k.x - 5.0, k.y - 2.5 * s),
-                        Point::new(k.x, k.y + 2.5 * s),
-                        Point::new(k.x + 5.0, k.y - 2.5 * s),
-                    ],
-                    1.4,
-                    c.text_strong,
-                );
-            }
-        }
-    }
-}
-
-/// Draws a sidebar's background and area header: its editor-type button,
-/// an optional swatch and title, a dimmer note clipped at `note_x1`, and the
-/// close button. Returns the header bar.
-#[allow(clippy::too_many_arguments)]
-pub fn side_header(
-    p: &mut Painter<'_>,
-    th: &Theme,
-    r: Rect,
-    ty: crate::area::EditorType,
-    swatch: Option<Rgba>,
-    title: &str,
-    note: &str,
-    note_x1: f64,
-) -> Rect {
-    let c = &th.c;
-    crate::area::region(p, th, r);
-    let (bar, mut x) = crate::area::header(p, th, r, ty);
-    let cy = bar.center().y;
-    if let Some(col) = swatch {
-        p.rrect(Rect::new(x, cy - 5.0, x + 10.0, cy + 5.0), 2.0, col);
-        x += 16.0;
-    }
-    if !title.is_empty() && note_x1 > x {
-        let st = TextStyle::mono(12.0, c.text_strong);
-        let w = (p.fonts.measure(title, &st) as f64).min(note_x1 - x);
-        p.text_fit(x, cy, title, &st, note_x1 - x);
-        x += w + 8.0;
-    }
-    if note_x1 > x {
-        crate::area::note(p, th, x, cy, note, note_x1 - x);
-    }
-    let close = close_button(r);
-    icons::draw(p, Icon::Close, close.inset(-8.0), c.text_secondary);
-    bar
 }
 
 #[cfg(test)]
@@ -387,10 +298,14 @@ mod tests {
         d.drag(Handle::Left, Point::new(60.0, 300.0), 1440.0, 900.0);
         assert!(!d.left_open, "dragged narrow, it closes");
         assert_eq!(d.left_w, 400.0 - GAP, "and remembers its width");
-        d.drag(Handle::Panel, Point::new(500.0, 900.0 - GAP - 400.0), 1440.0, 900.0);
+        d.drag(Handle::Panel, Point::new(500.0, 900.0 - crate::shell::STATUS_H - 400.0), 1440.0, 900.0);
         assert_eq!(d.panel_h, 400.0);
         d.drag(Handle::Panel, Point::new(500.0, 100.0), 1440.0, 900.0);
-        assert_eq!(d.panel_h, 900.0 - crate::shell::TOPBAR_H - MAIN_MIN, "the main view keeps some room");
+        assert_eq!(
+            d.panel_h,
+            900.0 - crate::shell::TOPBAR_H - crate::shell::STATUS_H - MAIN_MIN,
+            "the main view keeps some room"
+        );
         d.drag(Handle::Panel, Point::new(500.0, 880.0), 1440.0, 900.0);
         assert!(!d.panel_open, "dragged low, it collapses");
     }

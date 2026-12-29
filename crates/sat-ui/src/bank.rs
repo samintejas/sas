@@ -7,7 +7,7 @@
 
 use sat_doc::sat_time::PPQ;
 use sat_doc::*;
-use sat_theme::{Rgba, Theme};
+use sat_theme::Theme;
 use vello::kurbo::{Point, Rect};
 
 use crate::icons::{self, Icon};
@@ -204,16 +204,10 @@ pub fn draw_card(p: &mut Painter<'_>, th: &Theme, doc: &Document, clip: ClipId, 
     let col = th.track(cl.color.0);
     let u = uses(doc, clip);
     let faded = if u.unused() { 0.55 } else { 1.0 };
-    p.rrect(r, 1.0, col.mix(Rgba::hex(0x111111), 0.16));
+    p.rrect(r, 1.0, col.mix(th.c.bg_surface, 0.16));
     p.clip(r, |p| {
         p.rect(Rect::new(r.x0, r.y0, r.x1, r.y0 + 16.0), col.alpha(faded));
-        p.text_fit(
-            r.x0 + 6.0,
-            r.y0 + 8.0,
-            &cl.name,
-            &TextStyle::sans(11.0, c.on_accent_primary).medium(),
-            r.width() - 28.0,
-        );
+        p.text_fit(r.x0 + 6.0, r.y0 + 8.0, &cl.name, &TextStyle::sans(11.0, th.on_color).medium(), r.width() - 28.0);
         if sat_modules::live::clip_is_live(doc, clip) {
             crate::session::live_badge(p, th, r.x1 - 4.0, r.y0 + 8.0, true);
         }
@@ -253,11 +247,7 @@ pub fn draw_card(p: &mut Painter<'_>, th: &Theme, doc: &Document, clip: ClipId, 
 pub fn draw(p: &mut Painter<'_>, th: &Theme, doc: &Document, view: &BankView, r: Rect) -> BankLayout {
     let c = &th.c;
     let l = BankLayout::new(doc, view, r);
-    let n = doc.clips.len();
-    let unused = doc.clips.keys().filter(|k| uses(doc, **k).unused()).count();
-    let note = if unused > 0 { format!("{n} · {unused} unused") } else { format!("{n}") };
-    let end = crate::dock::close_button(r).x0 - 6.0;
-    crate::dock::side_header(p, th, r, crate::area::EditorType::Bank, None, "", &format!("{note} clips"), end);
+    crate::area::region(p, th, r);
     p.clip(l.body, |p| {
         for row in &l.rows {
             let Some(t) = doc.tracks.get(&row.track) else { continue };
@@ -281,7 +271,7 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, doc: &Document, view: &BankView, r:
             for card in &row.cards {
                 draw_card(p, th, doc, card.clip, card.rect, view.selected == Some(card.clip));
                 if let Some(d) = card.delete {
-                    icons::draw(p, Icon::Close, d.inset(-4.0), c.on_accent_primary);
+                    icons::draw(p, Icon::Close, d.inset(-4.0), th.on_color);
                 }
             }
             p.hline(row.rect.x0, row.rect.x1, row.rect.y1 - 1.0, c.border_subtle);

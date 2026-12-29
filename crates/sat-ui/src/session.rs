@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use sat_doc::sat_time::Ticks;
 use sat_doc::*;
-use sat_theme::{Rgba, Theme};
+use sat_theme::Theme;
 use vello::kurbo::Rect;
 
 use crate::arrange::TransportView;
@@ -683,7 +683,7 @@ pub fn draw_slot(
             p.rrect(cell, 1.0, if playing { ccol.alpha(0.85) } else { ccol.alpha(0.28) });
             let play_w = PLAY_W.min(cell.height().max(16.0));
             let play_r = Rect::new(cell.x0, cell.y0, cell.x0 + play_w, cell.y1);
-            p.rrect(play_r, 1.0, Rgba::new(0, 0, 0, if playing { 60 } else { 40 }));
+            p.rrect(play_r, 1.0, th.shade(if playing { 60 } else { 40 }));
             let tri = Rect::new(
                 play_r.center().x - 5.0,
                 cell.center().y - 5.0,
@@ -698,7 +698,7 @@ pub fn draw_slot(
                 c.text_secondary
             };
             icons::draw(p, Icon::Play, tri, tcol);
-            let ink = if playing { Rgba::hex(0x0b0b0b) } else { c.text_strong };
+            let ink = if playing { th.on_color } else { c.text_strong };
             if playing && matches!(col, Col::Track(t) if view.overdub.contains(&t)) {
                 // overdubbing: the launch area turns red
                 p.rrect(play_r, 1.0, c.accent_danger.alpha(0.85));
@@ -742,7 +742,7 @@ pub fn draw_slot(
                     cell.x0 + play_w + (cell.width() - play_w) * f,
                     cell.y1 - 1.0,
                 );
-                p.rect(bar, Rgba::hex(0x0b0b0b).alpha(0.6));
+                p.rect(bar, th.on_color.alpha(0.6));
             }
             if queued {
                 p.rrect_stroke(cell.inset(-0.5), 3.0, 1.0, if blink { c.accent_primary } else { c.border_default });
@@ -800,7 +800,7 @@ pub fn draw_slot(
 /// Draws the small "live" tag of a clip that plays live, its right edge at
 /// `x1`, and returns the width it takes (with a gap).
 pub fn live_badge(p: &mut Painter<'_>, th: &Theme, x1: f64, cy: f64, on_color: bool) -> f64 {
-    let st = TextStyle::mono(9.0, if on_color { Rgba::hex(0x0b0b0b) } else { th.c.accent_primary });
+    let st = TextStyle::mono(9.0, if on_color { th.on_color } else { th.c.accent_primary });
     let w = p.fonts.measure("live", &st) as f64 + 8.0;
     let r = Rect::new(x1 - w, cy - 6.5, x1, cy + 6.5);
     p.rrect_stroke(r.inset(-0.5), 3.0, 1.0, st.color.alpha(0.8));

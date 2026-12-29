@@ -181,6 +181,9 @@ pub fn grids_for(doc: &Document, track: Option<TrackId>, on_screen: Option<ZoneI
     if v.is_empty() { t.fx_zones.front().copied().into_iter().collect() } else { v }
 }
 
+/// Height of the row with the track's name and the learn button.
+const NAME_H: f64 = 32.0;
+
 /// Lays out the inspector in the sidebar `r`, scrolled down by `scroll`.
 /// Sections whose bit is set in `folds` show only their heading.
 pub fn layout(
@@ -207,10 +210,10 @@ pub fn layout_with(
     scroll: f64,
     folds: u8,
 ) -> MacroLayout {
-    let close = crate::dock::close_button(r);
-    let cy = r.y0 + TABS_H / 2.0;
-    let learn = Rect::new(close.x0 - 70.0, cy - 10.0, close.x0 - 6.0, cy + 10.0);
-    let body = Rect::new(r.x0, r.y0 + TABS_H, r.x1, r.y1.max(r.y0 + TABS_H));
+    let cy = r.y0 + TABS_H + NAME_H / 2.0;
+    let learn = Rect::new(r.x1 - 74.0, cy - 10.0, r.x1 - 10.0, cy + 10.0);
+    let top = r.y0 + TABS_H + NAME_H;
+    let body = Rect::new(r.x0, top, r.x1, r.y1.max(top));
     let grids = grids_for(doc, track, on_screen);
     let gap = 10.0;
     let inner = Rect::new(body.x0 + 10.0, body.y0, body.x1 - 10.0, body.y1);
@@ -306,8 +309,12 @@ pub fn draw(
     let tr = l.track.and_then(|t| doc.tracks.get(&t));
     let name = tr.map(|t| t.name.as_str()).unwrap_or("no track");
     let swatch = tr.map(|t| th.track(t.color.0));
-    let end = l.learn.x0 - 6.0;
-    crate::dock::side_header(p, th, r, crate::area::EditorType::Inspector, swatch, name, "", end);
+    crate::area::region(p, th, r);
+    let cy = l.learn.center().y;
+    if let Some(col) = swatch {
+        p.rect(Rect::new(r.x0 + 10.0, cy - 5.0, r.x0 + 20.0, cy + 5.0), col);
+    }
+    p.text_fit(r.x0 + 28.0, cy, name, &TextStyle::sans(12.5, c.text_strong).medium(), l.learn.x0 - r.x0 - 36.0);
     // learn button
     let lb = l.learn;
     if learn {
@@ -388,7 +395,7 @@ fn draw_body(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &MacroLayout, l
             let ly = kc.y + KNOB / 2.0 + 12.0;
             match sat_modules::macros::readout(doc, s.grid, *i) {
                 Some((name, value)) => {
-                    controls::knob(p, kc, KNOB, g.macros[*i as usize] as f64, col);
+                    controls::knob(p, th, kc, KNOB, g.macros[*i as usize] as f64, col);
                     if learn {
                         p.circle_stroke(kc, KNOB / 2.0 + 3.0, 1.0, c.accent_primary.alpha(0.5));
                     }
@@ -431,21 +438,21 @@ fn draw_body(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &MacroLayout, l
         p.text(tc.x1 - 12.0, hy, tip, &TextStyle::mono(10.5, c.accent_primary), Align::Right);
     }
     if let Some(tr) = l.track.and_then(|t| doc.tracks.get(&t)).filter(|_| !track_folded) {
-        p.rrect(l.fader, 3.0, Rgba::hex(0x0a0a0a));
-        p.rrect_stroke(l.fader.inset(-0.5), 3.0, 1.0, Rgba::hex(0x262626));
+        p.rrect(l.fader, 3.0, c.bg_base);
+        p.rrect_stroke(l.fader.inset(-0.5), 3.0, 1.0, c.border_default);
         let pos = controls::fader_pos(tr.mixer.gain_db);
         let fy = l.fader_y(pos);
         let fill = Rect::new(l.fader.x0 + 1.0, fy, l.fader.x1 - 1.0, l.fader.y1 - 1.0);
-        p.rrect(fill, 2.0, Rgba::hex(0x4caf50).alpha(0.7));
+        p.rrect(fill, 2.0, c.accent_success.alpha(0.7));
         let cap = Rect::new(l.fader.center().x - 11.0, fy - 5.0, l.fader.center().x + 11.0, fy + 5.0);
-        p.rrect(cap, 2.0, Rgba::hex(0xc8c8c8));
+        p.rrect(cap, 2.0, th.grey(0xc8));
         let lx = l.fader.x1 + 22.0;
         let my = l.fader.center().y;
         p.text(lx, my - 8.0, "level", &TextStyle::mono(11.0, c.text_secondary), Align::Left);
         let db = controls::fmt_db(tr.mixer.gain_db);
         p.text(lx, my + 8.0, &db, &TextStyle::mono(12.0, c.text_strong), Align::Left);
         let kc = Section::knob_center(l.pan);
-        controls::knob(p, kc, KNOB, controls::pan_pos(tr.mixer.pan), Rgba::hex(0xd8d8d8));
+        controls::knob(p, th, kc, KNOB, controls::pan_pos(tr.mixer.pan), c.text_max);
         p.text(kc.x, kc.y + KNOB / 2.0 + 12.0, "pan", &TextStyle::mono(11.0, c.text_secondary), Align::Center);
         let pan = sat_modules::spec::p("pan", "pan", -1.0, 1.0, 0.0, sat_modules::Unit::Pan).show(tr.mixer.pan);
         p.text(kc.x, kc.y + KNOB / 2.0 + 27.0, &pan, &TextStyle::mono(11.0, c.text_strong), Align::Center);
