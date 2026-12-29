@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use sat_modules::preset::{self, Preset};
 
 fn dir() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("sat").join("presets"))
+    Some(crate::places::config()?.join("presets"))
 }
 
 /// Every preset that reads, by name.

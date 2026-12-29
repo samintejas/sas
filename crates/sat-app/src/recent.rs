@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 pub const MAX: usize = 8;
 
 fn path() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("sat").join("recent"))
+    Some(crate::places::config()?.join("recent"))
 }
 
 /// Parses the list, dropping blank lines and repeats.
