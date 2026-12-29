@@ -1375,7 +1375,14 @@ pub fn draw(
     let at = meter.bar_beat(end);
     let bars = at.bar + i64::from(at.beat > 0 || at.tick.0 > 0);
     let left = draw_tools(p, th, doc, st, l);
-    crate::area::note(p, th, hx, b.y0 + TOOLBAR_H / 2.0, &format!("{tracks} tracks · {bars} bars"), left - 12.0 - hx);
+    crate::area::note(
+        p,
+        th,
+        hx,
+        b.y0 + TOOLBAR_H / 2.0,
+        &format!("{} · {}", many(tracks as i64, "track"), many(bars, "bar")),
+        left - 12.0 - hx,
+    );
 
     // the button that adds a track, over the headers
     let at = l.add_track;
@@ -1485,7 +1492,8 @@ pub fn draw(
     let body = Rect::new(l.timeline.x0, l.timeline.y0, l.timeline.x1, b.y1);
     p.clip(body, |p| {
         let tempo = doc.tempo_map().ok();
-        for cb in &l.clips {
+        let shown = |r: Rect| r.y1 >= body.y0 && r.y0 <= body.y1;
+        for cb in l.clips.iter().filter(|c| shown(c.rect)) {
             match (&doc.clips.get(&cb.clip).and_then(|c| c.audio.as_ref()), &tempo) {
                 (Some(a), Some(tempo)) => draw_audio_clip(p, th, doc, st, l, cb, a, tempo, sounds),
                 _ if doc.clips.get(&cb.clip).is_some_and(|c| c.is_auto()) => draw_auto_clip(p, th, doc, st, l, cb),
@@ -1493,7 +1501,7 @@ pub fn draw(
             }
         }
         if let Some(tempo) = &tempo {
-            for k in &l.takes {
+            for k in l.takes.iter().filter(|k| shown(k.rect)) {
                 draw_take(p, th, doc, l, k, tempo, sounds);
             }
         }
@@ -1530,6 +1538,11 @@ pub fn draw(
         p.path(&tri, c.text_max);
     }
     p.vline(l.headers.x1 - 1.0, l.ruler.y0, b.y1, c.border_default);
+}
+
+/// "1 track", "2 tracks".
+fn many(n: i64, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 fn draw_row(

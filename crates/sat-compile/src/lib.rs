@@ -1651,7 +1651,6 @@ fn segments_of(
     let s = |t: i64| tempo.tick_to_sample(Ticks(t), sr).round() as i64;
     let declick = (DECLICK_S * sr).round() as i64;
     let mut out = Vec::new();
-    let mut onset_cache: HashMap<AudioId, Vec<u64>> = HashMap::new();
     for p in placements {
         let Some(c) = doc.clips.get(&p.clip) else { continue };
         let Some(a) = &c.audio else { continue };
@@ -1729,10 +1728,10 @@ fn segments_of(
                     }
                 };
                 // the sound's transients in there, as (clip time, frame)
-                let mut hits = |c0: i64, c1: i64| -> Vec<(f64, u64)> {
-                    onset_cache
-                        .entry(take.audio)
-                        .or_insert_with(|| sat_engine::onsets(sound, 0.5))
+                let hits = |c0: i64, c1: i64| -> Vec<(f64, u64)> {
+                    audio
+                        .stretches
+                        .onsets(sound)
                         .iter()
                         .map(|&f| (w.tick_at_f((f as f64 - take.offset as f64) / rate), f))
                         .filter(|(ct, _)| (c0 as f64..=c1 as f64).contains(ct))

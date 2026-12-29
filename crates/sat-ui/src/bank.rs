@@ -232,7 +232,8 @@ pub fn draw_card(p: &mut Painter<'_>, th: &Theme, doc: &Document, clip: ClipId, 
         } else {
             p.text(body.x0 + 2.0, body.center().y, "not wired", &TextStyle::mono(10.0, c.text_secondary), Align::Left);
         }
-        let bars = cl.length.0 as f64 / (PPQ * 4) as f64;
+        // (a tenth of a bar will do)
+        let bars = (cl.length.0 as f64 / (PPQ * 4) as f64 * 10.0).round() / 10.0;
         let ucol = if u.unused() { c.accent_warning } else { c.text_secondary };
         p.text(r.x0 + 6.0, r.y1 - 7.0, &uses_label(u), &TextStyle::mono(9.5, ucol), Align::Left);
         p.text(r.x1 - 6.0, r.y1 - 7.0, &format!("{bars}b"), &TextStyle::mono(9.5, c.text_secondary), Align::Right);
@@ -250,6 +251,10 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, doc: &Document, view: &BankView, r:
     crate::area::region(p, th, r);
     p.clip(l.body, |p| {
         for row in &l.rows {
+            // (nothing past the edges)
+            if row.rect.y1 < l.body.y0 || row.rect.y0 > l.body.y1 {
+                continue;
+            }
             let Some(t) = doc.tracks.get(&row.track) else { continue };
             let tc = th.track(t.color.0);
             let hy = row.rect.y0 + HEAD_H / 2.0;

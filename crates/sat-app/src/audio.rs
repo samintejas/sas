@@ -61,6 +61,35 @@ pub struct Health {
     lost: AtomicBool,
     /// Callbacks so far.
     calls: AtomicU32,
+    errors: Errors,
+}
+
+/// Errors a stream reports: some come without end, thousands a second, from
+/// a stream that is no use any more.
+#[derive(Debug, Default)]
+pub struct Errors {
+    row: AtomicU32,
+    said: AtomicU32,
+}
+
+impl Errors {
+    /// So many without a buffer in between, and the stream is given up.
+    const MANY: u32 = 200;
+
+    /// Another one. Returns whether it is time to give up the stream.
+    pub fn add(&self, e: &dyn std::fmt::Display) -> bool {
+        // the log is not to fill the disk
+        if self.said.load(Ordering::Relaxed) < 10 {
+            self.said.fetch_add(1, Ordering::Relaxed);
+            eprintln!("audio error: {e}");
+        }
+        self.row.fetch_add(1, Ordering::Relaxed) + 1 >= Errors::MANY
+    }
+
+    /// A buffer went through.
+    pub fn fine(&self) {
+        self.row.store(0, Ordering::Relaxed);
+    }
 }
 
 impl Health {
@@ -256,6 +285,7 @@ fn open_as<T: cpal::SizedSample + cpal::FromSample<f32>>(
             move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
                 let t0 = Instant::now();
                 h_cb.calls.fetch_add(1, Ordering::Relaxed);
+                h_cb.errors.fine();
                 if !promoted {
                     promoted = true;
                     h_cb.realtime.store(promote(), Ordering::Relaxed);
@@ -327,7 +357,7 @@ fn open_as<T: cpal::SizedSample + cpal::FromSample<f32>>(
                 }
                 h_cb.note_load(t0.elapsed().as_secs_f64(), frames as f64 / sample_rate);
             },
-            // this runs on the audio thread too: count, never print
+            // this runs on the audio thread too: count, hardly ever print
             move |e| match e.kind() {
                 cpal::ErrorKind::Xrun => {
                     h_err.xruns.fetch_add(1, Ordering::Relaxed);
@@ -337,8 +367,11 @@ fn open_as<T: cpal::SizedSample + cpal::FromSample<f32>>(
                 cpal::ErrorKind::DeviceNotAvailable
                 | cpal::ErrorKind::HostUnavailable
                 | cpal::ErrorKind::StreamInvalidated => h_err.lost.store(true, Ordering::Relaxed),
-                // the watch on the callback count notices if this one ends it
-                _ => eprintln!("audio error: {e}"),
+                _ => {
+                    if h_err.errors.add(&e) {
+                        h_err.lost.store(true, Ordering::Relaxed);
+                    }
+                }
             },
             None,
         )
@@ -351,6 +384,17 @@ fn open_as<T: cpal::SizedSample + cpal::FromSample<f32>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_errors_without_end_give_up_a_stream() {
+        let e = Errors::default();
+        for _ in 0..50 {
+            assert!((0..100).all(|_| !e.add(&"again")));
+            e.fine();
+        }
+        assert!((0..Errors::MANY).any(|_| e.add(&"again")));
+        assert_eq!(e.said.load(Ordering::Relaxed), 10);
+    }
 
     #[test]
     fn the_buffer_stays_inside_what_the_device_takes() {

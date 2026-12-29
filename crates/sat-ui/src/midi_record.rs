@@ -237,10 +237,16 @@ pub fn track_roll(doc: &Document, track: TrackId) -> Option<ModuleId> {
 }
 
 /// Whether `track` records notes rather than audio: a track with an
-/// instrument and no audio recorder.
+/// place for an instrument and no audio recorder, unless it has audio
+/// clips and no instrument.
 pub fn records_notes(doc: &Document, track: TrackId) -> bool {
-    doc.tracks.get(&track).is_some_and(|t| t.kind == TrackKind::Track && t.instrument_zone.is_some())
-        && sat_modules::recorder(doc, track).is_none()
+    let Some(t) = doc.tracks.get(&track).filter(|t| t.kind == TrackKind::Track) else { return false };
+    let Some(zone) = t.instrument_zone else { return false };
+    if sat_modules::recorder(doc, track).is_some() {
+        return false;
+    }
+    // one with audio clips and nothing to play notes on goes on with audio
+    doc.modules_on(zone).next().is_some() || !doc.clips_on(track).any(|c| c.audio.is_some())
 }
 
 fn bar_floor(m: &MeterMap, t: Ticks) -> Ticks {
@@ -613,6 +619,14 @@ mod tests {
         assert_eq!(track_roll(&doc, t), roll_of(&doc, c), "the track got a piano roll");
         // nothing played: nothing changes
         assert_eq!(record_ops(&doc, t, &take(vec![], 0, BAR)), (None, vec![]));
+    }
+
+    #[test]
+    fn a_track_with_audio_and_no_instrument_records_audio() {
+        let d = crate::demo::demo();
+        let named = |n: &str| d.doc.tracks.values().find(|t| t.name == n).unwrap().id;
+        assert!(!records_notes(&d.doc, named("vox")) && !records_notes(&d.doc, named("fx")));
+        assert!(records_notes(&d.doc, named("lead")) && records_notes(&d.doc, named("chops")));
     }
 
     #[test]

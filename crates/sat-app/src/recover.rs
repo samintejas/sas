@@ -41,15 +41,20 @@ impl Found {
 
     /// How long ago, in words.
     pub fn ago(&self) -> String {
-        let m = self.age.as_secs() / 60;
-        let (n, what) = match m {
-            0 => return "just now".into(),
-            1..60 => (m, "minute"),
-            60..1440 => (m / 60, "hour"),
-            _ => (m / 1440, "day"),
-        };
-        format!("{n} {what}{} ago", if n == 1 { "" } else { "s" })
+        ago(self.age)
     }
+}
+
+/// How long ago something of this `age` was, in words.
+pub fn ago(age: Duration) -> String {
+    let m = age.as_secs() / 60;
+    let (n, what) = match m {
+        0 => return "just now".into(),
+        1..60 => (m, "minute"),
+        60..1440 => (m / 60, "hour"),
+        _ => (m / 1440, "day"),
+    };
+    format!("{n} {what}{} ago", if n == 1 { "" } else { "s" })
 }
 
 fn file() -> PathBuf {

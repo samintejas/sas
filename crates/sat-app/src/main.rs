@@ -63,6 +63,7 @@ mod quick;
 mod recent;
 mod recover;
 mod shared;
+mod takes;
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -697,7 +698,10 @@ struct Recording {
     looping: Option<(f64, f64)>,
     l: Vec<f32>,
     r: Vec<f32>,
-    /// Input frames captured during the count-in, dropped at the end.
+    /// The input so far, kept on disk.
+    keeper: Option<takes::Keeper>,
+    /// Input frames from before the start (the count-in, and as late as
+    /// the input is), dropped at the end.
     skip: usize,
     /// Tracks recording notes.
     midi_tracks: Vec<TrackId>,
@@ -747,6 +751,7 @@ impl Recording {
             looping,
             l: Vec::new(),
             r: Vec::new(),
+            keeper: None,
             skip,
             midi_tracks,
             played: Vec::new(),
@@ -851,6 +856,8 @@ enum AutoDrag {
 enum Target {
     /// Work left unsaved, in this folder.
     Unsaved(PathBuf),
+    /// A recording that was cut off.
+    Take(takes::Cut),
     /// A groove module's groove.
     Groove(ModuleId),
     /// The ready-made progressions of a chord builder, for a clip.
@@ -1496,6 +1503,10 @@ impl App {
 
     /// Keeps unsaved work in an autosave before the document is replaced.
     fn keep_unsaved(&mut self) {
+        // a recording belongs to the project it was started in
+        if self.rec.is_some() {
+            self.stop_recording();
+        }
         let v = self.history.version();
         if self.project.autosave(self.history.doc(), self.playback.pool.sounds(), v, true) {
             eprintln!("unsaved changes kept in {}", self.project.autosave_dir().join("backups").display());
@@ -1854,7 +1865,7 @@ impl App {
 
     /// Offers work left unsaved by the last run, once.
     fn offer_unsaved(&mut self) {
-        let Some(f) = recover::found(None).into_iter().find(|f| !f.asked) else { return };
+        let Some(f) = recover::found(None).into_iter().find(|f| !f.asked) else { return self.offer_take() };
         recover::told();
         let name = f.name();
         let rows = vec![
@@ -1865,6 +1876,35 @@ impl App {
         let (w, h) = self.window_size();
         let at = Point::new(w / 2.0 - 120.0, h / 3.0);
         self.context = Some((ContextMenu::new(rows, at, Rect::new(0.0, 0.0, w, h)), Target::Unsaved(f.dir)));
+    }
+
+    /// Offers a recording that was cut off.
+    fn offer_take(&mut self) {
+        let Some(cut) = takes::cut_off() else { return };
+        let rows = vec![
+            ctx::Row::Heading(format!("recording cut off · {}", recover::ago(cut.age))),
+            ctx::item("put it in the song", "", Act::Recover),
+            ctx::item("leave it", "", Act::Pick(0)),
+        ];
+        let (w, h) = self.window_size();
+        let at = Point::new(w / 2.0 - 120.0, h / 3.0);
+        self.context = Some((ContextMenu::new(rows, at, Rect::new(0.0, 0.0, w, h)), Target::Take(cut)));
+    }
+
+    /// Puts a recording that was cut off where it was made.
+    fn take_back(&mut self, cut: &takes::Cut) {
+        match cut.sound() {
+            Ok(s) => {
+                let file = self.playback.pool.add("recording", s);
+                self.place_audio(file, self.arrange.selected_track, cut.at);
+                let v = self.history.version();
+                self.project.autosave_take(self.history.doc(), self.playback.pool.sounds(), v, cut.path.clone());
+            }
+            Err(e) => {
+                let at = cut.set_aside();
+                self.say(format!("cannot read the recording in {}: {e}", at.display()));
+            }
+        }
     }
 
     /// Puts a project at the top of File → open recent.
@@ -2268,7 +2308,7 @@ impl App {
         let doc = self.history.doc();
         let tempo = &self.playback.compiled.tempo;
         let here = self.playback.playhead();
-        let start = tempo.tick_to_secs(here.0 as f64) - latency;
+        let start = tempo.tick_to_secs(here.0 as f64);
         let lr = doc.loop_range;
         let looping = lr.enabled.then(|| (tempo.tick_to_secs(lr.start.0 as f64), tempo.tick_to_secs(lr.end.0 as f64)));
         let loop_ticks = (lr.enabled && lr.end > lr.start).then_some((lr.start, lr.end));
@@ -2282,6 +2322,9 @@ impl App {
             }
             _ => 0,
         };
+        // what comes in first was sung before the start: a clip begins on it
+        let late = self.input.as_ref().map_or(0, |i| (latency * i.rate as f64).max(0.0).round() as usize);
+        let skip = skip + late;
         // armed tracks playing a launched clip overdub into it
         let (session_clips, midi_tracks): (Vec<TrackId>, Vec<TrackId>) = midi_tracks
             .into_iter()
@@ -2292,6 +2335,11 @@ impl App {
             .collect();
         self.session.overdub = session_clips.iter().map(|(t, _, _)| *t).collect();
         self.rec = Some(Recording::new(here, loop_ticks, tracks, start, looping, skip, midi_tracks, session_clips));
+        if let (Some(i), Some(rec)) = (&self.input, &mut self.rec)
+            && !rec.tracks.is_empty()
+        {
+            rec.keeper = Some(takes::Keeper::start(i.rate, here, skip));
+        }
         self.playback.send(Command::SetRecording(true));
         if !self.playback.playing {
             if count_in > 0 {
@@ -2334,6 +2382,9 @@ impl App {
         let Some(rec) = &mut self.rec else { return };
         if let Some(i) = &mut self.input {
             i.drain(&mut rec.l, &mut rec.r);
+            if let Some(k) = &mut rec.keeper {
+                k.keep(&rec.l, &rec.r);
+            }
         }
         let pb = &mut self.playback;
         let sr = pb.compiled.schedule.sample_rate();
@@ -2425,6 +2476,7 @@ impl App {
         let skip = rec.skip.min(rec.l.len());
         rec.l.drain(..skip);
         rec.r.drain(..skip.min(rec.r.len()));
+        let keeper = rec.keeper.take();
         let sample = sat_disk::Sample { rate: i.rate, l: rec.l, r: rec.r };
         for t in &rec.tracks {
             // each track records the input its recorder takes
@@ -2433,11 +2485,27 @@ impl App {
             let s = sat_ui::record::channels(&sample, choice);
             ops.extend(sat_ui::record::record(doc, &mut self.playback.pool, &[*t], &s, rec.start, rec.looping));
         }
-        if !ops.is_empty() {
-            self.edit("record", ops);
-            if let Some(c) = made {
-                self.select_clip(c);
+        if ops.is_empty() {
+            if let Some(k) = keeper {
+                takes::remove(&k.end());
             }
+            return;
+        }
+        let before = self.history.version();
+        self.edit("record", ops);
+        let v = self.history.version();
+        if v == before {
+            // it did not go in: the recording is still on disk
+            if let Some(cut) = keeper.and_then(|k| takes::cut(k.end())) {
+                self.say(format!("the recording is in {}", cut.set_aside().display()));
+            }
+            return;
+        }
+        if let Some(c) = made {
+            self.select_clip(c);
+        }
+        if let Some(k) = keeper {
+            self.project.autosave_take(self.history.doc(), self.playback.pool.sounds(), v, k.end());
         }
     }
 
@@ -2849,6 +2917,13 @@ impl App {
 
     /// Drops selections that point at things an edit or undo removed.
     fn fix_selection(&mut self) {
+        // nor modules that are gone in the patch
+        let doc = self.history.doc();
+        let gone = |m: &ModuleId| !doc.modules.contains_key(m);
+        self.grid.selected = self.grid.selected.filter(|m| !gone(m));
+        self.grid.picked.retain(|m| !gone(m));
+        self.grid.knob = self.grid.knob.filter(|(m, _)| !gone(m));
+        self.grid.mapping = self.grid.mapping.take().filter(|p| !gone(&p.module));
         let doc = self.history.doc();
         self.last_clip.retain(|t, c| doc.clips.get(c).is_some_and(|x| x.track == *t));
         self.arrange.selection.retain(|p| doc.placements.contains_key(p));
@@ -4393,6 +4468,18 @@ impl App {
             }
             Act::NewProject => self.new_project(),
             Act::OpenProject => self.open(),
+            Act::Recover if matches!(target, Target::Take(_)) => {
+                if let Target::Take(cut) = target {
+                    self.take_back(&cut);
+                }
+            }
+            Act::Pick(_) if matches!(target, Target::Take(_)) => {
+                if let Target::Take(cut) = target {
+                    let at = cut.set_aside();
+                    self.say(format!("the recording is in {}", at.display()));
+                }
+            }
+            Act::Pick(_) if matches!(target, Target::Unsaved(_)) => self.offer_take(),
             Act::Recover => {
                 let dir = match target {
                     Target::Unsaved(dir) => Some(dir),
@@ -4400,6 +4487,7 @@ impl App {
                 };
                 if let Some(dir) = dir {
                     self.open_unsaved(&dir);
+                    self.offer_take();
                 }
             }
             Act::SaveProject => self.save(false),
@@ -8396,7 +8484,11 @@ impl App {
     fn guard(&mut self, el: &ActiveEventLoop, f: impl FnOnce(&mut App)) {
         if !self.survive(f) {
             // it cannot go on: what was made is kept, and offered next time
-            self.keep_unsaved();
+            if catch_unwind(AssertUnwindSafe(|| self.keep_unsaved())).is_err() {
+                // (what was being recorded is on disk by itself)
+                self.rec = None;
+                self.keep_unsaved();
+            }
             self.project.finish();
             el.exit();
         }
