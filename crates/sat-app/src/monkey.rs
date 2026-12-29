@@ -112,6 +112,9 @@ impl Monkey {
         a.sync_live();
         a.playback.take_stretched(a.history.doc());
         a.run_session();
+        // (waited for, so that a seed always plays the same)
+        a.jobs.settle();
+        a.take_jobs();
         a.browse_tick();
         a.lay_out(self.size.0, self.size.1);
     }
@@ -472,4 +475,43 @@ fn random_use_never_breaks_the_app() {
     let steps = std::env::var("SAT_MONKEY_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(150);
     let failed: Vec<String> = seeds.filter_map(|s| run(s, steps).err()).collect();
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+}
+
+#[test]
+fn a_track_freezes_while_the_work_goes_on() {
+    let mut app = edited("freezing");
+    let named = |app: &App, name: &str| app.history.doc().tracks.values().find(|t| t.name == name).unwrap().id;
+    let (lead, pads) = (named(&app, "lead"), named(&app, "pads"));
+    let gain = |app: &mut App, t: TrackId, db: f32| {
+        app.edit("gain", vec![Op::SetValue { target: ParamTarget::Gain(t), value: db }]);
+    };
+    let sound = |app: &mut App, t: TrackId| {
+        let zone = app.history.doc().tracks[&t].instrument_zone.unwrap();
+        app.edit("macro", vec![Op::SetValue { target: ParamTarget::Macro { zone, index: 0 }, value: 0.9 }]);
+    };
+    let frozen = |app: &App, t: TrackId| app.history.doc().tracks[&t].frozen.is_some();
+    // mixing it and working on other tracks changes nothing about it
+    app.toggle_freeze(lead);
+    assert!(app.jobs.busy() && !frozen(&app, lead));
+    gain(&mut app, lead, -3.0);
+    sound(&mut app, pads);
+    // not in the middle of a drag
+    app.history.begin_gesture("drag");
+    app.jobs.settle();
+    assert!(!app.take_jobs() && !frozen(&app, lead));
+    app.history.end_gesture();
+    assert!(app.take_jobs() && frozen(&app, lead) && !app.jobs.busy());
+    app.undo(false);
+    assert!(!frozen(&app, lead), "one step to undo");
+    // what changed meanwhile is out of date
+    app.toggle_freeze(lead);
+    sound(&mut app, lead);
+    app.jobs.settle();
+    assert!(app.take_jobs() && !frozen(&app, lead));
+    assert!(app.notice.as_ref().unwrap().0.contains("changed while"));
+    // the same again stops it
+    app.toggle_freeze(lead);
+    app.toggle_freeze(lead);
+    app.jobs.settle();
+    assert!(!app.take_jobs() && !frozen(&app, lead) && !app.jobs.busy());
 }

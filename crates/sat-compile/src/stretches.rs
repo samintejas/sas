@@ -172,6 +172,14 @@ impl Stretches {
         Stretches { shared, threads }
     }
 
+    /// A store without threads that starts with what this one has: for a
+    /// render that goes on beside later compiles.
+    pub fn copy(&self) -> Stretches {
+        let done = self.shared.lock().done.clone();
+        let shared = Shared { state: Mutex::new(State { done, ..State::default() }), wake: Condvar::new() };
+        Stretches { shared: Arc::new(shared), threads: Vec::new() }
+    }
+
     /// Whether passages have been rendered since the last call: compile
     /// again to hear them.
     pub fn arrived(&self) -> bool {
@@ -215,8 +223,8 @@ impl Stretches {
         self.shared.wake.notify_all();
     }
 
-    /// Renders `missing` now, on every core.
-    pub(crate) fn render(&self, missing: Vec<Passage>) {
+    /// Renders `missing` now, on the cores `progress` allows.
+    pub(crate) fn render(&self, missing: Vec<Passage>, progress: &crate::Progress) {
         let mut todo: Vec<(Key, Passage)> = Vec::new();
         for p in missing {
             let key = p.key();
@@ -225,12 +233,13 @@ impl Stretches {
             }
         }
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let n = std::thread::available_parallelism().map_or(1, |n| n.get()).min(todo.len());
+        let n = (progress.workers + 1).min(todo.len());
         std::thread::scope(|scope| {
             for _ in 0..n {
                 scope.spawn(|| {
+                    (progress.setup)();
                     while let Some((key, p)) = todo.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                        let Some(sound) = p.render(&|| false) else { continue };
+                        let Some(sound) = p.render(&|| progress.cancelled()) else { continue };
                         let mut s = self.shared.lock();
                         let now = s.now;
                         s.done.insert(key.clone(), (sound, now));

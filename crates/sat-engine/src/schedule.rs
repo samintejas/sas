@@ -820,6 +820,26 @@ impl ScheduleBuilder {
         self
     }
 
+    /// Leaves out every node that none of `ids` depends on, and what drives
+    /// only those.
+    pub fn keep(&mut self, ids: &[NodeId]) -> &mut Self {
+        let at: std::collections::HashMap<NodeId, usize> =
+            self.nodes.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+        let mut kept = std::collections::HashSet::new();
+        let mut todo = ids.to_vec();
+        while let Some(id) = todo.pop() {
+            if let Some(&i) = at.get(&id)
+                && kept.insert(id)
+            {
+                todo.extend(self.nodes[i].inputs.iter().map(|(src, _)| *src));
+            }
+        }
+        self.nodes.retain(|p| kept.contains(&p.id));
+        self.mods.retain(|m| kept.contains(&m.node));
+        self.autos.retain(|a| matches!(a.param, Param::ModSource(_)) || kept.contains(&a.node));
+        self
+    }
+
     /// Sorts nodes into dependency order and allocates every buffer.
     /// `output` is the node whose buffer goes to the device.
     pub fn build(self, output: NodeId) -> Result<Schedule, ScheduleError> {

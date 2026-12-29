@@ -20,11 +20,13 @@
 
 #![warn(missing_docs)]
 
+mod progress;
 mod stretches;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+pub use progress::Progress;
 use stretches::Passage;
 pub use stretches::Stretches;
 
@@ -59,6 +61,8 @@ pub enum CompileError {
     Schedule(sat_engine::ScheduleError),
     /// A track to render on its own makes no sound (no sources).
     Silent,
+    /// The render was cancelled (see [`Progress::cancel`]).
+    Cancelled,
 }
 
 impl core::fmt::Display for CompileError {
@@ -67,6 +71,7 @@ impl core::fmt::Display for CompileError {
             CompileError::Tempo(e) => write!(f, "tempo: {e}"),
             CompileError::Schedule(e) => write!(f, "schedule: {e}"),
             CompileError::Silent => write!(f, "the track has nothing to play"),
+            CompileError::Cancelled => write!(f, "cancelled"),
         }
     }
 }
@@ -1845,12 +1850,12 @@ pub fn render_range(
     to: Ticks,
     tail: bool,
 ) -> Result<(Vec<f32>, Vec<f32>), CompileError> {
-    render_range_with(doc, sounds, &NoPlugins, &Stretches::new(), sample_rate, from, to, tail)
+    render_range_with(doc, sounds, &NoPlugins, &Stretches::new(), sample_rate, from, to, tail, &Progress::new())
 }
 
 /// [`render_range`] with plugin modules running through `plugins` (hosts
 /// started for blocks of [`RENDER_BLOCK`] frames, with offline processors),
-/// and stretched audio kept in `stretches`.
+/// and stretched audio kept in `stretches`, watched through `progress`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_range_with(
     doc: &Document,
@@ -1861,9 +1866,10 @@ pub fn render_range_with(
     from: Ticks,
     to: Ticks,
     tail: bool,
+    progress: &Progress,
 ) -> Result<(Vec<f32>, Vec<f32>), CompileError> {
-    let c = compile_waiting(doc, sample_rate, RENDER_BLOCK, sounds, plugins, stretches, None)?;
-    Ok(render_compiled(c, sample_rate, from, to, tail))
+    let c = compile_waiting(doc, sample_rate, RENDER_BLOCK, sounds, plugins, stretches, None, progress)?;
+    render_compiled(c, sample_rate, from, to, tail, progress)
 }
 
 /// Block size of offline renders (the result does not depend on it).
@@ -1879,11 +1885,12 @@ pub fn render_track(
     sample_rate: f64,
     track: TrackId,
 ) -> Result<(Vec<f32>, Vec<f32>), CompileError> {
-    render_track_with(doc, sounds, &NoPlugins, &Stretches::new(), sample_rate, track)
+    render_track_with(doc, sounds, &NoPlugins, &Stretches::new(), sample_rate, track, &Progress::new())
 }
 
 /// [`render_track`] with plugin modules running through `plugins` and
-/// stretched audio kept in `stretches`.
+/// stretched audio kept in `stretches`, watched through `progress`.
+#[allow(clippy::too_many_arguments)]
 pub fn render_track_with(
     doc: &Document,
     sounds: &Sounds,
@@ -1891,6 +1898,7 @@ pub fn render_track_with(
     stretches: &Stretches,
     sample_rate: f64,
     track: TrackId,
+    progress: &Progress,
 ) -> Result<(Vec<f32>, Vec<f32>), CompileError> {
     if !doc.tracks.get(&track).is_some_and(|t| t.kind.has_clips()) {
         return Err(CompileError::Silent);
@@ -1899,8 +1907,8 @@ pub fn render_track_with(
     if let Some(t) = live.tracks.get_mut(&track) {
         t.frozen = None;
     }
-    let c = compile_waiting(&live, sample_rate, RENDER_BLOCK, sounds, plugins, stretches, Some(track))?;
-    Ok(render_compiled(c, sample_rate, Ticks::ZERO, song_end(&live), true))
+    let c = compile_waiting(&live, sample_rate, RENDER_BLOCK, sounds, plugins, stretches, Some(track), progress)?;
+    render_compiled(c, sample_rate, Ticks::ZERO, song_end(&live), true, progress)
 }
 
 /// Which parts of a mix [`render_stems`] renders on their own.
@@ -1945,15 +1953,16 @@ pub fn render_stems<E: From<CompileError>>(
     sample_rate: f64,
     (from, to, tail): (Ticks, Ticks, bool),
     stems: &[TrackId],
+    progress: &Progress,
     mut out: impl FnMut(usize, &[f32], &[f32]) -> Result<(), E>,
 ) -> Result<usize, E> {
-    let c = compile_waiting(doc, sample_rate, RENDER_BLOCK, sounds, plugins, stretches, None)?;
+    let c = compile_waiting(doc, sample_rate, RENDER_BLOCK, sounds, plugins, stretches, None, progress)?;
     let nodes: Vec<Option<NodeId>> = stems.iter().map(|t| c.strips.get(t).copied()).collect();
     // what a stem has ready that the mix, later by the master's look-ahead, has not
     let mut held: Vec<(Vec<f32>, Vec<f32>)> = vec![Default::default(); stems.len()];
     let mut skip: Vec<Option<usize>> = vec![None; stems.len()];
     let mut len = 0;
-    run_compiled(c, sample_rate, from, to, tail, |e, n, l, _| {
+    run_compiled(c, sample_rate, from, to, tail, progress, |e, n, l, _| {
         for (k, node) in nodes.iter().enumerate() {
             let (hl, hr) = &mut held[k];
             match node.and_then(|id| e.node_output(id)) {
@@ -1980,31 +1989,39 @@ pub fn render_stems<E: From<CompileError>>(
     Ok(len)
 }
 
-fn render_compiled(c: Compiled, sample_rate: f64, from: Ticks, to: Ticks, tail: bool) -> (Vec<f32>, Vec<f32>) {
+fn render_compiled(
+    c: Compiled,
+    sample_rate: f64,
+    from: Ticks,
+    to: Ticks,
+    tail: bool,
+    progress: &Progress,
+) -> Result<(Vec<f32>, Vec<f32>), CompileError> {
     let (mut l, mut r) = (Vec::new(), Vec::new());
-    let done = run_compiled(c, sample_rate, from, to, tail, |_, _, bl, br| {
+    let quiet = run_compiled(c, sample_rate, from, to, tail, progress, |_, _, bl, br| {
         l.extend_from_slice(bl);
         r.extend_from_slice(br);
-        Ok::<(), std::convert::Infallible>(())
-    });
-    let Ok(quiet) = done;
+        Ok::<(), CompileError>(())
+    })?;
     // most of the silence that ended the tail is not worth keeping
     let keep = l.len() - quiet;
     l.truncate(keep);
     r.truncate(keep);
-    (l, r)
+    Ok((l, r))
 }
 
 /// Runs `c` from `from` to `to` and through the tail, giving `each` the
 /// engine after every block, the block's length, and the mix's next
 /// samples (fewer while look-ahead fills). Returns how many samples of
 /// silence the end can lose.
-fn run_compiled<E>(
+#[allow(clippy::too_many_arguments)]
+fn run_compiled<E: From<CompileError>>(
     c: Compiled,
     sample_rate: f64,
     from: Ticks,
     to: Ticks,
     tail: bool,
+    progress: &Progress,
     mut each: impl FnMut(&mut sat_engine::Engine, usize, &[f32], &[f32]) -> Result<(), E>,
 ) -> Result<usize, E> {
     const BLOCK: usize = RENDER_BLOCK;
@@ -2012,8 +2029,8 @@ fn run_compiled<E>(
     // what looks ahead makes the output late: the first samples are not the song yet
     let mut late = c.schedule.latency();
     let (e, mut h) = sat_engine::engine(c.schedule, 4);
-    // on every core it is given: the result is the same on one
-    let mut e = e.with_workers(sat_engine::auto_workers(), || {});
+    // the result is the same on any number of cores
+    let mut e = e.with_workers(progress.workers, progress.setup);
     let _ = h.send(Command::Locate(start));
     let _ = h.send(Command::Play);
     let body = (end - start) as usize;
@@ -2022,6 +2039,10 @@ fn run_compiled<E>(
     let (mut bl, mut br) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
     let (mut done, mut quiet, mut spare) = (0, 0, 0);
     while done < max {
+        if progress.cancelled() {
+            return Err(CompileError::Cancelled.into());
+        }
+        progress.set(done as f64 / body.max(1) as f64);
         let n = BLOCK.min(max - done);
         e.process(&mut bl[..n], &mut br[..n]);
         let skip = late.min(n);
@@ -2055,7 +2076,7 @@ pub fn compile_with(
     max_block: usize,
     sounds: &Sounds,
 ) -> Result<Compiled, CompileError> {
-    compile_waiting(doc, sample_rate, max_block, sounds, &NoPlugins, &Stretches::new(), None)
+    compile_waiting(doc, sample_rate, max_block, sounds, &NoPlugins, &Stretches::new(), None, &Progress::new())
 }
 
 /// Where plugin modules get their processors: the app's plugin hosts.
@@ -2091,6 +2112,7 @@ pub fn compile_with_plugins(
 }
 
 /// [`compile_inner`], with every stretched passage rendered first.
+#[allow(clippy::too_many_arguments)]
 fn compile_waiting(
     doc: &Document,
     sample_rate: f64,
@@ -2099,6 +2121,7 @@ fn compile_waiting(
     plugins: &dyn Plugins,
     stretches: &Stretches,
     tap: Option<TrackId>,
+    progress: &Progress,
 ) -> Result<Compiled, CompileError> {
     // what is missing shows from the audio clips alone; a plugin's
     // processor can only be taken once
@@ -2108,7 +2131,10 @@ fn compile_waiting(
         placed_audio(doc, *t, &tempo, sample_rate, &mut audio);
         session_audio(doc, *t, &tempo, sample_rate, &mut audio);
     }
-    stretches.render(audio.missing);
+    stretches.render(audio.missing, progress);
+    if progress.cancelled() {
+        return Err(CompileError::Cancelled);
+    }
     Ok(compile_inner(doc, sample_rate, max_block, sounds, plugins, stretches, tap)?.0)
 }
 
@@ -2402,6 +2428,12 @@ fn compile_inner(
     };
     for a in clip_lanes(doc, &params, &macros, &mod_slots, &strips, &tempo, sample_rate) {
         b.param_auto(a);
+    }
+    // the other tracks are not heard, unless this one listens to a bus
+    if let Some(t) = tap
+        && bus_plan.is_none()
+    {
+        b.keep(&[output, nid(t, SALT_STRIP)]);
     }
     let schedule = b.build(output).map_err(CompileError::Schedule)?;
     let compiled = Compiled {

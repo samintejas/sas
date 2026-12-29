@@ -47,6 +47,7 @@ mod browse;
 mod cushion;
 mod export;
 mod input;
+mod jobs;
 mod launcher;
 mod midi;
 mod midi_file;
@@ -1241,6 +1242,11 @@ struct App {
     panics: Vec<Instant>,
     /// What the status bar says for a while, and since when.
     notice: Option<(String, Instant)>,
+    /// Renders in the background, the progress last drawn, and whether
+    /// quitting during an export has been warned about.
+    jobs: jobs::Jobs,
+    job_drawn: Option<u32>,
+    quit_warned: bool,
 }
 
 /// How long a notice stays in the status bar.
@@ -1374,6 +1380,9 @@ impl App {
             quit: false,
             panics: Vec::new(),
             notice: None,
+            jobs: jobs::Jobs::default(),
+            job_drawn: None,
+            quit_warned: false,
         };
         app.playback.set_click(prefs.metronome, prefs.click_db);
         app
@@ -1425,6 +1434,7 @@ impl App {
 
     /// Replaces the document (after open or new) and resets the view.
     fn load(&mut self, doc: Document) {
+        self.jobs.cancel_freeze(None);
         self.playback.stop();
         self.session.clear();
         let first = doc.clips.keys().next().copied();
@@ -1653,14 +1663,51 @@ impl App {
         // never over the stems of an earlier export
         let names = std::iter::once(name.clone()).chain((2..).map(|n| format!("{name} {n}")));
         let Some(dir) = names.map(|n| dir.join(n)).find(|p| !p.exists()) else { return };
-        let rate = self.playback.compiled.schedule.sample_rate();
-        let doc = self.history.doc();
-        let plugins = self.playback.hosts.render_copy(doc, rate);
-        let (sounds, stretches) = (self.playback.pool.sounds(), &self.playback.stretches);
-        match export::export_stems(doc, sounds, &plugins, stretches, rate, export::Span::Song, stems, &dir) {
-            Ok((n, _)) => self.say(format!("exported {n} stems to {}", dir.display())),
-            Err(e) => self.say(format!("export failed: {e}")),
+        let (doc, sounds, stretches, rate, plugins) = self.render_copy();
+        self.jobs.add("exporting stems".into(), jobs::For::Export, move |p| {
+            let plugins = plugins.start(&doc, rate);
+            export::export_stems(&doc, &sounds, &plugins, &stretches, rate, export::Span::Song, stems, &dir, p)
+                .map(|(n, _)| jobs::Done::Said(format!("exported {n} stems to {}", dir.display())))
+                .map_err(|e| format!("export failed: {e}"))
+        });
+    }
+
+    /// All that a render on another thread needs, as it is now: the
+    /// project, its sounds, what is already stretched, the rate and the
+    /// plugins' states.
+    fn render_copy(&mut self) -> (Document, sat_disk::Sounds, sat_compile::Stretches, f64, plugins::Now) {
+        let p = &mut self.playback;
+        let rate = p.compiled.schedule.sample_rate();
+        (self.history.doc().clone(), p.pool.sounds().clone(), p.stretches.copy(), rate, p.hosts.now())
+    }
+
+    /// Takes in what jobs came to. Returns whether anything changed.
+    fn take_jobs(&mut self) -> bool {
+        // a drag stays one undo step of its own
+        if self.history.in_gesture() {
+            return false;
         }
+        let Some((what, result)) = self.jobs.take() else { return false };
+        match (what, result) {
+            (_, Err(e)) => self.say(e),
+            (_, Ok(jobs::Done::Said(s))) => self.say(s),
+            (jobs::For::Freeze(t, was), Ok(jobs::Done::Frozen(sound))) => {
+                let doc = self.history.doc();
+                let Some(tr) = doc.tracks.get(&t).filter(|tr| tr.frozen.is_none()) else { return true };
+                if jobs::Heard::of(doc, t) != *was {
+                    self.say(format!("{} changed while it was being frozen: freeze it again", tr.name));
+                    return true;
+                }
+                let file = self.playback.pool.add_frozen(&format!("{} freeze", tr.name), sound);
+                let audio = file.id;
+                self.edit(
+                    "freeze",
+                    vec![Op::AddAudio { file }, Op::SetFrozen { id: t, frozen: Some(sat_doc::Frozen { audio }) }],
+                );
+            }
+            (jobs::For::Export, Ok(jobs::Done::Frozen(_))) => {}
+        }
+        true
     }
 
     /// Imports a WAV and sets it on sampler `module`, or on a new sampler on `grid`.
@@ -1910,30 +1957,18 @@ impl App {
         if tr.frozen.is_some() {
             return self.edit("unfreeze", vec![Op::SetFrozen { id: t, frozen: None }]);
         }
-        let name = format!("{} freeze", tr.name);
-        let rate = self.playback.compiled.schedule.sample_rate();
-        let t0 = Instant::now();
-        let plugins = self.playback.hosts.render_copy(doc, rate);
-        match sat_compile::render_track_with(
-            doc,
-            self.playback.pool.sounds(),
-            &plugins,
-            &self.playback.stretches,
-            rate,
-            t,
-        ) {
-            Ok((l, r)) => {
-                let secs = l.len() as f64 / rate;
-                let file = self.playback.pool.add_frozen(&name, sat_disk::Sample { rate: rate as f32, l, r });
-                let audio = file.id;
-                eprintln!("froze {name}: {secs:.1} s in {:.1} s", t0.elapsed().as_secs_f64());
-                self.edit(
-                    "freeze",
-                    vec![Op::AddAudio { file }, Op::SetFrozen { id: t, frozen: Some(sat_doc::Frozen { audio }) }],
-                );
-            }
-            Err(e) => self.say(format!("cannot freeze {name}: {e}")),
+        if self.jobs.cancel_freeze(Some(t)) {
+            return;
         }
+        let name = tr.name.clone();
+        let was = Box::new(jobs::Heard::of(doc, t));
+        let (doc, sounds, stretches, rate, plugins) = self.render_copy();
+        self.jobs.add(format!("freezing {name}"), jobs::For::Freeze(t, was), move |p| {
+            let plugins = plugins.start(&doc, rate);
+            let (l, r) = sat_compile::render_track_with(&doc, &sounds, &plugins, &stretches, rate, t, p)
+                .map_err(|e| format!("cannot freeze {name}: {e}"))?;
+            Ok(jobs::Done::Frozen(sat_disk::Ready::new(sat_disk::Sample { rate: rate as f32, l, r })))
+        });
     }
 
     fn export(&mut self, span: export::Span) {
@@ -1950,13 +1985,13 @@ impl App {
             dialog = dialog.set_directory(dir);
         }
         let Some(path) = dialog.save_file() else { return };
-        let rate = self.playback.compiled.schedule.sample_rate();
-        let plugins = self.playback.hosts.render_copy(self.history.doc(), rate);
-        let (sounds, stretches) = (self.playback.pool.sounds(), &self.playback.stretches);
-        match export::export(self.history.doc(), sounds, &plugins, stretches, rate, span, &path) {
-            Ok(secs) => self.say(format!("exported {} ({secs:.1} s)", path.display())),
-            Err(e) => self.say(format!("export failed: {e}")),
-        }
+        let (doc, sounds, stretches, rate, plugins) = self.render_copy();
+        self.jobs.add(format!("exporting the {what}"), jobs::For::Export, move |p| {
+            let plugins = plugins.start(&doc, rate);
+            export::export(&doc, &sounds, &plugins, &stretches, rate, span, &path, p)
+                .map(|secs| jobs::Done::Said(format!("exported {} ({secs:.1} s)", path.display())))
+                .map_err(|e| format!("export failed: {e}"))
+        });
     }
 
     /// Live positions of the modulated knobs on the patch zone showing, and
@@ -2055,6 +2090,7 @@ impl App {
             dock: self.dock,
             pop: self.pop,
             pointer: self.cursor,
+            job: self.jobs.now().map(|(what, done, _)| (what, done)),
             status: self.notice.as_ref().map_or(&self.playback.status, |n| &n.0),
             midi: self.playback.midi.listening().then(|| self.playback.midi.lit()),
             midi_map: self
@@ -3389,6 +3425,9 @@ impl App {
             return;
         }
         // the bottom bar: what the panel shows, and the patch
+        if self.jobs.now().is_some() && shell::job_cancel(&sl).contains(pt) {
+            return self.jobs.cancel();
+        }
         if sl.status.contains(pt) {
             match shell::bottom_buttons(&sl, self.in_patch()).into_iter().find(|(_, r)| r.contains(pt)).map(|(b, _)| b)
             {
@@ -8241,6 +8280,11 @@ impl App {
     }
 
     fn quit(&mut self, el: &ActiveEventLoop) {
+        if self.jobs.exporting() && !std::mem::replace(&mut self.quit_warned, true) {
+            self.quit = false;
+            return self.say("still exporting: quit again to stop it".into());
+        }
+        self.jobs.finish();
         self.end_drag();
         self.prefs().save();
         self.keep_unsaved();
@@ -8538,6 +8582,20 @@ impl App {
         {
             g.window.request_redraw();
         }
+        if self.take_jobs()
+            && let Some(g) = &self.gfx
+        {
+            g.window.request_redraw();
+        }
+        if !self.jobs.exporting() {
+            self.quit_warned = false;
+        }
+        let drawn = self.jobs.now().map(|n| (n.1 * 100.0) as u32);
+        if drawn != std::mem::replace(&mut self.job_drawn, drawn)
+            && let Some(g) = &self.gfx
+        {
+            g.window.request_redraw();
+        }
         self.run_session();
         let browsing = [self.browse_tick(), self.edge_pan()].into_iter().flatten().min();
         let v = self.history.version();
@@ -8561,7 +8619,9 @@ impl App {
             // and look for stretched audio still being rendered
             let audio = (self.playback.stretches.waiting() > 0).then(|| Instant::now() + Duration::from_millis(30));
             let notice = self.notice.as_ref().map(|n| n.1 + NOTICE);
-            let wakes = [self.project.next_autosave(v), Some(midi.next_wake()), light, idle, audio, notice, browsing];
+            let job = self.jobs.busy().then(|| Instant::now() + Duration::from_millis(50));
+            let wakes =
+                [self.project.next_autosave(v), Some(midi.next_wake()), light, idle, audio, notice, browsing, job];
             let at = wakes.into_iter().flatten().min();
             el.set_control_flow(at.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
         }
@@ -8725,7 +8785,7 @@ fn main() {
         let span = args.span.unwrap_or(export::Span::Song);
         let rate = args.rate.unwrap_or(FALLBACK_RATE);
         let plugins = plugins::Hosts::for_render(&doc, rate, args.project.as_deref());
-        let stretches = sat_compile::Stretches::new();
+        let (stretches, progress) = (sat_compile::Stretches::new(), sat_compile::Progress::new());
         let done = |r: Result<String, String>| match r {
             Ok(what) => eprintln!("exported {what} at {rate} Hz)"),
             Err(e) => {
@@ -8734,14 +8794,14 @@ fn main() {
             }
         };
         if let Some(out) = &args.export {
-            let r = export::export(&doc, pool.sounds(), &plugins, &stretches, rate, span, out);
+            let r = export::export(&doc, pool.sounds(), &plugins, &stretches, rate, span, out, &progress);
             done(r.map(|secs| format!("{} ({secs:.1} s", out.display())));
         }
         if let Some(dir) = &args.stems {
             let stems = if args.tracks { sat_compile::Stems::Tracks } else { sat_compile::Stems::Groups };
             // plugins start afresh, as they do for the mix
             let plugins = plugins::Hosts::for_render(&doc, rate, args.project.as_deref());
-            let r = export::export_stems(&doc, pool.sounds(), &plugins, &stretches, rate, span, stems, dir);
+            let r = export::export_stems(&doc, pool.sounds(), &plugins, &stretches, rate, span, stems, dir, &progress);
             done(r.map(|(n, secs)| format!("{n} stems to {} ({secs:.1} s", dir.display())));
         }
         return;

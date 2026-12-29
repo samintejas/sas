@@ -66,16 +66,38 @@ pub fn export_stems(
     span: Span,
     stems: sat_compile::Stems,
     dir: &Path,
+    progress: &sat_compile::Progress,
 ) -> Result<(usize, f64), String> {
     let range = range(doc, span)?;
+    let new = !dir.exists();
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let done = write_stems(doc, sounds, plugins, stretches, rate, range, stems, dir, progress);
+    if done.is_err() && new {
+        // (only if nothing is in it)
+        let _ = std::fs::remove_dir(dir);
+    }
+    done
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_stems(
+    doc: &Document,
+    sounds: &Sounds,
+    plugins: &dyn sat_compile::Plugins,
+    stretches: &sat_compile::Stretches,
+    rate: f64,
+    range: (Ticks, Ticks, bool),
+    stems: sat_compile::Stems,
+    dir: &Path,
+    progress: &sat_compile::Progress,
+) -> Result<(usize, f64), String> {
     let tracks = stems.of(doc);
     let mut files = Vec::new();
     for (k, t) in tracks.iter().enumerate() {
         let path = dir.join(format!("{:02} {}.wav", k + 1, safe_name(&doc.tracks[t].name)));
         files.push(sat_disk::WavOut::create(&path, rate.round() as u32).map_err(|e| e.to_string())?);
     }
-    let len = sat_compile::render_stems(doc, sounds, plugins, stretches, rate, range, &tracks, |k, l, r| {
+    let len = sat_compile::render_stems(doc, sounds, plugins, stretches, rate, range, &tracks, progress, |k, l, r| {
         files[k].write(l, r).map_err(Failed::from)
     })
     .map_err(|e| e.0)?;
@@ -92,6 +114,7 @@ pub fn export_stems(
 /// Renders `span` of `doc` at `rate`, with plugin modules running through
 /// `plugins`, and writes it to `path`. Returns the length written, in
 /// seconds.
+#[allow(clippy::too_many_arguments)]
 pub fn export(
     doc: &Document,
     sounds: &Sounds,
@@ -100,12 +123,34 @@ pub fn export(
     rate: f64,
     span: Span,
     path: &Path,
+    progress: &sat_compile::Progress,
 ) -> Result<f64, String> {
     let (from, to, tail) = range(doc, span)?;
-    let (l, r) = sat_compile::render_range_with(doc, sounds, plugins, stretches, rate, from, to, tail)
+    let (l, r) = sat_compile::render_range_with(doc, sounds, plugins, stretches, rate, from, to, tail, progress)
         .map_err(|e| e.to_string())?;
     let secs = l.len() as f64 / rate;
     let sample = sat_disk::Sample { rate: rate as f32, l, r };
     sat_disk::encode(path, &sample).map_err(|e| e.to_string())?;
     Ok(secs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stopped_export_leaves_nothing_behind() {
+        let d = sat_ui::fixture::fixture();
+        let dir = std::env::temp_dir().join(format!("sat-stopped-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (none, st, p) = (sat_compile::NoPlugins, sat_compile::Stretches::new(), sat_compile::Progress::new());
+        p.cancel();
+        let (stems, wav) = (dir.join("stems"), dir.join("song.wav"));
+        let sounds = Sounds::default();
+        let by = sat_compile::Stems::Tracks;
+        assert!(export_stems(&d.doc, &sounds, &none, &st, 48_000.0, Span::Song, by, &stems, &p).is_err());
+        assert!(export(&d.doc, &sounds, &none, &st, 48_000.0, Span::Song, &wav, &p).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

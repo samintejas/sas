@@ -137,6 +137,9 @@ pub struct Frame<'a> {
     pub pointer: Point,
     /// The audio device, for the status bar.
     pub status: &'a str,
+    /// What is being rendered in the background, if anything, and how far
+    /// it is (0–1).
+    pub job: Option<(&'a str, f32)>,
     /// MIDI input for the status bar's light: `None` when no input is
     /// open, else whether a message just arrived.
     pub midi: Option<bool>,
@@ -579,6 +582,13 @@ pub fn bottom_buttons(sl: &ShellLayout, in_patch: bool) -> Vec<(BottomButton, Re
     v
 }
 
+/// The cross in the bottom bar that stops what is being rendered in the
+/// background, while something is.
+pub fn job_cancel(sl: &ShellLayout) -> Rect {
+    let r = sl.status;
+    Rect::new(r.x0 + 4.0, r.y0 + 1.0, r.x0 + 26.0, r.y1)
+}
+
 /// Draws the bottom bar: the project and the audio device on the left (map
 /// mode says what it waits for there), what the panel shows on the right.
 fn status_bar(p: &mut Painter<'_>, th: &Theme, f: &Frame<'_>, sl: &ShellLayout) {
@@ -609,6 +619,21 @@ fn status_bar(p: &mut Painter<'_>, th: &Theme, f: &Frame<'_>, sl: &ShellLayout) 
     }
     let mut x = r.x0 + 10.0;
     let mut x1 = buttons[0].1.x0 - 12.0;
+    if let Some((what, done)) = f.job {
+        let b = job_cancel(sl);
+        let hot = b.contains(f.pointer);
+        if hot {
+            p.rect(b, c.bg_hover);
+        }
+        let ink = if hot { c.text_strong } else { c.text_secondary };
+        icons::draw(p, Icon::Close, Rect::from_center_size(b.center(), (10.0, 10.0)), ink);
+        let text = if hot { format!("stop {what}") } else { format!("{what} {:.0}%", done * 100.0) };
+        x = b.x1 + 4.0;
+        // the line under it grows as it goes
+        let w = p.text(x, cy, &text, &TextStyle::mono(11.0, c.text_strong), Align::Left);
+        p.rect(Rect::new(r.x0, r.y1 - 2.0, r.x0 + (x + w - r.x0) * done as f64, r.y1), c.accent_primary);
+        x += w + 16.0;
+    }
     // the MIDI light
     if let Some(lit) = f.midi {
         let col = if lit { c.accent_primary } else { c.text_secondary };

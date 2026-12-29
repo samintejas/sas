@@ -404,6 +404,10 @@ playback stops where it is and the app looks for a device until there is one
 again. A track whose sound runs away (endless feedback, a broken number, a bug
 in an effect) is silenced on its own, started again, and named in the status
 bar; the other tracks play on.
+
+Exports and freezing run in the background while you play and edit, one after
+the other, on the project as it was when you asked. The bottom bar shows how
+far they are; its cross stops the one running.
 The app's tests play it at random (`sat-app/src/monkey.rs`); for a long run:
 `SAT_MONKEY=0..200 SAT_MONKEY_STEPS=1500 cargo test -p sat-app random_use`. On
 Linux you need `libasound2-dev` and `libxkbcommon-dev` to build; the file
