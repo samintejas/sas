@@ -314,7 +314,7 @@ pub fn draw(
         let kc = if dim { c.text_secondary } else { col };
         p.text(kr.center().x, kr.y0 + 6.0, spec.label, &TextStyle::mono(10.5, c.text_secondary), Align::Center);
         let size = (kr.height() - 30.0).clamp(18.0, 30.0);
-        controls::knob(p, Point::new(kr.center().x, kr.y0 + 14.0 + size / 2.0), size, spec.pos(v), kc);
+        controls::knob(p, th, Point::new(kr.center().x, kr.y0 + 14.0 + size / 2.0), size, spec.pos(v), kc);
         let vy = (kr.y0 + 20.0 + size).min(kr.y1 - 4.0);
         let shown = if dim { "–".to_string() } else { spec.show(v) };
         p.text_fit(kr.x0 + 2.0, vy, &shown, &TextStyle::mono(11.0, c.text_strong), kr.width() - 4.0);
@@ -342,12 +342,12 @@ pub fn draw(
         let chord = s.resolve(key);
         let held = view.held == Some(*s);
         let used = progression.iter().any(|x| Step::of(x).resolve(key) == chord);
-        let base = if held { col } else { Rgba::hex(0x1b1b1b).mix(col, if used { 0.82 } else { 1.0 }) };
+        let base = if held { col } else { th.grey(0x1b).mix(col, if used { 0.82 } else { 1.0 }) };
         p.rrect(*pr, 5.0, base);
-        let edge = if selected_step == Some(*s) { c.text_max.alpha(0.9) } else { Rgba::new(255, 255, 255, 18) };
+        let edge = if selected_step == Some(*s) { c.text_max.alpha(0.9) } else { th.tint(18) };
         p.rrect_stroke(pr.inset(-0.5), 5.0, 1.0, edge);
-        let fg = if held { Rgba::hex(0x111111) } else { c.text_max };
-        let sub = if held { Rgba::hex(0x111111).alpha(0.75) } else { c.text_secondary };
+        let fg = if held { th.on_color } else { c.text_max };
+        let sub = if held { th.on_color.alpha(0.75) } else { c.text_secondary };
         let roman = chords::roman(key, chord);
         let name = chords::name(key, chord);
         let two = pr.height() >= 30.0;
@@ -391,13 +391,13 @@ pub fn draw(
         "pads play only · turn write on to build"
     };
     p.text(lane.x0, lane.y0 - 13.0, hint, &TextStyle::mono(10.5, c.text_secondary.alpha(0.7)), Align::Left);
-    p.rrect(lane, 5.0, Rgba::hex(0x141414));
+    p.rrect(lane, 5.0, c.bg_well);
     let len = clip_ref.length.0.max(1);
     let bars = (len + PPQ * 4 - 1) / (PPQ * 4);
     for b in 0..=bars {
         let x = lane.x0 + (b * PPQ * 4) as f64 / len as f64 * lane.width();
         if x <= lane.x1 + 0.5 {
-            p.vline(x, lane.y0, lane.y1, Rgba::new(255, 255, 255, 16));
+            p.vline(x, lane.y0, lane.y1, th.tint(16));
             if b < bars {
                 p.text(
                     x + 3.0,
@@ -413,18 +413,18 @@ pub fn draw(
     for (i, (s, sr)) in progression.iter().zip(&g.slots).enumerate() {
         let chord = Step::of(s).resolve(key);
         let sel = view.selected == Some(i);
-        p.rrect(*sr, 4.0, col.mix(Rgba::hex(0x111111), if sel { 1.0 } else { 0.7 }));
+        p.rrect(*sr, 4.0, col.mix(th.on_color, if sel { 1.0 } else { 0.7 }));
         if sel {
             p.rrect_stroke(sr.inset(-1.0), 4.0, 1.5, c.text_max);
         }
-        let fg = if sel { Rgba::hex(0x101010) } else { c.text_max };
+        let fg = if sel { th.on_color } else { c.text_max };
         let mut label = chords::name(key, chord);
         if s.inversion > 0 && !params.lead {
             label.push_str(&format!(" /{}", s.inversion));
         }
         p.text_fit(sr.x0 + 6.0, sr.y0 + 11.0, &label, &TextStyle::mono(11.5, fg).medium(), sr.width() - 8.0);
         let roman = chords::roman(key, chord);
-        let sub = if sel { Rgba::hex(0x101010).alpha(0.7) } else { c.text_secondary };
+        let sub = if sel { th.on_color.alpha(0.7) } else { c.text_secondary };
         p.text_fit(sr.x0 + 6.0, sr.y0 + 25.0, &roman, &TextStyle::mono(10.0, sub), sr.width() - 8.0);
         // a sketch of the voicing: each note a tick by pitch
         if let Some((v, _)) = voiced.get(i) {

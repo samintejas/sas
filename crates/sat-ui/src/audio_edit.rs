@@ -18,7 +18,7 @@
 
 use sat_doc::sat_time::{PPQ, TempoMap, Ticks};
 use sat_doc::*;
-use sat_theme::{Rgba, Theme};
+use sat_theme::Theme;
 use vello::kurbo::{Point, Rect};
 
 use crate::arrange::{clip_secs, clip_tick_at};
@@ -485,14 +485,14 @@ fn draw_wave(
     let len = cl.length.0.max(1) as f64;
     let x_of = |ct: f64| w.x0 + ct / len * w.width();
     let ct_of = |x: f64| (x - w.x0) / w.width() * len;
-    p.rect(w, Rgba::hex(0x0a0a0a));
+    p.rect(w, th.c.bg_well);
     p.clip(w, |p| {
         // beats and bars of the clip
         let mut k = 0;
         while (k * PPQ) as f64 <= len {
             let x = x_of((k * PPQ) as f64);
             let bar = k % 4 == 0;
-            p.vline(x, w.y0, w.y1, if bar { c.border_default } else { Rgba::new(255, 255, 255, 8) });
+            p.vline(x, w.y0, w.y1, if bar { c.border_default } else { th.tint(8) });
             if bar {
                 p.text(
                     x + 5.0,
@@ -530,7 +530,7 @@ fn draw_wave(
             }
             if let Some(t) = a.takes.get(s.take as usize) {
                 let tag = Rect::new(x + 4.0, w.y1 - 22.0, x + 60.0, w.y1 - 6.0);
-                p.rrect(tag, 3.0, col.mix(Rgba::hex(0x111111), 0.35));
+                p.rrect(tag, 3.0, col.mix(th.c.bg_surface, 0.35));
                 p.text(tag.x0 + 6.0, tag.center().y, &t.name, &TextStyle::mono(10.5, c.text_max), Align::Left);
             }
         }
@@ -574,7 +574,7 @@ fn draw_pins(
     let c = &th.c;
     let s = l.strip();
     p.clip(l.wave, |p| {
-        p.rect(Rect::new(s.x0, s.y1 - 1.0, s.x1, s.y1), Rgba::new(255, 255, 255, 14));
+        p.rect(Rect::new(s.x0, s.y1 - 1.0, s.x1, s.y1), th.tint(14));
         for t in transients(doc, cl.id, sounds) {
             let x = l.x_of(t).round() + 0.5;
             p.vline(x, s.y1 - 6.0, s.y1, c.text_secondary.alpha(0.8));

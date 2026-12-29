@@ -36,6 +36,14 @@ pub enum Action {
     PlayStop,
     /// Loop on or off.
     Loop,
+    /// Set the tempo at the playhead, in hundredths of a bpm.
+    Tempo(u32),
+    /// The metronome on or off.
+    Metronome,
+    /// MIDI map mode on or off.
+    MidiMap,
+    /// The settings window.
+    Settings(crate::settings::Section),
     /// Undo.
     Undo,
     /// Redo.
@@ -84,15 +92,15 @@ fn kind_name(k: ZoneKind) -> &'static str {
 
 /// Every entry, before filtering.
 pub fn entries(doc: &Document) -> Vec<Entry> {
-    let mut out = vec![Entry { label: "arrange".into(), hint: "ctrl 2", action: Action::Arrange }];
+    let mut out = vec![Entry { label: "arrange".into(), hint: "4", action: Action::Arrange }];
     for t in doc.tracks_in_order() {
         let tr = &doc.tracks[&t];
         let name = if tr.kind == TrackKind::Master { "master".to_string() } else { tr.name.clone() };
         for (k, _) in crate::patch::grid_kinds(doc, t) {
             let hint = match k {
-                ZoneKind::Source => "ctrl 3",
-                ZoneKind::Instrument => "ctrl 4",
-                ZoneKind::Fx => "ctrl 5",
+                ZoneKind::Source => "",
+                ZoneKind::Instrument => "4",
+                ZoneKind::Fx => "",
             };
             out.push(Entry { label: format!("{name} · {}", kind_name(k)), hint, action: Action::Grid(t, k) });
         }
@@ -106,13 +114,9 @@ pub fn entries(doc: &Document) -> Vec<Entry> {
         }
     }
     out.extend([
-        Entry { label: "clip editor".into(), hint: "tab", action: Action::Panel(PanelView::Clip) },
-        Entry { label: "mixer".into(), hint: "tab", action: Action::Panel(PanelView::Mixer) },
-        Entry {
-            label: "clip bank · left sidebar".into(),
-            hint: "ctrl b",
-            action: Action::Dock(crate::dock::DockButton::Left),
-        },
+        Entry { label: "clip editor".into(), hint: "1", action: Action::Panel(PanelView::Clip) },
+        Entry { label: "mixer".into(), hint: "3", action: Action::Panel(PanelView::Mixer) },
+        Entry { label: "left sidebar".into(), hint: "ctrl b", action: Action::Dock(crate::dock::DockButton::Left) },
         Entry {
             label: "bottom panel · collapse / open".into(),
             hint: "ctrl j",
@@ -122,6 +126,16 @@ pub fn entries(doc: &Document) -> Vec<Entry> {
         Entry { label: "focus main view · hide panels".into(), hint: "ctrl space", action: Action::Focus },
         Entry { label: "play / stop".into(), hint: "space", action: Action::PlayStop },
         Entry { label: "loop on / off".into(), hint: "l", action: Action::Loop },
+        Entry { label: "metronome on / off".into(), hint: "c", action: Action::Metronome },
+        Entry { label: "midi map mode".into(), hint: "ctrl m", action: Action::MidiMap },
+        Entry {
+            label: "settings".into(),
+            hint: "ctrl ,",
+            action: Action::Settings(crate::settings::Section::Interface),
+        },
+        Entry {
+            label: "settings · audio".into(), hint: "", action: Action::Settings(crate::settings::Section::Audio)
+        },
         Entry { label: "undo".into(), hint: "ctrl z", action: Action::Undo },
         Entry { label: "redo".into(), hint: "ctrl shift z", action: Action::Redo },
         Entry { label: "save".into(), hint: "ctrl s", action: Action::Save },
@@ -161,7 +175,14 @@ pub fn matches(doc: &Document, query: &str) -> Vec<Entry> {
         })
         .collect();
     scored.sort_by_key(|(s, i, _)| (*s, *i));
-    scored.into_iter().map(|(_, _, e)| e).collect()
+    let mut out: Vec<Entry> = scored.into_iter().map(|(_, _, e)| e).collect();
+    // a bare number is a tempo
+    let (lo, hi) = crate::song::TEMPOS;
+    if let Some(bpm) = q.trim().parse::<f32>().ok().filter(|v| (lo..=hi).contains(v)) {
+        let label = format!("tempo {bpm} bpm");
+        out.insert(0, Entry { label, hint: "", action: Action::Tempo((bpm * 100.0).round() as u32) });
+    }
+    out
 }
 
 /// The palette's geometry.

@@ -33,7 +33,7 @@
 //! - ctrl+o open (or drop a .sat folder on the window), ctrl+s save, ctrl+shift+s save as,
 //!   ctrl+n new, ctrl+q quit
 //! - the top bar's "file" button: new, open, open recent, save, save as, export
-//! - delete (or the right-click menu on a track header, mixer strip or outliner
+//! - delete (or the right-click menu on a track header or mixer strip
 //!   row) deletes the selected track after its header was clicked; ctrl+z brings it back
 //! - ctrl+r export the song to WAV (with its tail); ctrl+shift+r export the loop range
 //! - wheel: scroll; shift+wheel: scroll time; ctrl+wheel: zoom
@@ -68,7 +68,7 @@ use sat_doc::{
 };
 use sat_engine::{Command, EngineHandle};
 use sat_modules::{Editor, PortKind};
-use sat_ui::area::{EditorType, MenuLayout, Slot};
+use sat_ui::area::{EditorType, Slot};
 use sat_ui::arrange::{ArrangeLayout, ArrangeState, Hit, LoopPart, Rename, RowKind, RowSize, TimeSel, TransportView};
 use sat_ui::arrange_edit::{self, Span};
 use sat_ui::automation;
@@ -76,7 +76,7 @@ use sat_ui::bank::{BankHit, BankLayout, BankView};
 use sat_ui::browser::{BrowserHit, BrowserLayout, BrowserView};
 use sat_ui::context::{self as ctx, Act, ContextMenu};
 use sat_ui::controls::{self, SILENT_DB};
-use sat_ui::dock::{Dock, DockButton, Handle, PanelButton, Side, Zoom};
+use sat_ui::dock::{Dock, DockButton, Handle, Side, Zoom};
 use sat_ui::import::Listen;
 use sat_ui::mixer::{Knob, Levels, MixHit, MixerLayout};
 use sat_ui::note_curves;
@@ -89,7 +89,7 @@ use sat_ui::randomize;
 use sat_ui::roll_edit::{self, Edited};
 use sat_ui::session::{ColKey, Due, SessionHit, SessionView};
 use sat_ui::settings::{Section, SettingsHit, SettingsLayout, SettingsView};
-use sat_ui::shell::{self, Frame, MainView, ShellLayout, TopButton, TransportButton, ViewButton};
+use sat_ui::shell::{self, BottomButton, Frame, MainView, ShellLayout, TopButton, TransportButton};
 use sat_ui::steps::{StepField, StepGeom, StepHit, StepView};
 use vello::kurbo::{Point, Rect, Vec2};
 use vello::util::{RenderContext, RenderSurface};
@@ -910,18 +910,12 @@ struct App {
     dock: Dock,
     /// A resize handle being dragged.
     dock_drag: Option<Handle>,
+    /// The top bar's tempo being dragged: from where, and what it was.
+    tempo_drag: Option<(Point, f64)>,
     /// Vertical scroll of the inspector.
     macro_scroll: f64,
-    /// The area with focus (where the last press was).
-    focus: Slot,
-    /// The area whose editor-type menu is open, and the menu as drawn.
-    menu: Option<Slot>,
-    menu_layout: Option<MenuLayout>,
     /// The interface scale on top of the display's (ctrl = / ctrl - / ctrl 0).
     ui_scale: f64,
-    /// The outliner's scroll and layout.
-    outline_scroll: f64,
-    outline_layout: Option<sat_ui::outliner::OutlineLayout>,
     /// The inspector's folded sections.
     macro_folds: u8,
     mixer_scroll: f64,
@@ -930,6 +924,7 @@ struct App {
     ctx: RenderContext,
     gfx: Option<Gfx>,
     fonts: Fonts,
+    look: sat_theme::Look,
     theme: sat_theme::Theme,
     scene: Scene,
     cursor: Point,
@@ -1017,7 +1012,7 @@ struct App {
     /// The clip last picked on each track, so selecting a track again
     /// brings back the clip it showed.
     last_clip: HashMap<TrackId, ClipId>,
-    /// A track (its header, mixer strip or outliner row) is what was picked
+    /// A track (its header or mixer strip row) is what was picked
     /// last, so Delete removes that track.
     track_focus: bool,
     /// Projects opened or saved lately, newest first.
@@ -1631,9 +1626,6 @@ impl App {
             },
             dock: self.dock,
             macro_scroll: self.macro_scroll,
-            focus: self.focus,
-            menu: self.menu,
-            outline_scroll: self.outline_scroll,
             macro_folds: self.macro_folds,
             pointer: self.cursor,
             status: self.notice.as_ref().map_or(&self.playback.status, |n| &n.0),
@@ -1698,11 +1690,6 @@ impl App {
         }
         self.macro_layout = drawn.macros;
         self.palette_layout = drawn.palette;
-        self.menu_layout = drawn.menu;
-        if let Some(o) = &drawn.outline {
-            self.outline_scroll = self.outline_scroll.min(o.max_scroll);
-        }
-        self.outline_layout = drawn.outline;
         if let Some(b) = &drawn.bank {
             self.bank.scroll = self.bank.scroll.min(b.max_scroll);
         }
@@ -2240,7 +2227,7 @@ impl App {
     }
 
     fn end_drag(&mut self) {
-        if self.drag.take().is_some() {
+        if self.drag.take().is_some() | self.tempo_drag.take().is_some() {
             self.history.end_gesture();
         }
         if let Some(d) = self.step_drag.take() {
@@ -2337,8 +2324,8 @@ impl App {
         }
     }
 
-    /// Makes `t` the selected track, as clicking its header, mixer strip,
-    /// outliner row or one of its grids does. The edited clip follows: if
+    /// Makes `t` the selected track, as clicking its header, mixer strip
+    /// or one of its grids does. The edited clip follows: if
     /// it is on another track it becomes `t`'s clip (the one last picked
     /// there, else the one playing in the launcher, else the one under the
     /// playhead, else its first), or none when `t` has no clips. So the
@@ -2961,12 +2948,6 @@ impl App {
         let Some(sl) = self.shell else { return };
         // a press anywhere but the browser's search field ends typing there
         self.browser.typing = false;
-        if self.menu.take().is_some() {
-            if let Some((slot, ty)) = self.menu_layout.take().and_then(|m| m.hit(pt).map(|t| (m.slot, t))) {
-                self.show_editor(slot, ty);
-            }
-            return;
-        }
         if let Some(h) = sl.handle_at(pt) {
             if double {
                 match h {
@@ -2978,45 +2959,31 @@ impl App {
             }
             return;
         }
-        if let Some((target, ty, _)) = shell::strip_buttons(&sl).into_iter().find(|(_, _, r)| r.contains(pt)) {
-            return self.press_strip(sl, target, ty);
-        }
-        // the status bar's detail-view selector: what the bottom panel shows
+        // the bottom bar: what the panel shows, and the patch
         if sl.status.contains(pt) {
-            if let Some((v, _)) = shell::status_tabs(&sl).into_iter().find(|(_, r)| r.contains(pt)) {
-                return self.press_strip(sl, shell::StripTarget::Panel, v.editor());
+            match shell::bottom_buttons(&sl).into_iter().find(|(_, r)| r.contains(pt)).map(|(b, _)| b) {
+                Some(BottomButton::Show(v)) => self.toggle_show(v),
+                Some(BottomButton::Patch) => self.toggle_patch(),
+                None => {}
             }
             return;
         }
         let slot = sl.slot_at(pt);
-        if let Some(s) = slot {
-            self.focus = s;
-        }
         self.panel_focus = slot == Some(Slot::Panel);
-        // a press on a header, strip or outliner row sets it again
+        // a press on a header or strip sets it again
         self.track_focus = false;
         let side = match slot {
             Some(Slot::Left) => Some(Side::Left),
             _ => None,
         };
         self.bank_focus = side.is_some_and(|s| self.dock.side_shows(s) == EditorType::Bank);
-        // every area's editor-type button opens its menu
-        if let Some(s) = slot
-            && let Some(r) = sl.slot_rect(s)
-        {
-            let ty = shell::editor_in(self.history.doc(), self.view, self.panel, &self.dock, s);
-            if sat_ui::area::pill_rect(r, ty).contains(pt) {
-                self.menu = Some(s);
-                return;
-            }
-        }
         if let (Some(side), Some(r)) = (side, slot.and_then(|s| sl.slot_rect(s))) {
-            if sat_ui::dock::close_button(r).contains(pt) {
-                return self.dock.set_side(side, false);
+            if let Some((ty, _)) = sat_ui::dock::side_tabs(r).into_iter().find(|(_, t)| t.contains(pt)) {
+                self.dock.set_side_shows(side, ty);
+                return self.prefs().save();
             }
             return match self.dock.side_shows(side) {
                 EditorType::Inspector => self.press_macros(pt, double),
-                EditorType::Outliner => self.press_outline(pt, double),
                 EditorType::Browser => self.press_browser(pt, double),
                 _ => self.press_bank(pt, double),
             };
@@ -3027,7 +2994,8 @@ impl App {
         if let Some(sl) = self.shell
             && sl.topbar.contains(pt)
         {
-            match shell::transport_buttons(sl.topbar).into_iter().find(|(_, r)| r.contains(pt)).map(|(b, _)| b) {
+            let bar = shell::transport(sl.topbar);
+            match bar.buttons.into_iter().find(|(_, r)| r.contains(pt)).map(|(b, _)| b) {
                 Some(TransportButton::Stop) => {
                     self.stop_recording();
                     if self.playback.playing {
@@ -3041,46 +3009,26 @@ impl App {
                 Some(TransportButton::Record) => {
                     return if self.rec.is_some() { self.stop_recording() } else { self.start_recording() };
                 }
-                Some(TransportButton::Overdub) => {
-                    self.overdub = !self.overdub;
-                    return self.prefs().save();
-                }
-                Some(TransportButton::Loop) => {
-                    let mut range = self.history.doc().loop_range;
-                    range.enabled = !range.enabled;
-                    return self.edit("loop", vec![Op::SetLoop { range }]);
-                }
+                Some(TransportButton::Loop) => return self.toggle_loop(),
+                Some(TransportButton::Metronome) => return self.toggle_metronome(),
                 None => {}
             }
-            if shell::metronome_button(sl.topbar).contains(pt) {
-                return self.toggle_metronome();
+            if bar.tempo.contains(pt) {
+                if double {
+                    // type a number: the palette reads it as a tempo
+                    self.palette = Some(PaletteView::default());
+                } else {
+                    self.history.begin_gesture("tempo");
+                    self.tempo_drag = Some((pt, self.bpm()));
+                }
+                return;
             }
-            match shell::top_buttons(sl.topbar).into_iter().find(|(_, r)| r.contains(pt)).map(|(b, _)| b) {
-                Some(TopButton::File) => {
-                    let r = shell::top_buttons(sl.topbar)[0].1;
-                    return self.open_file_menu(r);
-                }
-                Some(TopButton::Browser) => return self.toggle_browser(),
-                Some(TopButton::Engine) => return self.settings = Some(Section::Audio),
-                Some(TopButton::MidiMap) => return self.toggle_midi_map(),
-                Some(TopButton::Settings) => return self.settings = Some(Section::Interface),
-                Some(b @ (TopButton::Undo | TopButton::Redo)) => {
-                    self.undo(b == TopButton::Redo);
-                    return self.update_title();
-                }
+            match shell::top_buttons(sl.topbar).into_iter().find(|(_, r)| r.contains(pt)) {
+                Some((TopButton::Side, _)) => self.dock.toggle_side(Side::Left),
+                Some((TopButton::File, r)) => self.open_file_menu(r),
+                Some((TopButton::Find, _)) => self.palette = Some(PaletteView::default()),
+                Some((TopButton::Settings, _)) => self.settings = Some(Section::Interface),
                 None => {}
-            }
-            match shell::view_buttons(sl.topbar).into_iter().find(|(_, r)| r.contains(pt)).map(|(b, _)| b) {
-                Some(ViewButton::Arrange) => self.view = MainView::Arrange,
-                Some(ViewButton::SourceGrid) => self.open_grid(self.arrange.selected_track, ZoneKind::Source),
-                Some(ViewButton::Instrument) => self.open_grid(self.arrange.selected_track, ZoneKind::Instrument),
-                Some(ViewButton::Fx) => self.open_grid(self.arrange.selected_track, ZoneKind::Fx),
-                _ if shell::search_box(sl.topbar).contains(pt) => self.palette = Some(PaletteView::default()),
-                _ => {
-                    if let Some((b, _)) = shell::dock_buttons(sl.topbar).into_iter().find(|(_, r)| r.contains(pt)) {
-                        self.toggle_dock(b);
-                    }
-                }
             }
             return;
         }
@@ -3250,18 +3198,14 @@ impl App {
             return;
         }
         self.commit_rename();
-        // the metronome button: its settings
+        // the metronome and record buttons: their settings
         if let Some(sl) = self.shell
-            && shell::metronome_button(sl.topbar).contains(pt)
+            && shell::transport(sl.topbar)
+                .buttons
+                .iter()
+                .any(|(b, r)| matches!(b, TransportButton::Metronome | TransportButton::Record) && r.contains(pt))
         {
             self.settings = Some(Section::Record);
-            return;
-        }
-        // the midi map button: the mappings
-        if let Some(sl) = self.shell
-            && shell::top_buttons(sl.topbar)[3].1.contains(pt)
-        {
-            self.settings = Some(Section::Mappings);
             return;
         }
         // a send knob: its own menu
@@ -3273,18 +3217,12 @@ impl App {
             let rows = send_menu(self.history.doc(), t, ret);
             return self.open_menu(rows, Target::Send(t, ret), pt);
         }
-        // a mixer strip or an outliner row: the track's menu
+        // a mixer strip: the track's menu
         let on_track = match self.shell.and_then(|sl| sl.slot_at(pt)) {
             Some(Slot::Panel) if self.panel == PanelView::Mixer => match self.mixer.as_ref().map(|m| m.hit(pt)) {
                 Some(MixHit::Strip(t)) => Some(t),
                 _ => None,
             },
-            Some(Slot::Left) if self.dock.side_shows(Side::Left) == EditorType::Outliner => {
-                match self.outline_layout.as_ref().map(|l| l.hit(pt)) {
-                    Some(sat_ui::outliner::OutlineHit::Row(t)) => Some(t),
-                    _ => None,
-                }
-            }
             _ => None,
         };
         if let Some(t) = on_track {
@@ -4172,10 +4110,11 @@ impl App {
     /// Shows the browser with its search taking the keys, cleared: where
     /// modules are found and added.
     fn search_browser(&mut self) {
-        let side = self.dock.side_of(EditorType::Browser).unwrap_or(Side::Left);
-        if !(self.dock.side_open(side) && self.dock.side_shows(side) == EditorType::Browser) {
-            self.toggle_browser();
+        self.dock.set_side_shows(Side::Left, EditorType::Browser);
+        if self.dock.zoom == Some(Zoom::Main) {
+            self.dock.zoom = None;
         }
+        self.dock.set_side(Side::Left, true);
         self.browser.query.clear();
         self.browser.scroll = 0.0;
         self.browser.typing = true;
@@ -5271,21 +5210,9 @@ impl App {
     }
 
     fn press_panel(&mut self, sl: ShellLayout, pt: Point, double: bool) {
-        match sat_ui::dock::panel_buttons(sl.panel).into_iter().find(|(_, r)| r.contains(pt)).map(|(b, _)| b) {
-            Some(PanelButton::Maximize) => return self.dock.toggle_zoom(Zoom::Panel),
-            Some(PanelButton::Collapse) => return self.dock.toggle_panel(),
-            None => {}
-        }
-        if pt.y < sl.panel.y0 + panel::TABS_H {
+        if pt.y < sl.panel.y0 + panel::TABS_H && double {
             // double-click on the header maximizes, like a title bar
-            if double {
-                self.dock.toggle_zoom(Zoom::Panel);
-            } else if !sl.panel_open() {
-                self.dock.open_panel();
-            }
-            if !sl.panel_open() || double {
-                return;
-            }
+            return self.dock.toggle_zoom(Zoom::Panel);
         }
         if self.panel == PanelView::Clip {
             let (doc, clip, pick) = (self.history.doc(), self.arrange.selected_clip, self.arrange.panel_source);
@@ -5476,7 +5403,13 @@ impl App {
     /// borrowed) while held. Returns true when the key was taken.
     fn chord_key(&mut self, event: &winit::event::KeyEvent) -> bool {
         use winit::keyboard::{KeyCode, PhysicalKey};
-        if self.chord_geom.is_none() || self.palette.is_some() || self.settings.is_some() || self.browser.typing {
+        // elsewhere the numbers pick what the window shows
+        if !self.panel_focus
+            || self.chord_geom.is_none()
+            || self.palette.is_some()
+            || self.settings.is_some()
+            || self.browser.typing
+        {
             return false;
         }
         if self.mods.control_key() || self.mods.super_key() {
@@ -5828,7 +5761,6 @@ impl App {
             self.grid = PatchView::default();
         }
         self.grid.scroll.x = patch::jump_x(&patch::spans(doc, track, self.grid.folded), g);
-        self.grid.back_label = "arrange";
         self.view = MainView::Grid(g);
     }
 
@@ -6213,7 +6145,6 @@ impl App {
         // cards, cables and the dock are in canvas space; menus open on screen
         let (spt, pt) = (pt, l.to_world(pt));
         match hit {
-            PatchHit::Back => self.leave_grid(),
             PatchHit::PrevTrack => self.step_track(false),
             PatchHit::NextTrack => self.step_track(true),
             PatchHit::Kind(kind) | PatchHit::Region(kind) => self.open_grid(Some(l.track), kind),
@@ -6849,20 +6780,11 @@ impl App {
                 self.group_picked();
                 true
             }
-            // 1 to 3 jump to the source, instrument and fx regions
-            Key::Character(c) if !(self.mods.control_key() || self.mods.super_key() || self.mods.alt_key()) => {
-                if c.eq_ignore_ascii_case("f") {
-                    self.fit_grid();
-                    return true;
-                }
-                let kind = match c.as_str() {
-                    "1" => ZoneKind::Source,
-                    "2" => ZoneKind::Instrument,
-                    "3" => ZoneKind::Fx,
-                    _ => return false,
-                };
-                let track = self.grid_layout.as_ref().map(|l| l.track);
-                self.open_grid(track, kind);
+            Key::Character(c)
+                if !(self.mods.control_key() || self.mods.super_key() || self.mods.alt_key())
+                    && c.eq_ignore_ascii_case("f") =>
+            {
+                self.fit_grid();
                 true
             }
             _ => false,
@@ -6920,6 +6842,13 @@ impl App {
             Action::Focus => self.dock.toggle_zoom(Zoom::Main),
             Action::PlayStop => self.playback.toggle(),
             Action::Loop => self.toggle_loop(),
+            Action::Tempo(v) => {
+                let op = sat_ui::song::set_tempo(self.history.doc(), self.playback.playhead(), v as f32 / 100.0);
+                self.edit("tempo", vec![op]);
+            }
+            Action::Metronome => self.toggle_metronome(),
+            Action::MidiMap => self.toggle_midi_map(),
+            Action::Settings(s) => self.settings = Some(s),
             Action::Undo | Action::Redo => self.undo(a == Action::Redo),
             Action::Save => self.save(false),
             Action::Freeze(t) => self.toggle_freeze(t),
@@ -6931,29 +6860,46 @@ impl App {
         self.update_title();
     }
 
-    /// An icon in an edge strip: opens its editor in its space, or closes
-    /// the space when that editor already shows there.
-    fn press_strip(&mut self, sl: ShellLayout, target: shell::StripTarget, ty: EditorType) {
-        match target {
-            shell::StripTarget::Side(side) => {
-                if self.dock.side_open(side) && self.dock.side_shows(side) == ty {
-                    self.dock.set_side(side, false);
-                } else {
-                    self.dock.set_side_shows(side, ty);
-                    if self.dock.zoom == Some(Zoom::Main) {
-                        self.dock.zoom = None;
-                    }
-                    self.dock.set_side(side, true);
-                }
-            }
-            shell::StripTarget::Panel => {
-                if sl.panel_open() && self.panel.editor() == ty {
-                    self.dock.toggle_panel();
-                } else {
-                    self.show_editor(Slot::Panel, ty);
-                }
-            }
+    /// Shows `v` in the bottom panel, or closes the panel when it shows there.
+    fn toggle_show(&mut self, v: PanelView) {
+        if self.panel == v && self.shell.is_some_and(|sl| sl.panel_open()) {
+            return self.dock.toggle_panel();
         }
+        self.panel = v;
+        self.dock.open_panel();
+    }
+
+    /// Opens the selected track's patch, or goes back to the song.
+    fn toggle_patch(&mut self) {
+        if matches!(self.view, MainView::Grid(_)) {
+            return self.leave_grid();
+        }
+        let doc = self.history.doc();
+        let Some(t) = self.arrange.selected_track.or_else(|| doc.tracks_in_order().first().copied()) else { return };
+        // a bus has no instrument: its fx
+        let kinds = patch::grid_kinds(doc, t);
+        let kind = [ZoneKind::Instrument, ZoneKind::Fx].into_iter().find(|k| kinds.iter().any(|(x, _)| x == k));
+        if let Some(k) = kind {
+            self.open_grid(Some(t), k);
+        }
+    }
+
+    /// The tempo at the playhead.
+    fn bpm(&self) -> f64 {
+        self.history.doc().tempo_map().map_or(120.0, |m| m.bpm_at(self.playback.playhead()))
+    }
+
+    /// Dragging the tempo: a bpm every 3 px, hundredths with shift.
+    fn tempo_drag_to(&mut self) {
+        let Some((from, start)) = self.tempo_drag else { return };
+        let d = (from.y - self.cursor.y) / 3.0;
+        let bpm = if self.mods.shift_key() { start + d * 0.01 } else { (start + d).round() };
+        // a press alone keeps the fraction
+        if d.abs() < 1.0 || (bpm - self.bpm()).abs() < 0.005 {
+            return;
+        }
+        let op = sat_ui::song::set_tempo(self.history.doc(), self.playback.playhead(), bpm as f32);
+        self.edit("tempo", vec![op]);
     }
 
     /// The settings window's view of the app, on `section`.
@@ -6961,6 +6907,7 @@ impl App {
         let out = self.playback.output.as_ref();
         SettingsView {
             section,
+            look: self.look,
             ui_scale: self.ui_scale,
             snap: self.arrange.snap,
             note_len: self.note_len,
@@ -7023,6 +6970,7 @@ impl App {
         let mut dock = self.dock;
         dock.zoom = None;
         prefs::Prefs {
+            look: self.look,
             ui_scale: self.ui_scale,
             snap: self.arrange.snap,
             note_len: self.note_len,
@@ -7044,6 +6992,10 @@ impl App {
         match h {
             SettingsHit::Outside | SettingsHit::Close => self.settings = None,
             SettingsHit::Section(s) => self.settings = Some(s),
+            SettingsHit::Look(l) => {
+                self.look = l;
+                self.theme = sat_theme::Theme::of(l);
+            }
             SettingsHit::Scale(k) => self.ui_scale = k,
             SettingsHit::ScaleDown => self.ui_scale = (self.ui_scale - 0.05).max(0.7),
             SettingsHit::ScaleUp => self.ui_scale = (self.ui_scale + 0.05).min(1.4),
@@ -7087,21 +7039,6 @@ impl App {
             SettingsHit::Inside => return,
         }
         self.prefs().save();
-    }
-
-    /// The top bar's browser button: shows the browser in the left sidebar,
-    /// or closes it there.
-    fn toggle_browser(&mut self) {
-        let side = self.dock.side_of(EditorType::Browser).unwrap_or(Side::Left);
-        if self.dock.side_open(side) && self.dock.side_shows(side) == EditorType::Browser {
-            self.dock.set_side(side, false);
-        } else {
-            self.dock.set_side_shows(side, EditorType::Browser);
-            if self.dock.zoom == Some(Zoom::Main) {
-                self.dock.zoom = None;
-            }
-            self.dock.set_side(side, true);
-        }
     }
 
     /// A press in the browser.
@@ -7349,45 +7286,6 @@ impl App {
         self.update_title();
     }
 
-    /// A press in the outliner.
-    fn press_outline(&mut self, pt: Point, double: bool) {
-        use sat_ui::outliner::OutlineHit;
-        let Some(l) = self.outline_layout.clone() else { return };
-        match l.hit(pt) {
-            OutlineHit::Row(t) if double => self.open_track(t),
-            OutlineHit::Row(t) => self.select_track(t),
-            OutlineHit::Fold(t) => {
-                if !self.arrange.collapsed.remove(&t) {
-                    self.arrange.collapsed.insert(t);
-                }
-            }
-            OutlineHit::Mute(t) => self.toggle_flag(t, TrackFlag::Mute),
-            OutlineHit::Solo(t) => self.toggle_flag(t, TrackFlag::Solo),
-            OutlineHit::Nothing => {}
-        }
-    }
-
-    /// Shows `ty` in the area `slot` (from its editor-type menu).
-    fn show_editor(&mut self, slot: Slot, ty: EditorType) {
-        let track = self.arrange.selected_track;
-        match (slot, ty) {
-            (Slot::Main, EditorType::Arrange) => self.view = MainView::Arrange,
-            (Slot::Main, EditorType::SourceGrid) => self.open_grid(track, ZoneKind::Source),
-            (Slot::Main, EditorType::InstrumentGrid) => self.open_grid(track, ZoneKind::Instrument),
-            (Slot::Main, EditorType::FxGrid) => self.open_grid(track, ZoneKind::Fx),
-            (Slot::Panel, EditorType::Mixer) => {
-                self.panel = PanelView::Mixer;
-                self.dock.open_panel();
-            }
-            (Slot::Panel, _) => {
-                self.panel = PanelView::Clip;
-                self.dock.open_panel();
-            }
-            (Slot::Left, t) => self.dock.set_side_shows(Side::Left, t),
-            _ => {}
-        }
-    }
-
     /// Shows or hides a docked area.
     fn toggle_dock(&mut self, b: DockButton) {
         match b {
@@ -7497,9 +7395,6 @@ impl App {
             }
             _ => {}
         }
-        if self.menu.take().is_some() && matches!(key, Key::Named(NamedKey::Escape)) {
-            return;
-        }
         if self.context.take().is_some() && matches!(key, Key::Named(NamedKey::Escape)) {
             return;
         }
@@ -7511,7 +7406,7 @@ impl App {
             self.edit("delete clip", vec![Op::RemoveClip { id: c }]);
             return self.update_title();
         }
-        // Delete on a selected track (its header, mixer strip or outliner
+        // Delete on a selected track (its header or mixer strip
         // row was the last thing clicked) deletes the track; ctrl z brings it back
         if self.track_focus
             && !ctrl
@@ -7547,12 +7442,9 @@ impl App {
                 }
                 self.dock.open_panel();
             }
-            Key::Character(c) if ctrl && matches!(c.as_str(), "1" | "2" | "3" | "4" | "5") => match c.as_str() {
-                "1" | "2" => self.view = MainView::Arrange,
-                "3" => self.open_grid(self.arrange.selected_track, ZoneKind::Source),
-                "4" => self.open_grid(self.arrange.selected_track, ZoneKind::Instrument),
-                _ => self.open_grid(self.arrange.selected_track, ZoneKind::Fx),
-            },
+            Key::Character(c) if !ctrl && c == "1" => self.toggle_show(PanelView::Clip),
+            Key::Character(c) if !ctrl && c == "3" => self.toggle_show(PanelView::Mixer),
+            Key::Character(c) if !ctrl && c == "4" => self.toggle_patch(),
             Key::Character(c) if !ctrl && (c == "[" || c == "]") => self.step_track(c == "]"),
             Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) if self.mods.alt_key() => {
                 self.step_track(matches!(key, Key::Named(NamedKey::ArrowDown)));
@@ -7616,9 +7508,6 @@ impl App {
             if self.dock.side_shows(side) == EditorType::Inspector {
                 let max = self.macro_layout.as_ref().map_or(0.0, |m| m.max_scroll);
                 self.macro_scroll = (self.macro_scroll - dy).clamp(0.0, max);
-            } else if self.dock.side_shows(side) == EditorType::Outliner {
-                let max = self.outline_layout.as_ref().map_or(0.0, |o| o.max_scroll);
-                self.outline_scroll = (self.outline_scroll - dy).clamp(0.0, max);
             } else if self.dock.side_shows(side) == EditorType::Browser {
                 let max = self.browser_layout.as_ref().map_or(0.0, |b| b.max_scroll);
                 self.browser.scroll = (self.browser.scroll - dy).clamp(0.0, max);
@@ -7814,8 +7703,10 @@ impl ApplicationHandler for App {
                     || self.auto_drag.is_some()
                     || self.step_drag.is_some()
                     || self.bank_drag.is_some()
+                    || self.tempo_drag.is_some()
                     || self.dock_drag.is_some();
                 self.dock_drag_to();
+                self.tempo_drag_to();
                 self.drag_to();
                 self.step_drag_to();
                 self.clip_drag_to();
@@ -7948,7 +7839,7 @@ impl ApplicationHandler for App {
     }
 }
 
-/// The menu for a track (its header, mixer strip or outliner row).
+/// The menu for a track (its header or mixer strip row).
 fn header_menu(doc: &Document, t: TrackId) -> Vec<ctx::Row> {
     let kind = doc.tracks[&t].kind;
     let master = kind == TrackKind::Master;
@@ -8128,13 +8019,9 @@ fn main() {
         panel: PanelView::Clip,
         dock: Dock { panel_h: prefs.dock.roll_h, ..prefs.dock },
         dock_drag: None,
+        tempo_drag: None,
         macro_scroll: 0.0,
-        focus: Slot::Main,
-        menu: None,
-        menu_layout: None,
         ui_scale: prefs.ui_scale,
-        outline_scroll: 0.0,
-        outline_layout: None,
         // a clip's launch settings stay out of the way until asked for
         macro_folds: sat_ui::macros::Fold::LAUNCH,
         mixer_scroll: 0.0,
@@ -8143,7 +8030,8 @@ fn main() {
         ctx: RenderContext::new(),
         gfx: None,
         fonts: Fonts::new(),
-        theme: sat_theme::Theme::dark(),
+        look: prefs.look,
+        theme: sat_theme::Theme::of(prefs.look),
         scene: Scene::new(),
         cursor: Point::ZERO,
         mods: ModifiersState::empty(),

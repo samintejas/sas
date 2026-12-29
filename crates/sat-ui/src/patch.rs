@@ -52,8 +52,6 @@ pub struct PatchView {
     pub selected: Option<ModuleId>,
     /// A cable being dragged: from (an output) to (the pointer), and what it carries.
     pub wire: Option<(Point, Point, PortKind)>,
-    /// What the back button returns to ("arrange" when empty).
-    pub back_label: &'static str,
     /// The knob under the pointer (or being dragged): its modulation shows.
     pub knob: Option<(ModuleId, &'static str)>,
     /// The knob last clicked: the inspector lists what modulates it.
@@ -352,8 +350,6 @@ pub struct Wire {
 pub enum PatchHit {
     /// The minimap: click or drag to move the view there.
     Minimap,
-    /// Back to the view the grid was opened from.
-    Back,
     /// The previous track's grid of the same kind.
     PrevTrack,
     /// The next track's grid of the same kind.
@@ -435,8 +431,6 @@ pub struct PatchLayout {
     pub kind: ZoneKind,
     /// Breadcrumb bar.
     pub bar: Rect,
-    /// Back button.
-    pub back: Rect,
     /// Previous-track button.
     pub prev: Rect,
     /// Next-track button.
@@ -1044,21 +1038,13 @@ const MINIMAP_W: f64 = 240.0;
 /// The minimap's largest size.
 const MINIMAP_H: f64 = 120.0;
 
-/// The editor type of a grid kind, for its area header.
-pub fn editor_type(_kind: ZoneKind) -> crate::area::EditorType {
-    // one patch per track, whichever zone is in focus
-    crate::area::EditorType::InstrumentGrid
-}
-
 /// Lays out `grid` inside `r`.
 pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option<PatchLayout> {
     let g = doc.zones.get(&grid)?;
     let (track, kind) = (g.track, g.kind);
     let bar = Rect::new(r.x0, r.y0, r.x1, r.y0 + BAR_H);
     let cy = bar.center().y;
-    let pill = crate::area::pill_rect(r, editor_type(kind));
-    let back = Rect::new(pill.x1 + 10.0, cy - 11.0, pill.x1 + 102.0, cy + 11.0);
-    let prev = Rect::new(back.x1 + 10.0, cy - 11.0, back.x1 + 34.0, cy + 11.0);
+    let prev = Rect::new(r.x0 + 6.0, cy - 11.0, r.x0 + 30.0, cy + 11.0);
     let next = Rect::new(prev.x1 + 138.0, cy - 11.0, prev.x1 + 162.0, cy + 11.0);
     // the zones are no longer tabs: every module is on one canvas
     let kinds: Vec<(ZoneKind, Rect)> = Vec::new();
@@ -1154,7 +1140,6 @@ pub fn layout(doc: &Document, grid: ZoneId, r: Rect, view: &PatchView) -> Option
         grid,
         kind,
         bar,
-        back,
         prev,
         next,
         kinds,
@@ -1342,9 +1327,6 @@ impl PatchLayout {
     pub fn hit(&self, pt: Point) -> PatchHit {
         if self.minimap.as_ref().is_some_and(|m| m.rect.inflate(4.0, 4.0).contains(pt)) {
             return PatchHit::Minimap;
-        }
-        if self.back.contains(pt) {
-            return PatchHit::Back;
         }
         if self.prev.contains(pt) {
             return PatchHit::PrevTrack;
@@ -1538,8 +1520,8 @@ pub fn port_kind(doc: &Document, module: ModuleId, port: &str) -> PortKind {
 pub fn port_color(th: &Theme, k: PortKind) -> Rgba {
     match k {
         PortKind::Notes => th.c.accent_warning,
-        PortKind::Audio => Rgba::hex(0x3b8bd2),
-        PortKind::Mod => Rgba::hex(0x8a78f0),
+        PortKind::Audio => th.instrument,
+        PortKind::Mod => th.modulation,
     }
 }
 
@@ -1588,7 +1570,7 @@ fn focus(doc: &Document, l: &PatchLayout, selected: Option<ClipId>) -> Option<Cl
 /// A sampler's waveform, with where notes start and where the loop starts.
 fn draw_sound(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, sounds: &sat_disk::Pool, pv: Rect) {
     let c = &th.c;
-    p.rrect(pv, 3.0, Rgba::hex(0x101010));
+    p.rrect(pv, 3.0, th.c.bg_well);
     let name = sat_modules::instrument::sound_name(doc, m);
     let peaks = m.audio.and_then(|a| sounds.peaks(a, (pv.width() - 4.0).max(1.0) as usize));
     let small = TextStyle::mono(10.5, c.text_secondary);
@@ -1640,7 +1622,7 @@ fn draw_table(
 ) {
     use sat_modules::instrument as ins;
     let c = &th.c;
-    p.rrect(pv, 3.0, Rgba::hex(0x101010));
+    p.rrect(pv, 3.0, th.c.bg_well);
     let r = sat_modules::macros::resolved(doc, m);
     let at = |key: &str| r.params.get(key).copied().unwrap_or(0.0);
     let i = at(ins::TABLE).round().max(0.0) as usize;
@@ -1678,7 +1660,7 @@ fn draw_table(
     };
     if table.frames() > 1 {
         for k in (0..ROWS).rev() {
-            line(p, k as f32 / (ROWS - 1) as f32, 1.0, Rgba::new(255, 255, 255, 30));
+            line(p, k as f32 / (ROWS - 1) as f32, 1.0, th.tint(30));
         }
     }
     line(p, pos, 1.8, c.accent_primary);
@@ -1707,7 +1689,7 @@ pub fn draw(
     let tr = &doc.tracks[&l.track];
     let tcol = th.track(tr.color.0);
     // canvas
-    p.rect(l.canvas, Rgba::hex(0x0b0b0b));
+    p.rect(l.canvas, th.c.bg_base);
     let mut step = 24.0 * l.zoom;
     while step < 16.0 {
         step *= 2.0;
@@ -1721,7 +1703,7 @@ pub fn draw(
         let mut x = ox;
         while x < l.canvas.x1 {
             if x >= l.canvas.x0 && y >= l.canvas.y0 {
-                p.rect(Rect::new(x, y, x + 1.0, y + 1.0), Rgba::new(255, 255, 255, 18));
+                p.rect(Rect::new(x, y, x + 1.0, y + 1.0), th.tint(18));
             }
             x += step;
         }
@@ -1911,7 +1893,7 @@ pub fn draw(
             }
             // preview
             if let Some(pv) = card.preview.filter(|_| is_source(&m.kind)) {
-                p.rrect(pv, 3.0, Rgba::hex(0x101010));
+                p.rrect(pv, 3.0, th.c.bg_well);
                 let pc = preview_clip(doc, m.id, selected_clip);
                 match pc.and_then(|id| doc.clips.get(&id)) {
                     Some(clip) => {
@@ -1979,13 +1961,10 @@ pub fn draw(
                     if *part == sat_modules::rack::Part::Pan || *part == sat_modules::rack::Part::Tune {
                         // centred: fill from the middle
                         let (a, b) = (kr.x0 + kr.width() * 0.5, kr.x0 + kr.width() * spec.pos(v));
-                        p.rect(
-                            Rect::new(a.min(b), kr.y0, a.max(b).max(a.min(b) + 1.0), kr.y1),
-                            Rgba::new(255, 255, 255, 18),
-                        );
+                        p.rect(Rect::new(a.min(b), kr.y0, a.max(b).max(a.min(b) + 1.0), kr.y1), th.tint(18));
                     } else {
                         let fill = Rect::new(kr.x0, kr.y0, kr.x0 + kr.width() * spec.pos(v), kr.y1);
-                        p.rrect(fill, 3.0, Rgba::new(255, 255, 255, 14));
+                        p.rrect(fill, 3.0, th.tint(14));
                     }
                     let style = TextStyle::mono(10.0, c.text_strong);
                     p.text(kr.center().x, kr.center().y, &spec.show(v), &style, Align::Center);
@@ -2013,7 +1992,7 @@ pub fn draw(
                         let bound = sat_modules::macros::bound(doc, m.id, key).map(|(i, _)| i);
                         let mcol = crate::macros::kind_color(l.kind);
                         let fill = Rect::new(pr.x0, pr.y0, pr.x0 + pr.width() * spec.pos(v), pr.y1);
-                        let tint = if bound.is_some() { mcol.alpha(0.16) } else { Rgba::new(255, 255, 255, 14) };
+                        let tint = if bound.is_some() { mcol.alpha(0.16) } else { th.tint(14) };
                         p.rrect(fill, 3.0, tint);
                         // a plugin module's knobs are named after the plugin's parameters
                         let pname = plugins
@@ -2088,7 +2067,7 @@ pub fn draw(
             }
             // source modules that don't play the selected clip step back
             if !chain.is_empty() && !mine && !sel && card.kind == ZoneKind::Source {
-                p.rrect(r, 6.0, Rgba::hex(0x0b0b0b).alpha(0.45));
+                p.rrect(r, 6.0, th.c.bg_base.alpha(0.55));
             }
         }
     });
@@ -2122,10 +2101,8 @@ pub fn draw(
         draw_minimap(p, th, m, l.kind);
     }
     // area header: editor type, then the breadcrumb
-    crate::area::header(p, th, l.bar, editor_type(l.kind));
+    crate::area::header(p, th, l.bar);
     let cy = l.bar.center().y;
-    let back = if view.back_label.is_empty() { "arrange" } else { view.back_label };
-    chip(p, th, l.back, back, Some(Icon::ChevronLeft));
     // the track, with buttons to step to its neighbours' grids of the same kind
     for (r, ic) in [(l.prev, Icon::ChevronLeft), (l.next, Icon::ChevronRight)] {
         p.rrect(r, 5.0, c.bg_control);
@@ -2240,7 +2217,7 @@ fn draw_minimap(p: &mut Painter<'_>, th: &Theme, m: &Minimap, focus: ZoneKind) {
             p.rect(*r, crate::macros::kind_color(*k).alpha(0.55));
         }
     });
-    p.rect(m.view, Rgba::new(255, 255, 255, 10));
+    p.rect(m.view, th.tint(10));
     p.rrect_stroke(m.view, 2.0, 1.0, c.text_secondary);
 }
 

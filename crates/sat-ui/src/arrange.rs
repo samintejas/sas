@@ -570,8 +570,7 @@ pub const ROW_EDGE_GRAB: f64 = 4.0;
 /// Where the toolbar's snap button is in an arrange tile at `bounds`.
 pub fn snap_button(bounds: Rect) -> Rect {
     let ty = bounds.y0 + TOOLBAR_H / 2.0;
-    let x = bounds.x1 - 12.0 - 64.0;
-    Rect::new(x - 74.0, ty - 10.0, x - 8.0, ty + 10.0)
+    Rect::new(bounds.x1 - 74.0, ty - 10.0, bounds.x1 - 8.0, ty + 10.0)
 }
 
 /// Width of a scene column in the launcher beside the timeline.
@@ -1104,18 +1103,12 @@ pub fn draw(
     crate::area::region(p, th, b);
 
     // area header: editor type, what is in the song, snap and zoom
-    let (_, hx) = crate::area::header(p, th, b, crate::area::EditorType::Arrange);
+    let (_, hx) = crate::area::header(p, th, b);
     let ty = b.y0 + TOOLBAR_H / 2.0;
     let tracks = doc.tracks.values().filter(|t| t.kind == TrackKind::Track).count();
     let bars = doc.placements.values().map(|pl| pl.start.0 + pl.length.0).max().unwrap_or(0).max(0).div_euclid(PPQ * 4);
     let note_end = if session.any_launcher() { crate::session::back_button(b).x0 } else { snap_button(b).x0 - 52.0 };
     crate::area::note(p, th, hx, ty, &format!("{tracks} tracks · {bars} bars"), note_end - 12.0 - hx);
-    let mut x = b.x1 - 12.0;
-    for icon in [Icon::Plus, Icon::Search] {
-        let r = Rect::new(x - 26.0, ty - 11.0, x, ty + 11.0);
-        crate::area::icon_button(p, th, r, icon);
-        x -= 32.0;
-    }
     let snap = l.snap;
     p.rrect(snap, 5.0, c.neutral_3);
     p.rrect_stroke(snap.inset(-0.5), 5.0, 1.0, c.border_default);
@@ -1144,9 +1137,9 @@ pub fn draw(
             let (x0, x1) = (l.x_of(lr.start), l.x_of(lr.end));
             let band = Rect::new(x0, strip.y0, x1, strip.y1);
             let (fill, edge, text) = if lr.enabled {
-                (Rgba::hex(0x3a3a3a), c.text_strong, c.text_max)
+                (th.grey(0x3a), c.text_strong, c.text_max)
             } else {
-                (Rgba::hex(0x262626), c.text_secondary.alpha(0.6), c.text_secondary)
+                (th.grey(0x26), c.text_secondary.alpha(0.6), c.text_secondary)
             };
             p.rect(band, fill);
             p.rect(Rect::new(x0, strip.y0, x0 + 2.0, strip.y1 + 3.0), edge);
@@ -1177,7 +1170,7 @@ pub fn draw(
             for beat in 1..4 {
                 let bx = l.x_of(Ticks(bar * bar_ticks + beat * PPQ));
                 p.vline(bx, l.ruler.y1 - 5.0, l.ruler.y1, c.border_subtle);
-                p.vline(bx, l.timeline.y0, l.timeline.y1, Rgba::new(255, 255, 255, 6));
+                p.vline(bx, l.timeline.y0, l.timeline.y1, th.tint(6));
             }
             p.vline(x, l.timeline.y0, l.timeline.y1, c.border_subtle);
         }
@@ -1186,7 +1179,7 @@ pub fn draw(
             for t in [sc.start, sc.end()] {
                 let x = l.x_of(t);
                 if x > l.timeline.x0 && x < l.timeline.x1 {
-                    p.vline(x, l.timeline.y0, l.timeline.y1, Rgba::new(255, 255, 255, 22));
+                    p.vline(x, l.timeline.y0, l.timeline.y1, th.tint(22));
                 }
             }
         }
@@ -1201,7 +1194,7 @@ pub fn draw(
                 Rect::new(l.timeline.x0, l.timeline.y0, x0, l.timeline.y1),
                 Rect::new(x1, l.timeline.y0, l.timeline.x1, l.timeline.y1),
             ] {
-                p.rect(r, Rgba::new(0, 0, 0, 40));
+                p.rect(r, th.shade(40));
             }
             for x in [x0, x1] {
                 for k in 0..((l.timeline.height() / 6.0) as i64) {
@@ -1248,7 +1241,7 @@ pub fn draw(
         };
         for cb in &l.clips {
             if doc.clips.get(&cb.clip).is_some_and(silenced) {
-                p.rect(cb.rect, Rgba::new(10, 10, 10, 150));
+                p.rect(cb.rect, th.c.bg_base.alpha(0.6));
             }
         }
         // playhead
@@ -1295,7 +1288,6 @@ fn draw_row(
             p.rect(hr, if selected { c.bg_raised } else { c.bg_surface });
             p.rect(Rect::new(hr.x0, hr.y0, hr.x0 + 4.0, hr.y1), tc);
             if row.kind == RowKind::Group {
-                p.rect(lane, Rgba::new(0, 0, 0, 0));
                 let cy = hr.y0 + 17.0;
                 let open = !st.collapsed.contains(&row.track);
                 icons::draw(
@@ -1363,10 +1355,10 @@ fn draw_row(
             p.hline(hr.x0, lane.x1, hr.y1 - 1.0, c.border_default);
         }
         RowKind::Return | RowKind::Vca | RowKind::Master | RowKind::Lane(_) => {
-            let auto_bg = Rgba::hex(0x0e0e0e);
+            let auto_bg = c.bg_base;
             p.rect(hr, auto_bg);
             p.rect(Rect::new(hr.x0, hr.y0, hr.x0 + 4.0, hr.y1), tc.alpha(0.45));
-            p.rect(lane, Rgba::new(0, 0, 0, 64));
+            p.rect(lane, th.shade(64));
             let cy = hr.center().y;
             let target = match row.kind {
                 RowKind::Lane(id) => doc.lanes.get(&id).map(|l| l.target.clone()),
@@ -1547,7 +1539,7 @@ fn draw_launcher(
                             let env = Rect::new(x0, y0, cell.x1 - 4.0, cell.y1 - 3.0);
                             let len = clip.length.0.max(1) as f64;
                             let ink = if session.plays(col, Some(scene), clip.id) {
-                                Rgba::hex(0x0b0b0b)
+                                th.on_color
                             } else {
                                 c.text_max.alpha(if tall { 1.0 } else { 0.45 })
                             };
@@ -1559,7 +1551,7 @@ fn draw_launcher(
                 }
                 RowKind::Lane(id) if doc.tracks.get(&row.track).is_some_and(|t| t.kind.has_clips()) => {
                     let Some(lane) = doc.lanes.get(&id) else { continue };
-                    p.rect(strip, Rgba::new(0, 0, 0, 24));
+                    p.rect(strip, th.shade(24));
                     for (i, (scene, _)) in l.scene_heads.iter().enumerate() {
                         let Some(cell) = l.slot_rect(row, i) else { continue };
                         let clip = doc.auto_slots.get(&(*scene, lane.target.clone())).and_then(|id| doc.clips.get(id));
@@ -1585,7 +1577,7 @@ fn draw_launcher(
                             let env = Rect::new(x0, cell.y0 + 3.0, cell.x1 - 3.0, cell.y1 - 3.0);
                             let len = clip.length.0.max(1) as f64;
                             let ink = if session.plays(col, Some(*scene), clip.id) {
-                                Rgba::hex(0x0b0b0b)
+                                th.on_color
                             } else {
                                 c.text_max.alpha(0.55)
                             };
@@ -1616,7 +1608,7 @@ fn draw_launcher(
                         icons::draw(p, Icon::Play, tri, c.text_secondary);
                     }
                 }
-                _ => p.rect(strip, Rgba::new(0, 0, 0, 40)),
+                _ => p.rect(strip, th.shade(40)),
             }
             p.hline(strip.x0, strip.x1, strip.y1 - 1.0, c.border_subtle);
         }
@@ -1723,19 +1715,19 @@ fn draw_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState,
     let col = th.track(clip.color.0);
     let muted = doc.tracks[&clip.track].mixer.mute;
     let frozen = doc.tracks[&clip.track].frozen.is_some();
-    let col = if muted { col.mix(Rgba::hex(0x333333), 0.45) } else { col };
+    let col = if muted { col.mix(th.grey(0x33), 0.45) } else { col };
     // a frozen track's clips turn icy: they play a render, not their notes
     let col = if frozen { col.mix(Rgba::hex(0xa9c7d8), 0.45) } else { col };
     let r = cb.rect;
     let header_h = 17.0;
-    p.rrect(r, 4.0, col.mix(Rgba::hex(0x111111), 0.16));
+    p.rrect(r, 4.0, col.mix(th.c.bg_surface, 0.16));
     p.clip(r, |p| {
         p.rect(Rect::new(r.x0, r.y0, r.x1, r.y0 + header_h), col);
         p.text_fit(
             r.x0 + 6.0,
             r.y0 + header_h / 2.0,
             &st.typing(Rename::Clip(clip.id)).unwrap_or_else(|| clip.name.clone()),
-            &TextStyle::sans(11.5, c.on_accent_primary).medium(),
+            &TextStyle::sans(11.5, th.on_color).medium(),
             r.width() - 12.0,
         );
         // loop seams
@@ -1752,7 +1744,7 @@ fn draw_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState,
             let bars = clip.length.0 as f64 / (PPQ * 4) as f64;
             let len = if clip.length.0 % (PPQ * 4) == 0 { format!("{bars:.0} bar") } else { format!("{bars:.2} bar") };
             let info = if clip.looped { format!("{len} · loop") } else { len };
-            let ink = c.on_accent_primary.alpha(0.7);
+            let ink = th.on_color.alpha(0.7);
             p.text(r.x1 - 6.0, r.y0 + header_h / 2.0, &info, &TextStyle::mono(10.0, ink), Align::Right);
         }
         // note thumbnail
@@ -1925,7 +1917,7 @@ fn draw_sections(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeSt
         let col = th.track(sc.color.0);
         let selected = st.selected_section == Some(*id);
         let r = Rect::new(r.x0 + 1.0, r.y0, r.x1 - 1.0, r.y1);
-        p.rrect(r, 3.0, col.mix(Rgba::hex(0x111111), if selected { 0.15 } else { 0.55 }));
+        p.rrect(r, 3.0, col.mix(th.c.bg_surface, if selected { 0.15 } else { 0.55 }));
         p.rect(Rect::new(r.x0, r.y0, r.x0 + 2.0, r.y1), col);
         if selected {
             p.rrect_stroke(r.inset(-0.5), 3.0, 1.0, c.text_max);
@@ -2091,11 +2083,11 @@ fn draw_audio_clip(
     let Some(clip) = doc.clips.get(&cb.clip) else { return };
     let Some(pl) = doc.placements.get(&cb.placement) else { return };
     let col = th.track(clip.color.0);
-    let col = if doc.tracks[&clip.track].mixer.mute { col.mix(Rgba::hex(0x333333), 0.45) } else { col };
+    let col = if doc.tracks[&clip.track].mixer.mute { col.mix(th.grey(0x33), 0.45) } else { col };
     let r = cb.rect;
     let origin = (pl.start.0 - pl.offset.0) as f64;
     let gain = 10f32.powf(a.gain_db / 20.0);
-    p.rrect(r, 3.0, col.mix(Rgba::hex(0x111111), 0.38));
+    p.rrect(r, 3.0, col.mix(th.c.bg_surface, 0.38));
     p.clip(r, |p| {
         // the comp's waveform, take by take
         let (cy, half) = (r.center().y + 2.0, (r.height() - 8.0) / 2.0);
@@ -2145,7 +2137,7 @@ fn draw_audio_clip(
             for h in [fin, fout] {
                 let sq = Rect::new(h.x - 3.0, h.y - 3.0, h.x + 3.0, h.y + 3.0);
                 p.rect(sq, c.text_max);
-                p.rrect_stroke(sq, 0.0, 1.0, Rgba::hex(0x111111));
+                p.rrect_stroke(sq, 0.0, 1.0, c.bg_surface);
             }
         }
     });
@@ -2169,7 +2161,7 @@ fn draw_take(
     let col = th.track(clip.color.0);
     let r = k.rect;
     let origin = (pl.start.0 - pl.offset.0) as f64;
-    p.rect(r, col.mix(Rgba::hex(0x111111), 0.16));
+    p.rect(r, col.mix(th.c.bg_surface, 0.16));
     // the stretches of the comp this take plays
     let mut segs = a.comp.iter().enumerate().filter(|(_, s)| s.take == k.take).peekable();
     if segs.peek().is_some() {
@@ -2177,7 +2169,7 @@ fn draw_take(
             let end = a.comp.get(i + 1).map_or(clip.length.0, |n| n.start.0);
             let (x0, x1) = (l.x_of_f(origin + s.start.0 as f64).max(r.x0), l.x_of_f(origin + end as f64).min(r.x1));
             if x1 > x0 {
-                p.rect(Rect::new(x0, r.y0, x1, r.y1), col.mix(Rgba::hex(0x111111), 0.42));
+                p.rect(Rect::new(x0, r.y0, x1, r.y1), col.mix(th.c.bg_surface, 0.42));
             }
         }
     }

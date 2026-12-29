@@ -7,12 +7,12 @@ use std::collections::HashMap;
 
 use sat_doc::*;
 use sat_engine::LoudnessReading;
-use sat_theme::{Rgba, Theme};
+use sat_theme::Theme;
 use vello::kurbo::{Point, Rect};
 
 use crate::controls::{self, On};
 use crate::paint::{Align, Painter, TextStyle};
-use crate::panel::{self, PanelView};
+use crate::panel;
 
 /// Width of a strip.
 pub const STRIP_W: f64 = 98.0;
@@ -357,8 +357,7 @@ impl MixerLayout {
             x += STRIP_W + GAP;
         }
         strips.push(strip_layout(doc, doc.master, StripKind::Master, master_rect, &rets));
-        // left of the bar's own buttons
-        let x1 = body.x1 - 76.0;
+        let x1 = body.x1 - 8.0;
         let loudness = (x1 - LOUDNESS_W > body.x0 + 280.0)
             .then(|| Rect::new(x1 - LOUDNESS_W, body.y0 - crate::area::HEADER_H, x1, body.y0));
         MixerLayout { body, strips, separators, max_scroll, loudness }
@@ -451,7 +450,7 @@ pub fn draw(
     r: Rect,
 ) -> MixerLayout {
     let c = &th.c;
-    let (bar, x) = panel::draw_bar(p, th, r, PanelView::Mixer);
+    let (bar, x) = panel::draw_bar(p, th, r);
     let rets = returns(doc);
     let cy = bar.center().y;
     let letters: Vec<String> = (0..rets.len().min(SENDS_SHOWN)).map(|i| send_letter(i).to_string()).collect();
@@ -545,11 +544,11 @@ fn draw_strip(
 ) {
     let c = &th.c;
     let tr = &doc.tracks[&s.track];
-    let col = if s.kind == StripKind::Master { Rgba::hex(0xdcdcdc) } else { th.track(tr.color.0) };
+    let col = if s.kind == StripKind::Master { th.c.text_max } else { th.track(tr.color.0) };
     let (bg, border) = match s.kind {
-        StripKind::Group => (col.mix(Rgba::hex(0x121212), 0.06), col.alpha(0.45)),
-        StripKind::Master => (Rgba::hex(0x161616), c.border_default),
-        _ => (Rgba::hex(0x121212), c.border_default),
+        StripKind::Group => (col.mix(c.bg_surface, 0.06), col.alpha(0.45)),
+        StripKind::Master => (c.bg_raised, c.border_default),
+        _ => (c.bg_surface, c.border_default),
     };
     let r = s.rect;
     p.rrect(r, 4.0, bg);
@@ -557,10 +556,10 @@ fn draw_strip(
     p.clip(r, |p| {
         p.rect(Rect::new(r.x0, r.y0, r.x1, r.y0 + 2.0), col);
         if s.kind == StripKind::Child {
-            p.rect(Rect::new(r.x0, r.y1 - 3.0, r.x1, r.y1), Rgba::hex(0x3a3a3a));
+            p.rect(Rect::new(r.x0, r.y1 - 3.0, r.x1, r.y1), th.grey(0x3a));
         }
     });
-    let border = if selected { Rgba::new(240, 160, 220, 153) } else { border };
+    let border = if selected { c.accent_primary.alpha(0.6) } else { border };
     p.rrect_stroke(r.inset(-0.5), 4.0, 1.0, border);
 
     // name
@@ -599,7 +598,7 @@ fn draw_strip(
             Knob::Send(r) => tr.sends.iter().any(|x| x.target == *r),
             Knob::Pan => true,
         };
-        controls::knob(p, kr.center(), KNOB, v, if has { col } else { col.alpha(0.35) });
+        controls::knob(p, th, kr.center(), KNOB, v, if has { col } else { col.alpha(0.35) });
         p.text(
             kr.center().x,
             kr.y1 + 8.0,
@@ -609,7 +608,7 @@ fn draw_strip(
                 }
                 _ => knob_label(rets, *k),
             },
-            &TextStyle::sans(11.0, Rgba::hex(0x9a9a9a)),
+            &TextStyle::sans(11.0, c.text_secondary),
             Align::Center,
         );
     }
@@ -627,19 +626,19 @@ fn draw_strip(
     }
 
     // fader and meter
-    p.rrect(s.fader, 3.0, Rgba::hex(0x0a0a0a));
-    p.rrect_stroke(s.fader.inset(-0.5), 3.0, 1.0, Rgba::hex(0x262626));
+    p.rrect(s.fader, 3.0, c.bg_base);
+    p.rrect_stroke(s.fader.inset(-0.5), 3.0, 1.0, c.border_default);
     let level = levels.tracks.get(&s.track).copied().unwrap_or_default();
     // no audio passes through a VCA: only the scale, for the fader
     controls::meter_scale(p, s.meter, c.text_disabled);
     if tr.kind.has_audio() {
-        controls::meter(p, s.meter, &level);
-        p.rrect(s.clip, 1.0, if level.clipped() { c.accent_danger } else { Rgba::hex(0x1c1c1c) });
+        controls::meter(p, th, s.meter, &level);
+        p.rrect(s.clip, 1.0, if level.clipped() { c.accent_danger } else { th.grey(0x1c) });
     }
     let pos = controls::fader_pos(tr.mixer.gain_db);
     let cap = s.cap(pos);
-    p.rrect(cap, 2.0, Rgba::hex(0xc8c8c8));
-    p.rect(Rect::new(cap.x0 + 3.0, cap.center().y - 0.5, cap.x1 - 3.0, cap.center().y + 0.5), Rgba::hex(0x5a5a5a));
+    p.rrect(cap, 2.0, th.grey(0xc8));
+    p.rect(Rect::new(cap.x0 + 3.0, cap.center().y - 0.5, cap.x1 - 3.0, cap.center().y + 0.5), c.bg_surface);
     if let Some(vc) = vca {
         p.rect(Rect::new(cap.x0 + 3.0, cap.center().y - 1.0, cap.x1 - 3.0, cap.center().y + 1.0), vc);
     }
@@ -675,8 +674,8 @@ fn draw_strip(
         controls::toggle(p, th, m, label, on.then_some(On::Solid(c.accent_info)));
     }
     if let (Some(m), Some(so)) = (s.mute, s.solo) {
-        controls::toggle(p, th, m, "m", tr.mixer.mute.then_some(On::Solid(Rgba::hex(0xf0b14a))));
-        controls::toggle(p, th, so, "s", tr.mixer.solo.then_some(On::Solid(Rgba::hex(0x6aa8ff))));
+        controls::toggle(p, th, m, "m", tr.mixer.mute.then_some(On::Solid(th.source)));
+        controls::toggle(p, th, so, "s", tr.mixer.solo.then_some(On::Solid(c.accent_info)));
     } else {
         let inner = s.rect.inset(-4.0);
         controls::toggle(p, th, Rect::new(inner.x0, inner.y1 - 24.0, inner.x1, inner.y1), "cue", None);

@@ -8,7 +8,7 @@ use sat_doc::{TrackKind, ZoneKind};
 use sat_theme::Theme;
 use vello::kurbo::{Point, Rect, Vec2};
 
-use crate::area::{self, EditorType, HEADER_H};
+use crate::area::{self, HEADER_H};
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Painter, TextStyle};
 
@@ -312,19 +312,11 @@ impl BrowserLayout {
     }
 }
 
-/// Draws the browser in the area `r` and returns its layout. `track` names
-/// the selected track, where items go.
-pub fn draw(p: &mut Painter<'_>, th: &Theme, view: &BrowserView, track: Option<&str>, r: Rect) -> BrowserLayout {
+/// Draws the browser in the area `r` and returns its layout.
+pub fn draw(p: &mut Painter<'_>, th: &Theme, view: &BrowserView, r: Rect) -> BrowserLayout {
     let c = &th.c;
     let l = BrowserLayout::new(view, r);
     area::region(p, th, r);
-    let end = crate::dock::close_button(r).x0 - 6.0;
-    let (bar, hx) = area::header(p, th, r, EditorType::Browser);
-    let note = match track {
-        Some(t) => format!("adds to {t}"),
-        None => "select a track".into(),
-    };
-    area::note(p, th, hx, bar.center().y, &note, end - hx);
     // search
     let s = l.search;
     p.rrect(s, area::WIDGET_R, c.bg_base.mix(c.bg_surface, 0.4));

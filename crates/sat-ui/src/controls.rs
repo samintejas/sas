@@ -68,39 +68,39 @@ pub fn pan_at(pos: f64) -> f32 {
 
 /// A rotary knob of diameter `size` centred at `c`, showing `value` (0–1)
 /// as an arc in `color`.
-pub fn knob(p: &mut Painter<'_>, c: Point, size: f64, value: f64, color: Rgba) {
+pub fn knob(p: &mut Painter<'_>, th: &Theme, c: Point, size: f64, value: f64, color: Rgba) {
     use std::f64::consts::PI;
     let r = size * 11.0 / 30.0;
     let start = 0.75 * PI; // 7:30, clockwise through 12 to 4:30
     let sweep = 1.5 * PI;
-    p.arc(c, r, start, sweep, 2.2, Rgba::hex(0x2c2c2c));
+    p.arc(c, r, start, sweep, 2.2, th.grey(0x2c));
     p.arc(c, r, start, sweep * value.clamp(0.0, 1.0), 2.2, color);
     let cap = size * 8.0 / 30.0;
-    p.circle(c, cap, Rgba::hex(0x2a2a2a));
-    p.circle_stroke(c, cap, 1.0, Rgba::hex(0x050505));
+    p.circle(c, cap, th.grey(0x2a));
+    p.circle_stroke(c, cap, 1.0, th.c.border_strong);
     let a = start + sweep * value.clamp(0.0, 1.0);
     let (s, co) = a.sin_cos();
     let (r0, r1) = (cap * 0.42, cap * 0.92);
-    p.line(Point::new(c.x + co * r0, c.y + s * r0), Point::new(c.x + co * r1, c.y + s * r1), 1.6, Rgba::hex(0xececec));
+    p.line(Point::new(c.x + co * r0, c.y + s * r0), Point::new(c.x + co * r1, c.y + s * r1), 1.6, th.grey(0xec));
 }
 
 /// A two-bar stereo meter filling `r` (bars side by side, 2 px apart): the
 /// RMS level solid, the peak above it fainter, and a line where it peaked.
-pub fn meter(p: &mut Painter<'_>, r: Rect, v: &Level) {
+pub fn meter(p: &mut Painter<'_>, th: &Theme, r: Rect, v: &Level) {
     let bw = ((r.width() - 2.0) / 2.0).max(1.0);
     let stops = [(0.0, Rgba::hex(0x4caf50)), (0.75, Rgba::hex(0xc9c040)), (1.0, Rgba::hex(0xe05a5a))];
-    let faint = stops.map(|(o, c)| (o, c.mix(Rgba::hex(0x161616), 0.5)));
+    let faint = stops.map(|(o, c)| (o, c.mix(th.grey(0x1c), 0.5)));
     let sides = [(v.peak.0, v.rms.0, v.hold.0), (v.peak.1, v.rms.1, v.hold.1)];
     for (i, (peak, rms, hold)) in sides.into_iter().enumerate() {
         let x = r.x0 + i as f64 * (bw + 2.0);
         let full = Rect::new(x, r.y0, x + bw, r.y1);
-        p.rrect(full, 1.0, Rgba::hex(0x161616));
+        p.rrect(full, 1.0, th.grey(0x16));
         let y = |v: f32| r.y1 - r.height() * meter_pos(v);
         p.vgradient(Rect::new(x, y(peak), x + bw, r.y1), full, 1.0, &faint);
         p.vgradient(Rect::new(x, y(rms.min(peak)), x + bw, r.y1), full, 1.0, &stops);
         if hold > 0.0 {
             let y = y(hold).min(r.y1 - 1.0);
-            let col = if hold > 1.0 { stops[2].1 } else { Rgba::hex(0xd8d8d8) };
+            let col = if hold > 1.0 { stops[2].1 } else { th.c.text_max };
             p.rect(Rect::new(x, y, x + bw, y + 1.0), col);
         }
     }
@@ -135,7 +135,7 @@ pub fn toggle(p: &mut Painter<'_>, th: &Theme, r: Rect, label: &str, on: Option<
     match on {
         Some(On::Solid(c)) => {
             p.rrect(r, 4.0, c);
-            p.text(r.center().x, cy, label, &TextStyle::mono(11.0, Rgba::hex(0x0a0a0a)).medium(), Align::Center);
+            p.text(r.center().x, cy, label, &TextStyle::mono(11.0, th.on_color).medium(), Align::Center);
         }
         Some(On::Tint(c)) => {
             p.rrect(r, 3.0, c.alpha(0.16));
@@ -143,8 +143,8 @@ pub fn toggle(p: &mut Painter<'_>, th: &Theme, r: Rect, label: &str, on: Option<
             p.text(r.center().x, cy, label, &TextStyle::mono(11.0, c), Align::Center);
         }
         None => {
-            p.rrect(r, 4.0, Rgba::hex(0x1f1f1f));
-            p.rrect_stroke(r.inset(-0.5), 4.0, 1.0, Rgba::new(255, 255, 255, 36));
+            p.rrect(r, 4.0, th.grey(0x1f));
+            p.rrect_stroke(r.inset(-0.5), 4.0, 1.0, th.tint(36));
             p.text(r.center().x, cy, label, &TextStyle::mono(11.0, th.c.text_secondary).medium(), Align::Center);
         }
     }

@@ -8,7 +8,7 @@ use vello::kurbo::{Point, Rect};
 use crate::arrange::TransportView;
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Painter, TextStyle};
-use crate::panel::{self, PanelView};
+use crate::panel;
 pub use crate::quantize::Quantize;
 pub use crate::randomize::{NoteValue, Param, RandomMode, Randomize};
 
@@ -1278,7 +1278,7 @@ fn draw_envelope(
         p.polyline(&line, 1.5, col);
         for q in pts {
             p.circle(*q, 3.0, col);
-            p.circle(*q, 1.5, Rgba::hex(0x0e0e0e));
+            p.circle(*q, 1.5, c.bg_well);
         }
     });
 }
@@ -1305,7 +1305,7 @@ fn draw_curves(p: &mut Painter<'_>, th: &Theme, doc: &Document, rl: &RollLayout,
             let sel = cl.selected.contains(&i);
             // the note's own stretch of the lane
             let bg = Rect::new(x0 + 0.5, r.y0 + 1.0, (x1 - 0.5).max(x0 + 1.0), r.y1);
-            p.rect(bg, if sel { c.accent_primary.alpha(0.10) } else { Rgba::new(255, 255, 255, 5) });
+            p.rect(bg, if sel { c.accent_primary.alpha(0.10) } else { th.tint(5) });
             let col =
                 if sel { c.text_max } else { c.accent_warning.alpha(if cl.selected.is_empty() { 1.0 } else { 0.5 }) };
             let line = nc::line(doc, rl, n, cl.dim, y);
@@ -1314,7 +1314,7 @@ fn draw_curves(p: &mut Painter<'_>, th: &Theme, doc: &Document, rl: &RollLayout,
             }
             for (_, q) in &cl.points[i] {
                 p.circle(*q, 3.0, col);
-                p.circle(*q, 1.5, Rgba::hex(0x0e0e0e));
+                p.circle(*q, 1.5, c.bg_well);
             }
         }
     });
@@ -1358,8 +1358,7 @@ pub fn source_icon(kind: &str) -> Icon {
     }
 }
 
-/// The clip bar's source tabs for `clip` in the bottom panel at `r`, right
-/// of the editor menu: one per source the clip can edit (see
+/// The clip bar's source tabs for `clip` in the bottom panel at `r`: one per source the clip can edit (see
 /// [`sat_modules::editing_sources`]), so a piano roll and a euclid on the same
 /// grid can both be reached. `pick` is the tab chosen last.
 pub fn source_tabs(doc: &Document, clip: Option<ClipId>, pick: Option<ModuleId>, r: Rect) -> Vec<SourceTab> {
@@ -1367,7 +1366,7 @@ pub fn source_tabs(doc: &Document, clip: Option<ClipId>, pick: Option<ModuleId>,
         return Vec::new();
     };
     let shown = panel::panel_source(doc, clip.id, pick);
-    let mut x = crate::area::pill_rect(r, crate::area::EditorType::Clip).x1 + 12.0;
+    let mut x = r.x0;
     let (y0, y1) = (r.y0, r.y0 + TABS_H);
     sat_modules::editing_sources(doc, clip.id)
         .into_iter()
@@ -1392,7 +1391,7 @@ pub fn clip_bar<'d>(
     r: Rect,
 ) -> Option<&'d Clip> {
     let c = &th.c;
-    let (tabs, mut x) = panel::draw_bar(p, th, r, PanelView::Clip);
+    let (tabs, mut x) = panel::draw_bar(p, th, r);
     let Some(clip) = clip.and_then(|id| doc.clips.get(&id)) else {
         p.text(x, tabs.center().y, "no clip selected", &TextStyle::mono(12.0, c.text_secondary), Align::Left);
         return None;
@@ -1443,10 +1442,10 @@ pub fn clip_bar<'d>(
 }
 
 /// The clip bar's "open source grid" icon button, for the bottom panel at
-/// `r` (left of the panel's own maximize and collapse buttons).
+/// `r`.
 pub fn open_grid_button(r: Rect) -> Rect {
     let cy = r.y0 + TABS_H / 2.0;
-    Rect::new(r.x1 - 100.0, cy - 11.0, r.x1 - 74.0, cy + 11.0)
+    Rect::new(r.x1 - 34.0, cy - 11.0, r.x1 - 8.0, cy + 11.0)
 }
 
 /// Where the playhead is inside `clip`, if it is inside a placement of it.
@@ -1516,7 +1515,7 @@ pub fn draw(
     let rl = &geom.layout;
     let key = rl.key;
     let shade = key.scale != 0;
-    p.rect(Rect::new(rl.grid.x0, area.y0, rl.grid.x1, rl.vel.y1), Rgba::hex(0x0c0c0c));
+    p.rect(Rect::new(rl.grid.x0, area.y0, rl.grid.x1, rl.vel.y1), c.bg_well);
     p.clip(Rect::new(area.x0, area.y0, area.x1, area.y1), |p| {
         let rh = rl.row_h();
         let label_all = rl.fold && rh >= 11.0;
@@ -1530,24 +1529,24 @@ pub fn draw(
                 if root {
                     p.rect(row, c.accent_primary.alpha(0.10));
                 } else if in_key(pitch, key) {
-                    p.rect(row, Rgba::new(255, 255, 255, 7));
+                    p.rect(row, th.tint(7));
                 } else {
-                    p.rect(row, Rgba::hex(0x070707));
+                    p.rect(row, th.shade(110));
                 }
             } else if is_black(pitch) {
-                p.rect(row, Rgba::hex(0x090909));
+                p.rect(row, th.shade(70));
             }
             let octave_line = if shade { pc == key.root } else { pc == 0 };
-            let line = if octave_line { Rgba::new(255, 255, 255, 22) } else { Rgba::new(255, 255, 255, 8) };
+            let line = if octave_line { th.tint(22) } else { th.tint(8) };
             p.hline(rl.grid.x0, rl.grid.x1, y + rh - 1.0, line);
             // keyboard
             let k = Rect::new(rl.keys.x0, y, rl.keys.x1, y + rh);
             if is_black(pitch) {
-                p.rect(k, Rgba::hex(0x151515));
-                p.rect(Rect::new(k.x0, y, k.x0 + 40.0, y + rh - 1.0), Rgba::hex(0x0a0a0a));
+                p.rect(k, Rgba::hex(0x3a3a3c));
+                p.rect(Rect::new(k.x0, y, k.x0 + 40.0, y + rh - 1.0), Rgba::hex(0x161617));
             } else {
-                p.rect(k, Rgba::hex(0xdcdcdc));
-                p.hline(k.x0, k.x1, y + rh - 1.0, Rgba::hex(0x9e9e9e));
+                p.rect(k, Rgba::hex(0xe2e2e4));
+                p.hline(k.x0, k.x1, y + rh - 1.0, Rgba::hex(0xaaaaad));
             }
             if shade && in_key(pitch, key) {
                 // a mark on the key's notes
@@ -1573,8 +1572,8 @@ pub fn draw(
                 }
             }
             if (pc == 0 || root || label_all) && rh >= 7.0 {
-                let col = if is_black(pitch) { Rgba::hex(0x8a8a8a) } else { Rgba::hex(0x444444) };
-                let col = if root { c.accent_primary.mix(Rgba::hex(0x222222), 0.7) } else { col };
+                let col = if is_black(pitch) { Rgba::hex(0xb0b0b2) } else { Rgba::hex(0x3c3c3e) };
+                let col = if root { Rgba::hex(0x161617) } else { col };
                 p.text(k.x1 - 7.0, y + rh / 2.0, &note_name(pitch), &TextStyle::mono(9.5, col), Align::Right);
             }
         }
@@ -1603,12 +1602,12 @@ pub fn draw(
                 if six_px < 5.0 {
                     continue;
                 }
-                Rgba::new(255, 255, 255, 5)
+                th.tint(5)
             } else if beat != 0 {
                 if beat_px < 6.0 {
                     continue;
                 }
-                Rgba::new(255, 255, 255, 12)
+                th.tint(12)
             } else {
                 c.border_default
             };
@@ -1633,7 +1632,7 @@ pub fn draw(
         }
         p.hline(beats.x0, beats.x1, beats.y1 - 1.0, c.border_default);
         // notes; ones outside the key get a warning edge when the key is shaded
-        let nc = c.accent_warning;
+        let nc = th.source;
         for (i, n) in notes.iter().enumerate() {
             if n.pitch < rl.lo || n.pitch > rl.hi {
                 continue;
@@ -1643,10 +1642,10 @@ pub fn draw(
                 continue;
             }
             let sel = view.selected.contains(&i);
-            p.rrect(nr, 1.5, nc.mix(Rgba::hex(0x111111), 0.35 + 0.65 * n.velocity));
+            p.rrect(nr, 1.5, nc.mix(th.c.bg_surface, 0.35 + 0.65 * n.velocity));
             if n.expr.random() && nr.width() > 8.0 {
                 // a note that plays differently each time
-                p.circle(Point::new(nr.x1 - 4.0, nr.center().y), 1.6, Rgba::hex(0x111111));
+                p.circle(Point::new(nr.x1 - 4.0, nr.center().y), 1.6, th.on_color);
             }
             if sel {
                 p.rrect_stroke(nr.inset(-0.5), 1.5, 1.5, c.text_max);
@@ -1674,7 +1673,7 @@ pub fn draw(
             p.rrect_stroke(b, 0.0, 1.0, c.accent_primary.alpha(0.7));
         }
         // the lane under the notes: velocity, or one of the clip's envelopes
-        p.rect(rl.vel, Rgba::hex(0x0e0e0e));
+        p.rect(rl.vel, c.bg_well);
         p.hline(rl.vel.x0, rl.vel.x1, rl.vel.y0, c.border_default);
         for (k, r) in &geom.lanes {
             let on = *k == view.lane;
