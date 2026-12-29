@@ -12,6 +12,7 @@ name = "sat"
 path = "src/main.rs"
 
 [dependencies]
+thread-priority.workspace = true
 sat-doc.workspace = true
 sat-disk.workspace = true
 sat-plug.workspace = true
@@ -30,9 +31,6 @@ rfd.workspace = true
 dirs.workspace = true
 midir.workspace = true
 midly.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-thread-priority.workspace = true
 
 [lints]
 workspace = true
