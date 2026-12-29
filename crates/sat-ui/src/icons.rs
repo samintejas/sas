@@ -84,6 +84,20 @@ pub enum Icon {
     Link,
     /// An arrow on from a dot: a follow action.
     Follow,
+    /// A speaker (mute).
+    Speaker,
+    /// A crossed out speaker (muted).
+    Muted,
+    /// Headphones (solo).
+    Headphones,
+    /// A ring (arm to record).
+    Ring,
+    /// Four boxes (the clip launcher).
+    Slots,
+    /// Clips on timeline rows (the arrangement).
+    Timeline,
+    /// A minus.
+    Minus,
 }
 
 /// Draws `icon` centred in `r`.
@@ -284,14 +298,51 @@ pub fn draw(p: &mut Painter<'_>, icon: Icon, r: Rect, c: Rgba) {
             }
         }
         Icon::BackToArrangement => {
-            // timeline rows on the right, an arrow coming back onto them
-            for (i, l) in [0.55, 0.35, 0.45].iter().enumerate() {
-                let y = -0.45 + i as f64 * 0.45;
-                p.line(pt(0.75 - l, y), pt(0.75, y), w, c);
-            }
-            p.polyline(&[pt(-0.15, -0.45), pt(-0.75, -0.45), pt(-0.75, 0.45), pt(0.0, 0.45)], w, c);
-            p.polyline(&[pt(-0.25, 0.2), pt(0.0, 0.45), pt(-0.25, 0.7)], w, c);
+            // a return arrow
+            p.polyline(&[pt(0.65, -0.6), pt(0.65, 0.2), pt(-0.6, 0.2)], w, c);
+            p.polyline(&[pt(-0.2, -0.2), pt(-0.6, 0.2), pt(-0.2, 0.6)], w, c);
         }
+        Icon::Speaker | Icon::Muted => {
+            let body = [(-0.7, -0.22), (-0.7, 0.22), (-0.38, 0.22), (0.06, 0.6), (0.06, -0.6), (-0.38, -0.22)];
+            let mut line: Vec<Point> = body.iter().map(|(x, y)| pt(*x, *y)).collect();
+            line.push(line[0]);
+            p.polyline(&line, w, c);
+            if icon == Icon::Muted {
+                p.line(pt(0.36, -0.24), pt(0.8, 0.24), w, c);
+                p.line(pt(0.8, -0.24), pt(0.36, 0.24), w, c);
+            } else {
+                p.polyline(&[pt(0.38, -0.26), pt(0.52, 0.0), pt(0.38, 0.26)], w, c);
+            }
+        }
+        Icon::Headphones => {
+            let arc: Vec<Point> = (0..=12)
+                .map(|k| {
+                    let a = std::f64::consts::PI * (1.0 + k as f64 / 12.0);
+                    pt(0.62 * a.cos(), 0.05 + 0.62 * a.sin())
+                })
+                .collect();
+            p.polyline(&arc, w, c);
+            for x in [-0.5, 0.5] {
+                p.rrect_stroke(Rect::from_center_size(pt(x, 0.35), (0.26 * s, 0.55 * s)), 0.08 * s, w, c);
+            }
+        }
+        Icon::Ring => p.circle_stroke(r.center(), 0.5 * s, w, c),
+        Icon::Slots => {
+            for (x, y) in [(-0.4, -0.4), (0.4, -0.4), (-0.4, 0.4), (0.4, 0.4)] {
+                p.rrect_stroke(Rect::from_center_size(pt(x, y), (0.5 * s, 0.5 * s)), 0.0, w, c);
+            }
+        }
+        Icon::Timeline => {
+            for (x0, x1, y) in [(-0.75, 0.05, -0.5), (-0.25, 0.75, 0.0), (-0.55, 0.25, 0.5)] {
+                p.rrect_stroke(
+                    Rect::new(cx + x0 * s, cy + (y - 0.16) * s, cx + x1 * s, cy + (y + 0.16) * s),
+                    0.0,
+                    w,
+                    c,
+                );
+            }
+        }
+        Icon::Minus => p.line(pt(-0.5, 0.0), pt(0.5, 0.0), w, c),
         Icon::Dice => {
             let q = Rect::new(cx - 0.75 * s, cy - 0.75 * s, cx + 0.75 * s, cy + 0.75 * s);
             p.rrect_stroke(q, 0.25 * s, 1.2, c);

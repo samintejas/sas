@@ -409,6 +409,9 @@ fn topbar(p: &mut Painter<'_>, th: &Theme, f: &Frame<'_>, r: Rect) {
     let uw = p.text(l.tempo.x1 - 8.0, cy, "bpm", &TextStyle::mono(11.0, c.text_secondary), Align::Right);
     let st = TextStyle::mono(13.0, c.text_strong);
     p.text(l.tempo.x1 - 14.0 - uw, cy, &format!("{bpm:.2}"), &st, Align::Right);
+    if hover(l.metre) {
+        p.rrect(l.metre, 3.0, c.bg_hover);
+    }
     p.text(l.metre.center().x, cy, &format!("{}/{}", sig.num, sig.den), &st, Align::Center);
 }
 
@@ -440,10 +443,9 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
             });
         }
         MainView::Arrange => {
-            p.clip(sl.arrange, |p| arrange::draw(p, th, f.doc, f.arrange, &f.transport, f.sounds, f.session, &al));
-            if f.session.any_launcher() {
-                crate::session::draw_back(&mut p, th, sl.arrange);
-            }
+            p.clip(sl.arrange, |p| {
+                arrange::draw(p, th, f.doc, f.arrange, &f.transport, f.sounds, f.session, f.levels, &al)
+            });
         }
     }
     let mut ml = None;

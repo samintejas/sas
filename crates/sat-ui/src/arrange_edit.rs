@@ -49,8 +49,8 @@ pub fn min_len(snap: Option<Ticks>) -> Ticks {
 }
 
 /// `from` moved by `delta` ticks, its start snapped and kept at or after zero.
-pub fn moved(from: Span, delta: i64, snap: Option<Ticks>) -> Span {
-    let start = snap_round(Ticks(from.start.0 + delta), snap).max(Ticks::ZERO);
+pub fn moved(doc: &Document, from: Span, delta: i64, snap: Option<Ticks>) -> Span {
+    let start = crate::song::snap_round(doc, Ticks(from.start.0 + delta), snap).max(Ticks::ZERO);
     Span { start, ..from }
 }
 
@@ -60,18 +60,18 @@ pub fn moved(from: Span, delta: i64, snap: Option<Ticks>) -> Span {
 /// the offset with it, so the music stays where it was on the timeline. A
 /// looping clip can grow either way (its offset wraps); a one-shot clip
 /// stops at its own start and end.
-pub fn trimmed(from: Span, clip: &Clip, right: bool, delta: i64, snap: Option<Ticks>) -> Span {
-    let min = min_len(snap).0.min(from.length.0);
+pub fn trimmed(doc: &Document, from: Span, clip: &Clip, right: bool, delta: i64, snap: Option<Ticks>) -> Span {
+    let min = crate::song::snap_len(doc, from.start, snap).0.min(from.length.0);
     let len = clip.length.0.max(1);
     if right {
-        let mut end = snap_round(Ticks(from.end().0 + delta), snap).0;
+        let mut end = crate::song::snap_round(doc, Ticks(from.end().0 + delta), snap).0;
         if !clip.looped {
             end = end.min(from.start.0 + (len - from.offset.0));
         }
         let length = (end - from.start.0).max(min);
         return Span { length: Ticks(length), ..from };
     }
-    let mut start = snap_round(Ticks(from.start.0 + delta), snap).0.max(0);
+    let mut start = crate::song::snap_round(doc, Ticks(from.start.0 + delta), snap).0.max(0);
     start = start.min(from.end().0 - min);
     if !clip.looped {
         // the offset cannot go before the clip's start
@@ -697,29 +697,35 @@ mod tests {
     #[test]
     fn moving_snaps_the_start_and_stops_at_zero() {
         let s = span(BAR * 2, 0, BAR);
-        assert_eq!(moved(s, BAR + 100, Some(Ticks(BAR))).start, Ticks(BAR * 3));
-        assert_eq!(moved(s, -BAR * 5, Some(Ticks(BAR))).start, Ticks::ZERO);
-        assert_eq!(moved(s, 7, None).start, Ticks(BAR * 2 + 7));
+        assert_eq!(moved(&Document::new(1), s, BAR + 100, Some(Ticks(BAR))).start, Ticks(BAR * 3));
+        assert_eq!(moved(&Document::new(1), s, -BAR * 5, Some(Ticks(BAR))).start, Ticks::ZERO);
+        assert_eq!(moved(&Document::new(1), s, 7, None).start, Ticks(BAR * 2 + 7));
     }
 
     #[test]
     fn a_looping_clip_grows_both_ways() {
         let c = clip(BAR, true);
         let s = span(BAR * 4, 0, BAR * 2);
-        assert_eq!(trimmed(s, &c, true, BAR * 3, Some(Ticks(BAR))), span(BAR * 4, 0, BAR * 5));
+        assert_eq!(trimmed(&Document::new(1), s, &c, true, BAR * 3, Some(Ticks(BAR))), span(BAR * 4, 0, BAR * 5));
         // the left edge pulled back a beat: the offset wraps to the last beat of the clip
-        assert_eq!(trimmed(s, &c, false, -PPQ, Some(Ticks(PPQ))), span(BAR * 4 - PPQ, BAR - PPQ, BAR * 2 + PPQ));
+        assert_eq!(
+            trimmed(&Document::new(1), s, &c, false, -PPQ, Some(Ticks(PPQ))),
+            span(BAR * 4 - PPQ, BAR - PPQ, BAR * 2 + PPQ)
+        );
         // trimmed in from the left by a beat
-        assert_eq!(trimmed(s, &c, false, PPQ, Some(Ticks(PPQ))), span(BAR * 4 + PPQ, PPQ, BAR * 2 - PPQ));
+        assert_eq!(
+            trimmed(&Document::new(1), s, &c, false, PPQ, Some(Ticks(PPQ))),
+            span(BAR * 4 + PPQ, PPQ, BAR * 2 - PPQ)
+        );
     }
 
     #[test]
     fn a_one_shot_clip_stops_at_its_ends() {
         let c = clip(BAR * 2, false);
         let s = span(BAR, 0, BAR * 2);
-        assert_eq!(trimmed(s, &c, true, BAR * 4, None).length, Ticks(BAR * 2));
-        assert_eq!(trimmed(s, &c, false, -BAR, None), s);
-        let t = trimmed(s, &c, false, PPQ, None);
+        assert_eq!(trimmed(&Document::new(1), s, &c, true, BAR * 4, None).length, Ticks(BAR * 2));
+        assert_eq!(trimmed(&Document::new(1), s, &c, false, -BAR, None), s);
+        let t = trimmed(&Document::new(1), s, &c, false, PPQ, None);
         assert_eq!(t, span(BAR + PPQ, PPQ, BAR * 2 - PPQ));
     }
 
@@ -727,8 +733,11 @@ mod tests {
     fn trimming_keeps_a_minimum_length() {
         let c = clip(BAR, true);
         let s = span(0, 0, BAR);
-        assert_eq!(trimmed(s, &c, true, -BAR * 2, Some(Ticks(PPQ))).length, Ticks(PPQ));
-        assert_eq!(trimmed(s, &c, false, BAR * 2, Some(Ticks(PPQ))), span(BAR - PPQ, BAR - PPQ, PPQ));
+        assert_eq!(trimmed(&Document::new(1), s, &c, true, -BAR * 2, Some(Ticks(PPQ))).length, Ticks(PPQ));
+        assert_eq!(
+            trimmed(&Document::new(1), s, &c, false, BAR * 2, Some(Ticks(PPQ))),
+            span(BAR - PPQ, BAR - PPQ, PPQ)
+        );
     }
 
     #[test]

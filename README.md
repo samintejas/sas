@@ -75,7 +75,7 @@ clip, comped in where it was sung. Selecting an audio clip shows its comp
 in the bottom panel with its gain, fades and crossfade time. Setting
 `SAT_INPUT_WAV=some.wav` records from that file (played in real time)
 instead of a device, for headless runs. A track hears its input through its
-fx and strip when its monitor switch (in the header of an armed track) is
+fx and strip when its monitor switch (in the mixer) is
 on "in", or on "auto" while it is armed and the transport is stopped or
 recording. Recording adds a recorder module to the track's source grid
 (its `input` picks both input channels or one) and wires new clips to it;
@@ -293,7 +293,13 @@ the budget the demo set takes, per callback size:
 | right-click a mixer strip's send knob | automate it, or take it before / after the fader |
 | click a strip's peak number or clip light, or the loudness readout | reset it |
 | right-click a mixer strip or track header: add vca, vca… | add a VCA; put the track on one, on a new one, or take it off |
-| `m` / `s` buttons, or the keys | mute / solo (the keys act on the selected track); the round button arms recording |
+| the speaker, headphones and ring on a track header, `m` / `s` in the mixer, or the keys | mute, solo, arm recording (the keys act on the selected track) |
+| arrange: drag a header's two numbers up or down, double-click one | volume in dB and pan; back to 0 dB or the middle. The upright meter at the header's edge is the track's level |
+| arrange: + track, above the headers | a menu: a track, a group, a return or a vca |
+| arrange: the toolbar's four boxes and rows | show the clip launcher, the timeline, or both; hiding one of them shows the other |
+| arrange: launch, snap, − fit + in the toolbar | menus for what launches wait for and what edits snap to; zoom out, fit the whole song, zoom in |
+| arrange: the arrows left of the timeline | take that track, that group, that automation lane, or (at the top) the whole song back to the arrangement; an arrow shows only while something has left it for the launcher. Clicking the ruler only moves the playhead |
+| the top bar's 4/4 | a menu of metres: the one picked holds from the last change before the playhead. Bars, beats, the ruler and the "1 bar" snap follow it |
 | Ctrl+Z, Ctrl+Shift+Z | undo, redo |
 | Ctrl+O, Ctrl+S, Ctrl+Shift+S, Ctrl+N, Ctrl+Q | open, save, save as, new, quit (Cmd on macOS) |
 | Ctrl+R, Ctrl+Shift+R | export the song (with its tail) or the loop range to WAV |
@@ -305,9 +311,9 @@ the budget the demo set takes, per callback size:
 | right-click a clip: export as midi…, audio to midi… | write a notes clip as a MIDI file; write down what an audio clip plays on a new track |
 | click a clip, the ruler, a group's chevron | edit it in the piano roll, move the playhead, fold the group |
 | arrange: click, Shift- or Ctrl-click a clip | select it, add it to the selection or take it out |
-| arrange: drag a clip, drag its left or right edge | move the selection along the timeline and up or down to other tracks (a notes clip moved to another track takes its notes into that track's piano roll or euclid; an audio clip takes its takes and comp), trim or extend it (a looping clip repeats, a one-shot stops at its ends); both snap to the toolbar's snap (1 bar, 1 beat, 1/16, off), Alt trims off the grid. A clip dropped over others trims or replaces what is under it |
+| arrange: drag a clip, drag its left or right edge | move the selection along the timeline and up or down to other tracks (a notes clip moved to another track takes its notes into that track's piano roll or euclid; an audio clip takes its takes and comp), trim or extend it (a looping clip repeats, a one-shot stops at its ends); both snap to the toolbar's snap (1 bar, 1 beat, 1/8, 1/16, off), Alt trims off the grid. A clip dropped over others trims or replaces what is under it |
 | arrange: drag on empty timeline, click empty timeline | draw a time selection over the tracks you drag across (the clips in it are selected; Shift adds), set the insert point (and the playhead, when stopped) |
-| arrange: drag the loop brace at the top of the ruler | move an edge, move the whole loop, or drag outside it to draw a new loop; click the brace to turn the loop on or off |
+| arrange: drag the loop brace in the ruler, under the sections | move an edge, move the whole loop, or drag outside it to draw a new loop; click the brace to turn the loop on or off |
 | arrange: Alt-drag a clip, Ctrl+D | drag copies (the originals stay), duplicate the selection (or the time selection) right after itself; a copy is a clip of its own playing the same notes or audio |
 | arrange: Ctrl+E | split the selected clips at the insert point or playhead, or the clips in the time selection at its edges; the halves are separate clips |
 | arrange: Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+A | copy or cut the selection (or what plays in the time selection), paste at the insert point or playhead onto the selected track (several tracks keep their layout), select every clip |
@@ -332,7 +338,7 @@ the budget the demo set takes, per callback size:
 | piano roll: the lane chooser (vel, pan, gain, and the clip's gain and pan envelopes), alt-drag a note stem | edit each note's velocity, pan or gain; alt-drag sets the range around it that a value is picked from every time the note plays (the engine rolls it per play, so loops never repeat exactly) |
 | piano roll: the dice button, the inspector's randomize page | every play: set the selected notes' (or all notes') velocity, pan and gain ranges and chance with sliders; now: scatter velocity, chance, timing (up to a grid step), length, pitch (up to an octave, or seven degrees in key), pan and gain once, in one undo step; double-click a slider to turn it off |
 | session: a clip's triangle, a scene, a group's cell | launch it on the next bar (starting the transport if stopped); a scene launches its row and stops tracks with an empty slot |
-| session: a clip's name, an empty slot or stop button, stop all, back to arrangement | select it, stop that track (or group), stop everything, play the arrangement again |
+| launcher: a clip's name, an empty slot, stop all, Shift+wheel | select it, stop that track, stop everything, scroll scenes that do not fit |
 | source grid: drag a module's header, drag a parameter row, drag the canvas or wheel | move the module, change the value, pan |
 | source grid: drag from a notes out to a clip's inlet, drag a wire off an inlet | wire that clip to the module (replacing its feed), rewire or unplug it |
 | source grid: + module, the dock's +, Delete, Esc | add a piano roll or euclid; add a one-bar clip after the track's last one; remove the selected module; deselect |

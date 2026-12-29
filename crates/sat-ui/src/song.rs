@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use im::Vector;
-use sat_doc::sat_time::{PPQ, Ticks};
+use sat_doc::sat_time::{MeterChange, PPQ, Ticks, TimeSig};
 use sat_doc::{Breakpoint, Color, Curve, Document, LoopRange, Op, Section, SectionId, TrackId};
 
 use crate::arrange_edit::{self as ae, Batch, Span};
@@ -37,6 +37,71 @@ pub fn set_tempo(doc: &Document, t: Ticks, bpm: f32) -> Op {
         p.value = (bpm.clamp(TEMPOS.0, TEMPOS.1) * 100.0).round() / 100.0;
     }
     Op::SetLanePoints { id: lane.id, points }
+}
+
+/// The metres the top bar offers.
+pub const METRES: [(u16, u16); 11] =
+    [(2, 4), (3, 4), (4, 4), (5, 4), (6, 4), (7, 4), (5, 8), (6, 8), (7, 8), (9, 8), (12, 8)];
+
+/// The metre at `t` set to `sig`: the change in force there gets it. Later
+/// changes stay where they are, or move on to the next bar line when the
+/// new bars no longer meet them.
+pub fn set_metre(doc: &Document, t: Ticks, sig: TimeSig) -> Op {
+    let i = doc.meter.iter().take_while(|m| m.tick <= t).count().saturating_sub(1);
+    let mut out: Vec<MeterChange> = Vec::new();
+    for (k, m) in doc.meter.iter().enumerate() {
+        let mut m = *m;
+        if k == i {
+            m.sig = sig;
+        }
+        if let Some(prev) = out.last() {
+            let bar = prev.sig.bar_len().0;
+            let bars = (m.tick.0 - prev.tick.0 + bar - 1).div_euclid(bar).max(1);
+            m.tick = Ticks(prev.tick.0 + bars * bar);
+        }
+        out.push(m);
+    }
+    Op::SetMeter { changes: out.into() }
+}
+
+/// The snap that means "a bar": it follows the metre, whatever its bars hold.
+pub const BAR_SNAP: Ticks = Ticks(PPQ * 4);
+
+/// The bar line at or before `t`, and the length of the bar it starts.
+pub fn bar_at(doc: &Document, t: Ticks) -> (Ticks, Ticks) {
+    let Ok(m) = doc.meter_map() else {
+        return (Ticks(t.0.div_euclid(BAR_SNAP.0) * BAR_SNAP.0), BAR_SNAP);
+    };
+    let start = m.bar_start(m.bar_beat(t).bar);
+    (start, m.sig_at(t).bar_len())
+}
+
+/// How long one step of `snap` is at `t`; a sixteenth when off.
+pub fn snap_len(doc: &Document, t: Ticks, snap: Option<Ticks>) -> Ticks {
+    match snap {
+        Some(BAR_SNAP) => bar_at(doc, t).1,
+        s => ae::min_len(s),
+    }
+}
+
+/// The grid line of `snap` at or before `t` (`t` itself when off).
+pub fn snap_floor(doc: &Document, t: Ticks, snap: Option<Ticks>) -> Ticks {
+    match snap {
+        Some(BAR_SNAP) => bar_at(doc, t).0,
+        Some(s) if s.0 > 0 => Ticks(t.0.div_euclid(s.0) * s.0),
+        _ => t,
+    }
+}
+
+/// The grid line of `snap` nearest `t` (`t` itself when off).
+pub fn snap_round(doc: &Document, t: Ticks, snap: Option<Ticks>) -> Ticks {
+    match snap {
+        Some(BAR_SNAP) => {
+            let (start, len) = bar_at(doc, t);
+            if (t - start).0 * 2 >= len.0 { start + len } else { start }
+        }
+        _ => ae::snap_round(t, snap),
+    }
 }
 
 /// Every clip track.
@@ -390,6 +455,32 @@ mod tests {
         let op = set_tempo(h.doc(), Ticks(PPQ * 20), 9000.0);
         h.apply("tempo", vec![op]).unwrap();
         assert_eq!(h.doc().tempo_map().unwrap().bpm_at(Ticks(PPQ * 20)) as f32, TEMPOS.1);
+    }
+
+    #[test]
+    fn the_metre_changes_and_the_grid_follows_it() {
+        let mut h = sat_doc::History::new(Document::new(1), 10);
+        let sig = |num, den| TimeSig { num, den };
+        let change = |t: i64, sig| MeterChange { tick: Ticks(t), sig };
+        let later = Vector::from(vec![change(0, sig(4, 4)), change(BAR * 4, sig(7, 8))]);
+        h.apply("metre", vec![Op::SetMeter { changes: later }]).unwrap();
+        // 16 beats do not divide into bars of three: the later change moves on
+        let op = set_metre(h.doc(), Ticks(PPQ), sig(3, 4));
+        h.apply("metre", vec![op]).unwrap();
+        let d = h.doc();
+        assert_eq!(d.meter[0], change(0, sig(3, 4)));
+        assert_eq!(d.meter[1], change(PPQ * 18, sig(7, 8)));
+        assert_eq!(bar_at(d, Ticks(PPQ * 4)), (Ticks(PPQ * 3), Ticks(PPQ * 3)));
+        assert_eq!(snap_round(d, Ticks(PPQ * 5), Some(BAR_SNAP)), Ticks(PPQ * 6));
+        assert_eq!(snap_floor(d, Ticks(PPQ * 5), Some(BAR_SNAP)), Ticks(PPQ * 3));
+        assert_eq!(snap_round(d, Ticks(PPQ * 5 + 3), Some(Ticks(PPQ))), Ticks(PPQ * 5));
+        assert_eq!(snap_len(d, Ticks(PPQ * 20), Some(BAR_SNAP)), Ticks(PPQ * 7 / 2));
+        assert_eq!(snap_round(d, Ticks(PPQ * 5 + 3), None), Ticks(PPQ * 5 + 3));
+        // every metre offered is one the document takes
+        for (num, den) in METRES {
+            let op = set_metre(h.doc(), Ticks::ZERO, sig(num, den));
+            h.apply("metre", vec![op]).unwrap();
+        }
     }
 
     #[test]

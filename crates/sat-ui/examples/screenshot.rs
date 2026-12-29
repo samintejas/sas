@@ -38,7 +38,8 @@
 //! height (`tall`, or `SAT_PANEL_H=<px>`). `SAT_STEPS` sets the euclid editor (see below).
 //! `SAT_FOLDS=<mask>`
 //! folds inspector sections; `SAT_UI_SCALE` sets the interface scale (0.9).
-//! `SAT_LAUNCHER=0` hides the clip launcher beside the arrangement (shown, with the verse playing, by default);
+//! `SAT_LAUNCHER=0` hides the clip launcher beside the arrangement (shown, with the verse playing, by default),
+//! `SAT_TIMELINE=0` the timeline;
 //! `SAT_TRACK_H` and `SAT_PX_PER_BAR` set the arrange zoom, `SAT_ARRANGE_Y` its scroll.
 //! `SAT_SOURCE=<module name>` picks that source's tab in the clip panel (the selected clip's).
 //! `SAT_KEY=<root>,<scale>` sets the project key (indexes into the scale
@@ -83,7 +84,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         section: sat_ui::settings::Section::ALL.into_iter().find(|x| x.label() == s).unwrap_or_default(),
         look: sat_theme::Look::default(),
         ui_scale: 0.9,
-        snap: Some(sat_doc::sat_time::Ticks(sat_doc::sat_time::PPQ * 4)),
         note_len: sat_doc::sat_time::Ticks(sat_doc::sat_time::PPQ / 4),
         stop_returns: true,
         device: "built-in output".into(),
@@ -435,6 +435,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         selected_clip: Some(demo.selected),
         selected_track: Some(demo.doc.clips[&demo.selected].track),
         launcher,
+        timeline: std::env::var("SAT_TIMELINE").map_or(true, |v| v != "0"),
         track_h: std::env::var("SAT_TRACK_H").ok().and_then(|v| v.parse().ok()).unwrap_or(sat_ui::arrange::TRACK_H),
         px_per_bar: std::env::var("SAT_PX_PER_BAR").ok().and_then(|v| v.parse().ok()).unwrap_or(76.0),
         ..Default::default()

@@ -31,7 +31,7 @@ pub enum Section {
     Mappings,
     /// Metronome, count-in and how recording lands.
     Record,
-    /// Snapping and note lengths.
+    /// Note lengths and what stopping does.
     Editing,
     /// The keyboard shortcuts.
     Keys,
@@ -78,17 +78,6 @@ impl Section {
 /// Interface scales offered as presets.
 pub const SCALES: [f64; 5] = [0.8, 0.9, 1.0, 1.1, 1.25];
 
-/// Arrangement snaps offered (`None` is off).
-pub fn snaps() -> [(Option<Ticks>, &'static str); 5] {
-    [
-        (None, "off"),
-        (Some(Ticks(PPQ / 4)), "1/16"),
-        (Some(Ticks(PPQ)), "beat"),
-        (Some(Ticks(PPQ * 4)), "bar"),
-        (Some(Ticks(PPQ * 8)), "2 bars"),
-    ]
-}
-
 /// Note lengths offered for drawing.
 pub fn note_lengths() -> [(Ticks, &'static str); 4] {
     [(Ticks(PPQ / 8), "1/32"), (Ticks(PPQ / 4), "1/16"), (Ticks(PPQ / 2), "1/8"), (Ticks(PPQ), "1/4")]
@@ -103,8 +92,6 @@ pub struct SettingsView {
     pub look: Look,
     /// The interface scale.
     pub ui_scale: f64,
-    /// The arrangement's snap.
-    pub snap: Option<Ticks>,
     /// The length a drawn note starts at.
     pub note_len: Ticks,
     /// Stopping returns the playhead to where play started.
@@ -203,8 +190,6 @@ pub enum SettingsHit {
     ScaleUp,
     /// Put the sidebars and the panel back as they were.
     ResetLayout,
-    /// An arrangement snap.
-    Snap(Option<Ticks>),
     /// A note length for drawing.
     NoteLen(Ticks),
     /// What stopping does: return to where play started, or stay.
@@ -351,16 +336,12 @@ impl SettingsLayout {
                 }
             }
             Section::Editing => {
-                rows.push(("arrangement snap", "", row(0)));
-                for (s, r) in segments(x1, row(0), 58.0, &snaps().map(|(s, _)| s)) {
-                    controls.push((SettingsHit::Snap(s), r));
-                }
-                rows.push(("drawn note length", "until you touch a note", row(1)));
-                for (l, r) in segments(x1, row(1), 58.0, &note_lengths().map(|(l, _)| l)) {
+                rows.push(("drawn note length", "until you touch a note", row(0)));
+                for (l, r) in segments(x1, row(0), 58.0, &note_lengths().map(|(l, _)| l)) {
                     controls.push((SettingsHit::NoteLen(l), r));
                 }
-                rows.push(("when playback stops", "shift space does the other", row(2)));
-                for (b, r) in segments(x1, row(2), 96.0, &[true, false]) {
+                rows.push(("when playback stops", "shift space does the other", row(1)));
+                for (b, r) in segments(x1, row(1), 96.0, &[true, false]) {
                     controls.push((SettingsHit::StopReturns(b), r));
                 }
             }
@@ -422,10 +403,6 @@ fn label(view: &SettingsView, h: SettingsHit) -> (String, bool) {
         SettingsHit::ScaleDown => ("−".into(), false),
         SettingsHit::ScaleUp => ("+".into(), false),
         SettingsHit::ResetLayout => ("reset layout".into(), false),
-        SettingsHit::Snap(s) => {
-            let l = snaps().iter().find(|(x, _)| *x == s).map_or("", |(_, l)| *l);
-            (l.into(), view.snap == s)
-        }
         SettingsHit::NoteLen(n) => {
             let l = note_lengths().iter().find(|(x, _)| *x == n).map_or("", |(_, l)| *l);
             (l.into(), view.note_len == n)
@@ -640,7 +617,6 @@ mod tests {
             section,
             look: Look::default(),
             ui_scale: 0.9,
-            snap: Some(Ticks(PPQ)),
             stop_returns: true,
             note_len: Ticks(PPQ / 4),
             device: "out".into(),
