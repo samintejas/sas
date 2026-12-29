@@ -195,7 +195,7 @@ pub fn add_module(doc: &Document, grid: ZoneId, kind: &str, pos: (f32, f32)) -> 
 /// Does a module kind take the track's notes (an instrument's `notes` input)?
 pub fn takes_notes(kind: &str) -> bool {
     use instrument::*;
-    matches!(kind, NOTE_IN | DRUM_RACK | BASS_808 | SAMPLER)
+    matches!(kind, NOTE_IN | DRUM_RACK | BASS_808 | SAMPLER | instrument::PLUGIN_SYNTH)
 }
 
 /// Does a module kind put out notes (a source or a note processor)?

@@ -1,6 +1,6 @@
 [package]
 name = "sat-plug"
-description = "CLAP plugin hosting for sat: plugins run in host processes and swap audio with the engine through shared memory"
+description = "Plugin hosting for sat: plugins run in host processes and swap audio with the engine through shared memory"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -18,6 +18,20 @@ memmap2 = "0.9"
 libloading = "0.8"
 serde.workspace = true
 serde_json.workspace = true
+rtrb.workspace = true
+winit.workspace = true
+dirs.workspace = true
+thread-priority.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }
 
 # FFI to plugins and shared memory need unsafe code; it is kept to this crate.
 [lints.rust]

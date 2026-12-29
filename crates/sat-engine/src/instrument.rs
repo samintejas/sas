@@ -21,7 +21,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
+use crate::latency::Line;
+use crate::plugged::{Late, Plugged};
 use crate::sampler::{Sample, Sampler};
+use crate::transport::Transport;
 use crate::sequencer::{Cue, Sequencer, SessionClip};
 use crate::synth::NoteEvent;
 use crate::touch::{Touch, TouchCurves};
@@ -523,6 +526,8 @@ enum Engine {
         lr: (f32, f32),
         touch: Touch,
     },
+    /// A hosted plugin (only ever as a layer, see [`Instrument::plugged`]).
+    Plugged(Plugged),
     /// Several instruments side by side, each playing the notes in its
     /// key range from the sources it listens to, summed.
     Layers(Box<[Layer]>),
@@ -536,6 +541,8 @@ struct Layer {
     /// Where it plays instead of the instrument's own output, if it has
     /// an out of its own.
     out: Option<LayerOut>,
+    /// Set on a plugin and on whatever waits for one.
+    late: Option<Late>,
 }
 
 /// A layer's own audio out: channels `2 × index` (left) and
@@ -1034,8 +1041,41 @@ impl Instrument {
     /// its [`Keys`] let through (their own note events are dropped).
     /// Parameters of layer `i` are slot `i` (see [`Instrument::set_param`]).
     pub fn layered(events: Vec<NoteEvent>, layers: Vec<(Instrument, Keys)>) -> Instrument {
-        let layers = layers.into_iter().map(|(i, keys)| Layer { engine: i.engine, keys, out: None }).collect();
+        let layers = layers.into_iter().map(|(i, keys)| Layer { engine: i.engine, keys, out: None, late: None }).collect();
         Instrument::with(events, Engine::Layers(layers))
+    }
+
+    /// A hosted plugin (`key` names it across schedules), to play as one
+    /// layer of [`Instrument::layered`]; without a processor it is silent.
+    /// Parameters: level (dB), then the plugin's knobs.
+    pub fn plugged(key: u64, ext: Option<Box<dyn crate::External>>, params: [f32; MAX_PARAMS]) -> Instrument {
+        Instrument::with(Vec::new(), Engine::Plugged(Plugged::new(key, ext, params)))
+    }
+
+    /// These layers with room for the plugins among them to play blocks of
+    /// up to `max_block`, and the others held back to line up with the
+    /// latest plugin.
+    pub fn with_plugins(mut self, max_block: usize) -> Instrument {
+        let latest = self.latency();
+        if let Engine::Layers(layers) = &mut self.engine
+            && layers.iter().any(|l| matches!(l.engine, Engine::Plugged(_)))
+        {
+            for l in layers.iter_mut() {
+                let own = own_latency(&l.engine);
+                if matches!(l.engine, Engine::Plugged(_)) || own < latest {
+                    l.late = Some(Late { buf: crate::Buf::new(max_block), line: Line::new(latest - own), at: 0 });
+                }
+            }
+        }
+        self
+    }
+
+    /// How late its output is, in samples: as late as its latest plugin.
+    pub fn latency(&self) -> usize {
+        match &self.engine {
+            Engine::Layers(layers) => layers.iter().map(|l| own_latency(&l.engine)).max().unwrap_or(0),
+            _ => 0,
+        }
     }
 
     /// These layers playing into outs of their own instead of the
@@ -1101,14 +1141,14 @@ impl Instrument {
         set_param(&mut self.engine, slot, index, v)
     }
 
-    pub(crate) fn adopt(&mut self, old: &Instrument) {
+    pub(crate) fn adopt(&mut self, old: &mut Instrument) {
         self.clock = old.clock;
         self.setting = old.setting;
         self.seq.adopt(&old.seq);
         if let (Some(c), Some(o)) = (self.ctl.as_deref_mut(), old.ctl.as_deref()) {
             c.adopt(o);
         }
-        adopt(&mut self.engine, &old.engine);
+        adopt(&mut self.engine, &mut old.engine);
         remap(&mut self.engine, &old.curves, &self.curves);
     }
 
@@ -1128,6 +1168,13 @@ impl Instrument {
     pub(crate) fn touch(&mut self, pitch: u8, dim: usize, v: f32) {
         let e = NoteEvent { feed: ANY_FEED, ..NoteEvent::new(0, 0, pitch, 0.0) };
         touch_live(&mut self.engine, &e, dim, v);
+    }
+}
+
+fn own_latency(engine: &Engine) -> usize {
+    match engine {
+        Engine::Plugged(p) => p.latency(),
+        _ => 0,
     }
 }
 
@@ -1185,6 +1232,13 @@ fn set_param(engine: &mut Engine, slot: u8, index: u8, v: f32) -> bool {
             }
             _ => false,
         },
+        Engine::Plugged(p) => match p.params.get_mut(index as usize) {
+            Some(x) if slot == 0 => {
+                *x = v;
+                true
+            }
+            _ => false,
+        },
         Engine::Layers(layers) => match layers.get_mut(slot as usize) {
             Some(l) => set_param(&mut l.engine, 0, index, v),
             None => false,
@@ -1194,7 +1248,7 @@ fn set_param(engine: &mut Engine, slot: u8, index: u8, v: f32) -> bool {
 
 /// Carries the sounding voices of `old` over into `engine`, where they
 /// still fit.
-fn adopt(engine: &mut Engine, old: &Engine) {
+fn adopt(engine: &mut Engine, old: &mut Engine) {
     match (engine, old) {
         // voices carry over only if the patch kept its shape
         (Engine::Patch(voices), Engine::Patch(ov)) => {
@@ -1231,10 +1285,22 @@ fn adopt(engine: &mut Engine, old: &Engine) {
             *touch = *t2;
         }
         (Engine::Layers(a), Engine::Layers(b)) => {
-            for (x, y) in a.iter_mut().zip(b.iter()) {
-                adopt(&mut x.engine, &y.engine);
+            for (i, x) in a.iter_mut().enumerate() {
+                // a plugin is its own wherever it moved: its notes must end
+                let y = match &x.engine {
+                    Engine::Plugged(p) => {
+                        b.iter_mut().find(|y| matches!(&y.engine, Engine::Plugged(q) if q.key == p.key))
+                    }
+                    _ => b.get_mut(i),
+                };
+                let Some(y) = y else { continue };
+                adopt(&mut x.engine, &mut y.engine);
+                if let (Some(a), Some(b)) = (&mut x.late, &mut y.late) {
+                    a.line.adopt(&mut b.line);
+                }
             }
         }
+        (Engine::Plugged(p), Engine::Plugged(o)) => p.adopt(o),
         _ => {}
     }
 }
@@ -1265,6 +1331,7 @@ fn stop_live(engine: &mut Engine, e: &NoteEvent) {
                 }
             }
             Engine::Sampler(s) => s.release_live(pitch),
+            Engine::Plugged(p) => p.release_live(pitch),
             Engine::Bass { voice, .. } => voice.release(),
             Engine::Drums { .. } => {}
             Engine::Layers(layers) => {
@@ -1290,6 +1357,7 @@ fn touch_live(engine: &mut Engine, e: &NoteEvent, dim: usize, x: f32) {
             }
         }
         Engine::Sampler(s) => s.touch_live(e.pitch, dim, x),
+        Engine::Plugged(p) => p.touch_live(e.pitch, dim, x),
         Engine::Bass { voice, touch, .. } => {
             // one voice: only the note it is playing now moves it
             if voice.plays(e.pitch as f32) {
@@ -1318,6 +1386,7 @@ fn remap(engine: &mut Engine, old: &[TouchCurves], new: &[TouchCurves]) {
             }
         }
         Engine::Sampler(s) => s.remap(old, new),
+        Engine::Plugged(p) => p.remap(old, new),
         Engine::Bass { touch, .. } => touch.remap(old, new),
         Engine::Drums { .. } => {}
         Engine::Layers(layers) => layers.iter_mut().for_each(|l| remap(&mut l.engine, old, new)),
@@ -1329,6 +1398,7 @@ fn release(engine: &mut Engine) {
     match engine {
         Engine::Patch(voices) => release_voices(&mut voices.0.all()),
         Engine::Sampler(s) => s.release_all(),
+        Engine::Plugged(p) => p.release_all(),
         Engine::Bass { voice, .. } => voice.release(),
         Engine::Drums { .. } => {}
         Engine::Layers(layers) => {
@@ -1418,6 +1488,7 @@ fn start_at(engine: &mut Engine, clock: u64, e: &NoteEvent, sr: f32) {
             ages[slot] = clock;
         }
         Engine::Sampler(s) => s.start(e, rolled, clock, sr),
+        Engine::Plugged(p) => p.start(e, rolled),
         Engine::Bass { voice, lr, touch, .. } => {
             *touch = Touch::start(e);
             let (gl, gr) = sat_dsp::pan_gains(rolled.pan);
@@ -1433,7 +1504,15 @@ fn start_at(engine: &mut Engine, clock: u64, e: &NoteEvent, sr: f32) {
 }
 
 impl Instrument {
-    pub(crate) fn process(&mut self, out: &mut crate::Buf, off: usize, len: usize, pos: Option<i64>, sr: f64) {
+    pub(crate) fn process(
+        &mut self,
+        out: &mut crate::Buf,
+        off: usize,
+        len: usize,
+        pos: Option<i64>,
+        sr: f64,
+        song: &Transport,
+    ) {
         if self.seq.begin(pos, len) {
             self.release_all();
         }
@@ -1560,11 +1639,38 @@ impl Instrument {
             }
         }
         run_native(engine, curves, sr, out, off + from, len - from);
+        finish(engine, out, off, len, song);
     }
 
     /// Hands the control lanes to the patch.
     fn publish(&self) {
         set_cv(&self.engine, &self.lanes.now);
+    }
+}
+
+/// At the end of a block: the plugins play it, and the layers that waited
+/// for it are heard.
+fn finish(engine: &mut Engine, out: &mut crate::Buf, off: usize, len: usize, song: &Transport) {
+    let Engine::Layers(layers) = engine else { return };
+    for Layer { engine, out: own, late, .. } in layers.iter_mut() {
+        let Some(Late { buf, line, at }) = late else { continue };
+        *at = 0;
+        if let Engine::Plugged(p) = engine {
+            p.play(buf, len, song);
+        }
+        for k in 0..len {
+            let (l, r) = line.step(buf.l[k], buf.r[k]);
+            match own {
+                Some(o) => {
+                    o.taps.set(2 * o.index as usize, off + k, l);
+                    o.taps.set(2 * o.index as usize + 1, off + k, r);
+                }
+                None => {
+                    out.l[off + k] += l;
+                    out.r[off + k] += r;
+                }
+            }
+        }
     }
 }
 
@@ -1658,8 +1764,22 @@ fn run_native(engine: &mut Engine, curves: &[TouchCurves], sr: f32, out: &mut cr
                 *b += y * lr.1;
             }
         }
+        // plays at the end of the block
+        Engine::Plugged(p) => p.pass(curves, len),
         Engine::Layers(layers) => {
-            for Layer { engine, out: own, .. } in layers.iter_mut() {
+            for Layer { engine, out: own, late, .. } in layers.iter_mut() {
+                // heard once the block is over
+                if let Some(Late { buf, at, .. }) = late {
+                    if let Engine::Plugged(p) = engine {
+                        p.pass(curves, len);
+                    } else {
+                        buf.l[*at..*at + len].fill(0.0);
+                        buf.r[*at..*at + len].fill(0.0);
+                        run_native(engine, curves, sr, buf, *at, len);
+                    }
+                    *at += len;
+                    continue;
+                }
                 let Some(o) = own else {
                     run_native(engine, curves, sr, out, off, len);
                     continue;
@@ -3081,7 +3201,7 @@ mod tests {
         while v.len() < frames {
             b.l.fill(0.0);
             b.r.fill(0.0);
-            i.process(&mut b, 0, 256, Some(pos), 48_000.0);
+            i.process(&mut b, 0, 256, Some(pos), 48_000.0, &Transport::default());
             v.extend_from_slice(&b.l);
             pos += 256;
         }
@@ -3104,7 +3224,7 @@ mod tests {
                 step += 1;
                 b.l.fill(0.0);
                 b.r.fill(0.0);
-                i.process(&mut b, 0, len, Some(pos), 48_000.0);
+                i.process(&mut b, 0, len, Some(pos), 48_000.0, &Transport::default());
                 for k in 0..len {
                     v.push(b.l[k]);
                     v.push(b.r[k]);
@@ -3916,7 +4036,7 @@ mod tests {
             1.0,
         );
         let mut b = Buf { l: vec![0.0; 2048], r: vec![0.0; 2048] };
-        i.process(&mut b, 0, 2048, Some(0), 48_000.0);
+        i.process(&mut b, 0, 2048, Some(0), 48_000.0, &Transport::default());
         let peak = |x: &[f32]| x.iter().fold(0f32, |m, y| m.max(y.abs()));
         assert!(peak(&b.l) > 0.3 && peak(&b.r) < 1e-4, "{} {}", peak(&b.l), peak(&b.r));
         // the roll stays inside the range

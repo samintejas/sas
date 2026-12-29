@@ -81,6 +81,22 @@ impl History {
         Ok(Transaction { version: self.version, changes })
     }
 
+    /// Applies `ops` as part of the last undo step rather than as one of
+    /// their own: undoing it undoes them too. On error nothing changes.
+    pub fn amend(&mut self, ops: impl IntoIterator<Item = Op>) -> Result<Transaction, OpError> {
+        let mut next = self.current.clone();
+        let mut changes = Vec::new();
+        for op in ops {
+            changes.push(apply(&mut next, op)?);
+        }
+        if !changes.is_empty() {
+            self.current = next;
+            self.redo.clear();
+            self.version += 1;
+        }
+        Ok(Transaction { version: self.version, changes })
+    }
+
     /// Opens a gesture (a drag, a knob turn): every transaction until
     /// [`History::end_gesture`] becomes one undo step.
     pub fn begin_gesture(&mut self, label: impl Into<String>) {

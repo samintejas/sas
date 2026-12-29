@@ -234,9 +234,18 @@ pub struct Module {
     /// The sound a module plays (a sampler's sample), from the audio pool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioId>,
-    /// The plugin a plugin module hosts: a `.clap` file's path.
+    /// The plugin a plugin module hosts: its file's path, and after a `|`
+    /// its id if the file holds several.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin: Option<String>,
+    /// The state the plugin is in, by the name it is kept under (the app
+    /// keeps the data itself, and saves it next to the document).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_state: Option<String>,
+    /// Which of the plugin's parameters each of the module's knobs turns.
+    /// Empty: its first ones.
+    #[serde(default, skip_serializing_if = "Vector::is_empty")]
+    pub plugin_knobs: Vector<PluginKnob>,
     /// Slice starts in the module's sound, in frames, rising: a sampler in
     /// slice mode plays slice `n` for note `36 + n`.
     #[serde(default, skip_serializing_if = "Vector::is_empty")]
@@ -244,6 +253,15 @@ pub struct Module {
     /// What is written on a notes module.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
+}
+
+/// The plugin parameter a knob turns.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginKnob {
+    /// The parameter's id in the plugin.
+    pub param: u32,
+    /// Its name.
+    pub name: String,
 }
 
 /// A sound file in the project's audio pool. The samples live in the

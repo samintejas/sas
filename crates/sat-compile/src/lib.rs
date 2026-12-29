@@ -1395,6 +1395,7 @@ fn module_targets(doc: &Document, slots: &[ModuleId]) -> Vec<(ParamTarget, Param
 
 /// The instrument a track plays its notes through, and where each module
 /// parameter lands in it.
+#[allow(clippy::too_many_arguments)]
 fn build_instrument(
     doc: &Document,
     track: &Track,
@@ -1402,6 +1403,8 @@ fn build_instrument(
     sounds: &Sounds,
     taps: &mut HashMap<(ModuleId, String), (Arc<ModTap>, usize)>,
     link: &Link,
+    plugins: &dyn Plugins,
+    max_block: usize,
 ) -> Option<(NodeKind, Vec<(ParamTarget, Param)>)> {
     let g = track.instrument_zone?;
     if let Some((mut patch, slots)) = build_patch_linked(doc, g, link) {
@@ -1433,7 +1436,7 @@ fn build_instrument(
         }
         return Some((NodeKind::Instrument(Box::new(i)), targets));
     }
-    // samplers and 808s side by side, each on its key range and the
+    // samplers, 808s and plugins side by side, each on its key range and the
     // sources cabled into it
     let mut natives: Vec<&Module> = doc.modules_on(g).filter(|m| ins::ranged(&m.kind)).collect();
     natives.sort_by(|a, b| a.pos.0.total_cmp(&b.pos.0).then(a.pos.1.total_cmp(&b.pos.1)).then(a.id.cmp(&b.id)));
@@ -1447,6 +1450,8 @@ fn build_instrument(
                     let sound = m.audio.and_then(|a| sounds.get(&a)).cloned();
                     let slices: Arc<[u64]> = m.slices.iter().copied().collect();
                     Instrument::sampler(Vec::new(), sound, param_values(doc, m)).with_slices(slices)
+                } else if m.kind == ins::PLUGIN_SYNTH {
+                    Instrument::plugged(m.id.0.as_u128() as u64, plugins.processor(m.id), param_values(doc, m))
                 } else {
                     Instrument::bass_808(Vec::new(), param_values(doc, m))
                 };
@@ -1462,7 +1467,7 @@ fn build_instrument(
                 .collect();
             i = i.with_outs(t.clone(), &outs);
         }
-        let i = control(doc, track.id, g, link, sounds, i);
+        let i = control(doc, track.id, g, link, sounds, i.with_plugins(max_block));
         let ids: Vec<ModuleId> = natives.iter().map(|m| m.id).collect();
         let targets = module_targets(doc, &ids);
         return Some((NodeKind::Instrument(Box::new(i)), targets));
@@ -1811,6 +1816,8 @@ pub fn click_grid(doc: &Document, tempo: &sat_doc::sat_time::TempoMap, sample_ra
     let Ok(meter) = doc.meter_map() else { return sat_engine::ClickGrid::default() };
     let end_bar = meter.bar_beat(song_end(doc).max(doc.loop_range.end)).bar + CLICK_BARS_PAST_END;
     let mut beats = Vec::new();
+    let mut places = Vec::new();
+    let quarters = |t: i64| t as f64 / sat_doc::sat_time::PPQ as f64;
     let mut cur = tempo.cursor();
     let (mut step, mut per_bar, mut last_in_bar) = (sample_rate / 2.0, 4, 0);
     for bar in 0..=end_bar {
@@ -1820,13 +1827,14 @@ pub fn click_grid(doc: &Document, tempo: &sat_doc::sat_time::TempoMap, sample_ra
         for k in 0..per_bar {
             let t = Ticks(start.0 + k as i64 * sig.beat_len().0);
             beats.push((cur.tick_to_sample(t, sample_rate).round() as i64, k == 0));
+            places.push((quarters(t.0), quarters(sig.beat_len().0), bar as i32, k, per_bar));
             last_in_bar = k;
         }
         let beat = sig.beat_len().0 as f64;
         let at = Ticks(start.0 + per_bar as i64 * sig.beat_len().0);
         step = beat / sat_doc::sat_time::PPQ as f64 * 60.0 / tempo.bpm_at(at) * sample_rate;
     }
-    sat_engine::ClickGrid::new(beats, step, per_bar, last_in_bar)
+    sat_engine::ClickGrid::new(beats, step, per_bar, last_in_bar).with_places(places)
 }
 
 /// How long a render may run past its end while effects ring out.
@@ -2218,7 +2226,7 @@ fn compile_inner(
                         }
                     }
                 }
-                let inst = build_instrument(doc, tr, events, sounds, &mut taps, &link).map(|(kind, targets)| {
+                let inst = build_instrument(doc, tr, events, sounds, &mut taps, &link, plugins, max_block).map(|(kind, targets)| {
                     let id = nid(t, SALT_SYNTH);
                     for (target, param) in targets {
                         params.insert(target, (id, param, Conv::Same));
@@ -2462,7 +2470,7 @@ mod tests {
     fn every_module_fits_its_engine() {
         for (k, _) in ins::MODULES {
             // sends become exports and receives signals in, not modules
-            if k == ins::DRUM_RACK || k == ins::SAMPLER || k == ins::BASS_808 || k == ins::NOTE_SPLIT {
+            if k == ins::DRUM_RACK || ins::ranged(k) || k == ins::NOTE_SPLIT {
                 continue;
             }
             if bus::is_send(k) || bus::is_receive(k) {

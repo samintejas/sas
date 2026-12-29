@@ -139,8 +139,12 @@ pub enum Op {
     SetModuleAudio { module: ModuleId, audio: Option<AudioId> },
     /// Set a module's slice starts, in frames of its sound.
     SetModuleSlices { module: ModuleId, slices: Vector<u64> },
-    /// Sets the plugin a plugin module hosts (a `.clap` path).
+    /// Sets the plugin a plugin module hosts (see `Module::plugin`).
     SetModulePlugin { module: ModuleId, plugin: Option<String> },
+    /// Names the state a plugin module's plugin is in.
+    SetPluginState { module: ModuleId, state: Option<String> },
+    /// Sets which plugin parameters a plugin module's knobs turn.
+    SetPluginKnobs { module: ModuleId, knobs: Vector<PluginKnob> },
     /// Writes on a notes module.
     SetModuleText { module: ModuleId, text: String },
     /// Puts a track's quick-tweak cards in order (`None`: the macros).
@@ -716,6 +720,8 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     pos,
                     audio: None,
                     plugin: None,
+                    plugin_state: None,
+                    plugin_knobs: Vector::new(),
                     slices: Vector::new(),
                     text: String::new(),
                 },
@@ -776,6 +782,14 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             }
             d.modules.get_mut(&module).ok_or_else(|| nf("module", module))?.plugin = plugin;
             Structure
+        }
+        Op::SetPluginState { module, state } => {
+            d.modules.get_mut(&module).ok_or_else(|| nf("module", module))?.plugin_state = state;
+            Cosmetic
+        }
+        Op::SetPluginKnobs { module, knobs } => {
+            d.modules.get_mut(&module).ok_or_else(|| nf("module", module))?.plugin_knobs = knobs;
+            Cosmetic
         }
         Op::SetModuleText { module, text } => {
             d.modules.get_mut(&module).ok_or_else(|| nf("module", module))?.text = text;

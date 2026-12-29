@@ -17,14 +17,62 @@ pub struct ClickGrid {
     per_bar: u32,
     /// The last beat's place in its bar (0 = downbeat).
     last_in_bar: u32,
+    /// Each beat's place in the song, for plugins: quarter notes from the
+    /// start, how many it lasts, its bar and place in it, beats to the bar.
+    /// As many as `beats`, or none.
+    places: Vec<(f64, f64, i32, u32, u32)>,
+}
+
+/// The beat a position is in.
+pub(crate) struct BeatAt {
+    /// Where it starts and how long it is, in samples.
+    pub start: f64,
+    pub len: f64,
+    /// Quarter notes before it, and in it.
+    pub quarter: f64,
+    pub quarters: f64,
+    pub bar: i32,
+    pub in_bar: u32,
+    pub per_bar: u32,
 }
 
 impl ClickGrid {
+    /// The same grid knowing each beat's place in the song: (quarter notes
+    /// before it, its length in quarter notes, its bar, its place in the
+    /// bar, beats to the bar).
+    pub fn with_places(mut self, places: Vec<(f64, f64, i32, u32, u32)>) -> ClickGrid {
+        if places.len() == self.beats.len() {
+            self.places = places;
+        }
+        self
+    }
+
+    pub(crate) fn at_or_before(&self, pos: i64) -> Option<BeatAt> {
+        let i = self.beats.partition_point(|(s, _)| *s <= pos).saturating_sub(1);
+        let (start, _) = *self.beats.get(i)?;
+        let &(quarter, quarters, bar, in_bar, per_bar) = self.places.get(i)?;
+        let start = start as f64;
+        if let Some((next, _)) = self.beats.get(i + 1) {
+            return Some(BeatAt { start, len: *next as f64 - start, quarter, quarters, bar, in_bar, per_bar });
+        }
+        let k = ((pos as f64 - start) / self.step).floor().max(0.0);
+        let beats = in_bar as u64 + k as u64;
+        Some(BeatAt {
+            start: start + k * self.step,
+            len: self.step,
+            quarter: quarter + k * quarters,
+            quarters,
+            bar: bar + (beats / per_bar.max(1) as u64) as i32,
+            in_bar: (beats % per_bar.max(1) as u64) as u32,
+            per_bar,
+        })
+    }
+
     /// A grid of `beats` (sample, downbeat), carrying on after the last at
     /// `step` samples per beat, `per_bar` beats to the bar, the last beat
     /// being number `last_in_bar` of its bar.
     pub fn new(beats: Vec<(i64, bool)>, step: f64, per_bar: u32, last_in_bar: u32) -> ClickGrid {
-        ClickGrid { beats, step: step.max(1.0), per_bar: per_bar.max(1), last_in_bar }
+        ClickGrid { beats, step: step.max(1.0), per_bar: per_bar.max(1), last_in_bar, places: Vec::new() }
     }
 
     /// The first beat at or after `pos`: its sample and whether it starts a bar.

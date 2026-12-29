@@ -2744,8 +2744,11 @@ version = "0.1.0"
 dependencies = [
  "clap-sys",
  "cpu-time",
+ "dirs",
+ "libc",
  "libloading",
  "memmap2",
+ "rtrb",
  "sat-compile",
  "sat-doc",
  "sat-engine",
@@ -2753,6 +2756,9 @@ dependencies = [
  "sat-ui",
  "serde",
  "serde_json",
+ "thread-priority",
+ "windows-sys 0.59.0",
+ "winit",
 ]
 
 [[package]]
@@ -2760,6 +2766,7 @@ name = "sat-testplug"
 version = "0.1.0"
 dependencies = [
  "clap-sys",
+ "sat-engine",
  "sat-plug",
 ]
 

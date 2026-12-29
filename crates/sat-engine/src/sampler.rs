@@ -312,7 +312,7 @@ mod tests {
         while v.len() < frames {
             b.l.fill(0.0);
             b.r.fill(0.0);
-            i.process(&mut b, 0, 256, Some(pos), 48_000.0);
+            i.process(&mut b, 0, 256, Some(pos), 48_000.0, &crate::Transport::default());
             v.extend_from_slice(&b.l);
             pos += 256;
         }

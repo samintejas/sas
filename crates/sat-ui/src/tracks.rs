@@ -117,6 +117,8 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
             }
             if m.plugin.is_some() {
                 ops.push(Op::SetModulePlugin { module: n, plugin: m.plugin.clone() });
+                ops.push(Op::SetPluginState { module: n, state: m.plugin_state.clone() });
+                ops.push(Op::SetPluginKnobs { module: n, knobs: m.plugin_knobs.clone() });
             }
             if !m.text.is_empty() {
                 ops.push(Op::SetModuleText { module: n, text: m.text.clone() });

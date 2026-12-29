@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use sat_compile::{Compiled, Plugins, Stretches};
 use sat_doc::sat_time::Ticks;
 use sat_doc::*;
-use sat_engine::{Command, Engine, External};
+use sat_engine::{Command, Engine, External, PlugEvent, Transport};
 use sat_ui::fixture::{Demo, fixture};
 
 const RATE: f64 = 48_000.0;
@@ -21,7 +21,7 @@ struct Bad {
 }
 
 impl External for Bad {
-    fn process(&mut self, l: &mut [f32], _: &mut [f32], _: &[f32]) {
+    fn process(&mut self, l: &mut [f32], _: &mut [f32], _: &[f32], _: &[PlugEvent], _: &Transport) {
         if self.blocks.fetch_add(1, Ordering::Relaxed) != 10 {
             return;
         }

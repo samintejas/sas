@@ -13,6 +13,7 @@ use std::sync::Arc;
 use crate::instrument::{MAX_ROUTES, MOD_TICK, ModTap, NONE, Returns, Route, Taps};
 use crate::latency::Line;
 use crate::schedule::Buf;
+use crate::transport::{PlugEvent, Transport};
 use crate::watch::Watch;
 
 /// Most modules in one fx grid.
@@ -86,8 +87,9 @@ pub enum FxKind {
 /// host died or hung) it writes silence.
 pub trait External: Send {
     /// Processes `l` and `r` in place; `params` are the module's parameter
-    /// values in order.
-    fn process(&mut self, l: &mut [f32], r: &mut [f32], params: &[f32]);
+    /// values in order, `events` the notes it plays (an instrument's; its
+    /// input is silent) and `song` where the song is at the first sample.
+    fn process(&mut self, l: &mut [f32], r: &mut [f32], params: &[f32], events: &[PlugEvent], song: &Transport);
     /// How late its output is, in samples, so the engine can hold the
     /// other tracks back with it. Read when it is given to a node.
     fn latency(&self) -> usize {
@@ -144,7 +146,7 @@ enum State {
 }
 
 /// A boxed [`External`] that the derives can handle.
-struct Ext(Box<dyn External>);
+pub(crate) struct Ext(pub(crate) Box<dyn External>);
 
 impl Clone for Ext {
     fn clone(&self) -> Ext {
@@ -488,8 +490,8 @@ impl Fx {
     }
 
     /// Processes `out[off..off + len]` in place.
-    pub(crate) fn process(&mut self, out: &mut Buf, off: usize, len: usize) {
-        self.process_in(out, off, len);
+    pub(crate) fn process(&mut self, out: &mut Buf, off: usize, len: usize, song: &Transport) {
+        self.process_in(out, off, len, song);
         if let Some(buses) = &self.buses {
             let at = buses.at();
             for &(slot, lane) in &self.lanes {
@@ -516,7 +518,7 @@ impl Fx {
         }
     }
 
-    fn process_in(&mut self, out: &mut Buf, off: usize, len: usize) {
+    fn process_in(&mut self, out: &mut Buf, off: usize, len: usize, song: &Transport) {
         let r = off..off + len;
         self.input.l[r.clone()].copy_from_slice(&out.l[r.clone()]);
         self.input.r[r.clone()].copy_from_slice(&out.r[r.clone()]);
@@ -556,7 +558,7 @@ impl Fx {
             }
         }
         if self.routes.is_empty() {
-            return self.run(out, off, len);
+            return self.run(out, off, len, song);
         }
         // routed knobs move every MOD_TICK samples
         for (b, m) in self.base.iter_mut().zip(&self.mods) {
@@ -566,7 +568,7 @@ impl Fx {
         while a < off + len {
             let n = (MOD_TICK as usize).min(off + len - a);
             self.modulate(a);
-            self.run(out, a, n);
+            self.run(out, a, n, &song.moved((a - off) as f64, self.sr as f64));
             a += n;
         }
         for (m, b) in self.mods.iter_mut().zip(&self.base) {
@@ -602,7 +604,7 @@ impl Fx {
     }
 
     /// Runs the modules over `out[off..off + len]` (the input already taken).
-    fn run(&mut self, out: &mut Buf, off: usize, len: usize) {
+    fn run(&mut self, out: &mut Buf, off: usize, len: usize, song: &Transport) {
         let r = off..off + len;
         let sr = self.sr;
         for i in 0..self.mods.len() {
@@ -726,7 +728,7 @@ impl Fx {
                                 let side = side.map(|s| (&s.l[r.clone()], &s.r[r.clone()]));
                                 m.process(l, rr, side, p, sr)
                             }
-                            State::External(e) => e.0.process(l, rr, &p[..FX_PARAMS - 1]),
+                            State::External(e) => e.0.process(l, rr, &p[..FX_PARAMS - 1], &[], song),
                             State::Watch(w) => w.write(l, rr),
                             State::None => {}
                         }
@@ -773,7 +775,7 @@ mod tests {
             let mut b = Buf { l: vec![0.0; 64], r: vec![0.0; 64] };
             b.l[..cl.len()].copy_from_slice(cl);
             b.r[..cr.len()].copy_from_slice(cr);
-            fx.process(&mut b, 0, cl.len());
+            fx.process(&mut b, 0, cl.len(), &Transport::default());
             out.l.extend_from_slice(&b.l[..cl.len()]);
             out.r.extend_from_slice(&b.r[..cr.len()]);
         }
