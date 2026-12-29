@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use im::Vector;
 use sat_doc::sat_time::{MeterChange, PPQ, Ticks, TimeSig};
-use sat_doc::{Breakpoint, Color, Curve, Document, LoopRange, Op, Section, SectionId, TrackId};
+use sat_doc::{Breakpoint, Color, Curve, Document, LoopRange, Op, PlacementId, SceneId, Section, SectionId, TrackId};
 
 use crate::arrange_edit::{self as ae, Batch, Span};
 
@@ -167,10 +167,13 @@ pub fn insert_time(doc: &Document, at: Ticks, len: Ticks) -> Vec<Op> {
         }
         let mut out: Vector<Breakpoint> =
             pts.iter().map(|p| if p.tick >= at { Breakpoint { tick: p.tick + len, ..*p } } else { *p }).collect();
-        // the value at `at` holds through the gap
+        // the value at `at` holds through the gap, and after it a step
+        // stays a step
+        let step = pts.iter().rfind(|p| p.tick < at).is_some_and(|p| p.curve == Curve::Hold);
+        let curve = if step { Curve::Hold } else { Curve::Linear };
         for t in [at, at + len] {
             if !out.iter().any(|p| p.tick == t) {
-                out.push_back(Breakpoint { tick: t, value: v, curve: Curve::Linear });
+                out.push_back(Breakpoint { tick: t, value: v, curve });
             }
         }
         out.sort_by(|x, y| x.tick.cmp(&y.tick));
@@ -422,6 +425,93 @@ pub fn move_section(doc: &Document, id: SectionId, to: Ticks) -> Option<Vec<Op>>
     Some(batch.ops)
 }
 
+/// Where a section (`moving`, or a new one) dropped at `t` lands: the
+/// section boundary nearest it, or the bar line when no boundary is within
+/// half a bar. Never inside another section, and never past the end of the
+/// song, so that nothing leaves a hole.
+pub fn landing(doc: &Document, t: Ticks, moving: Option<SectionId>) -> Option<Ticks> {
+    let t = t.max(Ticks::ZERO);
+    let bar = bar_at(doc, t).1.0;
+    let own = moving.and_then(|id| doc.sections.iter().find(|s| s.id == id));
+    let edges: Vec<Ticks> = doc.sections.iter().flat_map(|x| [x.start, x.end()]).collect();
+    let mut options = edges.clone();
+    options.push(snap_round(doc, t, Some(BAR_SNAP)));
+    if own.is_none() {
+        let end = end_of(doc);
+        options.push(end);
+        options.retain(|o| *o <= end);
+    }
+    options
+        .into_iter()
+        .filter(|o| own.is_none_or(|s| *o < s.start || *o > s.end()))
+        .filter(|o| doc.sections.iter().all(|x| *o <= x.start || *o >= x.end()))
+        .min_by_key(|o| {
+            let d = (o.0 - t.0).abs();
+            if edges.contains(o) && d < bar / 2 { d - bar } else { d }
+        })
+}
+
+/// The bar line the song's clips and sections have ended by.
+fn end_of(doc: &Document) -> Ticks {
+    let clips = doc.placements.values().map(|p| p.start + p.length);
+    let end = clips.chain(doc.sections.iter().map(|s| s.end())).max().unwrap_or(Ticks::ZERO);
+    let (start, bar) = bar_at(doc, end);
+    if start == end { end } else { start + bar }
+}
+
+/// How long a scene is in the song: its longest clip, over and over, for
+/// eight bars or the first time around past them.
+pub fn scene_len(doc: &Document, scene: SceneId, at: Ticks) -> Ticks {
+    let bar = bar_at(doc, at).1.0.max(1);
+    let longest = scene_clips(doc, scene).iter().map(|c| c.length.0).max().unwrap_or(bar);
+    // whole bars, whatever the clips are
+    let round = ((longest + bar - 1) / bar).max(1);
+    Ticks(bar * round * ((8 + round - 1) / round))
+}
+
+/// The clips of a scene: its tracks', and those of automation lanes the
+/// arrangement has.
+fn scene_clips(doc: &Document, scene: SceneId) -> Vec<&sat_doc::Clip> {
+    let notes = doc.slots.iter().filter(|((s, _), _)| *s == scene).map(|(_, c)| *c);
+    let lanes = doc
+        .auto_slots
+        .iter()
+        .filter(|((s, x), _)| *s == scene && crate::automation::lane_of(doc, x).is_some())
+        .map(|(_, c)| *c);
+    notes.chain(lanes).filter_map(|c| doc.clips.get(&c)).collect()
+}
+
+/// Ops that write a scene into the song at `at` (see [`landing`]) as a
+/// section with its name: every clip of it plays for the section's length,
+/// and what was there moves later. The section and the ops, or `None` for a
+/// scene without clips.
+pub fn place_scene(doc: &Document, scene: SceneId, at: Ticks) -> Option<(SectionId, Vec<Op>)> {
+    let i = doc.scenes.iter().position(|s| s.id == scene)?;
+    let name = doc.scenes[i].name.clone();
+    let clips = scene_clips(doc, scene);
+    if clips.is_empty() {
+        return None;
+    }
+    let len = scene_len(doc, scene, at);
+    let mut b = Batch::new(doc);
+    b.push(insert_time(doc, at, len));
+    let ops = clips.iter().map(|c| Op::AddPlacement {
+        id: PlacementId::new(),
+        clip: c.id,
+        start: at,
+        offset: Ticks::ZERO,
+        length: if c.looped { len } else { c.length.min(len) },
+    });
+    b.push(ops.collect());
+    // the same scene again looks the same
+    let color = doc.sections.iter().find(|s| s.name == name).map_or(Color((i % 8) as u8), |s| s.color);
+    let id = SectionId::new();
+    let mut sections = b.doc().sections.clone();
+    sections.push_back(Section { id, name, start: at, length: len, color });
+    b.push(vec![Op::SetSections { sections }]);
+    Some((id, b.ops))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,6 +597,18 @@ mod tests {
     }
 
     #[test]
+    fn a_step_in_a_lane_stays_a_step_after_inserted_time() {
+        let point = |t: i64, value, curve| Breakpoint { tick: Ticks(BAR * t), value, curve };
+        let mut doc = Document::new(1);
+        let id = doc.tempo_lane;
+        let points = Vector::from(vec![point(0, 100.0, Curve::Hold), point(8, 140.0, Curve::Linear)]);
+        sat_doc::apply(&mut doc, Op::SetLanePoints { id, points }).unwrap();
+        let d = apply(&doc, insert_time(&doc, Ticks(BAR * 4), Ticks(BAR * 2)));
+        let at = |t: i64| lane_value(&d.tempo_lane().points, Ticks(BAR * t));
+        assert_eq!([at(5), at(9), at(10)], [Some(100.0), Some(100.0), Some(140.0)]);
+    }
+
+    #[test]
     fn deleting_time_undoes_inserting_it() {
         let doc = crate::fixture::fixture().doc;
         let (at, len) = (Ticks(BAR * 6), Ticks(BAR * 2));
@@ -585,5 +687,58 @@ mod tests {
         let mut bad = d.sections.clone();
         bad[0].length = Ticks(BAR * 6);
         assert!(sat_doc::History::new(d, 1).apply("x", vec![Op::SetSections { sections: bad }]).is_err());
+    }
+
+    #[test]
+    fn a_song_from_scenes() {
+        use sat_doc::{ClipId, Op, SceneId};
+        let mut h = sat_doc::History::new(Document::new(1), 50);
+        let [(a, ta), (b, tb)] = [Op::add_track("a", None, 0), Op::add_track("b", None, 1)];
+        let [long, short, once] = [ClipId::new(), ClipId::new(), ClipId::new()];
+        let clip = |id, track, bars: i64, looped| Op::AddClip {
+            id,
+            track,
+            name: "c".into(),
+            color: Color(0),
+            length: Ticks(BAR * bars),
+            looped,
+            seed: 0,
+        };
+        let [verse, drop, none] = [SceneId::new(), SceneId::new(), SceneId::new()];
+        let scene = |id, name: &str, index| Op::AddScene { id, name: name.into(), index };
+        let slot = |scene, track, clip| Op::SetSlot { scene, track, clip: Some(clip) };
+        h.apply("t", [ta, tb, clip(long, a, 4, true), clip(short, b, 1, true), clip(once, b, 2, false)]).unwrap();
+        h.apply("s", [scene(verse, "verse", 0), scene(drop, "drop", 1), scene(none, "none", 2)]).unwrap();
+        h.apply("c", [slot(verse, a, long), slot(verse, b, short), slot(drop, b, once)]).unwrap();
+        let put = |h: &mut sat_doc::History, s, t| {
+            let at = landing(h.doc(), Ticks(t), None).unwrap();
+            let (_, ops) = place_scene(h.doc(), s, at).unwrap();
+            h.apply("place", ops).unwrap();
+        };
+        let form = |h: &sat_doc::History| {
+            let mut v: Vec<_> =
+                h.doc().sections.iter().map(|s| (s.start.0 / BAR, s.length.0 / BAR, s.name.clone())).collect();
+            v.sort();
+            v.into_iter().map(|(at, len, n)| format!("{at}+{len} {n}")).collect::<Vec<_>>()
+        };
+        // the first starts the song wherever it is dropped, the next follows it
+        put(&mut h, verse, BAR * 30);
+        put(&mut h, drop, BAR * 90);
+        assert_eq!(form(&h), ["0+8 verse", "8+8 drop"]);
+        // dropped between two, it goes there and the rest moves on
+        put(&mut h, verse, BAR * 7);
+        assert_eq!(form(&h), ["0+8 verse", "8+8 verse", "16+8 drop"]);
+        assert_eq!(
+            ends(h.doc()),
+            [(0, 8), (0, 8), (8, 16), (8, 16), (16, 18)].map(|(a, b)| (Ticks(BAR * a), Ticks(BAR * b))),
+            "loops fill the section, a one-shot plays once"
+        );
+        let colors: Vec<_> = h.doc().sections.iter().filter(|s| s.name == "verse").map(|s| s.color).collect();
+        assert_eq!(colors[0], colors[1]);
+        assert!(place_scene(h.doc(), none, Ticks::ZERO).is_none());
+        // a scene of three bars comes around whole
+        let props = sat_doc::ClipProps { length: Some(Ticks(BAR * 3)), ..Default::default() };
+        h.apply("l", [Op::UpdateClip { id: long, props }]).unwrap();
+        assert_eq!(scene_len(h.doc(), verse, Ticks::ZERO), Ticks(BAR * 9));
     }
 }

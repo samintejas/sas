@@ -368,9 +368,19 @@ pub const SAMPLES: [(&str, &[&str]); 14] = [
     ("vinyl", &["transitions", "long", "texture"]),
 ];
 
+/// The drum kit in one recording, and where its pads start (note 36 plays
+/// the first). The first call makes the sounds.
+pub fn kit() -> (&'static Sample, &'static [u64]) {
+    let s = sounds(BAR_SECS);
+    (&s.kit, &s.slices)
+}
+
+/// A bar's length for the long sounds, when no song says.
+const BAR_SECS: f32 = 60.0 / 104.0 * 4.0;
+
 /// Sample `i` of [`SAMPLES`] on its own. The first call makes the sounds.
 pub fn sample(i: usize) -> Sample {
-    let s = sounds(60.0 / 104.0 * 4.0);
+    let s = sounds(BAR_SECS);
     let hit = |pad: &str| {
         let k = KIT.iter().position(|x| *x == pad).expect("kit pad");
         let from = s.slices[k] as usize;
@@ -410,7 +420,7 @@ mod tests {
 
     #[test]
     fn kit_pads_sound_and_fx_are_finite() {
-        let s = sounds(60.0 / 104.0 * 4.0);
+        let s = sounds(BAR_SECS);
         assert_eq!(s.slices.len(), KIT.len());
         assert_eq!((pad("snare"), pad("ch hat"), pad("crash")), (38, 42, 49));
         for (k, w) in s.slices.windows(2).enumerate() {

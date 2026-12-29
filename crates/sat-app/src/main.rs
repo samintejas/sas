@@ -1076,6 +1076,8 @@ struct App {
     capture_target: Option<Target>,
     /// A song section being dragged.
     section_drag: Option<SectionDrag>,
+    /// A scene's name held down, and where.
+    scene_drag: Option<(sat_doc::SceneId, Point)>,
     /// An open right-click menu and what it was opened on.
     context: Option<(ContextMenu, Target)>,
     /// Placements copied or cut in the arrangement.
@@ -1211,6 +1213,7 @@ impl App {
         self.loop_drag = None;
         self.view_drag = None;
         self.section_drag = None;
+        self.scene_drag = None;
         self.arrange.selected_section = None;
         self.arrange.renaming = None;
         self.arrange.selection.clear();
@@ -2402,6 +2405,9 @@ impl App {
         if let Some(d) = self.section_drag.take() {
             self.end_section_drag(d);
         }
+        if let Some((scene, from)) = self.scene_drag.take() {
+            self.end_scene_drag(scene, from);
+        }
         if let Some(ViewDrag::Ruler { tick, moved: false, .. }) = self.view_drag {
             let snapped = Ticks(((tick as i64) / 960) * 960).max(Ticks::ZERO);
             self.playback.locate(snapped);
@@ -3229,12 +3235,16 @@ impl App {
             hit @ (Hit::AutoPoint { .. } | Hit::AutoLane { .. }) => self.press_lane(hit, double),
             Hit::Tool(t) => self.press_tool(t, &layout),
             Hit::AddTrack => {
-                let rows = vec![
-                    ctx::item("track", "ctrl t", Act::AddTrack),
+                let ready = sat_ui::starter::STARTERS.iter().enumerate();
+                let mut rows: Vec<ctx::Row> =
+                    ready.map(|(i, s)| ctx::item(s.name, s.made_of, Act::Pick(i as u16))).collect();
+                rows.extend([
+                    ctx::Row::Line,
+                    ctx::item("empty track", "ctrl t", Act::AddTrack),
                     ctx::item("group", "", Act::AddGroup),
                     ctx::item("return", "", Act::AddReturn),
                     ctx::item("vca", "", Act::AddVca),
-                ];
+                ]);
                 self.menu_under(rows, Target::NewTrack, layout.add_track);
             }
             Hit::Back(None) => {
@@ -3825,6 +3835,7 @@ impl App {
             (act, Target::NewTrack) => {
                 let near = self.arrange.selected_track;
                 return match act {
+                    Act::Pick(n) => self.add_ready(n as usize),
                     Act::AddTrack => self.add_track_after(TrackKind::Track, near),
                     Act::AddGroup => self.add_track_after(TrackKind::Group, near),
                     Act::AddReturn => self.add_track(TrackKind::Return),
@@ -4293,27 +4304,10 @@ impl App {
         self.arrange.time_sel = Some(TimeSel { start, end, tracks });
     }
 
-    /// Where a dragged section would land: the section boundary (or bar,
-    /// when none is near) closest to the pointer, outside the section.
+    /// Where a dragged section would land.
     fn section_target(&self, d: SectionDrag) -> Option<Ticks> {
-        let l = self.layout.as_ref()?;
-        let doc = self.history.doc();
-        let s = doc.sections.iter().find(|s| s.id == d.id)?;
-        let t = l.tick_at(self.cursor.x);
-        let bar = sat_ui::song::bar_at(doc, t.max(Ticks::ZERO)).1.0;
-        let mut options: Vec<Ticks> = doc.sections.iter().flat_map(|x| [x.start, x.end()]).collect();
-        options.push(sat_ui::song::snap_round(doc, t.max(Ticks::ZERO), Some(sat_ui::song::BAR_SNAP)));
-        // boundaries win within half a bar
-        let best = options
-            .into_iter()
-            .filter(|o| *o < s.start || *o > s.end())
-            .filter(|o| doc.sections.iter().all(|x| *o <= x.start || *o >= x.end()))
-            .min_by_key(|o| {
-                let d = (o.0 - t.0).abs();
-                let boundary = doc.sections.iter().any(|x| x.start == *o || x.end() == *o);
-                if boundary && d < bar / 2 { d - bar } else { d }
-            })?;
-        Some(best)
+        let t = self.layout.as_ref()?.tick_at(self.cursor.x);
+        sat_ui::song::landing(self.history.doc(), t, Some(d.id))
     }
 
     /// Drags a section: its right edge resizes the marker; its body shows
@@ -5431,6 +5425,7 @@ impl App {
             Some(_) => None,
             None if self.view == MainView::Arrange
                 && self.palette.is_none()
+                && self.scene_drag.is_none()
                 && self.loop_drag.is_none()
                 && self.sel_drag.is_none()
                 && self.view_drag.is_none()
@@ -7148,6 +7143,7 @@ impl App {
             Action::Undo | Action::Redo => self.undo(a == Action::Redo),
             Action::Save => self.save(false),
             Action::Freeze(t) => self.toggle_freeze(t),
+            Action::AddReady(i) => self.add_ready(i),
             Action::DeleteTrack(t) => self.delete_track(t),
             Action::NewProject => self.new_project(),
             Action::Open => self.open(),
@@ -7935,6 +7931,7 @@ impl ApplicationHandler for App {
                     || self.loop_drag.is_some()
                     || self.view_drag.is_some()
                     || self.section_drag.is_some()
+                    || self.scene_drag.is_some()
                     || self.auto_drag.is_some()
                     || self.step_drag.is_some()
                     || self.ring_drag.is_some()
@@ -7953,6 +7950,7 @@ impl ApplicationHandler for App {
                 self.loop_drag_to();
                 self.view_drag_to();
                 self.section_drag_to();
+                self.scene_drag_to();
                 self.auto_drag_to();
                 dirty |= self.update_cursor();
                 self.audio_drag_to();
@@ -8340,6 +8338,7 @@ fn main() {
         view_drag: None,
         capture_target: None,
         section_drag: None,
+        scene_drag: None,
         context: None,
         clipboard: Default::default(),
         auto_drag: None,

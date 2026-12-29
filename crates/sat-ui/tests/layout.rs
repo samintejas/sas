@@ -201,7 +201,10 @@ fn the_launcher_sits_between_headers_and_timeline_and_hits_slots() {
     assert_eq!(l.timeline.x0, lr.x1 + sat_ui::arrange::GUTTER_W, "then the arrows, then the timeline");
     assert_eq!(l.scene_heads.len(), d.doc.scenes.len());
     let (s1, head) = l.scene_heads[0];
-    assert_eq!(l.hit_with(Some(&d.doc), head.center()), Hit::Session(SessionHit::Scene(s1)));
+    // the triangle plays a scene, its name drags it into the song
+    let play = Point::new(head.x0 + 5.0, head.center().y);
+    assert_eq!(l.hit_with(Some(&d.doc), play), Hit::Session(SessionHit::Scene(s1)));
+    assert_eq!(l.hit_with(Some(&d.doc), head.center()), Hit::Session(SessionHit::SceneName(s1)));
     let drums = d.doc.tracks.values().find(|t| t.name == "drums").unwrap().id;
     let row = *l.rows.iter().find(|r| r.track == drums && r.kind == RowKind::Track).unwrap();
     let cell = l.slot_rect(&row, 0).unwrap();

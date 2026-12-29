@@ -56,6 +56,8 @@ pub struct ArrangeState {
     pub renaming: Option<(Rename, String)>,
     /// While a section is dragged: where it would land.
     pub section_drop: Option<Ticks>,
+    /// While a scene is dragged over the timeline: where it would land.
+    pub scene_drop: Option<(SceneId, Ticks)>,
     /// The grid clip edits snap to; `None` is off.
     pub snap: Option<Ticks>,
     /// Tracks whose automation lanes are folded away.
@@ -258,6 +260,7 @@ impl Default for ArrangeState {
             selected_section: None,
             renaming: None,
             section_drop: None,
+            scene_drop: None,
             snap: Some(Ticks(PPQ * 4)),
             hidden_lanes: BTreeSet::new(),
             active_point: None,
@@ -976,8 +979,9 @@ impl ArrangeLayout {
             };
         }
         let scenes = self.scenes_view().is_some_and(|r| r.contains(pt));
-        if let Some((s, _)) = self.scene_heads.iter().find(|(_, r)| scenes && r.contains(pt)) {
-            return Hit::Session(SessionHit::Scene(*s));
+        if let Some((s, r)) = self.scene_heads.iter().find(|(_, r)| scenes && r.contains(pt)) {
+            let play = pt.x < r.x0 + crate::session::PLAY_W;
+            return Hit::Session(if play { SessionHit::Scene(*s) } else { SessionHit::SceneName(*s) });
         }
         if self.add_scene.is_some_and(|r| r.contains(pt)) {
             return Hit::Session(SessionHit::AddScene);
@@ -1446,6 +1450,13 @@ pub fn draw(
         if let Some(t) = st.section_drop {
             let x = l.x_of(t);
             p.rect(Rect::new(x - 1.0, l.section_lane.y0, x + 1.0, l.timeline.y1), c.accent_primary);
+        }
+        if let Some((scene, t)) = st.scene_drop {
+            // the section it would make, over the ones that move on
+            let len = crate::song::scene_len(doc, scene, t);
+            let (x0, x1) = (l.x_of(t), l.x_of(t + len));
+            p.rect(Rect::new(x0, l.timeline.y0, x1, l.timeline.y1), c.accent_primary.alpha(0.08));
+            p.rect(Rect::new(x0 - 1.0, l.section_lane.y0, x0 + 1.0, l.timeline.y1), c.accent_primary);
         }
         // dim outside the loop
         if lr.enabled {
@@ -2097,6 +2108,15 @@ fn draw_sections(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeSt
         p.clip(r, |p| {
             p.text(r.x0 + 7.0, r.center().y, &name, &style, Align::Left);
         });
+    }
+    // the one a dragged scene would make
+    if let Some((scene, t)) = st.scene_drop
+        && let Some(s) = doc.scenes.iter().find(|s| s.id == scene)
+    {
+        let lane = l.section_lane;
+        let r = Rect::new(l.x_of(t), lane.y0, l.x_of(t + crate::song::scene_len(doc, scene, t)), lane.y1);
+        p.rect(r, c.accent_primary);
+        p.text_fit(r.x0 + 7.0, r.center().y, &s.name, &TextStyle::mono(10.5, c.bg_surface), r.width() - 10.0);
     }
 }
 

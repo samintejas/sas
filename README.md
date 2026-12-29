@@ -315,7 +315,7 @@ the budget the demo set takes, per callback size:
 | right-click a mixer strip or track header: add vca, vca… | add a VCA; put the track on one, on a new one, or take it off |
 | the speaker, headphones and ring on a track header, `m` / `s` in the mixer, or the keys | mute, solo, arm recording (the keys act on the selected track) |
 | arrange: drag a header's two numbers up or down, double-click one | volume in dB and pan; back to 0 dB or the middle. The upright meter at the header's edge is the track's level |
-| arrange: + track, above the headers | a menu: a track, a group, a return or a vca |
+| arrange: + track, above the headers | a menu: ready-made tracks (drums, bass, chords, melody), each with its sound, a first clip in the scene at hand and its best knobs on macros; an empty track, a group, a return or a vca. The command palette has the ready-made ones too |
 | arrange: the toolbar's four boxes and rows | show the clip launcher, the timeline, or both; hiding one of them shows the other |
 | arrange: launch, snap, − fit + in the toolbar | menus for what launches wait for and what edits snap to; zoom out, fit the whole song, zoom in |
 | arrange: the arrows left of the timeline | take that track, that group, that automation lane, or (at the top) the whole song back to the arrangement; an arrow shows only while something has left it for the launcher. Clicking the ruler only moves the playhead |
@@ -357,7 +357,8 @@ the budget the demo set takes, per callback size:
 | piano roll: the quantise button, Q, the quantize page | quantize the selection (all notes when none is selected) to 1/32–1/4 or 1/16 and 1/8 triplets, by a strength, with swing on the off-beats, starts and/or ends, and an optional humanize that loosens timing and velocity afterwards |
 | piano roll: the lane chooser (vel, pan, gain, and the clip's gain and pan envelopes), alt-drag a note stem | edit each note's velocity, pan or gain; alt-drag sets the range around it that a value is picked from every time the note plays (the engine rolls it per play, so loops never repeat exactly) |
 | piano roll: the dice button (opens the randomize page) | every play: set the selected notes' (or all notes') velocity, pan and gain ranges and chance with sliders; now: scatter velocity, chance, timing (up to a grid step), length, pitch (up to an octave, or seven degrees in key), pan and gain once, in one undo step; double-click a slider to turn it off |
-| session: a clip's triangle, a scene, a group's cell | launch it on the next bar (starting the transport if stopped); a scene launches its row and stops tracks with an empty slot |
+| session: a clip's triangle, a scene's triangle or name, a group's cell | launch it on the next bar (starting the transport if stopped); a scene launches its row and stops tracks with an empty slot |
+| drag a scene's name onto the timeline | the scene goes into the song as a section with its name: every clip of it plays for eight bars (or as long as its longest clip takes to come around past them). It lands between two sections, at a bar line, or at the song's end; what was there moves later |
 | launcher: a clip's name, an empty slot, stop all, Shift+wheel | select it, stop that track, stop everything, scroll scenes that do not fit |
 | source grid: drag a module's header, drag a parameter row, drag the canvas or wheel | move the module, change the value, pan |
 | source grid: drag from a notes out to a clip's inlet, drag a wire off an inlet | wire that clip to the module (replacing its feed), rewire or unplug it |

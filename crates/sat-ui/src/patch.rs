@@ -217,21 +217,22 @@ pub fn part(doc: &Document, track: TrackId) -> Vec<Op> {
 
 /// Room for the modules `ops` add (see [`part`]).
 pub fn part_new(doc: &Document, ops: &[Op]) -> Vec<Op> {
-    let mut tracks: Vec<TrackId> = Vec::new();
-    for op in ops {
-        if let Op::AddModule { grid, .. } = op
-            && let Some(t) = doc.zones.get(grid).map(|z| z.track)
-            && !tracks.contains(&t)
-        {
-            tracks.push(t);
-        }
-    }
-    if tracks.is_empty() {
+    if !ops.iter().any(|op| matches!(op, Op::AddModule { .. })) {
         return Vec::new();
     }
     let mut next = doc.clone();
     if ops.iter().any(|op| sat_doc::apply(&mut next, op.clone()).is_err()) {
         return Vec::new();
+    }
+    let mut tracks: Vec<TrackId> = Vec::new();
+    for op in ops {
+        // the track may be a new one too
+        if let Op::AddModule { grid, .. } = op
+            && let Some(t) = next.zones.get(grid).map(|z| z.track)
+            && !tracks.contains(&t)
+        {
+            tracks.push(t);
+        }
     }
     tracks.into_iter().flat_map(|t| part(&next, t)).collect()
 }
