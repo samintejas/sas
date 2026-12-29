@@ -85,6 +85,12 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
         ids.grids.insert(*g, n);
         ops.push(Op::AddFxZone { id: n, track: id, index: i });
     }
+    // the cards stay where they were put
+    for (g, n) in &ids.grids {
+        if let Some(at) = doc.zones.get(g).and_then(|z| z.at) {
+            ops.push(Op::PlaceZone { id: *n, at: Some(at) });
+        }
+    }
     // sends first: lanes and clips may drive them
     for s in tr.sends.iter() {
         ops.push(Op::AddSend { track: id, target: s.target, level_db: s.level_db, pre_fader: s.pre_fader });

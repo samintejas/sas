@@ -178,12 +178,17 @@ pub struct Zone {
     /// What each assigned macro is called and drives, by index.
     #[serde(default)]
     pub slots: OrdMap<u8, MacroSlot>,
+    /// Where its modules' positions count from on the track's canvas. `None`
+    /// until a module is first moved by hand: the canvas then lays the zones
+    /// out itself, clear of each other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<(f32, f32)>,
 }
 
 impl Zone {
     /// A grid with every macro at 0 and none assigned.
     pub fn new(id: ZoneId, track: TrackId, kind: ZoneKind) -> Zone {
-        Zone { id, track, kind, macros: [0.0; MACROS], slots: OrdMap::new() }
+        Zone { id, track, kind, macros: [0.0; MACROS], slots: OrdMap::new(), at: None }
     }
 }
 

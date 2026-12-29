@@ -914,10 +914,13 @@ impl App {
                     Some(c.rect.origin() - Vec2::new(m.pos.0 as f64, m.pos.1 as f64))
                 })
                 .or_else(|| {
-                    let r = l.regions.iter().find(|r| r.zone == z)?;
-                    Some(l.to_world(r.rect.origin()) + Vec2::new(patch::MARGIN, patch::MARGIN))
+                    let s = patch::spans(doc, l.track).into_iter().find(|s| s.zone == z)?;
+                    let at = Vec2::new(s.x + patch::MARGIN, s.y + patch::MARGIN);
+                    Some(l.canvas.origin() + at - self.grid.scroll)
                 })?;
-            let pos = (((world.x - origin.x) as f32).max(0.0), ((world.y - origin.y) as f32).max(0.0));
+            let pos = ((world.x - origin.x) as f32, (world.y - origin.y) as f32);
+            // zones still laid out by themselves grow right and down only
+            let pos = if patch::by_hand(doc, l.track) { pos } else { (pos.0.max(0.0), pos.1.max(0.0)) };
             return Some((l.canvas, Place::Canvas(l.track, pos)));
         }
         let l = self.layout.as_ref()?;

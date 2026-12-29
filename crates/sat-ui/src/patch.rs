@@ -90,6 +90,10 @@ pub fn tidy(doc: &Document, track: TrackId) -> Vec<Op> {
     const GAP_Y: f64 = 28.0;
     let mut ops = Vec::new();
     for (_, zone) in grid_kinds(doc, track) {
+        // back to zones laid out clear of each other
+        if doc.zones[&zone].at.is_some() {
+            ops.push(Op::PlaceZone { id: zone, at: None });
+        }
         let back = sat_modules::feedback_cables(doc, zone);
         // from, to, and whether it only modulates
         let links: Vec<(ModuleId, ModuleId, bool)> = doc
@@ -150,12 +154,16 @@ pub fn tidy(doc: &Document, track: TrackId) -> Vec<Op> {
 
 /// Moves that part `track`'s cards where they lie on each other, as they
 /// were placed for another size: what is right of one moves further right,
-/// what is under it further down. None when nothing overlaps.
+/// what is under it further down. None when nothing overlaps, or when the
+/// cards lie where they were put by hand.
 pub fn part(doc: &Document, track: TrackId) -> Vec<Op> {
     const GAP: f64 = 24.0;
     // cards this close side by side stand in one column
     const COLUMN: f32 = 60.0;
     let mut ops = Vec::new();
+    if by_hand(doc, track) {
+        return ops;
+    }
     for (_, zone) in grid_kinds(doc, track) {
         let mut mods: Vec<&Module> = doc.modules_on(zone).collect();
         let rect = |m: &Module, pos: (f32, f32)| {
@@ -234,7 +242,84 @@ pub fn part_new(doc: &Document, ops: &[Op]) -> Vec<Op> {
             tracks.push(t);
         }
     }
-    tracks.into_iter().flat_map(|t| part(&next, t)).collect()
+    let touched: Vec<ModuleId> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::AddModule { id, .. } | Op::MoveModule { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let mut out = Vec::new();
+    for t in tracks {
+        out.extend(if by_hand(&next, t) { clear(&next, t, &touched) } else { part(&next, t) });
+    }
+    out
+}
+
+/// Has a card of `track`'s patch been moved by hand, so that every zone
+/// stays where it is?
+pub fn by_hand(doc: &Document, track: TrackId) -> bool {
+    grid_kinds(doc, track).iter().any(|(_, z)| doc.zones[z].at.is_some())
+}
+
+/// Moves that take the cards `new` down until each is clear of every other
+/// card of `track`, whatever its zone. The other cards stay put.
+fn clear(doc: &Document, track: TrackId, new: &[ModuleId]) -> Vec<Op> {
+    const GAP: f64 = 24.0;
+    let mut placed: Vec<Rect> = Vec::new();
+    let mut late = Vec::new();
+    for s in spans(doc, track) {
+        for m in doc.modules_on(s.zone) {
+            let at = (s.x + m.pos.0 as f64, s.y + m.pos.1 as f64);
+            let r = Rect::from_origin_size(at, (card_w(m), card_h(doc, m)));
+            if new.contains(&m.id) { late.push((m, r)) } else { placed.push(r) }
+        }
+    }
+    late.sort_by(|a, b| a.1.x0.total_cmp(&b.1.x0).then(a.1.y0.total_cmp(&b.1.y0)));
+    let mut ops = Vec::new();
+    for (m, was) in late {
+        let mut r = was;
+        while let Some(q) = placed.iter().find(|q| {
+            let o = r.intersect(**q);
+            o.width() > 0.0 && o.height() > 0.0
+        }) {
+            r = r + Vec2::new(0.0, q.y1 + GAP - r.y0);
+        }
+        placed.push(r);
+        if r != was {
+            ops.push(Op::MoveModule { id: m.id, pos: (m.pos.0, m.pos.1 + (r.y0 - was.y0) as f32) });
+        }
+    }
+    ops
+}
+
+/// Ops that move cards of `track` by `by` from where they were (`start`),
+/// anywhere on the canvas: over other zones' cards too. They keep their
+/// shape, stopping where the first would leave the canvas. The first such
+/// move fixes the zones in place, so no other card moves along.
+pub fn drag_ops(doc: &Document, track: TrackId, start: &[(ModuleId, (f32, f32))], by: Vec2) -> Vec<Op> {
+    let spans = spans(doc, track);
+    let origin = |id: ModuleId| {
+        let zone = doc.modules.get(&id)?.zone;
+        spans.iter().find(|s| s.zone == zone).map(|s| (s.x as f32, s.y as f32))
+    };
+    let (mut dx, mut dy) = (by.x as f32, by.y as f32);
+    for (id, p) in start {
+        let Some(o) = origin(*id) else { continue };
+        dx = dx.max(-(o.0 + p.0));
+        dy = dy.max(-(o.1 + p.1));
+    }
+    let moves: Vec<Op> = start
+        .iter()
+        .map(|(id, p)| (*id, (p.0 + dx, p.1 + dy)))
+        .filter(|(id, pos)| doc.modules.get(id).is_some_and(|m| m.pos != *pos))
+        .map(|(id, pos)| Op::MoveModule { id, pos })
+        .collect();
+    if moves.is_empty() {
+        return moves;
+    }
+    let fix = spans.iter().filter(|s| doc.zones[&s.zone].at.is_none());
+    fix.map(|s| Op::PlaceZone { id: s.zone, at: Some((s.x as f32, s.y as f32)) }).chain(moves).collect()
 }
 
 /// Parts the cards of every track (see [`part`]).
@@ -266,10 +351,14 @@ pub struct Span {
     pub w: f64,
     /// Height, down to the end of its lowest module.
     pub h: f64,
+    /// Where its cards are: they may lie left of or above its origin once
+    /// moved by hand.
+    pub area: Rect,
 }
 
 /// The regions of `track`'s patch, each as large as its modules need: the
-/// sources and the instrument side by side, the effects in a row under them.
+/// sources and the instrument side by side, the effects in a row under them,
+/// or each where it is fixed (see [`sat_doc::Zone::at`]).
 pub fn spans(doc: &Document, track: TrackId) -> Vec<Span> {
     let (mut x, mut below) = (0.0, 0.0f64);
     grid_kinds(doc, track)
@@ -283,7 +372,12 @@ pub fn spans(doc: &Document, track: TrackId) -> Vec<Span> {
                 x += w;
                 below = below.max(h);
             }
-            Span { kind, zone, x: at_x, y: at_y, w, h }
+            let fixed = doc.zones[&zone].at;
+            let (at_x, at_y) = fixed.map_or((at_x, at_y), |(x, y)| (x as f64, y as f64));
+            let left = doc.modules_on(zone).map(|m| m.pos.0 as f64).fold(0.0, f64::min);
+            let top = doc.modules_on(zone).map(|m| m.pos.1 as f64).fold(0.0, f64::min);
+            let area = Rect::new(at_x + left, at_y + top, at_x + w, at_y + h);
+            Span { kind, zone, x: at_x, y: at_y, w, h, area }
         })
         .collect()
 }
@@ -1214,12 +1308,7 @@ fn minimap(spans: &[Span], cards: &[Card], canvas: Rect, world: Rect, scroll: Ve
     let (x1, y1) = (canvas.x1 - 12.0, canvas.y1 - CORNER_H - 4.0);
     let rect = Rect::new(x1 - size.x, y1 - size.y, x1, y1);
     let at = |x: f64, y: f64| Point::new(rect.x0 + (x - origin.x) * scale, rect.y0 + (y - origin.y) * scale);
-    let regions = spans
-        .iter()
-        .map(|s| {
-            (s.kind, Rect::from_origin_size((s.x, s.y), (s.w, s.h)).scale_from_origin(scale) + rect.origin().to_vec2())
-        })
-        .collect();
+    let regions = spans.iter().map(|s| (s.kind, s.area.scale_from_origin(scale) + rect.origin().to_vec2())).collect();
     let cards =
         cards.iter().map(|c| (c.kind, Rect::from_points(at(c.rect.x0, c.rect.y0), at(c.rect.x1, c.rect.y1)))).collect();
     let view = Rect::from_points(at(world.x0, world.y0), at(world.x1, world.y1)).intersect(rect);
@@ -1258,8 +1347,8 @@ pub fn layout(
     let regions: Vec<Region> = spans
         .iter()
         .map(|s| {
-            let o = canvas.origin() + (Vec2::new(s.x, s.y) - view.scroll) * zoom;
-            let rect = Rect::from_origin_size(o, (s.w * zoom, s.h * zoom));
+            let o = canvas.origin() + (s.area.origin().to_vec2() - view.scroll) * zoom;
+            let rect = Rect::from_origin_size(o, s.area.size() * zoom);
             Region { kind: s.kind, zone: s.zone, rect }
         })
         .collect();
@@ -1336,6 +1425,9 @@ pub fn layout(
             Some(Wire { cable: k.id, from, to, kind })
         })
         .collect();
+    // what is held lies over the rest
+    let held = |c: &Card| view.selected == Some(c.module) || view.picked.contains(&c.module);
+    cards.sort_by_key(held);
     Some(PatchLayout {
         track,
         grid,
@@ -1565,10 +1657,10 @@ impl PatchLayout {
         // the rest is in canvas space; ports keep their grab size on screen
         let pt = self.to_world(pt);
         let grab = PORT_GRAB / self.zoom.min(1.0);
+        if let Some(hit) = self.port_at(pt, grab) {
+            return hit;
+        }
         for c in self.cards.iter().rev() {
-            if let Some(gp) = c.gports.iter().find(|q| (q.at - pt).hypot() <= grab) {
-                return if gp.input { PatchHit::In(gp.module, gp.key) } else { PatchHit::Out(gp.module, gp.key) };
-            }
             if let Some(g) = c.group {
                 if !c.rect.contains(pt) {
                     continue;
@@ -1577,12 +1669,6 @@ impl PatchLayout {
                     return PatchHit::Param(*m, k.key);
                 }
                 return PatchHit::Group(g);
-            }
-            if let Some((k, _)) = c.outs.iter().find(|(_, p)| (*p - pt).hypot() <= grab) {
-                return PatchHit::Out(c.module, k);
-            }
-            if let Some((k, _)) = c.ins.iter().find(|(_, p)| (*p - pt).hypot() <= grab) {
-                return PatchHit::In(c.module, k);
             }
             if !c.rect.contains(pt) {
                 continue;
@@ -1669,6 +1755,31 @@ impl PatchLayout {
         PatchHit::Canvas
     }
 
+    /// The port nearest canvas-space point `pt`, within `grab` and not under
+    /// another card: zoomed out they are close together.
+    fn port_at(&self, pt: Point, grab: f64) -> Option<PatchHit> {
+        let mut near: Option<(f64, PatchHit)> = None;
+        for c in self.cards.iter().rev() {
+            let own = c.group.is_none();
+            let outs = c.outs.iter().filter(|_| own).map(|(k, p)| (*p, PatchHit::Out(c.module, k)));
+            let ins = c.ins.iter().filter(|_| own).map(|(k, p)| (*p, PatchHit::In(c.module, k)));
+            let group = c
+                .gports
+                .iter()
+                .map(|q| (q.at, if q.input { PatchHit::In(q.module, q.key) } else { PatchHit::Out(q.module, q.key) }));
+            for (at, hit) in group.chain(outs).chain(ins) {
+                let d = (at - pt).hypot();
+                if d <= grab && near.as_ref().is_none_or(|n| d < n.0) {
+                    near = Some((d, hit));
+                }
+            }
+            if c.rect.contains(pt) {
+                break;
+            }
+        }
+        near.map(|n| n.1)
+    }
+
     /// The canvas-space point under screen point `pt`.
     pub fn to_world(&self, pt: Point) -> Point {
         let o = self.canvas.origin();
@@ -1681,8 +1792,12 @@ impl PatchLayout {
         o + (pt - o) * self.zoom
     }
 
-    /// The zone whose region holds `pt`.
-    pub fn zone_at(&self, pt: Point) -> Option<(ZoneKind, ZoneId)> {
+    /// The zone of the card at `pt`, else the one whose region holds it.
+    pub fn zone_at(&self, doc: &Document, pt: Point) -> Option<(ZoneKind, ZoneId)> {
+        let at = self.to_world(pt);
+        if let Some(c) = self.cards.iter().rev().find(|c| c.rect.contains(at)) {
+            return doc.modules.get(&c.module).map(|m| (c.kind, m.zone));
+        }
         self.regions.iter().find(|g| g.rect.contains(pt)).map(|g| (g.kind, g.zone))
     }
 
@@ -1700,8 +1815,9 @@ impl PatchLayout {
         self.cards.iter().find(|c| c.module == module)
     }
 
-    /// The input port nearest `pt` within grabbing distance (for dropping a cable).
-    pub fn input_near(&self, pt: Point) -> Option<(ModuleId, &'static str)> {
+    /// The input port nearest `pt` within grabbing distance (for dropping a
+    /// cable), of those that take `kind` if given.
+    pub fn input_near(&self, doc: &Document, pt: Point, kind: Option<PortKind>) -> Option<(ModuleId, &'static str)> {
         let pt = self.to_world(pt);
         let grab = PORT_GRAB * 2.0 / self.zoom.min(1.0);
         self.cards
@@ -1714,6 +1830,7 @@ impl PatchLayout {
             })
             .map(|(m, k, p)| (m, k, (p - pt).hypot()))
             .filter(|(_, _, d)| *d <= grab)
+            .filter(|(m, k, _)| kind.is_none_or(|want| port_kind(doc, *m, k) == want))
             .min_by(|a, b| a.2.total_cmp(&b.2))
             .map(|(m, k, _)| (m, k))
     }
@@ -1992,22 +2109,26 @@ pub fn draw(
             p.circle_stroke(mid, 8.0, 1.5, col);
             p.text(mid.x, mid.y, "fb", &TextStyle::mono(8.5, col).medium(), Align::Center);
         }
-        // sound on its way down to the effects goes round the cards
-        let fx_top = l.regions.iter().find(|r| r.kind == ZoneKind::Fx).map(|r| l.to_world(r.rect.origin()).y);
-        let round = |p: &mut Painter<'_>, a: Point, b: Point, w: f64, col: Rgba| match fx_top.filter(|_| b.x < a.x) {
-            Some(y) => p.polyline(
-                &[
-                    a,
-                    Point::new(a.x + 18.0, a.y),
-                    Point::new(a.x + 18.0, y),
-                    Point::new(b.x - 18.0, y),
-                    Point::new(b.x - 18.0, b.y),
-                    b,
-                ],
-                w,
-                col,
-            ),
-            None => p.cable(a, b, w, col, false),
+        // sound on its way back down to the effects goes round the cards
+        let round = |p: &mut Painter<'_>, a: Point, b: Point, w: f64, col: Rgba| {
+            // the way between the rows: just over the card it goes to
+            let to = l.cards.iter().find(|c| (c.rect.x0 - b.x).abs() < 1.0 && c.rect.y0 <= b.y && b.y <= c.rect.y1);
+            let y = to.map(|c| c.rect.y0 - MARGIN).filter(|y| b.x < a.x && *y > a.y);
+            match y {
+                Some(y) => p.polyline(
+                    &[
+                        a,
+                        Point::new(a.x + 11.0, a.y),
+                        Point::new(a.x + 11.0, y),
+                        Point::new(b.x - 18.0, y),
+                        Point::new(b.x - 18.0, b.y),
+                        b,
+                    ],
+                    w,
+                    col,
+                ),
+                None => p.cable(a, b, w, col, false),
+            }
         };
         for (a, b) in &l.thru {
             round(p, *a, *b, 2.0, port_color(th, PortKind::Audio));
@@ -2031,7 +2152,7 @@ pub fn draw(
                         p.cable(w.from, w.to, 2.0, col.alpha(0.35), w.kind == PortKind::Mod);
                     }
                 }
-                _ if w.kind == PortKind::Audio && fx_top.is_some_and(|y| w.from.y < y && w.to.y > y) => {
+                _ if w.kind == PortKind::Audio && doc.modules.get(&k.from.module).is_some_and(|m| m.zone != k.zone) => {
                     round(p, w.from, w.to, 2.0, col)
                 }
                 _ => p.cable(w.from, w.to, 2.0, col, w.kind == PortKind::Mod),

@@ -323,6 +323,32 @@ pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableI
     Some(ops)
 }
 
+/// [`patch`], and a source that now feeds the instrument (straight or
+/// through a note split) switched on: in `clip` if it plays notes on the
+/// source's track, else in every clip there that does.
+pub fn patch_in(
+    doc: &Document,
+    from: &PortRef,
+    to: &PortRef,
+    moving: Option<CableId>,
+    clip: Option<ClipId>,
+) -> Option<Vec<Op>> {
+    let mut ops = patch(doc, from, to, moving)?;
+    let zone = doc.modules.get(&from.module).and_then(|m| doc.zones.get(&m.zone))?;
+    let into = doc.modules.get(&to.module).is_some_and(|m| doc.zones[&m.zone].kind == ZoneKind::Instrument);
+    let fed = doc.note_feeds(zone.track).contains(&from.module);
+    if zone.kind == ZoneKind::Source && into && to.port == "notes" && !fed {
+        let notes = |c: &&Clip| c.audio.is_none() && !c.is_auto();
+        let picked = clip.and_then(|c| doc.clips.get(&c)).filter(|c| c.track == zone.track).filter(notes);
+        let clips: Vec<ClipId> = match picked {
+            Some(c) => vec![c.id],
+            None => doc.clips_on(zone.track).filter(notes).map(|c| c.id).collect(),
+        };
+        ops.extend(clips.into_iter().map(|clip| Op::SetClipSource { clip, module: from.module, on: true }));
+    }
+    Some(ops)
+}
+
 /// Modules `0..x.len()` in dependency order along `edges` (from, to),
 /// lowest index first (Kahn's algorithm, for a stable order). Without
 /// `feedback`, modules caught in a cycle are left out; with it, a cycle is
@@ -1074,5 +1100,35 @@ mod tests {
         assert!(euclid::remove_lane(h.doc(), m, 0).is_empty(), "the last lane stays");
         // lane knobs reshape the notes
         assert!(shapes_notes(h.doc(), &ParamTarget::Module { module: m, param: "l1.hits".into() }));
+    }
+
+    #[test]
+    fn a_split_cables_into_a_sampler_and_what_feeds_it_plays() {
+        use instrument as ins;
+        let mut doc = Document::new(1);
+        let (t, op) = Op::add_track("t", None, 0);
+        apply(&mut doc, op).unwrap();
+        let (src, zone) = (doc.tracks[&t].source_zone.unwrap(), doc.tracks[&t].instrument_zone.unwrap());
+        let add = |doc: &mut Document, zone, kind| {
+            let (id, op) = add_module(doc, zone, kind, (0.0, 0.0));
+            apply(doc, op).unwrap();
+            id
+        };
+        let euclid = add(&mut doc, src, EUCLID);
+        let split = add(&mut doc, zone, ins::NOTE_SPLIT);
+        let sampler = add(&mut doc, zone, ins::SAMPLER);
+        let clip = ClipId::new();
+        let (color, length) = (doc.tracks[&t].color, Ticks(3840));
+        apply(&mut doc, Op::AddClip { id: clip, track: t, name: "c".into(), color, length, looped: true, seed: 1 })
+            .unwrap();
+        let links = [((split, "1"), sampler), ((euclid, "notes"), split)];
+        for ((a, out), b) in links {
+            let ops = patch_in(&doc, &PortRef::new(a, out), &PortRef::new(b, "notes"), None, Some(clip)).unwrap();
+            for op in ops {
+                apply(&mut doc, op).unwrap();
+            }
+        }
+        assert_eq!(clip_sources(&doc, clip), vec![euclid], "on in the clip, as nothing else feeds it");
+        assert_eq!(ins::heard(&doc, &doc.modules[&sampler]), vec![(Some(euclid), ins::pitch_mask(36, 36))]);
     }
 }
