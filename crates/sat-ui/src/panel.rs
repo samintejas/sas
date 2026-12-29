@@ -26,6 +26,8 @@ pub enum PanelView {
     /// The selected clip in the piano roll.
     #[default]
     Clip,
+    /// The selected track's macros and meters: quick tweaks.
+    Quick,
     /// The mixer.
     Mixer,
 }
@@ -35,6 +37,7 @@ impl PanelView {
     pub fn editor(self) -> crate::area::EditorType {
         match self {
             PanelView::Clip => crate::area::EditorType::Clip,
+            PanelView::Quick => crate::area::EditorType::Quick,
             PanelView::Mixer => crate::area::EditorType::Mixer,
         }
     }

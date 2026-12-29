@@ -894,6 +894,8 @@ pub fn demo() -> Demo {
             (DRIVE, &[("drive", 6.0), ("tone", 7000.0), ("level", -3.0), ("mix", 0.5)]),
             (CHORUS, &[("rate", 0.6), ("depth", 0.3), ("mix", 0.25)]),
             (EQ, &[("low", -4.0), ("high", 1.0)]),
+            (sat_modules::fx::SCOPE, &[]),
+            (sat_modules::fx::SPECTRUM, &[]),
         ],
     );
     b.fx(
@@ -958,12 +960,15 @@ pub fn demo() -> Demo {
         ],
     );
 
-    // ---- macros: the 808's grit and the pads' tone and swell
+    // ---- macros: the 808's grit, the pads' tone and swell, the lead's face
     b.macro_slot(bins, 0, "drive", &[(BASS_808, "drive", 0.0, 1.0)]);
     b.macro_slot(bins, 1, "decay", &[(BASS_808, "decay", 0.05, 0.6)]);
     b.macro_slot(bins, 2, "glide", &[(BASS_808, "glide", 0.0, 0.5)]);
     b.macro_slot(pins, 0, "tone", &[(FILTER, "cutoff", 0.3, 0.8)]);
     b.macro_slot(pins, 1, "swell", &[(ADSR, "a", 0.0, 0.6), (ADSR, "r", 0.2, 0.7)]);
+    b.macro_slot(lins, 0, "tone", &[(FILTER, "cutoff", 0.3, 1.0)]);
+    b.macro_slot(lins, 1, "bite", &[(FILTER, "res", 0.0, 0.8), (FILTER, "amount", 0.6, 0.8)]);
+    b.macro_slot(lins, 2, "soft", &[(ADSR, "a", 0.0, 0.7)]);
 
     // ---- arrangement automation, with curves
     let m = |module: ModuleId, param: &str| ParamTarget::Module { module, param: param.into() };

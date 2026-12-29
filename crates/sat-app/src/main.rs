@@ -54,6 +54,7 @@ mod plugins;
 mod prefs;
 mod presets;
 mod project;
+mod quick;
 mod recent;
 
 use std::collections::HashMap;
@@ -698,6 +699,14 @@ enum AutoDrag {
 enum Target {
     /// A folder of samples in the browser.
     Folder(PathBuf),
+    /// The panel's +, for a track.
+    QuickAdd(TrackId),
+    /// A macro in the panel.
+    QuickMacro(sat_ui::quick::MacroRef),
+    /// A card of a track's panel.
+    QuickCard(TrackId, sat_ui::quick::CardId),
+    /// A knob in the patch.
+    Knob(ModuleId, &'static str),
     /// The toolbar's snap.
     Snap,
     /// The toolbar's launch quantization.
@@ -984,6 +993,10 @@ struct App {
     browser_layout: Option<BrowserLayout>,
     /// What is being tried, heard or dragged out of the browser.
     browse: browse::Browse,
+    /// The quick-tweak panel, as drawn, and what is dragged in it.
+    quick: sat_ui::quick::QuickView,
+    quick_layout: Option<sat_ui::quick::QuickLayout>,
+    quick_drag: Option<quick::QuickDrag>,
     /// The settings window's section, when open, and its layout.
     settings: Option<Section>,
     settings_layout: Option<SettingsLayout>,
@@ -1592,15 +1605,29 @@ impl App {
         }
     }
 
-    /// Live positions of the modulated knobs on the patch zone showing.
+    /// Live positions of the modulated knobs on the patch zone showing, and
+    /// what the scopes on screen hear.
     fn live_mods(&self) -> patch::LiveMods {
-        let MainView::Grid(g) = self.view else { return patch::LiveMods::new() };
         let doc = self.history.doc();
         let mut out = patch::LiveMods::new();
-        let track = doc.zones.get(&g).map(|z| z.track);
+        out.rate = self.playback.compiled.schedule.sample_rate();
+        let track = match self.view {
+            MainView::Grid(g) => doc.zones.get(&g).map(|z| z.track),
+            MainView::Arrange => None,
+        };
+        let panel = self.arrange.selected_track.filter(|_| self.panel == PanelView::Quick);
+        let zones = [track, panel].into_iter().flatten().filter_map(|t| doc.tracks.get(&t)).flat_map(|t| &t.fx_zones);
+        for m in zones.flat_map(|z| doc.modules_on(*z)) {
+            if let Some(w) = self.playback.compiled.watch(m.id) {
+                out.watches.insert(m.id, w.clone());
+            }
+        }
+        if track.is_none() {
+            return out;
+        }
         let on_track = |r: &&ModRoute| doc.zones.get(&r.zone).map(|z| z.track) == track;
         for r in doc.mod_routes.values().filter(on_track) {
-            if let std::collections::hash_map::Entry::Vacant(e) = out.entry((r.module, r.param.clone())) {
+            if let std::collections::hash_map::Entry::Vacant(e) = out.knobs.entry((r.module, r.param.clone())) {
                 let v = self.playback.compiled.live_mod(r.module, &r.param);
                 if !v.is_empty() {
                     e.insert(v);
@@ -1666,6 +1693,7 @@ impl App {
                 .map(|t| t.as_ref().map(|t| sat_ui::automation::full_name(self.history.doc(), t))),
             ui_scale: self.ui_scale,
             panel: self.panel,
+            quick: &self.quick,
             mixer_scroll: self.mixer_scroll,
             levels: &self.levels,
             live_mods: &live_mods,
@@ -1700,6 +1728,10 @@ impl App {
             self.mixer_scroll = self.mixer_scroll.min(m.max_scroll);
         }
         self.mixer = drawn.mixer;
+        if let Some(q) = &drawn.quick {
+            self.quick.scroll = self.quick.scroll.min(q.max_scroll);
+        }
+        self.quick_layout = drawn.quick;
         if self.roll.lo.is_none()
             && let Some(g) = &drawn.roll
         {
@@ -2259,6 +2291,7 @@ impl App {
     }
 
     fn end_drag(&mut self) {
+        self.end_quick_drag();
         if self.drag.take().is_some() | self.tempo_drag.take().is_some() {
             self.history.end_gesture();
         }
@@ -2978,6 +3011,9 @@ impl App {
             self.commit_rename();
         }
         let Some(sl) = self.shell else { return };
+        if !sl.panel.contains(pt) {
+            self.end_typing();
+        }
         // a press anywhere but in the browser takes the keys away from it
         self.browser.typing = false;
         self.browser.focus = false;
@@ -3266,7 +3302,7 @@ impl App {
             let rows = send_menu(self.history.doc(), t, ret);
             return self.open_menu(rows, Target::Send(t, ret), pt);
         }
-        if let Some((rows, target)) = self.browser_menu(pt) {
+        if let Some((rows, target)) = self.quick_menu(pt).or_else(|| self.browser_menu(pt)) {
             return self.open_menu(rows, target, pt);
         }
         // a mixer strip: the track's menu
@@ -3312,6 +3348,21 @@ impl App {
                 self.open_menu(rows, Target::GroupItem { module, key, port }, pt);
                 return;
             }
+        }
+        // a knob in the patch: a macro for it, or none
+        if matches!(self.view, MainView::Grid(_))
+            && let Some(PatchHit::Param(m, key)) = self.grid_layout.as_ref().map(|l| l.hit(pt))
+        {
+            let doc = self.history.doc();
+            let free = doc.modules.get(&m).is_some_and(|x| sat_modules::macros::free_slot(doc, x.zone).is_some());
+            let row = if sat_modules::macros::bound(doc, m, key).is_some() {
+                ctx::item("take off its macro", "", Act::Delete)
+            } else if free {
+                ctx::item("map to a macro", "", Act::Pick(0))
+            } else {
+                ctx::off("map to a macro", "16 mapped")
+            };
+            return self.open_menu(vec![row], Target::Knob(m, key), pt);
         }
         // a module in the patch view: save it (or the picked ones, or the
         // whole patch) as a preset
@@ -3672,6 +3723,10 @@ impl App {
         match (act, &target) {
             (act, Target::Slot(k, scene)) => return self.slot_act(act, k.clone(), *scene),
             (Act::RemoveFolder, Target::Folder(path)) => return self.remove_folder(path),
+            (act, Target::QuickAdd(_) | Target::QuickMacro(_) | Target::QuickCard(..)) => {
+                return self.quick_act(act, &target);
+            }
+            (act, Target::Knob(m, key)) => return self.knob_act(act, *m, key),
             (Act::Pick(n), Target::Snap) => {
                 if let Some(s) = sat_ui::arrange::SNAPS.get(n as usize) {
                     self.arrange.snap = *s;
@@ -5349,7 +5404,7 @@ impl App {
     }
 
     fn press_panel(&mut self, sl: ShellLayout, pt: Point, double: bool) {
-        if pt.y < sl.panel.y0 + panel::TABS_H && double {
+        if self.panel == PanelView::Clip && pt.y < sl.panel.y0 + panel::TABS_H && double {
             // double-click on the header maximizes, like a title bar
             return self.dock.toggle_zoom(Zoom::Panel);
         }
@@ -5430,6 +5485,9 @@ impl App {
             }
             return self.press_roll(pt, double);
         }
+        if self.panel == PanelView::Quick {
+            return self.press_quick(pt, double);
+        }
         let Some(m) = &self.mixer else { return };
         match m.hit(pt) {
             MixHit::Fader(t) => {
@@ -5456,7 +5514,11 @@ impl App {
                 self.input_failed = false;
                 self.edit("monitor", vec![Op::SetMonitor { id: t, monitor: next }]);
             }
-            MixHit::Grid(t, kind) => self.open_grid(Some(t), kind),
+            MixHit::Fold(t) => {
+                if !self.arrange.collapsed.remove(&t) {
+                    self.arrange.collapsed.insert(t);
+                }
+            }
             MixHit::Peak(t) => {
                 if let Some(l) = self.levels.tracks.get_mut(&t) {
                     l.reset();
@@ -5469,39 +5531,27 @@ impl App {
         }
     }
 
+    /// Maps a knob of the patch to a free macro, or takes it off its own.
+    fn knob_act(&mut self, act: Act, module: ModuleId, key: &str) {
+        let doc = self.history.doc();
+        if act != Act::Delete {
+            let ops = sat_modules::macros::learn(doc, module, key).map(|(_, ops)| ops);
+            return self.edit("map to macro", ops.unwrap_or_default());
+        }
+        let Some((index, _)) = sat_modules::macros::bound(doc, module, key) else { return };
+        let grid = doc.modules[&module].zone;
+        let mut slot = doc.zones[&grid].slots[&index].clone();
+        slot.binds.retain(|b| b.module != module || b.param != key);
+        let slot = (!slot.binds.is_empty()).then_some(slot);
+        self.edit("take off macro", vec![Op::SetMacroSlot { grid, index, slot }]);
+    }
+
     fn press_macros(&mut self, pt: Point, double: bool) {
         use sat_ui::macros::MacroHit;
         let Some(l) = self.macro_layout.clone() else { return };
         match l.hit(pt) {
             MacroHit::Mod(h) => self.press_mod_section(h, pt, double),
             MacroHit::Launch(h) => self.press_launch_section(h, pt, double),
-            MacroHit::Learn => self.learn = !self.learn,
-            MacroHit::Knob(grid, index) => {
-                let assigned = self.history.doc().zones.get(&grid).is_some_and(|g| g.slots.contains_key(&index));
-                if self.midi_map.is_some() {
-                    self.begin_drag(
-                        ParamTarget::Macro { zone: grid, index },
-                        Axis::Vertical { travel: KNOB_TRAVEL },
-                        false,
-                    );
-                } else if !assigned {
-                    // an empty macro: learn maps the next touched parameter to one
-                    self.learn = true;
-                } else if self.learn {
-                    self.edit("clear macro", vec![Op::SetMacroSlot { grid, index, slot: None }]);
-                } else {
-                    self.begin_drag(
-                        ParamTarget::Macro { zone: grid, index },
-                        Axis::Vertical { travel: KNOB_TRAVEL },
-                        double,
-                    );
-                }
-            }
-            MacroHit::Open(grid) => self.show_grid(grid),
-            MacroHit::Fader(t) => {
-                self.begin_drag(ParamTarget::Gain(t), Axis::Vertical { travel: l.fader.height() }, double)
-            }
-            MacroHit::Pan(t) => self.begin_drag(ParamTarget::Pan(t), Axis::Vertical { travel: KNOB_TRAVEL }, double),
             MacroHit::Fold(bit) => self.macro_folds ^= bit,
             MacroHit::Nothing => {}
         }
@@ -5548,6 +5598,7 @@ impl App {
             || self.palette.is_some()
             || self.settings.is_some()
             || self.browser.typing
+            || self.quick.typing.is_some()
         {
             return false;
         }
@@ -6202,7 +6253,7 @@ impl App {
     /// Space over the patch canvas: held, a drag pans; released without
     /// one, it plays or stops as usual. True when it took the key.
     fn space_key(&mut self, ev: &winit::event::KeyEvent) -> bool {
-        if ev.logical_key != Key::Named(NamedKey::Space) {
+        if ev.logical_key != Key::Named(NamedKey::Space) || self.quick.typing.is_some() {
             return false;
         }
         match ev.state {
@@ -6539,14 +6590,7 @@ impl App {
                     _ => self.load_plugin(id),
                 }
             }
-            PatchHit::Bypass(id) => {
-                let on = self.history.doc().modules.get(&id).is_some_and(sat_modules::fx::bypassed);
-                let target = ParamTarget::Module { module: id, param: sat_modules::fx::BYPASS.into() };
-                self.edit(
-                    if on { "enable" } else { "bypass" },
-                    vec![Op::SetValue { target, value: if on { 0.0 } else { 1.0 } }],
-                );
-            }
+            PatchHit::Bypass(id) => self.toggle_bypass(id),
             PatchHit::Plays(m) => {
                 let doc = self.history.doc();
                 if let Some(c) =
@@ -7381,6 +7425,10 @@ impl App {
         if self.palette.is_some() {
             return self.palette_key(key);
         }
+        // an open menu goes first: esc closes only it
+        if matches!(key, Key::Named(NamedKey::Escape)) && self.context.take().is_some() {
+            return;
+        }
         let ctrl = self.mods.control_key() || self.mods.super_key();
         if self.settings.is_some() {
             if matches!(key, Key::Named(NamedKey::Escape)) || matches!(key, Key::Character(c) if ctrl && c == ",") {
@@ -7391,6 +7439,9 @@ impl App {
         if ctrl && matches!(key, Key::Character(c) if c == ",") {
             self.settings = Some(Section::Interface);
             return;
+        }
+        if self.typing_key(key) {
+            return self.update_title();
         }
         if self.browser_key(key, ctrl) {
             return;
@@ -7439,9 +7490,7 @@ impl App {
             }
             _ => {}
         }
-        if self.context.take().is_some() && matches!(key, Key::Named(NamedKey::Escape)) {
-            return;
-        }
+        self.context = None;
         if self.bank_focus
             && self.dock.side_of(EditorType::Bank).is_some()
             && matches!(key, Key::Named(NamedKey::Delete | NamedKey::Backspace))
@@ -7480,13 +7529,18 @@ impl App {
             Key::Named(NamedKey::Space) => self.toggle_play(shift),
             Key::Named(NamedKey::Home) => self.playback.locate(Ticks::ZERO),
             Key::Named(NamedKey::Tab) => {
-                // clip and mixer; a collapsed panel opens
+                // clip, panel, mixer and round; a closed panel opens
                 if self.shell.is_some_and(|sl| sl.panel_open()) {
-                    self.panel = if self.panel == PanelView::Clip { PanelView::Mixer } else { PanelView::Clip };
+                    self.panel = match self.panel {
+                        PanelView::Clip => PanelView::Quick,
+                        PanelView::Quick => PanelView::Mixer,
+                        PanelView::Mixer => PanelView::Clip,
+                    };
                 }
                 self.dock.open_panel();
             }
             Key::Character(c) if !ctrl && c == "1" => self.toggle_show(PanelView::Clip),
+            Key::Character(c) if !ctrl && c == "2" => self.toggle_show(PanelView::Quick),
             Key::Character(c) if !ctrl && c == "3" => self.toggle_show(PanelView::Mixer),
             Key::Character(c) if !ctrl && c == "4" => self.toggle_patch(),
             Key::Character(c) if !ctrl && (c == "[" || c == "]") => self.step_track(c == "]"),
@@ -7565,7 +7619,11 @@ impl App {
         if let Some(sl) = self.shell
             && sl.panel.contains(self.cursor)
         {
-            if self.panel == PanelView::Mixer {
+            if self.panel == PanelView::Quick {
+                let d = if dx.abs() > dy.abs() { dx } else { dy };
+                let max = self.quick_layout.as_ref().map_or(0.0, |l| l.max_scroll);
+                self.quick.scroll = (self.quick.scroll - d).clamp(0.0, max);
+            } else if self.panel == PanelView::Mixer {
                 let d = if dx.abs() > dy.abs() { dx } else { dy };
                 let max = self.mixer.as_ref().map(|m| m.max_scroll).unwrap_or(0.0);
                 self.mixer_scroll = (self.mixer_scroll - d).clamp(0.0, max);
@@ -7758,6 +7816,7 @@ impl ApplicationHandler for App {
                     || self.bank_drag.is_some()
                     || self.browse.drag.is_some()
                     || self.tempo_drag.is_some()
+                    || self.quick_drag.is_some()
                     || self.dock_drag.is_some();
                 self.dock_drag_to();
                 self.tempo_drag_to();
@@ -7774,6 +7833,7 @@ impl ApplicationHandler for App {
                 self.chance_drag_to();
                 self.roll_drag_to();
                 self.grid_drag_to();
+                self.quick_drag_to();
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
                 self.right_press();
@@ -7828,7 +7888,7 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } if self.space_key(&event) => {}
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed
-                    && (!event.repeat || self.browser_repeats(&event.logical_key)) =>
+                    && (!event.repeat || self.quick.typing.is_some() || self.browser_repeats(&event.logical_key)) =>
             {
                 self.key(&event.logical_key);
             }
@@ -8132,6 +8192,9 @@ fn main() {
         },
         browser_layout: None,
         browse,
+        quick: Default::default(),
+        quick_layout: None,
+        quick_drag: None,
         settings: None,
         settings_layout: None,
         bank_drag: None,

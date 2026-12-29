@@ -32,7 +32,7 @@ pub const ROOT_H: f64 = 26.0;
 pub const STEP: f64 = 14.0;
 
 /// The module folders and the kinds in each, in order.
-pub const MODULES: [(&str, &[&str]); 7] = {
+pub const MODULES: [(&str, &[&str]); 8] = {
     use sat_modules::{chords::CHORD_BUILDER, fx, instrument as i, notefx as n};
     [
         (
@@ -109,6 +109,7 @@ pub const MODULES: [(&str, &[&str]); 7] = {
             ],
         ),
         ("mix and routing", &[fx::UTILITY, fx::SPLIT, fx::MERGE, fx::FX_SEND, fx::FX_RECEIVE]),
+        ("for the panel", &[fx::SCOPE, fx::SPECTRUM, fx::HISTORY, fx::NOTES]),
     ]
 };
 

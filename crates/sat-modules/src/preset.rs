@@ -56,6 +56,9 @@ pub struct Part {
     /// Slice starts in its sound.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slices: Vec<u64>,
+    /// What is written on it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
 }
 
 /// A modulation route of a preset.
@@ -98,6 +101,7 @@ pub fn capture(doc: &Document, ids: &[ModuleId], name: &str) -> Preset {
                 audio: m.audio,
                 plugin: m.plugin.clone(),
                 slices: m.slices.iter().copied().collect(),
+                text: m.text.clone(),
             }
         })
         .collect();
@@ -201,6 +205,9 @@ pub fn place(
         }
         if p.plugin.is_some() {
             ops.push(Op::SetModulePlugin { module: id, plugin: p.plugin.clone() });
+        }
+        if !p.text.is_empty() {
+            ops.push(Op::SetModuleText { module: id, text: p.text.clone() });
         }
         ids.push(Some((id, zone)));
     }

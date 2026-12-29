@@ -61,13 +61,33 @@ pub const FX_RECEIVE: &str = "fx_receive";
 /// range.
 pub const PLUGIN: &str = "clap";
 
+/// Shows the wave of the audio passing through.
+pub const SCOPE: &str = "scope";
+/// Shows its spectrum.
+pub const SPECTRUM: &str = "spectrum";
+/// Shows its level over the last seconds.
+pub const HISTORY: &str = "level_history";
+/// Text to remember things by; no audio goes through it.
+pub const NOTES: &str = "notes";
+
+/// Is it one of the modules the quick-tweak panel can show? None of them
+/// changes the sound, so their order never matters.
+pub fn for_panel(kind: &str) -> bool {
+    shows_audio(kind) || kind == NOTES
+}
+
+/// Does it show the audio passing through?
+pub fn shows_audio(kind: &str) -> bool {
+    [SCOPE, SPECTRUM, HISTORY].contains(&kind)
+}
+
 /// The parameter key of the bypass switch.
 pub const BYPASS: &str = "bypass";
 /// The engine parameter index the bypass switch is sent to.
 pub const BYPASS_INDEX: u8 = 7;
 
 /// Fx modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 24] = [
+pub const MODULES: [(&str, &str); 28] = [
     (FX_IN, "in"),
     (EQ, "eq"),
     (COMP, "comp"),
@@ -90,6 +110,10 @@ pub const MODULES: [(&str, &str); 24] = [
     (MERGE, "mix"),
     (FX_SEND, "send"),
     (FX_RECEIVE, "receive"),
+    (SCOPE, "scope"),
+    (SPECTRUM, "spectrum"),
+    (HISTORY, "level history"),
+    (NOTES, "notes"),
     (PLUGIN, "plugin"),
     (FX_OUT, "out"),
 ];
@@ -115,7 +139,7 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         FX_IN => &IN_PORTS,
         FX_OUT => &OUT_PORTS,
         EQ | DELAY | REVERB | HALL | FILTER_DELAY | DRIVE | LIMITER | FX_FILTER | CHORUS | FLANGER | PHASER
-        | TREMOLO | CRUSH | UTILITY | PLUGIN | FX_SEND => &THROUGH,
+        | TREMOLO | CRUSH | UTILITY | PLUGIN | FX_SEND | SCOPE | SPECTRUM | HISTORY => &THROUGH,
         FX_RECEIVE => &IN_PORTS,
         COMP | GATE => &COMP_PORTS,
         RING_MOD => &RING_PORTS,
@@ -282,7 +306,7 @@ pub fn is_fx(kind: &str) -> bool {
 
 /// Can `kind` be bypassed (every fx module but the two ends)?
 pub fn bypassable(kind: &str) -> bool {
-    is_fx(kind) && kind != FX_IN && kind != FX_OUT
+    is_fx(kind) && ![FX_IN, FX_OUT, NOTES].contains(&kind)
 }
 
 /// Is the module bypassed?
@@ -306,8 +330,9 @@ pub fn insert(doc: &Document, grid: ZoneId, kind: &str) -> (ModuleId, Vec<Op>) {
     };
     let find = |k: &str| doc.modules_on(grid).find(|m| m.kind == k).map(|m| (m.id, m.pos));
     let (fin, fout) = (find(FX_IN), find(FX_OUT));
-    if kind == FX_IN || kind == FX_OUT || (fin.is_none() && fout.is_some()) {
-        // an end of its own, or a grid whose input was removed: just add it
+    if kind == FX_IN || kind == FX_OUT || ports(kind).is_empty() || (fin.is_none() && fout.is_some()) {
+        // an end of its own, one no audio goes through, or a grid whose input
+        // was removed: just add it
         let x = doc.modules_on(grid).map(|m| m.pos.0 + STEP).fold(0.0f32, f32::max);
         let id = add(&mut ops, kind, (x, 0.0));
         return (id, ops);
@@ -349,6 +374,26 @@ pub fn insert(doc: &Document, grid: ZoneId, kind: &str) -> (ModuleId, Vec<Op>) {
     ops.push(Op::Connect { id: CableId::new(), from, to: Endpoint::Port(PortRef::new(id, first(true))) });
     ops.push(Op::Connect { id: CableId::new(), from: PortRef::new(id, first(false)), to: into_out });
     (id, ops)
+}
+
+/// Ops that remove module `id` and join up what it stood between: what fed
+/// its first input feeds whatever its outputs did.
+pub fn take_out(doc: &Document, id: ModuleId) -> Vec<Op> {
+    let mut ops = vec![Op::RemoveModule { id }];
+    let Some(m) = doc.modules.get(&id) else { return ops };
+    let main = ports(&m.kind).iter().find(|p| p.input).map(|p| p.key);
+    let on = || doc.cables.values().filter(|k| k.from.module != id);
+    let feed: Vec<&PortRef> = on()
+        .filter(|k| matches!(&k.to, Endpoint::Port(p) if p.module == id && Some(p.port.as_str()) == main))
+        .map(|k| &k.from)
+        .collect();
+    for k in doc.cables.values().filter(|k| k.from.module == id) {
+        if !matches!(&k.to, Endpoint::Port(p) if p.module == id) {
+            let join = |f: &&PortRef| Op::Connect { id: CableId::new(), from: (*f).clone(), to: k.to.clone() };
+            ops.extend(feed.iter().map(join));
+        }
+    }
+    ops
 }
 
 /// Ops that fill an empty fx `grid` with `in`, then `effects` (kind and
@@ -448,7 +493,7 @@ mod tests {
                 assert!(s.min < s.max && (s.min..=s.max).contains(&s.default), "{k}.{}", s.key);
             }
             assert!(params(k).len() <= BYPASS_INDEX as usize, "{k}");
-            assert!(!ports(k).is_empty(), "{k}");
+            assert_eq!(ports(k).is_empty(), k == NOTES, "{k}");
         }
     }
 }

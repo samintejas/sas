@@ -35,9 +35,12 @@
 //! `SAT_PRESET=name|menu` picks the selected clip's track's instrument modules for a preset and shows the name box
 //! (`name`), or lists three saved presets in the browser (`menu`, with `SAT_DOCK=browser`).
 //! `SAT_DOCK=<words>` sets the docked areas: `noleft`, `right` (the inspector in the
-//! sidebar; `macros` also shows it), `collapsed`, `max` (panel maximized), `focus`
+//! sidebar), `collapsed`, `max` (panel maximized), `focus`
 //! (main view zoomed), `tall` (a 480 px panel). Every editor shares the panel's
 //! height (`tall`, or `SAT_PANEL_H=<px>`). `SAT_STEPS` sets the euclid editor (see below).
+//! `SAT_QUICK=<words>` fills the quick-tweak panel (view `panel`): `cards` adds a level history and
+//! notes to the selected clip's track, `fold` folds the scope, `large` shows the macros large (`wide` the
+//! spectrum), `learn` waits for a knob to map, `typing` has the caret in the notes.
 //! `SAT_FOLDS=<mask>`
 //! folds inspector sections; `SAT_UI_SCALE` sets the interface scale (0.9).
 //! `SAT_LAUNCHER=0` hides the clip launcher beside the arrangement (shown, with the verse playing, by default),
@@ -77,6 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let view = args.next().unwrap_or_default();
     let panel = match view.as_str() {
         "mixer" => PanelView::Mixer,
+        "macros" | "panel" => PanelView::Quick,
         _ => PanelView::Clip,
     };
     let words = std::env::var("SAT_DOCK").unwrap_or_default();
@@ -124,7 +128,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let dock = Dock {
         left_open: !has("noleft"),
-        left_shows: if has("right") || view == "macros" {
+        left_shows: if has("right") {
             sat_ui::area::EditorType::Inspector
         } else if has("browser") {
             sat_ui::area::EditorType::Browser
@@ -574,7 +578,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         h.apply("mod", ops).unwrap();
         demo.doc = h.doc().clone();
-        live_mods.insert((filter, "cutoff".to_string()), vec![0.71, 0.64, 0.79]);
+        live_mods.knobs.insert((filter, "cutoff".to_string()), vec![0.71, 0.64, 0.79]);
         if words.contains("more") {
             let env = find(h.doc(), "adsr").unwrap();
             let mut ops = Vec::new();
@@ -607,7 +611,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 h.apply("carrier", ops).unwrap();
             }
             demo.doc = h.doc().clone();
-            live_mods.insert((filt, "cutoff".to_string()), vec![0.58]);
+            live_mods.knobs.insert((filt, "cutoff".to_string()), vec![0.58]);
         }
         if words.contains("cv") {
             // a source's notes as CV: a euclid's gate pumps the cutoff
@@ -1077,6 +1081,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         browser.set_open(key, true);
         browser.at = Some(key.into());
     }
+    let quick_words = std::env::var("SAT_QUICK").unwrap_or_default();
+    let quick_has = |w: &str| quick_words.split(',').any(|x| x.trim() == w);
+    let mut quick = sat_ui::quick::QuickView::default();
+    {
+        use sat_modules::fx;
+        let track = demo.doc.clips[&demo.selected].track;
+        let zone = demo.doc.tracks[&track].fx_zones[0];
+        let mut h = sat_doc::History::new(demo.doc.clone(), 4);
+        for kind in [fx::HISTORY, fx::NOTES].into_iter().filter(|_| quick_has("cards")) {
+            let (id, ops) = fx::insert(h.doc(), zone, kind);
+            h.apply(kind, ops).unwrap();
+            if kind == fx::NOTES {
+                let text = "open the cutoff slowly into the second drop, then pull the res back\n\n- try the hall on the last chord";
+                h.apply("text", [sat_doc::Op::SetModuleText { module: id, text: text.into() }]).unwrap();
+                let at = text.len() - 11;
+                quick.typing = quick_has("typing").then(|| sat_ui::quick::Typing { module: id, text: text.into(), at });
+            }
+        }
+        demo.doc = h.doc().clone();
+        // a detuned saw through a filter that opens and shuts
+        let heard = std::sync::Arc::new(sat_engine::Watch::default());
+        let (mut a, mut b, mut lp) = (0.0f32, 0.0f32, 0.0f32);
+        for i in 0..sat_engine::WATCH_LEVELS * sat_engine::WATCH_STEP {
+            let t = i as f32 / 48_000.0;
+            (a, b) = ((a + 110.0 / 48_000.0) % 1.0, (b + 111.1 / 48_000.0) % 1.0);
+            let beat = (t * 2.0) % 1.0;
+            lp += (a + b - 1.0 - lp) * (0.03 + 0.25 * (-beat * 4.0).exp());
+            let x = lp * (0.2 + 0.6 * (-beat * 2.0).exp());
+            heard.write(&[x], &[x * 0.9]);
+        }
+        for m in demo.doc.modules_on(zone) {
+            if fx::shows_audio(&m.kind) {
+                live_mods.watches.insert(m.id, heard.clone());
+            }
+            if m.kind == fx::SCOPE && quick_has("fold") {
+                quick.folded.insert((track, Some(m.id)));
+            }
+            if m.kind == fx::SPECTRUM && quick_has("wide") {
+                quick.large = Some((track, Some(m.id)));
+            }
+        }
+    }
+    if quick_has("large") {
+        quick.large = Some((demo.doc.clips[&demo.selected].track, None));
+    }
     let frame = Frame {
         context: None,
         doc: &demo.doc,
@@ -1100,6 +1149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         midi_map: std::env::var("SAT_MIDI_MAP").ok().map(|v| (!v.is_empty()).then_some(v)),
         ui_scale: scale_ui,
         panel,
+        quick: &quick,
         mixer_scroll: std::env::var("SAT_MIXER_X").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
         levels: &levels,
         live_mods: &live_mods,
@@ -1134,7 +1184,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             naming: (preset_word.as_deref() == Some("name")).then(|| "wobble bass".to_string()),
             ..Default::default()
         },
-        learn: false,
+        learn: quick_has("learn"),
         sounds: &demo.sounds,
         plugins: &Default::default(),
         session: &session,

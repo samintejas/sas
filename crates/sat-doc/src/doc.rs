@@ -107,6 +107,7 @@ impl Document {
             armed: false,
             monitor: Monitor::Off,
             vca: None,
+            panel: Vector::new(),
             frozen: None,
         };
         let fx = Zone::new(master_fx, master, ZoneKind::Fx);

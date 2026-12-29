@@ -34,6 +34,7 @@ mod schedule;
 mod sequencer;
 mod synth;
 mod touch;
+mod watch;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -60,6 +61,7 @@ pub use schedule::{Buf, Meter, NodeId, NodeKind, Param, Schedule, ScheduleBuilde
 pub use sequencer::{LaunchAt, SessionClip};
 pub use synth::{NoteEvent, NoteExpr, Rolled, Synth, SynthParam, Wave};
 pub use touch::{TOUCH_DIMS, TouchCurves};
+pub use watch::{WATCH_FRAMES, WATCH_LEVELS, WATCH_STEP, Watch};
 
 /// A message to the audio thread.
 // live targets travel inline: boxing them would free memory on the audio thread

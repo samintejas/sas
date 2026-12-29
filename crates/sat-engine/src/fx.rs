@@ -13,6 +13,7 @@ use std::sync::Arc;
 use crate::instrument::{MAX_ROUTES, MOD_TICK, ModTap, NONE, Returns, Route, Taps};
 use crate::latency::Line;
 use crate::schedule::Buf;
+use crate::watch::Watch;
 
 /// Most modules in one fx grid.
 pub const MAX_FX: usize = 24;
@@ -75,6 +76,8 @@ pub enum FxKind {
     /// A bus, heard [`crate::BUS_DELAY`] samples late. No input. Params:
     /// bus (0-based), level (dB).
     BusRecv,
+    /// Passes audio through and shows it (see [`Fx::watch`]).
+    Watch,
 }
 
 /// Audio processing that lives outside the engine, such as a plugin in a
@@ -137,6 +140,7 @@ enum State {
     Utility(Utility),
     RingMod(RingMod),
     External(Ext),
+    Watch(Arc<Watch>),
 }
 
 /// A boxed [`External`] that the derives can handle.
@@ -174,6 +178,7 @@ impl State {
             FxKind::Gate => State::Gate(Gate::default()),
             FxKind::Utility => State::Utility(Utility),
             FxKind::RingMod => State::RingMod(RingMod::default()),
+            FxKind::Watch => State::Watch(Arc::default()),
             _ => State::None,
         }
     }
@@ -428,6 +433,14 @@ impl Fx {
         }
     }
 
+    /// What a [`FxKind::Watch`] module in `slot` shows.
+    pub fn watch(&self, slot: usize) -> Option<&Arc<Watch>> {
+        match self.states.get(slot)? {
+            State::Watch(w) => Some(w),
+            _ => None,
+        }
+    }
+
     /// Sets parameter `index` of module `slot`.
     pub fn set_param(&mut self, slot: u8, index: u8, v: f32) -> bool {
         match self.mods.get_mut(slot as usize) {
@@ -452,7 +465,12 @@ impl Fx {
                 }
                 self.dry[i].adopt(&mut old.dry[j]);
                 // an external processor's state lives in its host, not here
-                if kind != FxKind::External {
+                if let (State::Watch(new), State::Watch(old)) = (&self.states[i], &old.states[j]) {
+                    // the screen already reads the new one
+                    if !Arc::ptr_eq(new, old) {
+                        new.adopt(old);
+                    }
+                } else if kind != FxKind::External {
                     core::mem::swap(&mut self.states[i], &mut old.states[j]);
                 }
             }
@@ -709,6 +727,7 @@ impl Fx {
                                 m.process(l, rr, side, p, sr)
                             }
                             State::External(e) => e.0.process(l, rr, &p[..FX_PARAMS - 1]),
+                            State::Watch(w) => w.write(l, rr),
                             State::None => {}
                         }
                     }

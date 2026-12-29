@@ -41,6 +41,8 @@ pub enum EditorType {
     FxGrid,
     /// The selected clip's editor (piano roll, step editor or audio).
     Clip,
+    /// The quick-tweak panel: macros, scopes and notes.
+    Quick,
     /// The mixer.
     Mixer,
     /// The clip bank.
@@ -60,6 +62,7 @@ impl EditorType {
             EditorType::InstrumentGrid => "patch",
             EditorType::FxGrid => "fx zone",
             EditorType::Clip => "clip",
+            EditorType::Quick => "panel",
             EditorType::Mixer => "mixer",
             EditorType::Bank => "clip bank",
             EditorType::Inspector => "inspector",
@@ -75,6 +78,7 @@ impl EditorType {
             EditorType::InstrumentGrid => Icon::Gear,
             EditorType::FxGrid => Icon::Sliders,
             EditorType::Clip => Icon::Keys,
+            EditorType::Quick => Icon::Knob,
             EditorType::Mixer => Icon::Sliders,
             EditorType::Bank => Icon::Cards,
             EditorType::Inspector => Icon::Knob,
@@ -87,7 +91,7 @@ impl EditorType {
         use EditorType::*;
         match slot {
             Slot::Main => &[Arrange, InstrumentGrid],
-            Slot::Panel => &[Clip, Mixer],
+            Slot::Panel => &[Clip, Quick, Mixer],
             Slot::Left => &[Bank, Browser, Inspector],
         }
     }

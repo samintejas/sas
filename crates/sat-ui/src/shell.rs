@@ -148,6 +148,8 @@ pub struct Frame<'a> {
     pub ui_scale: f64,
     /// What the bottom panel shows.
     pub panel: PanelView,
+    /// The quick-tweak panel's scroll, folds and what is typed in it.
+    pub quick: &'a crate::quick::QuickView,
     /// Horizontal scroll of the mixer.
     pub mixer_scroll: f64,
     /// Meter levels per track.
@@ -206,6 +208,8 @@ pub struct Drawn {
     pub arrange: ArrangeLayout,
     /// The mixer, when the panel shows it.
     pub mixer: Option<MixerLayout>,
+    /// The quick-tweak cards, when the panel shows them.
+    pub quick: Option<crate::quick::QuickLayout>,
     /// The clip panel, when it shows a clip.
     pub roll: Option<RollGeom>,
     /// The audio clip editor, when the selected clip is an audio clip.
@@ -218,7 +222,7 @@ pub struct Drawn {
     pub chords: Option<crate::chords::ChordGeom>,
     /// The source grid, when shown.
     pub grid: Option<PatchLayout>,
-    /// The inspector's macros, when the right sidebar shows.
+    /// The inspector, when the sidebar shows it.
     pub macros: Option<crate::macros::MacroLayout>,
     /// The command palette, when open.
     pub palette: Option<crate::palette::PaletteLayout>,
@@ -451,6 +455,7 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
         }
     }
     let mut ml = None;
+    let mut ql = None;
     let mut rl = None;
     let mut ae = None;
     let mut au = None;
@@ -490,8 +495,13 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
                     _ => rl = piano_roll::draw(p, th, f.doc, clip, pick, f.roll, &f.transport, sl.panel),
                 }
             }
+            PanelView::Quick => {
+                let track = f.arrange.selected_track;
+                ql = Some(crate::quick::draw(p, th, f.doc, track, f.quick, f.learn, f.live_mods, f.pointer, sl.panel))
+            }
             PanelView::Mixer => {
-                ml = Some(mixer::draw(p, th, f.doc, f.arrange.selected_track, f.levels, f.mixer_scroll, sl.panel))
+                let (track, folded) = (f.arrange.selected_track, &f.arrange.collapsed);
+                ml = Some(mixer::draw(p, th, f.doc, track, f.levels, f.mixer_scroll, folded, sl.panel))
             }
         });
     }
@@ -499,16 +509,11 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
         let Some(r) = r else { continue };
         match f.dock.side_shows(side) {
             EditorType::Inspector => {
-                let track = f.arrange.selected_track;
                 let (scroll, folds) = (f.macro_scroll, f.macro_folds);
                 let focus = crate::mod_inspector::focus(f.doc, f.grid, on_screen);
                 // launching is the arrangement's: the patch leaves it out
                 let clip = f.arrange.selected_clip.filter(|_| on_screen.is_none());
-                p.clip(r, |p| {
-                    mc = Some(crate::macros::draw(
-                        p, th, f.doc, track, on_screen, f.learn, focus, clip, scroll, folds, r,
-                    ))
-                });
+                p.clip(r, |p| mc = Some(crate::macros::draw(p, th, f.doc, focus, clip, scroll, folds, r)));
             }
             EditorType::Browser => {
                 p.clip(r, |p| br = Some(crate::browser::draw(p, th, f.doc, f.sounds, f.browser, r)));
@@ -540,6 +545,7 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
         shell: sl,
         arrange: al,
         mixer: ml,
+        quick: ql,
         roll: rl,
         audio: ae,
         auto: au,
@@ -565,11 +571,12 @@ pub enum BottomButton {
 
 /// Where the bottom bar's buttons are: what the panel shows, then the
 /// expand icon in the corner.
-pub fn bottom_buttons(sl: &ShellLayout) -> [(BottomButton, Rect); 3] {
+pub fn bottom_buttons(sl: &ShellLayout) -> [(BottomButton, Rect); 4] {
     let r = sl.status;
     let x = r.x1 - 34.0;
     [
-        (BottomButton::Show(PanelView::Clip), Rect::new(x - 142.0, r.y0 + 1.0, x - 76.0, r.y1)),
+        (BottomButton::Show(PanelView::Clip), Rect::new(x - 218.0, r.y0 + 1.0, x - 152.0, r.y1)),
+        (BottomButton::Show(PanelView::Quick), Rect::new(x - 152.0, r.y0 + 1.0, x - 76.0, r.y1)),
         (BottomButton::Show(PanelView::Mixer), Rect::new(x - 76.0, r.y0 + 1.0, x, r.y1)),
         (BottomButton::Patch, Rect::new(x, r.y0 + 1.0, r.x1, r.y1)),
     ]
