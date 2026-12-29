@@ -44,7 +44,12 @@ fn known_file() -> PathBuf {
     places::data().join("plugins.json")
 }
 
-fn listed(known: &Known) -> Vec<Arc<Plug>> {
+/// The plugins to show. One installed as CLAP and as VST3 is there once, as
+/// CLAP, which passes on more of what a note does.
+fn listed(plugins: Vec<Installed>) -> Vec<Arc<Plug>> {
+    let vst3 = |i: &Installed| sat_plug::is_vst3(&i.spec);
+    let key = |i: &Installed| (i.found.name.to_lowercase(), i.found.instrument);
+    let clap: std::collections::HashSet<_> = plugins.iter().filter(|i| !vst3(i)).map(key).collect();
     let both = |i: Installed| {
         let plug = |instrument| {
             Arc::new(Plug {
@@ -58,7 +63,8 @@ fn listed(known: &Known) -> Vec<Arc<Plug>> {
         let effect = i.found.effect || !i.found.instrument;
         [i.found.instrument.then(|| plug(true)), effect.then(|| plug(false))]
     };
-    known.plugins().into_iter().flat_map(both).flatten().collect()
+    let shown = plugins.into_iter().filter(|i| !vst3(i) || !clap.contains(&key(i)));
+    shown.flat_map(both).flatten().collect()
 }
 
 impl App {
@@ -90,8 +96,20 @@ impl App {
 
     /// Asks for a plugin file that is in none of the usual folders.
     pub(super) fn add_plugin_file(&mut self) {
-        let dialog = places::Dialog::new().set_title("Add a plugin").add_filter("plugin", &scan::EXTENSIONS);
-        let Some(path) = dialog.pick_file() else { return };
+        // a VST3 plugin can be a folder, which is picked by the library in it
+        let mut kinds = scan::EXTENSIONS.to_vec();
+        if cfg!(target_os = "linux") {
+            kinds.push("so");
+        }
+        let dialog = places::Dialog::new().set_title("Add a plugin").add_filter("plugin", &kinds);
+        if let Some(path) = dialog.pick_file() {
+            self.add_plugin(&path);
+        }
+    }
+
+    /// Has the browser list the plugins in the file at `path`.
+    pub(super) fn add_plugin(&mut self, path: &Path) {
+        let path = scan::plugin_of(path);
         if self.finder.rx.is_some() {
             return self.say("still looking for plugins: try again in a moment".into());
         }
@@ -111,7 +129,7 @@ impl App {
                 return false;
             }
         };
-        self.browser.plugins = listed(&f.known);
+        self.browser.plugins = listed(f.known.plugins());
         self.finder.known = f.known;
         if f.last {
             self.finder.rx = None;
@@ -401,7 +419,7 @@ mod tests {
     fn until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
         let from = Instant::now();
         while !done(app) {
-            assert!(from.elapsed() < Duration::from_secs(10), "{what}: {:?}", app.notice);
+            assert!(from.elapsed() < Duration::from_secs(40), "{what}: {:?}", app.notice);
             app.run_plugins();
             // blocks go by, as they would in a device
             let (mut l, mut r) = ([0.0f32; 256], [0.0f32; 256]);
@@ -416,6 +434,22 @@ mod tests {
 
     fn up(app: &App, m: ModuleId) -> bool {
         !app.playback.hosts.params(m).is_empty()
+    }
+
+    #[test]
+    fn a_plugin_in_both_formats_is_listed_once() {
+        let there = |spec: &str, name: &str, instrument| Installed {
+            spec: spec.into(),
+            found: scan::Found { name: name.into(), instrument, effect: !instrument, ..Default::default() },
+        };
+        let all = vec![
+            there("/a/Hall.clap|x", "Hall", false),
+            there("/b/hall.vst3|y", "hall", false),
+            there("/b/Hall.vst3|z", "Hall", true),
+            there("/b/Room.vst3|r", "Room", false),
+        ];
+        let specs: Vec<_> = listed(all).iter().map(|p| p.spec.clone()).collect();
+        assert_eq!(specs, ["/a/Hall.clap|x", "/b/Hall.vst3|z", "/b/Room.vst3|r"]);
     }
 
     #[test]

@@ -152,6 +152,11 @@ pub fn split_spec(spec: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// Is the plugin `spec` names a VST3 one (rather than CLAP)?
+pub fn is_vst3(spec: &str) -> bool {
+    Path::new(split_spec(spec).0).extension().is_some_and(|x| x.eq_ignore_ascii_case("vst3"))
+}
+
 /// How many frames the audio device asks for at a time, or 0 if unknown:
 /// how much a plugin's slow block may lean on its quick ones.
 static BUFFER: AtomicU32 = AtomicU32::new(0);

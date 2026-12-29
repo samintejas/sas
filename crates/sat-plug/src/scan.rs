@@ -45,7 +45,7 @@ pub struct Known {
 }
 
 /// What plugin files are called.
-pub const EXTENSIONS: [&str; 1] = ["clap"];
+pub const EXTENSIONS: [&str; 2] = ["clap", "vst3"];
 
 /// How long one file may take.
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -60,15 +60,21 @@ pub fn folders() -> Vec<PathBuf> {
     if cfg!(windows) {
         for var in ["CommonProgramFiles", "LOCALAPPDATA"] {
             let Some(d) = std::env::var_os(var).map(PathBuf::from) else { continue };
-            v.push(if var == "LOCALAPPDATA" { d.join("Programs/Common/CLAP") } else { d.join("CLAP") });
+            let d = if var == "LOCALAPPDATA" { d.join("Programs/Common") } else { d };
+            v.extend([d.join("CLAP"), d.join("VST3")]);
         }
     } else if cfg!(target_os = "macos") {
-        v.extend([home.join("Library/Audio/Plug-Ins/CLAP"), "/Library/Audio/Plug-Ins/CLAP".into()]);
+        for d in [home.join("Library/Audio/Plug-Ins"), "/Library/Audio/Plug-Ins".into()] {
+            v.extend([d.join("CLAP"), d.join("VST3")]);
+        }
     } else {
-        v.extend([home.join(".clap"), "/usr/lib/clap".into(), "/usr/local/lib/clap".into()]);
-        // where multiarch distributions put them
-        v.push(format!("/usr/lib/{}-linux-gnu/clap", std::env::consts::ARCH).into());
-        v.push("/usr/lib64/clap".into());
+        for kind in EXTENSIONS {
+            v.push(home.join(format!(".{kind}")));
+            v.extend(["/usr/lib", "/usr/local/lib"].map(|d| Path::new(d).join(kind)));
+            // where multiarch distributions put them
+            v.push(format!("/usr/lib/{}-linux-gnu/{kind}", std::env::consts::ARCH).into());
+            v.push(Path::new("/usr/lib64").join(kind));
+        }
     }
     v.retain(|d| d.is_dir());
     v.dedup();
@@ -102,21 +108,40 @@ pub fn files(folders: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-/// The library to load for a plugin file: some plugins, all of them on
+/// The plugin that `file` is, or is the library in.
+pub fn plugin_of(file: &Path) -> PathBuf {
+    file.ancestors().filter(|p| is_plugin(p)).last().unwrap_or(file).to_path_buf()
+}
+
+/// The library to load for a plugin file: VST3 plugins, and all of them on
 /// macOS, are a folder with the library inside.
 pub fn library(path: &str) -> String {
     let p = Path::new(path);
-    if p.is_dir()
-        && let Some(stem) = p.file_stem()
-    {
-        let mac = p.join("Contents").join("MacOS").join(stem);
-        // some Linux ones are a folder too
-        let inner = [mac, p.join(stem).with_extension("clap")].into_iter().find(|i| i.is_file());
-        if let Some(i) = inner {
-            return i.to_string_lossy().into_owned();
-        }
+    if !p.is_dir() {
+        return path.to_string();
     }
-    path.to_string()
+    let stem = p.file_stem().unwrap_or_default().to_string_lossy();
+    let arch = std::env::consts::ARCH;
+    // VST3's folders are named after what is in them
+    let dirs = if cfg!(target_os = "macos") {
+        vec!["Contents/MacOS".to_string()]
+    } else if cfg!(windows) {
+        let arch = if arch == "aarch64" { "arm64" } else { arch };
+        vec![format!("Contents/{arch}-win")]
+    } else {
+        vec![format!("Contents/{arch}-linux"), String::new()]
+    };
+    let library = |f: &Path| {
+        let ext = f.extension().and_then(|x| x.to_str());
+        f.is_file() && (cfg!(target_os = "macos") || ext.is_some_and(|x| ["so", "vst3", "clap"].contains(&x)))
+    };
+    let named =
+        |d: &PathBuf| ["", ".so", ".vst3", ".clap"].iter().map(|x| d.join(format!("{stem}{x}"))).find(|f| library(f));
+    // one that was renamed is the only one there
+    let any = |d: &PathBuf| std::fs::read_dir(d).ok()?.flatten().map(|e| e.path()).find(|f| library(f));
+    let dirs: Vec<PathBuf> = dirs.into_iter().map(|d| p.join(d)).collect();
+    let inner = dirs.iter().find_map(named).or_else(|| dirs.iter().find_map(any));
+    inner.map_or(path.to_string(), |i| i.to_string_lossy().into_owned())
 }
 
 fn time_of(p: &Path) -> u64 {
@@ -223,4 +248,33 @@ pub(crate) fn main(file: &str) -> i32 {
     println!("{}", serde_json::to_string(&found).unwrap_or_default());
     // without unloading it: some plugins cannot be
     std::process::exit(found.is_err() as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_library_in_a_plugin_folder_stands_for_the_plugin() {
+        let of = |p: &str| plugin_of(Path::new(p));
+        assert_eq!(of("/a/X.vst3/Contents/x86_64-linux/X.so"), Path::new("/a/X.vst3"));
+        assert_eq!(of("/a/X.vst3/Contents/x86_64-win/X.vst3"), Path::new("/a/X.vst3"));
+        assert_eq!(of("/a/X.clap"), Path::new("/a/X.clap"));
+        assert_eq!(of("/a/X.so"), Path::new("/a/X.so"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_library_in_a_plugin_folder_is_found_by_name_or_by_being_there() {
+        let dir = std::env::temp_dir().join(format!("sat-scan-{}", std::process::id()));
+        let inner = dir.join(format!("My 1.2.vst3/Contents/{}-linux", std::env::consts::ARCH));
+        std::fs::create_dir_all(&inner).unwrap();
+        let path = dir.join("My 1.2.vst3").to_string_lossy().into_owned();
+        assert_eq!(library(&path), path, "there is none");
+        std::fs::write(inner.join("other.so"), "").unwrap();
+        assert_eq!(library(&path), inner.join("other.so").to_string_lossy());
+        std::fs::write(inner.join("My 1.2.so"), "").unwrap();
+        assert_eq!(library(&path), inner.join("My 1.2.so").to_string_lossy());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

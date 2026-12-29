@@ -8,9 +8,27 @@
 //! JSON line each, a [`Say`].
 
 mod clap;
+mod com;
+mod vst3;
 mod window;
 
-pub(crate) use clap::scan;
+/// The plugins in the file at `path`.
+///
+/// # Safety
+/// Runs the library's code.
+pub(crate) unsafe fn scan(path: &str) -> Result<Vec<crate::scan::Found>, String> {
+    // SAFETY: per the caller.
+    unsafe { if crate::is_vst3(path) { vst3::scan(path) } else { clap::scan(path) } }
+}
+
+/// Loads and activates the plugin `spec` names.
+///
+/// # Safety
+/// Runs the plugin's code; on the main thread.
+unsafe fn load(spec: &str, rate: f64, max_block: usize) -> Result<Halves, String> {
+    // SAFETY: per the caller.
+    unsafe { if crate::is_vst3(spec) { vst3::load(spec, rate, max_block) } else { clap::load(spec, rate, max_block) } }
+}
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -148,7 +166,7 @@ pub fn main(args: Vec<String>) -> i32 {
     let mut windows = window::Windows::default();
     windows.ready();
     // SAFETY: loading a plugin runs its code; that is what this process is for.
-    let (mut main, audio) = match unsafe { clap::load(plugin, shm.rate(), shm.max_block()) } {
+    let (mut main, audio) = match unsafe { load(plugin, shm.rate(), shm.max_block()) } {
         Ok(l) => l,
         Err(e) => return fail(&e),
     };

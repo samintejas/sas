@@ -295,6 +295,8 @@ impl Slot {
                 Notice::Moved(param, v) => {
                     if self.open {
                         self.last = Some(param);
+                        // (the word that something changed may have been missed)
+                        self.dirty = Some((self.dirty.map_or(now, |d| d.0), now));
                     }
                     if let Some(k) = self.knobs.iter().take(PLUGIN_KNOBS).position(|p| *p == param) {
                         h.came_from_plugin(k, v as f32);
