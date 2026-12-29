@@ -1,4 +1,4 @@
-//! The inspector's launch section: how the selected clip answers to the
+//! A clip card's launch section: how the selected clip answers to the
 //! clip launcher (its mode, how long launches wait, legato) and what plays
 //! after it (its follow action).
 //!
@@ -10,11 +10,12 @@ use sat_theme::Theme;
 use vello::kurbo::{Point, Rect};
 
 use crate::icons::{self, Icon};
-use crate::macros::FOLDED_H;
 use crate::paint::{Align, Painter, TextStyle};
 
 /// Height of a line of controls, and of the controls in it.
-const LINE_H: f64 = 30.0;
+const LINE_H: f64 = 28.0;
+/// Height of its heading.
+const HEAD_H: f64 = 28.0;
 const CTL_H: f64 = 22.0;
 /// Width of the captions left of the controls.
 const LABEL_W: f64 = 46.0;
@@ -24,13 +25,13 @@ const LABEL_W: f64 = 46.0;
 pub struct LaunchSection {
     /// The clip it is about.
     pub clip: ClipId,
-    /// Its card.
+    /// Where it is.
     pub rect: Rect,
-    /// Its controls; none while folded.
-    pub controls: Option<Controls>,
+    /// Its controls.
+    pub controls: Controls,
 }
 
-/// The controls of the open section.
+/// The section's controls.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Controls {
     /// Trigger, gate, toggle, repeat.
@@ -84,20 +85,17 @@ pub enum LaunchHit {
 }
 
 /// The section's height for `clip`.
-pub fn height(doc: &Document, clip: ClipId, folded: bool) -> f64 {
+pub fn height(doc: &Document, clip: ClipId) -> f64 {
     let follow = doc.clips.get(&clip).is_some_and(|c| c.launch.follow.is_some());
     let lines = if follow { 6.0 } else { 3.0 };
-    if folded { FOLDED_H } else { FOLDED_H + lines * LINE_H + 8.0 }
+    HEAD_H + lines * LINE_H
 }
 
 /// Lays the section out across `x0..x1` from `y0`.
-pub fn layout(doc: &Document, clip: ClipId, folded: bool, x0: f64, x1: f64, y0: f64) -> LaunchSection {
-    let rect = Rect::new(x0, y0, x1, y0 + height(doc, clip, folded));
-    if folded {
-        return LaunchSection { clip, rect, controls: None };
-    }
+pub fn layout(doc: &Document, clip: ClipId, x0: f64, x1: f64, y0: f64) -> LaunchSection {
+    let rect = Rect::new(x0, y0, x1, y0 + height(doc, clip));
     let (ix0, ix1) = (x0 + 12.0, x1 - 12.0);
-    let line = |i: usize| y0 + FOLDED_H + i as f64 * LINE_H;
+    let line = |i: usize| y0 + HEAD_H + i as f64 * LINE_H;
     let at = |i: usize, a: f64, b: f64| Rect::new(a, line(i), b, line(i) + CTL_H);
     // `n` equal parts of `a..b` with small gaps
     let part = |i: usize, a: f64, b: f64, k: usize, n: usize| {
@@ -121,13 +119,13 @@ pub fn layout(doc: &Document, clip: ClipId, folded: bool, x0: f64, x1: f64, y0: 
         follow: at(2, ix0, ix1),
         then,
     };
-    LaunchSection { clip, rect, controls: Some(controls) }
+    LaunchSection { clip, rect, controls }
 }
 
 impl LaunchSection {
     /// What `pt` is on, if anything.
     pub fn hit(&self, pt: Point) -> Option<LaunchHit> {
-        let c = self.controls.as_ref()?;
+        let c = &self.controls;
         if let Some(k) = c.modes.iter().position(|r| r.contains(pt)) {
             return Some(LaunchHit::Mode(LaunchMode::ALL[k]));
         }
@@ -168,19 +166,10 @@ pub fn actions(doc: &Document) -> Vec<FollowAction> {
     FollowAction::ALL.into_iter().chain(doc.scenes.iter().map(|s| FollowAction::Scene(s.id))).collect()
 }
 
-/// A clip's launch settings in a few words, for the folded heading.
-fn summary(doc: &Document, l: &ClipLaunch) -> String {
-    let mut s = l.mode.label().to_string();
-    if let Some(f) = l.follow {
-        s += &format!(" \u{b7} {}", action_name(doc, if f.chance > 0.0 { f.a } else { f.b }));
-    }
-    s
-}
-
 /// One choice of a row: filled when it is the one.
 fn choice(p: &mut Painter<'_>, th: &Theme, r: Rect, label: &str, on: bool) {
     let c = &th.c;
-    p.rrect(r, 3.0, if on { c.accent_primary.alpha(0.3) } else { c.bg_field });
+    p.rect(r, if on { c.accent_primary.alpha(0.3) } else { c.bg_field });
     let st = TextStyle::mono(10.5, if on { c.text_max } else { c.text_secondary });
     p.text(r.center().x, r.center().y, label, &st, Align::Center);
 }
@@ -189,7 +178,7 @@ fn choice(p: &mut Painter<'_>, th: &Theme, r: Rect, label: &str, on: bool) {
 fn dropdown(p: &mut Painter<'_>, th: &Theme, r: Rect, text: &str, strong: bool) {
     let c = &th.c;
     let cy = r.center().y;
-    p.rrect(r, 3.0, c.bg_control);
+    p.rect(r, c.bg_control);
     let st = TextStyle::mono(10.5, if strong { c.text_strong } else { c.text_secondary });
     p.text_fit(r.x0 + 7.0, cy, text, &st, r.width() - 24.0);
     icons::draw(p, Icon::ChevronDown, Rect::new(r.x1 - 13.0, cy - 4.0, r.x1 - 5.0, cy + 4.0), c.text_secondary);
@@ -199,15 +188,10 @@ fn dropdown(p: &mut Painter<'_>, th: &Theme, r: Rect, text: &str, strong: bool) 
 pub fn draw(p: &mut Painter<'_>, th: &Theme, doc: &Document, s: &LaunchSection) {
     let Some(clip) = doc.clips.get(&s.clip) else { return };
     let (c, l) = (&th.c, &clip.launch);
-    p.rect(s.rect, c.bg_base);
-    p.rect_stroke_px(s.rect, c.border_subtle);
-    let hy = s.rect.y0 + 22.0;
-    crate::macros::disclosure(p, Point::new(s.rect.x0 + 16.0, hy), s.controls.is_none(), th.track(clip.color.0));
-    let w = p.text(s.rect.x0 + 28.0, hy, "launch", &TextStyle::mono(12.0, c.text_max).medium(), Align::Left);
-    let x = s.rect.x0 + 36.0 + w;
-    let what = if s.controls.is_none() { summary(doc, l) } else { clip.name.clone() };
-    p.text_fit(x, hy, &what, &TextStyle::mono(11.0, c.text_secondary), s.rect.x1 - 12.0 - x);
-    let Some(k) = &s.controls else { return };
+    p.hline(s.rect.x0, s.rect.x1, s.rect.y0 + 2.0, c.border_subtle);
+    let hy = s.rect.y0 + 16.0;
+    p.text(s.rect.x0 + 14.0, hy, "launch", &TextStyle::sans(12.0, c.text_strong).medium(), Align::Left);
+    let k = &s.controls;
     let label = TextStyle::mono(10.5, c.text_secondary);
     let x0 = s.rect.x0 + 12.0;
     for (r, m) in k.modes.iter().zip(LaunchMode::ALL) {
@@ -220,7 +204,7 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, doc: &Document, s: &LaunchSection) 
     // the follow action's switch, and what it does
     let on = l.follow.is_some();
     let fy = k.follow.center().y;
-    p.rrect(k.follow, 3.0, if on { c.accent_primary.alpha(0.3) } else { c.bg_field });
+    p.rect(k.follow, if on { c.accent_primary.alpha(0.3) } else { c.bg_field });
     let ink = if on { c.text_max } else { c.text_secondary };
     icons::draw(p, Icon::Follow, Rect::new(k.follow.x0 + 7.0, fy - 6.0, k.follow.x0 + 19.0, fy + 6.0), ink);
     p.text(k.follow.x0 + 26.0, fy, "follow action", &TextStyle::mono(10.5, ink), Align::Left);
@@ -228,7 +212,7 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, doc: &Document, s: &LaunchSection) 
     let (Some(f), Some(t)) = (l.follow, &k.then) else { return };
     p.text(x0, t.count.center().y, "after", &label, Align::Left);
     for (r, sign) in [(t.less, "\u{2212}"), (t.more, "+")] {
-        p.rrect(r, 3.0, c.bg_control);
+        p.rect(r, c.bg_control);
         p.text(r.center().x, r.center().y, sign, &TextStyle::mono(12.0, c.text_strong), Align::Center);
     }
     let n = f.after.count().to_string();
@@ -260,10 +244,8 @@ mod tests {
     fn the_follow_action_brings_its_controls() {
         let demo = crate::demo::demo();
         let (mut doc, clip) = (demo.doc, demo.selected);
-        let s = layout(&doc, clip, true, 0.0, 280.0, 50.0);
-        assert_eq!((s.rect.height(), s.hit(Point::new(20.0, 60.0))), (FOLDED_H, None));
-        let s = layout(&doc, clip, false, 0.0, 280.0, 50.0);
-        let k = s.controls.unwrap();
+        let s = layout(&doc, clip, 0.0, 280.0, 50.0);
+        let k = s.controls;
         assert!(k.then.is_none());
         assert_eq!(s.hit(k.modes[2].center()), Some(LaunchHit::Mode(LaunchMode::Toggle)));
         assert_eq!(s.hit(k.quant.center()), Some(LaunchHit::Quant));
@@ -271,8 +253,8 @@ mod tests {
         assert_eq!(s.hit(k.follow.center()), Some(LaunchHit::Follow));
         let launch = ClipLaunch { follow: Some(Follow::default()), ..Default::default() };
         apply(&mut doc, Op::SetClipLaunch { clip, launch }).unwrap();
-        let s = layout(&doc, clip, false, 0.0, 280.0, 50.0);
-        let t = s.controls.unwrap().then.unwrap();
+        let s = layout(&doc, clip, 0.0, 280.0, 50.0);
+        let t = s.controls.then.unwrap();
         for (r, h) in [
             (t.less, LaunchHit::Count(-1)),
             (t.more, LaunchHit::Count(1)),

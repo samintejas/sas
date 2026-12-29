@@ -350,8 +350,8 @@ mod tests {
     #[test]
     fn the_sidebar_shows_one_editor() {
         let mut d = Dock::default();
-        d.set_side_shows(Side::Left, EditorType::Inspector);
-        assert_eq!(d.side_of(EditorType::Inspector), Some(Side::Left));
+        d.set_side_shows(Side::Left, EditorType::Browser);
+        assert_eq!(d.side_of(EditorType::Browser), Some(Side::Left));
         assert_eq!(d.side_of(EditorType::Bank), None);
     }
 }

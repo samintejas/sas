@@ -18,7 +18,7 @@ use crate::arrange::TransportView;
 use crate::controls;
 use crate::paint::{Align, Painter, TextStyle};
 use crate::panel::TABS_H;
-use crate::piano_roll::{TOOLS_H, clip_bar, clip_playhead};
+use crate::piano_roll::{clip_bar, clip_playhead, tools_rect};
 
 /// Steps shown per page (the turing's).
 pub const PAGE: usize = 16;
@@ -198,8 +198,6 @@ pub enum StepHit {
     Clear,
     /// Bake the generator and edits into fixed steps.
     Bake,
-    /// Make the clip a step longer (true) or shorter.
-    Length(bool),
     /// Nothing editable.
     Nothing,
 }
@@ -245,8 +243,6 @@ pub struct StepGeom {
     pub clear: Option<Rect>,
     /// Bake button.
     pub bake: Option<Rect>,
-    /// The euclid's clip length buttons (shorter, longer).
-    pub length: Option<(Rect, Rect)>,
 }
 
 impl StepGeom {
@@ -290,14 +286,6 @@ impl StepGeom {
         }
         if let Some(i) = self.pages.iter().position(|r| r.contains(pt)) {
             return StepHit::Page(i);
-        }
-        if let Some((shorter, longer)) = self.length {
-            if shorter.contains(pt) {
-                return StepHit::Length(false);
-            }
-            if longer.contains(pt) {
-                return StepHit::Length(true);
-            }
         }
         if let Some((k, _)) = self.knobs.iter().find(|(_, r)| r.contains(pt)) {
             return StepHit::Knob(k);
@@ -382,19 +370,19 @@ pub fn geometry(
     };
     let steps = ((clip.length.0 + rate.0 - 1) / rate.0).max(1) as usize;
     let page = view.page.min(npages - 1);
-    let tools = Rect::new(r.x0, r.y0 + TABS_H, r.x1, r.y0 + TABS_H + TOOLS_H);
+    let tools = tools_rect(r);
     let ty = tools.center().y;
     let pages: Vec<Rect> = if npages > 1 {
         (0..npages)
             .map(|i| {
-                let x1 = r.x1 - 12.0 - (npages - 1 - i) as f64 * 30.0;
+                let x1 = tools.x1 - (npages - 1 - i) as f64 * 30.0;
                 Rect::new(x1 - 28.0, ty - 10.0, x1, ty + 10.0)
             })
             .collect()
     } else {
         Vec::new()
     };
-    let body = Rect::new(r.x0, tools.y1, r.x1, r.y1);
+    let body = Rect::new(r.x0, r.y0 + TABS_H, r.x1, r.y1);
     let mut g = StepGeom {
         clip: clip.id,
         module: m.id,
@@ -415,19 +403,13 @@ pub fn geometry(
         mode: None,
         clear: None,
         bake: None,
-        length: None,
     };
-    g.mode = Some(Rect::new(r.x0 + 12.0, ty - 10.0, r.x0 + 180.0, ty + 10.0));
-    let right = g.pages.first().map_or(r.x1 - 12.0, |p| p.x0 - 46.0);
+    g.mode = Some(Rect::new(tools.x0, ty - 10.0, tools.x0 + 160.0, ty + 10.0));
+    let right = g.pages.first().map_or(tools.x1, |p| p.x0 - 46.0);
     g.bake = Some(Rect::new(right - 46.0, ty - 10.0, right, ty + 10.0));
     g.clear = Some(Rect::new(right - 96.0, ty - 10.0, right - 52.0, ty + 10.0));
     match editor {
-        Editor::Euclid => {
-            let x = r.x0 + 180.0 + LENGTH_X + 96.0;
-            g.length =
-                Some((Rect::new(x, ty - 9.0, x + 18.0, ty + 9.0), Rect::new(x + 22.0, ty - 9.0, x + 40.0, ty + 9.0)));
-            lay_out_lanes(&mut g, &lanes, clip.length, body, view)
-        }
+        Editor::Euclid => lay_out_lanes(&mut g, &lanes, clip.length, body, view),
         Editor::Turing => {
             let first = page * PAGE;
             let n = (steps - first).min(PAGE);
@@ -534,9 +516,6 @@ fn button(p: &mut Painter<'_>, th: &Theme, r: Rect, label: &str, on: bool) {
     crate::area::button(p, th, r, label, on);
 }
 
-/// Where the euclid's length label starts, right of the mode switch.
-const LENGTH_X: f64 = 96.0;
-
 fn label(p: &mut Painter<'_>, th: &Theme, x: f64, y: f64, k: &str, v: &str) -> f64 {
     let w = p.text(x, y, k, &TextStyle::mono(11.0, th.c.text_secondary), Align::Left);
     w + 6.0 + p.text(x + w + 6.0, y, v, &TextStyle::mono(12.0, th.c.text_strong), Align::Left) + 18.0
@@ -573,9 +552,8 @@ pub fn draw(
     let clip_ref = clip_bar(p, th, doc, clip, pick, r)?;
     let g = geometry(doc, clip, pick, r, view)?;
     let m = &doc.modules[&g.module];
-    let tools = Rect::new(r.x0, r.y0 + TABS_H, r.x1, r.y0 + TABS_H + TOOLS_H);
+    let tools = tools_rect(r);
     let ty = tools.center().y;
-    p.hline(tools.x0, tools.x1, tools.y1 - 1.0, c.border_subtle);
     let playhead = clip_playhead(doc, clip_ref, tr);
     for (i, pr) in g.pages.iter().enumerate() {
         button(p, th, *pr, &(i + 1).to_string(), i == g.page);
@@ -621,14 +599,7 @@ pub fn draw(
     match g.editor {
         Editor::Euclid => {
             let lanes = euclid::lanes(&sat_modules::macros::resolved(doc, m));
-            x += label(p, th, x, ty, "lanes", &lanes.len().to_string());
-            let bars = clip_ref.length.0 as f64 / PAGE_TICKS.0 as f64;
-            let lx = (mode.x1 + LENGTH_X).max(x);
-            label(p, th, lx, ty, "length", &format!("{} bars", (bars * 100.0).round() / 100.0));
-            if let Some((shorter, longer)) = g.length {
-                button(p, th, shorter, "−", false);
-                button(p, th, longer, "+", false);
-            }
+            label(p, th, x, ty, "lanes", &lanes.len().to_string());
             draw_lanes(p, th, doc, &g, clip_ref, &lanes, view, playhead, r);
         }
         Editor::Turing => {
@@ -705,7 +676,7 @@ fn draw_lanes(
     let sel = g.lane;
     let resolved = sat_modules::macros::resolved(doc, m);
     // dial card
-    let body_y0 = r.y0 + TABS_H + TOOLS_H;
+    let body_y0 = r.y0 + TABS_H;
     let card = Rect::new(r.x0 + 8.0, body_y0 + 8.0, r.x0 + DIAL_W, r.y1 - 8.0);
     p.rrect(card, 6.0, c.bg_field);
     p.rrect_stroke(card.inset(-0.5), 6.0, 1.0, c.border_default);
@@ -965,7 +936,7 @@ fn draw_turing(
     let c = &th.c;
     let m = &doc.modules[&g.module];
     let generating = sat_modules::generating(m);
-    let tools_y1 = r.y0 + TABS_H + TOOLS_H;
+    let tools_y1 = r.y0 + TABS_H;
     let notes = sat_modules::effective_notes(doc, g.module, g.clip);
     let pat = doc.pattern(g.module, g.clip);
     let look = |step: usize, pitch: u8| -> Look {

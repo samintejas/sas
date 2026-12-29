@@ -51,6 +51,7 @@ mod launcher;
 mod midi;
 mod midi_file;
 mod plugins;
+mod pop;
 mod prefs;
 mod presets;
 mod project;
@@ -83,12 +84,14 @@ use sat_ui::controls::{self, SILENT_DB};
 use sat_ui::dock::{Dock, DockButton, Handle, Side, Zoom};
 use sat_ui::import::Listen;
 use sat_ui::mixer::{Knob, Levels, MixHit, MixerLayout};
+use sat_ui::mod_inspector::Focus;
 use sat_ui::note_curves;
 use sat_ui::paint::{Fonts, color};
 use sat_ui::palette::{self, Action, PaletteLayout, PaletteView};
 use sat_ui::panel::{self, PanelView};
 use sat_ui::patch::{self, PatchHit, PatchLayout, PatchView};
 use sat_ui::piano_roll::{self, RollGeom, RollHit, RollView, Tool, clip_notes, next_snap};
+use sat_ui::pop::Pop;
 use sat_ui::randomize;
 use sat_ui::roll_edit::{self, Edited};
 use sat_ui::session::{ColKey, Due, SessionHit, SessionView};
@@ -705,6 +708,8 @@ enum Target {
     QuickMacro(sat_ui::quick::MacroRef),
     /// A card of a track's panel.
     QuickCard(TrackId, sat_ui::quick::CardId),
+    /// The tracks and clips a patch can switch to.
+    Places(Vec<pop::Place>),
     /// A knob in the patch.
     Knob(ModuleId, &'static str),
     /// The toolbar's snap.
@@ -934,12 +939,13 @@ struct App {
     dock_drag: Option<Handle>,
     /// The top bar's tempo being dragged: from where, and what it was.
     tempo_drag: Option<(Point, f64)>,
-    /// Vertical scroll of the inspector.
-    macro_scroll: f64,
+    /// The card open over the window.
+    pop: Option<sat_ui::pop::PopView>,
+    /// What the bottom panel shows, and whether it is open, with the view
+    /// that is away (the song's while the patch shows, and the other way).
+    other_panel: (PanelView, bool),
     /// The interface scale on top of the display's (ctrl = / ctrl - / ctrl 0).
     ui_scale: f64,
-    /// The inspector's folded sections.
-    macro_folds: u8,
     mixer_scroll: f64,
     levels: Levels,
     playback: Playback,
@@ -968,7 +974,6 @@ struct App {
     live_chord: Option<(TrackId, Vec<u8>, bool)>,
     view: MainView,
     /// The view a grid's back button returns to.
-    prev_view: MainView,
     /// The command palette, while open.
     palette: Option<PaletteView>,
     palette_layout: Option<PaletteLayout>,
@@ -979,6 +984,8 @@ struct App {
     space_pan: Option<bool>,
     /// The view F returns to after fitting the patch.
     grid_back: Option<(f64, Vec2)>,
+    /// The patch has just opened: fit it on the canvas in the next frame.
+    grid_fit: bool,
     /// What the session is playing and queued.
     session: SessionView,
     /// A gate or repeat clip in the launcher held down.
@@ -1010,7 +1017,7 @@ struct App {
     /// When a mapped controller last moved a value, while its moves are
     /// gathered into one undo step.
     cc_gesture: Option<Instant>,
-    macro_layout: Option<sat_ui::macros::MacroLayout>,
+    pop_layout: Option<sat_ui::pop::PopLayout>,
     grid_drag: Option<PatchDrag>,
     audio_drag: Option<AudioDrag>,
     audio_layout: Option<sat_ui::audio_edit::AudioEditLayout>,
@@ -1134,7 +1141,7 @@ impl App {
             row_h: self.roll.row_h,
             fold: self.roll.fold,
             in_key: self.roll.in_key,
-            inspector: self.roll.inspector,
+            side: self.roll.side,
             random: self.roll.random.clone(),
             random_mode: self.roll.random_mode,
             quant: self.roll.quant.clone(),
@@ -1142,7 +1149,7 @@ impl App {
         };
         self.roll_drag = None;
         self.steps = StepView::default();
-        self.view = MainView::Arrange;
+        self.go(MainView::Arrange);
         self.grid = PatchView::default();
         self.grid_drag = None;
         self.audio_drag = None;
@@ -1667,6 +1674,17 @@ impl App {
         }
         let scale = g.window.scale_factor() * self.ui_scale;
         let (w, h) = (size.width as f64 / scale, size.height as f64 / scale);
+        if std::mem::take(&mut self.grid_fit)
+            && let MainView::Grid(z) = self.view
+            && let Some(z) = self.history.doc().zones.get(&z)
+        {
+            let canvas = ShellLayout::new(w, h, &self.dock).arrange;
+            let (zoom, scroll) = patch::fit(self.history.doc(), z.track, canvas.size());
+            // f goes to full size, at the zone it was opened for
+            self.grid_back = (zoom < 1.0).then_some((1.0, self.grid.scroll));
+            self.grid.zoom = zoom;
+            self.grid.scroll = scroll;
+        }
         let plugin_views = self.playback.hosts.views();
         let frame = Frame {
             context: self.context.as_ref().map(|(m, _)| m),
@@ -1682,8 +1700,7 @@ impl App {
                 count_in: self.playback.counting_in(),
             },
             dock: self.dock,
-            macro_scroll: self.macro_scroll,
-            macro_folds: self.macro_folds,
+            pop: self.pop,
             pointer: self.cursor,
             status: self.notice.as_ref().map_or(&self.playback.status, |n| &n.0),
             midi: self.playback.midi.listening().then(|| self.playback.midi.lit()),
@@ -1745,13 +1762,15 @@ impl App {
         self.chord_geom = drawn.chords;
         if matches!(self.view, MainView::Grid(_)) && drawn.grid.is_none() && drawn.shell.main_shown() {
             // the track went away (undo): back to the arrangement
-            self.view = MainView::Arrange;
+            let (view, other) = (&mut self.view, &mut self.other_panel);
+            pop::switch_view(view, MainView::Arrange, &mut self.panel, &mut self.dock, other);
         }
         self.grid_layout = drawn.grid;
-        if let Some(m) = &drawn.macros {
-            self.macro_scroll = self.macro_scroll.min(m.max_scroll);
+        // what the card was about may be gone (undo)
+        if drawn.pop.is_none() {
+            self.pop = None;
         }
-        self.macro_layout = drawn.macros;
+        self.pop_layout = drawn.pop;
         self.palette_layout = drawn.palette;
         if let Some(b) = &drawn.bank {
             self.bank.scroll = self.bank.scroll.min(b.max_scroll);
@@ -2353,8 +2372,8 @@ impl App {
     /// Selects `clip`, wherever it was clicked (arrangement, launcher, clip
     /// bank, a grid's clip row). Like Live, one selection drives every view:
     /// its track becomes the selected track (mixer strip, inspector, grids),
-    /// the bank and launcher highlight it, the bottom panel shows it in the
-    /// clip editor, and a grid on screen moves to its track.
+    /// the bank and launcher highlight it, the note editor edits it, and a
+    /// patch on screen moves to its track.
     fn select_clip(&mut self, clip: ClipId) {
         self.set_clip(Some(clip));
         let track = self.history.doc().clips.get(&clip).map(|c| c.track);
@@ -2363,7 +2382,6 @@ impl App {
             self.last_clip.insert(t, clip);
         }
         self.track_focus = false;
-        self.panel = PanelView::Clip;
         self.follow_clip();
     }
 
@@ -2445,12 +2463,7 @@ impl App {
         if let MainView::Grid(g) = self.view
             && !doc.zones.contains_key(&g)
         {
-            self.view = MainView::Arrange;
-        }
-        if let MainView::Grid(g) = self.prev_view
-            && !doc.zones.contains_key(&g)
-        {
-            self.prev_view = MainView::Arrange;
+            self.go(MainView::Arrange);
         }
     }
 
@@ -2582,14 +2595,6 @@ impl App {
                 }
             }
             RollHit::InKey => self.roll.in_key = !self.roll.in_key,
-            RollHit::Zoom(zoom_in) => {
-                let k = if zoom_in { 1.5 } else { 1.0 / 1.5 };
-                self.zoom_roll(&g, k, g.layout.grid.center().x);
-            }
-            RollHit::ZoomFit => {
-                self.roll.zoom = None;
-                self.roll.x0 = Ticks::ZERO;
-            }
             RollHit::Tool(t) => self.roll.tool = t,
             RollHit::Lane(k) => self.roll.lane = k,
             RollHit::Envelope { index, tick, pos } => {
@@ -2666,12 +2671,8 @@ impl App {
                     }
                 }
             }
-            RollHit::Inspector(k) => self.roll.inspector = k,
-            RollHit::Length(longer) => self.step_clip_length(g.clip, longer),
-            RollHit::Dice => {
-                self.roll.inspector = piano_roll::Inspector::Random;
-                self.randomize_roll();
-            }
+            RollHit::Side(k) => self.roll.side = if self.roll.side == Some(k) { None } else { Some(k) },
+            RollHit::Dice => self.randomize_roll(),
             RollHit::Amount { param, value } => {
                 let slider = g
                     .random
@@ -3002,6 +3003,9 @@ impl App {
             }
             return self.update_title();
         }
+        if self.press_pop(pt, double) {
+            return self.update_title();
+        }
         if self.arrange.renaming.is_some()
             && !matches!(
                 self.layout.as_ref().map(|l| l.hit_with(Some(self.history.doc()), pt)),
@@ -3030,7 +3034,8 @@ impl App {
         }
         // the bottom bar: what the panel shows, and the patch
         if sl.status.contains(pt) {
-            match shell::bottom_buttons(&sl).into_iter().find(|(_, r)| r.contains(pt)).map(|(b, _)| b) {
+            match shell::bottom_buttons(&sl, self.in_patch()).into_iter().find(|(_, r)| r.contains(pt)).map(|(b, _)| b)
+            {
                 Some(BottomButton::Show(v)) => self.toggle_show(v),
                 Some(BottomButton::Patch) => self.toggle_patch(),
                 None => {}
@@ -3052,7 +3057,6 @@ impl App {
                 return self.prefs().save();
             }
             return match self.dock.side_shows(side) {
-                EditorType::Inspector => self.press_macros(pt, double),
                 EditorType::Browser => self.press_browser(pt, double),
                 _ => self.press_bank(pt, double),
             };
@@ -3126,6 +3130,9 @@ impl App {
                 }
                 self.arrange.selection.insert(placement);
                 self.select_clip(clip);
+                if double && !add {
+                    return self.open_editor();
+                }
                 self.begin_clip_drag(placement, None, add);
             }
             Hit::ClipEdge { placement, clip, right } => {
@@ -3327,29 +3334,25 @@ impl App {
             self.edit("remove modulation", vec![Op::SetModRoute { id, route: None }]);
             return;
         }
-        // a grouped module's knob or port: show it on the group's card, or stop
+        // a grouped module's port: show it on the group's card, or stop
         if matches!(self.view, MainView::Grid(_))
             && let Some(l) = self.grid_layout.as_ref()
         {
             let item = match l.hit(pt) {
-                PatchHit::Param(m, key) if l.is_knob(m, key) => Some((m, key, false)),
-                PatchHit::In(m, key) | PatchHit::Out(m, key) => Some((m, key, true)),
+                PatchHit::In(m, key) | PatchHit::Out(m, key) => Some((m, key)),
                 _ => None,
             };
-            if let Some((module, key, port)) = item
+            if let Some((module, key)) = item
                 && let Some(g) = self.history.doc().group_of(module)
             {
-                let list = if port { &g.ports } else { &g.knobs };
-                let shown = list.iter().any(|(m, k)| *m == module && k == key);
-                let what = if port { "port" } else { "knob" };
-                let label =
-                    if shown { format!("hide {what} from group card") } else { format!("show {what} on group card") };
+                let shown = g.ports.iter().any(|(m, k)| *m == module && k == key);
+                let label = if shown { "hide port from group card" } else { "show port on group card" };
                 let rows = vec![ctx::item(label, "", Act::ToggleOnGroup)];
-                self.open_menu(rows, Target::GroupItem { module, key, port }, pt);
+                self.open_menu(rows, Target::GroupItem { module, key, port: true }, pt);
                 return;
             }
         }
-        // a knob in the patch: a macro for it, or none
+        // a knob in the patch: what modulates it, and a macro for it, or none
         if matches!(self.view, MainView::Grid(_))
             && let Some(PatchHit::Param(m, key)) = self.grid_layout.as_ref().map(|l| l.hit(pt))
         {
@@ -3362,7 +3365,16 @@ impl App {
             } else {
                 ctx::off("map to a macro", "16 mapped")
             };
-            return self.open_menu(vec![row], Target::Knob(m, key), pt);
+            let mut rows = vec![row];
+            if doc.modules.get(&m).is_some_and(|x| patch::mod_knobs(&x.kind).contains(&key)) {
+                rows.insert(0, ctx::item("modulation\u{2026}", "", Act::Modulation));
+            }
+            if let Some(g) = doc.group_of(m).filter(|_| self.grid_layout.as_ref().is_some_and(|l| l.is_knob(m, key))) {
+                let shown = g.knobs.iter().any(|(x, k)| *x == m && k == key);
+                let label = if shown { "hide knob from group card" } else { "show knob on group card" };
+                rows.push(ctx::item(label, "", Act::ToggleOnGroup));
+            }
+            return self.open_menu(rows, Target::Knob(m, key), pt);
         }
         // a module in the patch view: save it (or the picked ones, or the
         // whole patch) as a preset
@@ -3383,6 +3395,11 @@ impl App {
                 ctx::item(label, "", Act::SavePreset),
                 ctx::item("save patch as preset", "", Act::SavePatchPreset),
             ];
+            let moves =
+                |m: &sat_doc::Module| sat_modules::ports(&m.kind).iter().any(|p| !p.input && p.kind == PortKind::Mod);
+            if doc.modules.get(&id).is_some_and(moves) {
+                rows.insert(0, ctx::item("what it moves\u{2026}", "", Act::Modulation));
+            }
             match group {
                 Some(g) => {
                     rows.push(ctx::item(if g.open { "close group" } else { "open group" }, "", Act::ToggleGroup));
@@ -3432,7 +3449,8 @@ impl App {
                     ctx::item("rename", "", Act::RenameClip),
                     ctx::item("colour", "", Act::ColorClip),
                     ctx::item("loop clip on / off", "", Act::ToggleClipLoop),
-                    ctx::item("edit in the clip editor", "click", Act::OpenClip),
+                    ctx::item("clip settings", "", Act::ClipSettings),
+                    ctx::item("edit in the patch", "double-click", Act::OpenClip),
                     if doc.clips.get(&clip).is_some_and(|c| c.audio.is_some()) {
                         ctx::item("audio to midi…", "", Act::ClipToMidi)
                     } else {
@@ -3707,7 +3725,6 @@ impl App {
         let Some((id, ops)) = arrange_edit::automation_clip_ops(doc, track, start, end, scene) else { return };
         self.edit("automation clip", ops);
         self.select_clip(id);
-        self.panel = PanelView::Clip;
     }
 
     /// Runs `key` as if pressed with `mods` held.
@@ -3726,7 +3743,19 @@ impl App {
             (act, Target::QuickAdd(_) | Target::QuickMacro(_) | Target::QuickCard(..)) => {
                 return self.quick_act(act, &target);
             }
-            (act, Target::Knob(m, key)) => return self.knob_act(act, *m, key),
+            (Act::Pick(i), Target::Places(v)) => {
+                if let Some(p) = v.get(i as usize).copied() {
+                    self.go_to_place(p);
+                }
+                return;
+            }
+            (Act::Modulation, Target::Knob(m, key)) => {
+                return self.open_pop(Pop::Mods(Focus::Knob(*m, key)), self.cursor);
+            }
+            (Act::Modulation, Target::PatchModule(m, _)) => {
+                return self.open_pop(Pop::Mods(Focus::Source(*m)), self.cursor);
+            }
+            (act @ (Act::Pick(_) | Act::Delete), Target::Knob(m, key)) => return self.knob_act(act, *m, key),
             (Act::Pick(n), Target::Snap) => {
                 if let Some(s) = sat_ui::arrange::SNAPS.get(n as usize) {
                     self.arrange.snap = *s;
@@ -3873,10 +3902,8 @@ impl App {
                     self.start_rename(Rename::Clip(c));
                 }
             }
-            Act::OpenClip => {
-                self.panel = PanelView::Clip;
-                self.dock.open_panel();
-            }
+            Act::OpenClip => self.open_editor(),
+            Act::ClipSettings => self.open_clip_settings(self.cursor),
             Act::NewClip => {
                 if let Target::Lane(Some(t), at) = target {
                     self.draw_clip(t, at);
@@ -3926,7 +3953,12 @@ impl App {
             }
             Act::Group => self.group_picked(),
             Act::ToggleOnGroup => {
-                if let Target::GroupItem { module, key, port } = target
+                let item = match target {
+                    Target::GroupItem { module, key, port } => Some((module, key, port)),
+                    Target::Knob(module, key) => Some((module, key, false)),
+                    _ => None,
+                };
+                if let Some((module, key, port)) = item
                     && let Some(mut g) = doc.group_of(module).cloned()
                 {
                     let list = if port { &mut g.ports } else { &mut g.knobs };
@@ -4117,7 +4149,7 @@ impl App {
                 match (act, send) {
                     (Act::AddLane, _) => {
                         self.add_lane_for(track, ParamTarget::SendLevel { track, target: ret });
-                        self.view = MainView::Arrange;
+                        self.go(MainView::Arrange);
                     }
                     (Act::SendPre, Some(s)) => {
                         let pre_fader = !s.pre_fader;
@@ -4924,7 +4956,6 @@ impl App {
         self.edit("draw clip", ops);
         self.select_clip(id);
         self.arrange.selection = [pid].into();
-        self.panel = PanelView::Clip;
     }
 
     /// Ops for a new looping clip on `track`, `length` long, fed by the
@@ -5318,7 +5349,16 @@ impl App {
         let length = sat_ui::piano_roll::stepped_length(len, longer);
         if length != len {
             let props = sat_doc::ClipProps { length: Some(length), ..Default::default() };
-            self.edit("clip length", vec![Op::UpdateClip { id: clip, props }]);
+            let mut ops = vec![Op::UpdateClip { id: clip, props }];
+            // an automation clip's points past the new end go
+            let c = &self.history.doc().clips[&clip];
+            if let (Some(target), Some(points)) = (c.auto.clone(), c.auto_points()) {
+                let kept: im::Vector<Breakpoint> = points.iter().copied().filter(|p| p.tick <= length).collect();
+                if kept.len() != points.len() {
+                    ops.insert(0, Op::SetClipEnvelope { clip, target, points: kept });
+                }
+            }
+            self.edit("clip length", ops);
         }
     }
 
@@ -5409,15 +5449,15 @@ impl App {
             return self.dock.toggle_zoom(Zoom::Panel);
         }
         if self.panel == PanelView::Clip {
-            let (doc, clip, pick) = (self.history.doc(), self.arrange.selected_clip, self.arrange.panel_source);
-            if let Some(t) =
-                piano_roll::source_tabs(doc, clip, pick, sl.panel).into_iter().find(|t| t.rect.contains(pt))
-            {
-                return self.show_source(t.module);
+            if self.on_settings_button(pt) {
+                let r = piano_roll::settings_button(sl.panel);
+                return self.open_clip_settings(Point::new(
+                    r.x0,
+                    if self.dock.zoom == Some(Zoom::Panel) { r.y1 + 2.0 } else { r.y0 - 2.0 },
+                ));
             }
-            if piano_roll::open_grid_button(sl.panel).contains(pt) {
-                let track = self.arrange.selected_clip.and_then(|c| self.history.doc().clips.get(&c)).map(|c| c.track);
-                return self.open_grid(track, ZoneKind::Source);
+            if piano_roll::maximise_button(sl.panel).contains(pt) {
+                return self.dock.toggle_zoom(Zoom::Panel);
             }
             if let Some(l) = self.auto_layout.clone() {
                 self.press_auto_edit(l, pt, double);
@@ -5544,17 +5584,6 @@ impl App {
         slot.binds.retain(|b| b.module != module || b.param != key);
         let slot = (!slot.binds.is_empty()).then_some(slot);
         self.edit("take off macro", vec![Op::SetMacroSlot { grid, index, slot }]);
-    }
-
-    fn press_macros(&mut self, pt: Point, double: bool) {
-        use sat_ui::macros::MacroHit;
-        let Some(l) = self.macro_layout.clone() else { return };
-        match l.hit(pt) {
-            MacroHit::Mod(h) => self.press_mod_section(h, pt, double),
-            MacroHit::Launch(h) => self.press_launch_section(h, pt, double),
-            MacroHit::Fold(bit) => self.macro_folds ^= bit,
-            MacroHit::Nothing => {}
-        }
     }
 
     /// Plays `step`'s chord live on the edited clip's track until
@@ -5688,12 +5717,6 @@ impl App {
                 self.chords.selected = None;
                 if !prog.is_empty() {
                     write(self, "clear chords", Vec::new());
-                }
-            }
-            ChordHit::ToRoll => {
-                if let Some((_, ops)) = chords::to_piano_roll(doc, module, clip) {
-                    self.chords.selected = None;
-                    self.edit("to piano roll", ops);
                 }
             }
             ChordHit::Invert | ChordHit::Octave(_) | ChordHit::Length(_) | ChordHit::Delete => {
@@ -5876,7 +5899,6 @@ impl App {
                     self.edit("bake", sat_modules::bake(doc, module, clip));
                 }
             }
-            StepHit::Length(longer) => self.step_clip_length(clip, longer),
             StepHit::Nothing => {}
         }
     }
@@ -5934,8 +5956,8 @@ impl App {
         self.focus_track(t);
     }
 
-    /// Shows the patch with zone `g` in focus and its region at the left
-    /// edge, remembering the view to go back to.
+    /// Shows the patch with zone `g` in focus: a patch that was not on
+    /// screen opens with all of it in view, one that was scrolls to the zone.
     fn show_grid(&mut self, g: sat_doc::ZoneId) {
         let doc = self.history.doc();
         let Some(track) = doc.zones.get(&g).map(|z| z.track) else { return };
@@ -5943,20 +5965,17 @@ impl App {
             MainView::Grid(z) => doc.zones.get(&z).is_some_and(|z| z.track == track),
             _ => false,
         };
-        if !matches!(self.view, MainView::Grid(_)) {
-            self.prev_view = self.view;
-        }
         if !same_track {
-            // a fresh canvas, but the track list stays where it was
             self.grid = PatchView::default();
+            self.grid_fit = true;
         }
-        self.grid.scroll.x = patch::jump_x(&patch::spans(doc, track, self.grid.folded), g);
-        self.view = MainView::Grid(g);
+        self.grid.scroll = patch::jump(&patch::spans(doc, track), g);
+        self.go(MainView::Grid(g));
     }
 
-    /// Leaves a grid for the view it was opened from.
+    /// Leaves the patch for the song.
     fn leave_grid(&mut self) {
-        self.view = self.prev_view;
+        self.go(MainView::Arrange);
     }
 
     /// The kind of grid on screen, if one is.
@@ -6048,7 +6067,7 @@ impl App {
         if let MainView::Grid(g) = self.view
             && !self.history.doc().zones.contains_key(&g)
         {
-            self.view = MainView::Arrange;
+            self.go(MainView::Arrange);
         }
     }
 
@@ -6062,10 +6081,10 @@ impl App {
         }
     }
 
-    /// A press on the inspector's modulation section.
+    /// A press on the modulation card.
     fn press_mod_section(&mut self, hit: sat_ui::mod_inspector::ModHit, pt: Point, double: bool) {
         use sat_ui::mod_inspector::{Focus, ModHit};
-        let Some(sec) = self.macro_layout.as_ref().and_then(|l| l.mods.clone()) else { return };
+        let Some(sec) = self.pop_layout.as_ref().and_then(|l| l.mods.clone()) else { return };
         let doc = self.history.doc();
         let set = |r: &ModRoute| vec![Op::SetModRoute { id: r.id, route: Some(r.clone()) }];
         match hit {
@@ -6106,8 +6125,11 @@ impl App {
                 }
                 let travel = sec.rows.iter().find(|w| w.route == id).map_or(80.0, |w| w.depth.width() / 2.0);
                 self.history.begin_gesture("modulation depth");
+                // the drag is measured on the canvas
+                let (from, zoom) = self.grid_layout.as_ref().map_or((pt, 1.0), |l| (l.to_world(pt), l.zoom));
+                let travel = travel / zoom;
                 self.grid_drag =
-                    Some(PatchDrag::Depth { route: id, from: pt, start: r.depth, travel, up: false, fresh: false });
+                    Some(PatchDrag::Depth { route: id, from, start: r.depth, travel, up: false, fresh: false });
             }
             ModHit::Via(id) => {
                 let Some(r) = doc.mod_routes.get(&id) else { return };
@@ -6129,13 +6151,7 @@ impl App {
                     match sec.focus {
                         Focus::Knob(..) => self.grid.selected = Some(r.from.module),
                         Focus::Source(_) => {
-                            let key = doc
-                                .modules
-                                .get(&r.module)
-                                .and_then(|m| sat_modules::spec(&m.kind, &r.param))
-                                .map(|s| s.key);
                             self.grid.selected = Some(r.module);
-                            self.grid.focus = key.map(|k| (r.module, k));
                         }
                     }
                 }
@@ -6232,7 +6248,7 @@ impl App {
             self.grid.scroll = s;
             return;
         }
-        let (z, s) = patch::fit(self.history.doc(), l.track, self.grid.folded, l.canvas.size());
+        let (z, s) = patch::fit(self.history.doc(), l.track, l.canvas.size());
         self.grid_back = Some((self.grid.zoom(), self.grid.scroll));
         self.grid.zoom = z;
         self.grid.scroll = s;
@@ -6313,7 +6329,6 @@ impl App {
         }
         // a click in another zone's region puts that zone in focus, where it is
         if l.canvas.contains(pt)
-            && !matches!(hit, PatchHit::Fold(_))
             && let Some((_, z)) = l.zone_at(pt).filter(|(k, _)| *k != l.kind)
         {
             self.view = MainView::Grid(z);
@@ -6322,33 +6337,12 @@ impl App {
         if double && hit == PatchHit::Canvas {
             return self.search_browser();
         }
-        // a click on a knob puts it in the inspector's modulation section;
-        // a click elsewhere on the patch (but its mod controls) lets go
-        match hit {
-            PatchHit::Param(id, key) if l.is_knob(id, key) => {
-                self.grid.focus = Some((id, key));
-            }
-            PatchHit::ModDepth(_) | PatchHit::ModChip(_) | PatchHit::ModAdd(_) | PatchHit::ModRemove(_) => {}
-            PatchHit::Map(_) | PatchHit::Graph(_) => {}
-            _ => self.grid.focus = None,
-        }
         // cards, cables and the dock are in canvas space; menus open on screen
         let (spt, pt) = (pt, l.to_world(pt));
         match hit {
-            PatchHit::PrevTrack => self.step_track(false),
-            PatchHit::NextTrack => self.step_track(true),
-            PatchHit::Kind(kind) | PatchHit::Region(kind) => self.open_grid(Some(l.track), kind),
-            PatchHit::Fold(kind) => {
-                self.grid.folded ^= patch::zone_bit(kind);
-                // the zone in focus stays where it is on screen
-                let doc = self.history.doc();
-                if let Some(s) = patch::spans(doc, l.track, self.grid.folded).iter().find(|s| s.zone == l.grid) {
-                    let before =
-                        l.regions.iter().find(|g| g.zone == l.grid).map_or(0.0, |g| (g.rect.x0 - l.canvas.x0) / l.zoom);
-                    self.grid.scroll.x = (s.x - before).max(0.0);
-                }
-            }
-            PatchHit::AddModule => self.search_browser(),
+            PatchHit::Place => self.open_places(l.track, Point::new(l.place.x0, l.place.y0)),
+            PatchHit::Tidy => self.tidy_patch(l.track),
+            PatchHit::Zoom => self.toggle_zoom(),
             PatchHit::Header(id) if self.mods.shift_key() => {
                 // shift-click picks modules together
                 if let Some(i) = self.grid.picked.iter().position(|m| *m == id) {
@@ -6366,6 +6360,7 @@ impl App {
                     self.grid.picked.clear();
                 }
                 self.grid.selected = Some(id);
+                self.edit_module(id, double);
                 if let Some(start) = self.history.doc().modules.get(&id).map(|m| m.pos) {
                     self.history.begin_gesture("move module");
                     self.grid_drag = Some(PatchDrag::Module { id, from: pt, start });
@@ -6489,7 +6484,10 @@ impl App {
                     self.begin_drag(target, axis, double);
                 }
             }
-            PatchHit::Module(id) => self.grid.selected = Some(id),
+            PatchHit::Module(id) => {
+                self.grid.selected = Some(id);
+                self.edit_module(id, double);
+            }
             PatchHit::ModDepth(route) => {
                 let Some(r) = self.history.doc().mod_routes.get(&route).cloned() else { return };
                 let travel = l.card(r.module).and_then(|c| c.params.first()).map_or(150.0, |(_, r)| r.width());
@@ -6727,23 +6725,6 @@ impl App {
         let points: Vec<Breakpoint> =
             doc.clips.get(&clip).and_then(|c| c.auto_points()).map_or_else(Vec::new, |p| p.iter().copied().collect());
         match hit {
-            AutoEditHit::Length(len) => {
-                // points past the new end go
-                let kept: Vec<Breakpoint> = points.iter().copied().filter(|p| p.tick <= len).collect();
-                let mut ops = vec![Op::UpdateClip {
-                    id: clip,
-                    props: sat_doc::ClipProps { length: Some(len), ..Default::default() },
-                }];
-                if kept.len() != points.len() {
-                    ops.insert(0, Op::SetClipEnvelope { clip, target, points: kept.into() });
-                }
-                self.edit("clip length", ops);
-            }
-            AutoEditHit::Loop => {
-                let looped = doc.clips.get(&clip).is_some_and(|c| !c.looped);
-                let props = sat_doc::ClipProps { looped: Some(looped), ..Default::default() };
-                self.edit("loop", vec![Op::UpdateClip { id: clip, props }]);
-            }
             AutoEditHit::Point(i) if double => {
                 let after = automation::remove(&points, i);
                 self.edit("delete point", vec![Op::SetClipEnvelope { clip, target, points: after.into() }]);
@@ -6784,8 +6765,7 @@ impl App {
         let Some((id, ops)) = arrange_edit::auto_clip_ops(doc, &target, len, points, Some(scene)) else { return };
         self.edit("automation clip", ops);
         self.select_clip(id);
-        self.panel = PanelView::Clip;
-        self.dock.open_panel();
+        self.open_editor();
     }
 
     fn grid_drag_to(&mut self) {
@@ -7013,9 +6993,10 @@ impl App {
     /// Runs a palette entry.
     fn run(&mut self, a: Action) {
         match a {
-            Action::Arrange => self.view = MainView::Arrange,
+            Action::Arrange => self.go(MainView::Arrange),
             Action::Grid(t, kind) => self.open_grid(Some(t), kind),
             Action::Select(t) => self.select_track(t),
+            Action::Panel(PanelView::Clip) => self.open_editor(),
             Action::Panel(p) => {
                 self.panel = p;
                 self.dock.open_panel();
@@ -7044,7 +7025,11 @@ impl App {
     }
 
     /// Shows `v` in the bottom panel, or closes the panel when it shows there.
+    /// Notes are edited in the patch, so the clip editor opens it.
     fn toggle_show(&mut self, v: PanelView) {
+        if v == PanelView::Clip && !self.in_patch() && self.panel != v {
+            return self.open_editor();
+        }
         if self.panel == v && self.shell.is_some_and(|sl| sl.panel_open()) {
             return self.dock.toggle_panel();
         }
@@ -7057,6 +7042,11 @@ impl App {
         if matches!(self.view, MainView::Grid(_)) {
             return self.leave_grid();
         }
+        self.open_patch();
+    }
+
+    /// Opens the selected track's patch.
+    fn open_patch(&mut self) {
         let doc = self.history.doc();
         let Some(t) = self.arrange.selected_track.or_else(|| doc.tracks_in_order().first().copied()) else { return };
         // a bus has no instrument: its fx
@@ -7426,7 +7416,7 @@ impl App {
             return self.palette_key(key);
         }
         // an open menu goes first: esc closes only it
-        if matches!(key, Key::Named(NamedKey::Escape)) && self.context.take().is_some() {
+        if matches!(key, Key::Named(NamedKey::Escape)) && (self.context.take().is_some() || self.pop.take().is_some()) {
             return;
         }
         let ctrl = self.mods.control_key() || self.mods.super_key();
@@ -7529,12 +7519,13 @@ impl App {
             Key::Named(NamedKey::Space) => self.toggle_play(shift),
             Key::Named(NamedKey::Home) => self.playback.locate(Ticks::ZERO),
             Key::Named(NamedKey::Tab) => {
-                // clip, panel, mixer and round; a closed panel opens
+                // clip (in the patch), panel, mixer and round; a closed panel opens
                 if self.shell.is_some_and(|sl| sl.panel_open()) {
                     self.panel = match self.panel {
                         PanelView::Clip => PanelView::Quick,
                         PanelView::Quick => PanelView::Mixer,
-                        PanelView::Mixer => PanelView::Clip,
+                        PanelView::Mixer if self.in_patch() => PanelView::Clip,
+                        PanelView::Mixer => PanelView::Quick,
                     };
                 }
                 self.dock.open_panel();
@@ -7588,6 +7579,12 @@ impl App {
     }
 
     fn scroll(&mut self, dx: f64, dy: f64) {
+        if let Some((m, _)) = &mut self.context {
+            return m.scroll_by(-dy);
+        }
+        if self.pop_layout.as_ref().is_some_and(|l| l.rect.contains(self.cursor)) {
+            return;
+        }
         if matches!(self.view, MainView::Grid(_)) && self.shell.is_some_and(|sl| sl.arrange.contains(self.cursor)) {
             if self.mods.control_key() || self.mods.super_key() {
                 // zoom about the pointer
@@ -7604,10 +7601,7 @@ impl App {
             _ => None,
         };
         if let Some(side) = side {
-            if self.dock.side_shows(side) == EditorType::Inspector {
-                let max = self.macro_layout.as_ref().map_or(0.0, |m| m.max_scroll);
-                self.macro_scroll = (self.macro_scroll - dy).clamp(0.0, max);
-            } else if self.dock.side_shows(side) == EditorType::Browser {
+            if self.dock.side_shows(side) == EditorType::Browser {
                 let max = self.browser_layout.as_ref().map_or(0.0, |b| b.max_scroll);
                 self.browser.scroll = (self.browser.scroll - dy).clamp(0.0, max);
             } else {
@@ -8139,14 +8133,13 @@ fn main() {
         project,
         history: History::new(doc, 500),
         arrange,
-        panel: PanelView::Clip,
+        panel: PanelView::Quick,
+        other_panel: (PanelView::Clip, true),
         dock: Dock { panel_h: prefs.dock.roll_h, ..prefs.dock },
         dock_drag: None,
         tempo_drag: None,
-        macro_scroll: 0.0,
+        pop: None,
         ui_scale: prefs.ui_scale,
-        // a clip's launch settings stay out of the way until asked for
-        macro_folds: sat_ui::macros::Fold::LAUNCH,
         mixer_scroll: 0.0,
         levels: Levels::new(),
         playback,
@@ -8175,7 +8168,6 @@ fn main() {
         chord_geom: None,
         live_chord: None,
         view: MainView::Arrange,
-        prev_view: MainView::Arrange,
         palette: None,
         palette_layout: None,
         grid: PatchView::default(),
@@ -8201,10 +8193,11 @@ fn main() {
         learn: false,
         midi_map: None,
         cc_gesture: None,
-        macro_layout: None,
+        pop_layout: None,
         grid_drag: None,
         space_pan: None,
         grid_back: None,
+        grid_fit: false,
         audio_drag: None,
         audio_layout: None,
         auto_layout: None,

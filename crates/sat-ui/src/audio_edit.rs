@@ -24,7 +24,7 @@ use vello::kurbo::{Point, Rect};
 use crate::arrange::{clip_secs, clip_tick_at};
 use crate::paint::{Align, Painter, TextStyle};
 use crate::panel::TABS_H;
-use crate::piano_roll::{TOOLS_H, clip_bar};
+use crate::piano_roll::{clip_bar, tools_rect};
 
 /// An editable value of an audio clip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,10 +131,10 @@ pub struct AudioEditLayout {
 impl AudioEditLayout {
     /// The panel in `r` (the whole bottom panel).
     pub fn new(r: Rect) -> AudioEditLayout {
-        let cy = r.y0 + TABS_H + TOOLS_H / 2.0;
-        let mut x = r.x0 + 12.0;
+        let cy = tools_rect(r).center().y;
+        let mut x = tools_rect(r).x0;
         let mut next = |w: f64| {
-            let rect = Rect::new(x, cy - 11.0, x + w, cy + 11.0);
+            let rect = Rect::new(x, cy - 10.0, x + w, cy + 10.0);
             x += w + 8.0;
             rect
         };
@@ -159,7 +159,7 @@ impl AudioEditLayout {
         }
         tools.push((AudioTool::Slice, next(52.0)));
         tools.push((AudioTool::Midi, next(66.0)));
-        let wave = Rect::new(r.x0 + 12.0, r.y0 + TABS_H + TOOLS_H + 8.0, r.x1 - 12.0, r.y1 - 12.0);
+        let wave = Rect::new(r.x0 + 12.0, r.y0 + TABS_H + 8.0, r.x1 - 12.0, r.y1 - 12.0);
         AudioEditLayout { fields, tools, wave, len: 0 }
     }
 
@@ -423,8 +423,7 @@ pub fn draw(
     l.len = cl.length.0;
     let warped = a.warp.is_some();
     for (f, fr) in &l.fields {
-        p.rrect(*fr, 5.0, c.bg_control);
-        p.rrect_stroke(fr.inset(-0.5), 5.0, 1.0, c.border_strong.alpha(0.6));
+        p.rect(*fr, c.bg_field);
         let cy = fr.center().y;
         p.text(fr.x0 + 10.0, cy, f.label(), &TextStyle::mono(12.0, c.text_secondary), Align::Left);
         let v = value(doc, clip, *f).unwrap_or(0.0);
@@ -460,8 +459,9 @@ pub fn draw(
     let info = format!("{} takes · {}:{:02}", a.takes.len(), secs / 60, secs % 60);
     let info = if busy && warped { "stretching…".into() } else { info };
     let st = TextStyle::mono(12.0, c.text_secondary);
-    if r.x1 - 16.0 - info.chars().count() as f64 * 7.3 > l.tools.iter().map(|t| t.1.x1).fold(0.0, f64::max) + 12.0 {
-        p.text(r.x1 - 16.0, cy, &info, &st, Align::Right);
+    let right = tools_rect(r).x1 - 6.0;
+    if right - info.chars().count() as f64 * 7.3 > l.tools.iter().map(|t| t.1.x1).fold(0.0, f64::max) + 12.0 {
+        p.text(right, cy, &info, &st, Align::Right);
     }
     draw_wave(p, th, doc, cl, a, &tempo, sounds, l.wave);
     draw_pins(p, th, doc, cl, a, sounds, &l);

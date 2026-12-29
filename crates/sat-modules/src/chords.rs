@@ -716,7 +716,8 @@ pub fn write(module: sat_doc::ModuleId, clip: sat_doc::ClipId, chords: Vec<Chord
     sat_doc::Op::WriteChords { module, clip, chords: Vector::from(chords) }
 }
 
-/// Ops that drop what the chord builder plays for `clip` into a piano roll
+/// Ops that write what a source (the chord builder, a euclid, a turing)
+/// plays for `clip` into a piano roll
 /// on the same grid as notes to edit by hand, and feed the clip from it: the
 /// grid's first piano roll when it holds nothing for the clip yet, otherwise
 /// a new one beside the chord builder. Returns the piano roll too.
@@ -745,7 +746,11 @@ pub fn to_piano_roll(
     // the roll plays the clip in place of what played it
     let track = doc.clips.get(&clip)?.track;
     ops.extend(crate::play_ops(doc, track, roll, clip));
-    for m in doc.clips[&clip].sources.iter().filter(|m| **m != roll) {
+    let sources = &doc.clips[&clip].sources;
+    // (behind a processor the module isn't one of the clip's: the roll
+    // stands in for all of them)
+    let alone = sources.contains(&module);
+    for m in sources.iter().filter(|m| if alone { **m == module } else { **m != roll }) {
         ops.push(sat_doc::Op::SetClipSource { clip, module: *m, on: false });
     }
     Some((roll, ops))
