@@ -120,21 +120,30 @@ fn rename_grid_keys(v: &mut Value) {
     }
 }
 
-/// Writes `file` atomically: to a temporary name, then renamed over.
-fn write_atomic(file: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Writes `file` atomically: to a temporary name, on the disk before it is
+/// renamed over the old one, so a crash or a power cut leaves one or the
+/// other whole.
+pub fn write_atomic(file: &Path, bytes: &[u8]) -> io::Result<()> {
+    use io::Write;
     let tmp = file.with_extension("sat.tmp");
-    fs::write(&tmp, bytes)?;
+    let mut f = fs::File::create(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
     fs::rename(&tmp, file)
 }
 
 /// Saves a project bundle at `dir` (created if needed).
 pub fn save_bundle(dir: &Path, doc: &Document) -> Result<(), FileError> {
-    fs::create_dir_all(dir)?;
-    for sub in BUNDLE_DIRS {
-        fs::create_dir_all(dir.join(sub))?;
-    }
+    make_bundle(dir)?;
     write_atomic(&dir.join("project.sat"), &to_bytes(doc)?)?;
     Ok(())
+}
+
+/// Creates the bundle folder `dir` and those in it.
+pub fn make_bundle(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    BUNDLE_DIRS.iter().try_for_each(|sub| fs::create_dir_all(dir.join(sub)))
 }
 
 /// Loads the project in bundle `dir`.

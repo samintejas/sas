@@ -393,7 +393,13 @@ the budget the demo set takes, per callback size:
 
 Edits are autosaved every two minutes, and on quit or before opening another
 project, into the bundle's `backups/` folder (the last 10 are kept); a project
-that was never saved autosaves under your data folder (`sat/autosave/`). On
+that was never saved autosaves under your data folder (`sat/autosave/`). Work
+left unsaved by a crash, a power cut or a quit is offered when the app next
+starts, and stays in the File menu until it is saved. If something goes wrong
+inside while you work, the action it happened in is dropped, the work is
+autosaved and the app carries on; details go to `crash.log` in the data folder.
+The app's tests play it at random (`sat-app/src/monkey.rs`); for a long run:
+`SAT_MONKEY=0..200 SAT_MONKEY_STEPS=1500 cargo test -p sat-app random_use`. On
 Linux you need `libasound2-dev` and `libxkbcommon-dev` to build; the file
 dialogs use the desktop portal, with `zenity` as a fallback.
 

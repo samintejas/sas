@@ -50,6 +50,9 @@ mod input;
 mod launcher;
 mod midi;
 mod midi_file;
+#[cfg(test)]
+mod monkey;
+mod places;
 mod plugins;
 mod pop;
 mod prefs;
@@ -57,9 +60,11 @@ mod presets;
 mod project;
 mod quick;
 mod recent;
+mod recover;
 mod shared;
 
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -159,6 +164,11 @@ struct Playback {
     located: (u32, Ticks),
     /// Moves of the playhead (from, to) the session has not followed yet.
     jumps: Vec<(Ticks, Ticks)>,
+    /// What went wrong and has not been shown yet.
+    trouble: Option<String>,
+    /// Tests run the engine by hand instead of in a device.
+    #[cfg(test)]
+    bench: Option<sat_engine::Engine>,
 }
 
 impl Playback {
@@ -199,6 +209,9 @@ impl Playback {
             laps: 0,
             located: (0, Ticks::ZERO),
             jumps: Vec::new(),
+            trouble: None,
+            #[cfg(test)]
+            bench: None,
         };
         p.open_output(doc, buffer);
         p
@@ -231,6 +244,13 @@ impl Playback {
         // the fresh engine has no live targets yet
         self.live_sent = None;
         let feed = (self.midi.attach(), self.midi.epoch());
+        #[cfg(test)]
+        {
+            let _ = (buffer, feed);
+            self.bench = Some(engine);
+            self.handle = Some(handle);
+        }
+        #[cfg(not(test))]
         match audio::start(engine, MAX_BLOCK, buffer, Some(feed)) {
             Ok(out) => {
                 self.handle = Some(handle);
@@ -324,7 +344,7 @@ impl Playback {
                 self.send(Command::SetLoop(c.loop_samples(doc)));
                 self.compiled = c;
             }
-            Err(e) => eprintln!("compile failed: {e}"),
+            Err(e) => self.trouble = Some(format!("the last change cannot be played: {e}")),
         }
     }
 
@@ -738,6 +758,8 @@ enum AutoDrag {
 /// What a right-click menu was opened on.
 #[derive(Debug, Clone)]
 enum Target {
+    /// Work left unsaved, in this folder.
+    Unsaved(PathBuf),
     /// A groove module's groove.
     Groove(ModuleId),
     /// The ready-made progressions of a chord builder, for a clip.
@@ -1123,6 +1145,8 @@ struct App {
     input_failed: bool,
     rec: Option<Recording>,
     quit: bool,
+    /// When something last went wrong inside.
+    panics: Vec<Instant>,
     /// What the status bar says for a while, and since when.
     notice: Option<(String, Instant)>,
 }
@@ -1131,13 +1155,147 @@ struct App {
 const NOTICE: Duration = Duration::from_secs(8);
 
 impl App {
+    /// The app showing `doc`, before it has a window.
+    fn new(
+        doc: Document,
+        project: Project,
+        selected: Option<ClipId>,
+        pool: sat_disk::Pool,
+        bundle: Option<&Path>,
+    ) -> App {
+        let saved = prefs::Prefs::load(prefs::Prefs::defaults());
+        let playback = Playback::start(&doc, pool, bundle, saved.buffer, saved.threads, saved.midi_inputs);
+        let mut arrange = ArrangeState {
+            selected_clip: selected,
+            selected_track: selected.and_then(|c| doc.clips.get(&c)).map(|c| c.track),
+            ..Default::default()
+        };
+        // the settings kept from the last run
+        let prefs = prefs::Prefs::load(prefs::Prefs { snap: arrange.snap, ..prefs::Prefs::defaults() });
+        arrange.snap = prefs.snap;
+        arrange.launcher = prefs.launcher;
+        arrange.timeline = prefs.timeline;
+        let browse = browse::Browse::new(prefs.folders.clone());
+        let mut app = App {
+            project,
+            history: History::new(doc, 500),
+            arrange,
+            panel: PanelView::Quick,
+            other_panel: (PanelView::Clip, true),
+            dock: Dock { panel_h: prefs.dock.roll_h, ..prefs.dock },
+            dock_drag: None,
+            tempo_drag: None,
+            pop: None,
+            ui_scale: prefs.ui_scale,
+            mixer_scroll: 0.0,
+            levels: Levels::new(),
+            playback,
+            ctx: RenderContext::new(),
+            gfx: None,
+            fonts: Fonts::new(),
+            look: prefs.look,
+            theme: sat_theme::Theme::of(prefs.look),
+            scene: Scene::new(),
+            cursor: Point::ZERO,
+            mods: ModifiersState::empty(),
+            shell: None,
+            layout: None,
+            mixer: None,
+            drag: None,
+            roll: RollView {
+                random: sat_ui::randomize::Randomize { seed: now_nanos(), ..Default::default() },
+                ..Default::default()
+            },
+            roll_geom: None,
+            roll_drag: None,
+            steps: StepView::default(),
+            step_geom: None,
+            step_drag: None,
+            ring_drag: None,
+            chords: sat_ui::chords::ChordView::default(),
+            chord_geom: None,
+            live_chord: None,
+            view: MainView::Arrange,
+            palette: None,
+            palette_layout: None,
+            grid: PatchView::default(),
+            grid_layout: None,
+            session: SessionView { dice: now_nanos(), ..SessionView::default() },
+            held: None,
+            chance_drag: None,
+            bank: BankView::default(),
+            bank_layout: None,
+            browser: BrowserView {
+                presets: presets::load().into_iter().map(|p| p.name).collect(),
+                saved: prefs.saved.clone(),
+                ..BrowserView::default()
+            },
+            browser_layout: None,
+            browse,
+            quick: Default::default(),
+            quick_layout: None,
+            quick_drag: None,
+            settings: None,
+            settings_layout: None,
+            bank_drag: None,
+            learn: false,
+            midi_map: None,
+            cc_gesture: None,
+            pop_layout: None,
+            grid_drag: None,
+            space_pan: None,
+            grid_back: None,
+            grid_fit: false,
+            audio_drag: None,
+            audio_layout: None,
+            auto_layout: None,
+            clip_drag: None,
+            sel_drag: None,
+            loop_drag: None,
+            view_drag: None,
+            capture_target: None,
+            section_drag: None,
+            scene_drag: None,
+            context: None,
+            clipboard: Default::default(),
+            auto_drag: None,
+            panel_focus: false,
+            bank_focus: false,
+            last_clip: HashMap::new(),
+            track_focus: false,
+            recent: recent::load(),
+            presets: presets::load(),
+            preset_ids: Vec::new(),
+            cursor_icon: winit::window::CursorIcon::Default,
+            note_len: prefs.note_len,
+            stop_returns: prefs.stop_returns,
+            buffer: prefs.buffer,
+            count_in: prefs.count_in,
+            rec_quantize: prefs.rec_quantize,
+            overdub: prefs.overdub,
+            last_click: None,
+            last_frame: Instant::now(),
+            input: None,
+            input_failed: false,
+            rec: None,
+            quit: false,
+            panics: Vec::new(),
+            notice: None,
+        };
+        app.playback.set_click(prefs.metronome, prefs.click_db);
+        app
+    }
+
     fn edit(&mut self, label: &str, ops: Vec<Op>) {
         // a setting shared with the whole project is changed there
         let mut ops = sat_modules::shared::route(self.history.doc(), ops);
         ops.extend(patch::part_new(self.history.doc(), &ops));
         match self.history.apply(label, ops) {
             Ok(tx) => self.after_change(tx.is_structural(), &tx.changes),
-            Err(e) => eprintln!("{label}: {e}"),
+            Err(e) => {
+                eprintln!("{label}: {e}");
+                self.say(format!("{label}: that is not possible here"));
+            }
         }
     }
 
@@ -1250,8 +1408,7 @@ impl App {
             _ => self.arrange.selected_track.and_then(|t| doc.tracks.get(&t)).and_then(|t| t.instrument_zone),
         };
         let Some(grid) = grid else {
-            eprintln!("select a track to drop a sound on");
-            return;
+            return self.say("select a track to drop a sound on".into());
         };
         let target = self
             .grid
@@ -1339,7 +1496,7 @@ impl App {
 
     /// Asks for sound and MIDI files to import.
     fn import(&mut self) {
-        let dialog = rfd::FileDialog::new()
+        let dialog = places::Dialog::new()
             .set_title("Import audio or MIDI")
             .add_filter("WAV audio, MIDI files", &["wav", "WAV", "mid", "MID", "midi", "MIDI"]);
         for path in dialog.pick_files().unwrap_or_default() {
@@ -1378,7 +1535,7 @@ impl App {
             Ok(b) => b,
             Err(e) => return self.say(format!("nothing to export: {e}")),
         };
-        let mut dialog = rfd::FileDialog::new()
+        let mut dialog = places::Dialog::new()
             .set_title("Export as MIDI")
             .add_filter("MIDI file", &["mid"])
             .set_file_name(format!("{name}.mid"));
@@ -1394,7 +1551,7 @@ impl App {
 
     /// Asks for a folder and writes the song's stems to a new one in it.
     fn export_stems(&mut self, stems: sat_compile::Stems) {
-        let mut dialog = rfd::FileDialog::new().set_title("Choose where the stems' folder goes");
+        let mut dialog = places::Dialog::new().set_title("Choose where the stems' folder goes");
         if let Some(dir) = self.project.path.as_ref().and_then(|p| p.parent()) {
             dialog = dialog.set_directory(dir);
         }
@@ -1495,7 +1652,7 @@ impl App {
     /// Asks for a `.clap` file and hosts it in plugin module `id`, with the
     /// module's knobs at the plugin's defaults.
     fn load_plugin(&mut self, id: ModuleId) {
-        let dialog = rfd::FileDialog::new().set_title("Load a CLAP plugin").add_filter("CLAP plugin", &["clap"]);
+        let dialog = places::Dialog::new().set_title("Load a CLAP plugin").add_filter("CLAP plugin", &["clap"]);
         let Some(path) = dialog.pick_file() else { return };
         let path = path.to_string_lossy().into_owned();
         // start the host first, so the first schedule already plays the defaults
@@ -1510,7 +1667,7 @@ impl App {
     }
 
     fn open(&mut self) {
-        let mut dialog = rfd::FileDialog::new().set_title("Open a sat project (.sat folder)");
+        let mut dialog = places::Dialog::new().set_title("Open a sat project (.sat folder)");
         if let Some(dir) = self.project.path.as_ref().and_then(|p| p.parent()) {
             dialog = dialog.set_directory(dir);
         }
@@ -1523,14 +1680,51 @@ impl App {
         self.keep_unsaved();
         match self.project.open(path, 0) {
             Ok(doc) => {
-                eprintln!("opened {}", path.display());
                 self.remember_recent(path);
-                self.playback.pool = load_sounds(path, &doc);
-                self.playback.hosts.set_bundle(Some(path));
-                self.load(doc);
+                self.show_project(doc, path, format!("opened {}", path.display()));
             }
-            Err(e) => eprintln!("cannot open {}: {e}", path.display()),
+            Err(e) => self.say(format!("cannot open {}: {e}", path.display())),
         }
+    }
+
+    /// Loads `doc` with its sounds from `bundle`, and says `done`, or which
+    /// sounds are not there.
+    fn show_project(&mut self, doc: Document, bundle: &Path, done: String) {
+        let (pool, missing) = load_sounds(bundle, &doc);
+        self.playback.pool = pool;
+        self.playback.hosts.set_bundle(Some(bundle));
+        self.load(doc);
+        self.say(missing_sounds(&missing).unwrap_or(done));
+    }
+
+    /// Opens the unsaved work in `dir`, if it is still there.
+    fn open_unsaved(&mut self, dir: &Path) {
+        let Some(f) = recover::found(None).into_iter().find(|f| f.dir == dir) else {
+            return self.say("that work is not there any more".into());
+        };
+        self.keep_unsaved();
+        match self.project.recover(&f) {
+            Ok(doc) => {
+                let done = format!("opened {} as it was {}, not saved yet", self.project.name, f.ago());
+                self.show_project(doc, &f.dir, done);
+            }
+            Err(e) => self.say(format!("cannot open {}: {e}", f.backup.display())),
+        }
+    }
+
+    /// Offers work left unsaved by the last run, once.
+    fn offer_unsaved(&mut self) {
+        let Some(f) = recover::found(None).into_iter().find(|f| !f.asked) else { return };
+        recover::told();
+        let name = f.name();
+        let rows = vec![
+            ctx::Row::Heading(format!("not saved · {}", f.ago())),
+            ctx::item(format!("open {name}"), "", Act::Recover),
+            ctx::item("not now", "file menu", Act::Pick(0)),
+        ];
+        let (w, h) = self.window_size();
+        let at = Point::new(w / 2.0 - 120.0, h / 3.0);
+        self.context = Some((ContextMenu::new(rows, at, Rect::new(0.0, 0.0, w, h)), Target::Unsaved(f.dir)));
     }
 
     /// Puts a project at the top of File → open recent.
@@ -1554,6 +1748,9 @@ impl App {
         }
         for (i, p) in list.iter().enumerate() {
             rows.push(ctx::item(project::name_of(p), "", Act::Pick(i as u16)));
+        }
+        if let Some(f) = recover::found(self.project.kept().as_deref()).first() {
+            rows.push(ctx::item(format!("not saved: {}, {}", f.name(), f.ago()), "", Act::Recover));
         }
         rows.extend([
             ctx::Row::Line,
@@ -1587,7 +1784,7 @@ impl App {
         let res = if self.project.path.is_some() && !choose {
             self.project.save(self.history.doc(), self.playback.pool.sounds(), v)
         } else {
-            let mut dialog = rfd::FileDialog::new().set_title("Save sat project").set_file_name(format!(
+            let mut dialog = places::Dialog::new().set_title("Save sat project").set_file_name(format!(
                 "{}.{}",
                 self.project.name,
                 project::EXT
@@ -1600,13 +1797,14 @@ impl App {
         };
         match res {
             Ok(p) => {
-                for e in self.playback.hosts.save_states(&p) {
-                    eprintln!("plugin state not saved: {e}");
-                }
-                eprintln!("saved {}", p.display());
+                let lost = self.playback.hosts.save_states(&p);
                 self.remember_recent(&p);
+                self.say(match lost.first() {
+                    Some(e) => format!("saved, but not the state of a plugin: {e}"),
+                    None => format!("saved {}", p.display()),
+                });
             }
-            Err(e) => eprintln!("save failed: {e}"),
+            Err(e) => self.say(format!("NOT saved: {e}")),
         }
         self.update_title();
     }
@@ -1641,13 +1839,13 @@ impl App {
                     vec![Op::AddAudio { file }, Op::SetFrozen { id: t, frozen: Some(sat_doc::Frozen { audio }) }],
                 );
             }
-            Err(e) => eprintln!("cannot freeze {}: {e}", tr.name),
+            Err(e) => self.say(format!("cannot freeze {name}: {e}")),
         }
     }
 
     fn export(&mut self, span: export::Span) {
         let what = if span == export::Span::Loop { "loop" } else { "song" };
-        let mut dialog = rfd::FileDialog::new()
+        let mut dialog = places::Dialog::new()
             .set_title(format!("Export the {what} as WAV"))
             .add_filter("WAV audio", &["wav", "WAV"])
             .set_file_name(format!(
@@ -1701,6 +1899,19 @@ impl App {
     }
 
     fn redraw(&mut self) {
+        let Some(g) = &self.gfx else { return };
+        let size = g.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let scale = g.window.scale_factor() * self.ui_scale;
+        let scene = self.lay_out(size.width as f64 / scale, size.height as f64 / scale);
+        self.present(&scene, scale);
+    }
+
+    /// Follows what is playing and recording, and draws a frame of `w` by
+    /// `h` points, keeping where everything on it is.
+    fn lay_out(&mut self, w: f64, h: f64) -> Scene {
         self.poll_recording();
         self.run_session();
         self.poll_slot();
@@ -1716,11 +1927,6 @@ impl App {
         let drag_item = self.browser_ghost();
         let settings = self.settings.map(|s| self.settings_view(s));
         let live_mods = self.live_mods();
-        let Some(g) = &mut self.gfx else { return };
-        let size = g.window.inner_size();
-        if size.width == 0 || size.height == 0 {
-            return;
-        }
         let dt = self.last_frame.elapsed().as_secs_f32().min(0.25);
         self.playback.update_levels(self.history.doc(), &mut self.levels, dt);
         // the bottom panel takes the height of the editor it shows, at once
@@ -1728,8 +1934,6 @@ impl App {
             let doc = self.history.doc();
             self.dock.fit(shell::panel_kind(doc, self.panel, self.arrange.selected_clip, self.arrange.panel_source));
         }
-        let scale = g.window.scale_factor() * self.ui_scale;
-        let (w, h) = (size.width as f64 / scale, size.height as f64 / scale);
         if std::mem::take(&mut self.grid_fit)
             && let MainView::Grid(z) = self.view
             && let Some(z) = self.history.doc().zones.get(&z)
@@ -1838,8 +2042,15 @@ impl App {
         }
         self.browser_layout = drawn.browser;
         self.settings_layout = drawn.settings;
+        scene
+    }
+
+    /// Puts a drawn frame on the window.
+    fn present(&mut self, scene: &Scene, scale: f64) {
+        let Some(g) = &mut self.gfx else { return };
+        let size = g.window.inner_size();
         self.scene.reset();
-        self.scene.append(&scene, Some(vello::kurbo::Affine::scale(scale)));
+        self.scene.append(scene, Some(vello::kurbo::Affine::scale(scale)));
         let dev = &self.ctx.devices[g.surface.dev_id];
         if g.surface.config.width != size.width || g.surface.config.height != size.height {
             self.ctx.resize_surface(&mut g.surface, size.width, size.height);
@@ -1906,7 +2117,7 @@ impl App {
                     self.toggle_flag(t, TrackFlag::Arm);
                     tracks.push(t);
                 }
-                None => return eprintln!("record: arm a track first"),
+                None => return self.say("arm a track to record on first".into()),
             }
         }
         let doc = self.history.doc();
@@ -1982,7 +2193,7 @@ impl App {
                 true
             }
             Err(e) => {
-                eprintln!("input: {e}");
+                self.say(format!("no audio input: {e}"));
                 self.input_failed = true;
                 false
             }
@@ -3926,7 +4137,7 @@ impl App {
                             self.select_clip(c);
                         }
                     }
-                    None => eprintln!("consolidate joins notes clips on one track"),
+                    None => self.say("consolidate joins notes clips on one track".into()),
                 }
             }
             Act::ToggleClipLoop => {
@@ -3978,7 +4189,7 @@ impl App {
                         self.arrange.selected_section = Some(id);
                         self.start_rename(Rename::Section(id));
                     }
-                    None => eprintln!("a section is already there"),
+                    None => self.say("a section is already there".into()),
                 }
             }
             Act::RenameSection => {
@@ -4050,6 +4261,15 @@ impl App {
             }
             Act::NewProject => self.new_project(),
             Act::OpenProject => self.open(),
+            Act::Recover => {
+                let dir = match target {
+                    Target::Unsaved(dir) => Some(dir),
+                    _ => recover::found(self.project.kept().as_deref()).into_iter().next().map(|f| f.dir),
+                };
+                if let Some(dir) = dir {
+                    self.open_unsaved(&dir);
+                }
+            }
             Act::SaveProject => self.save(false),
             Act::SaveAs => self.save(true),
             Act::ExportSong => self.export(export::Span::Song),
@@ -4453,8 +4673,7 @@ impl App {
         }
         let p = sat_modules::preset::capture(self.history.doc(), &self.preset_ids, &name);
         if let Err(e) = presets::save(&p) {
-            eprintln!("preset {name}: {e}");
-            return;
+            return self.say(format!("preset {name} not saved: {e}"));
         }
         self.load_presets();
     }
@@ -6683,7 +6902,7 @@ impl App {
             }
             PatchHit::Sound(id) => {
                 self.grid.selected = Some(id);
-                let dialog = rfd::FileDialog::new().set_title("Load a sound").add_filter("WAV audio", &["wav", "WAV"]);
+                let dialog = places::Dialog::new().set_title("Load a sound").add_filter("WAV audio", &["wav", "WAV"]);
                 if let Some(path) = dialog.pick_file() {
                     self.load_sound(Some(id), l.grid, &path);
                 }
@@ -7842,6 +8061,66 @@ impl App {
         }
     }
 
+    /// The pointer has moved to `self.cursor`: drags what is held. Returns
+    /// whether that shows.
+    fn moved(&mut self) -> bool {
+        let mut dirty = self.drag.is_some()
+            || self.roll_drag.is_some()
+            || self.grid_drag.is_some()
+            || self.audio_drag.is_some()
+            || self.chance_drag.is_some()
+            || self.clip_drag.is_some()
+            || self.sel_drag.is_some()
+            || self.loop_drag.is_some()
+            || self.view_drag.is_some()
+            || self.section_drag.is_some()
+            || self.scene_drag.is_some()
+            || self.auto_drag.is_some()
+            || self.step_drag.is_some()
+            || self.ring_drag.is_some()
+            || self.bank_drag.is_some()
+            || self.browse.drag.is_some()
+            || self.tempo_drag.is_some()
+            || self.quick_drag.is_some()
+            || self.dock_drag.is_some();
+        self.dock_drag_to();
+        self.tempo_drag_to();
+        self.drag_to();
+        self.step_drag_to();
+        self.ring_drag_to();
+        self.clip_drag_to();
+        self.sel_drag_to();
+        self.loop_drag_to();
+        self.view_drag_to();
+        self.section_drag_to();
+        self.scene_drag_to();
+        self.auto_drag_to();
+        dirty |= self.update_cursor();
+        self.audio_drag_to();
+        self.chance_drag_to();
+        self.roll_drag_to();
+        self.grid_drag_to();
+        self.quick_drag_to();
+        dirty
+    }
+
+    /// The left button was let go.
+    fn released(&mut self) {
+        if self.live_chord.as_ref().is_some_and(|(_, _, key)| !key) {
+            self.stop_chord();
+        }
+        self.release_held();
+        self.dock_drag = None;
+        if let Some((clip, from)) = self.bank_drag.take()
+            && (self.cursor - from).hypot() > 4.0
+        {
+            self.drop_clip(clip);
+        }
+        self.drop_browser();
+        self.end_drag();
+        self.update_title();
+    }
+
     fn quit(&mut self, el: &ActiveEventLoop) {
         self.end_drag();
         self.prefs().save();
@@ -7906,9 +8185,108 @@ impl ApplicationHandler for App {
         );
         window.request_redraw();
         self.gfx = Some(Gfx { window, surface, renderer });
+        self.offer_unsaved();
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, ev: WindowEvent) {
+        self.guard(el, |app| app.on_event(el, ev));
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        self.guard(el, |app| app.on_wait(el));
+    }
+}
+
+impl App {
+    /// Runs `f`; if it panics, that one action is dropped and the app
+    /// carries on.
+    fn guard(&mut self, el: &ActiveEventLoop, f: impl FnOnce(&mut App)) {
+        if !self.survive(f) {
+            // it cannot go on: what was made is kept, and offered next time
+            self.keep_unsaved();
+            self.project.finish();
+            el.exit();
+        }
+    }
+
+    /// Runs `f`, picking up after a panic in it. False if that failed too.
+    fn survive(&mut self, f: impl FnOnce(&mut App)) -> bool {
+        catch_unwind(AssertUnwindSafe(|| f(self))).is_ok()
+            || catch_unwind(AssertUnwindSafe(|| self.after_panic())).unwrap_or(false)
+    }
+
+    /// Picks up after a panic: lets go of whatever was held and keeps the
+    /// work on disk. When it goes on happening, first the views and then the
+    /// last edits are taken back. False when nothing helps.
+    fn after_panic(&mut self) -> bool {
+        let now = Instant::now();
+        self.panics.retain(|t| now.duration_since(*t) < Duration::from_secs(10));
+        self.panics.push(now);
+        let n = self.panics.len();
+        self.let_go();
+        self.keep_unsaved();
+        match n {
+            1 | 2 => {}
+            3 => self.reset_views(),
+            4..=8 if self.history.undo_label().is_some() => {
+                self.history.undo();
+                self.playback.recompile(self.history.doc());
+                self.reset_views();
+            }
+            4..=8 => {}
+            _ => return false,
+        }
+        self.say("something went wrong and the last action was dropped; your work is kept".into());
+        if let Some(g) = &self.gfx {
+            g.window.request_redraw();
+        }
+        true
+    }
+
+    /// Ends every drag, menu and card, wherever they were.
+    fn let_go(&mut self) {
+        self.dock_drag = None;
+        self.tempo_drag = None;
+        self.drag = None;
+        self.roll_drag = None;
+        self.step_drag = None;
+        self.ring_drag = None;
+        self.bank_drag = None;
+        self.browse.drag = None;
+        self.quick_drag = None;
+        self.chance_drag = None;
+        self.grid_drag = None;
+        self.audio_drag = None;
+        self.clip_drag = None;
+        self.sel_drag = None;
+        self.loop_drag = None;
+        self.view_drag = None;
+        self.section_drag = None;
+        self.scene_drag = None;
+        self.auto_drag = None;
+        self.space_pan = None;
+        self.held = None;
+        self.capture_target = None;
+        self.context = None;
+        self.pop = None;
+        self.palette = None;
+        self.settings = None;
+        self.quick.typing = None;
+        self.arrange.renaming = None;
+        self.history.end_gesture();
+    }
+
+    /// The song view as the app starts with it.
+    fn reset_views(&mut self) {
+        self.arrange = ArrangeState::default();
+        self.roll = RollView::default();
+        self.steps = StepView::default();
+        self.grid = PatchView::default();
+        self.go(MainView::Arrange);
+        self.panel = PanelView::Quick;
+    }
+
+    fn on_event(&mut self, el: &ActiveEventLoop, ev: WindowEvent) {
         let mut dirty = true;
         match ev {
             WindowEvent::CloseRequested => self.quit(el),
@@ -7921,43 +8299,7 @@ impl ApplicationHandler for App {
             WindowEvent::CursorMoved { position, .. } => {
                 let scale = self.gfx.as_ref().map(|g| g.window.scale_factor()).unwrap_or(1.0) * self.ui_scale;
                 self.cursor = Point::new(position.x / scale, position.y / scale);
-                dirty = self.drag.is_some()
-                    || self.roll_drag.is_some()
-                    || self.grid_drag.is_some()
-                    || self.audio_drag.is_some()
-                    || self.chance_drag.is_some()
-                    || self.clip_drag.is_some()
-                    || self.sel_drag.is_some()
-                    || self.loop_drag.is_some()
-                    || self.view_drag.is_some()
-                    || self.section_drag.is_some()
-                    || self.scene_drag.is_some()
-                    || self.auto_drag.is_some()
-                    || self.step_drag.is_some()
-                    || self.ring_drag.is_some()
-                    || self.bank_drag.is_some()
-                    || self.browse.drag.is_some()
-                    || self.tempo_drag.is_some()
-                    || self.quick_drag.is_some()
-                    || self.dock_drag.is_some();
-                self.dock_drag_to();
-                self.tempo_drag_to();
-                self.drag_to();
-                self.step_drag_to();
-                self.ring_drag_to();
-                self.clip_drag_to();
-                self.sel_drag_to();
-                self.loop_drag_to();
-                self.view_drag_to();
-                self.section_drag_to();
-                self.scene_drag_to();
-                self.auto_drag_to();
-                dirty |= self.update_cursor();
-                self.audio_drag_to();
-                self.chance_drag_to();
-                self.roll_drag_to();
-                self.grid_drag_to();
-                self.quick_drag_to();
+                dirty = self.moved();
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
                 self.right_press();
@@ -7976,21 +8318,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => match state {
                 ElementState::Pressed => self.press(),
-                ElementState::Released => {
-                    if self.live_chord.as_ref().is_some_and(|(_, _, key)| !key) {
-                        self.stop_chord();
-                    }
-                    self.release_held();
-                    self.dock_drag = None;
-                    if let Some((clip, from)) = self.bank_drag.take()
-                        && (self.cursor - from).hypot() > 4.0
-                    {
-                        self.drop_clip(clip);
-                    }
-                    self.drop_browser();
-                    self.end_drag();
-                    self.update_title();
-                }
+                ElementState::Released => self.released(),
             },
             // a release over another window never comes
             WindowEvent::Focused(false) => self.release_held(),
@@ -8023,7 +8351,8 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+    /// Between events: what plays, records or is due.
+    fn on_wait(&mut self, el: &ActiveEventLoop) {
         if self.quit {
             return self.quit(el);
         }
@@ -8042,6 +8371,12 @@ impl ApplicationHandler for App {
             g.window.request_redraw();
         }
         self.sync_live();
+        if let Some(t) = self.playback.trouble.take() {
+            self.say(t);
+            if let Some(g) = &self.gfx {
+                g.window.request_redraw();
+            }
+        }
         if self.notice.as_ref().is_some_and(|n| n.1.elapsed() >= NOTICE) {
             self.notice = None;
             if let Some(g) = &self.gfx {
@@ -8141,12 +8476,24 @@ fn send_menu(doc: &Document, t: TrackId, ret: TrackId) -> Vec<ctx::Row> {
 
 /// The sounds of a project bundle; ones that cannot be read are reported
 /// and their samplers stay silent.
-fn load_sounds(bundle: &Path, doc: &Document) -> sat_disk::Pool {
+/// The sounds of `doc`, and the names of those that could not be read.
+fn load_sounds(bundle: &Path, doc: &Document) -> (sat_disk::Pool, Vec<String>) {
     let mut pool = sat_disk::Pool::new();
-    for (name, e) in pool.load(bundle, doc) {
+    let missing = pool.load(bundle, doc).into_iter().map(|(name, e)| {
         eprintln!("sound {name} is missing: {e}");
-    }
-    pool
+        name
+    });
+    let missing = missing.collect();
+    (pool, missing)
+}
+
+/// Says which sounds are missing, if any.
+fn missing_sounds(names: &[String]) -> Option<String> {
+    let (n, first) = (names.len(), names.first()?);
+    Some(match n {
+        1 => format!("the sound {first} is missing: what plays it is silent"),
+        _ => format!("{n} sounds are missing ({first} and others): what plays them is silent"),
+    })
 }
 
 /// Command line: an optional project bundle, and export flags.
@@ -8198,6 +8545,7 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--plughost") {
         std::process::exit(sat_plug::host::main(std::env::args().skip(2).collect()));
     }
+    recover::log_panics();
     let args = parse_args().unwrap_or_else(|e| {
         eprintln!(
             "sat: {e}\nusage: sat [--export out.wav] [--stems folder [--tracks]] [--loop] [--rate hz] [project.sat]"
@@ -8205,6 +8553,7 @@ fn main() {
         std::process::exit(2);
     });
     let arg = args.project.clone();
+    let mut missing = Vec::new();
     let (doc, project, selected, pool) = match &arg {
         Some(p) => {
             let mut project = Project::new(None, project::name_of(p), 0);
@@ -8213,7 +8562,8 @@ fn main() {
                 std::process::exit(1);
             });
             let first = doc.clips.keys().next().copied();
-            let pool = load_sounds(p, &doc);
+            let (pool, names) = load_sounds(p, &doc);
+            missing = names;
             (doc, project, first, pool)
         }
         None => {
@@ -8246,127 +8596,12 @@ fn main() {
         }
         return;
     }
-    let saved = prefs::Prefs::load(prefs::Prefs::defaults());
-    let playback = Playback::start(&doc, pool, args.project.as_deref(), saved.buffer, saved.threads, saved.midi_inputs);
-    let mut arrange = ArrangeState {
-        selected_clip: selected,
-        selected_track: selected.and_then(|c| doc.clips.get(&c)).map(|c| c.track),
-        ..Default::default()
-    };
-    // the settings kept from the last run
-    let prefs = prefs::Prefs::load(prefs::Prefs { snap: arrange.snap, ..prefs::Prefs::defaults() });
-    arrange.snap = prefs.snap;
-    arrange.launcher = prefs.launcher;
-    arrange.timeline = prefs.timeline;
-    let browse = browse::Browse::new(prefs.folders.clone());
-    let mut app = App {
-        project,
-        history: History::new(doc, 500),
-        arrange,
-        panel: PanelView::Quick,
-        other_panel: (PanelView::Clip, true),
-        dock: Dock { panel_h: prefs.dock.roll_h, ..prefs.dock },
-        dock_drag: None,
-        tempo_drag: None,
-        pop: None,
-        ui_scale: prefs.ui_scale,
-        mixer_scroll: 0.0,
-        levels: Levels::new(),
-        playback,
-        ctx: RenderContext::new(),
-        gfx: None,
-        fonts: Fonts::new(),
-        look: prefs.look,
-        theme: sat_theme::Theme::of(prefs.look),
-        scene: Scene::new(),
-        cursor: Point::ZERO,
-        mods: ModifiersState::empty(),
-        shell: None,
-        layout: None,
-        mixer: None,
-        drag: None,
-        roll: RollView {
-            random: sat_ui::randomize::Randomize { seed: now_nanos(), ..Default::default() },
-            ..Default::default()
-        },
-        roll_geom: None,
-        roll_drag: None,
-        steps: StepView::default(),
-        step_geom: None,
-        step_drag: None,
-        ring_drag: None,
-        chords: sat_ui::chords::ChordView::default(),
-        chord_geom: None,
-        live_chord: None,
-        view: MainView::Arrange,
-        palette: None,
-        palette_layout: None,
-        grid: PatchView::default(),
-        grid_layout: None,
-        session: SessionView { dice: now_nanos(), ..SessionView::default() },
-        held: None,
-        chance_drag: None,
-        bank: BankView::default(),
-        bank_layout: None,
-        browser: BrowserView {
-            presets: presets::load().into_iter().map(|p| p.name).collect(),
-            saved: prefs.saved.clone(),
-            ..BrowserView::default()
-        },
-        browser_layout: None,
-        browse,
-        quick: Default::default(),
-        quick_layout: None,
-        quick_drag: None,
-        settings: None,
-        settings_layout: None,
-        bank_drag: None,
-        learn: false,
-        midi_map: None,
-        cc_gesture: None,
-        pop_layout: None,
-        grid_drag: None,
-        space_pan: None,
-        grid_back: None,
-        grid_fit: false,
-        audio_drag: None,
-        audio_layout: None,
-        auto_layout: None,
-        clip_drag: None,
-        sel_drag: None,
-        loop_drag: None,
-        view_drag: None,
-        capture_target: None,
-        section_drag: None,
-        scene_drag: None,
-        context: None,
-        clipboard: Default::default(),
-        auto_drag: None,
-        panel_focus: false,
-        bank_focus: false,
-        last_clip: HashMap::new(),
-        track_focus: false,
-        recent: recent::load(),
-        presets: presets::load(),
-        preset_ids: Vec::new(),
-        cursor_icon: winit::window::CursorIcon::Default,
-        note_len: prefs.note_len,
-        stop_returns: prefs.stop_returns,
-        buffer: prefs.buffer,
-        count_in: prefs.count_in,
-        rec_quantize: prefs.rec_quantize,
-        overdub: prefs.overdub,
-        last_click: None,
-        last_frame: Instant::now(),
-        input: None,
-        input_failed: false,
-        rec: None,
-        quit: false,
-        notice: None,
-    };
+    let mut app = App::new(doc, project, selected, pool, args.project.as_deref());
     app.scan_folders();
+    if let Some(s) = missing_sounds(&missing) {
+        app.say(s);
+    }
     let el = EventLoop::new().expect("event loop");
-    app.playback.set_click(prefs.metronome, prefs.click_db);
     let proxy = el.create_proxy();
     app.playback.midi.set_waker(move || {
         let _ = proxy.send_event(());
