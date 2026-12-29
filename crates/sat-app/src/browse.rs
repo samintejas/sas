@@ -359,13 +359,19 @@ impl App {
         }
         let sound = self.sound_of(item)?;
         let name = item.label(self.history.doc());
+        Some(self.project_file(&name, &sound))
+    }
+
+    /// `sound` as a sound of the project called `name` (still to be added
+    /// to the document, unless it is there).
+    pub(super) fn project_file(&mut self, name: &str, sound: &Sample) -> sat_doc::AudioFile {
         // the same sound again is the one already there
         let mut there = self.history.doc().audio.values().filter(|a| a.name == name);
         if let Some(a) = there.find(|a| self.playback.pool.get(a.id).is_some_and(|s| s.l == sound.l && s.r == sound.r))
         {
-            return Some(a.clone());
+            return a.clone();
         }
-        Some(self.playback.pool.add(&name, (*sound).clone()))
+        self.playback.pool.add(name, sound.clone())
     }
 
     /// Plays what the selected clip of `t` plays, two bars at most.
@@ -565,7 +571,7 @@ impl App {
     }
 
     /// A patch on screen goes to the track something was added to.
-    fn follow_added(&mut self) {
+    pub(super) fn follow_added(&mut self) {
         if matches!(self.view, MainView::Grid(_))
             && self.browse_track() != self.arrange.selected_track
             && let Some(t) = self.arrange.selected_track

@@ -54,6 +54,8 @@ pub enum Action {
     Save,
     /// Freeze a track, or unfreeze it.
     Freeze(TrackId),
+    /// Add a ready-made track, one of [`crate::starter::STARTERS`].
+    AddReady(usize),
     /// Delete a track (undoable).
     DeleteTrack(TrackId),
     /// Start a new project.
@@ -115,6 +117,11 @@ pub fn entries(doc: &Document) -> Vec<Entry> {
             out.push(Entry { label: format!("{name} · delete track"), hint: "del", action: Action::DeleteTrack(t) });
         }
     }
+    out.extend(crate::starter::STARTERS.iter().enumerate().map(|(i, s)| Entry {
+        label: format!("add track · {}", s.name),
+        hint: "",
+        action: Action::AddReady(i),
+    }));
     out.extend([
         Entry { label: "clip editor".into(), hint: "1", action: Action::Panel(PanelView::Clip) },
         Entry { label: "panel: macros and scopes".into(), hint: "2", action: Action::Panel(PanelView::Quick) },

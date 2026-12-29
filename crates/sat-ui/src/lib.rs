@@ -49,6 +49,7 @@ pub mod settings;
 pub mod shell;
 pub mod slice;
 pub mod song;
+pub mod starter;
 pub mod steps;
 pub mod tracks;
 pub mod visual;

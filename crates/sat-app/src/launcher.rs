@@ -138,6 +138,10 @@ impl App {
                     doc.tracks_in_order().into_iter().filter(|t| doc.tracks[t].kind == TrackKind::Track).collect();
                 self.scene_launches(scene, &columns)
             }
+            SessionHit::SceneName(scene) => {
+                self.scene_drag = Some((scene, pt));
+                return;
+            }
             SessionHit::Stop(t) => {
                 session::tracks_of(doc, t).into_iter().map(|t| (ColKey::Track(t), None, None)).collect()
             }
@@ -163,6 +167,83 @@ impl App {
             SessionHit::Nothing => return,
         };
         self.launch(launches, None);
+    }
+
+    /// A scene's name held and moved: over the timeline it shows where in
+    /// the song it would go.
+    pub fn scene_drag_to(&mut self) {
+        let Some((scene, from)) = self.scene_drag else { return };
+        let to = self.layout.as_ref().filter(|l| {
+            let over = self.cursor.x >= l.timeline.x0 && self.cursor.y >= l.ruler.y0;
+            over && l.bounds.contains(self.cursor) && (self.cursor - from).hypot() > 4.0
+        });
+        let at = to.map(|l| l.tick_at(self.cursor.x));
+        let doc = self.history.doc();
+        self.arrange.scene_drop = at.and_then(|t| sat_ui::song::landing(doc, t, None)).map(|t| (scene, t));
+    }
+
+    /// Lets go of a scene's name: on the timeline the scene goes into the
+    /// song as a section, where it was pressed it plays.
+    pub fn end_scene_drag(&mut self, scene: SceneId, from: Point) {
+        let Some((_, at)) = self.arrange.scene_drop.take() else {
+            if (self.cursor - from).hypot() <= 4.0 {
+                self.session_hit(SessionHit::Scene(scene), false, from);
+            }
+            return;
+        };
+        match sat_ui::song::place_scene(self.history.doc(), scene, at) {
+            Some((id, ops)) => {
+                self.edit("scene into the song", ops);
+                self.arrange.selected_section = Some(id);
+                self.update_title();
+            }
+            None => self.say("this scene has no clips yet".into()),
+        }
+    }
+
+    /// The scene new clips belong in: the one playing (most of it), else the
+    /// selected clip's, else the first.
+    fn scene_now(&self) -> Option<SceneId> {
+        let doc = self.history.doc();
+        let playing = |s: &SceneId| self.session.scenes.values().filter(|x| *x == s).count();
+        let most = doc.scenes.iter().map(|s| s.id).filter(|s| playing(s) > 0).max_by_key(playing);
+        let picked = self.arrange.selected_clip;
+        most.or_else(|| doc.slots.iter().find(|(_, c)| Some(**c) == picked).map(|((s, _), _)| *s))
+            .or(doc.scenes.front().map(|s| s.id))
+    }
+
+    /// Adds a ready-made track: its clip goes into the scene at hand, and
+    /// plays along when the launcher is playing.
+    pub fn add_ready(&mut self, i: usize) {
+        let Some(s) = sat_ui::starter::STARTERS.get(i) else { return };
+        let scene = self.scene_now();
+        let (sound, slices) = sat_ui::demo_sounds::kit();
+        let kit = s.takes_kit().then(|| self.project_file("drum kit", sound));
+        let near = self.arrange.selected_track;
+        let mut made = None;
+        self.add_track_with(TrackKind::Track, near, |doc, t| {
+            let mut b = sat_ui::arrange_edit::Batch::new(doc);
+            if let Some(file) = kit.as_ref().filter(|f| !doc.audio.contains_key(&f.id)) {
+                b.push(vec![Op::AddAudio { file: file.clone() }]);
+            }
+            if let Some((clip, ops)) = s.ops(b.doc(), t, scene, kit.as_ref().map(|f| (f.id, slices))) {
+                b.push(ops);
+                made = Some((t, clip));
+            }
+            b.ops
+        });
+        let Some((t, clip)) = made else { return };
+        self.select_clip(clip);
+        let doc = self.history.doc();
+        let slot = doc.slots.iter().find(|(_, c)| **c == clip).map(|((s, _), _)| *s);
+        if let Some(sc) = doc.scenes.iter().find(|x| Some(x.id) == slot) {
+            let msg = format!("{} has its first clip in {}", doc.tracks[&t].name, sc.name);
+            self.say(msg);
+        }
+        if self.session.any_launcher() {
+            self.launch(vec![(ColKey::Track(t), Some(clip), slot)], None);
+        }
+        self.follow_added();
     }
 
     /// What launching `scene` on `tracks` launches: the clip in each slot,

@@ -569,8 +569,10 @@ pub fn launch_line(doc: &Document, quant: LaunchQuant, playhead: Ticks, playing:
 /// What is under a point in the clip launcher.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SessionHit {
-    /// A scene's launch cell.
+    /// A scene's launch triangle.
     Scene(SceneId),
+    /// A scene's name: dragged onto the timeline it goes into the song.
+    SceneName(SceneId),
     /// A clip's launch triangle.
     Launch(TrackId, SceneId, ClipId),
     /// A clip's body, in a scene's slot: select it.
