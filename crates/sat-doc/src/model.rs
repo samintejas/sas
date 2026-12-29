@@ -786,6 +786,10 @@ pub struct Clip {
     /// the track's instrument (its notes input), these play; the rest are off.
     #[serde(default, skip_serializing_if = "OrdSet::is_empty")]
     pub sources: OrdSet<ModuleId>,
+    /// The note processors this clip's notes pass through unchanged: they
+    /// are off in this clip.
+    #[serde(default, skip_serializing_if = "OrdSet::is_empty")]
+    pub thru: OrdSet<ModuleId>,
     /// How it answers to the clip launcher.
     #[serde(default, skip_serializing_if = "ClipLaunch::is_default")]
     pub launch: ClipLaunch,
@@ -1309,6 +1313,26 @@ pub struct Key {
     pub root: u8,
     /// Scale index (0 chromatic, 1 major, 2 minor, ...).
     pub scale: u8,
+}
+
+/// The project's groove: what every groove module set to the project plays.
+/// Its values are the module's parameters by key; one that is missing is at
+/// its default.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Groove {
+    /// The groove it started from.
+    #[serde(default)]
+    pub name: String,
+    /// Parameter values by key.
+    #[serde(default)]
+    pub values: OrdMap<String, f32>,
+}
+
+impl Groove {
+    /// Whether nothing has been set.
+    pub fn is_default(&self) -> bool {
+        *self == Groove::default()
+    }
 }
 
 impl Default for Key {

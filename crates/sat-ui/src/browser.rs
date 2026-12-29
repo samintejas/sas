@@ -43,6 +43,7 @@ pub const MODULES: [(&str, &[&str]); 8] = {
             "note effects",
             &[
                 n::SCALE,
+                n::GROOVE,
                 n::ARP,
                 n::CHORD,
                 n::TRANSPOSE,

@@ -11,12 +11,14 @@ use sat_doc::{Module, Note};
 use sat_dsp::scale;
 
 use crate::spec::{ParamSpec, RATE_LABELS, Unit, p, rate_ticks};
-use crate::{PortKind, PortSpec};
+use crate::{PortKind, PortSpec, shared};
 
 /// Shifts pitch by semitones and octaves.
 pub const TRANSPOSE: &str = "transpose";
 /// Snaps notes to a scale, and moves them along it.
 pub const SCALE: &str = "scale";
+/// Plays notes late, early, louder and softer over the steps of a bar.
+pub const GROOVE: &str = "groove";
 /// Turns each note into a chord.
 pub const CHORD: &str = "chord";
 /// Plays held notes one at a time.
@@ -29,9 +31,10 @@ pub const VELOCITY: &str = "velocity";
 pub const MERGE_NOTES: &str = "merge_notes";
 
 /// Note processors that can be added to a source grid: kind and label.
-pub const MODULES: [(&str, &str); 7] = [
+pub const MODULES: [(&str, &str); 8] = [
     (TRANSPOSE, "transpose"),
     (SCALE, "scale"),
+    (GROOVE, "groove"),
     (CHORD, "chord"),
     (ARP, "arp"),
     (CHANCE, "chance"),
@@ -85,11 +88,17 @@ pub const STRUMS: &[&str] = &["off", "1/64", "1/32", "1/16"];
 pub fn params(kind: &str) -> &'static [ParamSpec] {
     const TRANSPOSE_P: [ParamSpec; 2] =
         [p("semis", "semis", -24.0, 24.0, 0.0, Unit::Semis), p("octave", "octave", -3.0, 3.0, 0.0, Unit::Int)];
-    const SCALE_P: [ParamSpec; 3] = [
+    const SCALE_P: [ParamSpec; 5] = [
+        p(shared::SHARE, "", 0.0, 1.0, 0.0, Unit::Choice(shared::WHOSE)),
         p("root", "root", 0.0, 11.0, 0.0, Unit::Choice(scale::ROOTS)),
         p("scale", "scale", 0.0, 13.0, 1.0, Unit::Choice(scale::NAMES)),
         p("shift", "degrees", -14.0, 14.0, 0.0, Unit::Int),
+        p(shared::MOVE, "notes", 0.0, 1.0, 0.0, Unit::Choice(&["stay", "move"])),
     ];
+    const GROOVE_P: [ParamSpec; 6] = {
+        let k = crate::groove::KNOBS;
+        [p(shared::SHARE, "", 0.0, 1.0, 0.0, Unit::Choice(shared::WHOSE)), k[0], k[1], k[2], k[3], k[4]]
+    };
     const CHORD_P: [ParamSpec; 5] = [
         p("chord", "chord", 0.0, 10.0, 2.0, Unit::Choice(CHORDS)),
         p("inversion", "inversion", 0.0, 3.0, 0.0, Unit::Int),
@@ -112,6 +121,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
     match kind {
         TRANSPOSE => &TRANSPOSE_P,
         SCALE => &SCALE_P,
+        GROOVE => &GROOVE_P,
         CHORD => &CHORD_P,
         ARP => &ARP_P,
         CHANCE => &CHANCE_P,
@@ -137,7 +147,7 @@ fn tidy(mut v: Vec<Note>) -> Vec<Note> {
 }
 
 /// A random number in 0–1 from a seed and a counter.
-fn unit(seed: u64, i: u64) -> f32 {
+pub(crate) fn unit(seed: u64, i: u64) -> f32 {
     (crate::turing::mix(seed ^ crate::turing::mix(i)) >> 40) as f32 / (1u64 << 24) as f32
 }
 
@@ -189,6 +199,7 @@ pub fn process(m: &Module, inputs: &[Vec<Note>], len: Ticks, seed: u64) -> Vec<N
             }
             tidy(out)
         }
+        GROOVE => crate::groove::play(m, input, len, seed),
         ARP => arp(m, &input, len, seed),
         CHANCE => {
             let c = get(m, "chance");

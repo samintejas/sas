@@ -532,16 +532,6 @@ pub const PATTERNS: &[Pattern] = &[
     pat("restless line", &["melody", "busy"], 2, Play::Turing(0.85, 72, 19, 0.3)),
 ];
 
-/// The turing machine's scale nearest the project's.
-fn turing_scale(key: Key) -> f32 {
-    match key.scale {
-        0 => 0.0,
-        1 => 1.0,
-        3 => 4.0,
-        _ => 2.0,
-    }
-}
-
 impl Pattern {
     /// The kind of module that plays it.
     pub fn kind(&self) -> &'static str {
@@ -616,14 +606,9 @@ impl Pattern {
             }
             Play::Turing(dens, low, range, change) => {
                 let low = low as i32 - (low as i32 - key.root as i32).rem_euclid(12);
-                for (k, x) in [
-                    ("dens", dens),
-                    ("low", low as f32),
-                    ("range", range as f32),
-                    ("change", change),
-                    ("scale", turing_scale(key)),
-                    ("steps", 16.0),
-                ] {
+                for (k, x) in
+                    [("dens", dens), ("low", low as f32), ("range", range as f32), ("change", change), ("steps", 16.0)]
+                {
                     put(k.into(), x);
                 }
             }
@@ -703,10 +688,10 @@ pub fn role(doc: &Document, clip: ClipId) -> Option<&'static str> {
 
 /// Module kinds that often come after `kind` in a patch.
 pub fn next_after(kind: &str) -> &'static [&'static str] {
-    use notefx::{ARP, SCALE, VELOCITY};
+    use notefx::{ARP, GROOVE, SCALE, VELOCITY};
     match kind {
-        crate::PIANO_ROLL | crate::TURING => &[SCALE, ARP, VELOCITY],
-        crate::EUCLID => &[VELOCITY, notefx::CHANCE],
+        crate::PIANO_ROLL | crate::TURING => &[SCALE, GROOVE, ARP, VELOCITY],
+        crate::EUCLID => &[GROOVE, VELOCITY, notefx::CHANCE],
         chords::CHORD_BUILDER => &[ARP, VELOCITY],
         SCALE | notefx::TRANSPOSE => &[ARP, VELOCITY],
         ARP | notefx::CHORD => &[VELOCITY, SCALE],

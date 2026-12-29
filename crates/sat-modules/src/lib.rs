@@ -15,6 +15,7 @@ pub mod chords;
 pub mod drum;
 pub mod euclid;
 pub mod fx;
+pub mod groove;
 pub mod instrument;
 pub mod library;
 pub mod live;
@@ -22,6 +23,7 @@ pub mod macros;
 pub mod notefx;
 pub mod preset;
 pub mod rack;
+pub mod shared;
 pub mod spec;
 pub mod turing;
 pub mod upgrade;
@@ -128,6 +130,7 @@ pub fn spec(kind: &str, key: &str) -> Option<&'static ParamSpec> {
     params_of(kind).iter().find(|p| p.key == key).or_else(|| match kind {
         instrument::DRUM_RACK => rack::spec(key),
         EUCLID => euclid::spec(key),
+        notefx::GROOVE => groove::step_spec(key),
         _ => None,
     })
 }
@@ -143,7 +146,7 @@ pub fn catalogue(kind: ZoneKind) -> &'static [(&'static str, &'static str)] {
 
 /// Source modules that can be added to a source grid: kind and label. The
 /// note processors (see [`notefx`]) come after the sources.
-pub const SOURCES: [(&str, &str); 12] = [
+pub const SOURCES: [(&str, &str); 13] = [
     (PIANO_ROLL, "piano roll"),
     (EUCLID, "euclid"),
     (TURING, "turing"),
@@ -156,6 +159,7 @@ pub const SOURCES: [(&str, &str); 12] = [
     notefx::MODULES[4],
     notefx::MODULES[5],
     notefx::MODULES[6],
+    notefx::MODULES[7],
 ];
 
 /// The recorder on a track's source grid, if it has one.
@@ -530,9 +534,32 @@ pub fn editing_sources(doc: &Document, clip: ClipId) -> Vec<(ModuleId, bool)> {
 const MAX_CHAIN: usize = 32;
 
 /// The module patched into `port` of `module`.
-fn upstream(doc: &Document, module: ModuleId, port: &str) -> Option<ModuleId> {
+pub(crate) fn upstream(doc: &Document, module: ModuleId, port: &str) -> Option<ModuleId> {
     let to = Endpoint::Port(PortRef::new(module, port));
     doc.cables.values().find(|k| k.to == to).map(|k| k.from.module)
+}
+
+/// `module` and, when it is a note processor, everything that feeds it, the
+/// nearest first.
+pub fn chain(doc: &Document, module: ModuleId) -> Vec<ModuleId> {
+    let mut out = vec![module];
+    let mut i = 0;
+    while let Some(m) = out.get(i).and_then(|m| doc.modules.get(m)) {
+        i += 1;
+        for p in notefx::ports(&m.kind).iter().filter(|p| p.input) {
+            if let Some(u) = upstream(doc, m.id, p.key).filter(|u| !out.contains(u)) {
+                out.push(u);
+            }
+        }
+    }
+    out
+}
+
+/// Whether a clip's notes play through processor `m`: it is on in the clip,
+/// as far as the clip can say.
+pub fn processes(doc: &Document, m: ModuleId, clip: ClipId) -> bool {
+    let Some(c) = doc.clips.get(&clip) else { return false };
+    !c.thru.contains(&m) && (c.sources.contains(&m) || !feeds(doc, c.track).contains(&m))
 }
 
 /// Does changing `target` change notes, a bus or a wavetable (so the schedule must be
@@ -591,7 +618,7 @@ fn reseeds_in(doc: &Document, module: ModuleId, depth: usize) -> bool {
         let r = &r.params;
         let dice = match m.kind.as_str() {
             notefx::ARP => r.get("mode").is_some_and(|v| v.round() == 3.0),
-            notefx::VELOCITY => r.get("random").is_some_and(|v| *v > 0.0),
+            notefx::VELOCITY | notefx::GROOVE => r.get("random").is_some_and(|v| *v > 0.0),
             _ => false,
         };
         return dice
@@ -601,7 +628,7 @@ fn reseeds_in(doc: &Document, module: ModuleId, depth: usize) -> bool {
                 .filter_map(|p| upstream(doc, module, p.key))
                 .any(|u| reseeds_in(doc, u, depth + 1));
     }
-    generating(m) && m.kind == TURING && turing::Params::of(&macros::resolved(doc, m)).reseed
+    generating(m) && m.kind == TURING && turing::Params::in_doc(doc, m).reseed
 }
 
 /// The notes a module produces for a clip before hand edits: its generator's
@@ -629,6 +656,9 @@ fn base_in(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64, depth: us
                 upstream(doc, module, p.key).map(|u| effective_in(doc, u, clip, cycle, depth + 1)).unwrap_or_default()
             })
             .collect();
+        if c.thru.contains(&module) {
+            return inputs.into_iter().flatten().collect();
+        }
         let seed = seed_for(doc, module, clip, cycle);
         return notefx::process(&macros::resolved(doc, m), &inputs, c.length, seed);
     }
@@ -640,7 +670,7 @@ fn base_in(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64, depth: us
                 euclid::generate(&macros::resolved(doc, m), &steps, c.length)
             }
             TURING => {
-                let p = turing::Params::of(&macros::resolved(doc, m));
+                let p = turing::Params::in_doc(doc, m);
                 p.generate(c.length, seed_for(doc, module, clip, if p.reseed { cycle } else { 0 }))
             }
             chords::CHORD_BUILDER => {
@@ -682,7 +712,7 @@ pub fn gen_steps(doc: &Document, module: ModuleId, clip: ClipId) -> Option<GenSt
             })
         }
         TURING => {
-            let p = turing::Params::of(&resolved);
+            let p = turing::Params::in_doc(doc, m);
             let seq = p.sequence(count(p.rate), seed_for(doc, module, clip, 0));
             Some(GenSteps {
                 rate: p.rate,

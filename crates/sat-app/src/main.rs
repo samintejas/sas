@@ -57,6 +57,7 @@ mod presets;
 mod project;
 mod quick;
 mod recent;
+mod shared;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -530,6 +531,8 @@ enum PatchDrag {
     Minimap,
     /// Moving a drum rack pad to another note: up is higher.
     PadNote { module: ModuleId, note: u8, from: Point, start: u8 },
+    /// Moving a groove's step: later to the right, louder up.
+    Groove { module: ModuleId, step: usize, rect: Rect },
     /// Setting a modulation route's depth by its band: right is more, a
     /// row's width is the whole range.
     /// `up`: dragging up is more (a knob in mapping mode); `fresh`: the
@@ -700,6 +703,8 @@ enum AutoDrag {
 /// What a right-click menu was opened on.
 #[derive(Debug, Clone)]
 enum Target {
+    /// A groove module's groove.
+    Groove(ModuleId),
     /// A folder of samples in the browser.
     Folder(PathBuf),
     /// The panel's +, for a track.
@@ -866,7 +871,7 @@ fn position_of(doc: &Document, target: &ParamTarget) -> f64 {
             .map(|s| controls::fader_pos(s.level_db))
             .unwrap_or(0.0),
         ParamTarget::Macro { .. } => doc.base_value(target).unwrap_or(0.0).clamp(0.0, 1.0) as f64,
-        ParamTarget::Module { .. } => match (module_spec(doc, target), doc.base_value(target)) {
+        ParamTarget::Module { .. } => match (module_spec(doc, target), sat_modules::shared::base_value(doc, target)) {
             (Some(s), v) => s.pos(s.clamp(v.unwrap_or(s.default))),
             _ => 0.0,
         },
@@ -1087,10 +1092,19 @@ const NOTICE: Duration = Duration::from_secs(8);
 
 impl App {
     fn edit(&mut self, label: &str, ops: Vec<Op>) {
+        // a setting shared with the whole project is changed there
+        let ops = sat_modules::shared::route(self.history.doc(), ops);
         match self.history.apply(label, ops) {
             Ok(tx) => self.after_change(tx.is_structural(), &tx.changes),
             Err(e) => eprintln!("{label}: {e}"),
         }
+    }
+
+    /// The scale the edited clip is in: its track's own, or the project's.
+    fn clip_key(&self) -> sat_doc::Key {
+        let doc = self.history.doc();
+        let clip = self.arrange.selected_clip.and_then(|c| doc.clips.get(&c));
+        clip.map_or(doc.key, |c| sat_modules::shared::key_of(doc, c.track))
     }
 
     fn after_change(&mut self, structural: bool, changes: &[sat_doc::Change]) {
@@ -2566,16 +2580,9 @@ impl App {
             RollHit::Velocity { .. } if self.roll.lane.note_value().is_none() => RollHit::Nothing,
             h => h,
         };
-        if !matches!(hit, RollHit::KeyButton | RollHit::Root(_) | RollHit::Scale(_)) {
-            let was = std::mem::take(&mut self.roll.key_menu);
-            if was && g.key_menu.as_ref().is_some_and(|m| m.rect.contains(pt)) {
-                self.roll.key_menu = true;
-            }
-        }
-        let key = self.history.doc().key;
+        let key = self.clip_key();
         let scaled = (self.roll.in_key || self.roll.fold) && key.scale != 0;
         match hit {
-            RollHit::KeyButton => self.roll.key_menu = !self.roll.key_menu,
             RollHit::CcMenu => {
                 self.roll.lane = piano_roll::RollLane::Cc;
                 self.roll.cc_menu = !was_cc_menu;
@@ -2586,8 +2593,6 @@ impl App {
                     self.roll.lane = piano_roll::RollLane::Cc;
                 }
             }
-            RollHit::Root(root) => self.edit("key", vec![Op::SetKey { key: sat_doc::Key { root, ..key } }]),
-            RollHit::Scale(scale) => self.edit("key", vec![Op::SetKey { key: sat_doc::Key { scale, ..key } }]),
             RollHit::Fold => {
                 self.roll.fold = !self.roll.fold;
                 if self.roll.fold && key.scale == 0 {
@@ -2809,7 +2814,7 @@ impl App {
             RollDrag::Move { notes, sel, anchor, from } => {
                 let raw = l.tick_at(pt.x).0 - l.tick_at(from.x).0;
                 let start = roll_edit::snap_round(Ticks(anchor.start.0 + raw), snap);
-                let key = self.history.doc().key;
+                let key = self.clip_key();
                 let dt = start.0 - anchor.start.0;
                 let (a, b) = (l.pitch_at(from.y), l.pitch_at(pt.y));
                 let e = if (self.roll.in_key || self.roll.fold) && key.scale != 0 {
@@ -2910,8 +2915,7 @@ impl App {
         if !r.any() || notes.is_empty() {
             return;
         }
-        let doc = self.history.doc();
-        let key = doc.key;
+        let key = self.clip_key();
         let keyed = (self.roll.in_key || self.roll.fold) && key.scale != 0;
         let grid = self.roll.snap.unwrap_or(Ticks::sixteenths(1));
         let e = randomize::notes(&notes, &self.roll.selected, &r, grid, keyed.then_some(key), len);
@@ -2952,7 +2956,7 @@ impl App {
             }
             Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) if !sel.is_empty() => {
                 let up = matches!(key, Key::Named(NamedKey::ArrowUp));
-                let dk = self.history.doc().key;
+                let dk = self.clip_key();
                 let e = if (self.roll.in_key || self.roll.fold) && dk.scale != 0 && octave == 1 {
                     // one degree of the key
                     roll_edit::move_in_key(&notes, &sel, 0, if up { 1 } else { -1 }, dk, len)
@@ -4031,6 +4035,11 @@ impl App {
                 if let Target::Choice(module, key) = target {
                     let target = ParamTarget::Module { module, param: key.into() };
                     self.edit("choose", vec![Op::SetValue { target, value: n as f32 }]);
+                }
+            }
+            Act::Pick(n) if matches!(target, Target::Groove(_)) => {
+                if let Target::Groove(module) = target {
+                    self.set_groove(module, n as usize);
                 }
             }
             Act::Pick(n) if matches!(target, Target::ModSource { .. }) => {
@@ -6433,17 +6442,19 @@ impl App {
                 let Some(k) = l.card(id).and_then(|c| c.face.iter().find(|k| k.key == key)) else { return };
                 let target = ParamTarget::Module { module: id, param: key.into() };
                 let value = k.choice_at(pt, n) as f32;
-                if doc.base_value(&target) != Some(value) {
+                if sat_modules::shared::base_value(doc, &target) != Some(value) {
                     self.edit("choose", vec![Op::SetValue { target, value }]);
                 }
             }
             PatchHit::Dropdown(id, key) => {
                 self.grid.selected = Some(id);
+                if key == sat_ui::face::PRESET {
+                    return self.pick_groove(id, spt);
+                }
                 let doc = self.history.doc();
                 let Some(spec) = sat_modules::spec(&doc.modules[&id].kind, key) else { return };
                 let sat_modules::Unit::Choice(names) = spec.unit else { return };
-                let now =
-                    doc.base_value(&ParamTarget::Module { module: id, param: key.into() }).unwrap_or(spec.default);
+                let now = sat_modules::macros::value(doc, id, key).unwrap_or(spec.default);
                 let rows = names
                     .iter()
                     .enumerate()
@@ -6461,6 +6472,11 @@ impl App {
             }
             PatchHit::Graph(id) => {
                 self.grid.selected = Some(id);
+                let shown = |k: &&sat_ui::face::Control| matches!(k.ctl, sat_ui::face::Ctl::Graph(_));
+                let graph = l.card(id).and_then(|c| c.face.iter().find(shown)).copied();
+                if graph.is_some_and(|g| self.press_shared_graph(id, g.ctl, g.rect, pt, double)) {
+                    return;
+                }
                 let doc = self.history.doc();
                 let Some(m) = doc.modules.get(&id) else { return };
                 let Some(g) =
@@ -6594,6 +6610,13 @@ impl App {
                 if let Some(c) =
                     self.arrange.selected_clip.and_then(|c| doc.clips.get(&c)).filter(|c| c.track == l.track)
                 {
+                    let clip = c.id;
+                    let processor = doc.modules.get(&m).is_some_and(|m| sat_modules::notefx::is_processor(&m.kind));
+                    if processor && (c.thru.contains(&m) || sat_modules::processes(doc, m, clip)) {
+                        // the clip's notes go through it as they are, or not
+                        let thru = !c.thru.contains(&m);
+                        return self.edit("clip module", vec![Op::SetClipThru { clip, module: m, thru }]);
+                    }
                     let on = !c.sources.contains(&m);
                     self.edit("clip source", vec![Op::SetClipSource { clip: c.id, module: m, on }]);
                 }
@@ -6816,6 +6839,7 @@ impl App {
                     self.edit("modulation depth", vec![Op::SetModRoute { id: route, route: Some(r) }]);
                 }
             }
+            PatchDrag::Groove { module, step, rect } => self.drag_groove(module, step, rect, pt),
             PatchDrag::PadNote { module, note, from, start } => {
                 // eight pixels a semitone
                 let to = (start as f64 + ((from.y - pt.y) / 8.0).round()).clamp(0.0, 127.0) as u8;
@@ -6860,6 +6884,7 @@ impl App {
             PatchDrag::Module { .. }
             | PatchDrag::Group { .. }
             | PatchDrag::PadNote { .. }
+            | PatchDrag::Groove { .. }
             | PatchDrag::Depth { .. } => self.history.end_gesture(),
             // patching between ports (on a source grid: into a note processor's input)
             PatchDrag::Wire { from, detach, .. }
@@ -7010,6 +7035,7 @@ impl App {
                 let op = sat_ui::song::set_tempo(self.history.doc(), self.playback.playhead(), v as f32 / 100.0);
                 self.edit("tempo", vec![op]);
             }
+            Action::Key(key) => self.edit("project scale", vec![Op::SetKey { key }]),
             Action::Metronome => self.toggle_metronome(),
             Action::MidiMap => self.toggle_midi_map(),
             Action::Settings(s) => self.settings = Some(s),

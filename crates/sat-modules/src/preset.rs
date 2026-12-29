@@ -179,6 +179,9 @@ pub fn place(
     crate::upgrade::make_room(
         &mut room.iter_mut().map(|m| (m.kind.as_str(), &mut m.params, &mut m.pos)).collect::<Vec<_>>(),
     );
+    for m in preset.modules.iter_mut() {
+        crate::upgrade::own_scale(&m.kind, &mut m.params);
+    }
     let mut ops = Vec::new();
     let mut ids: Vec<Option<(ModuleId, ZoneId)>> = Vec::new();
     let mut corners: HashMap<ZoneId, (f32, f32)> = HashMap::new();

@@ -522,6 +522,13 @@ pub struct PatchLayout {
     pub frames: Vec<GroupFrame>,
 }
 
+/// Does a card show the notes it plays? (A scale and a groove show what they
+/// do to them.)
+fn shows_notes(kind: &str) -> bool {
+    use sat_modules::notefx::{GROOVE, SCALE};
+    is_source(kind) && kind != SCALE && kind != GROOVE
+}
+
 fn is_source(kind: &str) -> bool {
     sat_modules::SOURCES.iter().any(|(k, _)| *k == kind)
 }
@@ -618,7 +625,7 @@ pub fn to_pos(canvas: Rect, scroll: Vec2, pt: Point) -> (f32, f32) {
 /// A card's height for module `m`.
 pub fn card_h(doc: &Document, m: &Module) -> f64 {
     let ports = port_rows(sat_modules::ports(&m.kind)) as f64;
-    let preview = if is_source(&m.kind) {
+    let preview = if shows_notes(&m.kind) {
         PREVIEW_H
     } else if sat_modules::instrument::takes_sound(&m.kind) {
         WAVE_H
@@ -639,7 +646,7 @@ pub fn card_h(doc: &Document, m: &Module) -> f64 {
 
 /// A card's width.
 pub fn card_w(m: &Module) -> f64 {
-    if sat_modules::rack::is_rack(m) { RACK_W } else { CARD_W }
+    if sat_modules::rack::is_rack(m) { RACK_W } else { crate::face::width(&m.kind).unwrap_or(CARD_W) }
 }
 
 /// Height of a drum rack's pad rows and add button (0 for other modules).
@@ -997,7 +1004,7 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
     }
     let sound = sat_modules::instrument::takes_sound(&m.kind);
     let picture = sat_modules::fx::for_panel(&m.kind);
-    let preview = if is_source(&m.kind) || sound || picture || is_plugin(&m.kind) {
+    let preview = if shows_notes(&m.kind) || sound || picture || is_plugin(&m.kind) {
         let h = if sound {
             WAVE_H
         } else if picture {
@@ -1015,7 +1022,8 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
         None
     };
     let face = if crate::face::has_face(&m.kind) {
-        let f = crate::face::layout(&m.kind, rect.x0 + 8.0, rect.x1 - 8.0, y);
+        let mut f = crate::face::layout(&m.kind, rect.x0 + 8.0, rect.x1 - 8.0, y);
+        f.extend(crate::face::share(&m.kind, header));
         y += crate::face::height(&m.kind);
         f
     } else {
@@ -1173,7 +1181,12 @@ pub fn layout(
     let thru = thru_links(doc, &cards);
     // sources that feed the instrument switch on and off per clip
     let feeds = sat_modules::feeds(doc, track);
-    for c in cards.iter_mut().filter(|c| feeds.contains(&c.module) && compact.is_none()) {
+    let processor = |c: &Card| {
+        c.kind == ZoneKind::Source
+            && sat_modules::notefx::is_processor(&doc.modules[&c.module].kind)
+            && c.group.is_none()
+    };
+    for c in cards.iter_mut().filter(|c| (feeds.contains(&c.module) || processor(c)) && compact.is_none()) {
         let hy = c.header.center().y;
         c.plays = Some(Rect::new(c.rect.x1 - 26.0, hy - 9.0, c.rect.x1 - 8.0, hy + 9.0));
     }
@@ -1480,6 +1493,10 @@ impl PatchLayout {
             }
             if c.plays.is_some_and(|r| r.contains(pt)) {
                 return PatchHit::Plays(c.module);
+            }
+            let whose = c.face.iter().find(|k| k.key == sat_modules::shared::SHARE && k.rect.contains(pt));
+            if let Some(k) = whose {
+                return PatchHit::Choice(c.module, k.key);
             }
             if c.header.contains(pt) {
                 return PatchHit::Header(c.module);
@@ -1957,7 +1974,8 @@ pub fn draw(
             p.text(r.x0 + 28.0, hy, &m.name, &TextStyle::mono(12.0, c.text_max).medium(), Align::Left);
             let kind = sat_modules::label_of(&m.kind);
             let right = card.map.or(card.power).or(card.plays).map_or(r.x1 - 10.0, |pw| pw.x0 - 6.0);
-            if kind != m.name {
+            let shares = card.face.iter().any(|k| k.key == sat_modules::shared::SHARE);
+            if kind != m.name && !shares {
                 p.text(right, hy, kind, &TextStyle::mono(10.5, c.text_secondary), Align::Right);
             }
             let off = sat_modules::fx::bypassed(m);
@@ -1968,7 +1986,12 @@ pub fn draw(
             if let (Some(pl), Some(cl)) = (card.plays, focus) {
                 let col = th.track(cl.color.0);
                 let ctr = pl.center();
-                if cl.sources.contains(&m.id) {
+                let on = if sat_modules::notefx::is_processor(&m.kind) {
+                    sat_modules::processes(doc, m.id, cl.id)
+                } else {
+                    cl.sources.contains(&m.id)
+                };
+                if on {
                     p.circle(ctr, 5.0, col);
                 } else {
                     p.circle_stroke(ctr, 4.5, 1.5, c.text_secondary);
@@ -2000,7 +2023,7 @@ pub fn draw(
                 draw_plugin(p, th, m, plugins.get(&m.id), pv);
             }
             // preview
-            if let Some(pv) = card.preview.filter(|_| is_source(&m.kind)) {
+            if let Some(pv) = card.preview.filter(|_| shows_notes(&m.kind)) {
                 p.rrect(pv, 3.0, th.c.bg_well);
                 let pc = preview_clip(doc, m.id, selected_clip);
                 match pc.and_then(|id| doc.clips.get(&id)) {

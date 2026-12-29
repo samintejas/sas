@@ -45,7 +45,7 @@
 //! `SAT_TRACK_H` and `SAT_PX_PER_BAR` set the arrange zoom, `SAT_ARRANGE_Y` its scroll.
 //! `SAT_SOURCE=<module name>` picks that source's tab in the clip panel (the selected clip's).
 //! `SAT_KEY=<root>,<scale>` sets the project key (indexes into the scale
-//! lists); `SAT_ROLL=<words>` sets the piano roll: `fold`, `inkey`, `menu`
+//! lists); `SAT_ROLL=<words>` sets the piano roll: `fold`, `inkey`
 //! (key chooser open), `zoom=<px per beat>`, `x0=<ticks>`, `row=<px>`, `gain` or `pan` (the lane under the notes shows that clip envelope),
 //! `npan`/`ngain` (note pan or gain lane), `bend`/`press`/`slide` (that lane, some notes given curves),
 //! `random` (the inspector's randomize page, every play; with `now`, the
@@ -395,7 +395,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         fold: roll_has("fold"),
         in_key: roll_has("inkey"),
-        key_menu: roll_has("menu"),
         lane: if roll_has("gain") {
             sat_ui::piano_roll::RollLane::EnvGain
         } else if roll_has("pan") {

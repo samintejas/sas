@@ -13,6 +13,9 @@
 //! A vco's card grew when it got a sync input and a pulse width: what was
 //! patched under one moves down to make room.
 //!
+//! A scale module could only have its own scale, and a turing one of five
+//! of its own, from its lowest note: they keep them.
+//!
 //! Clips no longer have inlets: a cable into a clip becomes its source
 //! cabled into the track's instrument and on in that clip.
 
@@ -47,6 +50,7 @@ pub fn upgrade(doc: &mut Document) -> usize {
     for id in ids {
         n += usize::from(euclid_edits(doc, id));
     }
+    own_scales(doc);
     let mut old: Vec<sat_doc::Module> = doc.modules.values().cloned().collect();
     old.sort_by_key(|m| m.zone);
     for zone in old.chunk_by_mut(|a, b| a.zone == b.zone) {
@@ -94,6 +98,35 @@ pub(crate) fn make_room(mods: &mut [Placed]) {
         let (x, y) = *m.2;
         let over = tall.iter().filter(|((tx, ty), _)| (tx - x).abs() < COLUMN && *ty < y);
         m.2.1 += over.map(|t| t.1).sum::<f32>();
+    }
+}
+
+/// Keeps the scales of modules from before they could follow the project's.
+fn own_scales(doc: &mut Document) {
+    use crate::{TURING, notefx::SCALE, shared::SHARE};
+    let old = |m: &&sat_doc::Module| {
+        (m.kind == SCALE && !m.params.contains_key(SHARE)) || (m.kind == TURING && !m.params.contains_key("key"))
+    };
+    let mods: Vec<sat_doc::Module> = doc.modules.values().filter(old).cloned().collect();
+    for mut m in mods {
+        own_scale(&m.kind, &mut m.params);
+        doc.modules.insert(m.id, m);
+    }
+}
+
+/// Gives a scale or turing from before the project's scale its own.
+pub(crate) fn own_scale(kind: &str, params: &mut im::OrdMap<String, f32>) {
+    use crate::{TURING, notefx::SCALE, shared::SHARE};
+    if kind == SCALE && !params.contains_key(SHARE) {
+        params.insert(SHARE.into(), 1.0);
+    }
+    if kind == TURING && !params.contains_key("key") {
+        // chromatic, major, minor, penta, dorian
+        let was = params.get("scale").map_or(3, |v| v.round().max(0.0) as usize);
+        params.insert("scale".into(), [0.0, 1.0, 2.0, 11.0, 3.0][was.min(4)]);
+        let low = params.get("low").copied().unwrap_or(48.0);
+        params.insert("root".into(), low.round().rem_euclid(12.0));
+        params.insert("key".into(), 1.0);
     }
 }
 
@@ -216,6 +249,36 @@ mod tests {
     use super::*;
     use crate::{default_params, effective_notes};
     use sat_doc::*;
+
+    #[test]
+    fn old_scales_and_turings_keep_their_notes() {
+        // a pentatonic turing from d, as it was saved
+        let mut p = im::OrdMap::new();
+        for (k, v) in [("low", 50.0), ("range", 12.0), ("scale", 3.0)] {
+            p.insert(k.to_string(), v);
+        }
+        own_scale(crate::TURING, &mut p);
+        let m = sat_doc::Module {
+            id: ModuleId::new(),
+            zone: sat_doc::ZoneId::new(),
+            kind: crate::TURING.into(),
+            name: "turing".into(),
+            params: p.clone(),
+            pos: (0.0, 0.0),
+            audio: None,
+            plugin: None,
+            slices: Default::default(),
+            text: String::new(),
+        };
+        assert!(!crate::shared::follows(&m));
+        assert_eq!(crate::turing::Params::of(&m).pitches(), [50, 53, 55, 57, 60, 62]);
+        let once = p.clone();
+        own_scale(crate::TURING, &mut p);
+        assert_eq!(p, once, "only once");
+        let mut p = im::OrdMap::new();
+        own_scale(crate::notefx::SCALE, &mut p);
+        assert_eq!(p.get("share"), Some(&1.0));
+    }
 
     #[test]
     fn what_sits_under_an_old_vco_moves_down_once() {
