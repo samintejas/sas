@@ -139,6 +139,10 @@ pub enum Op {
     SetModuleSlices { module: ModuleId, slices: Vector<u64> },
     /// Sets the plugin a plugin module hosts (a `.clap` path).
     SetModulePlugin { module: ModuleId, plugin: Option<String> },
+    /// Writes on a notes module.
+    SetModuleText { module: ModuleId, text: String },
+    /// Puts a track's quick-tweak cards in order (`None`: the macros).
+    SetPanel { track: TrackId, order: Vector<Option<ModuleId>> },
 
     // --- values ---
     /// Sets the base value of a parameter, macro, fader, pan or send level.
@@ -535,6 +539,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     armed: false,
                     monitor: if kind.has_clips() { Monitor::Auto } else { Monitor::Off },
                     vca: None,
+                    panel: Vector::new(),
                     frozen: None,
                 },
             );
@@ -694,7 +699,18 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             }
             d.modules.insert(
                 id,
-                Module { id, zone: grid, kind, name, params, pos, audio: None, plugin: None, slices: Vector::new() },
+                Module {
+                    id,
+                    zone: grid,
+                    kind,
+                    name,
+                    params,
+                    pos,
+                    audio: None,
+                    plugin: None,
+                    slices: Vector::new(),
+                    text: String::new(),
+                },
             );
             Structure
         }
@@ -752,6 +768,14 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             }
             d.modules.get_mut(&module).ok_or_else(|| nf("module", module))?.plugin = plugin;
             Structure
+        }
+        Op::SetModuleText { module, text } => {
+            d.modules.get_mut(&module).ok_or_else(|| nf("module", module))?.text = text;
+            Cosmetic
+        }
+        Op::SetPanel { track, order } => {
+            d.tracks.get_mut(&track).ok_or_else(|| nf("track", track))?.panel = order;
+            Cosmetic
         }
         Op::MoveModule { id, pos } => {
             let m = d.modules.get_mut(&id).ok_or_else(|| nf("module", id))?;

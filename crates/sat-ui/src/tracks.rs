@@ -112,7 +112,14 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
             if m.plugin.is_some() {
                 ops.push(Op::SetModulePlugin { module: n, plugin: m.plugin.clone() });
             }
+            if !m.text.is_empty() {
+                ops.push(Op::SetModuleText { module: n, text: m.text.clone() });
+            }
         }
+    }
+    if !tr.panel.is_empty() {
+        let order = tr.panel.iter().filter(|m| m.is_none_or(|m| ids.modules.contains_key(&m)));
+        ops.push(Op::SetPanel { track: id, order: order.map(|m| m.map(|m| ids.modules[&m])).collect() });
     }
     // clips, before the cables that feed their inlets
     for c in doc.all_clips_on(t) {

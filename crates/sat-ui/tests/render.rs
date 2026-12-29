@@ -61,6 +61,7 @@ fn renders_the_arrange_view() {
         midi_map: None,
         ui_scale: 1.0,
         panel: PanelView::Clip,
+        quick: &Default::default(),
         mixer_scroll: 0.0,
         levels: &levels,
         live_mods: &Default::default(),
@@ -139,6 +140,7 @@ fn renders_the_mixer() {
         midi_map: None,
         ui_scale: 1.0,
         panel: PanelView::Mixer,
+        quick: &Default::default(),
         mixer_scroll: 0.0,
         levels: &levels,
         live_mods: &Default::default(),
@@ -180,20 +182,13 @@ fn renders_the_mixer() {
     let master = ml.strip(d.doc.master).unwrap();
     let cap = master.cap(sat_ui::controls::fader_pos(-1.5));
     let at = |x: f64, y: f64| img.pixel(x as u32, y as u32);
-    assert!(
-        near(at(cap.x0 + 2.0, cap.y0 + 2.0), sat_theme::Rgba::hex(0xc8c8c8)),
-        "cap {:?}",
-        at(cap.x0 + 2.0, cap.y0 + 2.0)
-    );
+    assert!(near(at(cap.x0 + 2.0, cap.y0 + 2.0), theme.c.text_strong), "cap {:?}", at(cap.x0 + 2.0, cap.y0 + 2.0));
     // its meter is lit green at the bottom
     let m = master.meter;
     let px = at(m.x0 + 1.0, m.y1 - 2.0);
     assert!(px[1] > 120 && px[1] > px[0] && px[1] > px[2], "meter {px:?}");
-    // the muted strip's mute button is solid amber
+    // the muted strip's mute button is lit
     let mute = ml.strip(drums).unwrap().mute.unwrap();
-    assert!(
-        near(at(mute.x0 + 3.0, mute.y0 + 3.0), sat_theme::Rgba::hex(0xf0b14a)),
-        "mute {:?}",
-        at(mute.x0 + 3.0, mute.y0 + 3.0)
-    );
+    let px = at(mute.x0 + 3.0, mute.y0 + 3.0);
+    assert!(px[0] > px[1] + 15 && px[0] > px[2] + 15, "mute {px:?}");
 }

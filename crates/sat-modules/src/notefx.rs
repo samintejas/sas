@@ -273,6 +273,7 @@ mod tests {
             audio: None,
             plugin: None,
             slices: Default::default(),
+            text: String::new(),
         }
     }
 

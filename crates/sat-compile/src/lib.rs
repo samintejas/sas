@@ -38,7 +38,7 @@ use sat_engine::{
     MAX_BUS_READS, MAX_EXPORTS, MAX_FX, MAX_FX_REGS, MAX_LANES, MAX_MODS, MAX_OUTS, MAX_PARAMS, MAX_REGS, Meter,
     ModCurve, ModTap, Monitor, MonitorMode, NONE, NodeId, NodeKind, NoteEvent, Param, ParamAuto, ParamMod, Patch,
     Returns, Route, Sample, Schedule, ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, Taps, VKind, VModule,
-    WarpMap, Wave, db_to_gain,
+    WarpMap, Watch, Wave, db_to_gain,
 };
 use sat_modules::instrument as ins;
 use sat_modules::{bus, rack};
@@ -107,6 +107,8 @@ pub struct Compiled {
     vcas: HashMap<TrackId, Vec<NodeId>>,
     /// Where each modulated knob's live positions show up: the tap and its row.
     taps: HashMap<(ModuleId, String), (Arc<ModTap>, usize)>,
+    /// What the scopes and their like show.
+    watches: HashMap<ModuleId, Arc<Watch>>,
 }
 
 /// What a track takes from the launcher or the arrangement.
@@ -224,6 +226,11 @@ impl Compiled {
     /// The post-fader peak meter of a track's strip.
     pub fn meter(&self, track: TrackId) -> Option<&Arc<Meter>> {
         self.meters.get(&track)
+    }
+
+    /// What a scope, spectrum or level history shows.
+    pub fn watch(&self, module: ModuleId) -> Option<&Arc<Watch>> {
+        self.watches.get(&module)
     }
 
     /// A modulated knob's live positions (0–1), one per sounding voice.
@@ -1221,6 +1228,7 @@ fn fx_kind(kind: &str) -> Option<FxKind> {
         f::PLUGIN => FxKind::External,
         f::FX_SEND => FxKind::BusSend,
         f::FX_RECEIVE => FxKind::BusRecv,
+        k if f::shows_audio(k) => FxKind::Watch,
         _ => return None,
     })
 }
@@ -2118,6 +2126,7 @@ fn compile_inner(
     let mut params: HashMap<ParamTarget, (NodeId, Param, Conv)> = HashMap::new();
     let mut meters: HashMap<TrackId, Arc<Meter>> = HashMap::new();
     let mut taps = HashMap::new();
+    let mut watches = HashMap::new();
     let mut players: HashMap<TrackId, NodeId> = HashMap::new();
     let mut audio_nodes: HashMap<TrackId, NodeId> = HashMap::new();
     let mut audio_clips: HashSet<ClipId> = HashSet::new();
@@ -2268,6 +2277,9 @@ fn compile_inner(
                     fx = fx.with_buses(plan.buses.clone(), lanes);
                 }
                 for (slot, m) in slots.iter().enumerate() {
+                    if let Some(w) = fx.watch(slot) {
+                        watches.insert(*m, w.clone());
+                    }
                     if doc.modules[m].kind == sat_modules::fx::PLUGIN
                         && let Some(p) = plugins.processor(*m)
                     {
@@ -2397,6 +2409,7 @@ fn compile_inner(
         strips,
         vcas,
         taps,
+        watches,
     };
     Ok((compiled, heard.missing))
 }
@@ -2421,7 +2434,8 @@ mod tests {
             assert!(ports.iter().filter(|p| !p.input).count() <= MAX_OUTS, "{k} outputs");
             assert!(sat_modules::params_of(k).len() <= MAX_PARAMS, "{k} params");
         }
-        for (k, _) in sat_modules::fx::MODULES {
+        // notes are only read
+        for (k, _) in sat_modules::fx::MODULES.into_iter().filter(|(k, _)| *k != sat_modules::fx::NOTES) {
             assert!(fx_kind(k).is_some(), "{k} has no fx module");
             let ports = sat_modules::ports(k);
             assert!(ports.iter().filter(|p| p.input).count() <= 2, "{k} inputs");

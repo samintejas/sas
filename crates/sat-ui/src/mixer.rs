@@ -1,29 +1,34 @@
-//! The mixer: one strip per track, group, return and master, in the bottom panel.
+//! The mixer: one strip per track, group, return and master, in the bottom
+//! panel, edge to edge. Lines over the strips show what each group holds;
+//! a folded group (folded here or in the song) hides what is in it.
 //!
 //! Layout is pure geometry ([`MixerLayout`]) so the app can hit-test drags
 //! and tests can check it without a GPU.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use sat_doc::*;
 use sat_engine::LoudnessReading;
 use sat_theme::Theme;
 use vello::kurbo::{Point, Rect};
 
-use crate::controls::{self, On};
+use crate::arrange::icon_button;
+use crate::controls;
+use crate::icons::{self, Icon};
 use crate::paint::{Align, Painter, TextStyle};
-use crate::panel;
 
-/// Width of a strip.
-pub const STRIP_W: f64 = 98.0;
+/// Width of a strip, its hairline included.
+pub const STRIP_W: f64 = 88.0;
 /// Width of the master strip.
 pub const MASTER_W: f64 = 104.0;
-/// Space between strips.
-pub const GAP: f64 = 4.0;
 /// Knob diameter.
 pub const KNOB: f64 = 24.0;
-/// Width of the loudness readings.
-pub const LOUDNESS_W: f64 = 372.0;
+/// Height of the row a group's line takes above the strips, per level.
+pub const GROUP_H: f64 = 4.0;
+/// Height of a strip's name.
+pub const NAME_H: f64 = 24.0;
+/// Below this the knobs share one row, so the fader keeps its travel.
+const ROOMY: f64 = 236.0;
 /// How many sends a strip shows (returns a, b, …).
 pub const SENDS_SHOWN: usize = 2;
 
@@ -173,8 +178,8 @@ pub struct StripLayout {
     pub arm: Option<Rect>,
     /// Input monitoring button: in, auto, off (tracks only).
     pub monitor: Option<Rect>,
-    /// Buttons that open the track's grids (source, instrument, fx: those it has).
-    pub grids: Vec<(ZoneKind, Rect)>,
+    /// A group's fold marker.
+    pub fold: Option<Rect>,
 }
 
 impl StripLayout {
@@ -191,7 +196,7 @@ impl StripLayout {
     /// The fader cap's rectangle for a position.
     pub fn cap(&self, pos: f64) -> Rect {
         let (cx, cy) = (self.fader.center().x, self.fader_y(pos));
-        Rect::new(cx - 11.0, cy - 5.0, cx + 11.0, cy + 5.0)
+        Rect::new(cx - 7.0, cy - 4.0, cx + 7.0, cy + 4.0)
     }
 }
 
@@ -210,8 +215,8 @@ pub enum MixHit {
     Arm(TrackId),
     /// An input monitoring button: steps through in, auto and off.
     Monitor(TrackId),
-    /// A button that opens one of the track's grids.
-    Grid(TrackId, ZoneKind),
+    /// A group's fold marker.
+    Fold(TrackId),
     /// The highest peak or the clip light: a click resets them.
     Peak(TrackId),
     /// The master's loudness: a click starts it again.
@@ -225,7 +230,7 @@ pub enum MixHit {
 /// The mixer laid out in a panel.
 #[derive(Debug, Clone)]
 pub struct MixerLayout {
-    /// The area below the tab bar.
+    /// The panel.
     pub body: Rect,
     /// Strips, left to right (master last).
     pub strips: Vec<StripLayout>,
@@ -233,8 +238,10 @@ pub struct MixerLayout {
     pub separators: Vec<f64>,
     /// How far the strips can scroll.
     pub max_scroll: f64,
-    /// The master's loudness, in the bar above (when there is room).
-    pub loudness: Option<Rect>,
+    /// The lines over what each group holds: the group, its line.
+    pub groups: Vec<(TrackId, Rect)>,
+    /// The master's loudness, where other strips have their knobs.
+    pub loudness: Rect,
 }
 
 /// Returns in order; the first two are sends a and b.
@@ -248,84 +255,82 @@ pub fn send_letter(i: usize) -> char {
 }
 
 fn strip_layout(doc: &Document, t: TrackId, kind: StripKind, rect: Rect, rets: &[TrackId]) -> StripLayout {
-    let inner = rect.inset(-4.0);
+    let inner = Rect::new(rect.x0 + 6.0, rect.y0 + NAME_H + 2.0, rect.x1 - 7.0, rect.y1 - 6.0);
     let tr = &doc.tracks[&t];
-    let mut knobs = Vec::new();
-    let ky = inner.y0 + 18.0;
-    let sends = matches!(tr.kind, TrackKind::Track | TrackKind::Group);
-    if sends {
-        let w = inner.width() / 3.0;
-        for (i, k) in rets.iter().take(SENDS_SHOWN).map(|r| Knob::Send(*r)).chain([Knob::Pan]).enumerate() {
-            let cx = inner.x0 + w * (i as f64 + 0.5);
-            knobs.push((Rect::new(cx - KNOB / 2.0, ky, cx + KNOB / 2.0, ky + KNOB), k));
-        }
-    } else if tr.kind.has_audio() {
-        let cx = inner.center().x;
-        knobs.push((Rect::new(cx - KNOB / 2.0, ky, cx + KNOB / 2.0, ky + KNOB), Knob::Pan));
-    }
-    let buttons_y0 = inner.y1 - 24.0;
-    // tracks get a row for record arm and input monitoring above mute and solo
-    let records = tr.kind == TrackKind::Track;
-    let rec_y0 = buttons_y0 - 24.0;
-    let (arm, monitor) = if records {
-        let w = 26.0;
-        (
-            Some(Rect::new(inner.x0, rec_y0, inner.x0 + w, rec_y0 + 20.0)),
-            Some(Rect::new(inner.x0 + w + 3.0, rec_y0, inner.x1, rec_y0 + 20.0)),
-        )
-    } else {
-        (None, None)
-    };
-    let top = if records { rec_y0 } else { buttons_y0 };
     let mid = inner.center().x;
-    let readout = Rect::new(inner.x0, top - 18.0, mid, top - 4.0);
-    let peak = Rect::new(mid, top - 18.0, inner.x1, top - 4.0);
-    // a row of buttons that open the track's grids
-    let gy = ky + KNOB + 20.0;
-    let kinds = crate::patch::grid_kinds(doc, t);
-    let gw = inner.width() / 3.0;
-    let grids: Vec<(ZoneKind, Rect)> = kinds
-        .iter()
-        .map(|(k, _)| {
-            let i = match k {
-                ZoneKind::Source => 0.0,
-                ZoneKind::Instrument => 1.0,
-                ZoneKind::Fx => 2.0,
-            };
-            (*k, Rect::new(inner.x0 + gw * i + 1.0, gy, inner.x0 + gw * (i + 1.0) - 1.0, gy + 16.0))
-        })
-        .collect();
-    let (f0, f1) = (gy + 22.0, readout.y0 - 4.0);
-    let cx = inner.center().x;
-    // the slot, the meter and its scale sit side by side, centred as a
-    // group, the slot and the meter over the same travel
-    let fader = Rect::new(cx - 22.0, f0 + 6.0, cx - 16.0, f1 - 5.0);
-    let meter = Rect::new(cx - 6.0, fader.y0, cx + 8.0, fader.y1);
-    let clip = Rect::new(meter.x0, f0 - 1.0, meter.x1, f0 + 3.0);
-    let (mute, solo) = if kind == StripKind::Master {
-        (None, None)
-    } else {
-        (
-            Some(Rect::new(inner.x0, buttons_y0, mid - 1.5, inner.y1)),
-            Some(Rect::new(mid + 1.5, buttons_y0, inner.x1, inner.y1)),
-        )
+    let roomy = rect.height() >= ROOMY;
+    let mut knobs = Vec::new();
+    // each knob has its name over it and its value under it
+    let row = KNOB + 26.0;
+    let at = |cx: f64, row_y: f64| Rect::new(cx - KNOB / 2.0, row_y + 12.0, cx + KNOB / 2.0, row_y + 12.0 + KNOB);
+    let mut y = inner.y0;
+    let sends: Vec<Knob> = match tr.kind {
+        TrackKind::Track | TrackKind::Group => rets.iter().take(SENDS_SHOWN).map(|r| Knob::Send(*r)).collect(),
+        _ => Vec::new(),
     };
-    StripLayout { track: t, kind, rect, knobs, fader, meter, clip, readout, peak, mute, solo, arm, monitor, grids }
+    if !tr.kind.has_audio() {
+        y += row;
+    } else if roomy {
+        let w = inner.width() / SENDS_SHOWN as f64;
+        for (i, k) in sends.into_iter().enumerate() {
+            knobs.push((at(inner.x0 + w * (i as f64 + 0.5), y), k));
+        }
+        y += row;
+        knobs.push((at(mid, y), Knob::Pan));
+        y += row;
+    } else {
+        let all: Vec<Knob> = sends.into_iter().chain([Knob::Pan]).collect();
+        let w = inner.width() / all.len() as f64;
+        for (i, k) in all.into_iter().enumerate() {
+            knobs.push((at(inner.x0 + w * (i as f64 + 0.5), y), k));
+        }
+        y += row;
+    }
+    // the foot: level, mute and solo; over it record arm and monitoring,
+    // with the highest peak
+    let foot = inner.y1 - 18.0;
+    let upper = foot - 19.0;
+    let has_buttons = kind != StripKind::Master;
+    let b = |x1: f64, y: f64| Rect::new(x1 - 20.0, y, x1, y + 18.0);
+    let (mute, solo) =
+        if has_buttons { (Some(b(inner.x1 - 20.0, foot)), Some(b(inner.x1, foot))) } else { (None, None) };
+    let readout = Rect::new(inner.x0, foot, if has_buttons { inner.x1 - 41.0 } else { inner.x1 }, foot + 18.0);
+    let (arm, monitor) = if tr.kind == TrackKind::Track {
+        let arm = Rect::new(inner.x0 - 2.0, upper, inner.x0 + 16.0, upper + 18.0);
+        (Some(arm), Some(Rect::new(arm.x1, upper, arm.x1 + 28.0, upper + 18.0)))
+    } else {
+        (None, None)
+    };
+    let peak = Rect::new(inner.x1 - 32.0, upper, inner.x1, upper + 18.0);
+    // the scale's numbers, the slot and the meter, over the same travel
+    let (f0, f1) = (y + 8.0, upper - 7.0);
+    let fader = Rect::new(mid + 4.0, f0, mid + 6.0, f1.max(f0 + 10.0));
+    let meter = Rect::new(inner.x1 - 11.0, fader.y0, inner.x1 - 2.0, fader.y1);
+    let clip = Rect::new(meter.x0, meter.y0 - 5.0, meter.x1, meter.y0 - 2.0);
+    let fold = (tr.kind == TrackKind::Group).then(|| Rect::new(rect.x0, rect.y0, rect.x0 + 20.0, rect.y0 + NAME_H));
+    StripLayout { track: t, kind, rect, knobs, fader, meter, clip, readout, peak, mute, solo, arm, monitor, fold }
+}
+
+/// How many groups `t` is in.
+fn depth(doc: &Document, t: TrackId) -> usize {
+    std::iter::successors(doc.tracks.get(&t).and_then(|t| t.parent), |p| doc.tracks.get(p).and_then(|t| t.parent))
+        .count()
 }
 
 impl MixerLayout {
-    /// Lays out the mixer for `doc` in the panel body `body`, scrolled by `scroll_x`.
-    pub fn new(doc: &Document, body: Rect, scroll_x: f64) -> MixerLayout {
+    /// Lays out the mixer for `doc` in the panel `body`, scrolled by
+    /// `scroll_x`, without what the groups in `folded` hold.
+    pub fn new(doc: &Document, body: Rect, scroll_x: f64, folded: &BTreeSet<TrackId>) -> MixerLayout {
         let rets = returns(doc);
-        let area = Rect::new(body.x0 + 12.0, body.y0 + 8.0, body.x1 - 12.0, body.y1 - 10.0);
-        let master_rect = Rect::new(area.x1 - MASTER_W, area.y0, area.x1, area.y1);
-        let order = doc.tracks_in_order();
-        let mut plan: Vec<(TrackId, StripKind)> = order
-            .iter()
-            .filter(|t| matches!(doc.tracks[t].kind, TrackKind::Track | TrackKind::Group))
-            .map(|&t| {
-                let tr = &doc.tracks[&t];
-                let kind = match (tr.kind, tr.parent) {
+        let inside = |t: TrackId| {
+            std::iter::successors(doc.tracks[&t].parent, |p| doc.tracks[p].parent).any(|p| folded.contains(&p))
+        };
+        let mut plan: Vec<(TrackId, StripKind)> = doc
+            .tracks_in_order()
+            .into_iter()
+            .filter(|t| matches!(doc.tracks[t].kind, TrackKind::Track | TrackKind::Group) && !inside(*t))
+            .map(|t| {
+                let kind = match (doc.tracks[&t].kind, doc.tracks[&t].parent) {
                     (_, Some(_)) => StripKind::Child,
                     (TrackKind::Group, None) => StripKind::Group,
                     _ => StripKind::Track,
@@ -334,39 +339,53 @@ impl MixerLayout {
             })
             .collect();
         let n_main = plan.len();
+        // a row of lines for each level of groups
+        let level = |t: TrackId| depth(doc, t) + (doc.tracks[&t].kind == TrackKind::Group) as usize;
+        let levels = plan.iter().map(|(t, _)| level(*t)).max().unwrap_or(0);
+        let top = body.y0 + levels as f64 * GROUP_H;
         plan.extend(rets.iter().map(|&r| (r, StripKind::Return)));
         let vcas = crate::tracks::vcas(doc);
-        // each section after the first starts at a separator
+        // each section after the first starts at a stronger line
         let starts: Vec<usize> =
             [(n_main, rets.len()), (plan.len(), vcas.len())].into_iter().filter(|x| x.1 > 0).map(|x| x.0).collect();
         plan.extend(vcas.iter().map(|&v| (v, StripKind::Vca)));
-        let content_w = plan.len() as f64 * (STRIP_W + GAP) + starts.len() as f64 * 9.0;
-        let view_w = (master_rect.x0 - GAP - area.x0).max(0.0);
-        let max_scroll = (content_w - view_w).max(0.0);
-        let scroll = scroll_x.clamp(0.0, max_scroll);
-        let mut x = area.x0 - scroll;
-        let mut strips = Vec::with_capacity(plan.len() + 1);
-        let mut separators = Vec::new();
-        for (i, (t, kind)) in plan.into_iter().enumerate() {
-            if starts.contains(&i) && i > 0 {
-                separators.push(x + 4.0);
-                x += 9.0;
-            }
-            let rect = Rect::new(x, area.y0, x + STRIP_W, area.y1);
-            strips.push(strip_layout(doc, t, kind, rect, &rets));
-            x += STRIP_W + GAP;
-        }
-        strips.push(strip_layout(doc, doc.master, StripKind::Master, master_rect, &rets));
-        let x1 = body.x1 - 8.0;
-        let loudness = (x1 - LOUDNESS_W > body.x0 + 280.0)
-            .then(|| Rect::new(x1 - LOUDNESS_W, body.y0 - crate::area::HEADER_H, x1, body.y0));
-        MixerLayout { body, strips, separators, max_scroll, loudness }
+        let master_rect = Rect::new(body.x1 - MASTER_W, top, body.x1, body.y1);
+        let max_scroll = (plan.len() as f64 * STRIP_W - (master_rect.x0 - body.x0)).max(0.0);
+        let x0 = body.x0 - scroll_x.clamp(0.0, max_scroll);
+        let x = |i: usize| x0 + i as f64 * STRIP_W;
+        let groups = plan[..n_main]
+            .iter()
+            .enumerate()
+            .filter(|(_, (t, _))| doc.tracks[t].kind == TrackKind::Group)
+            .map(|(i, (g, _))| {
+                let n = plan[i..n_main].iter().take_while(|(t, _)| doc.is_within(*t, *g)).count();
+                let y = body.y0 + depth(doc, *g) as f64 * GROUP_H;
+                (*g, Rect::new(x(i), y, x(i + n) - 1.0, y + GROUP_H - 1.0))
+            })
+            .collect();
+        let separators = starts.iter().filter(|i| **i > 0).map(|i| x(*i) - 1.0).collect();
+        let mut strips: Vec<StripLayout> = plan
+            .into_iter()
+            .enumerate()
+            .map(|(i, (t, kind))| strip_layout(doc, t, kind, Rect::new(x(i), top, x(i + 1), body.y1), &rets))
+            .collect();
+        let master = strip_layout(doc, doc.master, StripKind::Master, master_rect, &rets);
+        let pan = master.knobs[0].0;
+        let y0 = master_rect.y0 + NAME_H + 4.0;
+        // a low panel has only the pan knob there
+        let loudness = if master_rect.height() >= ROOMY {
+            Rect::new(master_rect.x0 + 6.0, y0, master_rect.x1 - 6.0, pan.y0 - 13.0)
+        } else {
+            Rect::ZERO
+        };
+        strips.push(master);
+        MixerLayout { body, strips, separators, max_scroll, groups, loudness }
     }
 
     /// The x range scrolling strips may draw in (left of master).
     pub fn scroll_view(&self) -> Rect {
         let m = self.strips.last().map(|s| s.rect.x0).unwrap_or(self.body.x1);
-        Rect::new(self.body.x0, self.body.y0, m - GAP, self.body.y1)
+        Rect::new(self.body.x0, self.body.y0, m, self.body.y1)
     }
 
     /// The strip for a track.
@@ -376,7 +395,7 @@ impl MixerLayout {
 
     /// What is under `pt`.
     pub fn hit(&self, pt: Point) -> MixHit {
-        if self.loudness.is_some_and(|r| r.contains(pt)) {
+        if self.loudness.contains(pt) {
             return MixHit::Loudness;
         }
         let view = self.scroll_view();
@@ -386,6 +405,9 @@ impl MixerLayout {
             return MixHit::Nothing;
         };
         let t = s.track;
+        if s.fold.is_some_and(|r| r.contains(pt)) {
+            return MixHit::Fold(t);
+        }
         if s.mute.is_some_and(|r| r.contains(pt)) {
             return MixHit::Mute(t);
         }
@@ -398,20 +420,18 @@ impl MixerLayout {
         if s.monitor.is_some_and(|r| r.contains(pt)) {
             return MixHit::Monitor(t);
         }
-        // knobs are small: accept the label below them too
+        // knobs are small: accept the name and the value too
         if let Some((_, k)) =
-            s.knobs.iter().find(|(r, _)| Rect::new(r.x0 - 4.0, r.y0, r.x1 + 4.0, r.y1 + 16.0).contains(pt))
+            s.knobs.iter().find(|(r, _)| Rect::new(r.x0 - 4.0, r.y0 - 12.0, r.x1 + 4.0, r.y1 + 13.0).contains(pt))
         {
             return MixHit::Knob(t, *k);
-        }
-        if let Some((k, _)) = s.grids.iter().find(|(_, r)| r.contains(pt)) {
-            return MixHit::Grid(t, *k);
         }
         if s.kind != StripKind::Vca && (s.peak.contains(pt) || s.clip.inset(2.0).contains(pt)) {
             return MixHit::Peak(t);
         }
-        let grab = Rect::new(s.fader.x0 - 10.0, s.fader.y0 - 8.0, s.meter.x1, s.fader.y1 + 8.0);
-        if grab.contains(pt) {
+        // the level turns like the fader moves
+        let grab = Rect::new(s.rect.x0 + 6.0, s.fader.y0 - 6.0, s.meter.x1, s.fader.y1 + 6.0);
+        if grab.contains(pt) || s.readout.contains(pt) {
             return MixHit::Fader(t);
         }
         MixHit::Strip(t)
@@ -439,7 +459,19 @@ fn knob_label(rets: &[TrackId], k: Knob) -> String {
     }
 }
 
-/// Draws the mixer panel at `r` (tab bar included) and returns its layout.
+/// What a knob reads: a send's level, or the pan as in the song.
+fn knob_text(tr: &Track, k: Knob) -> String {
+    match k {
+        Knob::Pan => crate::arrange::fmt_pan(tr.mixer.pan),
+        Knob::Send(r) => match tr.sends.iter().find(|s| s.target == r) {
+            Some(s) => controls::fmt_db(s.level_db),
+            None => "-inf".into(),
+        },
+    }
+}
+
+/// Draws the mixer in the panel `r` and returns its layout.
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     p: &mut Painter<'_>,
     th: &Theme,
@@ -447,51 +479,45 @@ pub fn draw(
     selected: Option<TrackId>,
     levels: &Levels,
     scroll_x: f64,
+    folded: &BTreeSet<TrackId>,
     r: Rect,
 ) -> MixerLayout {
     let c = &th.c;
-    let (bar, x) = panel::draw_bar(p, th, r);
+    crate::area::region(p, th, r);
     let rets = returns(doc);
-    let cy = bar.center().y;
-    let letters: Vec<String> = (0..rets.len().min(SENDS_SHOWN)).map(|i| send_letter(i).to_string()).collect();
-    let channels = doc.tracks.len();
-    let info = if letters.is_empty() {
-        format!("{channels} channels")
-    } else {
-        format!("{channels} channels · sends {}", letters.join("·"))
-    };
-    p.text(x, cy, &info, &TextStyle::mono(12.0, c.text_secondary), Align::Left);
-
-    let body = Rect::new(r.x0, bar.y1, r.x1, r.y1);
-    let l = MixerLayout::new(doc, body, scroll_x);
-    if let Some(r) = l.loudness {
-        draw_loudness(p, th, r, &levels.loudness);
-    }
+    let l = MixerLayout::new(doc, r, scroll_x, folded);
     let view = l.scroll_view();
     let (main, master) = l.strips.split_at(l.strips.len() - 1);
     p.clip(view, |p| {
-        for &sx in &l.separators {
-            p.rect(Rect::new(sx, body.y0 + 8.0, sx + 1.0, body.y1 - 10.0), c.border_default);
+        for (g, line) in &l.groups {
+            p.rect(*line, th.track(doc.tracks[g].color.0));
         }
         for s in main {
             if s.rect.x1 >= view.x0 && s.rect.x0 <= view.x1 {
-                draw_strip(p, th, doc, s, &rets, selected == Some(s.track), levels);
+                draw_strip(p, th, doc, s, &rets, selected == Some(s.track), folded.contains(&s.track), levels);
             }
+        }
+        for &x in &l.separators {
+            p.rect(Rect::new(x, l.body.y0, x + 1.0, l.body.y1), c.border_strong);
         }
     });
     for s in master {
-        draw_strip(p, th, doc, s, &rets, selected == Some(s.track), levels);
+        p.vline(s.rect.x0 - 1.0, r.y0, r.y1, c.border_strong);
+        draw_strip(p, th, doc, s, &rets, selected == Some(s.track), false, levels);
+    }
+    if l.loudness.height() > 0.0 {
+        draw_loudness(p, th, l.loudness, &levels.loudness);
     }
     l
 }
 
 /// The names of the tracks on a VCA, where other strips have their knobs.
 fn draw_members(p: &mut Painter<'_>, th: &Theme, doc: &Document, s: &StripLayout) {
-    const LINE: f64 = 14.0;
+    const LINE: f64 = 13.0;
     let c = &th.c;
     let members = crate::tracks::vca_members(doc, s.track);
     let (x0, x1) = (s.rect.x0 + 6.0, s.rect.x1 - 6.0);
-    let y = s.rect.y0 + 28.0;
+    let y = s.rect.y0 + NAME_H + 8.0;
     let st = TextStyle::sans(10.5, c.text_secondary);
     if members.is_empty() {
         for (i, line) in ["right-click", "a track to", "put it here"].into_iter().enumerate() {
@@ -499,11 +525,11 @@ fn draw_members(p: &mut Painter<'_>, th: &Theme, doc: &Document, s: &StripLayout
         }
         return;
     }
-    let room = ((s.clip.y0 - 6.0 - y) / LINE).max(1.0) as usize;
+    let room = ((s.clip.y0 - y) / LINE).max(1.0) as usize;
     let shown = if members.len() > room { room - 1 } else { members.len() };
     for (i, t) in members.iter().take(shown).enumerate() {
         let (tr, y) = (&doc.tracks[t], y + i as f64 * LINE);
-        p.circle(Point::new(x0 + 3.0, y), 2.0, th.track(tr.color.0));
+        p.rect(Rect::new(x0 + 1.0, y - 2.5, x0 + 6.0, y + 2.5), th.track(tr.color.0));
         p.text_fit(x0 + 10.0, y, &tr.name, &st, x1 - x0 - 10.0);
     }
     if shown < members.len() {
@@ -515,24 +541,38 @@ fn draw_members(p: &mut Painter<'_>, th: &Theme, doc: &Document, s: &StripLayout
 /// The master's loudness: momentary, short-term, integrated and true peak.
 fn draw_loudness(p: &mut Painter<'_>, th: &Theme, r: Rect, v: &LoudnessReading) {
     let c = &th.c;
-    let cy = r.center().y;
     let num = |x: f32| if x < -70.0 { "-".to_string() } else { format!("{x:.1}") };
-    let dim = TextStyle::mono(10.5, c.text_secondary);
-    let fields = [("m", v.momentary, 62.0), ("s", v.short, 62.0), ("i", v.integrated, 62.0)];
-    let mut x = r.x0;
-    for (label, val, w) in fields {
-        p.text(x, cy, label, &dim, Align::Left);
-        p.text(x + w - 8.0, cy, &num(val), &TextStyle::mono(11.0, c.text_strong), Align::Right);
-        x += w + 6.0;
+    let rows = [
+        ("lufs m", num(v.momentary), false),
+        ("lufs s", num(v.short), false),
+        ("lufs i", num(v.integrated), false),
+        ("peak db", num(v.peak), v.peak > 0.0),
+    ];
+    let h = (r.height() / rows.len() as f64).min(13.0);
+    for (i, (label, val, over)) in rows.into_iter().enumerate() {
+        let y = r.y0 + (i as f64 + 0.5) * h;
+        p.text(r.x0, y, label, &TextStyle::mono(9.5, c.text_secondary), Align::Left);
+        let ink = if over { c.accent_danger } else { c.text_strong };
+        p.text(r.x1, y, &val, &TextStyle::mono(10.5, ink), Align::Right);
     }
-    p.text(x, cy, "LUFS", &dim, Align::Left);
-    x += 50.0;
-    p.text(x, cy, "true peak", &dim, Align::Left);
-    let over = v.peak > 0.0;
-    let st = TextStyle::mono(11.0, if over { c.accent_danger } else { c.text_strong });
-    p.text(r.x1, cy, &format!("{} dB", num(v.peak)), &st, Align::Right);
 }
 
+/// The dB marks left of the fader, as many as fit.
+fn draw_scale(p: &mut Painter<'_>, th: &Theme, s: &StripLayout) {
+    let ink = th.c.text_disabled;
+    let mut last = f64::NEG_INFINITY;
+    for db in [6, 0, -6, -12, -24, -40] {
+        let y = s.fader_y(controls::fader_pos(db as f32));
+        if y - last < 10.0 {
+            continue;
+        }
+        last = y;
+        p.rect(Rect::new(s.fader.x0 - 11.0, y - 0.5, s.fader.x0 - 7.0, y + 0.5), ink);
+        p.text(s.fader.x0 - 14.0, y, &db.to_string(), &TextStyle::mono(9.0, ink), Align::Right);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_strip(
     p: &mut Painter<'_>,
     th: &Theme,
@@ -540,130 +580,94 @@ fn draw_strip(
     s: &StripLayout,
     rets: &[TrackId],
     selected: bool,
+    folded: bool,
     levels: &Levels,
 ) {
     let c = &th.c;
     let tr = &doc.tracks[&s.track];
-    let col = if s.kind == StripKind::Master { th.c.text_max } else { th.track(tr.color.0) };
-    let (bg, border) = match s.kind {
-        StripKind::Group => (col.mix(c.bg_surface, 0.06), col.alpha(0.45)),
-        StripKind::Master => (c.bg_raised, c.border_default),
-        _ => (c.bg_surface, c.border_default),
-    };
+    let col = if s.kind == StripKind::Master { c.text_max } else { th.track(tr.color.0) };
     let r = s.rect;
-    p.rrect(r, 4.0, bg);
-    // coloured top edge; children also get a darker foot
-    p.clip(r, |p| {
-        p.rect(Rect::new(r.x0, r.y0, r.x1, r.y0 + 2.0), col);
-        if s.kind == StripKind::Child {
-            p.rect(Rect::new(r.x0, r.y1 - 3.0, r.x1, r.y1), th.grey(0x3a));
-        }
-    });
-    let border = if selected { c.accent_primary.alpha(0.6) } else { border };
-    p.rrect_stroke(r.inset(-0.5), 4.0, 1.0, border);
+    if selected {
+        p.rect(r, c.bg_press);
+    } else if tr.kind == TrackKind::Group {
+        p.rect(r, c.bg_raised);
+    }
+    // the track's colour along the top, a hairline to the next strip
+    p.rect(Rect::new(r.x0, r.y0, r.x1 - 1.0, r.y0 + 2.0), col);
+    p.vline(r.x1 - 1.0, r.y0, r.y1, c.border_default);
 
     // name
-    let inner = r.inset(-4.0);
-    let ny = inner.y0 + 8.0;
-    p.circle(Point::new(inner.x0 + 5.0, ny), 3.0, col);
+    let ny = r.y0 + 2.0 + (NAME_H - 2.0) / 2.0;
+    let x = r.x0 + 20.0;
+    if let Some(f) = s.fold {
+        let icon = if folded { Icon::ChevronRight } else { Icon::ChevronDown };
+        icons::draw(p, icon, Rect::from_center_size((f.center().x + 1.0, ny), (10.0, 10.0)), c.text_primary);
+    } else {
+        p.rect(Rect::new(r.x0 + 8.0, ny - 3.0, r.x0 + 14.0, ny + 3.0), col);
+    }
     let name = match s.kind {
         StripKind::Return => {
             let i = rets.iter().position(|x| *x == s.track).unwrap_or(0);
-            format!("{} · {}", send_letter(i), tr.name)
+            format!("{} {}", send_letter(i), tr.name)
         }
         StripKind::Master => "master".into(),
         _ => tr.name.clone(),
     };
-    p.text_fit(
-        inner.x0 + 13.0,
-        ny,
-        &name,
-        &TextStyle::sans(11.0, c.text_strong),
-        inner.width() - if tr.vca.is_some() { 26.0 } else { 14.0 },
-    );
-
-    // the VCA it is on: a lamp in the VCA's colour, and across the fader cap
     let vca = tr.vca.and_then(|v| doc.tracks.get(&v)).map(|v| th.track(v.color.0));
+    let room = r.x1 - 6.0 - x - if vca.is_some() { 12.0 } else { 0.0 };
+    p.text_fit(x, ny, &name, &TextStyle::sans(12.0, c.text_strong), room);
+    // the VCA it is on: a lamp in the VCA's colour, and across the fader cap
     if let Some(vc) = vca {
-        p.rrect(Rect::new(inner.x1 - 10.0, ny - 3.0, inner.x1 - 2.0, ny + 3.0), 2.0, vc);
+        p.rect(Rect::new(r.x1 - 15.0, ny - 3.0, r.x1 - 7.0, ny + 3.0), vc);
     }
     if s.kind == StripKind::Vca {
         draw_members(p, th, doc, s);
     }
 
-    // knobs
+    // knobs, their names over them and values under them
     for (kr, k) in &s.knobs {
-        let v = knob_value(doc, s.track, *k);
-        let has = match k {
-            Knob::Send(r) => tr.sends.iter().any(|x| x.target == *r),
-            Knob::Pan => true,
+        let send = match k {
+            Knob::Send(r) => tr.sends.iter().find(|x| x.target == *r),
+            Knob::Pan => None,
         };
-        controls::knob(p, th, kr.center(), KNOB, v, if has { col } else { col.alpha(0.35) });
-        p.text(
-            kr.center().x,
-            kr.y1 + 8.0,
-            &match k {
-                Knob::Send(r) if tr.sends.iter().any(|x| x.target == *r && x.pre_fader) => {
-                    format!("{} pre", knob_label(rets, *k))
-                }
-                _ => knob_label(rets, *k),
-            },
-            &TextStyle::sans(11.0, c.text_secondary),
-            Align::Center,
-        );
+        let on = *k == Knob::Pan || send.is_some();
+        let label = match send {
+            Some(x) if x.pre_fader => format!("{} pre", knob_label(rets, *k)),
+            _ => knob_label(rets, *k),
+        };
+        let cx = kr.center().x;
+        let dim = TextStyle::mono(9.5, c.text_secondary);
+        p.text(cx, kr.y0 - 6.0, &label, &dim, Align::Center);
+        controls::knob(p, th, kr.center(), KNOB, knob_value(doc, s.track, *k), c.text_strong);
+        let ink = if on { c.text_strong } else { c.text_disabled };
+        p.text(cx, kr.y1 + 5.0, &knob_text(tr, *k), &TextStyle::mono(9.5, ink), Align::Center);
     }
 
-    // grid buttons
-    for (k, gr) in &s.grids {
-        p.rrect(*gr, 3.0, c.bg_control);
-        p.rrect_stroke(gr.inset(-0.5), 3.0, 1.0, c.border_default);
-        let label = match k {
-            ZoneKind::Source => "src",
-            ZoneKind::Instrument => "ins",
-            ZoneKind::Fx => "fx",
-        };
-        p.text(gr.center().x, gr.center().y, label, &TextStyle::mono(10.0, c.text_primary), Align::Center);
-    }
-
-    // fader and meter
-    p.rrect(s.fader, 3.0, c.bg_base);
-    p.rrect_stroke(s.fader.inset(-0.5), 3.0, 1.0, c.border_default);
+    // scale, fader and meter
+    draw_scale(p, th, s);
+    p.rect(s.fader, th.tint(38));
     let level = levels.tracks.get(&s.track).copied().unwrap_or_default();
-    // no audio passes through a VCA: only the scale, for the fader
-    controls::meter_scale(p, s.meter, c.text_disabled);
+    // no audio passes through a VCA
     if tr.kind.has_audio() {
-        controls::meter(p, th, s.meter, &level);
-        p.rrect(s.clip, 1.0, if level.clipped() { c.accent_danger } else { th.grey(0x1c) });
-    }
-    let pos = controls::fader_pos(tr.mixer.gain_db);
-    let cap = s.cap(pos);
-    p.rrect(cap, 2.0, th.grey(0xc8));
-    p.rect(Rect::new(cap.x0 + 3.0, cap.center().y - 0.5, cap.x1 - 3.0, cap.center().y + 0.5), c.bg_surface);
-    if let Some(vc) = vca {
-        p.rect(Rect::new(cap.x0 + 3.0, cap.center().y - 1.0, cap.x1 - 3.0, cap.center().y + 1.0), vc);
-    }
-    p.text(
-        s.readout.center().x,
-        s.readout.center().y,
-        &controls::fmt_db(tr.mixer.gain_db),
-        &TextStyle::mono(11.0, c.text_strong),
-        Align::Center,
-    );
-    if s.kind != StripKind::Vca && level.max > 0.0 {
-        let col = if level.clipped() { c.accent_danger } else { c.text_secondary };
-        let text = controls::fmt_db(20.0 * level.max.log10());
-        p.text(s.peak.center().x, s.peak.center().y, &text, &TextStyle::mono(11.0, col), Align::Center);
-    }
-
-    // buttons
-    if let Some(a) = s.arm {
-        controls::toggle(p, th, a, "", tr.armed.then_some(On::Solid(c.accent_danger)));
-        if tr.armed {
-            p.circle(a.center(), 3.5, c.on_accent_danger);
-        } else {
-            p.circle_stroke(a.center(), 4.0, 1.0, c.text_primary);
+        controls::slim_meter(p, th, s.meter, &level);
+        if level.clipped() {
+            p.rect(s.clip, c.accent_danger);
         }
     }
+    let cap = s.cap(controls::fader_pos(tr.mixer.gain_db));
+    p.rect(cap, c.text_strong);
+    let mark = vca.unwrap_or(c.bg_surface);
+    p.rect(Rect::new(cap.x0, cap.center().y - 0.5, cap.x1, cap.center().y + 0.5), mark);
+    if s.kind != StripKind::Vca && level.max > 0.0 {
+        let ink = if level.clipped() { c.accent_danger } else { c.text_secondary };
+        let text = controls::fmt_db(20.0 * level.max.log10());
+        p.text(s.peak.x1, s.peak.center().y, &text, &TextStyle::mono(9.5, ink), Align::Right);
+    }
+
+    // the foot
+    crate::arrange::number(p, th, Some(s.readout), &controls::fmt_db(tr.mixer.gain_db), true);
+    let ring = if tr.armed { Icon::Record } else { Icon::Ring };
+    icon_button(p, th, s.arm, ring, tr.armed.then_some(c.accent_danger));
     if let Some(m) = s.monitor {
         let label = match tr.monitor {
             Monitor::In => "in",
@@ -671,13 +675,14 @@ fn draw_strip(
             Monitor::Off => "off",
         };
         let on = tr.monitor == Monitor::In || (tr.monitor == Monitor::Auto && tr.armed);
-        controls::toggle(p, th, m, label, on.then_some(On::Solid(c.accent_info)));
+        let ink = if on { c.accent_primary } else { c.text_secondary };
+        p.text(m.x0 + 2.0, m.center().y, label, &TextStyle::mono(9.5, ink), Align::Left);
     }
-    if let (Some(m), Some(so)) = (s.mute, s.solo) {
-        controls::toggle(p, th, m, "m", tr.mixer.mute.then_some(On::Solid(th.source)));
-        controls::toggle(p, th, so, "s", tr.mixer.solo.then_some(On::Solid(c.accent_info)));
-    } else {
-        let inner = s.rect.inset(-4.0);
-        controls::toggle(p, th, Rect::new(inner.x0, inner.y1 - 24.0, inner.x1, inner.y1), "cue", None);
+    let muted = tr.mixer.mute;
+    let speaker = if muted { Icon::Muted } else { Icon::Speaker };
+    icon_button(p, th, s.mute, speaker, muted.then_some(c.accent_danger));
+    icon_button(p, th, s.solo, Icon::Headphones, tr.mixer.solo.then_some(th.source));
+    if selected {
+        p.rrect_stroke(Rect::new(r.x0, r.y0, r.x1 - 1.0, r.y1), 0.0, 1.0, c.accent_primary);
     }
 }

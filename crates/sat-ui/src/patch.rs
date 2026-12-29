@@ -213,8 +213,39 @@ impl Minimap {
     }
 }
 
-/// Modulated knobs' live positions (0–1), one per sounding voice.
-pub type LiveMods = std::collections::HashMap<(ModuleId, String), Vec<f32>>;
+/// What moves in the patch and the panel while the song plays.
+#[derive(Debug, Clone, Default)]
+pub struct LiveMods {
+    /// Modulated knobs' positions, one per sounding voice.
+    pub knobs: std::collections::HashMap<(ModuleId, String), Vec<f32>>,
+    /// What the scopes and their like hear.
+    pub watches: std::collections::HashMap<ModuleId, std::sync::Arc<sat_engine::Watch>>,
+    /// The rate that sound is at, in Hz (0: unknown).
+    pub rate: f64,
+}
+
+impl LiveMods {
+    /// Nothing moving.
+    pub fn new() -> LiveMods {
+        LiveMods::default()
+    }
+
+    /// A knob's positions, when it moves.
+    pub fn get(&self, knob: &(ModuleId, String)) -> Option<&Vec<f32>> {
+        self.knobs.get(knob)
+    }
+
+    /// What `module` hears, and at what rate.
+    pub fn heard(&self, module: ModuleId) -> (Option<&sat_engine::Watch>, f64) {
+        let rate = if self.rate > 0.0 { self.rate } else { 48_000.0 };
+        (self.watches.get(&module).map(|w| &**w), rate)
+    }
+
+    /// Something on screen shows sound going past.
+    pub fn moving(&self) -> bool {
+        !self.watches.is_empty()
+    }
+}
 
 /// A module card's geometry.
 #[derive(Debug, Clone, PartialEq)]
@@ -474,6 +505,9 @@ fn is_wavetable(kind: &str) -> bool {
     kind == sat_modules::instrument::WAVETABLE
 }
 
+/// Height of a scope's picture and its like, and of notes.
+pub const PICTURE_H: f64 = 96.0;
+
 fn is_plugin(kind: &str) -> bool {
     kind == sat_modules::fx::PLUGIN
 }
@@ -559,6 +593,8 @@ pub fn card_h(doc: &Document, m: &Module) -> f64 {
         PREVIEW_H
     } else if sat_modules::instrument::takes_sound(&m.kind) {
         WAVE_H
+    } else if sat_modules::fx::for_panel(&m.kind) {
+        PICTURE_H
     } else if is_plugin(&m.kind) {
         PLUGIN_H
     } else {
@@ -931,9 +967,12 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
         };
     }
     let sound = sat_modules::instrument::takes_sound(&m.kind);
-    let preview = if is_source(&m.kind) || sound || is_plugin(&m.kind) {
+    let picture = sat_modules::fx::for_panel(&m.kind);
+    let preview = if is_source(&m.kind) || sound || picture || is_plugin(&m.kind) {
         let h = if sound {
             WAVE_H
+        } else if picture {
+            PICTURE_H
         } else if is_plugin(&m.kind) {
             PLUGIN_H
         } else {
@@ -1886,6 +1925,13 @@ pub fn draw(
             // a wavetable's cycles
             if let Some(pv) = card.preview.filter(|_| is_wavetable(&m.kind)) {
                 draw_table(p, th, doc, m, sounds, live, pv);
+            }
+            // what a scope and its like hear, or the notes written on it
+            if let Some(pv) = card.preview.filter(|_| m.kind == sat_modules::fx::NOTES) {
+                p.clip(pv, |p| crate::quick::draw_notes(p, th, m, None, pv));
+            } else if let Some(pv) = card.preview.filter(|_| sat_modules::fx::shows_audio(&m.kind)) {
+                let (heard, rate) = live.heard(m.id);
+                crate::visual::draw(p, th, &m.kind, heard.filter(|_| !off), rate, pv);
             }
             // a plugin's name and state
             if let Some(pv) = card.preview.filter(|_| is_plugin(&m.kind)) {

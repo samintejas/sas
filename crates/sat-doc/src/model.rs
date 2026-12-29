@@ -134,6 +134,10 @@ pub struct Track {
     /// A frozen render that plays in place of the track's sources and fx.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen: Option<Frozen>,
+    /// The order of its cards in the quick-tweak panel, `None` being the
+    /// macros; cards it does not name follow.
+    #[serde(default, skip_serializing_if = "Vector::is_empty")]
+    pub panel: Vector<Option<ModuleId>>,
 }
 
 /// A track's frozen render: its sources through its fx, before the strip,
@@ -232,6 +236,9 @@ pub struct Module {
     /// slice mode plays slice `n` for note `36 + n`.
     #[serde(default, skip_serializing_if = "Vector::is_empty")]
     pub slices: Vector<u64>,
+    /// What is written on a notes module.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
 }
 
 /// A sound file in the project's audio pool. The samples live in the

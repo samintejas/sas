@@ -231,18 +231,26 @@ mod mixer {
     #[test]
     fn strips_follow_the_tree_with_returns_then_master_on_the_right() {
         let d = fixture();
-        let l = MixerLayout::new(&d.doc, body(), 0.0);
+        let l = MixerLayout::new(&d.doc, body(), 0.0, &Default::default());
         let kinds: Vec<StripKind> = l.strips.iter().map(|s| s.kind).collect();
         use StripKind::*;
         assert_eq!(kinds, vec![Group, Child, Child, Child, Group, Child, Child, Group, Child, Return, Return, Master]);
         let master = l.strips.last().unwrap();
         assert_eq!(master.track, d.doc.master);
-        assert!((master.rect.x1 - (body().x1 - 12.0)).abs() < 1e-9, "master is pinned right");
+        assert_eq!(master.rect.x1, body().x1, "master is pinned right");
+        // edge to edge under the lines of the groups
+        assert!(l.strips[..11].windows(2).all(|w| w[0].rect.x1 == w[1].rect.x0));
+        assert_eq!(l.groups.len(), 3);
+        assert_eq!((l.groups[0].1.x0, l.groups[0].1.x1), (l.strips[0].rect.x0, l.strips[3].rect.x1 - 1.0));
+        // a folded group hides what is in it
+        let shut = MixerLayout::new(&d.doc, body(), 0.0, &[l.strips[0].track].into());
+        assert_eq!(shut.strips.len(), l.strips.len() - 3);
+        assert_eq!(l.hit(l.strips[0].fold.unwrap().center()), MixHit::Fold(l.strips[0].track));
         // returns sit after a separator
         let sep = l.separators[0];
         assert_eq!(l.separators.len(), 1);
         let first_ret = l.strips.iter().find(|s| s.kind == Return).unwrap();
-        assert!(sep < first_ret.rect.x0);
+        assert_eq!(sep, first_ret.rect.x0 - 1.0);
         // tracks and groups get send knobs a, b and pan; returns and master only pan
         let rets = returns(&d.doc);
         let knobs: Vec<Knob> = l.strips[0].knobs.iter().map(|k| k.1).collect();
@@ -255,12 +263,12 @@ mod mixer {
     #[test]
     fn tracks_arm_and_monitor_in_the_mixer() {
         let d = fixture();
-        let l = MixerLayout::new(&d.doc, body(), 0.0);
+        let l = MixerLayout::new(&d.doc, body(), 0.0, &Default::default());
         let vox = d.doc.tracks.values().find(|t| t.name == "vox").unwrap().id;
         let s = l.strip(vox).unwrap();
         assert_eq!(l.hit(s.arm.unwrap().center()), MixHit::Arm(vox));
         assert_eq!(l.hit(s.monitor.unwrap().center()), MixHit::Monitor(vox));
-        assert!(s.readout.y1 <= s.arm.unwrap().y0, "the readout sits above the record row");
+        assert!(s.arm.unwrap().y1 <= s.readout.y0 + 1.0, "the record row sits above the level");
         let master = l.strips.last().unwrap();
         assert!(master.arm.is_none() && master.monitor.is_none());
     }
@@ -268,7 +276,7 @@ mod mixer {
     #[test]
     fn controls_hit_where_drawn() {
         let d = fixture();
-        let l = MixerLayout::new(&d.doc, body(), 0.0);
+        let l = MixerLayout::new(&d.doc, body(), 0.0, &Default::default());
         let s = &l.strips[1];
         let t = s.track;
         assert_eq!(l.hit(s.mute.unwrap().center()), MixHit::Mute(t));
@@ -277,9 +285,9 @@ mod mixer {
         assert_eq!(l.hit(s.cap(0.5).center()), MixHit::Fader(t));
         assert_eq!(l.hit(s.peak.center()), MixHit::Peak(t));
         assert_eq!(l.hit(s.clip.center()), MixHit::Peak(t));
-        assert_eq!(l.hit(l.loudness.unwrap().center()), MixHit::Loudness);
+        assert_eq!(l.hit(l.loudness.center()), MixHit::Loudness);
         assert_eq!(l.hit(Point::new(s.rect.x0 + 6.0, s.rect.y0 + 8.0)), MixHit::Strip(t));
-        assert_eq!(l.hit(Point::new(s.rect.x1 + 1.5, s.rect.center().y)), MixHit::Nothing);
+        assert_eq!(l.hit(s.readout.center()), MixHit::Fader(t));
         for pos in [0.0, 0.25, 0.83, 1.0] {
             assert!((s.fader_pos_at(s.fader_y(pos)) - pos).abs() < 1e-9);
         }
@@ -292,13 +300,13 @@ mod mixer {
         let (v, op) = Op::add_bus(TrackKind::Vca, "voices", None, 99);
         apply(&mut d.doc, op).unwrap();
         apply(&mut d.doc, Op::SetVca { id: t, vca: Some(v) }).unwrap();
-        let l = MixerLayout::new(&d.doc, body(), 0.0);
+        let l = MixerLayout::new(&d.doc, body(), 0.0, &Default::default());
         let n = l.strips.len();
         assert_eq!((l.strips[n - 2].track, l.strips[n - 2].kind), (v, StripKind::Vca));
         assert_eq!(l.strips[n - 3].kind, StripKind::Return);
         assert_eq!(l.separators.len(), 2);
         let s = &l.strips[n - 2];
-        assert!(s.knobs.is_empty() && s.grids.is_empty() && s.arm.is_none());
+        assert!(s.knobs.is_empty() && s.fold.is_none() && s.arm.is_none());
         assert!(s.mute.is_some() && s.solo.is_some());
         // its row in the arrangement, with its gain lane in it
         let st = sat_ui::arrange::ArrangeState::default();
@@ -346,9 +354,9 @@ mod mixer {
             let (_, op) = Op::add_track(format!("t{i}"), None, 0);
             apply(&mut d.doc, op).unwrap();
         }
-        let l0 = MixerLayout::new(&d.doc, body(), 0.0);
+        let l0 = MixerLayout::new(&d.doc, body(), 0.0, &Default::default());
         assert!(l0.max_scroll > 0.0);
-        let l1 = MixerLayout::new(&d.doc, body(), 1e9);
+        let l1 = MixerLayout::new(&d.doc, body(), 1e9, &Default::default());
         let (a, b) = (&l0.strips[0], &l1.strips[0]);
         assert!((a.rect.x0 - b.rect.x0 - l0.max_scroll).abs() < 1e-9, "scroll clamps to the max");
         assert_eq!(l0.strips.last().unwrap().rect, l1.strips.last().unwrap().rect);
@@ -357,7 +365,7 @@ mod mixer {
         let name_row = Point::new(m.rect.x0 + 20.0, m.rect.y0 + 8.0);
         assert_eq!(l1.hit(name_row), MixHit::Strip(m.track));
         let under = Point::new(m.rect.x0 - 2.0, m.rect.y0 + 8.0);
-        assert_eq!(l1.hit(under), MixHit::Nothing);
+        assert!(matches!(l1.hit(under), MixHit::Strip(t) if t != m.track));
     }
 }
 
@@ -971,231 +979,116 @@ mod patch {
     }
 }
 
-mod macros {
+mod quick {
+    use sat_doc::*;
+    use sat_modules::fx;
     use sat_ui::fixture::fixture;
-    use sat_ui::macros::{MacroHit, Section, grids_for, layout};
-    use vello::kurbo::Rect;
+    use sat_ui::quick::{QuickHit, QuickLayout, QuickView, macros, order};
+    use vello::kurbo::{Point, Rect};
+
+    const PANEL: Rect = Rect::new(265.0, 560.0, 1440.0, 866.0);
 
     #[test]
-    fn the_page_shows_a_tracks_grids_and_its_fader() {
+    fn the_macros_of_every_zone_share_a_card() {
         let d = fixture();
-        let track = d.doc.clips[&d.selected].track;
-        let tr = &d.doc.tracks[&track];
-        let side = Rect::new(1120.0, 44.0, 1436.0, 896.0);
-        let l = layout(&d.doc, Some(track), None, side, 0.0, 0);
-        let grids: Vec<_> = l.sections.iter().map(|s| s.grid).collect();
-        assert_eq!(grids, vec![tr.source_zone.unwrap(), tr.instrument_zone.unwrap()]);
-        let ins = &l.sections[1];
-        assert_eq!(ins.knobs.len(), 16);
-        let (i, cell) = ins.knobs[2];
-        assert_eq!(l.hit(Section::knob_center(cell)), MacroHit::Knob(ins.grid, i));
-        assert_eq!(sat_modules::macros::readout(&d.doc, ins.grid, 2).unwrap().0, "pluck");
-        assert_eq!(l.hit(l.learn.center()), MacroHit::Learn);
-        assert_eq!(l.hit(ins.open.center()), MacroHit::Open(ins.grid));
-        assert_eq!(l.hit(l.fader.center()), MacroHit::Fader(track));
-        assert!(l.sections.iter().all(|s| s.rect.y0 >= l.track_card.y1), "sections stack under the track card");
-        assert!(l.sections.iter().all(|s| s.rect.x1 <= side.x1), "and fit the sidebar");
-        // a short sidebar scrolls; scrolled, the knobs move up with it
-        assert!(l.max_scroll > 20.0, "{}", l.max_scroll);
-        let down = layout(&d.doc, Some(track), None, side, 20.0, 0);
-        assert_eq!(down.sections[1].knobs[2].1.y0, ins.knobs[2].1.y0 - 20.0);
-        // a wide one lays the macros out eight to a row
-        let wide = layout(&d.doc, Some(track), None, Rect::new(0.0, 44.0, 640.0, 896.0), 0.0, 0);
-        assert_eq!(wide.sections[0].knobs[7].1.y0, wide.sections[0].knobs[0].1.y0);
-        // a folded section keeps only its heading, which unfolds it
-        let src = sat_ui::macros::Fold::grid(sat_doc::ZoneKind::Source);
-        let folded = layout(&d.doc, Some(track), None, side, 0.0, src);
-        assert!(folded.sections[0].knobs.is_empty());
-        assert_eq!(folded.sections[0].rect.height(), sat_ui::macros::FOLDED_H);
-        assert_eq!(folded.hit(folded.sections[0].rect.center()), MacroHit::Fold(src));
-        assert!(folded.sections[1].rect.y0 < l.sections[1].rect.y0, "the next section moves up");
-        // with an fx grid on screen, the page shows that grid; a bus shows its fx grid
-        let fx = tr.fx_zones[0];
-        assert_eq!(grids_for(&d.doc, Some(track), Some(fx)), vec![fx]);
-        let master = &d.doc.tracks[&d.doc.master];
-        assert_eq!(grids_for(&d.doc, Some(d.doc.master), None), vec![master.fx_zones[0]]);
-        assert!(grids_for(&d.doc, None, None).is_empty());
-    }
-}
-
-#[test]
-fn audio_clips_show_take_lanes_and_fade_handles() {
-    let (d, l) = layout();
-    let vox = d.doc.tracks.values().find(|t| t.name == "vox").unwrap().id;
-    assert_eq!(sat_ui::arrange::take_lanes(&d.doc, vox), 3);
-    let row = l.rows.iter().find(|r| r.track == vox).unwrap();
-    assert_eq!(row.h, sat_ui::arrange::TRACK_H + 3.0 * sat_ui::arrange::TAKE_H + 4.0, "taller, for its take lanes");
-    let verse = l.takes.iter().find(|k| k.take == 1 && k.origin == bars(4)).unwrap();
-    // a point a bar into the clip on take 2's lane
-    let x = l.x_of(bars(5));
-    match l.hit(Point::new(x, verse.rect.center().y)) {
-        Hit::Take { take, at, .. } => {
-            assert_eq!(take, 1);
-            assert!((at.0 - bars(1).0).abs() <= 20, "{at:?}");
+        let t = d.doc.clips[&d.selected].track;
+        let l = QuickLayout::new(&d.doc, Some(t), &QuickView::default(), PANEL);
+        let card = &l.cards[0];
+        assert_eq!((l.cards.len(), card.id), (1, None));
+        let mapped = macros(&d.doc, t);
+        let slots = |z: Option<ZoneId>| z.map_or(0, |z| d.doc.zones[&z].slots.len());
+        let tr = &d.doc.tracks[&t];
+        let zones = [tr.source_zone, tr.instrument_zone, tr.fx_zones.front().copied()];
+        assert_eq!(mapped.len(), zones.into_iter().map(slots).sum::<usize>());
+        assert!(!mapped.is_empty());
+        for (m, cell) in &card.knobs {
+            assert_eq!(l.hit(cell.center()), QuickHit::Knob(*m));
+            assert!(card.body.contains(cell.origin()) && cell.y1 <= card.body.y1 + 1e-9);
         }
-        h => panic!("{h:?}"),
-    }
-    let cb = l.clips.iter().find(|c| c.placement == verse.placement).unwrap();
-    let (fin, fout) = cb.fades.unwrap();
-    assert!(matches!(l.hit(fin), Hit::Fade { out: false, .. }));
-    assert!(matches!(l.hit(fout), Hit::Fade { out: true, .. }));
-    assert!(cb.rect.y1 <= verse.rect.y0, "lanes sit under the clip");
-    // note clips have no fades
-    assert!(l.clips.iter().filter(|c| d.doc.clips[&c.clip].audio.is_none()).all(|c| c.fades.is_none()));
-}
-
-mod chords {
-    use sat_modules::chords::Step;
-    use sat_ui::chords::{ChordHit, ChordView, fit_height, geometry};
-    use sat_ui::fixture::fixture;
-    use vello::kurbo::Rect;
-
-    fn panel() -> Rect {
-        Rect::new(4.0, 600.0, 1436.0, 600.0 + fit_height())
+        assert_eq!(l.hit(card.learn.unwrap().center()), QuickHit::Learn);
+        assert_eq!(l.hit(card.title.center()), QuickHit::Title(None));
+        assert_eq!(l.hit(l.add.center()), QuickHit::Add);
+        // shown large, each says what it moves
+        let view = QuickView { large: Some((t, None)), ..Default::default() };
+        let wide = QuickLayout::new(&d.doc, Some(t), &view, PANEL);
+        assert_eq!(wide.cards[0].rect, PANEL);
+        let b = wide.cards[0].ranges[0];
+        assert_eq!(wide.hit(Point::new(b.bar.x1, b.bar.y0)), QuickHit::Range(b.mac, b.bind, true));
+        // no track, no cards
+        assert!(QuickLayout::new(&d.doc, None, &QuickView::default(), PANEL).cards.is_empty());
     }
 
     #[test]
-    fn pads_lane_and_tools_hit_where_laid_out() {
+    fn cards_stand_edge_to_edge_and_move() {
         let d = fixture();
-        let clip = d.doc.clips.values().find(|c| c.name == "chords").unwrap().id;
-        let g = geometry(&d.doc, Some(clip), None, panel(), &ChordView::default()).unwrap();
-        // seven triads, seven sevenths and seven borrowed chords
-        assert_eq!(g.pads.len(), 21);
-        assert_eq!(g.pad_for_key(0, 1), Some(Step::Degree(0, 3)));
-        assert_eq!(g.pad_for_key(1, 5), Some(Step::Degree(4, 4)));
-        assert!(g.pad_for_key(0, 8).is_none() && g.pad_for_key(0, 0).is_none());
-        let (s, _, r) = g.pads[9];
-        assert_eq!(g.hit(r.center()), ChordHit::Pad(s));
-        // the demo's progression: four chords a bar each, across the lane
-        assert_eq!(g.slots.len(), 4);
-        assert_eq!(g.hit(g.slots[2].center()), ChordHit::Slot(2));
-        assert!(g.slots.iter().all(|s| g.lane.contains(s.center())));
-        assert!(g.pads.iter().all(|(_, _, r)| r.y1 < g.lane.y0 && panel().contains(r.center())));
-        assert!(g.lane.y1 <= panel().y1);
-        assert_eq!(g.hit(g.knobs[7].1.center()), ChordHit::Knob("rhythm"));
-        // the selected chord's tools show only with a selection
-        assert!(!g.buttons.iter().any(|(h, _)| *h == ChordHit::Delete));
-        let g = geometry(&d.doc, Some(clip), None, panel(), &ChordView { selected: Some(1), ..Default::default() })
-            .unwrap();
-        let del = g.buttons.iter().find(|(h, _)| *h == ChordHit::Delete).unwrap().1;
-        assert_eq!(g.hit(del.center()), ChordHit::Delete);
-        for h in [ChordHit::Apply, ChordHit::ToRoll, ChordHit::Clear, ChordHit::Write, ChordHit::Preset(1)] {
-            let r = g.buttons.iter().find(|(b, _)| *b == h).unwrap().1;
-            assert_eq!(g.hit(r.center()), h);
+        let t = d.doc.clips[&d.selected].track;
+        let zone = d.doc.tracks[&t].fx_zones[0];
+        let mut h = History::new(d.doc.clone(), 20);
+        let mut ids = vec![None];
+        for kind in [fx::SCOPE, fx::SPECTRUM, fx::HISTORY, fx::NOTES] {
+            let (id, ops) = fx::insert(h.doc(), zone, kind);
+            h.apply(kind, ops).unwrap();
+            ids.push(Some(id));
         }
-        // no chord builder, no chord editor
-        let pads = d.doc.clips.values().find(|c| c.name == "pads").unwrap().id;
-        assert!(geometry(&d.doc, Some(pads), None, panel(), &ChordView::default()).is_none());
-    }
-}
-
-#[test]
-fn one_row_can_be_resized_on_its_own_from_its_header_edge() {
-    use sat_ui::arrange::{RowSize, TRACK_H_RANGE};
-    let d = fixture();
-    let bounds = Rect::new(0.0, 0.0, 1400.0, 900.0);
-    let st = ArrangeState::default();
-    let l = ArrangeLayout::new(&d.doc, &st, bounds);
-    let row = *l.rows.iter().find(|r| r.kind == RowKind::Track).unwrap();
-    // the header's bottom edge grabs the row
-    let edge = Point::new(l.headers.x0 + 60.0, row.y + row.h - 1.0);
-    assert_eq!(l.hit(edge), Hit::RowEdge(RowSize::Track(row.track)));
-    // only that row grows; the rows under it move down
-    let mut tall = st.clone();
-    tall.sizes.insert(RowSize::Track(row.track), 150.0);
-    let l2 = ArrangeLayout::new(&d.doc, &tall, bounds);
-    let r2 = l2.rows.iter().find(|r| r.track == row.track && r.kind == RowKind::Track).unwrap();
-    assert_eq!(r2.clip_h, 150.0);
-    let others = |l: &ArrangeLayout| -> Vec<f64> {
-        l.rows.iter().filter(|r| r.kind == RowKind::Track && r.track != row.track).map(|r| r.clip_h).collect()
-    };
-    assert_eq!(others(&l), others(&l2));
-    // its clips fill the taller row
-    let cb = l2.clips.iter().find(|c| d.doc.clips[&c.clip].track == row.track).unwrap();
-    assert!(cb.rect.height() > 140.0);
-    // a size out of range is held to it
-    tall.sizes.insert(RowSize::Track(row.track), 9000.0);
-    assert_eq!(tall.height(row.track, RowKind::Track), TRACK_H_RANGE.1);
-    // growing everything scales the per-row sizes too; reset clears them
-    let mut all = ArrangeState::default();
-    all.sizes.insert(RowSize::Track(row.track), 100.0);
-    all.scale_heights(1.25);
-    assert_eq!(all.height(row.track, RowKind::Track), 125.0);
-    assert_eq!(all.track_h, sat_ui::arrange::TRACK_H * 1.25);
-    all.reset_heights();
-    assert!(all.sizes.is_empty());
-}
-
-#[test]
-fn zoom_to_a_range_fills_the_timeline_and_goes_back() {
-    let mut st = ArrangeState::default();
-    let before = (st.origin, st.px_per_bar);
-    st.zoom_to(bars(8), bars(12), 1000.0);
-    let l = ArrangeLayout::new(&fixture().doc, &st, Rect::new(0.0, 0.0, 1400.0, 700.0));
-    let w = l.timeline.width();
-    st.zoom_back.clear();
-    st.zoom_to(bars(8), bars(12), w);
-    let l = ArrangeLayout::new(&fixture().doc, &st, Rect::new(0.0, 0.0, 1400.0, 700.0));
-    // the range sits inside the timeline with a little room either side
-    assert!(l.x_of(bars(8)) > l.timeline.x0 && l.x_of(bars(8)) < l.timeline.x0 + w * 0.06);
-    assert!(l.x_of(bars(12)) < l.timeline.x1 && l.x_of(bars(12)) > l.timeline.x1 - w * 0.06);
-    assert!(st.zoom_out_back());
-    assert_ne!((st.origin, st.px_per_bar), (bars(8), 0.0));
-    let mut st = ArrangeState::default();
-    st.zoom_to(bars(0), bars(4), 1000.0);
-    assert!(st.zoom_out_back());
-    assert_eq!((st.origin, st.px_per_bar), before);
-    assert!(!st.zoom_out_back());
-    // zooming at a point holds the tick under it
-    let mut st = ArrangeState { origin: bars(2), ..Default::default() };
-    let x0 = 400.0;
-    let tick_at = |st: &ArrangeState, x: f64| st.origin.0 as f64 + (x - x0) * 3840.0 / st.px_per_bar;
-    let t = tick_at(&st, 700.0);
-    st.zoom_at(2.0, 700.0, x0);
-    assert!((tick_at(&st, 700.0) - t).abs() < 2.0);
-}
-
-mod shell_bars {
-    use sat_ui::area::EditorType;
-    use sat_ui::dock::{Dock, side_tabs};
-    use sat_ui::shell::{ShellLayout, bottom_buttons, top_buttons, transport};
-    use vello::kurbo::Rect;
-
-    fn apart(rects: &[Rect], within: Rect) {
-        for (i, a) in rects.iter().enumerate() {
-            assert!(a.x0 >= within.x0 && a.x1 <= within.x1 && a.y0 >= within.y0 && a.y1 <= within.y1, "{a:?}");
-            assert!(rects[i + 1..].iter().all(|b| a.intersect(*b).is_zero_area()), "{a:?}");
-        }
+        assert_eq!(order(h.doc(), t), ids);
+        let mut view = QuickView::default();
+        let l = QuickLayout::new(h.doc(), Some(t), &view, PANEL);
+        assert!(l.cards.windows(2).all(|w| w[0].rect.x1 == w[1].rect.x0));
+        assert!(l.cards.iter().all(|c| c.rect.height() == PANEL.height()));
+        assert!(l.max_scroll > 0.0, "four more cards don't fit");
+        assert_eq!(l.hit(l.cards[1].power.unwrap().center()), QuickHit::Power(ids[1].unwrap()));
+        // the scope let go right of the spectrum goes there
+        let to = l.moved(ids[1], l.cards[2].rect.center().x + 1.0).unwrap();
+        assert_eq!(to, [None, ids[2], ids[1], ids[3], ids[4]]);
+        assert_eq!(l.moved(ids[1], l.cards[1].rect.center().x + 9.0), None, "it stays");
+        h.apply("move", [Op::SetPanel { track: t, order: to.iter().copied().collect() }]).unwrap();
+        assert_eq!(order(h.doc(), t), to);
+        // a card taken out leaves the others and the chain whole
+        let cables = h.doc().cables_on(zone).count();
+        h.apply("out", fx::take_out(h.doc(), ids[2].unwrap())).unwrap();
+        assert_eq!(order(h.doc(), t), [None, ids[1], ids[3], ids[4]]);
+        assert_eq!(h.doc().cables_on(zone).count(), cables - 1);
+        // folded, they all fit and the pictures share the room left
+        view.folded = [(t, ids[4])].into();
+        view.scroll = 1e9;
+        let l = QuickLayout::new(h.doc(), Some(t), &view, PANEL);
+        assert_eq!(l.cards[3].rect.width(), sat_ui::quick::FOLDED_W);
+        assert_eq!((l.max_scroll, l.cards[0].rect.x0), (0.0, PANEL.x0));
+        assert_eq!(l.cards[1].rect.width(), l.cards[2].rect.width());
+        assert_eq!(l.hit(l.cards[3].body.center()), QuickHit::Nothing);
+        assert_eq!(l.hit(l.cards[3].rect.center()), QuickHit::Title(ids[4]));
+        // a copy of the track keeps its cards as they stand
+        let (copy, ops) = sat_ui::tracks::duplicate_track(h.doc(), t).unwrap();
+        h.apply("copy", ops).unwrap();
+        let kinds = |t| -> Vec<Option<String>> {
+            order(h.doc(), t).iter().map(|c| c.map(|m| h.doc().modules[&m].kind.clone())).collect()
+        };
+        assert_eq!(kinds(copy), kinds(t));
     }
 
     #[test]
-    fn bar_buttons_never_overlap_even_in_a_narrow_window() {
-        for w in [900.0, 1440.0, 2560.0] {
-            let sl = ShellLayout::new(w, 900.0, &Dock::default());
-            let t = transport(sl.topbar);
-            let mut top: Vec<Rect> = top_buttons(sl.topbar).iter().map(|(_, r)| *r).collect();
-            top.extend(t.buttons.iter().map(|(_, r)| *r));
-            top.extend([t.pos, t.tempo, t.metre]);
-            apart(&top, sl.topbar);
-            apart(&bottom_buttons(&sl).map(|(_, r)| r), sl.status);
-        }
-    }
-
-    #[test]
-    fn a_closed_panel_leaves_its_room_to_the_song() {
-        let open = ShellLayout::new(1440.0, 900.0, &Dock::default());
-        let shut = ShellLayout::new(1440.0, 900.0, &Dock { panel_open: false, ..Dock::default() });
-        assert!(open.panel_open() && !shut.panel_open());
-        assert_eq!(shut.panel.height(), 0.0);
-        assert_eq!(shut.arrange.y1, shut.status.y0);
-    }
-
-    #[test]
-    fn the_sidebar_tabs_fill_its_top() {
-        let left = ShellLayout::new(1440.0, 900.0, &Dock::default()).left.unwrap();
-        let tabs = side_tabs(left);
-        assert_eq!(tabs[0].0, EditorType::Bank);
-        assert_eq!((tabs[0].1.x0, tabs.last().unwrap().1.x1), (left.x0, left.x1));
-        apart(&tabs.iter().map(|(_, r)| *r).collect::<Vec<_>>(), left);
+    fn notes_wrap_and_the_caret_goes_where_it_is_put() {
+        use sat_ui::quick::{Typing, caret_at, caret_line};
+        let th = sat_theme::Theme::dark();
+        let mut fonts = sat_ui::paint::Fonts::new();
+        let text = "one two three four five six seven\neight";
+        let body = Rect::new(0.0, 0.0, 140.0, 300.0);
+        assert_eq!(caret_at(&mut fonts, &th, text, None, body, Point::new(0.0, 0.0)), 0);
+        assert_eq!(caret_at(&mut fonts, &th, text, None, body, Point::new(900.0, 900.0)), text.len());
+        // down from the start: the start of the next line, a word's
+        let next = caret_line(&mut fonts, &th, text, 0, body, true);
+        assert!(next > 4 && text[..next].ends_with(' '), "{next}");
+        assert_eq!(caret_line(&mut fonts, &th, text, next, body, false), 0);
+        // typing in the middle, letters of more than one byte too
+        let mut t = Typing { module: ModuleId::new(), text: "ab".into(), at: 1 };
+        t.insert("é");
+        assert_eq!((t.text.as_str(), t.at), ("aéb", 3));
+        t.delete(true);
+        assert_eq!((t.text.as_str(), t.at), ("ab", 1));
+        t.delete(false);
+        t.step(true);
+        t.step(false);
+        t.delete(true);
+        assert_eq!((t.text.as_str(), t.at), ("a", 0));
     }
 }

@@ -297,6 +297,12 @@ impl Painter<'_> {
         w
     }
 
+    /// Centred text, cut with an ellipsis to fit `max_w`.
+    pub fn text_mid(&mut self, x: f64, cy: f64, text: &str, st: &TextStyle, max_w: f64) {
+        let w = (self.fonts.measure(text, st) as f64).min(max_w);
+        self.text_fit(x - w / 2.0, cy, text, st, max_w);
+    }
+
     /// Like [`Painter::text`] but cut with an ellipsis to fit `max_w`.
     pub fn text_fit(&mut self, x: f64, cy: f64, text: &str, st: &TextStyle, max_w: f64) {
         if max_w <= 4.0 {

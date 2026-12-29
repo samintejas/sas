@@ -44,9 +44,10 @@ track's fx grid (eq, comp with side chain, gate with key input, drive,
 crush, filter, chorus, flanger, phaser, tremolo/auto-pan, ring mod, delay,
 reverb, utility, limiter, split and mix) runs between its sound and its strip, buses and the
 master included. Every grid has 16 macros: each drives one or more of its
-grid's parameters over a range, and the inspector (a tab of the left sidebar) shows the
-selected track's macros with its fader and pan. Knobs, macros and bypass
-switches change the sound live while it plays. The demo song is made with
+grid's parameters over a range. The bottom panel's quick-tweak row shows the
+selected track's macros next to its scopes, spectrums, level histories and
+notes, which are fx modules that let the sound through as it is. Knobs,
+macros and bypass switches change the sound live while it plays. The demo song is made with
 built-in modules only (its vocal is a sampler playing a generated "ah"),
 which is the phase 4 gate. Sounds live in the bundle's `audio/` folder; an
 imported sound is copied there when the project is saved. Phase 5 (session +
@@ -157,7 +158,7 @@ delays are not compensated: the fixed 64 samples of the track to track
 send / receive modules and of cables from the fx back to the instrument, and
 a plugin that changes its delay while it runs (it is read when the plugin
 loads). Meters show peak (with a hold line) and rms, a clip light that stays
-on, and the highest peak so far; the mixer's bar shows the master's
+on, and the highest peak so far; the master's strip shows its
 momentary, short-term and integrated loudness (LUFS, ITU-R BS.1770) and its
 true peak. A VCA is a fader without audio of its own: it moves the level of
 every track assigned to it, along with its gain lane, mute and solo, and the
@@ -271,11 +272,11 @@ the budget the demo set takes, per callback size:
 | an armed track's in / auto / off | monitor its input always, while stopped or recording, or never |
 | audio clip panel: drag gain, fade in, fade out, xfade, bpm or pitch up / down, double-click | change it (shift for fine steps), reset it |
 | Ctrl+K (Cmd+K), or the top bar's search icon | the command palette: type part of a track's name and what to open (`bass fx`, `vox ins`, `mixer`, `96` for a tempo), arrows and Enter to run |
-| 1, 3, 4, or the bottom bar's buttons | show the clip editor or the mixer in the bottom panel (again: close it); open the selected track's patch, or go back to the song. While the chord editor has the focus the numbers play its chords |
-| the tabs at the top of the left sidebar | clips, browser, or the inspector with the selected track's macros |
+| 1, 2, 3, 4, or the bottom bar's buttons | show the clip editor, the quick-tweak panel or the mixer in the bottom panel (again: close it); open the selected track's patch, or go back to the song. While the chord editor has the focus the numbers play its chords |
+| the tabs at the top of the left sidebar | clips, browser, or the inspector with what moves the picked knob and the selected clip's launch settings |
 | `[` / `]`, Alt+Up / Alt+Down | select the previous / next track; in a grid, show the previous / next track's grid of the same kind |
 | the patch header's ‹ › buttons | step to a neighbouring track's patch |
-| a mixer strip's src / ins / fx buttons, double-click a strip, a track header or a session column header | open that track's grid (double-click opens a track's instrument, a bus's fx) |
+| double-click a mixer strip, a track header or a session column header | open that track's grid (double-click opens a track's instrument, a bus's fx) |
 | click a mixer strip, or a track in the list beside a grid, while a grid is shown | the grid follows to that track (its fx grid if it has none of that kind); the list's m / s buttons mute and solo |
 | Esc in a grid with nothing selected | back to the arrangement or session it was opened from |
 | Ctrl+F | search the browser: words match names, folders and tags (`dark bass`); down or Enter takes the best find |
@@ -292,7 +293,7 @@ the budget the demo set takes, per callback size:
 | session: + scene, + track | add a scene or a track in the empty rows and columns |
 | a section heading in the inspector or a track heading in the clip bank | fold it away or back |
 | Ctrl+= / Ctrl+- / Ctrl+0 | interface scale up / down / back to 90% (a window opens a little under the display's scale so more fits) |
-| Tab | switch the bottom panel between the clip editor and the mixer (a collapsed panel opens) |
+| Tab | step the bottom panel through the clip editor, the quick-tweak panel and the mixer (a collapsed panel opens) |
 | drag the bottom panel's top edge or a sidebar's inner edge | resize it; dragged far enough it collapses or closes; double-click the edge to collapse or close |
 | Ctrl+J | close the bottom panel, or open it |
 | Ctrl+B | show or hide the left sidebar |
@@ -355,7 +356,11 @@ the budget the demo set takes, per callback size:
 | an audio clip's take lane: click, or drag along it | play that take over the comp segment under the click, or over the dragged range (snapped to sixteenths) |
 | an audio clip's square fade handles | drag the fade in or out |
 | sampler: click its waveform | load a WAV (white line: where notes start; amber: where the loop starts) |
-| inspector (a tab of the left sidebar): drag a macro, learn, click an empty macro, open | play it; map the next touched parameter (in any grid or the euclid editor) to a free macro, click a macro to clear it; start learning; show that grid |
+| panel: drag a macro, map, right-click a macro | play it; map the next touched knob in the patch to a free macro; clear it |
+| right-click a knob in the patch | map it to a macro, or take it off its macro |
+| panel: + , drag a card's title, double-click it, its arrow, its dot | add a scope, spectrum, level history or notes to the track; move the card; fold it; show it as wide as the panel (large macros show what each one moves: drag a range's ends); switch it off |
+| panel: click the notes | write in them; Esc or a click outside ends it |
+| mixer: a group's arrow | fold its tracks away, in the mixer and the track list alike |
 | a parameter row with a macro badge (m1–m16) | drag it to play its macro |
 | fx grid: + module, the power icon, dragging between ports | add an effect just before out (an empty grid gets its in and out), bypass it, reroute (split, mix, side chain) |
 | euclid: a lane's settings, its dot, + lane, x | drag note, steps, pulses, rotation, accents, rate, velocity, swing or gate; mute it; add a lane (the next drum rack pad); remove it. A lane with 0 pulses is a plain step row |
@@ -390,7 +395,8 @@ cargo run --release -p sat-ui --example screenshot -- grid.png 2 clip grid  # it
 cargo run --release -p sat-ui --example screenshot -- ins.png 2 clip instrument  # its instrument grid
 cargo run --release -p sat-ui --example screenshot -- fx.png 2 clip fx       # its fx grid
 cargo run --release -p sat-ui --example screenshot -- smp.png 2 ah instrument  # the vox sampler
-cargo run --release -p sat-ui --example screenshot -- mac.png 2 macros instrument  # inspector open (SAT_DOCK=collapsed,max,focus,noleft for other layouts)
+cargo run --release -p sat-ui --example screenshot -- pan.png 2 panel       # quick-tweak panel (SAT_QUICK=cards,fold,large,wide,learn,typing)
+cargo run --release -p sat-ui --example screenshot -- mac.png 2 macros instrument  # the panel under the patch (SAT_DOCK=collapsed,max,focus,noleft for other layouts)
 cargo run --release -p sat-ui --example screenshot -- ses.png 2 clip session  # session view
 ```
 

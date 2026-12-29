@@ -1214,7 +1214,7 @@ fn track_label(doc: &Document, t: &Track) -> String {
 }
 
 /// A header's icon button: no box, tinted in its colour while on.
-fn icon_button(p: &mut Painter<'_>, th: &Theme, r: Option<Rect>, icon: Icon, on: Option<Rgba>) {
+pub(crate) fn icon_button(p: &mut Painter<'_>, th: &Theme, r: Option<Rect>, icon: Icon, on: Option<Rgba>) {
     let Some(r) = r else { return };
     if let Some(col) = on {
         p.rect(r.inset(-1.0), col.alpha(0.16));
@@ -1223,7 +1223,7 @@ fn icon_button(p: &mut Painter<'_>, th: &Theme, r: Option<Rect>, icon: Icon, on:
 }
 
 /// A header's number: volume or pan, dragged up and down.
-fn number(p: &mut Painter<'_>, th: &Theme, r: Option<Rect>, text: &str, strong: bool) {
+pub(crate) fn number(p: &mut Painter<'_>, th: &Theme, r: Option<Rect>, text: &str, strong: bool) {
     let Some(r) = r else { return };
     p.rrect(r, 2.0, th.c.bg_control);
     let col = if strong { th.c.text_strong } else { th.c.text_secondary };

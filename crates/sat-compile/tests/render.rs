@@ -292,6 +292,42 @@ fn fx_grids_process_tracks_and_returns() {
 }
 
 #[test]
+fn a_scope_hears_its_track_and_changes_nothing() {
+    use sat_modules::fx;
+    let mut s = song();
+    let before = render(s.h.doc(), 48_000);
+    let zone = s.h.doc().tracks[&s.bass].fx_zones[0];
+    let (drive, ops) = fx::insert(s.h.doc(), zone, fx::DRIVE);
+    s.h.apply("drive", ops).unwrap();
+    let driven = render(s.h.doc(), 48_000);
+    let (scope, ops) = fx::insert(s.h.doc(), zone, fx::SCOPE);
+    s.h.apply("scope", ops).unwrap();
+    assert_eq!(render(s.h.doc(), 48_000), driven);
+    let c = compile(s.h.doc(), SR, BLOCK).unwrap();
+    let watch = c.watch(scope).unwrap().clone();
+    assert!(c.watch(drive).is_none());
+    let (mut e, mut h) = engine(c.schedule, 16);
+    h.send(Command::Play).unwrap();
+    let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+    let mut run = |e: &mut sat_engine::Engine, blocks: usize| (0..blocks).for_each(|_| e.process(&mut l, &mut r));
+    run(&mut e, 48_000 / BLOCK);
+    let heard = watch.written();
+    assert!(heard > 40_000, "{heard}");
+    assert!(watch.last(4096).iter().any(|x| x.0.abs() > 0.001));
+    // what it heard stays when the track is built again
+    let c2 = compile(s.h.doc(), SR, BLOCK).unwrap();
+    let again = c2.watch(scope).unwrap().clone();
+    h.send(Command::Swap(Box::new(c2.schedule))).unwrap();
+    run(&mut e, 1);
+    assert!(again.written() > heard);
+    // the scope and the drive taken out, the chain is whole
+    s.h.apply("no scope", fx::take_out(s.h.doc(), scope)).unwrap();
+    assert_eq!(render(s.h.doc(), 48_000), driven);
+    s.h.apply("no drive", fx::take_out(s.h.doc(), drive)).unwrap();
+    assert_eq!(render(s.h.doc(), 48_000), before);
+}
+
+#[test]
 fn macros_drive_their_parameters() {
     use sat_modules::{instrument as ins, macros};
     let mut s = song();

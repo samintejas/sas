@@ -1,0 +1,691 @@
+//! The quick-tweak panel: the selected track's cards side by side, edge to
+//! edge, for playing with a sound without its patch. The macros of all its
+//! zones share one card; next to it stand the modules that only show
+//! something (scope, spectrum, level history, notes), so no card's place
+//! ever changes the sound.
+
+use std::collections::BTreeSet;
+
+use sat_doc::*;
+use sat_modules::fx;
+use sat_theme::{Rgba, Theme};
+use vello::kurbo::{Point, Rect};
+
+use crate::controls;
+use crate::icons::{self, Icon};
+use crate::macros::kind_color;
+use crate::paint::{Align, Fonts, Painter, TextStyle};
+use crate::patch::LiveMods;
+
+/// A card: a module, or the macros.
+pub type CardId = Option<ModuleId>;
+
+/// Height of a card's title.
+pub const TITLE_H: f64 = 28.0;
+/// Width of a folded card.
+pub const FOLDED_W: f64 = 30.0;
+/// Width of a macro's cell.
+pub const CELL_W: f64 = 54.0;
+/// The least a row of macros takes.
+pub const CELL_H: f64 = 80.0;
+/// The narrowest and the widest a picture gets.
+pub const PICTURE_W: (f64, f64) = (300.0, 460.0);
+/// Width of a notes card.
+pub const NOTES_W: f64 = 300.0;
+/// Width of the + after the last card.
+pub const ADD_W: f64 = 40.0;
+/// Knob diameter.
+pub const KNOB: f64 = 34.0;
+/// Width of a macro's cell in the large view, with what it moves beside it.
+const WIDE_W: f64 = 260.0;
+/// Height of a line in it.
+const BIND_H: f64 = 30.0;
+/// Height of a line of notes.
+const LINE_H: f64 = 19.0;
+
+/// What the panel remembers while it is open.
+#[derive(Debug, Clone, Default)]
+pub struct QuickView {
+    /// How far it is scrolled sideways.
+    pub scroll: f64,
+    /// Cards folded to a strip.
+    pub folded: BTreeSet<(TrackId, CardId)>,
+    /// The card shown large, alone in the panel.
+    pub large: Option<(TrackId, CardId)>,
+    /// A card dragged by its title, and where it would go.
+    pub drag: Option<(CardId, f64)>,
+    /// The notes being typed.
+    pub typing: Option<Typing>,
+}
+
+/// Notes being typed on a module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Typing {
+    /// The module.
+    pub module: ModuleId,
+    /// The text so far.
+    pub text: String,
+    /// Where the caret is, in bytes.
+    pub at: usize,
+}
+
+impl Typing {
+    /// Types `s` at the caret.
+    pub fn insert(&mut self, s: &str) {
+        self.text.insert_str(self.at, s);
+        self.at += s.len();
+    }
+
+    /// Takes away the character before the caret, or after it.
+    pub fn delete(&mut self, before: bool) {
+        let was = self.at;
+        if before {
+            self.step(false);
+        }
+        if self.at < self.text.len() && (!before || self.at < was) {
+            self.text.remove(self.at);
+        }
+    }
+
+    /// Moves the caret one character.
+    pub fn step(&mut self, on: bool) {
+        self.at = if on {
+            self.text[self.at..].chars().next().map_or(self.at, |c| self.at + c.len_utf8())
+        } else {
+            self.text[..self.at].chars().next_back().map_or(self.at, |c| self.at - c.len_utf8())
+        };
+    }
+}
+
+/// A macro of one of the track's zones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MacroRef {
+    /// Its zone.
+    pub zone: ZoneId,
+    /// Which of the zone's it is.
+    pub index: u8,
+}
+
+/// The range a macro moves one knob over: a line of the large view.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RangeBar {
+    /// The macro.
+    pub mac: MacroRef,
+    /// Which of its knobs.
+    pub bind: usize,
+    /// The bar: its ends are the range's.
+    pub bar: Rect,
+}
+
+/// One card laid out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Card {
+    /// What it shows.
+    pub id: CardId,
+    /// All of it.
+    pub rect: Rect,
+    /// Its title.
+    pub title: Rect,
+    /// Opens the large view, or closes it.
+    pub large: Option<Rect>,
+    /// Turns the module off and on.
+    pub power: Option<Rect>,
+    /// Under the title (empty while folded).
+    pub body: Rect,
+    /// The macros' knobs.
+    pub knobs: Vec<(MacroRef, Rect)>,
+    /// The free cell that maps the next knob touched.
+    pub learn: Option<Rect>,
+    /// What the macros move (large view).
+    pub ranges: Vec<RangeBar>,
+    /// It is text to write on.
+    pub writes: bool,
+}
+
+/// What is under a point of the panel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum QuickHit {
+    /// A card's title: drag to move it, double-click to fold it.
+    Title(CardId),
+    /// The large view's arrow.
+    Large(CardId),
+    /// A module's power switch.
+    Power(ModuleId),
+    /// A macro's knob.
+    Knob(MacroRef),
+    /// The free macro.
+    Learn,
+    /// An end of a macro's range over one knob (`hi`: its upper end).
+    Range(MacroRef, usize, bool),
+    /// Notes to type on.
+    Notes(ModuleId),
+    /// The + after the last card.
+    Add,
+    /// Elsewhere on a card.
+    Card(CardId),
+    /// Nothing.
+    Nothing,
+}
+
+/// The panel laid out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuickLayout {
+    /// The track shown.
+    pub track: Option<TrackId>,
+    /// The panel.
+    pub body: Rect,
+    /// Its cards, left to right.
+    pub cards: Vec<Card>,
+    /// Adds a card.
+    pub add: Rect,
+    /// How far it can scroll.
+    pub max_scroll: f64,
+}
+
+/// The cards of `track` in order: as it was left, new ones after.
+pub fn order(doc: &Document, track: TrackId) -> Vec<CardId> {
+    let Some(tr) = doc.tracks.get(&track) else { return Vec::new() };
+    let mut mods: Vec<&Module> =
+        tr.fx_zones.iter().flat_map(|z| doc.modules_on(*z)).filter(|m| fx::for_panel(&m.kind)).collect();
+    // as they stand in the patch
+    mods.sort_by(|a, b| a.pos.0.total_cmp(&b.pos.0).then(a.pos.1.total_cmp(&b.pos.1)).then(a.id.cmp(&b.id)));
+    let all: Vec<CardId> = std::iter::once(None).chain(mods.iter().map(|m| Some(m.id))).collect();
+    let mut out: Vec<CardId> = tr.panel.iter().copied().filter(|c| all.contains(c)).collect();
+    // the macros come first until they are moved
+    if !out.contains(&None) {
+        out.insert(0, None);
+    }
+    out.extend(all.into_iter().filter(|c| !tr.panel.contains(c) && c.is_some()));
+    out
+}
+
+/// The macros `track` has mapped: source, instrument, then fx.
+pub fn macros(doc: &Document, track: TrackId) -> Vec<MacroRef> {
+    let Some(t) = doc.tracks.get(&track) else { return Vec::new() };
+    t.source_zone
+        .into_iter()
+        .chain(t.instrument_zone)
+        .chain(t.fx_zones.iter().copied())
+        .filter_map(|z| doc.zones.get(&z))
+        .flat_map(|z| z.slots.keys().map(|i| MacroRef { zone: z.id, index: *i }))
+        .collect()
+}
+
+/// Rows and columns for `n` cells in a card `h` high: two rows, more when
+/// there is room and use for them.
+fn cells(n: usize, h: f64) -> (usize, usize) {
+    let fit = ((h / CELL_H) as usize).max(1);
+    let rows = n.div_ceil(4).max(2).min(fit);
+    (rows, n.div_ceil(rows).max(4))
+}
+
+fn width(doc: &Document, id: CardId, h: f64, macros: usize) -> f64 {
+    match id.and_then(|m| doc.modules.get(&m)) {
+        None => cells(macros + 1, h).1 as f64 * CELL_W + 1.0,
+        Some(m) if m.kind == fx::NOTES => NOTES_W,
+        Some(_) => PICTURE_W.0,
+    }
+}
+
+impl QuickLayout {
+    /// Lays out `track`'s cards in the panel `r`.
+    pub fn new(doc: &Document, track: Option<TrackId>, view: &QuickView, r: Rect) -> QuickLayout {
+        let track = track.filter(|t| doc.tracks.contains_key(t));
+        let Some(t) = track else {
+            return QuickLayout { track, body: r, cards: Vec::new(), add: Rect::ZERO, max_scroll: 0.0 };
+        };
+        let ids = order(doc, t);
+        let mapped = macros(doc, t);
+        let body_h = r.height() - TITLE_H;
+        if let Some((_, id)) = view.large.filter(|(x, id)| *x == t && ids.contains(id)) {
+            let card = card(doc, id, &mapped, r, false, true);
+            return QuickLayout { track, body: r, cards: vec![card], add: Rect::ZERO, max_scroll: 0.0 };
+        }
+        let folded = |id: &CardId| view.folded.contains(&(t, *id));
+        let mut widths: Vec<f64> =
+            ids.iter().map(|id| if folded(id) { FOLDED_W } else { width(doc, *id, body_h, mapped.len()) }).collect();
+        // pictures take up the room that is left
+        let picture =
+            |id: &CardId| !folded(id) && id.and_then(|m| doc.modules.get(&m)).is_some_and(|m| fx::shows_audio(&m.kind));
+        let n = ids.iter().filter(|id| picture(id)).count();
+        let spare = r.width() - ADD_W - widths.iter().sum::<f64>();
+        if n > 0 && spare > 0.0 {
+            let more = (spare / n as f64).min(PICTURE_W.1 - PICTURE_W.0).floor();
+            for (w, id) in widths.iter_mut().zip(&ids) {
+                if picture(id) {
+                    *w += more;
+                }
+            }
+        }
+        let total = widths.iter().sum::<f64>() + ADD_W;
+        let max_scroll = (total - r.width()).max(0.0);
+        let mut x = r.x0 - view.scroll.clamp(0.0, max_scroll);
+        let cards = ids
+            .iter()
+            .zip(&widths)
+            .map(|(id, w)| {
+                let rect = Rect::new(x, r.y0, x + w, r.y1);
+                x += w;
+                card(doc, *id, &mapped, rect, folded(id), false)
+            })
+            .collect();
+        QuickLayout { track, body: r, cards, add: Rect::new(x, r.y0, x + ADD_W, r.y1), max_scroll }
+    }
+
+    /// What is under `pt`.
+    pub fn hit(&self, pt: Point) -> QuickHit {
+        if !self.body.contains(pt) {
+            return QuickHit::Nothing;
+        }
+        if self.add.contains(pt) {
+            return QuickHit::Add;
+        }
+        let Some(c) = self.cards.iter().find(|c| c.rect.contains(pt)) else { return QuickHit::Nothing };
+        if c.large.is_some_and(|r| r.contains(pt)) {
+            return QuickHit::Large(c.id);
+        }
+        if let (Some(r), Some(m)) = (c.power, c.id)
+            && r.contains(pt)
+        {
+            return QuickHit::Power(m);
+        }
+        if c.title.contains(pt) {
+            return QuickHit::Title(c.id);
+        }
+        if let Some((m, _)) = c.knobs.iter().find(|(_, r)| r.contains(pt)) {
+            return QuickHit::Knob(*m);
+        }
+        if c.learn.is_some_and(|r| r.contains(pt)) {
+            return QuickHit::Learn;
+        }
+        if let Some(b) = c.ranges.iter().find(|b| b.bar.inflate(6.0, 7.0).contains(pt)) {
+            return QuickHit::Range(b.mac, b.bind, pt.x > b.bar.center().x);
+        }
+        match c.id {
+            Some(m) if c.writes => QuickHit::Notes(m),
+            _ => QuickHit::Card(c.id),
+        }
+    }
+
+    /// Where a card let go at `x` goes among the others, and where its
+    /// marker stands.
+    pub fn drop_at(&self, x: f64) -> (usize, f64) {
+        let i = self.cards.iter().filter(|c| c.rect.center().x < x).count();
+        let at = self.cards.get(i).map_or(self.add.x0, |c| c.rect.x0);
+        (i, at)
+    }
+
+    /// The order once `id` is let go at `x`, if that changes anything.
+    pub fn moved(&self, id: CardId, x: f64) -> Option<Vec<CardId>> {
+        let was: Vec<CardId> = self.cards.iter().map(|c| c.id).collect();
+        let from = was.iter().position(|c| *c == id)?;
+        let to = self.drop_at(x).0;
+        let mut now = was.clone();
+        now.remove(from);
+        now.insert(if to > from { to - 1 } else { to }, id);
+        (now != was).then_some(now)
+    }
+}
+
+fn card(doc: &Document, id: CardId, mapped: &[MacroRef], rect: Rect, folded: bool, large: bool) -> Card {
+    let module = id.and_then(|m| doc.modules.get(&m));
+    let mut out = Card {
+        id,
+        rect,
+        title: if folded { rect } else { Rect::new(rect.x0, rect.y0, rect.x1, rect.y0 + TITLE_H) },
+        large: None,
+        power: None,
+        body: Rect::ZERO,
+        knobs: Vec::new(),
+        learn: None,
+        ranges: Vec::new(),
+        writes: false,
+    };
+    if folded {
+        return out;
+    }
+    let cy = out.title.center().y + 1.0;
+    let mut x = rect.x1 - 8.0;
+    if module.is_some_and(|m| fx::bypassable(&m.kind)) {
+        out.power = Some(Rect::new(x - 18.0, cy - 9.0, x, cy + 9.0));
+        x -= 20.0;
+    }
+    out.large = Some(Rect::new(x - 18.0, cy - 9.0, x, cy + 9.0));
+    out.body = Rect::new(rect.x0, rect.y0 + TITLE_H, rect.x1 - 1.0, rect.y1);
+    let b = out.body;
+    if let Some(m) = module {
+        out.writes = m.kind == fx::NOTES;
+        return out;
+    }
+    if large {
+        // each macro with the knobs it moves, in columns
+        let cols = ((b.width() / WIDE_W) as usize).max(1);
+        let mut feet = vec![b.y0 + 8.0; cols];
+        for m in mapped {
+            let col = (0..cols).min_by(|a, b| feet[*a].total_cmp(&feet[*b])).unwrap_or(0);
+            let (x, y) = (b.x0 + 8.0 + col as f64 * WIDE_W, feet[col]);
+            out.knobs.push((*m, Rect::new(x, y, x + CELL_W, y + CELL_H)));
+            let binds = doc.zones.get(&m.zone).and_then(|z| z.slots.get(&m.index)).map_or(0, |s| s.binds.len());
+            for i in 0..binds {
+                let y = y + 26.0 + i as f64 * BIND_H;
+                let bar = Rect::new(x + CELL_W + 10.0, y, x + WIDE_W - 24.0, y + 4.0);
+                out.ranges.push(RangeBar { mac: *m, bind: i, bar });
+            }
+            feet[col] = y + CELL_H.max(20.0 + binds as f64 * BIND_H) + 10.0;
+        }
+        return out;
+    }
+    let n = mapped.len() + 1;
+    let (rows, cols) = cells(n, b.height());
+    // the rows spread over the height, but stay together in a tall panel
+    let ch = (b.height() / rows as f64).min(130.0);
+    let y0 = b.y0 + (b.height() - ch * rows as f64) / 2.0;
+    let cell = |i: usize| {
+        let (c, r) = ((i % cols) as f64, (i / cols) as f64);
+        let y = y0 + r * ch + (ch - CELL_H) / 2.0;
+        let w = b.width() / cols as f64;
+        Rect::new(b.x0 + c * w, y, b.x0 + (c + 1.0) * w, y + CELL_H)
+    };
+    out.knobs = mapped.iter().enumerate().map(|(i, m)| (*m, cell(i))).collect();
+    out.learn = Some(cell(n - 1));
+    out
+}
+
+/// A macro's knob centre in its cell.
+pub fn knob_center(cell: Rect) -> Point {
+    Point::new(cell.center().x, cell.y0 + 40.0)
+}
+
+/// Draws the panel in `r` and returns its layout.
+#[allow(clippy::too_many_arguments)]
+pub fn draw(
+    p: &mut Painter<'_>,
+    th: &Theme,
+    doc: &Document,
+    track: Option<TrackId>,
+    view: &QuickView,
+    learn: bool,
+    live: &LiveMods,
+    pointer: Point,
+    r: Rect,
+) -> QuickLayout {
+    let c = &th.c;
+    p.rect(r, c.bg_base);
+    let l = QuickLayout::new(doc, track, view, r);
+    let Some(t) = l.track.and_then(|t| doc.tracks.get(&t)) else {
+        let st = TextStyle::sans(12.0, c.text_secondary);
+        p.text(r.center().x, r.center().y, "select a track to see its macros", &st, Align::Center);
+        return l;
+    };
+    let large = view.large.is_some_and(|(x, id)| x == t.id && l.cards.iter().any(|c| c.id == id));
+    p.clip(r, |p| {
+        for card in &l.cards {
+            if card.rect.x1 < r.x0 || card.rect.x0 > r.x1 {
+                continue;
+            }
+            draw_card(p, th, doc, t, view, learn, live, large, card);
+        }
+        if l.add.width() > 0.0 {
+            let ink = if l.add.contains(pointer) { c.text_max } else { c.text_secondary };
+            icons::draw(p, Icon::Plus, Rect::from_center_size(l.add.center(), (14.0, 14.0)), ink);
+        }
+        if let Some((id, x)) = view.drag
+            && l.moved(id, x).is_some()
+        {
+            let at = l.drop_at(x).1;
+            p.rect(Rect::new(at - 1.0, r.y0, at + 1.0, r.y1), c.accent_primary);
+        }
+    });
+    l
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_card(
+    p: &mut Painter<'_>,
+    th: &Theme,
+    doc: &Document,
+    t: &Track,
+    view: &QuickView,
+    learn: bool,
+    live: &LiveMods,
+    large: bool,
+    card: &Card,
+) {
+    let c = &th.c;
+    let r = card.rect;
+    let module = card.id.and_then(|m| doc.modules.get(&m));
+    let (name, col) = match module {
+        Some(m) => (m.name.as_str(), kind_color(ZoneKind::Fx)),
+        None => ("macros", th.track(t.color.0)),
+    };
+    let off = module.is_some_and(fx::bypassed);
+    // the colour along the top, a tint behind the title, a hairline after
+    p.rect(card.title, col.mix(c.bg_surface, 0.1));
+    p.rect(Rect::new(r.x0, r.y0, r.x1 - 1.0, r.y0 + 2.0), if off { c.border_strong } else { col });
+    p.vline(r.x1 - 1.0, r.y0, r.y1, c.border_default);
+    let square = |p: &mut Painter<'_>, y: f64| {
+        p.rect(Rect::new(r.x0 + 10.0, y - 4.0, r.x0 + 18.0, y + 4.0), if off { c.border_strong } else { col })
+    };
+    if card.body.height() <= 0.0 {
+        // folded: the name runs down the strip
+        square(p, r.y0 + TITLE_H / 2.0 + 1.0);
+        let st = TextStyle::sans(11.0, c.text_strong);
+        for (i, ch) in name.chars().enumerate() {
+            let y = r.y0 + TITLE_H + 8.0 + i as f64 * 12.0;
+            if y < r.y1 - 6.0 {
+                p.text(r.x0 + 14.0, y, ch.encode_utf8(&mut [0; 4]), &st, Align::Center);
+            }
+        }
+        return;
+    }
+    let cy = card.title.center().y + 1.0;
+    square(p, cy);
+    p.hline(r.x0, r.x1 - 1.0, card.title.y1 - 1.0, c.border_subtle);
+    let title = TextStyle::sans(12.0, if off { c.text_secondary } else { c.text_strong });
+    let w = p.text(r.x0 + 26.0, cy, name, &title, Align::Left);
+    if let Some(a) = card.large {
+        let icon = if large { Icon::ChevronDown } else { Icon::ChevronUp };
+        icons::draw(p, icon, Rect::from_center_size(a.center(), (10.0, 10.0)), c.text_secondary);
+        if learn && card.id.is_none() {
+            let room = a.x0 - 6.0 - (r.x0 + 34.0 + w);
+            p.text_fit(r.x0 + 34.0 + w, cy, "click a knob to map it", &TextStyle::sans(11.0, c.accent_primary), room);
+        }
+    }
+    if let Some(a) = card.power {
+        if off {
+            p.circle_stroke(a.center(), 3.5, 1.2, c.text_secondary);
+        } else {
+            p.circle(a.center(), 3.5, c.text_strong);
+        }
+    }
+    p.clip(card.body, |p| match module {
+        Some(m) if m.kind == fx::NOTES => {
+            let typing = view.typing.as_ref().filter(|x| x.module == m.id);
+            draw_notes(p, th, m, typing, card.body);
+        }
+        Some(m) => {
+            let (heard, rate) = live.heard(m.id);
+            crate::visual::draw(p, th, &m.kind, heard.filter(|_| !off), rate, card.body);
+        }
+        None => draw_macros(p, th, doc, learn, card),
+    });
+}
+
+/// The colour of a macro: its zone's.
+fn macro_color(doc: &Document, m: MacroRef) -> Rgba {
+    kind_color(doc.zones.get(&m.zone).map_or(ZoneKind::Instrument, |z| z.kind))
+}
+
+fn draw_macros(p: &mut Painter<'_>, th: &Theme, doc: &Document, learn: bool, card: &Card) {
+    let c = &th.c;
+    p.rect(card.body, c.bg_surface);
+    for (m, cell) in &card.knobs {
+        let (Some(z), Some((name, value))) =
+            (doc.zones.get(&m.zone), sat_modules::macros::readout(doc, m.zone, m.index))
+        else {
+            continue;
+        };
+        let at = knob_center(*cell);
+        p.text_mid(at.x, cell.y0 + 12.0, &name, &TextStyle::mono(10.5, c.text_secondary), cell.width() - 4.0);
+        controls::knob(p, th, at, KNOB, z.macros[m.index as usize] as f64, macro_color(doc, *m));
+        p.text(at.x, cell.y0 + 69.0, &value, &TextStyle::mono(10.5, c.text_strong), Align::Center);
+        if learn {
+            // a click on it now takes the mapping away
+            icons::draw(
+                p,
+                Icon::Close,
+                Rect::new(at.x + 11.0, at.y - 21.0, at.x + 20.0, at.y - 12.0),
+                c.text_secondary,
+            );
+        }
+    }
+    for b in &card.ranges {
+        let Some(bind) =
+            doc.zones.get(&b.mac.zone).and_then(|z| z.slots.get(&b.mac.index)).and_then(|s| s.binds.get(b.bind))
+        else {
+            continue;
+        };
+        let Some(m) = doc.modules.get(&bind.module) else { continue };
+        let Some(spec) = sat_modules::spec(&m.kind, &bind.param) else { continue };
+        let st = TextStyle::mono(10.0, c.text_secondary);
+        let range = format!("{} to {}", spec.show(spec.at(bind.lo as f64)), spec.show(spec.at(bind.hi as f64)));
+        let w = p.text(b.bar.x1, b.bar.y0 - 9.0, &range, &TextStyle::mono(10.0, c.text_strong), Align::Right);
+        let name = format!("{} {}", m.name, spec.label);
+        p.text_fit(b.bar.x0, b.bar.y0 - 9.0, &name, &st, b.bar.width() - w - 8.0);
+        p.rect(b.bar, th.tint(26));
+        let x = |v: f32| b.bar.x0 + b.bar.width() * v.clamp(0.0, 1.0) as f64;
+        let (lo, hi) = (x(bind.lo), x(bind.hi));
+        p.rect(Rect::new(lo.min(hi), b.bar.y0, lo.max(hi), b.bar.y1), macro_color(doc, b.mac));
+        for x in [lo, hi] {
+            p.rect(Rect::new(x - 1.5, b.bar.y0 - 3.0, x + 1.5, b.bar.y1 + 3.0), c.text_strong);
+        }
+    }
+    if let Some(cell) = card.learn {
+        let at = knob_center(cell);
+        let ink = if learn { c.accent_primary } else { c.text_disabled };
+        for k in 0..12 {
+            let a = k as f64 / 12.0 * std::f64::consts::TAU;
+            p.arc(at, KNOB * 0.38, a, std::f64::consts::TAU / 24.0, 1.2, ink);
+        }
+        icons::draw(p, Icon::Plus, Rect::from_center_size(at, (11.0, 11.0)), ink);
+        if card.knobs.is_empty() {
+            p.text(at.x, cell.y0 + 69.0, "map", &TextStyle::mono(10.5, ink), Align::Center);
+        }
+    }
+}
+
+/// How wide `text` runs, spaces at its end included.
+fn run_w(fonts: &mut Fonts, text: &str, st: &TextStyle) -> f64 {
+    let end = fonts.measure("|", st);
+    (fonts.measure(&format!("{text}|"), st) - end) as f64
+}
+
+/// The style notes are written in.
+fn note_style(th: &Theme) -> TextStyle {
+    TextStyle::sans(13.0, th.c.text_strong)
+}
+
+/// Breaks `text` into lines at most `w` wide, at spaces where it can: the
+/// bytes each line holds, without its line break.
+fn wrap(fonts: &mut Fonts, text: &str, st: &TextStyle, w: f64) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for para in text.split_inclusive('\n') {
+        let end = start + para.trim_end_matches('\n').len();
+        let mut from = start;
+        while from < end {
+            let mut to = end;
+            while to > from && fonts.measure(&text[from..to], st) as f64 > w {
+                let cut = &text[from..to];
+                // back to the last space, else by one character
+                to = match cut.trim_end().rfind(' ') {
+                    Some(i) if i > 0 => from + i + 1,
+                    _ => from + cut.char_indices().next_back().map_or(0, |(i, _)| i),
+                };
+            }
+            if to == from {
+                to = from + text[from..].chars().next().map_or(1, char::len_utf8);
+            }
+            out.push(from..to);
+            from = to;
+        }
+        if start == end {
+            out.push(start..end);
+        }
+        start += para.len();
+    }
+    if text.is_empty() || text.ends_with('\n') {
+        out.push(text.len()..text.len());
+    }
+    out
+}
+
+/// Where the text of a notes card starts, and how wide its lines get.
+fn text_area(body: Rect) -> Rect {
+    Rect::new(body.x0 + 12.0, body.y0 + 8.0, body.x1 - 12.0, body.y1 - 6.0)
+}
+
+/// The first line showing in `r` with the caret on `line`, which stays in
+/// sight.
+fn first_line(line: usize, r: Rect) -> usize {
+    (line + 1).saturating_sub(((r.height() / LINE_H) as usize).max(1))
+}
+
+/// The byte of `text` nearest `pt` in the notes card `body`, shown with the
+/// caret at `was` (not typing yet: the top).
+pub fn caret_at(fonts: &mut Fonts, th: &Theme, text: &str, was: Option<usize>, body: Rect, pt: Point) -> usize {
+    let (r, st) = (text_area(body), note_style(th));
+    let lines = wrap(fonts, text, &st, r.width());
+    let first = was.map_or(0, |at| first_line(caret(fonts, &lines, text, at, &st).0, r));
+    let i = (((pt.y - r.y0) / LINE_H).max(0.0) as usize + first).min(lines.len() - 1);
+    let line = lines[i].clone();
+    let stops = text[line.clone()].char_indices().map(|(i, _)| line.start + i).chain([line.end]);
+    let far = |at: usize, fonts: &mut Fonts| (r.x0 + run_w(fonts, &text[line.start..at], &st) - pt.x).abs();
+    stops.map(|at| (far(at, fonts), at)).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(line.end, |x| x.1)
+}
+
+/// The caret one line up or down in the notes card `body`.
+pub fn caret_line(fonts: &mut Fonts, th: &Theme, text: &str, at: usize, body: Rect, down: bool) -> usize {
+    let (r, st) = (text_area(body), note_style(th));
+    let lines = wrap(fonts, text, &st, r.width());
+    let (line, x) = caret(fonts, &lines, text, at, &st);
+    if line == 0 && !down {
+        return 0;
+    }
+    let y = r.y0 + (line as f64 + if down { 1.5 } else { -0.5 }) * LINE_H;
+    caret_at(fonts, th, text, None, body, Point::new(r.x0 + x, y))
+}
+
+/// The line the caret is on, and how far along.
+fn caret(fonts: &mut Fonts, lines: &[std::ops::Range<usize>], text: &str, at: usize, st: &TextStyle) -> (usize, f64) {
+    let i = lines.iter().rposition(|l| l.start <= at).unwrap_or(0);
+    let l = lines[i].start..at.min(lines[i].end).max(lines[i].start);
+    (i, run_w(fonts, &text[l], st))
+}
+
+/// Writes a notes module's text in `body`, with the caret while typing.
+pub fn draw_notes(p: &mut Painter<'_>, th: &Theme, m: &Module, typing: Option<&Typing>, body: Rect) {
+    let c = &th.c;
+    p.rect(body, if typing.is_some() { c.bg_field } else { c.bg_surface });
+    let (r, st) = (text_area(body), note_style(th));
+    let text = typing.map_or(m.text.as_str(), |t| t.text.as_str());
+    if text.is_empty() && typing.is_none() {
+        p.text(r.x0, r.y0 + LINE_H / 2.0, "click to write", &TextStyle::sans(13.0, c.text_disabled), Align::Left);
+        return;
+    }
+    let lines = wrap(p.fonts, text, &st, r.width());
+    let caret = typing.map(|t| caret(p.fonts, &lines, text, t.at, &st));
+    // keep the line being typed in sight
+    let first = caret.map_or(0, |(i, _)| first_line(i, r));
+    for (i, l) in lines.iter().enumerate().skip(first) {
+        let y = r.y0 + ((i - first) as f64 + 0.5) * LINE_H;
+        if y > body.y1 {
+            break;
+        }
+        p.text(r.x0, y, &text[l.clone()], &st, Align::Left);
+    }
+    if let Some((i, x)) = caret {
+        let y = r.y0 + (i - first) as f64 * LINE_H;
+        p.rect(Rect::new(r.x0 + x, y + 2.0, r.x0 + x + 1.5, y + LINE_H - 2.0), c.accent_primary);
+    }
+}
