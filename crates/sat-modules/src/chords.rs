@@ -237,7 +237,9 @@ impl Params {
 
     /// The parameters of a chord builder in `doc`, macros applied.
     pub fn in_doc(doc: &Document, m: &Module) -> Params {
-        Params::of(&crate::macros::resolved(doc, m), doc.key)
+        let track = doc.zones.get(&m.zone).map(|z| z.track);
+        let key = track.map_or(doc.key, |t| crate::shared::key_of(doc, t));
+        Params::of(&crate::macros::resolved(doc, m), key)
     }
 }
 
@@ -728,7 +730,10 @@ pub fn to_piano_roll(
 ) -> Option<(sat_doc::ModuleId, Vec<sat_doc::Op>)> {
     let m = doc.modules.get(&module)?;
     doc.clips.get(&clip)?;
-    let notes = crate::effective_notes(doc, module, clip);
+    // behind a processor, what it plays is what comes out of the last one
+    let sources = &doc.clips[&clip].sources;
+    let heard = sources.iter().copied().find(|s| crate::chain(doc, *s).contains(&module)).unwrap_or(module);
+    let notes = crate::effective_notes(doc, heard, clip);
     let free = doc
         .modules_on(m.zone)
         .find(|r| r.kind == crate::PIANO_ROLL && doc.pattern(r.id, clip).is_none_or(|p| p.notes.is_empty()))
@@ -746,12 +751,8 @@ pub fn to_piano_roll(
     // the roll plays the clip in place of what played it
     let track = doc.clips.get(&clip)?.track;
     ops.extend(crate::play_ops(doc, track, roll, clip));
-    let sources = &doc.clips[&clip].sources;
-    // (behind a processor the module isn't one of the clip's: the roll
-    // stands in for all of them)
-    let alone = sources.contains(&module);
-    for m in sources.iter().filter(|m| if alone { **m == module } else { **m != roll }) {
-        ops.push(sat_doc::Op::SetClipSource { clip, module: *m, on: false });
+    if sources.contains(&heard) {
+        ops.push(sat_doc::Op::SetClipSource { clip, module: heard, on: false });
     }
     Some((roll, ops))
 }

@@ -10,29 +10,22 @@
 //! plays a fresh phrase from (clip seed, loop count).
 
 use sat_doc::sat_time::Ticks;
-use sat_doc::{Module, Note};
+use sat_doc::{Document, Module, Note};
+use sat_dsp::scale;
 
 use crate::spec::{ParamSpec, RATE_LABELS, Unit, p, rate_ticks};
 
-/// The scales `scale` picks from: name and the semitones it holds.
-pub const SCALES: [(&str, &[u8]); 5] = [
-    ("chromatic", &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
-    ("major", &[0, 2, 4, 5, 7, 9, 11]),
-    ("minor", &[0, 2, 3, 5, 7, 8, 10]),
-    ("penta", &[0, 3, 5, 7, 10]),
-    ("dorian", &[0, 2, 3, 5, 7, 9, 10]),
-];
-
-const SCALE_LABELS: [&str; 5] = ["chromatic", "major", "minor", "penta", "dorian"];
 const OFF_ON: [&str; 2] = ["off", "on"];
 
 /// The turing's parameters, in knob order.
-pub const PARAMS: [ParamSpec; 10] = [
+pub const PARAMS: [ParamSpec; 12] = [
     p("steps", "steps", 2.0, 32.0, 8.0, Unit::Int),
     p("change", "change", 0.0, 1.0, 0.1, Unit::Percent),
     p("low", "low", 0.0, 120.0, 48.0, Unit::Note),
     p("range", "range", 1.0, 48.0, 12.0, Unit::Int),
-    p("scale", "scale", 0.0, 4.0, 3.0, Unit::Choice(&SCALE_LABELS)),
+    p("key", "key", 0.0, 1.0, 0.0, Unit::Choice(crate::shared::WHOSE)),
+    p("root", "root", 0.0, 11.0, 0.0, Unit::Choice(scale::ROOTS)),
+    p("scale", "scale", 0.0, 13.0, 11.0, Unit::Choice(scale::NAMES)),
     p("dens", "dens", 0.0, 1.0, 0.75, Unit::Percent),
     p("rate", "rate", 0.0, 3.0, 1.0, Unit::Choice(&RATE_LABELS)),
     p("gate", "gate", 0.05, 1.0, 0.5, Unit::Percent),
@@ -56,7 +49,9 @@ pub struct Params {
     pub low: u8,
     /// Semitones above `low` the pitches spread over.
     pub range: u8,
-    /// Index into [`SCALES`].
+    /// Pitch class of the scale's root.
+    pub root: u8,
+    /// Index into [`scale::NAMES`].
     pub scale: usize,
     /// Share of steps that play.
     pub density: f32,
@@ -88,7 +83,13 @@ pub(crate) fn mix(mut x: u64) -> u64 {
 }
 
 impl Params {
-    /// Reads the parameters of `m`.
+    /// The parameters of a turing in `doc`: in the project's scale unless it
+    /// has its own, macros applied.
+    pub fn in_doc(doc: &Document, m: &Module) -> Params {
+        Params::of(&crate::macros::resolved(doc, m))
+    }
+
+    /// Reads the parameters of `m` as they are.
     pub fn of(m: &Module) -> Params {
         let get = |k: &str| {
             let s = spec(k).expect("known parameter");
@@ -99,6 +100,7 @@ impl Params {
             change: get("change"),
             low: get("low") as u8,
             range: get("range") as u8,
+            root: get("root") as u8,
             scale: get("scale") as usize,
             density: get("dens"),
             rate: Ticks(rate_ticks(get("rate"))),
@@ -115,11 +117,15 @@ impl Params {
 
     /// The pitches the register can pick, low to high.
     pub fn pitches(&self) -> Vec<u8> {
-        let (_, degrees) = SCALES[self.scale.min(SCALES.len() - 1)];
-        (0..=self.range as u16)
-            .filter(|s| degrees.contains(&((s % 12) as u8)))
-            .map(|s| (self.low as u16 + s).min(127) as u8)
-            .collect()
+        let fits = |p: &i32| scale::contains(*p, self.root as i32, self.scale);
+        let low = self.low as i32;
+        let v: Vec<u8> = (low..=low + self.range as i32).filter(fits).map(|p| p.min(127) as u8).collect();
+        // a narrow range can miss the scale: then the nearest note of it
+        if v.is_empty() {
+            vec![scale::quantize(low as f32, self.root as i32, self.scale).clamp(0.0, 127.0) as u8]
+        } else {
+            v
+        }
     }
 
     /// `n` steps of the phrase that `seed` starts.
@@ -184,7 +190,8 @@ mod tests {
             change: 0.0,
             low: 48,
             range: 12,
-            scale: 3,
+            root: 0,
+            scale: 11,
             density: 1.0,
             rate: RATES[1],
             gate: 0.5,

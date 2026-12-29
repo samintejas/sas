@@ -9,6 +9,7 @@
 
 use sat_doc::{Document, Module};
 use sat_modules::Unit;
+use sat_modules::notefx::{GROOVE, SCALE};
 use sat_theme::{Rgba, Theme};
 use vello::kurbo::{BezPath, Point, Rect};
 
@@ -42,6 +43,8 @@ pub enum Glyphs {
     Wave,
     /// Little filter responses (low, band, high pass).
     Filter,
+    /// Bare words: whose settings a module uses, in its header.
+    Words,
 }
 
 /// A display on a card.
@@ -55,6 +58,10 @@ pub enum Graph {
     Eq,
     /// A compressor's transfer curve.
     Comp,
+    /// A scale on an octave of keys; a click sets the root.
+    Keys,
+    /// A groove's sixteen steps: how late and how loud each plays.
+    Steps,
 }
 
 /// What a control is.
@@ -179,13 +186,77 @@ fn row_h(r: &Row) -> f64 {
     }
 }
 
+/// A groove's preset dropdown (it sets every value, so it is no parameter).
+pub const PRESET: &str = "preset";
+/// Height of a scale's keys and of a groove's steps.
+const KEYS_H: f64 = 66.0;
+const STEPS_H: f64 = 96.0;
+
+/// Whose settings a module uses, for its header: the project's or its own.
+pub fn share(kind: &str, header: Rect) -> Option<Control> {
+    matches!(kind, SCALE | GROOVE).then(|| {
+        let rect = Rect::new(header.x1 - 116.0, header.y0 + 3.0, header.x1 - 30.0, header.y1 - 3.0);
+        Control { ctl: Ctl::Seg(Glyphs::Words), key: sat_modules::shared::SHARE, rect }
+    })
+}
+
+/// The controls of a scale: its keys, the root and scale by name, whether
+/// written notes move with it, and how far along it notes go.
+fn scale_face(x0: f64, x1: f64, y: f64) -> Vec<Control> {
+    let c = |ctl, key, rect| Control { ctl, key, rect };
+    let y1 = y + KEYS_H + 6.0;
+    let right = x1 - 46.0;
+    vec![
+        c(Ctl::Graph(Graph::Keys), "", Rect::new(x0, y, x1, y + KEYS_H)),
+        c(Ctl::Drop, "root", Rect::new(x0, y1, x0 + 40.0, y1 + 22.0)),
+        c(Ctl::Drop, "scale", Rect::new(x0 + 44.0, y1, right - 4.0, y1 + 22.0)),
+        c(Ctl::Seg(Glyphs::Text), sat_modules::shared::MOVE, Rect::new(x0, y1 + 29.0, right - 4.0, y1 + 51.0)),
+        c(Ctl::Knob, "shift", Rect::new(right, y1 - 3.0, x1, y1 - 3.0 + KNOB_ROW_H)),
+    ]
+}
+
+/// The controls of a groove: its steps, its name and its knobs.
+fn groove_face(x0: f64, x1: f64, y: f64) -> Vec<Control> {
+    let y1 = y + STEPS_H + 4.0;
+    let mut out = vec![
+        Control { ctl: Ctl::Graph(Graph::Steps), key: "", rect: Rect::new(x0, y, x1, y + STEPS_H) },
+        Control { ctl: Ctl::Drop, key: PRESET, rect: Rect::new(x0, y1 + 16.0, x0 + 106.0, y1 + 38.0) },
+    ];
+    let w = 47.0;
+    let left = x1 - w * sat_modules::groove::KNOBS.len() as f64;
+    for (i, k) in sat_modules::groove::KNOBS.iter().enumerate() {
+        let r = Rect::new(left + w * i as f64, y1, left + w * (i + 1) as f64, y1 + KNOB_ROW_H);
+        out.push(Control { ctl: Ctl::Knob, key: k.key, rect: r });
+    }
+    out
+}
+
+/// The width of a module's card, for a face that wants its own.
+pub fn width(kind: &str) -> Option<f64> {
+    match kind {
+        SCALE => Some(200.0),
+        GROOVE => Some(368.0),
+        _ => None,
+    }
+}
+
 /// The height of a module's face.
 pub fn height(kind: &str) -> f64 {
+    match kind {
+        SCALE => return KEYS_H + 66.0,
+        GROOVE => return STEPS_H + KNOB_ROW_H + 8.0,
+        _ => {}
+    }
     rows(kind).iter().map(row_h).sum::<f64>() + 4.0
 }
 
 /// Lays a module's face out between `x0` and `x1`, from `y`.
 pub fn layout(kind: &str, x0: f64, x1: f64, mut y: f64) -> Vec<Control> {
+    match kind {
+        SCALE => return scale_face(x0, x1, y + 2.0),
+        GROOVE => return groove_face(x0, x1, y + 2.0),
+        _ => {}
+    }
     let mut out = Vec::new();
     y += 2.0;
     for row in rows(kind) {
@@ -360,6 +431,19 @@ fn draw_seg(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, s: &Con
     let names = choices(m, s.key);
     let n = names.len().max(1);
     let sel = value(doc, m, s.key).round() as usize;
+    if g == Glyphs::Words {
+        let w = s.rect.width() / n as f64;
+        for (i, name) in names.iter().enumerate() {
+            let on = i == sel;
+            let x = s.rect.x0 + w * (i as f64 + 0.5);
+            let col = if on { c.text_max } else { c.text_secondary };
+            let tw = p.text(x, s.rect.center().y, name, &TextStyle::mono(9.5, col), Align::Center);
+            if on {
+                p.hline(x - tw / 2.0, x + tw / 2.0, s.rect.y1 - 1.0, c.text_max);
+            }
+        }
+        return;
+    }
     let t = s.toggles();
     if t != s.rect
         && let Some(spec) = sat_modules::spec(&m.kind, s.key)
@@ -376,7 +460,7 @@ fn draw_seg(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, s: &Con
         }
         let col = if on { c.text_max } else { c.text_secondary };
         match g {
-            Glyphs::Text => {
+            Glyphs::Text | Glyphs::Words => {
                 p.text(r.center().x, r.center().y, name, &TextStyle::mono(9.5, col), Align::Center);
             }
             Glyphs::Wave => wave_glyph(p, r.inset(-6.0), name, col),
@@ -445,13 +529,18 @@ fn response(mode: usize, f: f64, res: f64) -> f64 {
 
 fn draw_drop(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, d: &Control) {
     let c = &th.c;
-    let Some(spec) = sat_modules::spec(&m.kind, d.key) else { return };
+    let name = (d.key == PRESET).then(|| sat_modules::groove::of(doc, m).name);
+    let spec = sat_modules::spec(&m.kind, d.key);
+    if name.is_none() && spec.is_none() {
+        return;
+    }
     p.rrect(d.rect, 4.0, c.bg_field);
     let cy = d.rect.center().y;
-    let v = spec.show(value(doc, m, d.key));
+    let v = name.unwrap_or_else(|| spec.map_or(String::new(), |s| s.show(value(doc, m, d.key))));
+    let label = spec.map_or("", |s| s.label);
     // the label when there is room, else just the choice
     if d.rect.width() > 110.0 {
-        p.text(d.rect.x0 + 7.0, cy, spec.label, &TextStyle::mono(9.5, c.text_secondary), Align::Left);
+        p.text(d.rect.x0 + 7.0, cy, label, &TextStyle::mono(9.5, c.text_secondary), Align::Left);
         p.text(d.rect.x1 - 16.0, cy, &v, &TextStyle::mono(10.5, c.text_max), Align::Right);
     } else {
         p.text_fit(d.rect.x0 + 7.0, cy, &v, &TextStyle::mono(10.5, c.text_max), d.rect.width() - 22.0);
@@ -497,9 +586,110 @@ fn adsr_points(doc: &Document, m: &Module, r: Rect) -> [Point; 5] {
     [Point::new(r.x0, r.y1), Point::new(x1, r.y0), Point::new(x2, sy), Point::new(x3, sy), Point::new(x4, r.y1)]
 }
 
+/// The keys of an octave in `r`: each pitch class and its key, the white
+/// ones first (the black ones lie over them).
+pub fn octave(r: Rect) -> Vec<(u8, Rect)> {
+    let w = r.width() / 7.0;
+    let white = [0, 2, 4, 5, 7, 9, 11].iter().enumerate();
+    let mut out: Vec<(u8, Rect)> = white
+        .map(|(i, pc)| (*pc, Rect::new(r.x0 + w * i as f64, r.y0, r.x0 + w * (i + 1) as f64 - 1.0, r.y1)))
+        .collect();
+    for (pc, at) in [(1, 0.68), (3, 1.78), (6, 3.66), (8, 4.7), (10, 5.76)] {
+        let x = r.x0 + w * at;
+        out.push((pc, Rect::new(x, r.y0, x + w * 0.58, r.y0 + r.height() * 0.6)));
+    }
+    out
+}
+
+/// The pitch class of the key at `pt`.
+pub fn key_at(r: Rect, pt: Point) -> Option<u8> {
+    octave(r).into_iter().rev().find(|(_, k)| k.contains(pt)).map(|(pc, _)| pc)
+}
+
+fn draw_keys(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, r: Rect) {
+    let c = &th.c;
+    let (root, scale) = (value(doc, m, "root") as i32, value(doc, m, "scale") as usize);
+    for (i, (pc, k)) in octave(r).into_iter().enumerate() {
+        let black = i >= 7;
+        let lit = sat_dsp::scale::contains(pc as i32, root, scale);
+        // a black key covers the white ones it lies over
+        p.rect(k, if black { c.text_secondary } else { c.bg_well });
+        if pc as i32 == root {
+            p.rect(k, c.accent_warning);
+        } else if lit {
+            p.rect(k, c.accent_warning.alpha(if black { 0.55 } else { 0.3 }));
+        }
+        if black {
+            p.rect_stroke_px(k, c.bg_surface);
+        } else if lit {
+            let col = if pc as i32 == root { c.bg_well } else { c.text_strong };
+            let name = sat_dsp::scale::ROOTS[pc as usize];
+            p.text(k.center().x, k.y1 - 9.0, name, &TextStyle::mono(9.0, col), Align::Center);
+        }
+    }
+}
+
+/// How high a groove's step stands for its loudness.
+const LOUD: f64 = 0.6;
+
+/// Where step `i` of a groove stands in `r`: the top of its stem.
+fn step_top(r: Rect, i: usize, late: f32, loud: f32) -> Point {
+    let w = r.width() / sat_modules::groove::STEPS as f64;
+    Point::new(r.x0 + w * (i as f64 + late as f64), r.y1 - (loud as f64 * LOUD).clamp(0.05, 0.96) * r.height())
+}
+
+/// The step nearest to `pt` on a groove's display.
+pub fn step_at(r: Rect, pt: Point) -> usize {
+    let n = sat_modules::groove::STEPS;
+    let x = (pt.x - r.x0) / r.width() * n as f64;
+    (x - 0.1).round().clamp(0.0, (n - 1) as f64) as usize
+}
+
+/// The shift and accent that put step `i` of groove `m` under `pt`, with its
+/// knobs as they are.
+pub fn step_for(doc: &Document, m: &Module, r: Rect, i: usize, pt: Point) -> (f32, f32) {
+    use sat_modules::groove::{SHIFT, STEPS};
+    let k = |key| value(doc, m, key);
+    let undo = |v: f32, by: f32| if by.abs() < 0.05 { v } else { v / by };
+    let late = ((pt.x - r.x0) / r.width() * STEPS as f64 - i as f64) as f32;
+    let loud = ((r.y1 - pt.y) / r.height() / LOUD) as f32 - 1.0;
+    (
+        undo(late, k("timing") * k("amount")).clamp(SHIFT.0, SHIFT.1),
+        undo(loud, k("velocity") * k("amount")).clamp(-1.0, 1.0),
+    )
+}
+
+fn draw_steps(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, r: Rect) {
+    let c = &th.c;
+    let n = sat_modules::groove::STEPS;
+    let resolved = sat_modules::macros::resolved(doc, m);
+    p.rect(r, c.bg_well);
+    let w = r.width() / n as f64;
+    let col = c.accent_warning;
+    for i in 0..n {
+        let x = r.x0 + w * i as f64;
+        if i > 0 {
+            p.vline(x, r.y0, r.y1, th.tint(if i % 4 == 0 { 40 } else { 12 }));
+        }
+        let (late, loud) = sat_modules::groove::step(&resolved, i);
+        let top = step_top(r, i, late, loud);
+        // how far off its place it plays
+        if (top.x - x).abs() > 0.5 {
+            p.rect(Rect::new(x.min(top.x), top.y, x.max(top.x), r.y1), col.alpha(0.25));
+        }
+        p.rect(Rect::new(top.x, top.y, top.x + 2.0, r.y1), col);
+        p.rect(Rect::new(top.x, top.y, top.x + 7.0, top.y + 2.0), col);
+    }
+}
+
 fn draw_graph(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, gc: &Control, g: Graph) {
     let c = &th.c;
     let doc = cx.doc;
+    match g {
+        Graph::Keys => return draw_keys(p, th, doc, m, gc.rect),
+        Graph::Steps => return draw_steps(p, th, doc, m, gc.rect),
+        _ => {}
+    }
     p.rrect(gc.rect, 4.0, th.c.bg_well);
     let r = gc.rect.inset(-6.0);
     // a faint grid
@@ -588,6 +778,7 @@ fn draw_graph(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, gc: &Co
             ];
             p.polyline(&pts, 1.5, accent);
         }
+        Graph::Keys | Graph::Steps => {}
     }
     for (_, _, at) in handles(doc, m, gc) {
         p.circle(at, 3.5, c.text_max);
@@ -618,6 +809,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_groove_step_goes_where_it_is_dragged() {
+        let mut doc = Document::new(1);
+        let (t, op) = sat_doc::Op::add_track("t", None, 0);
+        sat_doc::apply(&mut doc, op).unwrap();
+        let zone = doc.tracks[&t].source_zone.unwrap();
+        let (id, op) = sat_modules::add_module(&doc, zone, GROOVE, (0.0, 0.0));
+        sat_doc::apply(&mut doc, op).unwrap();
+        let r = Rect::new(0.0, 0.0, 320.0, 100.0);
+        let pt = Point::new(20.0 * 5.0 + 6.0, 30.0);
+        assert_eq!(step_at(r, pt), 5);
+        let (s, v) = step_for(&doc, &doc.modules[&id], r, 5, pt);
+        let mut m = sat_modules::macros::resolved(&doc, &doc.modules[&id]);
+        let (sk, vk) = sat_modules::groove::step_keys(5);
+        m.params.insert(sk.into(), s);
+        m.params.insert(vk.into(), v);
+        let (late, loud) = sat_modules::groove::step(&m, 5);
+        let at = step_top(r, 5, late, loud);
+        assert!((at - pt).hypot() < 1.0, "{at:?}");
+        // the keys: black ones lie over white ones
+        assert_eq!(key_at(r, Point::new(10.0, 90.0)), Some(0));
+        assert_eq!(key_at(r, Point::new(40.0, 10.0)), Some(1));
+        assert_eq!(key_at(r, Point::new(40.0, 90.0)), Some(0));
+    }
+
+    #[test]
     fn every_patch_fx_and_note_module_gets_a_face() {
         use sat_modules::{fx, instrument, notefx};
         let kinds = instrument::MODULES.iter().chain(fx::MODULES.iter()).chain(notefx::MODULES.iter());
@@ -629,7 +845,9 @@ mod tests {
             // every parameter has a control
             let c = layout(k, 0.0, 156.0, 0.0);
             for s in sat_modules::params_of(k) {
-                assert!(c.iter().any(|c| c.key == s.key), "{k}.{}", s.key);
+                let shared =
+                    s.key == sat_modules::shared::SHARE && share(k, Rect::new(0.0, 0.0, 156.0, 24.0)).is_some();
+                assert!(shared || c.iter().any(|c| c.key == s.key), "{k}.{}", s.key);
             }
             assert!(c.iter().all(|c| c.rect.y1 <= height(k) + 0.5), "{k} fits its height");
         }

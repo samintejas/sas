@@ -169,6 +169,9 @@ pub enum Op {
     DuplicateClip { src: ClipId, id: ClipId, cable: Option<CableId> },
     /// Turns a source module on or off in a clip (see [`crate::Clip::sources`]).
     SetClipSource { clip: ClipId, module: ModuleId, on: bool },
+    /// Lets a clip's notes through a note processor unchanged, or not (see
+    /// [`crate::Clip::thru`]).
+    SetClipThru { clip: ClipId, module: ModuleId, thru: bool },
     /// Sets how a clip answers to the clip launcher.
     SetClipLaunch { clip: ClipId, launch: ClipLaunch },
     /// Makes a clip an audio clip (takes and comp), or a notes clip with `None`.
@@ -223,6 +226,8 @@ pub enum Op {
     SetLoop { range: LoopRange },
     /// Sets the project's key (root 0–11; scale indexes the scale list).
     SetKey { key: Key },
+    /// Sets the project's groove.
+    SetGroove { groove: Groove },
     /// Sets how long launches in the clip launcher wait.
     SetLaunchQuant { quant: LaunchQuant },
     /// Maps a controller knob to a value (dropping any other knob mapped to
@@ -367,9 +372,10 @@ fn drop_module(d: &mut Document, m: ModuleId) {
     let hit = |t: &ParamTarget| matches!(t, ParamTarget::Module { module, .. } if *module == m);
     d.clips.update_where(|c| c.snapshot.keys().any(hit), |c| c.snapshot.retain(|t, _| !hit(t)));
     d.clips.update_where(
-        |c| c.sources.contains(&m),
+        |c| c.sources.contains(&m) || c.thru.contains(&m),
         |c| {
             c.sources.remove(&m);
+            c.thru.remove(&m);
         },
     );
     drop_auto_clips(d, hit);
@@ -982,6 +988,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     envelopes: OrdMap::new(),
                     auto: None,
                     sources: OrdSet::new(),
+                    thru: OrdSet::new(),
                     launch: ClipLaunch::default(),
                 },
             );
@@ -1253,6 +1260,20 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             // the launcher reads it as it launches: nothing to recompile
             Cosmetic
         }
+        Op::SetClipThru { clip, module, thru } => {
+            let c = d.clips.get(&clip).ok_or_else(|| nf("clip", clip))?;
+            let m = d.modules.get(&module).ok_or_else(|| nf("module", module))?;
+            if d.tracks.get(&c.track).and_then(|t| t.source_zone) != Some(m.zone) {
+                return Err(OpError::NotAllowed("a clip plays through modules of its own track"));
+            }
+            let c = d.clips.get_mut(&clip).expect("checked");
+            if thru {
+                c.thru.insert(module);
+            } else {
+                c.thru.remove(&module);
+            }
+            Structure
+        }
         Op::SetClipSource { clip, module, on } => {
             let c = d.clips.get(&clip).ok_or_else(|| nf("clip", clip))?;
             let m = d.modules.get(&module).ok_or_else(|| nf("module", module))?;
@@ -1373,6 +1394,13 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             }
             d.key = key;
             // sources may follow the key, so recompile
+            Structure
+        }
+        Op::SetGroove { groove } => {
+            for v in groove.values.values() {
+                finite(*v, "groove")?;
+            }
+            d.groove = groove;
             Structure
         }
         Op::SetLaunchQuant { quant } => {

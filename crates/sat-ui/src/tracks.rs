@@ -212,6 +212,9 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
         for m in c.sources.iter().filter_map(|m| ids.modules.get(m)) {
             ops.push(Op::SetClipSource { clip: n, module: *m, on: true });
         }
+        for m in c.thru.iter().filter_map(|m| ids.modules.get(m)) {
+            ops.push(Op::SetClipThru { clip: n, module: *m, thru: true });
+        }
     }
     // the arrangement and the session
     for p in doc.placements.values() {

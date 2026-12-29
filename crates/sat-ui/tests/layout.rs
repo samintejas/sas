@@ -485,15 +485,11 @@ mod roll {
     }
 
     #[test]
-    fn the_key_chooser_hits_roots_and_scales() {
+    fn the_key_buttons_hit_where_drawn() {
         let d = fixture();
-        let open = RollView { key_menu: true, ..Default::default() };
+        let open = RollView::default();
         let g = geometry(&d.doc, Some(d.selected), None, panel(), &open).unwrap();
         let (_, notes) = clip_notes(&d.doc, d.selected, None);
-        assert_eq!(g.hit(&notes, g.key.center()), RollHit::KeyButton);
-        let m = g.key_menu.as_ref().unwrap();
-        assert_eq!(g.hit(&notes, m.roots[9].center()), RollHit::Root(9));
-        assert_eq!(g.hit(&notes, m.scales[2].center()), RollHit::Scale(2));
         assert_eq!(g.hit(&notes, g.fold.center()), RollHit::Fold);
         assert_eq!(g.hit(&notes, g.in_key.center()), RollHit::InKey);
     }

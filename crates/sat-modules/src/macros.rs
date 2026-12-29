@@ -21,10 +21,11 @@ pub fn value_at(spec: &ParamSpec, bind: &MacroBind, v: f32) -> f32 {
     spec.at(pos as f64)
 }
 
-/// `m` with every macro-bound parameter set to the value its macro gives it.
+/// `m` with the settings it shares with the project, and every macro-bound parameter set to the value its macro gives it.
 pub fn resolved(doc: &Document, m: &Module) -> Module {
     let Some(g) = doc.zones.get(&m.zone) else { return m.clone() };
     let mut out = m.clone();
+    crate::shared::overlay(doc, &mut out);
     for (i, s) in g.slots.iter() {
         let v = g.macros[*i as usize];
         for b in s.binds.iter().filter(|b| b.module == m.id) {
@@ -42,7 +43,10 @@ pub fn value(doc: &Document, module: ModuleId, key: &str) -> Option<f32> {
     let spec = crate::spec(&m.kind, key)?;
     Some(match bound(doc, module, key) {
         Some((i, b)) => value_at(spec, &b, doc.zones[&m.zone].macros[i as usize]),
-        None => spec.clamp(m.params.get(key).copied().unwrap_or(spec.default)),
+        None => match crate::shared::value(doc, m, key) {
+            Some(v) => spec.clamp(v),
+            None => spec.clamp(m.params.get(key).copied().unwrap_or(spec.default)),
+        },
     })
 }
 

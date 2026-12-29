@@ -112,6 +112,12 @@ impl App {
                     self.pop = None;
                 }
             }
+            (PopHit::Commit, Pop::Clip(c)) => {
+                if let Some(ops) = sat_modules::groove::commit(self.history.doc(), c) {
+                    self.edit("write groove", ops);
+                    self.say("the groove is in the notes now, and off for this clip".into());
+                }
+            }
             (PopHit::Launch(h), _) => self.press_launch_section(h, pt, double),
             (PopHit::Mod(h), _) => self.press_mod_section(h, pt, double),
             _ => {}

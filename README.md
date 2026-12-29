@@ -280,7 +280,11 @@ the budget the demo set takes, per callback size:
 | patch: the tidy icon and the zoom at the bottom right, F | set the modules out in the order the signal runs; full size, or the whole patch in view (a patch opens with all of it in view) |
 | patch: click a module that makes notes (piano roll, euclid, chords…) | its editor in the bottom panel |
 | patch: right-click a knob: modulation… ; right-click a source of modulation: what it moves… | a card with what moves the knob and how far, or every knob the source moves |
-| the length button in a note editor's header, or right-click a clip: clip settings | a card with the clip's length, loop and launch settings, and capture to piano roll: write down what a generator plays as notes to edit, and switch it off in this clip |
+| scale and groove modules: project, own | use the setting the whole song shares (a change in one shows in every module set to project), or one for this patch only, which starts as a copy |
+| scale module: click a key, its root and scale, notes: stay or move | set the scale; with move, the notes already written keep their step of the scale when it changes. The piano roll, the chord builder and the turing follow the track's scale module, or else the project's scale |
+| groove module: its name, drag a step, its knobs | pick a groove (straight, mpc, swing, late snare…) or take the timing and accents of the picked clip; place each sixteenth later or earlier, louder or softer; pull notes onto the grid first, and set how much of the timing, accents and chance to use |
+| patch: the dot on a note module | switch it on or off in the picked clip: a generator stops playing, a note effect lets the notes through as they are |
+| the length button in a note editor's header, or right-click a clip: clip settings | a card with the clip's length, loop and launch settings, and capture to piano roll: write down what a generator plays as notes to edit, and switch it off in this clip; write the groove into the notes does the same with a groove |
 | double-click a mixer strip, a track header or a session column header | open that track's grid (double-click opens a track's instrument, a bus's fx) |
 | click a mixer strip while a patch is shown | the patch follows to that track |
 | Esc in a grid with nothing selected | back to the arrangement or session it was opened from |

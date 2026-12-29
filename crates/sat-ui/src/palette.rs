@@ -38,6 +38,8 @@ pub enum Action {
     Loop,
     /// Set the tempo at the playhead, in hundredths of a bpm.
     Tempo(u32),
+    /// Set the project's scale.
+    Key(sat_doc::Key),
     /// The metronome on or off.
     Metronome,
     /// MIDI map mode on or off.
@@ -144,6 +146,13 @@ pub fn entries(doc: &Document) -> Vec<Entry> {
         Entry { label: "new project".into(), hint: "ctrl n", action: Action::NewProject },
         Entry { label: "open project…".into(), hint: "ctrl o", action: Action::Open },
     ]);
+    for scale in 0..sat_dsp::scale::NAMES.len() as u8 {
+        for root in 0..12 {
+            let key = sat_doc::Key { root, scale };
+            let label = format!("project scale · {}", crate::piano_roll::key_label(key));
+            out.push(Entry { label, hint: "", action: Action::Key(key) });
+        }
+    }
     out
 }
 

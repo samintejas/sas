@@ -304,8 +304,6 @@ pub struct RollView {
     pub fold: bool,
     /// Drawn and moved notes stay in the key.
     pub in_key: bool,
-    /// The key chooser is open.
-    pub key_menu: bool,
     /// What the lane under the notes edits.
     pub lane: RollLane,
     /// The page open beside the notes.
@@ -430,7 +428,6 @@ impl Default for RollView {
             x0: Ticks::ZERO,
             fold: false,
             in_key: false,
-            key_menu: false,
             lane: RollLane::Velocity,
             side: None,
             random: Randomize::default(),
@@ -501,12 +498,6 @@ pub enum RollHit {
     },
     /// The bend lane's range label: show more or less.
     BendRange,
-    /// The key button: open or close the key chooser.
-    KeyButton,
-    /// A root in the key chooser (0–11).
-    Root(u8),
-    /// A scale in the key chooser.
-    Scale(u8),
     /// The fold button.
     Fold,
     /// The "in key" button.
@@ -583,14 +574,10 @@ pub struct RollGeom {
     pub snap: Rect,
     /// The button that opens the quantize page.
     pub quantise: Rect,
-    /// The key button.
-    pub key: Rect,
     /// The fold button.
     pub fold: Rect,
     /// The "in key" button.
     pub in_key: Rect,
-    /// The key chooser, when open: its panel, its roots and its scales.
-    pub key_menu: Option<KeyMenu>,
     /// The lane chooser, left of the lane under the notes.
     pub lanes: [(RollLane, Rect); 9],
     /// The note curves the lane edits.
@@ -762,43 +749,6 @@ impl QuantPanel {
     }
 }
 
-/// The key chooser under the key button.
-#[derive(Debug, Clone, PartialEq)]
-pub struct KeyMenu {
-    /// The whole panel.
-    pub rect: Rect,
-    /// A chip per root, c to b.
-    pub roots: Vec<Rect>,
-    /// A chip per scale, in `sat_dsp::scale::NAMES` order.
-    pub scales: Vec<Rect>,
-}
-
-impl KeyMenu {
-    fn new(below: Rect) -> KeyMenu {
-        let (cw, ch, gap) = (30.0, 22.0, 4.0);
-        let x0 = below.x0;
-        let y0 = below.y1 + 6.0;
-        let roots: Vec<Rect> = (0..12)
-            .map(|i| {
-                let x = x0 + 10.0 + i as f64 * (cw + gap);
-                Rect::new(x, y0 + 10.0, x + cw, y0 + 10.0 + ch)
-            })
-            .collect();
-        let sw = (12.0 * (cw + gap) - gap - 3.0 * gap) / 4.0;
-        let scales: Vec<Rect> = (0..sat_dsp::scale::NAMES.len())
-            .map(|i| {
-                let (col, row) = ((i % 4) as f64, (i / 4) as f64);
-                let x = x0 + 10.0 + col * (sw + gap);
-                let y = y0 + 10.0 + ch + 10.0 + row * (ch + gap);
-                Rect::new(x, y, x + sw, y + ch)
-            })
-            .collect();
-        let bottom = scales.last().map_or(y0 + 60.0, |r| r.y1) + 10.0;
-        let rect = Rect::new(x0, y0, x0 + 20.0 + 12.0 * (cw + gap) - gap, bottom);
-        KeyMenu { rect, roots, scales }
-    }
-}
-
 /// The notes the clip panel edits for `clip`: the pattern of the source tab
 /// `pick` when it is one of the clip's, else of the module that feeds it (or
 /// of the head of the note-processor chain that does).
@@ -841,9 +791,9 @@ pub fn geometry(
     let roll_right = r.x1 - if view.side.is_some() { SIDE_W } else { 0.0 };
     let area = Rect::new(r.x0, r.y0 + TABS_H, roll_right, r.y1);
     let ins = Rect::new(roll_right, area.y0, r.x1, r.y1);
-    let layout = RollLayout::with(area, clip, &notes, view.lo, view.row_h, view.zoom, view.x0, doc.key, view.fold);
-    let key = at(bar.x0 + 64.0, 112.0);
-    let fold = at(key.x1 + 4.0, 74.0);
+    let key = sat_modules::shared::key_of(doc, clip.track);
+    let layout = RollLayout::with(area, clip, &notes, view.lo, view.row_h, view.zoom, view.x0, key, view.fold);
+    let fold = at(bar.x0 + 64.0, 122.0);
     let in_key = at(fold.x1 + 4.0, 52.0);
     let dice = at(bar.x1 - 30.0, 26.0);
     let lanes = lane_chooser(&layout, area);
@@ -878,10 +828,8 @@ pub fn geometry(
         tools: [(Tool::Draw, at(bar.x0, 26.0)), (Tool::Select, at(bar.x0 + 28.0, 26.0))],
         snap: at(bar.x1 - 194.0, 78.0),
         quantise: at(bar.x1 - 112.0, 76.0),
-        key,
         fold,
         in_key,
-        key_menu: view.key_menu.then(|| KeyMenu::new(key)),
         lanes,
         curves,
         envelope,
@@ -1027,20 +975,6 @@ impl RollGeom {
             if m.rect.contains(pt) {
                 return RollHit::Nothing;
             }
-        }
-        if let Some(m) = &self.key_menu {
-            if let Some(i) = m.roots.iter().position(|r| r.contains(pt)) {
-                return RollHit::Root(i as u8);
-            }
-            if let Some(i) = m.scales.iter().position(|r| r.contains(pt)) {
-                return RollHit::Scale(i as u8);
-            }
-            if m.rect.contains(pt) {
-                return RollHit::Nothing;
-            }
-        }
-        if self.key.contains(pt) {
-            return RollHit::KeyButton;
         }
         if self.fold.contains(pt) {
             return RollHit::Fold;
@@ -1359,8 +1293,8 @@ pub fn draw(
     }
     button(p, th, geom.snap, &snap_label(view.snap));
     crate::area::button(p, th, geom.quantise, "quantize", view.side == Some(SidePage::Quantize));
-    crate::area::button(p, th, geom.key, &key_label(doc.key), view.key_menu);
-    crate::area::button(p, th, geom.fold, "scale rows", view.fold && doc.key.scale != 0);
+    let key = geom.layout.key;
+    crate::area::button(p, th, geom.fold, &format!("{} rows", key_label(key)), view.fold && key.scale != 0);
     crate::area::button(p, th, geom.in_key, "in key", view.in_key);
     let random = view.side == Some(SidePage::Random);
     crate::area::widget(p, th, geom.dice, random);
@@ -1646,9 +1580,6 @@ pub fn draw(
             draw_quant(p, th, qp, view, &notes);
         }
     }
-    if let Some(m) = &geom.key_menu {
-        draw_key_menu(p, th, m, doc.key);
-    }
     if let Some(m) = &geom.cc_menu {
         draw_cc_menu(p, th, m, view.cc.as_ref());
     }
@@ -1792,21 +1723,6 @@ fn draw_cc_menu(p: &mut Painter<'_>, th: &Theme, m: &CcMenu, on: Option<&ParamTa
                 p.text(e.rect.x0 + 10.0, cy, &e.label, &TextStyle::mono(10.5, col), Align::Left);
             }
         }
-    }
-}
-
-fn draw_key_menu(p: &mut Painter<'_>, th: &Theme, m: &KeyMenu, key: Key) {
-    let c = &th.c;
-    p.rrect(m.rect.inflate(1.0, 1.0), 7.0, Rgba::new(0, 0, 0, 120));
-    p.rrect(m.rect, 6.0, c.bg_raised);
-    p.rrect_stroke(m.rect.inset(-0.5), 6.0, 1.0, c.border_strong);
-    for (i, r) in m.roots.iter().enumerate() {
-        let on = key.root as usize == i;
-        crate::area::button(p, th, *r, sat_dsp::scale::ROOTS[i], on);
-    }
-    for (i, r) in m.scales.iter().enumerate() {
-        let on = key.scale as usize == i;
-        crate::area::button(p, th, *r, sat_dsp::scale::NAMES[i], on);
     }
 }
 

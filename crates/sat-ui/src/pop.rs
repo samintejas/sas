@@ -42,6 +42,8 @@ pub enum PopHit {
     Loop,
     /// Writes what a generator plays into a piano roll.
     Capture(ModuleId),
+    /// Writes the groove the clip plays with into its notes.
+    Commit,
     /// A launch setting.
     Launch(LaunchHit),
     /// A modulation.
@@ -68,6 +70,8 @@ pub struct PopLayout {
     pub looped: Option<Rect>,
     /// The capture row, for the generator the clip panel edits.
     pub capture: Option<(ModuleId, Rect)>,
+    /// The row that writes the clip's groove into its notes.
+    pub commit: Option<Rect>,
     /// The launch settings.
     pub launch: Option<LaunchSection>,
     /// The modulation list.
@@ -88,7 +92,9 @@ pub fn layout(doc: &Document, v: &PopView, pick: Option<ModuleId>, window: Rect)
             let captures = crate::panel::panel_source(doc, id, pick)
                 .filter(|_| clip.audio.is_none() && !clip.is_auto())
                 .filter(|m| doc.modules.get(m).is_some_and(|m| m.kind != sat_modules::PIANO_ROLL));
-            let rows = if captures.is_some() { 3.0 } else { 2.0 };
+            let grooves = sat_modules::groove::commit(doc, id).is_some();
+            let last = 2.0 + f64::from(captures.is_some());
+            let rows = last + f64::from(grooves);
             let rect = place(2.0 * PAD + rows * ROW_H + launch_inspector::height(doc, id));
             let row = |i: f64| {
                 let y = rect.y0 + PAD + i * ROW_H;
@@ -102,6 +108,7 @@ pub fn layout(doc: &Document, v: &PopView, pick: Option<ModuleId>, window: Rect)
                 length: Some((len, button(len.x1 - 48.0), button(len.x1 - 24.0))),
                 looped: Some(row(1.0)),
                 capture: captures.map(|m| (m, row(2.0))),
+                commit: grooves.then(|| row(last)),
                 launch: Some(launch_inspector::layout(doc, id, rect.x0, rect.x1, rect.y0 + PAD + rows * ROW_H)),
                 mods: None,
             })
@@ -111,7 +118,16 @@ pub fn layout(doc: &Document, v: &PopView, pick: Option<ModuleId>, window: Rect)
             doc.modules.get(&m)?;
             let rect = place(mod_inspector::height(doc, f));
             let mods = Some(mod_inspector::layout(doc, f, rect.x0, rect.x1, rect.y0));
-            Some(PopLayout { what: v.what, rect, length: None, looped: None, capture: None, launch: None, mods })
+            Some(PopLayout {
+                what: v.what,
+                rect,
+                length: None,
+                looped: None,
+                capture: None,
+                commit: None,
+                launch: None,
+                mods,
+            })
         }
     }
 }
@@ -135,6 +151,9 @@ impl PopLayout {
         }
         if let Some((m, _)) = self.capture.filter(|(_, r)| r.contains(pt)) {
             return Some(PopHit::Capture(m));
+        }
+        if self.commit.is_some_and(|r| r.contains(pt)) {
+            return Some(PopHit::Commit);
         }
         if let Some(h) = self.launch.as_ref().and_then(|l| l.hit(pt)) {
             return Some(PopHit::Launch(h));
@@ -180,6 +199,9 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &PopLayout, poin
         p.text(looped.x1 - 8.0, looped.center().y, if clip.looped { "on" } else { "off" }, &value, Align::Right);
         if let Some((_, r)) = l.capture {
             row(p, r, "capture to a piano roll");
+        }
+        if let Some(r) = l.commit {
+            row(p, r, "write the groove into the notes");
         }
     }
     if let Some(s) = &l.launch {
