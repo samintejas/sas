@@ -33,7 +33,7 @@ use clap_sys::version::CLAP_VERSION;
 use sat_engine::{PlugEvent, Transport};
 
 use super::window::Parent;
-use super::{Audio, BUILTIN, Block, Main, Set, Wish};
+use super::{Audio, BUILTIN, Block, Halves, Main, Set, Wish};
 use crate::shm::{MAX_EVENTS, MAX_PARAMS};
 use crate::{ParamInfo, split_spec};
 
@@ -52,10 +52,12 @@ struct Asked {
     /// Wants its parameters flushed.
     flush: AtomicBool,
     wishes: Mutex<Vec<Wish>>,
-    /// Timers: id, period, when it is due.
-    timers: Mutex<(u32, Vec<(u32, Duration, Instant)>)>,
+    timers: Mutex<Timers>,
     fds: Mutex<Vec<(i32, u32)>>,
 }
+
+/// The last id given out, then each timer: id, period, when it is due.
+type Timers = (u32, Vec<(u32, Duration, Instant)>);
 
 impl Asked {
     fn wish(&self, w: Wish) {
@@ -321,7 +323,8 @@ impl Library {
             (None, &crate::testplug::ENTRY)
         } else {
             // SAFETY: per the caller.
-            let lib = unsafe { libloading::Library::new(crate::scan::library(path)) }.map_err(|e| format!("cannot load {path}: {e}"))?;
+            let lib = unsafe { libloading::Library::new(crate::scan::library(path)) }
+                .map_err(|e| format!("cannot load {path}: {e}"))?;
             let sym: *const clap_plugin_entry = unsafe {
                 *lib.get::<*const clap_plugin_entry>(b"clap_entry\0")
                     .map_err(|e| format!("{path} is not a CLAP plugin: {e}"))?
@@ -400,7 +403,7 @@ pub(crate) unsafe fn scan(path: &str) -> Result<Vec<crate::scan::Found>, String>
 ///
 /// # Safety
 /// Runs the plugin's code; on the main thread.
-pub(crate) unsafe fn load(spec: &str, rate: f64, max_block: usize) -> Result<(Box<dyn Main>, Box<dyn Audio>), String> {
+pub(crate) unsafe fn load(spec: &str, rate: f64, max_block: usize) -> Result<Halves, String> {
     MAIN.set(true);
     let (path, id) = split_spec(spec);
     // SAFETY: a CLAP library, used as the spec says.
@@ -468,9 +471,8 @@ impl ClapMain {
 
     unsafe fn activate(&self) -> Result<(), String> {
         // SAFETY: an initialised plugin that is not active.
-        let ok = unsafe {
-            (*self.plugin).activate.is_some_and(|a| a(self.plugin, self.rate, 1, self.max_block as u32))
-        };
+        let ok =
+            unsafe { (*self.plugin).activate.is_some_and(|a| a(self.plugin, self.rate, 1, self.max_block as u32)) };
         if ok { Ok(()) } else { Err(format!("{} failed to activate", self.name)) }
     }
 
@@ -564,9 +566,13 @@ impl Main for ClapMain {
                 name: cstr(info.name.as_ptr()),
                 group: cstr(info.module.as_ptr()),
                 default: r.share(info.default_value),
+                now: 0.0,
                 shown: info.flags & hidden == 0,
             });
             self.params.push(r);
+        }
+        for p in &mut out {
+            p.now = unsafe { self.value(p.id) }.unwrap_or(p.default);
         }
         out
     }
@@ -632,8 +638,8 @@ impl Main for ClapMain {
             }
         }
         if !due.is_empty()
-            && let Some(f) = unsafe { self.ext::<clap_plugin_timer_support>(CLAP_EXT_TIMER_SUPPORT) }
-                .and_then(|e| e.on_timer)
+            && let Some(f) =
+                unsafe { self.ext::<clap_plugin_timer_support>(CLAP_EXT_TIMER_SUPPORT) }.and_then(|e| e.on_timer)
         {
             due.into_iter().for_each(|id| unsafe { f(self.plugin, id) });
         }
@@ -777,9 +783,7 @@ struct ClapAudio {
     asked: Arc<Asked>,
     params: Vec<Range>,
     #[allow(clippy::type_complexity)]
-    flush: Option<
-        unsafe extern "C" fn(*const clap_plugin, *const clap_input_events, *const clap_output_events),
-    >,
+    flush: Option<unsafe extern "C" fn(*const clap_plugin, *const clap_input_events, *const clap_output_events)>,
     ins: Vec<Port>,
     outs: Vec<Port>,
     /// It has a note input, and takes MIDI alone.
@@ -816,7 +820,11 @@ impl ClapAudio {
             },
         };
         let midi = |at, a: u8, b: u8, c: u8| AnyEvent {
-            midi: clap_event_midi { header: header::<clap_event_midi>(at, CLAP_EVENT_MIDI), port_index: 0, data: [a, b, c] },
+            midi: clap_event_midi {
+                header: header::<clap_event_midi>(at, CLAP_EVENT_MIDI),
+                port_index: 0,
+                data: [a, b, c],
+            },
         };
         let seven = |x: f32| (x.clamp(0.0, 1.0) * 127.0).round() as u8;
         let ev = match e.kind {
@@ -953,9 +961,9 @@ impl Audio for ClapAudio {
             match p.ptrs.len() {
                 0 => {}
                 1 => {
-                    for k in 0..n {
+                    for (k, v) in p.bufs[0][..n].iter_mut().enumerate() {
                         // SAFETY: `n` samples each, per the caller.
-                        p.bufs[0][k] = unsafe { (*b.input[0].add(k) + *b.input[1].add(k)) * 0.5 };
+                        *v = unsafe { (*b.input[0].add(k) + *b.input[1].add(k)) * 0.5 };
                     }
                     p.ptrs[0] = p.bufs[0].as_mut_ptr();
                 }
@@ -965,9 +973,9 @@ impl Audio for ClapAudio {
                 }
             }
         }
-        for k in 0..2 {
+        for out in b.output {
             // SAFETY: as above. A plugin that writes nothing is silent.
-            unsafe { ptr::write_bytes(b.output[k], 0, n) };
+            unsafe { ptr::write_bytes(out, 0, n) };
         }
         if self.ins.is_empty() {
             self.outs.iter_mut().flat_map(|p| &mut p.bufs).for_each(|b| b[..n].fill(0.0));

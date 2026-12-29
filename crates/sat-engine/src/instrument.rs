@@ -24,10 +24,10 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 use crate::latency::Line;
 use crate::plugged::{Late, Plugged};
 use crate::sampler::{Sample, Sampler};
-use crate::transport::Transport;
 use crate::sequencer::{Cue, Sequencer, SessionClip};
 use crate::synth::NoteEvent;
 use crate::touch::{Touch, TouchCurves};
+use crate::transport::Transport;
 
 /// Most modules in a patch.
 pub const MAX_MODS: usize = 32;
@@ -1041,7 +1041,8 @@ impl Instrument {
     /// its [`Keys`] let through (their own note events are dropped).
     /// Parameters of layer `i` are slot `i` (see [`Instrument::set_param`]).
     pub fn layered(events: Vec<NoteEvent>, layers: Vec<(Instrument, Keys)>) -> Instrument {
-        let layers = layers.into_iter().map(|(i, keys)| Layer { engine: i.engine, keys, out: None, late: None }).collect();
+        let layers =
+            layers.into_iter().map(|(i, keys)| Layer { engine: i.engine, keys, out: None, late: None }).collect();
         Instrument::with(events, Engine::Layers(layers))
     }
 

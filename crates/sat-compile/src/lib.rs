@@ -2226,23 +2226,25 @@ fn compile_inner(
                         }
                     }
                 }
-                let inst = build_instrument(doc, tr, events, sounds, &mut taps, &link, plugins, max_block).map(|(kind, targets)| {
-                    let id = nid(t, SALT_SYNTH);
-                    for (target, param) in targets {
-                        params.insert(target, (id, param, Conv::Same));
-                    }
-                    let clips = session_clips(doc, t, &tempo, sample_rate, &link.lanes, &mut book);
-                    let kind = match kind {
-                        NodeKind::Instrument(i) => {
-                            NodeKind::Instrument(Box::new(i.with_clips(clips).with_curves(book.out.into())))
+                let inst = build_instrument(doc, tr, events, sounds, &mut taps, &link, plugins, max_block).map(
+                    |(kind, targets)| {
+                        let id = nid(t, SALT_SYNTH);
+                        for (target, param) in targets {
+                            params.insert(target, (id, param, Conv::Same));
                         }
-                        NodeKind::Synth(s) => NodeKind::Synth(Box::new(s.with_clips(clips))),
-                        k => k,
-                    };
-                    players.insert(t, id);
-                    b.node(id, kind, vec![]);
-                    id
-                });
+                        let clips = session_clips(doc, t, &tempo, sample_rate, &link.lanes, &mut book);
+                        let kind = match kind {
+                            NodeKind::Instrument(i) => {
+                                NodeKind::Instrument(Box::new(i.with_clips(clips).with_curves(book.out.into())))
+                            }
+                            NodeKind::Synth(s) => NodeKind::Synth(Box::new(s.with_clips(clips))),
+                            k => k,
+                        };
+                        players.insert(t, id);
+                        b.node(id, kind, vec![]);
+                        id
+                    },
+                );
                 let segs = placed_audio(doc, t, &tempo, sample_rate, &mut heard);
                 let clips = session_audio(doc, t, &tempo, sample_rate, &mut heard);
                 let audio = (!segs.is_empty() || !clips.is_empty()).then(|| {

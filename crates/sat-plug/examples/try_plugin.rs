@@ -32,7 +32,14 @@ fn main() {
         Ok(h) => h,
         Err(e) => return println!("failed: {e}"),
     };
-    println!("{} loaded in {:?}: {} parameters, latency {}, editor {}", h.hello.name, t.elapsed(), h.hello.params.len(), h.hello.latency, h.hello.editor);
+    println!(
+        "{} loaded in {:?}: {} parameters, latency {}, editor {}",
+        h.hello.name,
+        t.elapsed(),
+        h.hello.params.len(),
+        h.hello.latency,
+        h.hello.editor
+    );
     println!("window: {:?}", h.ask(Do::Open(format!("{} - try", h.hello.name))));
     let mut p = h.processor();
     let (mut n, mut peak, mut missed, mut busy, mut shown) = (0usize, 0f32, 0, Duration::ZERO, 0);
@@ -63,9 +70,18 @@ fn main() {
         let due = Duration::from_secs_f64(n as f64 * BLOCK as f64 / RATE);
         std::thread::sleep(due.saturating_sub(start.elapsed()));
     }
-    println!("{n} blocks, {missed} missed, {:.1}% busy, peak {peak:.3}, {:?}", busy.as_secs_f64() / start.elapsed().as_secs_f64() * 100.0, h.status());
+    println!(
+        "{n} blocks, {missed} missed, {:.1}% busy, peak {peak:.3}, {:?}",
+        busy.as_secs_f64() / start.elapsed().as_secs_f64() * 100.0,
+        h.status()
+    );
     let state = std::env::temp_dir().join("sat-try.state");
-    println!("state: {:?}, {} bytes, back: {:?}", h.save_state(&state), std::fs::metadata(&state).map_or(0, |m| m.len()), h.load_state(&state));
+    println!(
+        "state: {:?}, {} bytes, back: {:?}",
+        h.save_state(&state),
+        std::fs::metadata(&state).map_or(0, |m| m.len()),
+        h.load_state(&state)
+    );
     let t = Instant::now();
     drop(p);
     drop(h);

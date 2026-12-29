@@ -6,10 +6,10 @@ use std::sync::{Arc, PoisonError};
 
 use crate::automation::Automation;
 use crate::latency::{Behind, Line};
-use crate::transport::Transport;
 use crate::parallel::{Graph, Job, MIN_PARALLEL_LEN, Pool};
 use crate::sequencer::LaunchAt;
 use crate::synth::{Synth, SynthParam};
+use crate::transport::Transport;
 
 /// A stereo meter a strip writes on the audio thread and the UI reads: peaks
 /// and the RMS level.

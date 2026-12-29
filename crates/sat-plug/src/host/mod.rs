@@ -223,10 +223,15 @@ fn fail(e: &str) -> i32 {
     1
 }
 
+/// A loaded plugin, for the main thread and for the audio thread.
+pub(crate) type Halves = (Box<dyn Main>, Box<dyn Audio>);
+
 /// How long the main thread waits for a command before it looks after the
 /// plugin again: with a window, and without.
 const TICK: Duration = Duration::from_millis(8);
 const IDLE_TICK: Duration = Duration::from_millis(20);
+/// Long enough for a knob's value to have reached the plugin.
+const SETTLED: Duration = Duration::from_millis(25);
 /// How often the app hears about moved parameters.
 const TELL: Duration = Duration::from_millis(33);
 
@@ -248,7 +253,11 @@ struct Host {
 }
 
 impl Host {
-    fn run(&mut self, windows: &mut window::Windows, commands: &std::sync::mpsc::Receiver<Result<Command, String>>) -> i32 {
+    fn run(
+        &mut self,
+        windows: &mut window::Windows,
+        commands: &std::sync::mpsc::Receiver<Result<Command, String>>,
+    ) -> i32 {
         loop {
             if self.shared.shm.header().quit.load(Ordering::Acquire) != 0 || ORPHANED.load(Ordering::Relaxed) {
                 break;
@@ -318,6 +327,7 @@ impl Host {
                     k.store(id, Ordering::Relaxed);
                 }
                 self.texts = Default::default();
+                self.compare();
                 Ok(())
             }
             Do::Open(title) => {
@@ -412,20 +422,38 @@ impl Host {
             Wish::Params => say(&Say::Note(Notice::Params(unsafe { self.main.params() }))),
             Wish::Values => {
                 self.dirty = true;
-                let h = self.shared.shm.header();
-                for (i, k) in self.shared.knobs.iter().enumerate() {
-                    let id = k.load(Ordering::Relaxed);
-                    let sent = f32::from_bits(h.params[i].load(Ordering::Relaxed)) as f64;
-                    if id != u32::MAX
-                        && let Some(v) = unsafe { self.main.value(id) }
-                        && (sent - v).abs().partial_cmp(&1e-4) != Some(std::cmp::Ordering::Less)
-                    {
-                        self.touched.insert(id, v);
-                    }
-                }
+                self.compare();
             }
             Wish::Dirty => self.dirty = true,
         }
+    }
+
+    /// Tells of the parameters that are not where their knobs are, and stay
+    /// there: one that is being automated is only a block behind.
+    fn compare(&mut self) {
+        let first = self.apart();
+        if first.is_empty() {
+            return;
+        }
+        std::thread::sleep(SETTLED);
+        let again = self.apart();
+        self.touched.extend(first.into_iter().filter(|x| again.contains(x)).map(|(id, _, v)| (id, v)));
+    }
+
+    /// Parameters that are not where their knob is: where that is, and
+    /// where they are.
+    fn apart(&mut self) -> Vec<(u32, f64, f64)> {
+        let h = self.shared.shm.header();
+        let knobs = self.shared.knobs.iter().enumerate();
+        let ids = knobs.map(|(i, k)| (i, k.load(Ordering::Relaxed))).filter(|(_, id)| *id != u32::MAX);
+        ids.filter_map(|(i, id)| {
+            let sent = f32::from_bits(h.params[i].load(Ordering::Relaxed)) as f64;
+            // SAFETY: on the main thread.
+            let v = unsafe { self.main.value(id) }?;
+            let same = (sent - v).abs().partial_cmp(&1e-4) == Some(std::cmp::Ordering::Less);
+            (!same).then_some((id, sent, v))
+        })
+        .collect()
     }
 
     /// Has the audio thread stop the plugin, and waits until it has.

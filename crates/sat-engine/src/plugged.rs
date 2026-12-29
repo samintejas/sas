@@ -161,7 +161,7 @@ impl Plugged {
             if self.held[i].touch.on {
                 for k in 0..n {
                     let v = self.held[i].touch.next(curves);
-                    if !k.is_multiple_of(MOD_TICK as usize) {
+                    if k % MOD_TICK as usize != 0 {
                         continue;
                     }
                     self.at = from + k;

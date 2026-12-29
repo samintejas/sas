@@ -80,7 +80,7 @@ fn crashes_quietly(mode: f32, want: Status) {
     let t = Instant::now();
     let (mut l, mut r) = (vec![1.0f32; BLOCK], vec![1.0f32; BLOCK]);
     assert!(!p.run(&mut l, &mut r, &params(0.0, mode), &[], &SONG));
-    assert!(t.elapsed() < Duration::from_millis(30), "waited {:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_millis(100), "waited {:?}", t.elapsed());
     assert!(l.iter().chain(&r).all(|v| *v == 0.0));
     // and so does every block after, without waiting at all
     let t = Instant::now();

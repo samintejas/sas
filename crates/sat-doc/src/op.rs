@@ -139,6 +139,8 @@ pub enum Op {
     SetModuleAudio { module: ModuleId, audio: Option<AudioId> },
     /// Set a module's slice starts, in frames of its sound.
     SetModuleSlices { module: ModuleId, slices: Vector<u64> },
+    /// Renames a module.
+    RenameModule { id: ModuleId, name: String },
     /// Sets the plugin a plugin module hosts (see `Module::plugin`).
     SetModulePlugin { module: ModuleId, plugin: Option<String> },
     /// Names the state a plugin module's plugin is in.
@@ -782,6 +784,10 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             }
             d.modules.get_mut(&module).ok_or_else(|| nf("module", module))?.plugin = plugin;
             Structure
+        }
+        Op::RenameModule { id, name } => {
+            d.modules.get_mut(&id).ok_or_else(|| nf("module", id))?.name = name;
+            Cosmetic
         }
         Op::SetPluginState { module, state } => {
             d.modules.get_mut(&module).ok_or_else(|| nf("module", module))?.plugin_state = state;

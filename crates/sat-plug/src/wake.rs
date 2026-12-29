@@ -52,7 +52,7 @@ impl Bell {
         unsafe {
             windows_sys::Win32::System::Threading::SetEvent(self.event);
         }
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(target_os = "linux"))]
         let _ = n;
     }
 

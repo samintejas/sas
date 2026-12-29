@@ -87,10 +87,13 @@ impl Monkey {
         let d = sat_ui::demo::demo();
         let project = Project::new(None, format!("monkey {seed}"), 0);
         let app = if seed.is_multiple_of(4) {
-            App::new(Document::new(seed), project, None, sat_disk::Pool::new(), None)
+            App::new(Document::new(seed), project, None, sat_disk::Pool::new())
         } else {
-            App::new(d.doc, project, Some(d.selected), d.sounds, None)
+            App::new(d.doc, project, Some(d.selected), d.sounds)
         };
+        let mut app = app;
+        // plugins to add, that run in hosts of their own
+        app.browser.plugins = crate::hosting::test_plugs();
         let mut m = Monkey { app, dice: Dice(seed), log: VecDeque::new(), size: (1600.0, 1000.0), home };
         // saves have somewhere to go
         let path = m.home.0.join("song.sat");
@@ -116,6 +119,8 @@ impl Monkey {
         a.jobs.settle();
         a.take_jobs();
         a.browse_tick();
+        a.playback.hosts.wait();
+        a.run_plugins();
         a.lay_out(self.size.0, self.size.1);
     }
 
@@ -405,7 +410,7 @@ fn run(seed: u64, steps: usize) -> Result<(), String> {
 /// The demo in an app of its own, edited once.
 fn edited(name: &str) -> App {
     let d = sat_ui::demo::demo();
-    let mut app = App::new(d.doc, Project::new(None, name.into(), 0), Some(d.selected), d.sounds, None);
+    let mut app = App::new(d.doc, Project::new(None, name.into(), 0), Some(d.selected), d.sounds);
     app.lay_out(1600.0, 1000.0);
     let t = app.arrange.selected_track.expect("a track");
     app.edit("gain", vec![Op::SetValue { target: ParamTarget::Gain(t), value: -7.5 }]);
@@ -447,8 +452,7 @@ fn unsaved_work_opens_again_and_saves_somewhere() {
     app.project.finish();
     let dir = app.project.autosave_dir();
     drop(app);
-    let mut app =
-        App::new(Document::new(1), Project::new(None, "untitled".into(), 0), None, sat_disk::Pool::new(), None);
+    let mut app = App::new(Document::new(1), Project::new(None, "untitled".into(), 0), None, sat_disk::Pool::new());
     app.open_unsaved(&dir);
     assert_eq!((app.project.name.as_str(), &app.project.path), ("lost song", &None));
     assert!(app.history.doc().tracks == doc.tracks, "the edit is there");

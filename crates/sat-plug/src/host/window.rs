@@ -57,7 +57,13 @@ fn event_loop() -> Result<EventLoop<()>, String> {
     // plugin, which plays on without its window
     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.build()));
     let el = built
-        .map_err(|_| if cfg!(target_os = "linux") { "a library is missing: install libxkbcommon-x11" } else { "no window system" })?
+        .map_err(|_| {
+            if cfg!(target_os = "linux") {
+                "a library is missing: install libxkbcommon-x11"
+            } else {
+                "no window system"
+            }
+        })?
         .map_err(|e| format!("no window system: {e}"))?;
     el.set_control_flow(ControlFlow::Poll);
     Ok(el)
@@ -74,10 +80,12 @@ impl ApplicationHandler for Collect {
             WindowEvent::Resized(s) if s.width > 0 && s.height > 0 => {
                 self.0.push(Event::Resized(s.width, s.height));
             }
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed && !event.repeat => {
-                if event.logical_key == Key::Named(NamedKey::Space) {
-                    self.0.push(Event::Key("space".into()));
-                }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed
+                    && !event.repeat
+                    && event.logical_key == Key::Named(NamedKey::Space) =>
+            {
+                self.0.push(Event::Key("space".into()));
             }
             _ => {}
         }

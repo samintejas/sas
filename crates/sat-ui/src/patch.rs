@@ -471,6 +471,8 @@ impl LiveMods {
 pub struct Card {
     /// The module.
     pub module: ModuleId,
+    /// It hosts a plugin.
+    pub plugin: bool,
     /// Its zone's kind.
     pub kind: ZoneKind,
     /// The whole card.
@@ -716,7 +718,7 @@ pub const PICTURE_H: f64 = 152.0;
 const PICTURE_W: f64 = 236.0;
 
 fn is_plugin(kind: &str) -> bool {
-    kind == sat_modules::fx::PLUGIN
+    sat_modules::instrument::hosts_plugin(kind)
 }
 
 /// Height of a plugin module's status strip.
@@ -740,19 +742,23 @@ pub enum PluginState {
 /// What the app knows about a plugin module's plugin.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginView {
-    /// The plugin's name.
+    /// The plugin's name, once it is there.
     pub name: String,
-    /// Its parameter names, in order.
-    pub params: Vec<String>,
+    /// What the module's knobs read, as the plugin writes it.
+    pub texts: Vec<String>,
     /// How it is doing.
     pub state: PluginState,
+    /// It has a window of its own.
+    pub window: bool,
+    /// The window is open.
+    pub open: bool,
 }
 
 /// Plugin modules' plugins, by module.
 pub type PluginViews = std::collections::HashMap<ModuleId, PluginView>;
 
 fn rows_of(m: &Module) -> Vec<&'static str> {
-    sat_modules::params_of(&m.kind).iter().map(|s| s.key).collect()
+    sat_modules::params_shown(m).map(|s| s.key).collect()
 }
 
 /// Port rows of a card: inputs down the left, outputs down the right.
@@ -795,7 +801,7 @@ pub fn card_h(doc: &Document, m: &Module) -> f64 {
         0.0
     };
     let rows: f64 = if crate::face::has_face(&m.kind) {
-        crate::face::height(&m.kind)
+        crate::face::height(m)
     } else {
         rows_of(m).iter().map(|k| row_h(doc, m.id, k)).sum()
     };
@@ -806,9 +812,9 @@ pub fn card_h(doc: &Document, m: &Module) -> f64 {
 }
 
 /// Do the ports stand left and right of what the card shows? (Over it on
-/// plugins and drum racks, which are lists.)
+/// drum racks, which are lists.)
 fn beside(m: &Module) -> bool {
-    !is_plugin(&m.kind) && !sat_modules::rack::is_rack(m)
+    !sat_modules::rack::is_rack(m)
 }
 
 /// Is a side's only port named? (Not when its colour says it all.)
@@ -833,9 +839,6 @@ fn gutters(m: &Module) -> (f64, f64) {
 pub fn card_w(m: &Module) -> f64 {
     if sat_modules::rack::is_rack(m) {
         return RACK_W;
-    }
-    if is_plugin(&m.kind) {
-        return CARD_W;
     }
     let (l, r) = gutters(m);
     let face = if crate::face::has_face(&m.kind) {
@@ -1080,7 +1083,7 @@ fn draw_mod_list(p: &mut Painter<'_>, th: &Theme, doc: &Document, view: &PatchVi
         let col = owner_color(th, r.from.module);
         let ry = row.rect.center().y;
         p.circle(Point::new(row.rect.x0 + 6.0, ry), 2.5, col);
-        let knob = sat_modules::spec(&m.kind, &r.param).map_or(r.param.as_str(), |s| s.label);
+        let knob = sat_modules::param_label(m, &r.param);
         let text = format!("{} \u{2192} {}", source_name(doc, &r.from), knob);
         let tw = row.depth.x0 - row.rect.x0 - 18.0;
         p.text_fit(row.rect.x0 + 13.0, ry, &text, &TextStyle::mono(10.5, c.text_strong), tw);
@@ -1141,12 +1144,8 @@ fn reaches(doc: &Document, from: &Module, zone: ZoneId) -> bool {
 }
 
 /// The knobs of a module a route can move (continuous parameters).
-pub fn mod_knobs(kind: &str) -> Vec<&'static str> {
-    sat_modules::params_of(kind)
-        .iter()
-        .filter(|s| !matches!(s.unit, sat_modules::Unit::Choice(_)))
-        .map(|s| s.key)
-        .collect()
+pub fn mod_knobs(m: &Module) -> Vec<&'static str> {
+    sat_modules::params_shown(m).filter(|s| !matches!(s.unit, sat_modules::Unit::Choice(_))).map(|s| s.key).collect()
 }
 
 /// A short name for a route's source: "lfo" or "lfo uni".
@@ -1191,6 +1190,7 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
     if compact.is_some() {
         return Card {
             module: m.id,
+            plugin: is_plugin(&m.kind),
             kind: ZoneKind::Source,
             rect,
             header,
@@ -1225,7 +1225,7 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
         None
     };
     let face = if crate::face::has_face(&m.kind) {
-        let mut f = crate::face::layout(&m.kind, inside.0, inside.1, y);
+        let mut f = crate::face::layout(m, inside.0, inside.1, y);
         // what shows a clip's notes or a sound is drawn here, not by the face
         let own = |k: &&crate::face::Control| {
             use crate::face::{Ctl, Graph};
@@ -1233,7 +1233,7 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
         };
         preview = preview.or(f.iter().find(own).map(|k| k.rect));
         f.extend(crate::face::share(&m.kind, header));
-        y += crate::face::height(&m.kind);
+        y += crate::face::height(m);
         f
     } else {
         Vec::new()
@@ -1269,6 +1269,7 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
     }
     Card {
         module: m.id,
+        plugin: is_plugin(&m.kind),
         kind: ZoneKind::Source,
         rect,
         header,
@@ -1739,7 +1740,7 @@ impl PatchLayout {
                 }
                 return PatchHit::Module(c.module);
             }
-            if c.kind == ZoneKind::Fx && c.preview.is_some_and(|r| r.contains(pt)) {
+            if c.plugin && c.preview.is_some_and(|r| r.contains(pt)) {
                 return PatchHit::Plugin(c.module);
             }
             return PatchHit::Module(c.module);
@@ -2207,7 +2208,7 @@ pub fn draw(
                             p.text(r.x1 - 12.0, gp.at.y, &gp.label, &small, Align::Right);
                         }
                     }
-                    let cx = crate::face::Ctx { doc, view, live, macro_color: kind_color(card.kind) };
+                    let cx = crate::face::Ctx { doc, view, live, plugins, macro_color: kind_color(card.kind) };
                     for (m, k) in &card.gknobs {
                         if let Some(md) = doc.modules.get(m) {
                             crate::face::draw(p, th, &cx, md, std::slice::from_ref(k));
@@ -2231,11 +2232,17 @@ pub fn draw(
                 continue;
             }
             p.rect(Rect::new(r.x0 + 10.0, hy - 5.0, r.x0 + 20.0, hy + 5.0), zc);
-            p.text(r.x0 + 28.0, hy, &m.name, &TextStyle::mono(12.0, c.text_max).medium(), Align::Left);
+            let name = TextStyle::mono(12.0, c.text_max).medium();
+            if card.plugin {
+                // the maker's name for it can be long
+                p.text_fit(r.x0 + 28.0, hy, &m.name, &name, card.power.map_or(r.x1 - 10.0, |w| w.x0) - r.x0 - 30.0);
+            } else {
+                p.text(r.x0 + 28.0, hy, &m.name, &name, Align::Left);
+            }
             let kind = sat_modules::label_of(&m.kind);
             let right = card.map.or(card.power).or(card.plays).map_or(r.x1 - 10.0, |pw| pw.x0 - 6.0);
             let shares = card.face.iter().any(|k| k.key == sat_modules::shared::SHARE);
-            if kind != m.name && !shares {
+            if kind != m.name && !shares && !card.plugin {
                 p.text(right, hy, kind, &TextStyle::mono(10.5, c.text_secondary), Align::Right);
             }
             let off = sat_modules::fx::bypassed(m);
@@ -2296,7 +2303,7 @@ pub fn draw(
             }
             // a plugin's name and state
             if let Some(pv) = card.preview.filter(|_| is_plugin(&m.kind)) {
-                draw_plugin(p, th, m, plugins.get(&m.id), pv);
+                draw_plugin(p, th, m, plugins.get(&m.id), pv, pv.contains(l.to_world(pointer)));
             }
             // the notes a source plays
             let notes = card.face.iter().any(|k| k.ctl == crate::face::Ctl::Graph(crate::face::Graph::Notes));
@@ -2372,7 +2379,7 @@ pub fn draw(
                 icons::draw(p, Icon::Plus, add.inset(-5.0), c.text_strong);
             }
             if !card.face.is_empty() {
-                let cx = crate::face::Ctx { doc, view, live, macro_color: kind_color(l.kind) };
+                let cx = crate::face::Ctx { doc, view, live, plugins, macro_color: kind_color(l.kind) };
                 crate::face::draw(p, th, &cx, m, &card.face);
             }
             draw_mod_list(p, th, doc, view, card);
@@ -2388,15 +2395,10 @@ pub fn draw(
                 let fill = Rect::new(pr.x0, pr.y0, pr.x0 + pr.width() * spec.pos(v), pr.y1);
                 let tint = if bound.is_some() { mcol.alpha(0.16) } else { th.tint(14) };
                 p.rect(fill, tint);
-                // a plugin module's knobs are named after the plugin's parameters
-                let pname = plugins
-                    .get(&m.id)
-                    .filter(|_| is_plugin(&m.kind))
-                    .and_then(|v| v.params.get(key[1..].parse::<usize>().ok()?.checked_sub(1)?));
                 let lw = p.text(
                     pr.x0 + 6.0,
                     pr.center().y,
-                    pname.map_or(spec.label, |s| s.as_str()),
+                    spec.label,
                     &TextStyle::mono(11.0, c.text_secondary),
                     Align::Left,
                 );
@@ -2576,32 +2578,42 @@ fn draw_minimap(p: &mut Painter<'_>, th: &Theme, m: &Minimap, focus: ZoneKind) {
     p.rect_stroke_px(m.view, c.text_secondary);
 }
 
-/// A plugin module's status strip: the plugin and how it is doing.
-fn draw_plugin(p: &mut Painter<'_>, th: &Theme, m: &Module, view: Option<&PluginView>, r: Rect) {
+/// A plugin module's strip: opens the plugin's window, or says how it is.
+fn draw_plugin(p: &mut Painter<'_>, th: &Theme, m: &Module, view: Option<&PluginView>, r: Rect, hot: bool) {
     let c = &th.c;
-    let (text, col, bad) = match (m.plugin.as_deref(), view) {
-        (None, _) => ("no plugin · click to load".to_string(), c.text_secondary, false),
-        (Some(path), None) => (format!("{} · loading", file_stem(path)), c.text_secondary, false),
-        (Some(path), Some(v)) => {
-            let name = if v.name.is_empty() { file_stem(path) } else { v.name.clone() };
-            match &v.state {
-                PluginState::Loading => (format!("{name} · loading"), c.text_secondary, false),
-                PluginState::Running => (name, c.text_strong, false),
-                PluginState::Crashed => ("crashed · reload".to_string(), c.accent_danger, true),
-                PluginState::Hung => ("not responding · reload".to_string(), c.accent_danger, true),
-                PluginState::Failed(e) => (format!("failed · {e}"), c.accent_danger, true),
-            }
+    let state = view.map(|v| &v.state);
+    let (text, col) = match (m.plugin.is_some(), state) {
+        (false, _) => ("no plugin: pick one".to_string(), c.text_secondary),
+        (true, None | Some(PluginState::Loading)) => ("loading".to_string(), c.text_secondary),
+        (_, Some(PluginState::Running)) => {
+            // the header says its name, unless it was given another
+            let v = view.expect("it has a state");
+            let name = if v.name.eq_ignore_ascii_case(&m.name) { "window" } else { v.name.as_str() };
+            (name.to_string(), if v.open { c.text_max } else { c.text_strong })
         }
+        (_, Some(PluginState::Crashed)) => ("crashed: start it again".to_string(), c.accent_danger),
+        (_, Some(PluginState::Hung)) => ("not responding: start it again".to_string(), c.accent_danger),
+        (_, Some(PluginState::Failed(e))) => (e.clone(), c.accent_danger),
     };
-    p.rect(r, if bad { c.accent_danger.alpha(0.12) } else { c.bg_field });
-    if bad {
-        p.rrect_stroke(r.inset(-0.5), 0.0, 1.0, c.accent_danger.alpha(0.5));
+    let window = view.is_some_and(|v| v.window && v.state == PluginState::Running);
+    let open = view.is_some_and(|v| v.open);
+    p.rect(
+        r,
+        if open {
+            c.bg_control
+        } else if hot {
+            c.bg_hover
+        } else {
+            c.bg_field
+        },
+    );
+    let room = r.width() - if window { 32.0 } else { 14.0 };
+    p.text_fit(r.x0 + 7.0, r.center().y, &text, &TextStyle::mono(10.5, col), room);
+    if window {
+        let at = Point::new(r.x1 - 12.0, r.center().y);
+        let ink = if open { c.accent_primary } else { c.text_secondary };
+        icons::draw(p, Icon::Expand, Rect::from_center_size(at, (12.0, 12.0)), ink);
     }
-    p.text_fit(r.x0 + 8.0, r.center().y, &text, &TextStyle::mono(11.0, col), r.width() - 16.0);
-}
-
-fn file_stem(path: &str) -> String {
-    std::path::Path::new(path).file_stem().map_or_else(|| path.to_string(), |s| s.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]

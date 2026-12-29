@@ -2670,6 +2670,7 @@ dependencies = [
  "sat-plug",
  "sat-theme",
  "sat-ui",
+ "serde_json",
  "thread-priority",
  "vello",
  "winit",

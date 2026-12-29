@@ -27,7 +27,8 @@ fn loads_through_dlopen_and_runs() {
     let want = 10f32.powf(-24.0 / 20.0);
     let ok = (0..50).any(|_| {
         let (mut l, mut r) = (vec![1.0f32; 256], vec![1.0f32; 256]);
-        let ok = p.run(&mut l, &mut r, &[0.5, 0.0, 0.0], &[], &sat_engine::Transport::default()) && (l[10] - want).abs() < 1e-4;
+        let ok = p.run(&mut l, &mut r, &[0.5, 0.0, 0.0], &[], &sat_engine::Transport::default())
+            && (l[10] - want).abs() < 1e-4;
         std::thread::sleep(std::time::Duration::from_millis(2));
         ok
     });

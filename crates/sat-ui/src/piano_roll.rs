@@ -910,16 +910,15 @@ pub fn cc_targets(doc: &Document, track: TrackId) -> Vec<(Option<ParamTarget>, S
     }
     for g in &grids {
         for m in doc.modules_on(*g) {
-            let specs = sat_modules::params_of(&m.kind);
-            if specs.is_empty() {
+            let mut specs = sat_modules::params_shown(m).peekable();
+            if specs.peek().is_none() {
                 continue;
             }
             out.push((None, m.name.clone()));
-            out.extend(
-                specs
-                    .iter()
-                    .map(|s| (Some(ParamTarget::Module { module: m.id, param: s.key.into() }), s.label.to_string())),
-            );
+            out.extend(specs.map(|s| {
+                let x = ParamTarget::Module { module: m.id, param: s.key.into() };
+                (Some(x), sat_modules::param_label(m, s.key).to_string())
+            }));
         }
     }
     out
@@ -934,7 +933,7 @@ pub fn cc_name(doc: &Document, target: &ParamTarget) -> String {
             .and_then(|g| g.slots.get(index))
             .map_or_else(|| format!("macro {}", index + 1), |s| s.name.clone()),
         ParamTarget::Module { module, param } => doc.modules.get(module).map_or_else(String::new, |m| {
-            let label = sat_modules::spec(&m.kind, param).map_or(param.as_str(), |s| s.label);
+            let label = sat_modules::param_label(m, param);
             format!("{} · {label}", m.name)
         }),
         ParamTarget::SendLevel { target, .. } => crate::automation::send_name(doc, *target),

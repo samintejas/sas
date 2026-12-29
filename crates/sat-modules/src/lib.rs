@@ -135,6 +135,24 @@ pub fn spec(kind: &str, key: &str) -> Option<&'static ParamSpec> {
     })
 }
 
+/// The parameters of `m` there are controls for: a plugin module has no
+/// more knobs than its plugin has a use for.
+pub fn params_shown(m: &Module) -> impl Iterator<Item = &'static ParamSpec> {
+    let plugin = instrument::hosts_plugin(&m.kind);
+    let knobs = m.plugin_knobs.len();
+    params_of(&m.kind).iter().filter(move |s| !plugin || instrument::plugin_knob(s.key).is_none_or(|i| i < knobs))
+}
+
+/// What `m` calls parameter `key`: a plugin's knobs go by the plugin's
+/// names.
+pub fn param_label<'a>(m: &'a Module, key: &'a str) -> &'a str {
+    let named = instrument::plugin_knob(key).filter(|_| instrument::hosts_plugin(&m.kind));
+    match named.and_then(|i| m.plugin_knobs.get(i)) {
+        Some(k) => &k.name,
+        None => spec(&m.kind, key).map_or(key, |s| s.label),
+    }
+}
+
 /// The modules that can be added to a grid of `kind`: kind and label.
 pub fn catalogue(kind: ZoneKind) -> &'static [(&'static str, &'static str)] {
     match kind {

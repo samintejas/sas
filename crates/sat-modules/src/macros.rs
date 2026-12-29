@@ -69,7 +69,7 @@ pub fn learn(doc: &Document, module: ModuleId, key: &str) -> Option<(u8, Vec<Op>
     let index = free_slot(doc, m.zone)?;
     let pos = spec.pos(m.params.get(key).copied().unwrap_or(spec.default)) as f32;
     let bind = MacroBind { module, param: key.into(), lo: 0.0, hi: 1.0 };
-    let slot = MacroSlot { name: spec.label.into(), binds: im::Vector::unit(bind) };
+    let slot = MacroSlot { name: crate::param_label(m, key).into(), binds: im::Vector::unit(bind) };
     Some((
         index,
         vec![

@@ -38,8 +38,14 @@ pub struct Installed {
 /// What was in each file, and the file's time when it was looked at.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Known {
+    /// Files the user pointed at, in no folder for plugins.
+    #[serde(default)]
+    extra: Vec<PathBuf>,
     files: BTreeMap<PathBuf, (u64, Vec<Found>)>,
 }
+
+/// What plugin files are called.
+pub const EXTENSIONS: [&str; 1] = ["clap"];
 
 /// How long one file may take.
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -69,13 +75,18 @@ pub fn folders() -> Vec<PathBuf> {
     v
 }
 
+/// Is it named as a plugin file is?
+fn is_plugin(p: &Path) -> bool {
+    p.extension().is_some_and(|x| EXTENSIONS.iter().any(|e| x.eq_ignore_ascii_case(e)))
+}
+
 /// The plugin files in `folders` and the folders in them, in order.
 pub fn files(folders: &[PathBuf]) -> Vec<PathBuf> {
     fn look(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for e in entries.flatten() {
             let p = e.path();
-            if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("clap")) {
+            if is_plugin(&p) {
                 out.push(p);
             } else if depth < 4 && p.is_dir() {
                 look(&p, depth + 1, out);
@@ -119,6 +130,8 @@ impl Known {
     /// at a time, and forgets those that are gone. `each` is told of every
     /// file done.
     pub fn refresh(&mut self, exe: &Path, args: &[&str], files: &[PathBuf], each: &(dyn Fn(&Path) + Sync)) {
+        self.extra.retain(|p| p.exists() && !files.contains(p));
+        let files = &[files, &self.extra].concat();
         self.files.retain(|p, _| files.contains(p));
         let todo: Vec<&PathBuf> =
             files.iter().filter(|p| self.files.get(*p).is_none_or(|(t, _)| *t != time_of(p))).collect();
@@ -139,6 +152,20 @@ impl Known {
             }
         });
         self.files.extend(found.into_inner().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    /// Has the next [`Known::refresh`] look at `file` too, wherever it is.
+    pub fn add(&mut self, file: &Path) {
+        // one that did not load before may now
+        self.files.remove(file);
+        if !self.extra.iter().any(|p| p == file) {
+            self.extra.push(file.into());
+        }
+    }
+
+    /// The plugins found in `file`.
+    pub fn found_in(&self, file: &Path) -> &[Found] {
+        self.files.get(file).map_or(&[], |(_, f)| f)
     }
 
     /// Every plugin known, by name.

@@ -73,7 +73,8 @@ pub enum Do {
     Save(String),
     /// Give the plugin the state in this file.
     Load(String),
-    /// The parameters the knobs turn from now on, by id.
+    /// The parameters the knobs turn from now on, by id. Those that are not
+    /// where their knob is are told of as moved.
     Knobs(Vec<u32>),
     /// Show the plugin's window, under this title.
     Open(String),
@@ -135,6 +136,9 @@ pub struct ParamInfo {
     pub group: String,
     /// Default, 0–1 across its range.
     pub default: f64,
+    /// What it was when this was asked.
+    #[serde(default)]
+    pub now: f64,
     /// Worth a knob: not hidden, read-only or a bypass switch.
     pub shown: bool,
 }
@@ -178,7 +182,7 @@ pub const HANG_TIME: Duration = Duration::from_secs(1);
 pub const MAX_LATENCY: u32 = 1 << 18;
 
 /// How long a host may take to load its plugin.
-pub const LOAD_TIMEOUT: Duration = Duration::from_secs(10);
+pub const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a host may take to answer a command.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);

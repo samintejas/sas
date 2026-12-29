@@ -550,7 +550,7 @@ fn draw_macros(p: &mut Painter<'_>, th: &Theme, doc: &Document, learn: bool, car
         let st = TextStyle::mono(10.0, c.text_secondary);
         let range = format!("{} to {}", spec.show(spec.at(bind.lo as f64)), spec.show(spec.at(bind.hi as f64)));
         let w = p.text(b.bar.x1, b.bar.y0 - 9.0, &range, &TextStyle::mono(10.0, c.text_strong), Align::Right);
-        let name = format!("{} {}", m.name, spec.label);
+        let name = format!("{} {}", m.name, sat_modules::param_label(m, &bind.param));
         p.text_fit(b.bar.x0, b.bar.y0 - 9.0, &name, &st, b.bar.width() - w - 8.0);
         p.rect(b.bar, th.tint(26));
         let x = |v: f32| b.bar.x0 + b.bar.width() * v.clamp(0.0, 1.0) as f64;

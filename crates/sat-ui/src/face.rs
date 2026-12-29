@@ -9,12 +9,13 @@
 
 use sat_doc::{Document, Module};
 use sat_modules::Unit;
+use sat_modules::instrument::{hosts_plugin, plugin_knob};
 use sat_modules::notefx::{GROOVE, SCALE};
 use sat_theme::{Rgba, Theme};
 use vello::kurbo::{Point, Rect};
 
 use crate::paint::{Align, Painter, TextStyle};
-use crate::patch::{LiveMods, PatchView, owner_color, shown_routes};
+use crate::patch::{LiveMods, PatchView, PluginViews, owner_color, shown_routes};
 
 /// Height of a row of knobs (label, knob, value).
 pub const KNOB_ROW_H: f64 = 58.0;
@@ -166,11 +167,9 @@ fn named(key: &str) -> bool {
     matches!(key, "invert" | sat_modules::shared::MOVE)
 }
 
-/// Modules with a face: all but plugins, drum racks and the ones with
-/// nothing to set.
+/// Modules with a face: all but drum racks and the ones with nothing to set.
 pub fn has_face(kind: &str) -> bool {
-    kind != sat_modules::fx::PLUGIN
-        && kind != sat_modules::instrument::DRUM_RACK
+    kind != sat_modules::instrument::DRUM_RACK
         && (!sat_modules::params_of(kind).is_empty() || kind == sat_modules::PIANO_ROLL)
 }
 
@@ -414,6 +413,7 @@ fn groove_face(x0: f64, x1: f64, y: f64) -> Vec<Control> {
 pub fn width(kind: &str) -> f64 {
     use sat_modules::instrument as ins;
     match kind {
+        _ if hosts_plugin(kind) => return PLUGIN_CELL * PLUGIN_ROW as f64,
         SCALE => return 184.0,
         GROOVE => return 352.0,
         ins::WAVETABLE | ins::SAMPLER => return SOUND_W + 8.0 + CELL * 4.0,
@@ -429,9 +429,17 @@ pub fn width(kind: &str) -> f64 {
     w.max(if graph { 208.0 } else { 64.0 })
 }
 
-/// The height of a module's face.
-pub fn height(kind: &str) -> f64 {
+/// The height of `m`'s face.
+pub fn height(m: &Module) -> f64 {
+    height_of(&m.kind, m.plugin_knobs.len())
+}
+
+/// The height of a face of `kind`, with `n` knobs for a plugin.
+fn height_of(kind: &str, n: usize) -> f64 {
     match kind {
+        _ if hosts_plugin(kind) => {
+            return plugin_keys(kind, n).len().div_ceil(PLUGIN_ROW) as f64 * KNOB_ROW_H + 6.0;
+        }
         SCALE => return KEYS_H + 66.0,
         GROOVE => return STEPS_H + KNOB_ROW_H + 8.0,
         sat_modules::instrument::LFO => return KNOB_ROW_H + 6.0,
@@ -446,11 +454,33 @@ pub fn height(kind: &str) -> f64 {
     rows as f64 * KNOB_ROW_H + split + 6.0
 }
 
-/// Lays a module's face out between `x0` and `x1`, from `y`.
-pub fn layout(kind: &str, x0: f64, x1: f64, y: f64) -> Vec<Control> {
+/// Lays `m`'s face out between `x0` and `x1`, from `y`.
+pub fn layout(m: &Module, x0: f64, x1: f64, y: f64) -> Vec<Control> {
+    layout_of(&m.kind, m.plugin_knobs.len(), x0, x1, y)
+}
+
+/// A plugin's knobs, those that turn something, in rows of four.
+const PLUGIN_ROW: usize = 4;
+const PLUGIN_CELL: f64 = 58.0;
+
+fn plugin_keys(kind: &str, n: usize) -> Vec<&'static str> {
+    let keys = sat_modules::params_of(kind).iter().map(|s| s.key);
+    keys.filter(|k| *k != sat_modules::fx::BYPASS && plugin_knob(k).is_none_or(|i| i < n)).collect()
+}
+
+fn plugin_face(kind: &str, n: usize, x0: f64, y: f64) -> Vec<Control> {
+    let place = |(i, key): (usize, &'static str)| {
+        let (x, y) = (x0 + PLUGIN_CELL * (i % PLUGIN_ROW) as f64, y + KNOB_ROW_H * (i / PLUGIN_ROW) as f64);
+        Control { ctl: Ctl::Knob, key, rect: Rect::new(x, y, x + PLUGIN_CELL, y + KNOB_ROW_H) }
+    };
+    plugin_keys(kind, n).into_iter().enumerate().map(place).collect()
+}
+
+fn layout_of(kind: &str, n: usize, x0: f64, x1: f64, y: f64) -> Vec<Control> {
     use sat_modules::instrument as ins;
     let y = y + 4.0;
     match kind {
+        _ if hosts_plugin(kind) => return plugin_face(kind, n, x0, y),
         SCALE => return scale_face(x0, x1, y),
         GROOVE => return groove_face(x0, x1, y),
         ins::WAVETABLE | ins::SAMPLER => return sound_face(kind, x0, x1, y),
@@ -524,6 +554,8 @@ pub struct Ctx<'a> {
     pub view: &'a PatchView,
     /// Live knob positions.
     pub live: &'a LiveMods,
+    /// What hosted plugins say.
+    pub plugins: &'a PluginViews,
     /// The zone's macro colour, for macro-bound knobs.
     pub macro_color: Rgba,
 }
@@ -554,8 +586,15 @@ fn draw_knob(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, k: &Cont
     let hot = cx.view.knob.is_some_and(|(mm, kk)| mm == m.id && kk == k.key);
     // label over the knob
     let label = TextStyle::mono(9.0, if hot { c.text_strong } else { c.text_secondary });
-    let name = if spec.label.len() > 8 { spec.label.replace(' ', "") } else { spec.label.to_string() };
-    p.text(ctr.x, k.rect.y0 + 6.0, &name, &label, Align::Center);
+    let room = k.rect.width() - 5.0;
+    let plugged = plugin_knob(k.key).filter(|_| hosts_plugin(&m.kind));
+    if plugged.is_some() {
+        // the plugin's own name for it, as much as there is room for
+        p.text_mid(ctr.x, k.rect.y0 + 6.0, sat_modules::param_label(m, k.key), &label, room);
+    } else {
+        let name = if spec.label.len() > 8 { spec.label.replace(' ', "") } else { spec.label.to_string() };
+        p.text(ctr.x, k.rect.y0 + 6.0, &name, &label, Align::Center);
+    }
     // body, track, then the value arc (from the middle for centred values)
     p.circle(ctr, KNOB_R - 3.5, th.grey(0x20));
     p.circle_stroke(ctr, KNOB_R - 3.5, 1.0, th.tint(22));
@@ -608,7 +647,14 @@ fn draw_knob(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, k: &Cont
         Some((pos, col)) => (spec.at(pos as f64), col),
         None => (v, if hot { c.text_max } else { c.text_strong }),
     };
-    p.text(ctr.x, k.rect.y1 - 11.0, &compact(&spec.show(shown_v)), &TextStyle::mono(10.0, vcol), Align::Center);
+    let style = TextStyle::mono(10.0, vcol);
+    let said = plugged.filter(|_| live_pos.is_none()).and_then(|i| cx.plugins.get(&m.id)?.texts.get(i));
+    match said.filter(|t| !t.is_empty()) {
+        Some(t) => p.text_mid(ctr.x, k.rect.y1 - 11.0, t.trim(), &style, room),
+        None => {
+            p.text(ctr.x, k.rect.y1 - 11.0, &compact(&spec.show(shown_v)), &style, Align::Center);
+        }
+    }
 }
 
 /// A value short enough to sit under a knob: no space before the unit,
@@ -887,7 +933,7 @@ mod tests {
                 continue;
             }
             let w = width(k);
-            let c = layout(k, 0.0, w, 0.0);
+            let c = layout_of(k, 7, 0.0, w, 0.0);
             // every parameter has a control, but for the generators', whose
             // editors have the rest
             let whole = ![sat_modules::EUCLID, sat_modules::TURING, sat_modules::chords::CHORD_BUILDER].contains(k);
@@ -897,7 +943,7 @@ mod tests {
                 assert!(shared || c.iter().any(|c| c.key == s.key), "{k}.{}", s.key);
             }
             for (i, a) in c.iter().enumerate() {
-                assert!(a.rect.y1 <= height(k) + 0.5 && a.rect.x0 >= -0.5 && a.rect.x1 <= w + 0.5, "{k} {a:?}");
+                assert!(a.rect.y1 <= height_of(k, 7) + 0.5 && a.rect.x0 >= -0.5 && a.rect.x1 <= w + 0.5, "{k} {a:?}");
                 for b in &c[i + 1..] {
                     let o = a.rect.intersect(b.rect);
                     assert!(o.width() <= 0.5 || o.height() <= 0.5, "{k}: {a:?} {b:?}");
@@ -905,7 +951,7 @@ mod tests {
             }
             assert!(w <= 420.0, "{k} is {w} wide");
         }
-        let has = |k: &str, ctl| layout(k, 0.0, width(k), 0.0).iter().any(|c| c.ctl == ctl);
+        let has = |k: &str, ctl| layout_of(k, 7, 0.0, width(k), 0.0).iter().any(|c| c.ctl == ctl);
         assert!(has("adsr", Ctl::Graph(Graph::Adsr)));
         assert!(has("filter", Ctl::Seg(Glyphs::Filter)));
         assert!(has("vco", Ctl::Seg(Glyphs::Wave)));
