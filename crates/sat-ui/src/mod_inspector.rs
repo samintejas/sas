@@ -1,7 +1,6 @@
-//! The inspector's modulation section, as in Bitwig: click a knob in the
-//! patch and the inspector lists what moves it, each with its amount, how
-//! the source is read (auto, uni, bi) and what scales it ("scale by");
-//! select a modulation source instead and it lists the knobs it moves.
+//! What modulates a knob, on a card by it (right-click the knob): each
+//! source with its amount, how it is read (auto, uni, bi) and what scales
+//! it ("scale by"); for a modulation source instead, the knobs it moves.
 //!
 //! Layout is pure geometry ([`ModSection`]) so the app can hit-test drags
 //! and tests can check it without a GPU.
@@ -12,7 +11,7 @@ use vello::kurbo::{Point, Rect};
 
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Painter, TextStyle};
-use crate::patch::{self, PatchView};
+use crate::patch;
 
 /// Height of one modulation's block.
 pub const ROW_H: f64 = 72.0;
@@ -28,17 +27,6 @@ pub enum Focus {
     Knob(ModuleId, &'static str),
     /// A modulation source: the routes it drives.
     Source(ModuleId),
-}
-
-/// The section's focus: the knob last clicked in the patch on screen, else
-/// its selected module if that is a modulation source.
-pub fn focus(doc: &Document, view: &PatchView, on_screen: Option<ZoneId>) -> Option<Focus> {
-    let zone = on_screen.filter(|z| doc.zones.get(z).is_some_and(|z| z.kind == ZoneKind::Instrument))?;
-    let here = |m: &ModuleId| doc.modules.get(m).filter(|m| m.zone == zone);
-    if let Some((m, k)) = view.focus.filter(|(m, _)| here(m).is_some()) {
-        return Some(Focus::Knob(m, k));
-    }
-    view.selected.and_then(|m| here(&m)).filter(|m| patch::can_map(doc, m)).map(|m| Focus::Source(m.id))
 }
 
 /// The routes listed for a focus.
@@ -176,8 +164,6 @@ pub fn knob_name(doc: &Document, module: ModuleId, param: &str) -> String {
 /// Draws the section.
 pub fn draw(p: &mut Painter<'_>, th: &Theme, doc: &Document, s: &ModSection) {
     let c = &th.c;
-    p.rect(s.rect, c.bg_base);
-    p.rect_stroke_px(s.rect, c.border_subtle);
     let hy = s.rect.y0 + 22.0;
     // the knob (or the source) is the title
     let what = match s.focus {
@@ -186,8 +172,7 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, doc: &Document, s: &ModSection) {
     };
     let tx = s.rect.x0 + 12.0;
     p.text_fit(tx, hy, &what, &TextStyle::mono(12.0, c.text_max).medium(), s.add.x0 - 8.0 - tx);
-    p.rrect(s.add, 5.0, c.bg_control);
-    p.rrect_stroke(s.add.inset(-0.5), 5.0, 1.0, c.border_strong.alpha(0.6));
+    p.rect(s.add, c.bg_control);
     icons::draw(p, Icon::Plus, Rect::new(s.add.x0 + 7.0, hy - 5.0, s.add.x0 + 17.0, hy + 5.0), c.text_strong);
     p.text(s.add.x0 + 22.0, hy, "add", &TextStyle::mono(12.0, c.text_strong), Align::Left);
     if s.rows.is_empty() {
@@ -211,17 +196,17 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, doc: &Document, s: &ModSection) {
         icons::draw(p, Icon::Close, b.remove.inset(-4.0), c.text_secondary);
         // amount: a centred bar, the number beside it
         let d = b.depth;
-        p.rrect(d, 2.0, c.bg_field);
+        p.rect(d, c.bg_field);
         let mid = d.center().x;
         let to = mid + r.depth as f64 * d.width() / 2.0;
-        p.rrect(Rect::new(mid.min(to), d.y0, mid.max(to).max(mid.min(to) + 1.0), d.y1), 2.0, col.alpha(0.85));
+        p.rect(Rect::new(mid.min(to), d.y0, mid.max(to).max(mid.min(to) + 1.0), d.y1), col.alpha(0.85));
         p.rect(Rect::new(mid - 0.5, d.y0 - 2.0, mid + 0.5, d.y1 + 2.0), c.text_secondary.alpha(0.6));
         let pct = format!("{:+.0}%", r.depth * 100.0);
         p.text(b.rect.x1 - 12.0, d.center().y, &pct, &TextStyle::mono(11.0, c.text_strong), Align::Right);
         // auto / uni / bi
         for (k, pr) in b.polarity.iter().enumerate() {
             let on = r.polarity == POLARITIES[k];
-            p.rrect(*pr, 3.0, if on { col.alpha(0.3) } else { c.bg_field });
+            p.rect(*pr, if on { col.alpha(0.3) } else { c.bg_field });
             let label = ["auto", "uni", "bi"][k];
             let st = TextStyle::mono(10.5, if on { c.text_max } else { c.text_secondary });
             p.text(pr.center().x, pr.center().y, label, &st, Align::Center);
@@ -229,7 +214,7 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, doc: &Document, s: &ModSection) {
         // scale by
         let v = b.via;
         let vy = v.center().y;
-        p.rrect(v, 3.0, c.bg_control);
+        p.rect(v, c.bg_control);
         let (text, strong) = match &r.via {
             Some(o) => (format!("\u{d7} {}", patch::source_name(doc, o)), true),
             None => ("scale by".to_string(), false),
@@ -268,15 +253,6 @@ mod tests {
         }
         h.apply("mod", ops).unwrap();
         let doc = h.doc();
-        // the focus follows the clicked knob, else a selected source
-        let mut view = PatchView { focus: Some((filter, "cutoff")), ..Default::default() };
-        assert_eq!(focus(doc, &view, Some(zone)), Some(Focus::Knob(filter, "cutoff")));
-        assert_eq!(focus(doc, &view, None), None);
-        view.focus = None;
-        view.selected = Some(lfo);
-        assert_eq!(focus(doc, &view, Some(zone)), Some(Focus::Source(lfo)));
-        view.selected = Some(filter);
-        assert_eq!(focus(doc, &view, Some(zone)), None);
         let s = layout(doc, Focus::Knob(filter, "cutoff"), 0.0, 300.0, 100.0);
         assert_eq!(s.rows.len(), 2);
         // by source name: adsr before lfo

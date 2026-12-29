@@ -1,4 +1,5 @@
-//! The bottom panel: clip tabs, the piano roll and the note inspector.
+//! The piano roll in the bottom panel: its header and tools, the notes, the
+//! lane under them, and the quantize and randomize pages.
 
 use sat_doc::sat_time::{PPQ, Ticks};
 use sat_doc::*;
@@ -13,12 +14,10 @@ pub use crate::quantize::Quantize;
 pub use crate::randomize::{NoteValue, Param, RandomMode, Randomize};
 
 pub use crate::panel::TABS_H;
-/// Height of the editor toolbar.
-pub const TOOLS_H: f64 = 30.0;
 /// Width of the keyboard.
 pub const KEYS_W: f64 = 64.0;
-/// Width of the inspector on the right.
-pub const INSPECTOR_W: f64 = 296.0;
+/// Width of the page beside the notes (quantize or randomize), when open.
+pub const SIDE_W: f64 = 248.0;
 /// Height of the beat ruler.
 pub const BEATS_H: f64 = 20.0;
 /// Height of the lane under the notes.
@@ -309,8 +308,8 @@ pub struct RollView {
     pub key_menu: bool,
     /// What the lane under the notes edits.
     pub lane: RollLane,
-    /// What the inspector beside the roll shows.
-    pub inspector: Inspector,
+    /// The page open beside the notes.
+    pub side: Option<SidePage>,
     /// Randomize's amounts and next seed.
     pub random: Randomize,
     /// Which way the randomize page works.
@@ -325,30 +324,13 @@ pub struct RollView {
     pub bend: f32,
 }
 
-/// What the inspector beside the piano roll shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Inspector {
-    /// The clip's notes at a glance.
-    #[default]
-    Notes,
+/// A page beside the piano roll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidePage {
     /// Quantize: grid, strength, swing, humanize.
     Quantize,
     /// Randomize: an amount per value and the roll button.
     Random,
-}
-
-impl Inspector {
-    /// Every page, in tab order.
-    pub const ALL: [Inspector; 3] = [Inspector::Notes, Inspector::Quantize, Inspector::Random];
-
-    /// Its tab label.
-    pub fn label(self) -> &'static str {
-        match self {
-            Inspector::Notes => "notes",
-            Inspector::Quantize => "quantize",
-            Inspector::Random => "randomize",
-        }
-    }
 }
 
 /// What the lane under the piano roll's notes edits: a per-note value
@@ -450,7 +432,7 @@ impl Default for RollView {
             in_key: false,
             key_menu: false,
             lane: RollLane::Velocity,
-            inspector: Inspector::Notes,
+            side: None,
             random: Randomize::default(),
             random_mode: RandomMode::EveryPlay,
             quant: Quantize::default(),
@@ -491,8 +473,7 @@ pub enum RollHit {
     Tool(Tool),
     /// The grid (snap) button.
     Snap,
-    /// Quantize with the quantize page's settings (the toolbar button,
-    /// the page's button).
+    /// Quantize with the quantize page's settings.
     Quantise,
     /// A lane in the chooser left of the lane under the notes.
     Lane(RollLane),
@@ -530,17 +511,11 @@ pub enum RollHit {
     Fold,
     /// The "in key" button.
     InKey,
-    /// Zoom out, or in.
-    Zoom(bool),
-    /// Fit the clip in view.
-    ZoomFit,
-    /// Make the clip a step longer (true) or shorter.
-    Length(bool),
     /// Roll the dice: randomize the selection (or every note) by the
     /// panel's amounts.
     Dice,
-    /// An inspector tab.
-    Inspector(Inspector),
+    /// The button that opens or closes a page beside the notes.
+    Side(SidePage),
     /// A randomize amount slider, and the amount at the point.
     Amount {
         /// The value the slider scatters.
@@ -606,7 +581,7 @@ pub struct RollGeom {
     pub tools: [(Tool, Rect); 2],
     /// The grid button.
     pub snap: Rect,
-    /// The quantise button.
+    /// The button that opens the quantize page.
     pub quantise: Rect,
     /// The key button.
     pub key: Rect,
@@ -614,8 +589,6 @@ pub struct RollGeom {
     pub fold: Rect,
     /// The "in key" button.
     pub in_key: Rect,
-    /// Zoom out, zoom in, fit.
-    pub zoom: [Rect; 3],
     /// The key chooser, when open: its panel, its roots and its scales.
     pub key_menu: Option<KeyMenu>,
     /// The lane chooser, left of the lane under the notes.
@@ -626,25 +599,12 @@ pub struct RollGeom {
     pub cc_menu: Option<CcMenu>,
     /// The envelope the lane edits, with its points on screen.
     pub envelope: Option<(ParamTarget, Vec<Point>)>,
-    /// The toolbar's dice button (randomize).
+    /// The dice button (opens the randomize page).
     pub dice: Rect,
-    /// The inspector's tabs.
-    pub ins_tabs: [(Inspector, Rect); 3],
-    /// The quantize page, when the inspector shows it.
+    /// The quantize page, when open.
     pub quant: Option<QuantPanel>,
-    /// The randomize page, when the inspector shows it.
+    /// The randomize page, when open.
     pub random: Option<RandomPanel>,
-    /// The notes page's clip length buttons (shorter, longer), when the
-    /// inspector shows it.
-    pub length: Option<(Rect, Rect)>,
-}
-
-/// The clip length buttons (shorter, longer) on the length row of the
-/// inspector's notes page at `ins`.
-pub fn length_buttons(ins: Rect) -> (Rect, Rect) {
-    let y = ins.y0 + 44.0 + 2.0 * 26.0;
-    let x1 = ins.x1 - 10.0;
-    (Rect::new(x1 - 40.0, y - 9.0, x1 - 22.0, y + 9.0), Rect::new(x1 - 18.0, y - 9.0, x1, y + 9.0))
 }
 
 /// A clip length a step shorter or longer: a bar at a time, a beat at a
@@ -671,7 +631,7 @@ pub enum RandomRow {
     Now(Param),
 }
 
-/// The randomize page of the inspector.
+/// The randomize page.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RandomPanel {
     /// The mode chips.
@@ -684,7 +644,7 @@ pub struct RandomPanel {
 
 impl RandomPanel {
     fn new(ins: Rect, mode: RandomMode) -> RandomPanel {
-        let cy = ins.y0 + 44.0;
+        let cy = ins.y0 + 18.0;
         let modes = [
             (RandomMode::EveryPlay, Rect::new(ins.x0 + 8.0, cy - 10.0, ins.x0 + 104.0, cy + 10.0)),
             (RandomMode::Now, Rect::new(ins.x0 + 108.0, cy - 10.0, ins.x0 + 160.0, cy + 10.0)),
@@ -694,7 +654,7 @@ impl RandomPanel {
             RandomMode::Now => Param::ALL.iter().map(|p| RandomRow::Now(*p)).collect(),
         };
         let (pitch, h) = (22.0, 19.0);
-        let y0 = ins.y0 + 76.0;
+        let y0 = ins.y0 + 50.0;
         let rows: Vec<(RandomRow, Rect, Rect)> = kinds
             .into_iter()
             .enumerate()
@@ -713,16 +673,6 @@ impl RandomPanel {
     pub fn amount_at(slider: Rect, x: f64) -> f32 {
         (((x - slider.x0) / slider.width().max(1.0)) as f32).clamp(0.0, 1.0)
     }
-}
-
-/// The inspector's tabs, at the top of the inspector at `ins`.
-fn inspector_tabs(ins: Rect) -> [(Inspector, Rect); 3] {
-    let y = ins.y0 + 18.0;
-    [
-        (Inspector::Notes, Rect::new(ins.x0 + 6.0, y - 11.0, ins.x0 + 62.0, y + 11.0)),
-        (Inspector::Quantize, Rect::new(ins.x0 + 66.0, y - 11.0, ins.x0 + 146.0, y + 11.0)),
-        (Inspector::Random, Rect::new(ins.x0 + 150.0, y - 11.0, ins.x0 + 238.0, y + 11.0)),
-    ]
 }
 
 /// A slider on the quantize page.
@@ -769,7 +719,7 @@ impl QuantSlider {
     }
 }
 
-/// The quantize page of the inspector.
+/// The quantize page.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuantPanel {
     /// A chip per grid, in [`crate::quantize::GRIDS`] order.
@@ -789,14 +739,14 @@ impl QuantPanel {
         let n = crate::quantize::GRIDS.len() as f64;
         let (x0, x1) = (ins.x0 + 8.0, ins.x1 - 8.0);
         let w = (x1 - x0 - (n - 1.0) * 4.0) / n;
-        let cy = ins.y0 + 46.0;
+        let cy = ins.y0 + 18.0;
         let grids = (0..crate::quantize::GRIDS.len())
             .map(|i| {
                 let x = x0 + i as f64 * (w + 4.0);
                 Rect::new(x, cy - 10.0, x + w, cy + 10.0)
             })
             .collect();
-        let y0 = ins.y0 + 66.0;
+        let y0 = ins.y0 + 38.0;
         let sliders = QuantSlider::ALL.map(|k| {
             let i = QuantSlider::ALL.iter().position(|x| *x == k).unwrap() as f64;
             let y = y0 + i * 22.0;
@@ -885,24 +835,17 @@ pub fn geometry(
 ) -> Option<RollGeom> {
     let clip = doc.clips.get(&clip?)?;
     let (module, notes) = clip_notes(doc, clip.id, pick);
-    let tools_y0 = r.y0 + TABS_H;
-    let ty = tools_y0 + TOOLS_H / 2.0;
-    let tg = Rect::new(r.x0 + 12.0, ty - 11.0, r.x0 + 140.0, ty + 11.0);
-    let tool_rect = |i: f64| Rect::new(tg.x0 + 2.0 + i * 32.0, tg.y0 + 2.0, tg.x0 + 30.0 + i * 32.0, tg.y1 - 2.0);
-    let roll_right = r.x1 - INSPECTOR_W;
-    let area = Rect::new(r.x0, tools_y0 + TOOLS_H, roll_right, r.y1);
+    let bar = tools_rect(r);
+    let ty = bar.center().y;
+    let at = |x: f64, w: f64| Rect::new(x, ty - 10.0, x + w, ty + 10.0);
+    let roll_right = r.x1 - if view.side.is_some() { SIDE_W } else { 0.0 };
+    let area = Rect::new(r.x0, r.y0 + TABS_H, roll_right, r.y1);
+    let ins = Rect::new(roll_right, area.y0, r.x1, r.y1);
     let layout = RollLayout::with(area, clip, &notes, view.lo, view.row_h, view.zoom, view.x0, doc.key, view.fold);
-    let key = Rect::new(tg.x1 + 12.0, ty - 11.0, tg.x1 + 124.0, ty + 11.0);
-    let fold = Rect::new(key.x1 + 4.0, key.y0, key.x1 + 52.0, key.y1);
-    let in_key = Rect::new(fold.x1 + 4.0, key.y0, fold.x1 + 64.0, key.y1);
-    let dice = Rect::new(in_key.x1 + 8.0, key.y0, in_key.x1 + 34.0, key.y1);
-    let ins = Rect::new(roll_right, tools_y0, r.x1, r.y1);
-    let zx = roll_right - 300.0 - 12.0;
-    let zoom = [
-        Rect::new(zx - 104.0, ty - 11.0, zx - 80.0, ty + 11.0),
-        Rect::new(zx - 78.0, ty - 11.0, zx - 54.0, ty + 11.0),
-        Rect::new(zx - 52.0, ty - 11.0, zx, ty + 11.0),
-    ];
+    let key = at(bar.x0 + 64.0, 112.0);
+    let fold = at(key.x1 + 4.0, 74.0);
+    let in_key = at(fold.x1 + 4.0, 52.0);
+    let dice = at(bar.x1 - 30.0, 26.0);
     let lanes = lane_chooser(&layout, area);
     let lane_target = match view.lane {
         RollLane::Cc => view.cc.clone(),
@@ -932,25 +875,20 @@ pub fn geometry(
         module,
         layout,
         area,
-        tools: [(Tool::Draw, tool_rect(0.0)), (Tool::Select, tool_rect(1.0))],
-        snap: Rect::new(roll_right - 300.0, ty - 11.0, roll_right - 196.0, ty + 11.0),
-        quantise: Rect::new(roll_right - 96.0, ty - 11.0, roll_right - 12.0, ty + 11.0),
+        tools: [(Tool::Draw, at(bar.x0, 26.0)), (Tool::Select, at(bar.x0 + 28.0, 26.0))],
+        snap: at(bar.x1 - 194.0, 78.0),
+        quantise: at(bar.x1 - 112.0, 76.0),
         key,
         fold,
         in_key,
-        zoom,
         key_menu: view.key_menu.then(|| KeyMenu::new(key)),
         lanes,
         curves,
         envelope,
         dice,
-        ins_tabs: inspector_tabs(ins),
-        random: (view.inspector == Inspector::Random).then(|| RandomPanel::new(ins, view.random_mode)),
-        quant: (view.inspector == Inspector::Quantize).then(|| QuantPanel::new(ins)),
-        length: (view.inspector == Inspector::Notes).then(|| length_buttons(ins)),
-        cc_menu: view
-            .cc_menu
-            .then(|| CcMenu::new(doc, clip.track, Rect::new(r.x0, tools_y0 + TOOLS_H, roll_right, r.y1))),
+        random: (view.side == Some(SidePage::Random)).then(|| RandomPanel::new(ins, view.random_mode)),
+        quant: (view.side == Some(SidePage::Quantize)).then(|| QuantPanel::new(ins)),
+        cc_menu: view.cc_menu.then(|| CcMenu::new(doc, clip.track, area)),
     })
 }
 
@@ -1111,18 +1049,10 @@ impl RollGeom {
             return RollHit::InKey;
         }
         if self.dice.contains(pt) {
-            return RollHit::Dice;
+            return RollHit::Side(SidePage::Random);
         }
-        if let Some((k, _)) = self.ins_tabs.iter().find(|(_, r)| r.contains(pt)) {
-            return RollHit::Inspector(*k);
-        }
-        if let Some((shorter, longer)) = self.length {
-            if shorter.contains(pt) {
-                return RollHit::Length(false);
-            }
-            if longer.contains(pt) {
-                return RollHit::Length(true);
-            }
+        if self.quantise.contains(pt) {
+            return RollHit::Side(SidePage::Quantize);
         }
         if let Some(qp) = &self.quant {
             if qp.apply.contains(pt) {
@@ -1159,21 +1089,11 @@ impl RollGeom {
         if let Some((k, _)) = self.lanes.iter().find(|(_, r)| r.contains(pt)) {
             return if *k == RollLane::Cc { RollHit::CcMenu } else { RollHit::Lane(*k) };
         }
-        if let Some(i) = self.zoom.iter().position(|r| r.contains(pt)) {
-            return match i {
-                0 => RollHit::Zoom(false),
-                1 => RollHit::Zoom(true),
-                _ => RollHit::ZoomFit,
-            };
-        }
         if let Some((t, _)) = self.tools.iter().find(|(_, r)| r.contains(pt)) {
             return RollHit::Tool(*t);
         }
         if self.snap.contains(pt) {
             return RollHit::Snap;
-        }
-        if self.quantise.contains(pt) {
-            return RollHit::Quantise;
         }
         let l = &self.layout;
         if l.grid.contains(pt) {
@@ -1335,19 +1255,6 @@ fn button(p: &mut Painter<'_>, th: &Theme, r: Rect, label: &str) {
     crate::area::button(p, th, r, label, false);
 }
 
-/// One source tab in the clip bar: a source module of the selected clip.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SourceTab {
-    /// The source it shows.
-    pub module: ModuleId,
-    /// Its tab.
-    pub rect: Rect,
-    /// It feeds the clip (else it sits on the clip's source grid unwired).
-    pub wired: bool,
-    /// The panel shows it.
-    pub on: bool,
-}
-
 /// The icon of a source's editor.
 pub fn source_icon(kind: &str) -> Icon {
     match sat_modules::editor_of(kind) {
@@ -1358,30 +1265,32 @@ pub fn source_icon(kind: &str) -> Icon {
     }
 }
 
-/// The clip bar's source tabs for `clip` in the bottom panel at `r`: one per source the clip can edit (see
-/// [`sat_modules::editing_sources`]), so a piano roll and a euclid on the same
-/// grid can both be reached. `pick` is the tab chosen last.
-pub fn source_tabs(doc: &Document, clip: Option<ClipId>, pick: Option<ModuleId>, r: Rect) -> Vec<SourceTab> {
-    let Some(clip) = clip.and_then(|id| doc.clips.get(&id)).filter(|c| c.audio.is_none() && !c.is_auto()) else {
-        return Vec::new();
-    };
-    let shown = panel::panel_source(doc, clip.id, pick);
-    let mut x = r.x0;
-    let (y0, y1) = (r.y0, r.y0 + TABS_H);
-    sat_modules::editing_sources(doc, clip.id)
-        .into_iter()
-        .filter_map(|(module, wired)| {
-            let w = panel::tab_width(&doc.modules.get(&module)?.name, true);
-            let rect = Rect::new(x, y0, x + w, y1);
-            x += w;
-            Some(SourceTab { module, rect, wired, on: shown == Some(module) })
-        })
-        .collect()
+/// Width of the name at the left of a note editor's header.
+pub const NAME_W: f64 = 168.0;
+
+/// The part of a note editor's header its own tools sit in, for the bottom
+/// panel at `r`: between the name and the clip's settings.
+pub fn tools_rect(r: Rect) -> Rect {
+    Rect::new(r.x0 + NAME_W, r.y0, r.x1 - 124.0, r.y0 + TABS_H - 1.0)
 }
 
-/// Draws the clip panel's tab bar: a tab per source of the clip (the one
-/// edited lit), then the clip's name, track and bars. Returns the clip (or
-/// `None`, saying so, when none is selected).
+/// The button at the right of a note editor's header that opens the clip's
+/// settings; it shows the clip's length.
+pub fn settings_button(r: Rect) -> Rect {
+    let cy = tools_rect(r).center().y;
+    Rect::new(r.x1 - 116.0, cy - 10.0, r.x1 - 34.0, cy + 10.0)
+}
+
+/// The button at the end of a note editor's header that gives it the whole
+/// window, or gives the room back.
+pub fn maximise_button(r: Rect) -> Rect {
+    let cy = tools_rect(r).center().y;
+    Rect::new(r.x1 - 28.0, cy - 10.0, r.x1 - 6.0, cy + 10.0)
+}
+
+/// Draws a note editor's header: what it edits (the module's icon and
+/// name) on the left, the clip's length and the maximise button on the
+/// right. Returns the clip (or `None`, saying so, when none is selected).
 pub fn clip_bar<'d>(
     p: &mut Painter<'_>,
     th: &Theme,
@@ -1391,61 +1300,27 @@ pub fn clip_bar<'d>(
     r: Rect,
 ) -> Option<&'d Clip> {
     let c = &th.c;
-    let (tabs, mut x) = panel::draw_bar(p, th, r);
+    let (bar, x) = panel::draw_bar(p, th, r);
+    let cy = tools_rect(r).center().y;
     let Some(clip) = clip.and_then(|id| doc.clips.get(&id)) else {
-        p.text(x, tabs.center().y, "no clip selected", &TextStyle::mono(12.0, c.text_secondary), Align::Left);
+        p.text(x, bar.center().y, "no clip selected", &TextStyle::sans(12.0, c.text_secondary), Align::Left);
         return None;
     };
-    let cy = tabs.center().y;
-    let st = source_tabs(doc, Some(clip.id), pick, r);
-    for t in &st {
-        let m = &doc.modules[&t.module];
-        let col = match (t.on, t.wired) {
-            (true, _) => c.text_max,
-            (false, true) => c.text_secondary,
-            (false, false) => c.text_secondary.alpha(0.55),
-        };
-        let ic = if t.on { c.accent_primary } else { col };
-        icons::draw(p, source_icon(&m.kind), Rect::new(t.rect.x0 + 11.0, cy - 6.0, t.rect.x0 + 23.0, cy + 6.0), ic);
-        p.text(t.rect.x0 + 32.0, cy, &m.name, &TextStyle::mono(12.0, col), Align::Left);
-        if t.on {
-            p.rect(Rect::new(t.rect.x0 + 6.0, t.rect.y1 - 2.0, t.rect.x1 - 6.0, t.rect.y1), c.accent_primary);
-        }
-    }
-    if let Some(last) = st.last() {
-        x = last.rect.x1 + 6.0;
-        p.vline(x, tabs.y0 + 6.0, tabs.y1 - 6.0, c.border_subtle);
-        x += 12.0;
-    }
-    let col = th.track(clip.color.0);
-    p.rrect(Rect::new(x, cy - 5.0, x + 10.0, cy + 5.0), 2.0, col);
-    x += 18.0;
-    x += p.text(x, cy, &clip.name, &TextStyle::mono(12.0, c.text_max).medium(), Align::Left) + 10.0;
-    let track = &doc.tracks[&clip.track];
-    let bars = doc
-        .placements
-        .values()
-        .filter(|pl| pl.clip == clip.id)
-        .map(|pl| (pl.start.0 / (PPQ * 4) + 1, (pl.start.0 + pl.length.0) / (PPQ * 4)))
-        .min();
-    let mut info = match bars {
-        Some((a, b)) => format!("{} · bars {a}–{b}", track.name),
-        None => track.name.clone(),
+    let module = panel::panel_source(doc, clip.id, pick).and_then(|m| doc.modules.get(&m));
+    let (icon, name) = match (&clip.auto, module) {
+        (Some(t), _) => (Icon::Pulse, crate::automation::lane_name(doc, t)),
+        (_, Some(m)) if clip.audio.is_none() => (source_icon(&m.kind), m.name.clone()),
+        _ => (if clip.audio.is_some() { Icon::Pulse } else { Icon::Keys }, clip.name.clone()),
     };
-    if st.iter().any(|t| t.on && !t.wired) {
-        info.push_str(" · not wired: plays nothing here yet");
-    }
-    p.text(x, cy, &info, &TextStyle::mono(12.0, c.text_secondary), Align::Left);
-    crate::area::icon_button(p, th, open_grid_button(r), Icon::Grid);
-
+    icons::draw(p, icon, Rect::new(x + 2.0, cy - 6.0, x + 14.0, cy + 6.0), th.track(clip.color.0));
+    p.text_fit(x + 22.0, cy, &name, &TextStyle::sans(12.0, c.text_max).medium(), NAME_W - 40.0);
+    let s = settings_button(r);
+    crate::area::widget(p, th, s, false);
+    let st = TextStyle::sans(11.5, c.text_strong);
+    p.text(s.x0 + 9.0, cy, &crate::pop::length_label(clip.length), &st, Align::Left);
+    icons::draw(p, Icon::ChevronDown, Rect::new(s.x1 - 16.0, cy - 4.5, s.x1 - 7.0, cy + 4.5), c.text_primary);
+    icons::draw(p, Icon::Expand, Rect::from_center_size(maximise_button(r).center(), (12.0, 12.0)), c.text_primary);
     Some(clip)
-}
-
-/// The clip bar's "open source grid" icon button, for the bottom panel at
-/// `r`.
-pub fn open_grid_button(r: Rect) -> Rect {
-    let cy = r.y0 + TABS_H / 2.0;
-    Rect::new(r.x1 - 34.0, cy - 11.0, r.x1 - 8.0, cy + 11.0)
 }
 
 /// Where the playhead is inside `clip`, if it is inside a placement of it.
@@ -1473,31 +1348,24 @@ pub fn draw(
     let (Some(geom), Some(clip)) = (geometry(doc, clip, pick, r, view), clip_bar(p, th, doc, clip, pick, r)) else {
         return None;
     };
-    // toolbar
-    let tools = Rect::new(r.x0, r.y0 + TABS_H, r.x1, r.y0 + TABS_H + TOOLS_H);
-    let ty = tools.center().y;
-    let tg = Rect::new(r.x0 + 12.0, ty - 11.0, r.x0 + 140.0, ty + 11.0);
-    p.rrect_stroke(tg.inset(-0.5), 5.0, 1.0, c.border_default);
-    for (i, ic) in [Icon::Pencil, Icon::Pointer, Icon::Plus, Icon::ChevronDown].iter().enumerate() {
-        let br = Rect::new(tg.x0 + 2.0 + i as f64 * 32.0, tg.y0 + 2.0, tg.x0 + 30.0 + i as f64 * 32.0, tg.y1 - 2.0);
-        let on = geom.tools.get(i).is_some_and(|(t, _)| *t == view.tool);
+    let roll_right = geom.area.x1;
+    for ((t, br), ic) in geom.tools.iter().zip([Icon::Pencil, Icon::Pointer]) {
+        let on = *t == view.tool;
         if on {
-            p.rrect(br, 4.0, c.accent_primary_subtle);
+            p.rect(*br, c.accent_primary_subtle);
         }
-        icons::draw(p, *ic, br.inset(-7.0), if on { c.accent_primary } else { c.text_primary });
+        let ink = if on { c.accent_primary } else { c.text_primary };
+        icons::draw(p, ic, Rect::from_center_size(br.center(), (12.0, 12.0)), ink);
     }
-    let roll_right = r.x1 - INSPECTOR_W;
-    button(p, th, geom.quantise, "quantise");
     button(p, th, geom.snap, &snap_label(view.snap));
+    crate::area::button(p, th, geom.quantise, "quantize", view.side == Some(SidePage::Quantize));
     crate::area::button(p, th, geom.key, &key_label(doc.key), view.key_menu);
-    crate::area::button(p, th, geom.fold, "fold", view.fold && doc.key.scale != 0);
+    crate::area::button(p, th, geom.fold, "scale rows", view.fold && doc.key.scale != 0);
     crate::area::button(p, th, geom.in_key, "in key", view.in_key);
-    crate::area::widget(p, th, geom.dice, view.inspector == Inspector::Random);
-    let dc = if view.inspector == Inspector::Random { c.accent_primary } else { c.text_strong };
+    let random = view.side == Some(SidePage::Random);
+    crate::area::widget(p, th, geom.dice, random);
+    let dc = if random { c.accent_primary } else { c.text_strong };
     icons::draw(p, Icon::Dice, Rect::from_center_size(geom.dice.center(), (13.0, 13.0)), dc);
-    for (r, label) in geom.zoom.iter().zip(["−", "+", "fit"]) {
-        button(p, th, *r, label);
-    }
 
     // roll
     let (source, notes) = clip_notes(doc, clip.id, pick);
@@ -1767,22 +1635,16 @@ pub fn draw(
     });
     p.vline(rl.keys.x1, area.y0, area.y1, c.border_default);
 
-    // inspector
-    let ins = Rect::new(roll_right, tools.y0, r.x1, r.y1);
-    p.rect(ins, c.bg_surface);
-    p.vline(ins.x0, ins.y0, ins.y1, c.border_default);
-    for (k, tr) in &geom.ins_tabs {
-        let on = *k == view.inspector;
-        if on {
-            p.rrect(*tr, 4.0, c.bg_fill);
+    if view.side.is_some() {
+        let ins = Rect::new(roll_right, area.y0, r.x1, r.y1);
+        p.rect(ins, c.bg_surface);
+        p.vline(ins.x0, ins.y0, ins.y1, c.border_default);
+        if let Some(rp) = &geom.random {
+            draw_random(p, th, rp, view, &notes, ins, shade && (view.in_key || view.fold));
         }
-        let st = TextStyle::mono(12.0, if on { c.text_max } else { c.text_secondary });
-        p.text(tr.center().x, tr.center().y, k.label(), &st, Align::Center);
-    }
-    match (&geom.random, &geom.quant) {
-        (Some(rp), _) => draw_random(p, th, rp, view, &notes, ins, shade && (view.in_key || view.fold)),
-        (_, Some(qp)) => draw_quant(p, th, qp, view, &notes),
-        _ => draw_note_info(p, th, clip, &notes, ins),
+        if let Some(qp) = &geom.quant {
+            draw_quant(p, th, qp, view, &notes);
+        }
     }
     if let Some(m) = &geom.key_menu {
         draw_key_menu(p, th, m, doc.key);
@@ -1793,33 +1655,7 @@ pub fn draw(
     Some(geom)
 }
 
-/// The inspector's notes page: the clip at a glance.
-fn draw_note_info(p: &mut Painter<'_>, th: &Theme, clip: &Clip, notes: &[Note], ins: Rect) {
-    let c = &th.c;
-    let mut y = ins.y0 + 44.0;
-    let (lo, hi) = notes.iter().fold((127u8, 0u8), |(a, b), n| (a.min(n.pitch), b.max(n.pitch)));
-    let rows: [(&str, String); 6] = [
-        ("notes", notes.len().to_string()),
-        ("range", if notes.is_empty() { "–".into() } else { format!("{} · {}", note_name(lo), note_name(hi)) }),
-        ("length", format!("{} bars", clip.length.0 as f64 / (PPQ * 4) as f64)),
-        ("loop", if clip.looped { "on".into() } else { "off".into() }),
-        ("seed", clip.seed.to_string()),
-        ("snapshot", format!("{} values", clip.snapshot.len())),
-    ];
-    let (shorter, longer) = length_buttons(ins);
-    for (k, v) in rows {
-        let row = Rect::new(ins.x0 + 8.0, y - 11.0, ins.x1 - 8.0, y + 11.0);
-        p.rrect(row, 4.0, c.bg_field);
-        p.text(row.x0 + 8.0, y, k, &TextStyle::mono(11.5, c.text_secondary), Align::Left);
-        let vx = if k == "length" { shorter.x0 - 6.0 } else { row.x1 - 8.0 };
-        p.text(vx, y, &v, &TextStyle::mono(11.5, c.text_strong), Align::Right);
-        y += 26.0;
-    }
-    crate::area::button(p, th, shorter, "−", false);
-    crate::area::button(p, th, longer, "+", false);
-}
-
-/// The inspector's quantize page: grid chips, sliders, which edges move
+/// The quantize page: grid chips, sliders, which edges move
 /// and the quantize button.
 fn draw_quant(p: &mut Painter<'_>, th: &Theme, qp: &QuantPanel, view: &RollView, notes: &[Note]) {
     let c = &th.c;
@@ -1861,7 +1697,7 @@ fn draw_quant(p: &mut Painter<'_>, th: &Theme, qp: &QuantPanel, view: &RollView,
     p.text(b.center().x, b.center().y, &label, &TextStyle::mono(12.0, col).medium(), Align::Center);
 }
 
-/// The inspector's randomize page: what it applies to, a slider per value
+/// The randomize page: what it applies to, a slider per value
 /// and the randomize button.
 fn draw_random(
     p: &mut Painter<'_>,
@@ -1888,7 +1724,7 @@ fn draw_random(
         RandomMode::EveryPlay => format!("picked in range each play · {whom}"),
         RandomMode::Now => format!("scatter once · {whom}"),
     };
-    p.text(ins.x0 + 14.0, ins.y0 + 64.0, &what, &TextStyle::mono(10.5, c.text_secondary), Align::Left);
+    p.text(ins.x0 + 14.0, ins.y0 + 38.0, &what, &TextStyle::mono(10.5, c.text_secondary), Align::Left);
     let shown = crate::randomize::shown(notes, &view.selected);
     for (kind, row, sl) in &rp.rows {
         let (label, a, on, v) = match kind {
@@ -1984,11 +1820,11 @@ mod tests {
         let r = Rect::new(0.0, 0.0, 1400.0, crate::dock::PANEL_H);
         let mut view = RollView::default();
         let g = geometry(&demo.doc, Some(demo.selected), None, r, &view).unwrap();
-        assert!(g.random.is_none(), "the notes page is shown first");
-        assert_eq!(g.hit(&[], g.dice.center()), RollHit::Dice);
-        assert_eq!(g.hit(&[], g.ins_tabs[2].1.center()), RollHit::Inspector(Inspector::Random));
-        assert_eq!(g.hit(&[], g.ins_tabs[1].1.center()), RollHit::Inspector(Inspector::Quantize));
-        let qv = RollView { inspector: Inspector::Quantize, ..RollView::default() };
+        assert!(g.random.is_none() && g.quant.is_none(), "the notes have the whole width at first");
+        assert_eq!(g.area.x1, r.x1);
+        assert_eq!(g.hit(&[], g.dice.center()), RollHit::Side(SidePage::Random));
+        assert_eq!(g.hit(&[], g.quantise.center()), RollHit::Side(SidePage::Quantize));
+        let qv = RollView { side: Some(SidePage::Quantize), ..RollView::default() };
         let qg = geometry(&demo.doc, Some(demo.selected), None, r, &qv).unwrap();
         let qp = qg.quant.clone().unwrap();
         assert!(qp.apply.y1 <= r.y1, "the quantize button fits a default-height panel");
@@ -2000,7 +1836,7 @@ mod tests {
             qg.hit(&[], Point::new(sl.x0 + sl.width() / 2.0, sl.center().y)),
             RollHit::QuantSlider { which: QuantSlider::Swing, .. }
         ));
-        view.inspector = Inspector::Random;
+        view.side = Some(SidePage::Random);
         let g = geometry(&demo.doc, Some(demo.selected), None, r, &view).unwrap();
         // every play first: ranges, no button
         let rp = g.random.clone().unwrap();

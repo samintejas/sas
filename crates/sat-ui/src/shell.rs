@@ -130,10 +130,9 @@ pub struct Frame<'a> {
     pub transport: TransportView,
     /// Which docked areas show, and their sizes.
     pub dock: Dock,
-    /// Vertical scroll of the inspector.
-    pub macro_scroll: f64,
-    /// The inspector's folded sections (see [`crate::macros::Fold`]).
-    pub macro_folds: u8,
+    /// The card open over the window: a clip's settings, or what
+    /// modulates a knob.
+    pub pop: Option<crate::pop::PopView>,
     /// The pointer, for the status bar's hints.
     pub pointer: Point,
     /// The audio device, for the status bar.
@@ -222,8 +221,8 @@ pub struct Drawn {
     pub chords: Option<crate::chords::ChordGeom>,
     /// The source grid, when shown.
     pub grid: Option<PatchLayout>,
-    /// The inspector, when the sidebar shows it.
-    pub macros: Option<crate::macros::MacroLayout>,
+    /// The card open over the window.
+    pub pop: Option<crate::pop::PopLayout>,
     /// The command palette, when open.
     pub palette: Option<crate::palette::PaletteLayout>,
     /// The clip bank, when a sidebar shows it.
@@ -444,6 +443,7 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
                     f.sounds,
                     f.plugins,
                     f.live_mods,
+                    f.pointer,
                     sl.arrange,
                 )
             });
@@ -461,13 +461,8 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
     let mut au = None;
     let mut sg = None;
     let mut cg = None;
-    let mut mc = None;
     let mut bk = None;
     let mut br = None;
-    let on_screen = match f.view {
-        MainView::Grid(g) => Some(g),
-        MainView::Arrange => None,
-    };
     if sl.panel.height() > 0.0 {
         p.clip(sl.panel, |p| match f.panel {
             PanelView::Clip => {
@@ -508,13 +503,6 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
     for (side, r) in [(Side::Left, sl.left)] {
         let Some(r) = r else { continue };
         match f.dock.side_shows(side) {
-            EditorType::Inspector => {
-                let (scroll, folds) = (f.macro_scroll, f.macro_folds);
-                let focus = crate::mod_inspector::focus(f.doc, f.grid, on_screen);
-                // launching is the arrangement's: the patch leaves it out
-                let clip = f.arrange.selected_clip.filter(|_| on_screen.is_none());
-                p.clip(r, |p| mc = Some(crate::macros::draw(p, th, f.doc, focus, clip, scroll, folds, r)));
-            }
             EditorType::Browser => {
                 p.clip(r, |p| br = Some(crate::browser::draw(p, th, f.doc, f.sounds, f.browser, r)));
             }
@@ -537,6 +525,11 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
         crate::browser::draw_drag(&mut p, th, d);
     }
     let pl = f.palette.map(|v| crate::palette::draw(&mut p, th, f.doc, v, Rect::new(0.0, 0.0, w, h)));
+    let window = Rect::new(0.0, 0.0, w, h);
+    let pop = f.pop.and_then(|v| crate::pop::layout(f.doc, &v, f.arrange.panel_source, window));
+    if let Some(l) = &pop {
+        crate::pop::draw(&mut p, th, f.doc, l, f.pointer);
+    }
     if let Some(m) = f.context {
         crate::context::draw(&mut p, th, m, f.pointer);
     }
@@ -552,7 +545,7 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
         steps: sg,
         chords: cg,
         grid: gl,
-        macros: mc,
+        pop,
         palette: pl,
         bank: bk,
         browser: br,
@@ -570,16 +563,20 @@ pub enum BottomButton {
 }
 
 /// Where the bottom bar's buttons are: what the panel shows, then the
-/// expand icon in the corner.
-pub fn bottom_buttons(sl: &ShellLayout) -> [(BottomButton, Rect); 4] {
+/// expand icon in the corner. Notes are edited in the patch, so the clip
+/// button only shows with one open.
+pub fn bottom_buttons(sl: &ShellLayout, in_patch: bool) -> Vec<(BottomButton, Rect)> {
     let r = sl.status;
     let x = r.x1 - 34.0;
-    [
-        (BottomButton::Show(PanelView::Clip), Rect::new(x - 218.0, r.y0 + 1.0, x - 152.0, r.y1)),
-        (BottomButton::Show(PanelView::Quick), Rect::new(x - 152.0, r.y0 + 1.0, x - 76.0, r.y1)),
-        (BottomButton::Show(PanelView::Mixer), Rect::new(x - 76.0, r.y0 + 1.0, x, r.y1)),
-        (BottomButton::Patch, Rect::new(x, r.y0 + 1.0, r.x1, r.y1)),
-    ]
+    let at = |a: f64, b: f64| Rect::new(x - a, r.y0 + 1.0, x - b, r.y1);
+    let mut v = Vec::with_capacity(4);
+    if in_patch {
+        v.push((BottomButton::Show(PanelView::Clip), at(218.0, 152.0)));
+    }
+    v.push((BottomButton::Show(PanelView::Quick), at(152.0, 76.0)));
+    v.push((BottomButton::Show(PanelView::Mixer), at(76.0, 0.0)));
+    v.push((BottomButton::Patch, at(0.0, -34.0)));
+    v
 }
 
 /// Draws the bottom bar: the project and the audio device on the left (map
@@ -590,8 +587,8 @@ fn status_bar(p: &mut Painter<'_>, th: &Theme, f: &Frame<'_>, sl: &ShellLayout) 
     p.rect(r, c.bg_surface);
     p.hline(r.x0, r.x1, r.y0, c.border_default);
     let cy = r.center().y + 0.5;
-    let buttons = bottom_buttons(sl);
-    for (b, br) in buttons {
+    let buttons = bottom_buttons(sl, matches!(f.view, MainView::Grid(_)));
+    for &(b, br) in &buttons {
         let on = match b {
             BottomButton::Show(v) => sl.panel_open() && f.panel == v,
             BottomButton::Patch => matches!(f.view, MainView::Grid(_)),

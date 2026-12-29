@@ -9,13 +9,12 @@
 //! `SAT_BROWSER=<key>[,<key>...]` opens those folders of its tree and picks the last (as in
 //! `modules>instruments>m:wavetable`), `SAT_BROWSER_TRY=1` as if it were being tried.
 //! `SAT_GRID_CLIPS=<n>` adds n clips to the selected clip's track (to fill the clip dock);
-//! `SAT_GRID_SCROLL=<px>` scrolls the clip dock. `SAT_FOLD=<mask>` folds patch regions
-//! (1 source, 2 instrument, 4 fx). `SAT_ZOOM=<zoom>` zooms the patch canvas (scrolled to its start).
+//! `SAT_GRID_SCROLL=<px>` scrolls the clip dock. `SAT_ZOOM=<zoom>` zooms the patch canvas (scrolled to its start).
 //! `SAT_FACES=instrument|fx|notes` fills the selected clip's instrument zone (fx zone for `fx`)
 //! with one of every module of that kind, to check their faces.
 //! `SAT_MOD=<words>` routes an lfo and the envelope onto the selected clip's patch filter cutoff
 //! (an lfo is added if there is none), with three voices sounding: `knob` puts the pointer on
-//! the cutoff, `src` selects the lfo; neither leaves the knobs at rest. `focus` puts the cutoff in the inspector (with `SAT_DOCK=right`), `list` opens the filter's
+//! the cutoff, `src` selects the lfo; neither leaves the knobs at rest. `focus` opens the cutoff's modulation card, `list` opens the filter's
 //! mod list, `map` puts the lfo in mapping mode, `more` adds an lfo route to the amp level with
 //! the envelope as its via and one route read unipolar, `fx` adds an fx filter the lfo moves and a
 //! ring mod fed by the oscillator (cables across zones), `cv` a euclid in the source zone whose gate moves the
@@ -26,23 +25,21 @@
 //! `SAT_GROUP=closed|open|knobs` groups the selected clip's patch filter, vca and adsr (shown as one card, opened, or with four knobs and a port on its card).
 //! `SAT_BACK=1` cables a delay in the selected clip's track fx back into its patch mixer (a block late).
 //! `SAT_VCA=1` puts some of the demo's tracks on two VCAs; `SAT_MIXER_X=<px>` scrolls the mixer.
-//! `SAT_LAUNCH=1` gives a verse clip a follow action, about to bring the next clip, and opens its launch settings
-//! in the inspector (with `SAT_DOCK=right`).
+//! `SAT_LAUNCH=1` gives a verse clip a follow action, about to bring the next clip, and opens its settings.
+//! `SAT_POP=clip` opens the selected clip's settings.
 //! `SAT_BUS=1` gives the selected clip's track fx a send to bus 2 and a comp whose side chain hears bus 1.
 //! `SAT_LIVE=1` plays the selected clip from a new euclid whose pulses an lfo moves (a live source).
 //! `SAT_LAYERS=1` gives the selected clip's sampler two more samplers of the same sound, and a note split
 //! sending each its own range of the track's source (`SAT_LAYERS=out`: the third plays into a reverb on its own out).
 //! `SAT_PRESET=name|menu` picks the selected clip's track's instrument modules for a preset and shows the name box
 //! (`name`), or lists three saved presets in the browser (`menu`, with `SAT_DOCK=browser`).
-//! `SAT_DOCK=<words>` sets the docked areas: `noleft`, `right` (the inspector in the
-//! sidebar), `collapsed`, `max` (panel maximized), `focus`
+//! `SAT_DOCK=<words>` sets the docked areas: `noleft`, `browser`, `collapsed`, `max` (panel maximized), `focus`
 //! (main view zoomed), `tall` (a 480 px panel). Every editor shares the panel's
 //! height (`tall`, or `SAT_PANEL_H=<px>`). `SAT_STEPS` sets the euclid editor (see below).
 //! `SAT_QUICK=<words>` fills the quick-tweak panel (view `panel`): `cards` adds a level history and
 //! notes to the selected clip's track, `fold` folds the scope, `large` shows the macros large (`wide` the
 //! spectrum), `learn` waits for a knob to map, `typing` has the caret in the notes.
-//! `SAT_FOLDS=<mask>`
-//! folds inspector sections; `SAT_UI_SCALE` sets the interface scale (0.9).
+//! `SAT_UI_SCALE` sets the interface scale (0.9).
 //! `SAT_LAUNCHER=0` hides the clip launcher beside the arrangement (shown, with the verse playing, by default),
 //! `SAT_TIMELINE=0` the timeline;
 //! `SAT_TRACK_H` and `SAT_PX_PER_BAR` set the arrange zoom, `SAT_ARRANGE_Y` its scroll.
@@ -128,13 +125,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let dock = Dock {
         left_open: !has("noleft"),
-        left_shows: if has("right") {
-            sat_ui::area::EditorType::Inspector
-        } else if has("browser") {
-            sat_ui::area::EditorType::Browser
-        } else {
-            sat_ui::area::EditorType::Bank
-        },
+        left_shows: if has("browser") { sat_ui::area::EditorType::Browser } else { sat_ui::area::EditorType::Bank },
         panel_open: !has("collapsed"),
         roll_h: if has("tall") { 480.0 } else { sat_ui::dock::PANEL_H },
         zoom: if has("max") {
@@ -384,12 +375,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let roll = RollView {
         cc,
         cc_menu: roll_has("ccmenu"),
-        inspector: if roll_has("random") || roll_has("rolled") || roll_has("ranges") {
-            sat_ui::piano_roll::Inspector::Random
+        side: if roll_has("random") || roll_has("rolled") || roll_has("ranges") {
+            Some(sat_ui::piano_roll::SidePage::Random)
         } else if roll_has("quant") {
-            sat_ui::piano_roll::Inspector::Quantize
+            Some(sat_ui::piano_roll::SidePage::Quantize)
         } else {
-            sat_ui::piano_roll::Inspector::Notes
+            None
         },
         random,
         quant: if roll_has("quant") {
@@ -1030,6 +1021,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         state.selected_track = Some(track);
         demo.selected = now;
     }
+    let pop = {
+        use sat_ui::pop::{Pop, PopView};
+        let clip = launch.is_some() || std::env::var("SAT_POP").is_ok_and(|v| v == "clip");
+        let what = mod_focus
+            .map(|(m, k)| Pop::Mods(sat_ui::mod_inspector::Focus::Knob(m, k)))
+            .or(clip.then_some(Pop::Clip(demo.selected)));
+        what.map(|what| PopView { what, at: vello::kurbo::Point::new(1100.0, 640.0) })
+    };
     // SAT_PALETTE=<query> draws the command palette open with that query
     let palette = std::env::var("SAT_PALETTE").ok().map(|query| sat_ui::palette::PaletteView { query, index: 0 });
     // SAT_UI_SCALE: the app's interface scale (0.9 by default), so a
@@ -1042,18 +1041,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(h) = std::env::var("SAT_PANEL_H").ok().and_then(|v| v.parse().ok()) {
         dock.roll_h = h;
     }
+    // notes are edited in the patch: the song shows the quick panel
+    let panel = if view == MainView::Arrange && panel == PanelView::Clip { PanelView::Quick } else { panel };
     dock.panel_h = dock.target(shell::panel_kind(&demo.doc, panel, state.selected_clip, state.panel_source));
     // the patch view opens with its zone's region at the left edge
-    let folded: u8 = std::env::var("SAT_FOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let zoom: Option<f64> = std::env::var("SAT_ZOOM").ok().and_then(|v| v.parse().ok());
-    let jump = match view {
-        MainView::Grid(z) => demo
-            .doc
-            .zones
-            .get(&z)
-            .map_or(0.0, |g| sat_ui::patch::jump_x(&sat_ui::patch::spans(&demo.doc, g.track, folded), z)),
-        _ => 0.0,
-    };
+    let jump =
+        match view {
+            MainView::Grid(z) => demo.doc.zones.get(&z).map_or(vello::kurbo::Vec2::ZERO, |g| {
+                sat_ui::patch::jump(&sat_ui::patch::spans(&demo.doc, g.track), z)
+            }),
+            _ => vello::kurbo::Vec2::ZERO,
+        };
     // the browser, with folders open and something picked
     let mut browser = sat_ui::browser::BrowserView {
         query: std::env::var("SAT_BROWSER_QUERY").unwrap_or_default(),
@@ -1138,11 +1137,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         },
         dock,
-        macro_scroll: 0.0,
-        macro_folds: std::env::var("SAT_FOLDS").ok().and_then(|v| v.parse().ok()).unwrap_or(match launch {
-            Some(_) => 0,
-            None => sat_ui::macros::Fold::LAUNCH,
-        }),
+        pop,
         pointer: vello::kurbo::Point::new(700.0, 300.0),
         status: "built-in output @ 48000 Hz",
         midi: std::env::var("SAT_MIDI_LIT").ok().map(|v| v == "1"),
@@ -1167,12 +1162,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             selected: mod_src,
             open_mods: mod_open,
             mapping: mod_map,
-            focus: mod_focus,
             scroll: match zoom {
                 Some(_) => vello::kurbo::Vec2::ZERO,
-                None => vello::kurbo::Vec2::new(jump + if mod_live { 170.0 } else { 0.0 }, 0.0),
+                None => jump + vello::kurbo::Vec2::new(if mod_live { 170.0 } else { 0.0 }, 0.0),
             },
-            folded,
             zoom: zoom.unwrap_or(1.0),
             picked: if preset_word.as_deref() == Some("name") {
                 let track = demo.doc.clips[&demo.selected].track;

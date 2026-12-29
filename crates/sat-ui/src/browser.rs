@@ -829,7 +829,7 @@ impl Foot {
 
 /// The colour of a module's square: its zone's.
 fn zone_col(kind: &str) -> Rgba {
-    crate::macros::kind_color(crate::patch::module_zone(kind))
+    crate::patch::kind_color(crate::patch::module_zone(kind))
 }
 
 /// Another kind goes by the same name: which one is meant needs saying.

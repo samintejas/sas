@@ -13,9 +13,9 @@ use vello::kurbo::{Point, Rect};
 
 use crate::controls;
 use crate::icons::{self, Icon};
-use crate::macros::kind_color;
 use crate::paint::{Align, Fonts, Painter, TextStyle};
 use crate::patch::LiveMods;
+use crate::patch::kind_color;
 
 /// A card: a module, or the macros.
 pub type CardId = Option<ModuleId>;

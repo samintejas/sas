@@ -5,14 +5,10 @@ use sat_compile::SourcePart;
 use sat_doc::sat_time::Ticks;
 use sat_doc::*;
 use sat_engine::Command;
-use sat_ui::area::EditorType;
 use sat_ui::arrange::Rename;
 use sat_ui::context::{self as ctx, Act};
-use sat_ui::dock::Side;
 use sat_ui::launch_inspector::{self, LaunchHit};
 use sat_ui::links;
-use sat_ui::macros::Fold;
-use sat_ui::panel::PanelView;
 use sat_ui::session::{self, ColKey, Due, Press, SessionHit};
 use vello::kurbo::{Point, Rect};
 
@@ -155,6 +151,9 @@ impl App {
             }
             SessionHit::Select(_, c) => {
                 self.select_clip(c);
+                if double {
+                    return self.open_editor();
+                }
                 // dragged on, the clip goes where it is dropped (the
                 // arrangement, or another slot of its own)
                 self.bank_drag = Some((c, pt));
@@ -318,8 +317,8 @@ pub fn slot_menu(doc: &Document, clip: ClipId) -> Vec<ctx::Row> {
     let looped = doc.clips.get(&clip).is_some_and(|c| c.looped);
     let shared = links::uses(doc, clip) > 1;
     vec![
-        ctx::item("launch settings", "", Act::LaunchSettings),
-        ctx::item("edit in the clip editor", "click", Act::OpenClip),
+        ctx::item("clip settings", "", Act::ClipSettings),
+        ctx::item("edit in the patch", "double-click", Act::OpenClip),
         ctx::Row::Line,
         ctx::item("duplicate", "", Act::Duplicate),
         ctx::item("duplicate linked", "", Act::DuplicateLinked),
@@ -370,21 +369,10 @@ impl App {
                 self.edit("delete clip", vec![Op::RemoveClip { id }]);
                 self.fix_selection();
             }
-            Act::OpenClip => {
-                self.panel = PanelView::Clip;
-                self.dock.open_panel();
-            }
-            Act::LaunchSettings => self.show_launch_settings(),
+            Act::OpenClip => self.open_editor(),
+            Act::ClipSettings => self.open_clip_settings(self.cursor),
             _ => {}
         }
-    }
-
-    /// Opens the inspector at the selected clip's launch settings.
-    pub fn show_launch_settings(&mut self) {
-        self.macro_folds &= !Fold::LAUNCH;
-        self.macro_scroll = 0.0;
-        self.dock.set_side_shows(Side::Left, EditorType::Inspector);
-        self.dock.set_side(Side::Left, true);
     }
 
     /// Changes a clip's launch settings.
@@ -406,10 +394,10 @@ impl App {
         });
     }
 
-    /// A press on the inspector's launch section.
+    /// A press on the launch settings of a clip's card.
     pub fn press_launch_section(&mut self, hit: LaunchHit, pt: Point, double: bool) {
-        let Some(sec) = self.macro_layout.as_ref().and_then(|l| l.launch.clone()) else { return };
-        let Some(k) = sec.controls else { return };
+        let Some(sec) = self.pop_layout.as_ref().and_then(|l| l.launch.clone()) else { return };
+        let k = sec.controls;
         let clip = sec.clip;
         match hit {
             LaunchHit::Mode(m) => self.set_launch(clip, "launch mode", |l| l.mode = m),

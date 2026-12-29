@@ -46,6 +46,8 @@ pub enum Icon {
     Settings,
     /// Arrows to two corners (open the patch).
     Expand,
+    /// Cards lined up from a left edge.
+    Tidy,
     /// Pencil.
     Pencil,
     /// Pointer arrow.
@@ -267,6 +269,13 @@ pub fn draw(p: &mut Painter<'_>, icon: Icon, r: Rect, c: Rgba) {
                 let q = Rect::from_center_size(pt(x * 0.36, y * 0.33), (0.6 * s, 0.5 * s));
                 p.rrect_stroke(q, 1.5, 1.0, c);
                 p.rect(Rect::new(q.x0, q.y0, q.x1, q.y0 + 0.16 * s), c);
+            }
+        }
+        Icon::Tidy => {
+            p.vline(cx - 0.7 * s, cy - 0.75 * s, cy + 0.75 * s, c);
+            for (y, x) in [(-0.55, 0.75), (0.15, 0.3)] {
+                let b = Rect::new(cx - 0.38 * s, cy + y * s, cx + x * s, cy + (y + 0.42) * s);
+                p.rrect_stroke(b, 0.0, w, c);
             }
         }
         Icon::Knob => {

@@ -1,0 +1,211 @@
+//! The cards that float over the window (a clip's settings, a knob's
+//! modulation), the list of tracks and clips a patch can switch to, and
+//! moving between the song and the patch.
+
+use sat_doc::*;
+use sat_theme::Rgba;
+use sat_ui::context::{self as ctx, Act};
+use sat_ui::dock::Dock;
+use sat_ui::panel::PanelView;
+use sat_ui::patch;
+use sat_ui::pop::{Pop, PopHit, PopView};
+use sat_ui::shell::MainView;
+use vello::kurbo::{Point, Vec2};
+
+use crate::{App, Target};
+
+/// Something the patch can switch to: a track, or a clip of the track open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// Another track's patch.
+    Track(TrackId),
+    /// A clip of the same track.
+    Clip(ClipId),
+}
+
+/// Goes to view `to`. The song and the patch each remember what the bottom
+/// panel shows with them (`other` is the one that is away).
+pub fn switch_view(
+    view: &mut MainView,
+    to: MainView,
+    panel: &mut PanelView,
+    dock: &mut Dock,
+    other: &mut (PanelView, bool),
+) {
+    let patch = |v: &MainView| matches!(v, MainView::Grid(_));
+    if patch(view) != patch(&to) {
+        let now = (*panel, dock.panel_open);
+        (*panel, dock.panel_open) = *other;
+        *other = now;
+        dock.zoom = None;
+    }
+    *view = to;
+}
+
+impl App {
+    /// Shows `to` in the main area.
+    pub fn go(&mut self, to: MainView) {
+        switch_view(&mut self.view, to, &mut self.panel, &mut self.dock, &mut self.other_panel);
+    }
+
+    /// The patch is on screen.
+    pub fn in_patch(&self) -> bool {
+        matches!(self.view, MainView::Grid(_))
+    }
+
+    /// Opens the selected clip's patch with its notes below: where clips
+    /// are edited. A track with no patch shows the editor in the song.
+    pub fn open_editor(&mut self) {
+        if !self.in_patch() {
+            self.open_patch();
+        }
+        self.panel = PanelView::Clip;
+        self.dock.open_panel();
+    }
+
+    /// The clip panel edits `module`, when it is one of the selected clip's
+    /// sources: clicking its card shows its editor.
+    pub fn edit_module(&mut self, module: ModuleId, open: bool) {
+        let Some(clip) = self.arrange.selected_clip else { return };
+        if !sat_modules::editing_sources(self.history.doc(), clip).iter().any(|(m, _)| *m == module) {
+            return;
+        }
+        self.show_source(module);
+        if open || self.shell.is_some_and(|sl| sl.panel_open()) {
+            self.panel = PanelView::Clip;
+            self.dock.open_panel();
+        }
+    }
+
+    /// Opens a card at `at`.
+    pub fn open_pop(&mut self, what: Pop, at: Point) {
+        self.pop = Some(PopView { what, at });
+    }
+
+    /// Opens the selected clip's settings at `at`.
+    pub fn open_clip_settings(&mut self, at: Point) {
+        if let Some(c) = self.arrange.selected_clip {
+            self.open_pop(Pop::Clip(c), at);
+        }
+    }
+
+    /// A press while a card is open: true when it was on the card. A press
+    /// elsewhere closes the card and does what it does.
+    pub fn press_pop(&mut self, pt: Point, double: bool) -> bool {
+        let Some(l) = self.pop_layout.clone().filter(|_| self.pop.is_some()) else { return false };
+        let Some(hit) = l.hit(pt) else {
+            self.pop = None;
+            // the button that opened it only closes it
+            return matches!(l.what, Pop::Clip(_)) && self.on_settings_button(pt);
+        };
+        match (hit, l.what) {
+            (PopHit::Length(longer), Pop::Clip(c)) => self.step_clip_length(c, longer),
+            (PopHit::Loop, Pop::Clip(c)) => {
+                let looped = self.history.doc().clips.get(&c).is_some_and(|c| !c.looped);
+                let props = ClipProps { looped: Some(looped), ..Default::default() };
+                self.edit("loop clip", vec![Op::UpdateClip { id: c, props }]);
+            }
+            (PopHit::Capture(m), Pop::Clip(c)) => {
+                if let Some((roll, ops)) = sat_modules::chords::to_piano_roll(self.history.doc(), m, c) {
+                    self.edit("capture to piano roll", ops);
+                    self.show_source(roll);
+                    self.pop = None;
+                }
+            }
+            (PopHit::Launch(h), _) => self.press_launch_section(h, pt, double),
+            (PopHit::Mod(h), _) => self.press_mod_section(h, pt, double),
+            _ => {}
+        }
+        true
+    }
+
+    /// `pt` is on the clip's length in the note editor's header.
+    pub fn on_settings_button(&self, pt: Point) -> bool {
+        self.panel == PanelView::Clip
+            && self.arrange.selected_clip.is_some()
+            && self
+                .shell
+                .is_some_and(|sl| sl.panel_open() && sat_ui::piano_roll::settings_button(sl.panel).contains(pt))
+    }
+
+    /// Opens the list of tracks, the open one's clips under it.
+    pub fn open_places(&mut self, track: TrackId, at: Point) {
+        let doc = self.history.doc();
+        let mut places = Vec::new();
+        let mut rows = Vec::new();
+        let mut row = |label: String, color: Rgba, deep: usize, on: bool, place: Place| {
+            let label = if on { format!("{label}  \u{2713}") } else { label };
+            rows.push(ctx::marked(label, color, deep, Act::Pick(places.len() as u16)));
+            places.push(place);
+        };
+        for t in doc.tracks_in_order() {
+            if patch::grid_kinds(doc, t).is_empty() {
+                continue;
+            }
+            let tr = &doc.tracks[&t];
+            row(tr.name.clone(), self.theme.track(tr.color.0), 0, false, Place::Track(t));
+            if t != track {
+                continue;
+            }
+            let mut clips: Vec<&Clip> = doc.clips.values().filter(|c| c.track == t).collect();
+            clips.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+            for c in clips {
+                let on = self.arrange.selected_clip == Some(c.id);
+                row(c.name.clone(), self.theme.track(c.color.0), 1, on, Place::Clip(c.id));
+            }
+        }
+        self.open_menu(rows, Target::Places(places), at);
+    }
+
+    /// Goes to a track or clip picked in that list.
+    pub fn go_to_place(&mut self, place: Place) {
+        match place {
+            Place::Track(t) => self.select_track(t),
+            Place::Clip(c) => self.select_clip(c),
+        }
+    }
+
+    /// Lines the patch's cards up by what feeds what, as one undo step, and
+    /// shows all of it.
+    pub fn tidy_patch(&mut self, track: TrackId) {
+        let ops = patch::tidy(self.history.doc(), track);
+        if !ops.is_empty() {
+            self.edit("tidy", ops);
+        }
+        self.grid_back = None;
+        self.fit_grid();
+        self.grid_back = None;
+    }
+
+    /// The zoom number: 100%, or everything in view when it is at 100%.
+    pub fn toggle_zoom(&mut self) {
+        if (self.grid.zoom() - 1.0).abs() < 0.005 {
+            self.grid_back = None;
+            return self.fit_grid();
+        }
+        self.grid.zoom = 1.0;
+        self.grid.scroll = Vec2::ZERO;
+        self.grid_back = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_song_and_the_patch_each_keep_their_panel() {
+        let mut dock = Dock { panel_open: false, ..Dock::default() };
+        let (mut view, mut panel, mut other) = (MainView::Arrange, PanelView::Mixer, (PanelView::Clip, true));
+        let patch = MainView::Grid(ZoneId::new());
+        switch_view(&mut view, patch, &mut panel, &mut dock, &mut other);
+        assert_eq!((view, panel, dock.panel_open), (patch, PanelView::Clip, true));
+        // another track's patch keeps what shows
+        panel = PanelView::Quick;
+        switch_view(&mut view, MainView::Grid(ZoneId::new()), &mut panel, &mut dock, &mut other);
+        assert_eq!(panel, PanelView::Quick);
+        switch_view(&mut view, MainView::Arrange, &mut panel, &mut dock, &mut other);
+        assert_eq!((panel, dock.panel_open), (PanelView::Mixer, false));
+        assert_eq!(other, (PanelView::Quick, true));
+    }
+}

@@ -55,7 +55,7 @@ recording) has started with the session view: a clip launcher where scenes
 are rows and tracks and groups are columns. Clips, scenes and groups launch
 on the next bar (inside the loop when it is on), and a track that has
 launched a clip follows the session until "back to arrangement". Each clip
-has its own launch settings, in the inspector's launch section: its mode
+has its own launch settings, on the clip's settings card: its mode
 (trigger, gate, toggle, repeat), how long a launch waits (the project's
 setting or its own), legato (it comes in where the clip it replaces had got
 to) and a follow action: after so many loops or bars, one of two actions
@@ -273,11 +273,16 @@ the budget the demo set takes, per callback size:
 | audio clip panel: drag gain, fade in, fade out, xfade, bpm or pitch up / down, double-click | change it (shift for fine steps), reset it |
 | Ctrl+K (Cmd+K), or the top bar's search icon | the command palette: type part of a track's name and what to open (`bass fx`, `vox ins`, `mixer`, `96` for a tempo), arrows and Enter to run |
 | 1, 2, 3, 4, or the bottom bar's buttons | show the clip editor, the quick-tweak panel or the mixer in the bottom panel (again: close it); open the selected track's patch, or go back to the song. While the chord editor has the focus the numbers play its chords |
-| the tabs at the top of the left sidebar | clips, browser, or the inspector with what moves the picked knob and the selected clip's launch settings |
+| the tabs at the top of the left sidebar | the clips of the song, or the browser |
 | `[` / `]`, Alt+Up / Alt+Down | select the previous / next track; in a grid, show the previous / next track's grid of the same kind |
-| the patch header's ‹ › buttons | step to a neighbouring track's patch |
+| patch: the track and clip name at the bottom left | a list of every track and its clips: pick one to go to its patch |
+| patch: click a clip in the clip bank | its patch, with that clip picked |
+| patch: the tidy icon and the zoom at the bottom right, F | set the modules out in the order the signal runs; full size, or the whole patch in view (a patch opens with all of it in view) |
+| patch: click a module that makes notes (piano roll, euclid, chords…) | its editor in the bottom panel |
+| patch: right-click a knob: modulation… ; right-click a source of modulation: what it moves… | a card with what moves the knob and how far, or every knob the source moves |
+| the length button in a note editor's header, or right-click a clip: clip settings | a card with the clip's length, loop and launch settings, and capture to piano roll: write down what a generator plays as notes to edit, and switch it off in this clip |
 | double-click a mixer strip, a track header or a session column header | open that track's grid (double-click opens a track's instrument, a bus's fx) |
-| click a mixer strip, or a track in the list beside a grid, while a grid is shown | the grid follows to that track (its fx grid if it has none of that kind); the list's m / s buttons mute and solo |
+| click a mixer strip while a patch is shown | the patch follows to that track |
 | Esc in a grid with nothing selected | back to the arrangement or session it was opened from |
 | Ctrl+F | search the browser: words match names, folders and tags (`dark bass`); down or Enter takes the best find |
 | browser: click a row, its arrow, the up / down, right / left keys | pick it, open or close its folder (a module opens to its ready-made settings), walk the tree, open / close or go out to the folder it is in |
@@ -291,7 +296,7 @@ the budget the demo set takes, per callback size:
 | top bar: sidebar icon, file, search, sliders | show or hide the left sidebar, open the File menu, the command palette, settings (also ctrl ,) |
 | settings › interface › theme | carbon light (the default), carbon, graphite or dark |
 | session: + scene, + track | add a scene or a track in the empty rows and columns |
-| a section heading in the inspector or a track heading in the clip bank | fold it away or back |
+| a track heading in the clip bank | fold it away or back |
 | Ctrl+= / Ctrl+- / Ctrl+0 | interface scale up / down / back to 90% (a window opens a little under the display's scale so more fits) |
 | Tab | step the bottom panel through the clip editor, the quick-tweak panel and the mixer (a collapsed panel opens) |
 | drag the bottom panel's top edge or a sidebar's inner edge | resize it; dragged far enough it collapses or closes; double-click the edge to collapse or close |
@@ -343,9 +348,9 @@ the budget the demo set takes, per callback size:
 | piano roll: double-click a note, Delete, arrows, Ctrl+A, Esc | delete, delete the selection, nudge by the grid or transpose (Shift: octave), select all, clear |
 | piano roll: select tool, shift-click, the grid button | box-select, add to the selection, change the grid (Alt drags off it) |
 | piano roll: the lane chooser's cc row, a cc lane | pick a macro or knob of the track's instrument or fx (the picker lists them by module); its lane belongs to the clip and plays wherever the clip plays, placed in the arrangement or launched, held flat before its first point and after its last; click to add points, drag them, double-click to delete |
-| piano roll: the quantise button, Q, the inspector's quantize page | quantize the selection (all notes when none is selected) to 1/32–1/4 or 1/16 and 1/8 triplets, by a strength, with swing on the off-beats, starts and/or ends, and an optional humanize that loosens timing and velocity afterwards |
+| piano roll: the quantise button, Q, the quantize page | quantize the selection (all notes when none is selected) to 1/32–1/4 or 1/16 and 1/8 triplets, by a strength, with swing on the off-beats, starts and/or ends, and an optional humanize that loosens timing and velocity afterwards |
 | piano roll: the lane chooser (vel, pan, gain, and the clip's gain and pan envelopes), alt-drag a note stem | edit each note's velocity, pan or gain; alt-drag sets the range around it that a value is picked from every time the note plays (the engine rolls it per play, so loops never repeat exactly) |
-| piano roll: the dice button, the inspector's randomize page | every play: set the selected notes' (or all notes') velocity, pan and gain ranges and chance with sliders; now: scatter velocity, chance, timing (up to a grid step), length, pitch (up to an octave, or seven degrees in key), pan and gain once, in one undo step; double-click a slider to turn it off |
+| piano roll: the dice button (opens the randomize page) | every play: set the selected notes' (or all notes') velocity, pan and gain ranges and chance with sliders; now: scatter velocity, chance, timing (up to a grid step), length, pitch (up to an octave, or seven degrees in key), pan and gain once, in one undo step; double-click a slider to turn it off |
 | session: a clip's triangle, a scene, a group's cell | launch it on the next bar (starting the transport if stopped); a scene launches its row and stops tracks with an empty slot |
 | launcher: a clip's name, an empty slot, stop all, Shift+wheel | select it, stop that track, stop everything, scroll scenes that do not fit |
 | source grid: drag a module's header, drag a parameter row, drag the canvas or wheel | move the module, change the value, pan |
@@ -373,7 +378,7 @@ the budget the demo set takes, per callback size:
 | arrange: Alt+= / Alt+- / Alt+0 | every row taller, shorter, back to the default heights |
 | arrange: drag the ruler's bar numbers up or down (sideways scrolls), = / - | zoom time around the grabbed bar; zoom in or out around the playhead |
 | arrange: Z, Shift+Z, X | zoom to the time selection or selected clips, fit the whole song, back to the view before |
-| launcher: right-click a clip | its launch settings, duplicate (into the next empty slot), duplicate linked, make unique, rename, colour, loop, remove from the slot, delete |
+| launcher: right-click a clip | its settings, duplicate (into the next empty slot), duplicate linked, make unique, rename, colour, loop, remove from the slot, delete |
 | launcher: drag a clip to another slot of its track (Alt: a copy of its own) | a linked copy there |
 | arrange: Ctrl+Shift+D | duplicate the selected clips as linked copies |
 | right-click a time selection, a track header or an empty launcher slot: automation to a launcher clip | the track's arrangement automation over the range (or the loop) becomes a looping clip in the launcher, edited in the piano roll's lane |

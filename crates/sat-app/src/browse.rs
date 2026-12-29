@@ -627,11 +627,11 @@ impl App {
 
     /// Pans the patch of `track` so that the card at `pos` in `zone` shows.
     fn bring_into_view(&mut self, track: TrackId, zone: sat_doc::ZoneId, pos: (f32, f32)) {
-        let spans = patch::spans(self.history.doc(), track, self.grid.folded);
+        let spans = patch::spans(self.history.doc(), track);
         let Some(span) = spans.iter().find(|s| s.zone == zone) else { return };
         let room = self.grid_layout.as_ref().map_or(self.shell.map(|s| s.arrange.size()), |l| Some(l.canvas.size()));
         let Some(room) = room.map(|r| r / self.grid.zoom()) else { return };
-        let (x, y) = (span.x + patch::MARGIN + pos.0 as f64, patch::MARGIN + pos.1 as f64);
+        let (x, y) = (span.x + patch::MARGIN + pos.0 as f64, span.y + patch::MARGIN + pos.1 as f64);
         let s = &mut self.grid.scroll;
         if x < s.x || x + patch::CARD_W + patch::MARGIN > s.x + room.width {
             s.x = (x - room.width / 2.0).max(0.0);
@@ -907,8 +907,7 @@ impl App {
                 })
                 .or_else(|| {
                     let r = l.regions.iter().find(|r| r.zone == z)?;
-                    let x = l.to_world(r.rect.origin()).x + patch::MARGIN;
-                    Some(Point::new(x, l.world.y0 + patch::MARGIN - self.grid.scroll.y))
+                    Some(l.to_world(r.rect.origin()) + Vec2::new(patch::MARGIN, patch::MARGIN))
                 })?;
             let pos = (((world.x - origin.x) as f32).max(0.0), ((world.y - origin.y) as f32).max(0.0));
             return Some((l.canvas, Place::Canvas(l.track, pos)));

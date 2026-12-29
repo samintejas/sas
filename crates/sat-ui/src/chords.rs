@@ -17,7 +17,7 @@ use crate::arrange::TransportView;
 use crate::controls;
 use crate::paint::{Align, Painter, TextStyle};
 use crate::panel::TABS_H;
-use crate::piano_roll::{TOOLS_H, clip_bar, clip_playhead};
+use crate::piano_roll::{clip_bar, clip_playhead, tools_rect};
 
 /// Width of the knob card.
 pub const CARD_W: f64 = 330.0;
@@ -69,8 +69,6 @@ pub enum ChordHit {
     Write,
     /// Empty the progression.
     Clear,
-    /// Drop the clip's chords into a piano roll.
-    ToRoll,
     /// Selected chord: inversion up.
     Invert,
     /// Selected chord: an octave up (+1) or down (-1).
@@ -138,23 +136,19 @@ pub fn builder(doc: &Document, clip: ClipId, pick: Option<ModuleId>) -> Option<&
 /// How tall the editor is when it shows everything at its smallest (it
 /// stretches to any taller panel).
 pub fn fit_height() -> f64 {
-    TABS_H + TOOLS_H + FIT_BODY_H
+    TABS_H + FIT_BODY_H
 }
 
 fn tool_buttons(r: Rect, ty: f64) -> Vec<(ChordHit, Rect)> {
     let b = |x0: f64, w: f64| Rect::new(x0, ty - 10.0, x0 + w, ty + 10.0);
-    let x = r.x0 + 12.0;
+    let x = r.x0;
     let mut v = vec![
         (ChordHit::Write, b(x, 54.0)),
         (ChordHit::Preset(-1), b(x + 210.0, 22.0)),
         (ChordHit::Preset(1), b(x + 410.0, 22.0)),
         (ChordHit::Apply, b(x + 438.0, 48.0)),
     ];
-    let mut rx = r.x1 - 12.0;
-    for (h, w) in [(ChordHit::ToRoll, 96.0), (ChordHit::Clear, 46.0)] {
-        v.push((h, b(rx - w, w)));
-        rx -= w + 6.0;
-    }
+    v.push((ChordHit::Clear, b(r.x1 - 46.0, 46.0)));
     v
 }
 
@@ -169,8 +163,8 @@ pub fn geometry(
     let clip = doc.clips.get(&clip?)?;
     let m = builder(doc, clip.id, pick)?;
     let p = chords::Params::in_doc(doc, m);
-    let tools = Rect::new(r.x0, r.y0 + TABS_H, r.x1, r.y0 + TABS_H + TOOLS_H);
-    let body = Rect::new(r.x0, tools.y1, r.x1, r.y1);
+    let tools = tools_rect(r);
+    let body = Rect::new(r.x0, r.y0 + TABS_H, r.x1, r.y1);
     let mut g = ChordGeom {
         clip: clip.id,
         module: m.id,
@@ -178,7 +172,7 @@ pub fn geometry(
         pads: Vec::new(),
         lane: Rect::ZERO,
         slots: Vec::new(),
-        buttons: tool_buttons(r, tools.center().y),
+        buttons: tool_buttons(tools, tools.center().y),
     };
     // knob card
     let card = Rect::new(body.x0 + 8.0, body.y0 + 8.0, body.x0 + CARD_W, body.y1 - 8.0);
@@ -259,9 +253,8 @@ pub fn draw(
     let params = chords::Params::in_doc(doc, m);
     let key = params.key;
     let col = th.track(clip_ref.color.0);
-    let tools = Rect::new(r.x0, r.y0 + TABS_H, r.x1, r.y0 + TABS_H + TOOLS_H);
+    let tools = tools_rect(r);
     let ty = tools.center().y;
-    p.hline(tools.x0, tools.x1, tools.y1 - 1.0, c.border_subtle);
     let small = |col: Rgba| TextStyle::mono(11.0, col);
     let progression = chords::progression(doc, g.module, g.clip);
     for (h, br) in &g.buttons {
@@ -270,7 +263,6 @@ pub fn draw(
             ChordHit::Preset(d) => button(p, th, *br, if *d < 0 { "‹" } else { "›" }, false),
             ChordHit::Apply => button(p, th, *br, "apply", false),
             ChordHit::Clear => button(p, th, *br, "clear", false),
-            ChordHit::ToRoll => button(p, th, *br, "to piano roll", false),
             ChordHit::Invert => button(p, th, *br, "inv", false),
             ChordHit::Octave(d) => button(p, th, *br, if *d < 0 { "o-" } else { "o+" }, false),
             ChordHit::Length(d) => button(p, th, *br, if *d < 0 { "-" } else { "+" }, false),
@@ -295,7 +287,7 @@ pub fn draw(
         p.text_fit(mid.x0 + 8.0, ty, name, &TextStyle::mono(11.5, c.text_strong), mid.width() - 12.0);
     }
     // knob card
-    let card = Rect::new(r.x0 + 8.0, tools.y1 + 8.0, r.x0 + CARD_W, r.y1 - 8.0);
+    let card = Rect::new(r.x0 + 8.0, r.y0 + TABS_H + 8.0, r.x0 + CARD_W, r.y1 - 8.0);
     p.rrect(card, 6.0, c.bg_field);
     p.rrect_stroke(card.inset(-0.5), 6.0, 1.0, c.border_default);
     p.text(card.x0 + 12.0, card.y0 + 16.0, &m.name, &TextStyle::mono(12.0, c.text_max).medium(), Align::Left);

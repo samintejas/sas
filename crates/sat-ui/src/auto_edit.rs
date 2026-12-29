@@ -14,14 +14,11 @@ use crate::arrange::TransportView;
 use crate::automation::{fmt_value, pos_of, y_of};
 use crate::paint::{Align, Painter, TextStyle};
 use crate::panel::TABS_H;
-use crate::piano_roll::{TOOLS_H, clip_bar};
+use crate::piano_roll::clip_bar;
 use crate::session::SessionView;
 
 /// Height of the bar ruler over the curve.
 pub const RULER_H: f64 = 18.0;
-
-/// Clip lengths the length buttons offer, in bars.
-pub const LENGTHS: [i64; 5] = [1, 2, 4, 8, 16];
 
 /// What is under a point in the automation clip editor.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -35,10 +32,6 @@ pub enum AutoEditHit {
         /// Height, 0 (bottom) to 1 (top).
         pos: f64,
     },
-    /// A length button: the clip becomes this long.
-    Length(Ticks),
-    /// The loop switch.
-    Loop,
 }
 
 /// The editor laid out.
@@ -56,41 +49,17 @@ pub struct AutoEditLayout {
     pub len: Ticks,
     /// Its points on screen.
     pub points: Vec<Point>,
-    /// The length buttons.
-    pub lengths: Vec<(Ticks, Rect)>,
-    /// The loop switch.
-    pub looped: Rect,
 }
 
 impl AutoEditLayout {
     /// Lays out `clip` (an automation clip) in the bottom panel `r`.
     pub fn new(doc: &Document, clip: &Clip, r: Rect) -> Option<AutoEditLayout> {
         let target = clip.auto.clone()?;
-        let cy = r.y0 + TABS_H + TOOLS_H / 2.0;
-        let mut x = r.x0 + 12.0 + 230.0;
-        let lengths = LENGTHS
-            .iter()
-            .map(|b| {
-                let w = 34.0;
-                let rect = Rect::new(x, cy - 11.0, x + w, cy + 11.0);
-                x += w + 4.0;
-                (Ticks(b * PPQ * 4), rect)
-            })
-            .collect();
-        let looped = Rect::new(x + 12.0, cy - 11.0, x + 68.0, cy + 11.0);
-        let top = r.y0 + TABS_H + TOOLS_H + 6.0;
+        let top = r.y0 + TABS_H + 6.0;
         let ruler = Rect::new(r.x0 + 12.0, top, r.x1 - 12.0, top + RULER_H);
         let area = Rect::new(ruler.x0, ruler.y1, ruler.x1, (r.y1 - 12.0).max(ruler.y1 + 20.0));
-        let mut l = AutoEditLayout {
-            clip: clip.id,
-            target: target.clone(),
-            area,
-            ruler,
-            len: clip.length,
-            points: Vec::new(),
-            lengths,
-            looped,
-        };
+        let mut l =
+            AutoEditLayout { clip: clip.id, target: target.clone(), area, ruler, len: clip.length, points: Vec::new() };
         l.points = clip
             .auto_points()
             .map(|ps| {
@@ -113,12 +82,6 @@ impl AutoEditLayout {
 
     /// What is under `pt`.
     pub fn hit(&self, pt: Point) -> Option<AutoEditHit> {
-        if let Some((t, _)) = self.lengths.iter().find(|(_, r)| r.contains(pt)) {
-            return Some(AutoEditHit::Length(*t));
-        }
-        if self.looped.contains(pt) {
-            return Some(AutoEditHit::Loop);
-        }
         let grab = self.area.inset(crate::arrange::POINT_GRAB);
         if !grab.contains(pt) {
             return None;
@@ -150,16 +113,6 @@ pub fn draw(
     let l = AutoEditLayout::new(doc, cl, r)?;
     let target = &l.target;
     let col = th.track(cl.color.0);
-    // tools: what it drives, its length, loop
-    let cy = r.y0 + TABS_H + TOOLS_H / 2.0;
-    let what = format!("automation · {}", crate::automation::lane_name(doc, target));
-    p.text_fit(r.x0 + 12.0, cy, &what, &TextStyle::mono(12.0, c.text_secondary), 220.0);
-    for (t, br) in &l.lengths {
-        let bars = t.0 / (PPQ * 4);
-        crate::area::button(p, th, *br, &bars.to_string(), *t == cl.length);
-    }
-    crate::area::button(p, th, l.looped, "loop", cl.looped);
-    p.text(l.looped.x1 + 12.0, cy, "bars", &TextStyle::mono(11.0, c.text_secondary), Align::Left);
     let a = l.area;
     p.rect(Rect::new(a.x0, l.ruler.y0, a.x1, a.y1), c.bg_base);
     p.rrect_stroke(Rect::new(a.x0, l.ruler.y0, a.x1, a.y1).inset(-0.5), 2.0, 1.0, c.border_subtle);

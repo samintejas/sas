@@ -1,8 +1,9 @@
 //! Right-click menus: a list of actions opened at the pointer.
 
-use sat_theme::Theme;
+use sat_theme::{Rgba, Theme};
 use vello::kurbo::{Point, Rect};
 
+use crate::icons::{self, Icon};
 use crate::paint::{Align, Painter, TextStyle};
 
 /// What a menu row does. The app decides what each means for what was
@@ -48,8 +49,10 @@ pub enum Act {
     DuplicateLinked,
     /// A clip of its own in place of a linked copy.
     MakeUnique,
-    /// How the clip launches, in the inspector.
-    LaunchSettings,
+    /// The clip's length, loop and how it launches, on a card.
+    ClipSettings,
+    /// What modulates the knob, or what the module moves, on a card.
+    Modulation,
     /// The slot emptied (the clip stays in the bank).
     ClearSlot,
     /// The clip deleted, wherever it plays.
@@ -130,6 +133,10 @@ pub struct Item {
     pub hint: &'static str,
     /// What it does, if it can now.
     pub act: Option<Act>,
+    /// A colour square before the label.
+    pub mark: Option<Rgba>,
+    /// How far in it sits, in steps.
+    pub indent: usize,
 }
 
 /// A row, or a line between groups of rows.
@@ -145,12 +152,17 @@ pub enum Row {
 
 /// Shorthand for a row.
 pub fn item(label: impl Into<String>, hint: &'static str, act: Act) -> Row {
-    Row::Item(Item { label: label.into(), hint, act: Some(act) })
+    Row::Item(Item { label: label.into(), hint, act: Some(act), mark: None, indent: 0 })
+}
+
+/// Shorthand for a row with a colour square, `indent` steps in.
+pub fn marked(label: impl Into<String>, mark: Rgba, indent: usize, act: Act) -> Row {
+    Row::Item(Item { label: label.into(), hint: "", act: Some(act), mark: Some(mark), indent })
 }
 
 /// Shorthand for a greyed-out row.
 pub fn off(label: impl Into<String>, hint: &'static str) -> Row {
-    Row::Item(Item { label: label.into(), hint, act: None })
+    Row::Item(Item { label: label.into(), hint, act: None, mark: None, indent: 0 })
 }
 
 /// Height of a row and of a divider.
@@ -165,8 +177,10 @@ const MENU_W: f64 = 232.0;
 pub struct ContextMenu {
     /// Its box.
     pub rect: Rect,
-    /// Its rows with their boxes.
+    /// Its rows with their boxes, as they are with the list at its top.
     pub rows: Vec<(Row, Rect)>,
+    /// How far a list taller than the window is scrolled down.
+    pub scroll: f64,
 }
 
 impl ContextMenu {
@@ -177,7 +191,7 @@ impl ContextMenu {
             Row::Heading(_) => HEADING_H,
             Row::Item(_) => ROW_H,
         };
-        let h: f64 = rows.iter().map(height).sum::<f64>() + 8.0;
+        let h = (rows.iter().map(height).sum::<f64>() + 8.0).min(window.height() - 8.0);
         let x0 = at.x.min(window.x1 - MENU_W - 4.0).max(window.x0 + 4.0);
         let y0 = if at.y + h > window.y1 - 4.0 { (at.y - h).max(window.y0 + 4.0) } else { at.y };
         let rect = Rect::new(x0, y0, x0 + MENU_W, y0 + h);
@@ -191,11 +205,21 @@ impl ContextMenu {
                 (r, b)
             })
             .collect();
-        ContextMenu { rect, rows }
+        ContextMenu { rect, rows, scroll: 0.0 }
+    }
+
+    /// Scrolls a list taller than the window.
+    pub fn scroll_by(&mut self, dy: f64) {
+        let end = self.rows.last().map_or(self.rect.y1, |(_, b)| b.y1 + 4.0);
+        self.scroll = (self.scroll + dy).clamp(0.0, (end - self.rect.y1).max(0.0));
     }
 
     /// The action of the row under `pt`, if it is enabled.
     pub fn hit(&self, pt: Point) -> Option<Act> {
+        if !self.rect.contains(pt) {
+            return None;
+        }
+        let pt = Point::new(pt.x, pt.y + self.scroll);
         self.rows.iter().find(|(_, b)| b.contains(pt)).and_then(|(r, _)| match r {
             Row::Item(i) => i.act,
             Row::Line | Row::Heading(_) => None,
@@ -206,9 +230,15 @@ impl ContextMenu {
 /// Draws the menu, the row under `pointer` lit.
 pub fn draw(p: &mut Painter<'_>, th: &Theme, m: &ContextMenu, pointer: Point) {
     let c = &th.c;
-    p.rrect(m.rect, 7.0, c.bg_overlay);
-    p.rrect_stroke(m.rect.inset(-0.5), 7.0, 1.0, c.border_strong);
+    p.rect(m.rect, c.bg_overlay);
+    p.clip(m.rect, |p| draw_rows(p, th, m, pointer));
+    p.rect_stroke_px(m.rect, c.border_strong);
+}
+
+fn draw_rows(p: &mut Painter<'_>, th: &Theme, m: &ContextMenu, pointer: Point) {
+    let c = &th.c;
     for (r, b) in &m.rows {
+        let b = *b - vello::kurbo::Vec2::new(0.0, m.scroll);
         match r {
             Row::Line => p.hline(b.x0 + 6.0, b.x1 - 6.0, b.center().y, c.border_default),
             Row::Heading(h) => {
@@ -217,10 +247,22 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, m: &ContextMenu, pointer: Point) {
             Row::Item(i) => {
                 let on = i.act.is_some();
                 if on && b.contains(pointer) {
-                    p.rrect(*b, 4.0, c.accent_primary_subtle);
+                    p.rect(b, c.accent_primary_subtle);
                 }
                 let col = if on { c.text_strong } else { c.text_secondary.alpha(0.5) };
-                p.text_fit(b.x0 + 10.0, b.center().y, &i.label, &TextStyle::sans(12.0, col), b.width() - 70.0);
+                let mut x = b.x0 + 10.0 + i.indent as f64 * 16.0;
+                if let Some(k) = i.mark {
+                    p.rect(Rect::new(x, b.center().y - 4.0, x + 8.0, b.center().y + 4.0), k);
+                    x += 16.0;
+                }
+                let room = b.x1 - x - if i.hint.is_empty() { 10.0 } else { 60.0 };
+                // what is chosen now has a tick after it
+                let ticked = i.label.strip_suffix('\u{2713}').map(str::trim_end);
+                if ticked.is_some() {
+                    let t = Rect::new(b.x1 - 20.0, b.center().y - 5.0, b.x1 - 10.0, b.center().y + 5.0);
+                    icons::draw(p, Icon::Check, t, c.accent_primary);
+                }
+                p.text_fit(x, b.center().y, ticked.unwrap_or(&i.label), &TextStyle::sans(12.0, col), room);
                 p.text(b.x1 - 8.0, b.center().y, i.hint, &TextStyle::mono(10.5, c.text_secondary), Align::Right);
             }
         }
@@ -243,5 +285,18 @@ mod tests {
         assert_eq!(m.hit(m.rows[0].1.center()), Some(Act::Split));
         assert_eq!(m.hit(m.rows[1].1.center()), None);
         assert_eq!(m.hit(m.rows[2].1.center()), None);
+    }
+
+    #[test]
+    fn a_list_taller_than_the_window_scrolls() {
+        let rows = (0..100).map(|i| item(format!("{i}"), "", Act::Pick(i))).collect();
+        let mut m = ContextMenu::new(rows, Point::new(10.0, 10.0), Rect::new(0.0, 0.0, 800.0, 600.0));
+        assert!(m.rect.y0 >= 0.0 && m.rect.y1 <= 600.0);
+        let last = Point::new(50.0, m.rect.y1 - 10.0);
+        assert_ne!(m.hit(last), Some(Act::Pick(99)));
+        m.scroll_by(1e6);
+        assert_eq!(m.hit(last), Some(Act::Pick(99)));
+        m.scroll_by(-1e6);
+        assert_eq!(m.scroll, 0.0);
     }
 }

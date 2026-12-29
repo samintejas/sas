@@ -432,7 +432,7 @@ mod roll {
         assert!((value - 0.5).abs() < 0.01);
         assert_eq!(g.hit(&notes, g.tools[1].1.center()), RollHit::Tool(Tool::Select));
         assert_eq!(g.hit(&notes, g.snap.center()), RollHit::Snap);
-        assert_eq!(g.hit(&notes, g.quantise.center()), RollHit::Quantise);
+        assert_eq!(g.hit(&notes, g.quantise.center()), RollHit::Side(sat_ui::piano_roll::SidePage::Quantize));
     }
 
     #[test]
@@ -496,8 +496,6 @@ mod roll {
         assert_eq!(g.hit(&notes, m.scales[2].center()), RollHit::Scale(2));
         assert_eq!(g.hit(&notes, g.fold.center()), RollHit::Fold);
         assert_eq!(g.hit(&notes, g.in_key.center()), RollHit::InKey);
-        assert_eq!(g.hit(&notes, g.zoom[1].center()), RollHit::Zoom(true));
-        assert_eq!(g.hit(&notes, g.zoom[2].center()), RollHit::ZoomFit);
     }
 
     #[test]
@@ -565,10 +563,10 @@ mod steps {
     }
 
     #[test]
-    fn every_source_on_the_clips_grid_gets_a_tab() {
+    fn the_panel_edits_the_source_picked_in_the_patch() {
         use sat_ui::dock::PanelKind;
         use sat_ui::panel::PanelView;
-        use sat_ui::piano_roll::{open_grid_button, source_tabs};
+        use sat_ui::panel::panel_source;
         let mut d = fixture();
         let clip = d.selected;
         let track = d.doc.clips[&clip].track;
@@ -582,20 +580,10 @@ mod steps {
         let mut h = History::new(d.doc.clone(), 10);
         h.apply("eu", [op]).unwrap();
         d.doc = h.doc().clone();
-        let tabs = source_tabs(&d.doc, Some(clip), None, panel());
-        assert_eq!(tabs[0].module, roll, "the wired source comes first and shows");
-        assert!(tabs[0].on && tabs[0].wired);
-        let t = tabs.iter().find(|t| t.module == eu).expect("the euclid has a tab");
-        assert!(!t.on && !t.wired);
-        // tabs sit in the header, side by side, clear of the grid button
-        for w in tabs.windows(2) {
-            assert_eq!(w[0].rect.x1, w[1].rect.x0);
-        }
-        assert!(tabs.iter().all(|t| t.rect.y1 <= panel().y0 + sat_ui::panel::TABS_H));
-        assert!(tabs.last().unwrap().rect.x1 < open_grid_button(panel()).x0);
-        // picking it: the panel shows the euclid's step editor, at the shared height
+        assert_eq!(panel_source(&d.doc, clip, None), Some(roll), "the wired source shows first");
+        // picking the euclid: the panel shows its editor, at the shared height
         let pick = Some(eu);
-        assert!(source_tabs(&d.doc, Some(clip), pick, panel()).iter().any(|t| t.module == eu && t.on));
+        assert_eq!(panel_source(&d.doc, clip, pick), pick);
         assert_eq!(source(&d.doc, clip, pick).unwrap().1, Editor::Euclid);
         let g = geometry(&d.doc, Some(clip), pick, panel(), &StepView::default()).unwrap();
         assert_eq!((g.module, g.editor), (eu, Editor::Euclid));
@@ -624,8 +612,9 @@ mod steps {
         assert!(lanes.iter().all(|l| l.hits == 0), "plain step rows");
         let track = d.doc.clips[&groove].track;
         assert_eq!((lane_name(&d.doc, track, 36), lane_name(&d.doc, track, 40)), ("kick".into(), "snare".into()));
-        // the panel is short: the lanes scroll
-        assert!(g.max_scroll > 0.0);
+        // in a short panel the lanes scroll
+        let low = Rect::new(4.0, 640.0, 1436.0, 896.0);
+        assert!(geometry(&d.doc, Some(groove), None, low, &StepView::default()).unwrap().max_scroll > 0.0);
         let row = g.lane_row(1).unwrap();
         assert_eq!(row.cells.len(), PAGE);
         let (step, r) = row.cells[5];
@@ -699,11 +688,15 @@ mod steps {
 
 mod patch {
     use sat_ui::fixture::fixture;
-    use sat_ui::patch::{PatchHit, PatchView, free_pos, layout, to_pos, to_screen};
+    use sat_ui::patch::{PatchHit, PatchLayout, PatchView, free_pos, to_pos, to_screen};
     use vello::kurbo::{Point, Rect, Vec2};
 
     fn area() -> Rect {
         Rect::new(4.0, 44.0, 1436.0, 590.0)
+    }
+
+    fn layout(doc: &sat_doc::Document, zone: sat_doc::ZoneId, r: Rect, v: &PatchView) -> Option<PatchLayout> {
+        sat_ui::patch::layout(doc, zone, r, v, None)
     }
 
     #[test]
@@ -732,10 +725,6 @@ mod patch {
                     assert!(c.face.is_empty() && c.params.is_empty());
                 }
             }
-            // the strip doesn't zoom: its labels still hit
-            for g in l.regions.iter().filter(|g| !g.folded && l.strip.contains(g.fold.center())) {
-                assert_eq!(l.hit(g.fold.center()), PatchHit::Fold(g.kind));
-            }
         }
     }
 
@@ -756,7 +745,7 @@ mod patch {
         assert!(right.x > 0.0);
         assert_eq!(m.scroll_at(Point::new(m.rect.x0, m.rect.y0)), Vec2::ZERO);
         // when everything fits there's none
-        let (zoom, scroll) = sat_ui::patch::fit(&d.doc, track, 0, l.canvas.size());
+        let (zoom, scroll) = sat_ui::patch::fit(&d.doc, track, l.canvas.size());
         let fitted = layout(&d.doc, grid, area(), &PatchView { zoom, scroll, ..PatchView::default() }).unwrap();
         assert!(fitted.minimap.is_none());
     }
@@ -767,7 +756,7 @@ mod patch {
         let track = d.doc.clips[&d.selected].track;
         let grid = d.doc.tracks[&track].instrument_zone.unwrap();
         let l = layout(&d.doc, grid, area(), &PatchView::default()).unwrap();
-        let (zoom, scroll) = sat_ui::patch::fit(&d.doc, track, 0, l.canvas.size());
+        let (zoom, scroll) = sat_ui::patch::fit(&d.doc, track, l.canvas.size());
         assert!((sat_ui::patch::ZOOM_MIN..=1.0).contains(&zoom));
         let l = layout(&d.doc, grid, area(), &PatchView { zoom, scroll, ..PatchView::default() }).unwrap();
         assert!(!l.cards.is_empty());
@@ -806,19 +795,56 @@ mod patch {
         assert_eq!(l.hit(eu.params[1].1.center()), PatchHit::Param(eu.module, "hits"));
         assert_eq!(l.hit(eu.preview.unwrap().center()), PatchHit::Module(eu.module));
         assert!(cards[1].plays.is_none(), "the unwired euclid feeds nothing");
-        assert_eq!(l.hit(l.add_module.center()), PatchHit::AddModule);
         assert_eq!(l.hit(Point::new(l.canvas.x1 - 400.0, l.canvas.y1 - 60.0)), PatchHit::Canvas);
-        // one canvas: no tabs, strip, track list or clip list
-        assert!(l.kinds.is_empty());
-        assert_eq!(l.strip.height(), 0.0);
-        assert_eq!(l.canvas.x0, area().x0);
+        // the canvas is all there is: the track and clip in one corner, tidy
+        // and the zoom in the other
+        assert_eq!(l.canvas, area());
+        assert_eq!(l.hit(l.place.center()), PatchHit::Place);
+        assert_eq!(l.hit(l.tidy.center()), PatchHit::Tidy);
+        assert_eq!(l.hit(l.percent.center()), PatchHit::Zoom);
+        assert!(l.place.x1 < l.tidy.x0 && l.tidy.x1 <= l.percent.x0);
         let ins = l.cards.iter().find(|c| c.kind == sat_doc::ZoneKind::Instrument).unwrap();
         assert_eq!(
-            l.zone_at(Point::new(ins.rect.x0, l.canvas.y1 - 4.0)).map(|z| z.0),
+            l.zone_at(Point::new(ins.rect.x0, ins.rect.y1 + 4.0)).map(|z| z.0),
             Some(sat_doc::ZoneKind::Instrument)
         );
-        // the module button opens the browser, where modules are found
-        assert_eq!(l.hit(l.add_module.center()), PatchHit::AddModule);
+    }
+
+    #[test]
+    fn tidying_lines_cards_up_by_what_feeds_what() {
+        use sat_doc::{History, Op};
+        let d = fixture();
+        let track = d.doc.clips[&d.selected].track;
+        let mut h = History::new(d.doc.clone(), 10);
+        // every card thrown onto one pile
+        let grids: Vec<_> = sat_ui::patch::grid_kinds(&d.doc, track).into_iter().map(|g| g.1).collect();
+        let ids: Vec<_> = grids.iter().flat_map(|z| d.doc.modules_on(*z)).map(|m| m.id).collect();
+        h.apply("pile", ids.iter().map(|id| Op::MoveModule { id: *id, pos: (40.0, 40.0) })).unwrap();
+        let ops = sat_ui::patch::tidy(h.doc(), track);
+        h.apply("tidy", ops).unwrap();
+        let doc = h.doc();
+        let l = layout(doc, grids[0], area(), &PatchView::default()).unwrap();
+        for (i, a) in l.cards.iter().enumerate() {
+            for b in &l.cards[i + 1..] {
+                let o = a.rect.intersect(b.rect);
+                assert!(o.width() <= 0.0 || o.height() <= 0.0, "cards don't overlap");
+            }
+        }
+        // sound runs left to right
+        for k in doc.cables.values() {
+            let sat_doc::Endpoint::Port(to) = &k.to else { continue };
+            let (Some(a), Some(b)) = (l.card(k.from.module), l.card(to.module)) else { continue };
+            if a.kind == b.kind && sat_modules::feedback_cables(doc, doc.modules[&a.module].zone).is_empty() {
+                assert!(
+                    a.rect.x1 <= b.rect.x0,
+                    "{} feeds {}",
+                    doc.modules[&a.module].name,
+                    doc.modules[&b.module].name
+                );
+            }
+        }
+        // tidying a tidy patch changes nothing
+        assert!(sat_ui::patch::tidy(doc, track).is_empty());
     }
 
     #[test]
@@ -869,8 +895,8 @@ mod patch {
         let track = d.doc.clips[&d.selected].track;
         let grid = d.doc.tracks[&track].instrument_zone.unwrap();
         // the view jumps to the instrument region
-        let span = sat_ui::patch::spans(&d.doc, track, 0).into_iter().find(|s| s.zone == grid).unwrap();
-        let view = PatchView { scroll: Vec2::new(span.x, 0.0), ..Default::default() };
+        let span = sat_ui::patch::spans(&d.doc, track).into_iter().find(|s| s.zone == grid).unwrap();
+        let view = PatchView { scroll: Vec2::new(span.x, span.y), ..Default::default() };
         let l = layout(&d.doc, grid, area(), &view).unwrap();
         assert_eq!(l.kind, sat_doc::ZoneKind::Instrument);
         assert_eq!(l.canvas.x1, area().x1, "the canvas takes the full width");
@@ -908,7 +934,7 @@ mod patch {
         assert_eq!(l.hit(filter.outs[0].1), PatchHit::Out(filter.module, "out"));
         // a new module goes right of the patch, along the top
         let (x, y) = free_pos(&d.doc, grid);
-        let at = l.canvas.with_origin((l.canvas.x0 + span.x, l.canvas.y0));
+        let at = l.canvas.with_origin((l.canvas.x0 + span.x, l.canvas.y0 + span.y));
         assert!(y == 0.0 && l.cards.iter().all(|c| to_screen(at, view.scroll, (x, y)).x > c.rect.x1));
         // cards in the default patch do not overlap
         for (i, a) in l.cards.iter().enumerate() {
@@ -926,8 +952,8 @@ mod patch {
         let grid = d.doc.tracks[&track].instrument_zone.unwrap();
         let of = |doc: &sat_doc::Document, k: &str| doc.modules_on(grid).find(|m| m.kind == k).unwrap().id;
         let (filter, vca) = (of(&d.doc, ins::FILTER), of(&d.doc, ins::VCA));
-        let span = sat_ui::patch::spans(&d.doc, track, 0).into_iter().find(|s| s.zone == grid).unwrap();
-        let view = PatchView { scroll: Vec2::new(span.x, 0.0), ..Default::default() };
+        let span = sat_ui::patch::spans(&d.doc, track).into_iter().find(|s| s.zone == grid).unwrap();
+        let view = PatchView { scroll: Vec2::new(span.x, span.y), ..Default::default() };
         let before = layout(&d.doc, grid, area(), &view).unwrap();
         let id = sat_doc::GroupId::new();
         let group = sat_doc::Group::new(id, "tone", [filter, vca]);

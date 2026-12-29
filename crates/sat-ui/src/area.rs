@@ -47,8 +47,6 @@ pub enum EditorType {
     Mixer,
     /// The clip bank.
     Bank,
-    /// The selected track's macros, fader and pan.
-    Inspector,
     /// Everything that can be added: tracks, modules, effects.
     Browser,
 }
@@ -65,7 +63,6 @@ impl EditorType {
             EditorType::Quick => "panel",
             EditorType::Mixer => "mixer",
             EditorType::Bank => "clip bank",
-            EditorType::Inspector => "inspector",
             EditorType::Browser => "browser",
         }
     }
@@ -81,7 +78,6 @@ impl EditorType {
             EditorType::Quick => Icon::Knob,
             EditorType::Mixer => Icon::Sliders,
             EditorType::Bank => Icon::Cards,
-            EditorType::Inspector => Icon::Knob,
             EditorType::Browser => Icon::Folder,
         }
     }
@@ -92,7 +88,7 @@ impl EditorType {
         match slot {
             Slot::Main => &[Arrange, InstrumentGrid],
             Slot::Panel => &[Clip, Quick, Mixer],
-            Slot::Left => &[Bank, Browser, Inspector],
+            Slot::Left => &[Bank, Browser],
         }
     }
 }
@@ -115,17 +111,13 @@ pub fn widget_line(th: &Theme) -> Rgba {
     th.c.text_max.mix(th.c.bg_surface, 0.15)
 }
 
-/// Fills and outlines a button's box, lit when on.
+/// Fills a button's box, lit when on.
 pub fn widget(p: &mut Painter<'_>, th: &Theme, r: Rect, on: bool) {
     let c = &th.c;
     if on {
-        p.rrect(r, WIDGET_R, c.accent_primary.mix(widget_bg(th), 0.22));
-        p.rrect_stroke(r.inset(-0.5), WIDGET_R, 1.0, c.accent_primary.alpha(0.55));
+        p.rect(r, c.accent_primary.mix(widget_bg(th), 0.22));
     } else {
-        p.rrect(r, WIDGET_R, widget_bg(th));
-        p.rrect_stroke(r.inset(-0.5), WIDGET_R, 1.0, widget_line(th));
-        // a faint top light, as on a raised key
-        p.hline(r.x0 + WIDGET_R, r.x1 - WIDGET_R, r.y0 + 1.0, th.tint(10));
+        p.rect(r, widget_bg(th));
     }
 }
 
