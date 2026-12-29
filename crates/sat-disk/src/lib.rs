@@ -156,6 +156,38 @@ impl WavOut {
     }
 }
 
+/// A stereo 32-bit float WAV that can be read after every write, as far as
+/// it goes, whatever happens next.
+pub struct Growing {
+    w: hound::WavWriter<io::BufWriter<fs::File>>,
+    file: fs::File,
+}
+
+impl Growing {
+    /// Starts the file at `path`.
+    pub fn create(path: &Path, rate: u32) -> Result<Growing, DiskError> {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: rate.max(1),
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let file = fs::File::create(path)?;
+        Ok(Growing { w: hound::WavWriter::new(io::BufWriter::new(file.try_clone()?), spec)?, file })
+    }
+
+    /// Adds samples, and has them on the disk when it returns.
+    pub fn write(&mut self, l: &[f32], r: &[f32]) -> Result<(), DiskError> {
+        for (l, r) in l.iter().zip(r) {
+            self.w.write_sample(*l)?;
+            self.w.write_sample(*r)?;
+        }
+        self.w.flush()?;
+        self.file.sync_data()?;
+        Ok(())
+    }
+}
+
 /// A file name for a new sound: its name made safe, plus part of its id.
 fn file_name(name: &str, id: AudioId) -> String {
     let safe: String = name

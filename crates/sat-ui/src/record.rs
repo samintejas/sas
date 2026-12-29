@@ -77,7 +77,22 @@ pub fn record(
 ) -> Vec<Op> {
     let Ok(tempo) = doc.tempo_map() else { return Vec::new() };
     let rate = rec.rate as f64;
+    // what lines up with a moment before the song starts (a recording from
+    // the very start, less the latency) has no place in it
+    let early = ((-start).max(0.0) * rate).round() as usize;
+    let cut;
+    let (rec, start) = if early > 0 {
+        let from = early.min(rec.frames());
+        cut =
+            sat_disk::Sample { rate: rec.rate, l: rec.l[from..].to_vec(), r: rec.r[from.min(rec.r.len())..].to_vec() };
+        (&cut, 0.0)
+    } else {
+        (rec, start)
+    };
     let len = rec.frames() as f64 / rate;
+    if len <= 0.0 {
+        return Vec::new();
+    }
     let mut ops = Vec::new();
     for &t in tracks {
         let Some(track) = doc.tracks.get(&t).filter(|tr| tr.kind == TrackKind::Track) else { continue };
@@ -215,6 +230,19 @@ mod record_tests {
 
     fn apply(h: &mut History, ops: Vec<Op>) {
         h.apply("record", ops).unwrap();
+    }
+
+    #[test]
+    fn a_recording_from_before_the_song_starts_with_it() {
+        let (mut h, t, rec) = setup();
+        let mut pool = sat_disk::Pool::new();
+        let ops = record(h.doc(), &mut pool, &[t], &rec, -1.0, None);
+        apply(&mut h, ops);
+        let p = h.doc().placements.values().next().unwrap();
+        assert_eq!((p.start, p.length), (Ticks::ZERO, Ticks::quarters(18)), "9 of 10 s, from the start");
+        let a = h.doc().clips[&p.clip].audio.as_ref().unwrap().takes[0].audio;
+        assert_eq!(pool.get(a).unwrap().l[0], rec.l[8_000]);
+        assert!(record(h.doc(), &mut pool, &[t], &rec, -20.0, None).is_empty());
     }
 
     #[test]

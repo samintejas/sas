@@ -405,6 +405,11 @@ again. A track whose sound runs away (endless feedback, a broken number, a bug
 in an effect) is silenced on its own, started again, and named in the status
 bar; the other tracks play on.
 
+Audio is written to disk as it is recorded (`sat/takes/` in your data folder).
+A recording cut off by a crash or a power cut is offered when the app next
+starts, and goes back to where it was made. Notes being recorded are not kept
+this way.
+
 Exports and freezing run in the background while you play and edit, one after
 the other, on the project as it was when you asked. The bottom bar shows how
 far they are; its cross stops the one running.

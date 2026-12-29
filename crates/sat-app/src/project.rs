@@ -41,6 +41,8 @@ struct Job {
     dir: PathBuf,
     /// What to keep there; nothing once its project was saved.
     work: Option<(Document, sat_disk::Sounds)>,
+    /// A recording kept on its own until this has been written.
+    take: Option<PathBuf>,
 }
 
 /// Writes autosaves on a background thread.
@@ -56,19 +58,24 @@ impl Autosaver {
         let worker = std::thread::Builder::new()
             .name("sat-autosave".into())
             .spawn(move || {
-                for Job { dir, work } in rx {
+                for Job { dir, work, take } in rx {
                     let Some((doc, sounds)) = work else {
                         recover::clear(&dir);
                         continue;
                     };
                     // a backup is only whole with the sounds it plays
-                    if let Err(e) = sat_disk::write_sounds(&dir, &doc, &sounds) {
+                    let wrote = sat_disk::write_sounds(&dir, &doc, &sounds);
+                    let whole = wrote.is_ok();
+                    if let Err(e) = wrote {
                         eprintln!("autosave of sounds to {} failed: {e}", dir.display());
                     }
                     match file::write_backup(&dir, &doc, &stamp(), BACKUPS_KEPT) {
                         Ok(p) => {
                             eprintln!("autosaved {}", p.display());
                             recover::mark(&dir);
+                            if let Some(t) = take.filter(|_| whole) {
+                                crate::takes::remove(&t);
+                            }
                         }
                         Err(e) => eprintln!("autosave to {} failed: {e}", dir.display()),
                     }
@@ -78,9 +85,9 @@ impl Autosaver {
         Autosaver { tx: Some(tx), worker: Some(worker) }
     }
 
-    fn send(&self, dir: PathBuf, doc: Document, sounds: sat_disk::Sounds) {
+    fn send(&self, dir: PathBuf, doc: Document, sounds: sat_disk::Sounds, take: Option<PathBuf>) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(Job { dir, work: Some((doc, sounds)) });
+            let _ = tx.send(Job { dir, work: Some((doc, sounds)), take });
         }
     }
 
@@ -88,7 +95,7 @@ impl Autosaver {
     /// before have been written.
     fn clear(&self, dir: &Path) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(Job { dir: dir.to_path_buf(), work: None });
+            let _ = tx.send(Job { dir: dir.to_path_buf(), work: None, take: None });
         }
     }
 
@@ -264,10 +271,20 @@ impl Project {
         if !changed || !(force || self.autosaved.1.elapsed() >= AUTOSAVE_EVERY) {
             return false;
         }
-        self.autosaver.send(self.autosave_dir(), doc.clone(), sounds.clone());
+        self.write_autosave(doc, sounds, version, None);
+        true
+    }
+
+    /// Autosaves now, and removes the recording kept at `take` once it is
+    /// in there.
+    pub fn autosave_take(&mut self, doc: &Document, sounds: &sat_disk::Sounds, version: u64, take: PathBuf) {
+        self.write_autosave(doc, sounds, version, Some(take));
+    }
+
+    fn write_autosave(&mut self, doc: &Document, sounds: &sat_disk::Sounds, version: u64, take: Option<PathBuf>) {
+        self.autosaver.send(self.autosave_dir(), doc.clone(), sounds.clone(), take);
         self.autosaved = (version, Instant::now());
         self.kept = true;
-        true
     }
 
     /// When the next autosave check is due, if one could be.

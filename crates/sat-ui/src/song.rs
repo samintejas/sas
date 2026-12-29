@@ -494,7 +494,10 @@ pub fn place_scene(doc: &Document, scene: SceneId, at: Ticks) -> Option<(Section
     }
     let len = scene_len(doc, scene, at);
     let mut b = Batch::new(doc);
-    b.push(insert_time(doc, at, len));
+    // the first of a song moves nothing along, the loop least of all
+    if !doc.placements.is_empty() || !doc.sections.is_empty() {
+        b.push(insert_time(doc, at, len));
+    }
     let ops = clips.iter().map(|c| Op::AddPlacement {
         id: PlacementId::new(),
         clip: c.id,

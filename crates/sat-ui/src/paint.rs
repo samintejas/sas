@@ -1,5 +1,6 @@
 //! A thin drawing layer over a vello scene, with text from parley.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use parley::{FontContext, FontFamily, FontWeight, Layout, LayoutContext, PositionedLayoutItem, StyleProperty};
@@ -17,7 +18,7 @@ pub fn color(c: Rgba) -> Color {
 }
 
 /// Which face to set text in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Face {
     /// Geist: labels.
     Sans,
@@ -70,7 +71,18 @@ pub enum Align {
 pub struct Fonts {
     font_cx: FontContext,
     layout_cx: LayoutContext<()>,
+    /// Texts laid out lately, and those from before that: most of a frame's
+    /// were in the last one too.
+    fresh: Laid,
+    old: Laid,
+    count: usize,
 }
+
+/// Laid out texts, by face, size and weight.
+type Laid = HashMap<(Face, u32, u32), HashMap<Box<str>, Arc<Layout<()>>>>;
+
+/// How many texts are kept before those not used lately go.
+const KEEP: usize = 4096;
 
 impl Default for Fonts {
     fn default() -> Self {
@@ -92,10 +104,28 @@ impl Fonts {
         for bytes in [GEIST, GEIST_MONO] {
             font_cx.collection.register_fonts(Blob::new(Arc::new(bytes)), None);
         }
-        Fonts { font_cx, layout_cx: LayoutContext::new() }
+        Fonts { font_cx, layout_cx: LayoutContext::new(), fresh: Laid::new(), old: Laid::new(), count: 0 }
     }
 
-    fn layout(&mut self, text: &str, st: &TextStyle) -> Layout<()> {
+    fn layout(&mut self, text: &str, st: &TextStyle) -> Arc<Layout<()>> {
+        let key = (st.face, st.size.to_bits(), st.weight.to_bits());
+        if let Some(l) = self.fresh.get(&key).and_then(|m| m.get(text)) {
+            return l.clone();
+        }
+        let l = match self.old.get_mut(&key).and_then(|m| m.remove(text)) {
+            Some(l) => l,
+            None => Arc::new(self.lay_out(text, st)),
+        };
+        if self.count >= KEEP {
+            self.old = std::mem::take(&mut self.fresh);
+            self.count = 0;
+        }
+        self.count += 1;
+        self.fresh.entry(key).or_default().insert(text.into(), l.clone());
+        l
+    }
+
+    fn lay_out(&mut self, text: &str, st: &TextStyle) -> Layout<()> {
         let mut b = self.layout_cx.ranged_builder(&mut self.font_cx, text, 1.0, true);
         let family = match st.face {
             Face::Sans => sat_theme::FONT_SANS,

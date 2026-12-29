@@ -8,7 +8,7 @@
 //! [`Stretches::arrived`] says so. An export waits for them all.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 
 use sat_doc::AudioId;
 use sat_dsp::stretch::{Job, Kind, stretch};
@@ -79,6 +79,8 @@ impl Passage {
 struct State {
     /// Rendered passages, with the last compile that used each.
     done: HashMap<Key, (Arc<Sample>, u64)>,
+    /// Where sounds' transients start, by the sound's address.
+    onsets: HashMap<usize, (Weak<Sample>, Arc<Vec<u64>>)>,
     /// Still to render, in the order asked for; those being rendered stay
     /// in until they are done.
     wanted: Vec<(Key, Passage)>,
@@ -175,8 +177,11 @@ impl Stretches {
     /// A store without threads that starts with what this one has: for a
     /// render that goes on beside later compiles.
     pub fn copy(&self) -> Stretches {
-        let done = self.shared.lock().done.clone();
-        let shared = Shared { state: Mutex::new(State { done, ..State::default() }), wake: Condvar::new() };
+        let (done, onsets) = {
+            let s = self.shared.lock();
+            (s.done.clone(), s.onsets.clone())
+        };
+        let shared = Shared { state: Mutex::new(State { done, onsets, ..State::default() }), wake: Condvar::new() };
         Stretches { shared: Arc::new(shared), threads: Vec::new() }
     }
 
@@ -189,6 +194,22 @@ impl Stretches {
     /// How many passages are still to come.
     pub fn waiting(&self) -> usize {
         if self.threads.is_empty() { 0 } else { self.shared.lock().wanted.len() }
+    }
+
+    /// Where the transients of `sound` start, in frames: worked out once,
+    /// as it takes a moment.
+    pub(crate) fn onsets(&self, sound: &Arc<Sample>) -> Arc<Vec<u64>> {
+        let at = Arc::as_ptr(sound) as usize;
+        if let Some((of, v)) = self.shared.lock().onsets.get(&at)
+            && of.strong_count() > 0
+        {
+            return v.clone();
+        }
+        let v = Arc::new(sat_engine::onsets(sound, 0.5));
+        let mut s = self.shared.lock();
+        s.onsets.retain(|_, o| o.0.strong_count() > 0);
+        s.onsets.insert(at, (Arc::downgrade(sound), v.clone()));
+        v
     }
 
     /// Starts a compile's requests.
