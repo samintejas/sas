@@ -597,3 +597,31 @@ fn a_clips_launch_settings_are_checked_saved_and_copied() {
     f.h.undo();
     assert_eq!(f.h.doc().clips[&clip].launch, launch);
 }
+
+#[test]
+fn note_curves_are_checked_sorted_and_dropped_on_load_when_unused() {
+    let p = |tick, value| Breakpoint { tick: Ticks(tick), value, curve: Curve::Linear };
+    let mut doc = Document::new(3);
+    let (used, unused) = (CurveId::new(), CurveId::new());
+    let bend = NoteCurves { bend: vec![p(480, 2.0), p(0, 0.0)].into(), ..NoteCurves::default() };
+    for id in [used, unused] {
+        sat_doc::apply(&mut doc, Op::SetCurves { id, curves: bend.clone() }).unwrap();
+    }
+    assert_eq!(doc.curves[&used].value(Dim::Bend, Ticks(240)), 1.0, "sorted");
+    assert_eq!(doc.curves[&used].value(Dim::Bend, Ticks(9_000)), 2.0, "holds its last value");
+    assert_eq!(doc.curves[&used].value(Dim::Slide, Ticks(240)), 0.0);
+    for bad in [p(-1, 0.0), p(0, 49.0), p(0, f32::NAN)] {
+        let curves = NoteCurves { bend: vec![bad].into(), ..NoteCurves::default() };
+        assert!(sat_doc::apply(&mut doc, Op::SetCurves { id: used, curves }).is_err());
+    }
+    let expr = Expr { curves: Some(used), ..Expr::NONE };
+    let note = Note { start: Ticks(0), len: Ticks(960), pitch: 60, velocity: 1.0, chance: 1.0, expr };
+    let (m, c) = (ModuleId::new(), ClipId::new());
+    doc.patterns.insert((m, c), Pattern { notes: vec![note].into(), ..Pattern::default() });
+    let back = file::from_bytes(&file::to_bytes(&doc).unwrap()).unwrap();
+    assert_eq!(back.curves.keys().collect::<Vec<_>>(), vec![&used]);
+    assert_eq!(back.patterns, doc.patterns);
+    // cut in two, the second half goes on from where the first stopped
+    assert_eq!(expr.from(Ticks(480)).skip, Ticks(480));
+    assert_eq!(Expr::NONE.from(Ticks(480)), Expr::NONE);
+}

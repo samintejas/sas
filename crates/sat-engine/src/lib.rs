@@ -32,6 +32,7 @@ mod sampler;
 mod schedule;
 mod sequencer;
 mod synth;
+mod touch;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -50,12 +51,13 @@ pub use monitor::{InputChannel, Monitor, MonitorMode};
 pub use onsets::{MIN_GAP_S, onsets};
 pub use parallel::{MAX_WORKERS, auto_workers, workers_for};
 pub use player::{AudioClipSegs, AudioPlayer, AudioSeg, GRAIN, WarpMap};
-pub use sampler::{PlayMode, SLICE_BASE, Sample};
+pub use sampler::{PlayMode, SLICE_BASE, Sample, wavetable_of};
 pub use sat_dsp::loudness::{Loudness, LoudnessReading};
 pub use schedule::{AutoClips, AutoSpan, ClipAuto, ClipEnvelope, LaneLaunch, MOD_TERMS, ModCurve, ParamAuto, ParamMod};
 pub use schedule::{Buf, Meter, NodeId, NodeKind, Param, Schedule, ScheduleBuilder, ScheduleError, Strip, db_to_gain};
 pub use sequencer::{LaunchAt, SessionClip};
 pub use synth::{NoteEvent, NoteExpr, Rolled, Synth, SynthParam, Wave};
+pub use touch::{TOUCH_DIMS, TouchCurves};
 
 /// A message to the audio thread.
 // live targets travel inline: boxing them would free memory on the audio thread
@@ -350,7 +352,7 @@ impl EngineHandle {
 pub fn engine(sched: Schedule, capacity: usize) -> (Engine, EngineHandle) {
     let (tx, rx) = rtrb::RingBuffer::new(capacity.max(1));
     let (gtx, grx) = rtrb::RingBuffer::new(16);
-    let (htx, hrx) = rtrb::RingBuffer::new(4096);
+    let (htx, hrx) = rtrb::RingBuffer::new(16_384);
     let tel = Arc::new(Telemetry::default());
     let e = Engine {
         sched: Box::new(sched),

@@ -1288,3 +1288,98 @@ fn a_sampler_or_808_can_play_into_the_fx_on_its_own() {
     let diff = two.0.iter().zip(&own_track.0).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
     assert!(diff < 0.01, "the second 808 is turned down by the fx: {diff}");
 }
+
+#[test]
+fn oscillators_play_built_in_and_own_wavetables() {
+    use sat_modules::instrument as ins;
+    let mut s = song();
+    let grid = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    let (ops, ids) = ins::default_patch_ops(grid, &[]);
+    s.h.apply("patch", ops).unwrap();
+    let (osc, op) = sat_modules::add_module(s.h.doc(), grid, ins::WAVETABLE, (196.0, 300.0));
+    let from = Endpoint::Port(PortRef::new(ids[2], "in"));
+    let old = s.h.doc().cables.values().find(|k| k.to == from).unwrap().id;
+    let link = Op::Connect { id: CableId::new(), from: PortRef::new(osc, "out"), to: from };
+    s.h.apply("wavetable", [op, Op::Disconnect { id: old }, link]).unwrap();
+    let table = ParamTarget::Module { module: osc, param: ins::TABLE.into() };
+    assert!(sat_modules::shapes_notes(s.h.doc(), &table), "another table is another schedule");
+    let audio = AudioId::new();
+    let tone: Vec<f32> = (0..4096)
+        .map(|i| (i as f32 * std::f32::consts::TAU / 2048.0 * if i < 2048 { 1.0 } else { 3.0 }).sin())
+        .collect();
+    let mut sounds = sat_compile::Sounds::new();
+    sounds.insert(audio, std::sync::Arc::new(sat_engine::Sample::from_interleaved(48_000.0, 1, &tone)));
+    let play = |doc: &Document, sounds: &sat_compile::Sounds| {
+        let c = sat_compile::compile_with(doc, 48_000.0, 512, sounds).unwrap();
+        sat_engine::render(c.schedule, 0, 24_000, 512).0
+    };
+    let built_in = play(s.h.doc(), &sounds);
+    s.h.apply("own", [Op::SetValue { target: table.clone(), value: ins::OWN_TABLE as f32 }]).unwrap();
+    let silent = play(s.h.doc(), &sounds);
+    let file = AudioFile { id: audio, name: "t".into(), file: "t.wav".into(), rate: 48_000, channels: 1, frames: 4096 };
+    s.h.apply("wav", [Op::AddAudio { file }, Op::SetModuleAudio { module: osc, audio: Some(audio) }]).unwrap();
+    let own = play(s.h.doc(), &sounds);
+    assert!(rms(&built_in) > rms(&silent) && rms(&own) > rms(&silent));
+    assert_ne!(built_in, own);
+    // the table made from a sound is kept while the sound is
+    let sound = &sounds[&audio];
+    let (a, b) = (sat_engine::wavetable_of(sound).unwrap(), sat_engine::wavetable_of(sound).unwrap());
+    assert!(std::sync::Arc::ptr_eq(&a, &b));
+    assert_eq!(a.frames(), 2);
+}
+
+#[test]
+fn notes_follow_their_curves_through_a_tempo_change() {
+    use sat_modules::instrument as ins;
+    let mut s = song();
+    let grid = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    let (ops, _) = ins::default_patch_ops(grid, &[]);
+    s.h.apply("patch", ops).unwrap();
+    let (p, _) =
+        s.h.doc().placements.values().map(|p| (*p, 0)).find(|(p, _)| s.h.doc().clips[&p.clip].track == s.bass).unwrap();
+    let module = sat_modules::editing_source(s.h.doc(), p.clip).unwrap();
+    let id = CurveId::new();
+    let at = |tick, value| Breakpoint { tick: Ticks(tick), value, curve: Curve::Linear };
+    let curves = NoteCurves { bend: vec![at(0, 0.0), at(1_920, 12.0)].into(), ..NoteCurves::default() };
+    let note = |curves| Note {
+        start: Ticks(0),
+        len: Ticks(3_840),
+        pitch: 48,
+        velocity: 1.0,
+        chance: 1.0,
+        expr: Expr { curves, ..Expr::NONE },
+    };
+    let mut play = |c: Option<CurveId>| {
+        s.h.apply("note", [Op::WritePattern { module, clip: p.clip, notes: vec![note(c)].into() }]).unwrap();
+        sat_compile::render_track(s.h.doc(), &Default::default(), SR, s.bass).unwrap().0
+    };
+    let plain = play(None);
+    assert_eq!(plain, play(Some(id)), "a curve that is not there bends nothing");
+    s.h.apply("curves", [Op::SetCurves { id, curves }]).unwrap();
+    let mut play = |c: Option<CurveId>| {
+        s.h.apply("note", [Op::WritePattern { module, clip: p.clip, notes: vec![note(c)].into() }]).unwrap();
+        let from = s.h.doc().tempo_map().unwrap().tick_to_sample(p.start, SR) as usize;
+        let to = s.h.doc().tempo_map().unwrap().tick_to_sample(p.start + Ticks(1_920), SR) as usize;
+        let l = sat_compile::render_track(s.h.doc(), &Default::default(), SR, s.bass).unwrap().0;
+        let cycles = |r: std::ops::Range<usize>| l[r].windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        (cycles(from..from + 6_000), cycles(to..to + 6_000))
+    };
+    let (flat, bent) = (play(None), play(Some(id)));
+    assert!(bent.0 < flat.0 * 5 / 4 + 2, "in tune at first: {bent:?} against {flat:?}");
+    assert!(bent.1 > flat.1 * 7 / 4, "an octave up by the third beat: {bent:?} against {flat:?}");
+    // slower from the note's start on: it still gets there on the third beat
+    let lane = s.h.doc().tempo_lane;
+    let bpm = |tick, value| Breakpoint { tick, value, curve: Curve::Hold };
+    let slow = vec![bpm(Ticks(0), 120.0), bpm(p.start + Ticks(960), 60.0)];
+    s.h.apply("tempo", [Op::SetLanePoints { id: lane, points: slow.into() }]).unwrap();
+    let mut play = |c: Option<CurveId>| {
+        s.h.apply("note", [Op::WritePattern { module, clip: p.clip, notes: vec![note(c)].into() }]).unwrap();
+        let to = s.h.doc().tempo_map().unwrap().tick_to_sample(p.start + Ticks(1_920), SR) as usize;
+        let l = sat_compile::render_track(s.h.doc(), &Default::default(), SR, s.bass).unwrap().0;
+        let cycles = |r: std::ops::Range<usize>| l[r].windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        (cycles(to - 48_000..to - 42_000), cycles(to..to + 6_000))
+    };
+    let (flat, bent) = (play(None), play(Some(id)));
+    assert!(bent.1 > flat.1 * 7 / 4, "{bent:?} against {flat:?}");
+    assert!(bent.0 < flat.0 * 5 / 3, "half way at the second beat: {bent:?} against {flat:?}");
+}

@@ -14,7 +14,8 @@
 
 use sat_dsp::bass808::{self, Bass808};
 use sat_dsp::drums::{self, Kit, Pad};
-use sat_dsp::{Adsr, AdsrParams, Mode, Noise, Osc, Shape, Svf, db_gain, pan_gains, scale};
+use sat_dsp::osc::{self, StringParams, Unison, Wavetable};
+use sat_dsp::{Adsr, AdsrParams, Mode, Noise, NoiseColor, Osc, Shape, Svf, db_gain, pan_gains, scale};
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
@@ -22,6 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 use crate::sampler::{Sample, Sampler};
 use crate::sequencer::{Cue, Sequencer, SessionClip};
 use crate::synth::NoteEvent;
+use crate::touch::{Touch, TouchCurves};
 
 /// Most modules in a patch.
 pub const MAX_MODS: usize = 32;
@@ -34,7 +36,7 @@ pub const MAX_VOICES: usize = 16;
 /// An unconnected input.
 pub const NONE: u8 = u8::MAX;
 /// Most outputs per module.
-pub const MAX_OUTS: usize = 5;
+pub const MAX_OUTS: usize = 7;
 /// Most modulation routes in a patch.
 pub const MAX_ROUTES: usize = 16;
 /// Samples between modulation updates; values glide linearly in between.
@@ -174,12 +176,29 @@ impl PartialEq for Taps {
 /// the order they appear in [`VModule`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VKind {
-    /// Outputs pitch (MIDI, fractional), gate (0/1), velocity, and the
-    /// note's pan (-1–1) and gain expressions. Params: voices, transpose.
+    /// Outputs pitch (MIDI, fractional, with the note's bend), gate (0/1),
+    /// velocity, the note's pan (-1–1) and gain expressions, and its
+    /// pressure and slide (0–1). Params: voices, transpose.
     NoteIn,
-    /// In: pitch, fm. Out: audio. Params: wave, tune (st), fine (cents), fm amount, level.
+    /// In: pitch, fm, sync (audio; restarts on a rise through zero, one
+    /// sample late). Out: audio. Params: wave, tune (st), fine (cents), fm
+    /// amount, level, pulse width.
     Vco,
-    /// Out: audio. Params: level.
+    /// In: pitch, fm, position. Out: audio, left, right. Params: table
+    /// (fixed when built, see [`Patch::tables`]), position, tune, fine, fm
+    /// amount, unison voices, detune (cents), width, level.
+    Wavetable,
+    /// In: pitch, fm. Out: audio, left, right. Params: wave, tune, fine,
+    /// voices, detune (cents), blend, width, level.
+    Unison,
+    /// In: pitch, fm, amp (default 1). Out: audio. Params: ratio (index),
+    /// fine, fm amount, feedback, level.
+    FmOp,
+    /// In: audio, pitch, gate (plucks on a rising edge and when the voice
+    /// starts a note). Out: audio. Params: tune, fine, decay (s), bright,
+    /// pick position, pluck, level.
+    Pluck,
+    /// Out: audio. Params: level, color.
     Noise,
     /// In: 1, 2, 3. Out: audio. Params: gain 1, 2, 3 (dB).
     Mixer,
@@ -192,7 +211,8 @@ pub enum VKind {
     /// In: rate mod (±1 = ±4 oct), sync (restarts on a rising edge). Out:
     /// -1–1 scaled by depth, 0–1 scaled by depth. Params: rate (Hz), wave, depth.
     Lfo,
-    /// In: audio. Params: level (dB), pan.
+    /// In: audio, right (then the first is the left, and pan a balance).
+    /// Params: level (dB), pan.
     VoiceOut,
     /// In: 1, 2, 3. Out: their sum. Params: gain 1, 2, 3 (-1–1), offset.
     CvMix,
@@ -269,6 +289,7 @@ struct ModState {
     svf: Svf,
     adsr: Adsr,
     noise: Noise,
+    color: NoiseColor,
     /// Held or smoothed values.
     a: f32,
     b: f32,
@@ -294,7 +315,9 @@ struct PVoice {
     active: bool,
     /// Samples of gate left; negative once released.
     remaining: i64,
+    /// The note's pitch, before any bend.
     pitch: f32,
+    touch: Touch,
     vel: f32,
     /// This play's pan offset and linear gain.
     pan: f32,
@@ -327,6 +350,7 @@ impl Default for PVoice {
             active: false,
             remaining: 0,
             pitch: 60.0,
+            touch: Touch::default(),
             vel: 0.0,
             pan: 0.0,
             gain: 1.0,
@@ -448,6 +472,10 @@ pub struct Patch {
     pub sends: Vec<(u8, u8)>,
     /// The project's buses, if the patch sends or receives.
     pub buses: Option<Arc<crate::Buses>>,
+    /// The wavetable each [`VKind::Wavetable`] plays, by module index.
+    pub tables: Vec<(u8, Arc<Wavetable>)>,
+    /// The curves its notes follow (kept by [`Instrument::with_curves`]).
+    pub curves: Arc<[TouchCurves]>,
 }
 
 impl Patch {
@@ -461,6 +489,10 @@ impl Patch {
 
     fn transpose(&self) -> f32 {
         self.mods.iter().find(|m| m.kind == VKind::NoteIn).map_or(0.0, |m| m.params[1])
+    }
+
+    fn table(&self, module: usize) -> Option<&Wavetable> {
+        self.tables.iter().find(|(m, _)| *m as usize == module).map(|(_, t)| &**t)
     }
 
     fn has_env(&self) -> bool {
@@ -488,6 +520,7 @@ enum Engine {
         params: [f32; MAX_PARAMS],
         /// Gain from the playing note's gain expression and pan.
         lr: (f32, f32),
+        touch: Touch,
     },
     /// Several instruments side by side, each playing the notes in its
     /// key range from the sources it listens to, summed.
@@ -567,6 +600,8 @@ pub struct Instrument {
     seq: Sequencer,
     clock: u64,
     engine: Engine,
+    /// The curves its notes follow.
+    curves: Arc<[TouchCurves]>,
     lanes: Lanes,
     /// A control patch playing the instrument through CV to Notes, and
     /// moving the live knobs.
@@ -634,6 +669,7 @@ pub struct Control {
     patch: Patch,
     plan: Plan,
     voice: PVoice,
+    aux: Vec<f32>,
     sc: Box<Scratch>,
     /// The CV to Notes module's pitch and gate registers, its velocity and
     /// the note it plays with no pitch cabled.
@@ -657,8 +693,10 @@ impl Control {
     fn new(patch: Patch) -> Control {
         let m = patch.mods.iter().find(|m| m.kind == VKind::CvToNotes).copied();
         let voice = PVoice { active: true, remaining: crate::LIVE_HOLD, ..PVoice::default() };
+        let plan = Plan::of(&patch);
         Control {
-            plan: Plan::of(&patch),
+            aux: vec![0.0; plan.aux_len],
+            plan,
             patch,
             voice,
             sc: Box::default(),
@@ -682,7 +720,7 @@ impl Control {
         while k0 < len {
             let n = (len - k0).min(POLY_BLOCK);
             self.voice.remaining = crate::LIVE_HOLD;
-            run_voice(&self.patch, &self.plan, &mut self.voice, 0, &mut self.sc, sr, n);
+            run_voice(&self.patch, &self.plan, &mut self.voice, 0, &mut self.sc, &mut self.aux, sr, n);
             self.voice.active = true;
             self.last = n - 1;
             for k in 0..n {
@@ -801,6 +839,7 @@ impl Instrument {
             seq: Sequencer::new(events),
             clock: 0,
             engine,
+            curves: Arc::from([]),
             lanes: Lanes::default(),
             ctl: None,
             knobs: Box::default(),
@@ -811,6 +850,16 @@ impl Instrument {
     /// The same instrument with session clips it can launch.
     pub fn with_clips(mut self, clips: Vec<SessionClip>) -> Instrument {
         self.seq.set_clips(clips);
+        self
+    }
+
+    /// The same instrument with the curves its notes follow (see
+    /// [`NoteEvent::curves`]).
+    pub fn with_curves(mut self, curves: Arc<[TouchCurves]>) -> Instrument {
+        if let Engine::Patch(v) = &self.engine {
+            write(&v.0.program).patch.curves = curves.clone();
+        }
+        self.curves = curves;
         self
     }
 
@@ -974,7 +1023,10 @@ impl Instrument {
     /// The 808 bass. Parameters: level (dB), tune (semitones), decay (s),
     /// glide (s), punch (semitones), drive (0–1), tone (Hz).
     pub fn bass_808(events: Vec<NoteEvent>, params: [f32; MAX_PARAMS]) -> Instrument {
-        Instrument::with(events, Engine::Bass { voice: Bass808::default(), params, lr: (1.0, 1.0) })
+        Instrument::with(
+            events,
+            Engine::Bass { voice: Bass808::default(), params, lr: (1.0, 1.0), touch: Touch::default() },
+        )
     }
 
     /// The instruments of `layers` side by side, each playing the notes
@@ -1056,6 +1108,7 @@ impl Instrument {
             c.adopt(o);
         }
         adopt(&mut self.engine, &old.engine);
+        remap(&mut self.engine, &old.curves, &self.curves);
     }
 
     pub(crate) fn release_all(&mut self) {
@@ -1068,6 +1121,12 @@ impl Instrument {
     /// Starts (`on`) or releases a note played live, held until released.
     pub(crate) fn live(&mut self, pitch: u8, velocity: f32, on: bool, sr: f64) {
         play_live(&mut self.engine, &mut self.clock, pitch, velocity, on, sr as f32, ANY_FEED);
+    }
+
+    /// Moves dimension `dim` (bend, pressure, slide) of the live note at `pitch`.
+    pub(crate) fn touch(&mut self, pitch: u8, dim: usize, v: f32) {
+        let e = NoteEvent { feed: ANY_FEED, ..NoteEvent::new(0, 0, pitch, 0.0) };
+        touch_live(&mut self.engine, &e, dim, v);
     }
 }
 
@@ -1143,9 +1202,11 @@ fn adopt(engine: &mut Engine, old: &Engine) {
             if p.mods.len() == op.mods.len()
                 && p.mods.iter().zip(&op.mods).all(|(a, b)| a.kind == b.kind && a.outs == b.outs)
             {
-                let (mut to, from) = (voices.0.all(), ov.0.all());
-                for (a, b) in to.0.iter_mut().zip(&from.0) {
+                let (mut to, mut from) = (voices.0.all(), ov.0.all());
+                for (a, b) in to.0.iter_mut().zip(&mut from.0) {
                     a.voices = b.voices;
+                    // the same modules, so the same layout
+                    std::mem::swap(&mut a.aux, &mut b.aux);
                 }
                 if p.routes != op.routes {
                     for vi in 0..MAX_VOICES {
@@ -1163,9 +1224,10 @@ fn adopt(engine: &mut Engine, old: &Engine) {
         (Engine::Sampler(s), Engine::Sampler(o)) if s.same_sound(o) => {
             *s.voices = *o.voices;
         }
-        (Engine::Bass { voice, lr, .. }, Engine::Bass { voice: v2, lr: l2, .. }) => {
+        (Engine::Bass { voice, lr, touch, .. }, Engine::Bass { voice: v2, lr: l2, touch: t2, .. }) => {
             *voice = *v2;
             *lr = *l2;
+            *touch = *t2;
         }
         (Engine::Layers(a), Engine::Layers(b)) => {
             for (x, y) in a.iter_mut().zip(b.iter()) {
@@ -1178,16 +1240,7 @@ fn adopt(engine: &mut Engine, old: &Engine) {
 
 /// Starts (`on`) or releases a note held until released.
 fn play_live(engine: &mut Engine, clock: &mut u64, pitch: u8, velocity: f32, on: bool, sr: f32, feed: u8) {
-    let e = NoteEvent {
-        at: 0,
-        len: crate::LIVE_HOLD,
-        pitch,
-        velocity,
-        expr: crate::NoteExpr::NONE,
-        lane: 0,
-        feed,
-        live: 0,
-    };
+    let e = NoteEvent { feed, ..NoteEvent::new(0, crate::LIVE_HOLD, pitch, velocity) };
     if on {
         start(engine, clock, &e, sr);
         return;
@@ -1219,6 +1272,54 @@ fn stop_live(engine: &mut Engine, e: &NoteEvent) {
                 }
             }
         }
+    }
+}
+
+/// Moves dimension `dim` of the live note `e` started.
+fn touch_live(engine: &mut Engine, e: &NoteEvent, dim: usize, x: f32) {
+    match engine {
+        Engine::Patch(voices) => {
+            let p = e.pitch as f32 + read(&voices.0.program).patch.transpose();
+            let mut all = voices.0.all();
+            for vi in 0..MAX_VOICES {
+                let v = all.v(vi);
+                if v.active && v.pitch == p && v.remaining > crate::LIVE_HOLD / 2 {
+                    v.touch.set(dim, x);
+                }
+            }
+        }
+        Engine::Sampler(s) => s.touch_live(e.pitch, dim, x),
+        Engine::Bass { voice, touch, .. } => {
+            // one voice: only the note it is playing now moves it
+            if voice.plays(e.pitch as f32) {
+                touch.set(dim, x);
+            }
+        }
+        Engine::Drums { .. } => {}
+        Engine::Layers(layers) => {
+            for l in layers.iter_mut().filter(|l| l.keys.plays(e)) {
+                touch_live(&mut l.engine, e, dim, x);
+            }
+        }
+    }
+}
+
+/// Points every voice's touch at the same curves in `new`.
+fn remap(engine: &mut Engine, old: &[TouchCurves], new: &[TouchCurves]) {
+    if old.is_empty() && new.is_empty() {
+        return;
+    }
+    match engine {
+        Engine::Patch(voices) => {
+            let mut all = voices.0.all();
+            for vi in 0..MAX_VOICES {
+                all.v(vi).touch.remap(old, new);
+            }
+        }
+        Engine::Sampler(s) => s.remap(old, new),
+        Engine::Bass { touch, .. } => touch.remap(old, new),
+        Engine::Drums { .. } => {}
+        Engine::Layers(layers) => layers.iter_mut().for_each(|l| remap(&mut l.engine, old, new)),
     }
 }
 
@@ -1255,11 +1356,12 @@ fn start_voice(patch: &Patch, voices: &mut Locked, clock: u64, e: &NoteEvent) {
     let slot = (0..n)
         .find(|&i| !voices.get(i).active)
         .unwrap_or_else(|| (0..n).min_by_key(|&i| voices.get(i).age).unwrap_or(0));
-    let v = voices.v(slot);
+    let (v, aux) = voices.split(slot);
     let fresh = !v.active;
     v.active = true;
     v.remaining = e.len.max(1);
     v.pitch = e.pitch as f32 + patch.transpose();
+    v.touch = Touch::start(e);
     v.vel = rolled.velocity;
     v.pan = rolled.pan;
     v.gain = rolled.gain;
@@ -1269,6 +1371,7 @@ fn start_voice(patch: &Patch, voices: &mut Locked, clock: u64, e: &NoteEvent) {
     if fresh {
         v.regs = [0.0; MAX_REGS];
         v.fb = [0.0; MAX_FEEDBACK];
+        aux.fill(0.0);
         for (i, s) in v.st.iter_mut().enumerate() {
             *s = ModState {
                 noise: Noise::new((clock as u32).wrapping_mul(31).wrapping_add(i as u32)),
@@ -1313,8 +1416,9 @@ fn start_at(engine: &mut Engine, clock: u64, e: &NoteEvent, sr: f32) {
             on[slot] = true;
             ages[slot] = clock;
         }
-        Engine::Sampler(s) => s.start(e.pitch, rolled, e.len, clock, sr),
-        Engine::Bass { voice, lr, .. } => {
+        Engine::Sampler(s) => s.start(e, rolled, clock, sr),
+        Engine::Bass { voice, lr, touch, .. } => {
+            *touch = Touch::start(e);
             let (gl, gr) = sat_dsp::pan_gains(rolled.pan);
             *lr = (gl * rolled.gain, gr * rolled.gain);
             voice.note(e.pitch as f32, rolled.velocity, e.len);
@@ -1398,7 +1502,8 @@ impl Instrument {
         // the drum rack, the sampler, the 808 and a patch with feedback run
         // a stretch at a time too, between the notes that start in it (and
         // those its control patch plays)
-        let Instrument { seq, clock, engine, lanes, ctl, setting, .. } = self;
+        let Instrument { seq, clock, engine, curves, lanes, ctl, setting, .. } = self;
+        let curves = &**curves;
         let setting = *setting;
         if let (Some(c), Some(_)) = (ctl.as_deref_mut(), pos) {
             c.run(sr, len, &lanes.now);
@@ -1412,7 +1517,7 @@ impl Instrument {
             if let Some(c) = ctl.as_deref() {
                 while next < c.n && c.events[next].0 as usize == k {
                     if from < k {
-                        run_native(engine, sr, out, off + from, k - from);
+                        run_native(engine, curves, sr, out, off + from, k - from);
                         from = k;
                     }
                     let (_, pitch, on) = c.events[next];
@@ -1421,7 +1526,7 @@ impl Instrument {
                 }
             }
             if ends.is_some_and(|e| e <= t) {
-                run_native(engine, sr, out, off + from, k - from);
+                run_native(engine, curves, sr, out, off + from, k - from);
                 from = k;
                 lanes.update(t);
                 set_cv(engine, &lanes.now);
@@ -1430,7 +1535,7 @@ impl Instrument {
             let mut touched = false;
             seq.step(t, |c| {
                 if from < k {
-                    run_native(engine, sr, out, off + from, k - from);
+                    run_native(engine, curves, sr, out, off + from, k - from);
                     from = k;
                 }
                 match c {
@@ -1453,7 +1558,7 @@ impl Instrument {
                 ends = lanes.next_end();
             }
         }
-        run_native(engine, sr, out, off + from, len - from);
+        run_native(engine, curves, sr, out, off + from, len - from);
     }
 
     /// Hands the control lanes to the patch.
@@ -1484,7 +1589,7 @@ fn set_cv(engine: &Engine, cv: &Cv) {
 
 /// Runs `len` samples of an instrument that is not a block-run patch into
 /// `out` from `off`.
-fn run_native(engine: &mut Engine, sr: f32, out: &mut crate::Buf, off: usize, len: usize) {
+fn run_native(engine: &mut Engine, curves: &[TouchCurves], sr: f32, out: &mut crate::Buf, off: usize, len: usize) {
     let (ol, or) = (&mut out.l[off..off + len], &mut out.r[off..off + len]);
     match engine {
         Engine::Patch(voices) => {
@@ -1530,12 +1635,12 @@ fn run_native(engine: &mut Engine, sr: f32, out: &mut crate::Buf, off: usize, le
         }
         Engine::Sampler(s) => {
             for (a, b) in ol.iter_mut().zip(or.iter_mut()) {
-                let (l, r) = s.next(sr);
+                let (l, r) = s.next(curves, sr);
                 *a += l;
                 *b += r;
             }
         }
-        Engine::Bass { voice, params, lr } => {
+        Engine::Bass { voice, params, lr, touch } => {
             let p = bass808::Params {
                 tune: params[1],
                 decay: params[2],
@@ -1546,6 +1651,7 @@ fn run_native(engine: &mut Engine, sr: f32, out: &mut crate::Buf, off: usize, le
             };
             let g = db_gain(params[0]);
             for (a, b) in ol.iter_mut().zip(or.iter_mut()) {
+                voice.bend = touch.next(curves)[0];
                 let y = voice.next(&p, sr) * g;
                 *a += y * lr.0;
                 *b += y * lr.1;
@@ -1554,13 +1660,13 @@ fn run_native(engine: &mut Engine, sr: f32, out: &mut crate::Buf, off: usize, le
         Engine::Layers(layers) => {
             for Layer { engine, out: own, .. } in layers.iter_mut() {
                 let Some(o) = own else {
-                    run_native(engine, sr, out, off, len);
+                    run_native(engine, curves, sr, out, off, len);
                     continue;
                 };
                 let r = off..off + len;
                 o.buf.l[r.clone()].fill(0.0);
                 o.buf.r[r.clone()].fill(0.0);
-                run_native(engine, sr, &mut o.buf, off, len);
+                run_native(engine, curves, sr, &mut o.buf, off, len);
                 let i = 2 * o.index as usize;
                 for k in r {
                     o.taps.set(i, k, o.buf.l[k]);
@@ -1636,6 +1742,79 @@ fn hz(pitch: f32) -> f32 {
     440.0 * ((pitch - 69.0) / 12.0).exp2()
 }
 
+/// A vco's pulse width.
+fn pulse(p: &[f32; MAX_PARAMS]) -> f32 {
+    p[5].clamp(0.03, 0.97)
+}
+
+/// A vco's next sample, restarted by `sync` if it is cabled.
+fn vco(st: &mut ModState, shape: Shape, inc: f32, pm: f32, pw: f32, sync: Option<f32>) -> f32 {
+    match sync {
+        Some(s) => osc::synced(&mut st.osc, shape, inc, pm, pw, s, &mut st.a, &mut st.b),
+        None => st.osc.next_pw(shape, inc, pm, pw),
+    }
+}
+
+/// What a voice plays at a sample: its pitch, its gate (0 or 1) and which
+/// note it is.
+struct Now {
+    pitch: f32,
+    gate: f32,
+    note: u64,
+}
+
+/// One sample of the bigger oscillators, for both runners: `ins(j, d)`
+/// reads input `j` (or `d` with nothing cabled), `aux` starts at the
+/// module's own memory.
+#[allow(clippy::too_many_arguments)]
+fn source(
+    kind: VKind,
+    st: &mut ModState,
+    aux: &mut [f32],
+    p: &[f32; MAX_PARAMS],
+    ins: impl Fn(usize, f32) -> f32,
+    table: Option<&Wavetable>,
+    now: Now,
+    sr: f32,
+) -> (f32, f32, f32) {
+    match kind {
+        VKind::Wavetable => {
+            let Some(t) = table else { return (0.0, 0.0, 0.0) };
+            let inc = hz(ins(0, now.pitch) + p[2] + p[3] / 100.0) / sr;
+            let pm = ins(1, 0.0) * p[4];
+            // one bandwidth for the stack: that of its highest voice
+            let wave = t.at(p[1] + ins(2, 0.0), inc * (p[6] / 1200.0).exp2());
+            let aux = &mut aux[..osc::UNISON_AUX];
+            let y = Unison::new(aux, p[5], p[6], 1.0, p[7], &mut st.noise).next(inc, pm, |ph, _| wave.get(ph));
+            (y.0 * p[8], y.1 * p[8], y.2 * p[8])
+        }
+        VKind::Unison => {
+            let inc = hz(ins(0, now.pitch) + p[1] + p[2] / 100.0) / sr;
+            let shape = Shape::from_index(p[0]);
+            let aux = &mut aux[..osc::UNISON_AUX];
+            let y = Unison::new(aux, p[3], p[4], p[5], p[6], &mut st.noise)
+                .next(inc, ins(1, 0.0), |ph, inc| shape.smooth(ph, inc, 0.5));
+            (y.0 * p[7], y.1 * p[7], y.2 * p[7])
+        }
+        VKind::FmOp => {
+            let inc = hz(ins(0, now.pitch) + p[1] / 100.0) * osc::ratio(p[0]) / sr;
+            let y = osc::operator(&mut st.osc, inc, ins(1, 0.0) * p[2] * 2.0, p[3], ins(2, 1.0), &mut st.a, &mut st.b);
+            (y * p[4], 0.0, 0.0)
+        }
+        _ => {
+            // a new note plucks even if the gate never fell (a stolen voice)
+            let gate = high(ins(2, now.gate));
+            let struck = gate && (!st.hi || st.n != now.note as u32);
+            st.hi = gate;
+            st.n = now.note as u32;
+            let sp = StringParams { decay: p[2], bright: p[3], pick: p[4] };
+            let f = hz(ins(1, now.pitch) + p[0] + p[1] / 100.0);
+            let pluck = if struck { p[5] } else { 0.0 };
+            (osc::string(aux, &sp, f, sr, pluck, ins(0, 0.0), &mut st.noise) * p[6], 0.0, 0.0)
+        }
+    }
+}
+
 /// Voice `vi`'s place among `n` voices: -1 for the first, 1 for the last.
 fn place(vi: usize, n: usize) -> f32 {
     if n > 1 { vi as f32 / (n - 1) as f32 * 2.0 - 1.0 } else { 0.0 }
@@ -1650,13 +1829,14 @@ fn run_patch(
     cv: &Cv,
     back: &[f32; MAX_IN],
 ) -> (f32, f32) {
+    let plan = Plan::of(patch);
     let env = patch.has_env();
     let nv = patch.voices();
     // summed per voice group, then group by group, as the block runner does
     let mut sums = [(0.0f32, 0.0f32); GROUPS];
     let mut exs = [[0.0f32; MAX_EXPORTS]; GROUPS];
     for vi in 0..MAX_VOICES {
-        let v = voices.v(vi);
+        let (v, aux) = voices.split(vi);
         if !v.active {
             continue;
         }
@@ -1669,6 +1849,8 @@ fn run_patch(
             v.fade -= 1.0 / (0.01 * sr);
         }
         let g = if gate { 1.0 } else { 0.0 };
+        let t = v.touch.next(&patch.curves);
+        let pitch = v.pitch + t[0];
         let routed = !patch.routes.is_empty();
         if routed {
             mod_before(patch, v, vi);
@@ -1693,22 +1875,30 @@ fn run_patch(
             let st = &mut v.st[i];
             let ins = |j: usize, d: f32| reg(&v.regs, m.ins[j], d);
             let (o0, o1, o2) = match m.kind {
-                VKind::NoteIn => (v.pitch, g, v.vel),
+                VKind::NoteIn => (pitch, g, v.vel),
                 VKind::CvIn => {
                     let c = cv[(p[0] as usize).min(MAX_LANES - 1)];
                     (0.0, c[0], c[1])
                 }
                 VKind::Vco => {
-                    let pitch = ins(0, v.pitch) + p[1] + p[2] / 100.0;
+                    let pitch = ins(0, pitch) + p[1] + p[2] / 100.0;
                     let pm = ins(1, 0.0) * p[3];
-                    (st.osc.next(Shape::from_index(p[0]), hz(pitch) / sr, pm) * p[4], 0.0, 0.0)
+                    let sync = (m.ins[2] != NONE).then(|| ins(2, 0.0));
+                    (vco(st, Shape::from_index(p[0]), hz(pitch) / sr, pm, pulse(p), sync) * p[4], 0.0, 0.0)
                 }
-                VKind::Noise => (st.noise.sample() * p[0], 0.0, 0.0),
+                VKind::Wavetable | VKind::Unison | VKind::FmOp | VKind::Pluck => {
+                    let aux = &mut aux[plan.aux[i] as usize..];
+                    source(m.kind, st, aux, p, ins, patch.table(i), Now { pitch, gate: g, note: v.age }, sr)
+                }
+                VKind::Noise => {
+                    let x = st.noise.sample();
+                    (st.color.next(x, p[1], sr) * p[0], 0.0, 0.0)
+                }
                 VKind::Mixer => {
                     (ins(0, 0.0) * db_gain(p[0]) + ins(1, 0.0) * db_gain(p[1]) + ins(2, 0.0) * db_gain(p[2]), 0.0, 0.0)
                 }
                 VKind::Filter => {
-                    let oct = ins(1, 0.0) * p[3] * 5.0 + (v.pitch - 60.0) / 12.0 * p[4];
+                    let oct = ins(1, 0.0) * p[3] * 5.0 + (pitch - 60.0) / 12.0 * p[4];
                     let hz = p[1] * oct.exp2();
                     (st.svf.process_g(ins(0, 0.0), Svf::g(hz, sr), p[2], Mode::from_index(p[0])), 0.0, 0.0)
                 }
@@ -1732,14 +1922,16 @@ fn run_patch(
                 VKind::VoiceOut => {
                     let s = ins(0, 0.0) * db_gain(p[0]) * v.fade.max(0.0) * v.gain;
                     let (gl, gr) = pan_gains((p[1] + v.pan).clamp(-1.0, 1.0));
+                    let right =
+                        if m.ins[1] == NONE { s } else { ins(1, 0.0) * db_gain(p[0]) * v.fade.max(0.0) * v.gain };
                     *l += s * gl;
-                    *r += s * gr;
+                    *r += right * gr;
                     (0.0, 0.0, 0.0)
                 }
                 VKind::CvMix => (ins(0, 0.0) * p[0] + ins(1, 0.0) * p[1] + ins(2, 0.0) * p[2] + p[3], 0.0, 0.0),
                 VKind::Atten => (ins(0, 0.0) * p[0] * ins(1, 1.0) + p[1], 0.0, 0.0),
                 VKind::Quantize => {
-                    let x = ins(0, v.pitch) + ins(1, 0.0) * p[3] + p[2];
+                    let x = ins(0, pitch) + ins(1, 0.0) * p[3] + p[2];
                     let q = scale::quantize(x, p[0].round() as i32, p[1].round().max(0.0) as usize);
                     // a 1 ms trigger when the note changes (and on the first sample)
                     if st.n == 0 || q != st.a {
@@ -1843,7 +2035,8 @@ fn run_patch(
                 }
                 _ => (0.0, 0.0),
             };
-            for (j, o) in [o0, o1, o2, o3, o4].into_iter().enumerate() {
+            let (o5, o6) = if m.kind == VKind::NoteIn { (t[1], t[2]) } else { (0.0, 0.0) };
+            for (j, o) in [o0, o1, o2, o3, o4, o5, o6].into_iter().enumerate() {
                 if m.outs[j] != NONE {
                     v.regs[m.outs[j] as usize] = o;
                 }
@@ -1892,6 +2085,19 @@ struct Plan {
     /// a feedback cable to the last that writes one), run a sample at a
     /// time; empty without feedback.
     looped: (usize, usize),
+    /// Where each module's own memory starts in its voice's share of
+    /// [`Group::aux`], and how much a voice needs in all.
+    aux: [u32; MAX_MODS],
+    aux_len: usize,
+}
+
+/// Numbers of its own module kind `k` keeps per voice.
+fn aux_of(k: VKind) -> usize {
+    match k {
+        VKind::Wavetable | VKind::Unison => osc::UNISON_AUX,
+        VKind::Pluck => osc::STRING_AUX,
+        _ => 0,
+    }
 }
 
 impl Plan {
@@ -1921,7 +2127,13 @@ impl Plan {
             }
             None => (0, 0),
         };
-        Plan { block, held: read & !written & !fed, written, looped }
+        let mut aux = [0; MAX_MODS];
+        let mut aux_len = 0;
+        for (a, m) in aux.iter_mut().zip(&patch.mods) {
+            *a = aux_len as u32;
+            aux_len += aux_of(m.kind);
+        }
+        Plan { block, held: read & !written & !fed, written, looped, aux, aux_len }
     }
 }
 
@@ -1934,6 +2146,12 @@ struct Scratch {
     gate: [bool; POLY_BLOCK],
     fade: [f32; POLY_BLOCK],
     alive: [bool; POLY_BLOCK],
+    /// The voice's pitch, with its bend, and its pressure and slide.
+    pitch: [f32; POLY_BLOCK],
+    press: [f32; POLY_BLOCK],
+    slide: [f32; POLY_BLOCK],
+    /// The voice's touch moves (else the three above hold one value).
+    moving: bool,
     pv: [[f32; POLY_BLOCK]; MAX_ROUTES],
     l: [f32; POLY_BLOCK],
     r: [f32; POLY_BLOCK],
@@ -1951,6 +2169,10 @@ impl Default for Scratch {
             gate: [false; POLY_BLOCK],
             fade: [0.0; POLY_BLOCK],
             alive: [false; POLY_BLOCK],
+            pitch: [60.0; POLY_BLOCK],
+            press: [0.0; POLY_BLOCK],
+            slide: [0.0; POLY_BLOCK],
+            moving: false,
             pv: [[0.0; POLY_BLOCK]; MAX_ROUTES],
             l: [0.0; POLY_BLOCK],
             r: [0.0; POLY_BLOCK],
@@ -1983,6 +2205,9 @@ struct Group {
     ex: [[f32; CHUNK]; MAX_EXPORTS],
     /// Some voice played in the last stretch.
     sounding: bool,
+    /// Memory for modules that need more than a [`ModState`] (delay lines,
+    /// unison phases): each voice's share in turn (see [`Plan::aux`]).
+    aux: Vec<f32>,
 }
 
 impl Default for Group {
@@ -1994,6 +2219,7 @@ impl Default for Group {
             r: [0.0; CHUNK],
             ex: [[0.0; CHUNK]; MAX_EXPORTS],
             sounding: false,
+            aux: Vec::new(),
         }
     }
 }
@@ -2063,6 +2289,14 @@ impl Locked<'_> {
     fn get(&self, vi: usize) -> &PVoice {
         &self.0[vi % GROUPS].voices[vi / GROUPS]
     }
+
+    /// A voice and its share of the group's memory.
+    fn split(&mut self, vi: usize) -> (&mut PVoice, &mut [f32]) {
+        let g = &mut **self.0[vi % GROUPS];
+        let n = g.aux.len() / GROUP_VOICES;
+        let j = vi / GROUPS;
+        (&mut g.voices[j], &mut g.aux[j * n..(j + 1) * n])
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -2096,9 +2330,10 @@ impl Bank {
     }
 
     fn with(program: Program) -> Bank {
+        let aux = GROUP_VOICES * program.plan.aux_len;
         let b = Bank {
             program: RwLock::new(program),
-            groups: std::array::from_fn(|_| Mutex::new(Box::default())),
+            groups: std::array::from_fn(|_| Mutex::new(Box::new(Group { aux: vec![0.0; aux], ..Group::default() }))),
             open: AtomicBool::new(false),
             next: AtomicUsize::new(GROUPS),
             left: AtomicUsize::new(0),
@@ -2189,7 +2424,8 @@ impl Bank {
         let mut group = lock(&self.groups[g]);
         let n = self.len.load(Ordering::Relaxed);
         let sr = f32::from_bits(self.sr.load(Ordering::Relaxed));
-        let Group { voices, scratch: sc, l, r, ex, sounding } = &mut **group;
+        let Group { voices, scratch: sc, l, r, ex, sounding, aux } = &mut **group;
+        let share = aux.len() / GROUP_VOICES;
         *sounding = voices.iter().any(|v| v.active);
         if !*sounding {
             return;
@@ -2221,7 +2457,8 @@ impl Bank {
                 e[..k].fill(0.0);
             }
             for (j, v) in voices.iter_mut().enumerate().filter(|(_, v)| v.active) {
-                run_voice(&program.patch, &program.plan, v, g + GROUPS * j, sc, sr, k);
+                let aux = &mut aux[j * share..(j + 1) * share];
+                run_voice(&program.patch, &program.plan, v, g + GROUPS * j, sc, aux, sr, k);
             }
             l[done..done + k].copy_from_slice(&sc.l[..k]);
             r[done..done + k].copy_from_slice(&sc.r[..k]);
@@ -2289,7 +2526,17 @@ impl Bank {
 /// Runs `n` samples of one voice, adding what it plays to the scratch sum.
 /// With modulation the block is cut after every modulation tick, where the
 /// routes read their sources.
-fn run_voice(patch: &Patch, plan: &Plan, v: &mut PVoice, vi: usize, sc: &mut Scratch, sr: f32, n: usize) {
+#[allow(clippy::too_many_arguments)]
+fn run_voice(
+    patch: &Patch,
+    plan: &Plan,
+    v: &mut PVoice,
+    vi: usize,
+    sc: &mut Scratch,
+    aux: &mut [f32],
+    sr: f32,
+    n: usize,
+) {
     let env = patch.has_env();
     for k in 0..n {
         let gate = v.remaining >= 0;
@@ -2302,6 +2549,19 @@ fn run_voice(patch: &Patch, plan: &Plan, v: &mut PVoice, vi: usize, sc: &mut Scr
         sc.gate[k] = gate;
         sc.fade[k] = v.fade;
         sc.alive[k] = false;
+    }
+    sc.moving = v.touch.on;
+    if sc.moving {
+        for k in 0..n {
+            let t = v.touch.next(&patch.curves);
+            sc.pitch[k] = v.pitch + t[0];
+            sc.press[k] = t[1];
+            sc.slide[k] = t[2];
+        }
+    } else {
+        sc.pitch[..n].fill(v.pitch);
+        sc.press[..n].fill(0.0);
+        sc.slide[..n].fill(0.0);
     }
     let routed = !patch.routes.is_empty();
     let mut s0 = 0;
@@ -2331,7 +2591,7 @@ fn run_voice(patch: &Patch, plan: &Plan, v: &mut PVoice, vi: usize, sc: &mut Scr
         }
         let (a, b) = plan.looped;
         for (i, m) in patch.mods.iter().enumerate().take(a) {
-            run_module(patch, i, m, v, vi, sc, sr, s0, s1, &mut cst);
+            run_module(patch, plan, i, m, v, vi, sc, aux, sr, s0, s1, &mut cst);
         }
         if a < b {
             // a feedback loop: its modules run a sample at a time, each cable
@@ -2341,7 +2601,7 @@ fn run_voice(patch: &Patch, plan: &Plan, v: &mut PVoice, vi: usize, sc: &mut Scr
                     sc.regs[to as usize][k] = v.fb[f];
                 }
                 for (i, m) in patch.mods.iter().enumerate().take(b).skip(a) {
-                    run_module(patch, i, m, v, vi, sc, sr, k, k + 1, &mut cst);
+                    run_module(patch, plan, i, m, v, vi, sc, aux, sr, k, k + 1, &mut cst);
                 }
                 for (f, &(from, _)) in patch.feedback.iter().enumerate() {
                     v.fb[f] = sc.regs[from as usize][k];
@@ -2355,7 +2615,7 @@ fn run_voice(patch: &Patch, plan: &Plan, v: &mut PVoice, vi: usize, sc: &mut Scr
             }
         }
         for (i, m) in patch.mods.iter().enumerate().skip(b.max(a)) {
-            run_module(patch, i, m, v, vi, sc, sr, s0, s1, &mut cst);
+            run_module(patch, plan, i, m, v, vi, sc, aux, sr, s0, s1, &mut cst);
         }
         let mut written = plan.written;
         while written != 0 {
@@ -2381,17 +2641,27 @@ fn run_voice(patch: &Patch, plan: &Plan, v: &mut PVoice, vi: usize, sc: &mut Scr
                 let (gl, gr) = pan_gains((m.params[1] + v.pan).clamp(-1.0, 1.0));
                 for k in s0..upto {
                     let s = reg_at(sc, m.ins[0], k, 0.0) * lvl * sc.fade[k].max(0.0) * v.gain;
+                    let right = if m.ins[1] == NONE {
+                        s
+                    } else {
+                        reg_at(sc, m.ins[1], k, 0.0) * lvl * sc.fade[k].max(0.0) * v.gain
+                    };
                     sc.l[k] += s * gl;
-                    sc.r[k] += s * gr;
+                    sc.r[k] += right * gr;
                 }
                 continue;
             }
             for k in s0..upto {
                 let p = params(patch, i, m, sc, k);
                 let s = reg_at(sc, m.ins[0], k, 0.0) * db_gain(p[0]) * sc.fade[k].max(0.0) * v.gain;
+                let right = if m.ins[1] == NONE {
+                    s
+                } else {
+                    reg_at(sc, m.ins[1], k, 0.0) * db_gain(p[0]) * sc.fade[k].max(0.0) * v.gain
+                };
                 let (gl, gr) = pan_gains((p[1] + v.pan).clamp(-1.0, 1.0));
                 sc.l[k] += s * gl;
-                sc.r[k] += s * gr;
+                sc.r[k] += right * gr;
             }
         }
         for (e, &reg) in patch.exports.iter().enumerate() {
@@ -2436,18 +2706,22 @@ fn params(patch: &Patch, i: usize, m: &VModule, sc: &Scratch, k: usize) -> [f32;
 #[allow(clippy::too_many_arguments)]
 fn run_module(
     patch: &Patch,
+    plan: &Plan,
     i: usize,
     m: &VModule,
     v: &mut PVoice,
     vi: usize,
     sc: &mut Scratch,
+    aux: &mut [f32],
     sr: f32,
     s0: usize,
     s1: usize,
     cst: &mut u64,
 ) {
     let st = &mut v.st[i];
-    let (pitch, vel, pan, gain) = (v.pitch, v.vel, v.pan, v.gain);
+    let (vel, pan, gain, note) = (v.vel, v.pan, v.gain, v.age);
+    // the voice's pitch at the stretch's start, and whether it holds
+    let (pitch, still) = (sc.pitch[s0], !sc.moving);
     let fixed = patch.routed & (1 << i) == 0;
     let before = *cst;
     let holds = |j: usize| m.ins[j] == NONE || before & (1 << m.ins[j]) != 0;
@@ -2466,6 +2740,8 @@ fn run_module(
         }
     };
     clear(cst);
+    // a pitch input with nothing cabled follows the voice, bend and all
+    let steady = still || m.ins[0] != NONE;
     let p = &m.params;
     match m.kind {
         VKind::CvIn => {
@@ -2480,14 +2756,21 @@ fn run_module(
         }
         VKind::NoteIn => {
             let gate = sc.gate[s0];
-            if sc.gate[s0..s1].iter().all(|&g| g == gate) {
-                mark(cst, &[0, 1, 2, 3, 4]);
-            } else {
-                mark(cst, &[0, 2, 3, 4]);
+            mark(cst, &[2, 3, 4]);
+            if still {
+                mark(cst, &[0, 5, 6]);
             }
-            for (j, x) in [(0, pitch), (2, vel), (3, pan), (4, gain)] {
+            if sc.gate[s0..s1].iter().all(|&g| g == gate) {
+                mark(cst, &[1]);
+            }
+            for (j, x) in [(2, vel), (3, pan), (4, gain)] {
                 if m.outs[j] != NONE {
                     sc.regs[m.outs[j] as usize][s0..s1].fill(x);
+                }
+            }
+            for (j, x) in [(0, &sc.pitch), (5, &sc.press), (6, &sc.slide)] {
+                if m.outs[j] != NONE {
+                    sc.regs[m.outs[j] as usize][s0..s1].copy_from_slice(&x[s0..s1]);
                 }
             }
             if m.outs[1] != NONE {
@@ -2497,13 +2780,13 @@ fn run_module(
             }
             return;
         }
-        VKind::Vco if fixed && holds(0) && holds(1) => {
+        VKind::Vco if fixed && steady && holds(0) && holds(1) && m.ins[2] == NONE => {
             let pitch = at0(0, pitch) + p[1] + p[2] / 100.0;
             let pm = at0(1, 0.0) * p[3];
             let (shape, inc) = (Shape::from_index(p[0]), hz(pitch) / sr);
             if m.outs[0] != NONE {
                 for y in &mut sc.regs[m.outs[0] as usize][s0..s1] {
-                    *y = st.osc.next(shape, inc, pm) * p[4];
+                    *y = st.osc.next_pw(shape, inc, pm, pulse(p)) * p[4];
                 }
             } else {
                 for _ in s0..s1 {
@@ -2512,12 +2795,12 @@ fn run_module(
             }
             return;
         }
-        VKind::Vco if fixed && holds(0) => {
+        VKind::Vco if fixed && steady && holds(0) && m.ins[2] == NONE => {
             let pitch = at0(0, pitch) + p[1] + p[2] / 100.0;
             let (shape, inc) = (Shape::from_index(p[0]), hz(pitch) / sr);
             for k in s0..s1 {
                 let pm = reg_at(sc, m.ins[1], k, 0.0) * p[3];
-                let y = st.osc.next(shape, inc, pm) * p[4];
+                let y = st.osc.next_pw(shape, inc, pm, pulse(p)) * p[4];
                 if m.outs[0] != NONE {
                     sc.regs[m.outs[0] as usize][k] = y;
                 }
@@ -2562,7 +2845,7 @@ fn run_module(
             }
             return;
         }
-        VKind::Filter if fixed => {
+        VKind::Filter if fixed && (still || p[4] == 0.0) => {
             let key = (pitch - 60.0) / 12.0 * p[4];
             let mode = Mode::from_index(p[0]);
             let fixed_g = holds(1).then(|| Svf::g(p[1] * (at0(1, 0.0) * p[3] * 5.0 + key).exp2(), sr));
@@ -2616,18 +2899,27 @@ fn run_module(
             each!(|k, p, ins, _g| (ins(0, 0.0) + p[0] * at, at, 0.0))
         }
         VKind::Vco => each!(|k, p, ins, _g| {
-            let pitch = ins(0, pitch) + p[1] + p[2] / 100.0;
+            let pitch = ins(0, sc.pitch[k]) + p[1] + p[2] / 100.0;
             let pm = ins(1, 0.0) * p[3];
-            (st.osc.next(Shape::from_index(p[0]), hz(pitch) / sr, pm) * p[4], 0.0, 0.0)
+            let sync = (m.ins[2] != NONE).then(|| ins(2, 0.0));
+            (vco(st, Shape::from_index(p[0]), hz(pitch) / sr, pm, pulse(&p), sync) * p[4], 0.0, 0.0)
         }),
-        VKind::Noise => each!(|k, p, _ins, _g| (st.noise.sample() * p[0], 0.0, 0.0)),
+        VKind::Wavetable | VKind::Unison | VKind::FmOp | VKind::Pluck => {
+            let aux = &mut aux[plan.aux[i] as usize..];
+            let table = patch.table(i);
+            each!(|k, p, ins, g| source(m.kind, st, aux, &p, ins, table, Now { pitch: sc.pitch[k], gate: g, note }, sr))
+        }
+        VKind::Noise => each!(|k, p, _ins, _g| {
+            let x = st.noise.sample();
+            (st.color.next(x, p[1], sr) * p[0], 0.0, 0.0)
+        }),
         VKind::Mixer => each!(|k, p, ins, _g| (
             ins(0, 0.0) * db_gain(p[0]) + ins(1, 0.0) * db_gain(p[1]) + ins(2, 0.0) * db_gain(p[2]),
             0.0,
             0.0
         )),
         VKind::Filter => each!(|k, p, ins, _g| {
-            let oct = ins(1, 0.0) * p[3] * 5.0 + (pitch - 60.0) / 12.0 * p[4];
+            let oct = ins(1, 0.0) * p[3] * 5.0 + (sc.pitch[k] - 60.0) / 12.0 * p[4];
             let hz = p[1] * oct.exp2();
             (st.svf.process_g(ins(0, 0.0), Svf::g(hz, sr), p[2], Mode::from_index(p[0])), 0.0, 0.0)
         }),
@@ -2662,7 +2954,7 @@ fn run_module(
         }
         VKind::Atten => each!(|k, p, ins, _g| (ins(0, 0.0) * p[0] * ins(1, 1.0) + p[1], 0.0, 0.0)),
         VKind::Quantize => each!(|k, p, ins, _g| {
-            let x = ins(0, pitch) + ins(1, 0.0) * p[3] + p[2];
+            let x = ins(0, sc.pitch[k]) + ins(1, 0.0) * p[3] + p[2];
             let q = scale::quantize(x, p[0].round() as i32, p[1].round().max(0.0) as usize);
             if st.n == 0 || q != st.a {
                 st.a = q;
@@ -2757,7 +3049,7 @@ mod tests {
     fn simple_patch() -> Patch {
         // note in -> vco -> vca <- adsr ; vca -> voice out
         let mut note = VModule::new(VKind::NoteIn);
-        note.outs = [0, 1, 2, NONE, NONE];
+        note.outs = [0, 1, 2, NONE, NONE, NONE, NONE];
         note.params[0] = 4.0;
         let mut vco = VModule::new(VKind::Vco);
         vco.ins[0] = 0;
@@ -2832,6 +3124,8 @@ mod tests {
                 lane: 0,
                 feed: 0,
                 live: 0,
+                curves: 0,
+                into: 0,
             })
             .collect()
     }
@@ -2847,14 +3141,14 @@ mod tests {
         let mut p = simple_patch();
         p.mods[0].params[0] = 8.0;
         let mut lfo = VModule::new(VKind::Lfo);
-        lfo.outs = [6, 7, NONE, NONE, NONE];
+        lfo.outs = [6, 7, NONE, NONE, NONE, NONE, NONE];
         lfo.params[..3].copy_from_slice(&[5.0, 0.0, 1.0]);
         let mut rnd = VModule::new(VKind::Random);
-        rnd.outs = [8, 9, NONE, NONE, NONE];
+        rnd.outs = [8, 9, NONE, NONE, NONE, NONE, NONE];
         rnd.params[..2].copy_from_slice(&[9.0, 1.0]);
         let mut q = VModule::new(VKind::Quantize);
         q.ins = [NONE, 9, NONE, NONE];
-        q.outs = [10, 11, NONE, NONE, NONE];
+        q.outs = [10, 11, NONE, NONE, NONE, NONE, NONE];
         q.params[..4].copy_from_slice(&[0.0, 1.0, 0.0, 12.0]);
         let mut sh = VModule::new(VKind::SampleHold);
         sh.ins = [NONE, 11, NONE, NONE];
@@ -2885,10 +3179,10 @@ mod tests {
     fn spread_and_note_expressions_run_the_same_both_ways() {
         // note in's pitch through a spread to the vco, its gain on a second vca
         let mut p = simple_patch();
-        p.mods[0].outs = [0, 1, 2, 6, 7];
+        p.mods[0].outs = [0, 1, 2, 6, 7, NONE, NONE];
         let mut spread = VModule::new(VKind::Spread);
         spread.ins[0] = 0;
-        spread.outs = [8, 9, NONE, NONE, NONE];
+        spread.outs = [8, 9, NONE, NONE, NONE, NONE, NONE];
         spread.params[0] = 0.5;
         p.mods[1].ins[0] = 8;
         let mut vca2 = VModule::new(VKind::Vca);
@@ -2907,6 +3201,135 @@ mod tests {
         assert_eq!(place(0, 4), -1.0);
         assert_eq!(place(3, 4), 1.0);
         assert_eq!(place(0, 1), 0.0);
+    }
+
+    fn line(points: &[(i64, f32)]) -> crate::Automation {
+        let p = |&(at, value)| crate::AutoPoint { at, value, curve: crate::AutoCurve::Linear };
+        crate::Automation::new(points.iter().map(p).collect())
+    }
+
+    /// Rises through zero in `v`.
+    fn cycles(v: &[f32]) -> usize {
+        v.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count()
+    }
+
+    #[test]
+    fn note_curves_run_the_same_both_ways() {
+        // the vco follows the voice with nothing cabled, a key-tracked
+        // filter too; pressure drives a second vca, slide the cutoff
+        let mut p = simple_patch();
+        p.mods[0].outs = [NONE, 1, 2, NONE, NONE, 6, 7];
+        p.mods[1].ins[0] = NONE;
+        let mut filter = VModule::new(VKind::Filter);
+        filter.ins = [5, 7, NONE, NONE];
+        filter.outs[0] = 8;
+        filter.params[..5].copy_from_slice(&[0.0, 800.0, 0.3, 0.4, 1.0]);
+        let mut vca2 = VModule::new(VKind::Vca);
+        vca2.ins = [8, 6, NONE, NONE];
+        vca2.outs[0] = 9;
+        p.mods[4].ins[0] = 9;
+        p.mods.insert(4, filter);
+        p.mods.insert(5, vca2);
+        p.curves = Arc::from([TouchCurves {
+            key: 1,
+            dims: [
+                line(&[(0, 0.0), (3_000, 7.0), (5_000, -2.0)]),
+                line(&[(100, 1.0), (4_000, 0.3)]),
+                line(&[(0, 0.0), (2_000, 1.0)]),
+            ],
+        }]);
+        // half the notes move, half hold
+        let mut notes = chord(130, 6_000);
+        notes.iter_mut().step_by(2).for_each(|n| n.curves = 1);
+        let (a, b) = both_ways(p, notes, 20_000);
+        assert!(a.iter().any(|x| *x != 0.0));
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn a_bend_moves_every_instrument_and_live_touches_reach_held_notes() {
+        let sine: Vec<f32> = (0..480).map(|k| (k as f32 / 48.0 * std::f32::consts::TAU).sin()).collect();
+        let sound = Arc::new(Sample::from_interleaved(48_000.0, 1, &sine));
+        let mut params = [0.0; MAX_PARAMS];
+        (params[1], params[4], params[6]) = (60.0, 2.0, 0.1);
+        let bass = [0.0, 0.0, 8.0, 0.0, 0.0, 0.0, 20_000.0, 0.0, 0.0, 0.0];
+        let make: [&dyn Fn(Vec<NoteEvent>) -> Instrument; 3] = [
+            &|e| Instrument::patch(e, simple_patch()),
+            &|e| Instrument::sampler(e, Some(sound.clone()), params),
+            &|e| Instrument::bass_808(e, bass),
+        ];
+        let octave: Arc<[TouchCurves]> =
+            Arc::from([TouchCurves { key: 9, dims: [line(&[(0, 12.0)]), Default::default(), Default::default()] }]);
+        for (i, m) in make.iter().enumerate() {
+            let note = NoteEvent::new(0, 40_000, 60, 1.0);
+            let flat = cycles(&render(&mut m(vec![note]), 24_000));
+            let up = m(vec![NoteEvent { curves: 1, ..note }]).with_curves(octave.clone());
+            let up = cycles(&render(&mut up.clone(), 24_000));
+            assert!(flat > 50 && up.abs_diff(2 * flat) <= 4, "instrument {i}: {flat} to {up}");
+            // the same from a controller, on the held note only
+            let mut live = m(vec![]);
+            live.live(60, 1.0, true, 48_000.0);
+            live.touch(61, 0, 12.0);
+            live.touch(60, 0, 12.0);
+            let n = cycles(&render(&mut live, 24_000));
+            assert!(n.abs_diff(2 * flat) <= 4, "instrument {i} live: {flat} to {n}");
+            // and it still stops, though it sounds elsewhere
+            live.live(60, 0.0, false, 48_000.0);
+            render(&mut live, 48_000);
+            assert!(render(&mut live, 1_000).iter().all(|x| x.abs() < 1e-3), "instrument {i} ends");
+        }
+    }
+
+    #[test]
+    fn the_bigger_oscillators_run_the_same_both_ways() {
+        // each on its own, its position or amount moved by the envelope, its
+        // sides on both voice out inputs, over a stolen voice
+        for (kind, table) in
+            [(VKind::Wavetable, true), (VKind::Unison, false), (VKind::FmOp, false), (VKind::Pluck, false)]
+        {
+            let mut p = simple_patch();
+            let mut osc = VModule::new(kind);
+            osc.outs = [6, 7, 8, NONE, NONE, NONE, NONE];
+            osc.params[..9].copy_from_slice(match kind {
+                VKind::Wavetable => &[0.0, 0.2, 0.0, 3.0, 0.1, 3.0, 12.0, 1.0, 0.8],
+                VKind::Unison => &[2.0, 0.0, 0.0, 7.0, 25.0, 0.7, 1.0, 0.8, 0.0],
+                VKind::FmOp => &[8.0, 4.0, 0.5, 0.4, 0.8, 0.0, 0.0, 0.0, 0.0],
+                _ => &[0.0, 0.0, 2.0, 0.7, 0.2, 0.8, 0.8, 0.0, 0.0],
+            });
+            // the vco into its fm (a string's input)
+            osc.ins[if kind == VKind::Pluck { 0 } else { 1 }] = 3;
+            p.mods.insert(3, osc);
+            p.mods[4].ins[0] = 6;
+            if table {
+                p.mods[3].ins[2] = 4;
+                p.tables = vec![(3, Wavetable::built_in(3))];
+            }
+            if matches!(kind, VKind::Wavetable | VKind::Unison) {
+                p.mods[5].ins[1] = 8;
+            }
+            p.routes = vec![Route::new(3, 3, 4, 0.3, crate::ModCurve { min: 0.0, max: 1.0, log: false, whole: false })];
+            let (a, b) = both_ways(p, chord(10, 9_000), 30_000);
+            assert!(a.iter().any(|x| x.abs() > 0.01), "{kind:?}");
+            assert!(a.iter().all(|x| x.abs() < 16.0), "{kind:?}");
+            assert_eq!(a, b, "{kind:?}");
+        }
+        // a synced, narrow pulse and brown noise
+        let mut p = simple_patch();
+        let mut slave = VModule::new(VKind::Vco);
+        slave.ins = [NONE, NONE, 3, NONE];
+        slave.outs[0] = 6;
+        slave.params[..6].copy_from_slice(&[3.0, 9.0, 0.0, 0.0, 1.0, 0.2]);
+        let mut noise = VModule::new(VKind::Noise);
+        noise.outs[0] = 7;
+        noise.params[..2].copy_from_slice(&[0.2, 2.0]);
+        let mut mix = VModule::new(VKind::Mixer);
+        mix.ins = [6, 7, NONE, NONE];
+        mix.outs[0] = 8;
+        p.mods.splice(2..2, [slave, noise, mix]);
+        p.mods[6].ins[0] = 8;
+        let (a, b) = both_ways(p, chord(10, 9_000), 30_000);
+        assert!(a.iter().any(|x| x.abs() > 0.01));
+        assert_eq!(a, b);
     }
 
     #[test]
@@ -3008,6 +3431,8 @@ mod tests {
             lane: 0,
             feed: 0,
             live: 0,
+            curves: 0,
+            into: 0,
         }];
         let mut i = Instrument::patch(ev, simple_patch());
         let v = render(&mut i, 48_000);
@@ -3035,6 +3460,8 @@ mod tests {
                 lane: 0,
                 feed: 0,
                 live: 0,
+                curves: 0,
+                into: 0,
             })
             .collect();
         let mut i = Instrument::patch(ev, simple_patch());
@@ -3062,6 +3489,8 @@ mod tests {
                 lane: 0,
                 feed: 0,
                 live: 0,
+                curves: 0,
+                into: 0,
             }]
         };
         let tune = crate::ModCurve { min: -24.0, max: 24.0, log: false, whole: false };
@@ -3116,13 +3545,15 @@ mod tests {
             lane: 0,
             feed: 0,
             live: 0,
+            curves: 0,
+            into: 0,
         }];
         render(&mut Instrument::patch(ev, Patch { mods, ..Patch::default() }), frames)
     }
 
     fn note_in() -> VModule {
         let mut n = VModule::new(VKind::NoteIn);
-        n.outs = [0, 1, 2, NONE, NONE];
+        n.outs = [0, 1, 2, NONE, NONE, NONE, NONE];
         n.params[0] = 1.0;
         n
     }
@@ -3135,7 +3566,7 @@ mod tests {
     fn the_quantizer_snaps_pitch_and_triggers_on_change() {
         let mut q = VModule::new(VKind::Quantize);
         q.ins[0] = 0;
-        q.outs = [3, 4, NONE, NONE, NONE];
+        q.outs = [3, 4, NONE, NONE, NONE, NONE, NONE];
         q.params[..4].copy_from_slice(&[0.0, 1.0, 0.0, 12.0]); // c major
         let v = probe(vec![note_in(), q], 3, 61, 512);
         assert!((v[300] - 60.0).abs() < 1e-4, "c# to c: {}", v[300]);
@@ -3156,7 +3587,7 @@ mod tests {
     fn sample_and_hold_holds_noise_until_the_next_trigger() {
         // an lfo square as the trigger, 100 Hz
         let mut lfo = VModule::new(VKind::Lfo);
-        lfo.outs = [3, NONE, NONE, NONE, NONE];
+        lfo.outs = [3, NONE, NONE, NONE, NONE, NONE, NONE];
         lfo.params[..3].copy_from_slice(&[100.0, 3.0, 1.0]);
         let mut sh = VModule::new(VKind::SampleHold);
         sh.ins[1] = 3;
@@ -3181,14 +3612,14 @@ mod tests {
         let mut sl2 = sl;
         sl2.ins[0] = 5;
         let mut lfo = VModule::new(VKind::Lfo);
-        lfo.outs = [NONE, 5, NONE, NONE, NONE];
+        lfo.outs = [NONE, 5, NONE, NONE, NONE, NONE, NONE];
         lfo.params[..3].copy_from_slice(&[10.0, 3.0, 1.0]); // square, 0–1
         let v = probe(vec![note_in(), lfo, sl2], 3, 60, 4800);
         // the square drops at 2400; half the fall time later the slew is about 10% of the way down
         assert!((v[2399] - 1.0).abs() < 1e-3);
         assert!(v[2400 + 240] > 0.05 && v[2400 + 240] < 0.2, "{}", v[2640]);
         let mut rnd = VModule::new(VKind::Random);
-        rnd.outs = [3, 4, NONE, NONE, NONE];
+        rnd.outs = [3, 4, NONE, NONE, NONE, NONE, NONE];
         rnd.params[..2].copy_from_slice(&[10.0, 1.0]);
         let step = probe(vec![note_in(), rnd], 3, 60, 48_000);
         let mut held = step[200..47_000].to_vec();
@@ -3202,7 +3633,7 @@ mod tests {
     #[test]
     fn clock_division_and_logic() {
         let mut lfo = VModule::new(VKind::Lfo);
-        lfo.outs = [3, NONE, NONE, NONE, NONE];
+        lfo.outs = [3, NONE, NONE, NONE, NONE, NONE, NONE];
         lfo.params[..3].copy_from_slice(&[100.0, 3.0, 1.0]);
         let mut div = VModule::new(VKind::ClockDiv);
         div.ins[0] = 3;
@@ -3215,7 +3646,7 @@ mod tests {
         // clock and divided: and is the divided pulses, xor the rest
         let mut lg = VModule::new(VKind::Logic);
         lg.ins = [3, 4, NONE, NONE];
-        lg.outs = [5, 6, 7, NONE, NONE];
+        lg.outs = [5, 6, 7, NONE, NONE, NONE, NONE];
         let and = probe(vec![note_in(), lfo, div, lg], 5, 60, 48_000);
         let xor = probe(vec![note_in(), lfo, div, lg], 7, 60, 48_000);
         assert_eq!(rising(&and), d);
@@ -3268,6 +3699,8 @@ mod tests {
                 lane: 0,
                 feed: 0,
                 live: 0,
+                curves: 0,
+                into: 0,
             },
             NoteEvent {
                 at: 0,
@@ -3278,6 +3711,8 @@ mod tests {
                 lane: 0,
                 feed: 0,
                 live: 0,
+                curves: 0,
+                into: 0,
             },
             NoteEvent {
                 at: 2000,
@@ -3288,6 +3723,8 @@ mod tests {
                 lane: 0,
                 feed: 0,
                 live: 0,
+                curves: 0,
+                into: 0,
             },
         ];
         let mut i = Instrument::drums(ev, 0.0, 0.0, 1.0);
@@ -3303,7 +3740,7 @@ mod tests {
         // a 10 Hz square gate (0–1) plays a kick on every rising edge
         let control = |pitch: u8| {
             let mut lfo = VModule::new(VKind::Lfo);
-            lfo.outs = [NONE, 0, NONE, NONE, NONE];
+            lfo.outs = [NONE, 0, NONE, NONE, NONE, NONE, NONE];
             lfo.params[..3].copy_from_slice(&[10.0, 3.0, 1.0]);
             let mut cn = VModule::new(VKind::CvToNotes);
             cn.ins = [pitch, 0, NONE, NONE];
@@ -3334,16 +3771,7 @@ mod tests {
         let k =
             LiveKnob { reg: NONE, base: 0.0, depth: 1.0, scale: 1.0, offset: 0.0, edges: vec![0.25, 0.75], stride: 1 };
         assert_eq!((k.level(0.0), k.level(0.5), k.level(0.9)), (0, 1, 2));
-        let e = |live| NoteEvent {
-            at: 0,
-            len: 10,
-            pitch: 60,
-            velocity: 1.0,
-            expr: crate::NoteExpr::NONE,
-            lane: 0,
-            feed: 0,
-            live,
-        };
+        let e = |live| NoteEvent { live, ..NoteEvent::new(0, 10, 60, 1.0) };
         assert!(plays(&e(0), 5), "an ordinary note always plays");
         assert!(plays(&e(0b010), 1) && !plays(&e(0b010), 0) && !plays(&e(0b010), 2));
         // no control patch: the knobs sit at their own setting
@@ -3362,6 +3790,8 @@ mod tests {
             lane: 0,
             feed,
             live: 0,
+            curves: 0,
+            into: 0,
         };
         let ev = || vec![note(0, 36, 0), note(9600, 48, 1)];
         let bass = || Instrument::bass_808(Vec::new(), p);
@@ -3397,6 +3827,8 @@ mod tests {
                 lane: 0,
                 feed: 0,
                 live: 0,
+                curves: 0,
+                into: 0,
             }]
         };
         let peak = |x: &[f32]| x.iter().fold(0f32, |m, y| m.max(y.abs()));
@@ -3431,6 +3863,8 @@ mod tests {
                 lane: 0,
                 feed: 0,
                 live: 0,
+                curves: 0,
+                into: 0,
             })
             .collect();
         let mut i = Instrument::drums(ev, 0.0, 0.0, 1.0);
@@ -3450,13 +3884,26 @@ mod tests {
                 lane: 0,
                 feed: 0,
                 live: 0,
+                curves: 0,
+                into: 0,
             })
             .collect();
         assert_eq!(render(&mut Instrument::drums(ev2, 0.0, 0.0, 1.0), 8 * 4800), v);
         // hard left: the right side is silent
         let left = crate::NoteExpr { pan: -1.0, ..crate::NoteExpr::NONE };
         let mut i = Instrument::drums(
-            vec![NoteEvent { at: 0, len: 10, pitch: 36, velocity: 1.0, expr: left, lane: 0, feed: 0, live: 0 }],
+            vec![NoteEvent {
+                at: 0,
+                len: 10,
+                pitch: 36,
+                velocity: 1.0,
+                expr: left,
+                lane: 0,
+                feed: 0,
+                live: 0,
+                curves: 0,
+                into: 0,
+            }],
             0.0,
             0.0,
             1.0,

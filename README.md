@@ -132,6 +132,21 @@ every block still arrives on time and the other tracks play on. The arrange view
 the prototype are drawn with vello; the engine plays through the default
 audio device and feeds live per-track meters.
 
+Sound design: next to the vco (which has pulse width and a hard sync input)
+the voice patch has a wavetable oscillator (eight built-in tables, or a WAV of
+your own dropped on it, with a position to sweep and its own unison), a
+unison oscillator (a stack of detuned voices spread in stereo), an fm
+operator (ratio, feedback, an amp input for its envelope) and a plucked
+string that can also be driven by audio; noise comes in colours. All are band
+limited. A note can move while it sounds: the piano roll's bend, press and
+slide lanes draw a curve across each note (bends show over the notes too),
+which note in sends into the patch as pitch, pressure and slide. The sampler
+and the 808 follow the bend; pressure and slide need a voice patch, and the
+drum rack ignores all three. MPE controllers play the same three per finger,
+and what they do is recorded into the notes' curves, thinned to a few points.
+A plain keyboard's pitch wheel (two semitones) and aftertouch move every note
+it holds. One pitch held by two fingers at once counts as one note.
+
 Mixing: send levels are automated like any other parameter, with a lane in
 the arrangement and automation clips in the launcher, and a send can be
 taken before or after the fader. Modules that look ahead (the limiter, and

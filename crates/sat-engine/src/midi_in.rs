@@ -23,6 +23,16 @@ pub enum MidiIn {
         /// Down (true) or up.
         on: bool,
     },
+    /// A note that is down (or held by the pedal) moves on its own: a
+    /// finger bends, presses or slides (MPE, or polyphonic aftertouch).
+    Touch {
+        /// The note's MIDI pitch.
+        pitch: u8,
+        /// 0 bend (semitones), 1 pressure (0–1), 2 slide (0–1).
+        dim: u8,
+        /// Its value.
+        value: f32,
+    },
     /// The sustain pedal (CC 64) went down or up.
     Sustain(bool),
     /// All notes off (CC 120 / 123): everything held releases.
@@ -115,6 +125,14 @@ impl LiveInput {
                 self.down[pitch as usize] = false;
                 if !self.pedal {
                     self.release(sched, pitch);
+                }
+            }
+            MidiIn::Touch { pitch, dim, value } => {
+                let pitch = pitch.min(127);
+                if let Some(on) = &self.sounding[pitch as usize] {
+                    for n in on.nodes() {
+                        sched.touch(*n, pitch, dim as usize, value);
+                    }
                 }
             }
             MidiIn::Sustain(on) => {

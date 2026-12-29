@@ -151,6 +151,9 @@ pub enum Op {
     SetGroup { id: GroupId, group: Option<Group> },
 
     // --- clips and patterns ---
+    /// Adds or replaces the curves with this id (points sorted by the
+    /// reducer). Notes play them through [`Expr::curves`].
+    SetCurves { id: CurveId, curves: NoteCurves },
     /// Adds a clip (a dock slot) to a track.
     AddClip { id: ClipId, track: TrackId, name: String, color: Color, length: Ticks, looped: bool, seed: u64 },
     /// Removes a clip, its inlet cable, patterns, placements and slots.
@@ -910,6 +913,25 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                 }
             }
             Cosmetic
+        }
+        Op::SetCurves { id, mut curves } => {
+            for dim in Dim::ALL {
+                let (lo, hi) = dim.range();
+                let points = curves.get_mut(dim);
+                for p in points.iter() {
+                    if p.tick.0 < 0 || !(lo..=hi).contains(&p.value) {
+                        return Err(OpError::BadValue("a note curve's point"));
+                    }
+                    if let Curve::Bend(b) = p.curve
+                        && !(-1.0..=1.0).contains(&b)
+                    {
+                        return Err(OpError::BadValue("bend is -1–1"));
+                    }
+                }
+                points.sort_by(|a, b| a.tick.cmp(&b.tick));
+            }
+            d.curves.insert(id, curves);
+            Structure
         }
         Op::AddClip { id, track: t, name, color, length, looped, seed } => {
             if d.clips.contains_key(&id) {

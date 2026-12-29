@@ -33,20 +33,237 @@ pub struct Stamped {
     pub msg: MidiIn,
 }
 
-/// Reads a raw MIDI message (any channel). Running status is resolved by
-/// the system's MIDI layer before it reaches us.
-pub fn parse(bytes: &[u8]) -> Option<MidiIn> {
-    let (&status, data) = bytes.split_first()?;
-    let d = |i: usize| data.get(i).copied().map(|b| b & 0x7f);
-    match status & 0xf0 {
-        0x90 if d(1)? > 0 => Some(MidiIn::Note { pitch: d(0)?, velocity: d(1)? as f32 / 127.0, on: true }),
-        0x90 | 0x80 => Some(MidiIn::Note { pitch: d(0)?, velocity: 0.0, on: false }),
-        0xb0 => match d(0)? {
-            64 => Some(MidiIn::Sustain(d(1)? >= 64)),
-            120 | 123 => Some(MidiIn::AllOff),
+/// How far a pitch wheel bends unless the controller says otherwise, in
+/// semitones: a plain keyboard's, and a note's own channel in MPE.
+const WHEEL_RANGE: f32 = 2.0;
+const MPE_RANGE: f32 = 48.0;
+
+/// Reads one input's messages, any channel, keeping track of what bends,
+/// presses and slides the notes that are down.
+///
+/// A plain keyboard's pitch wheel and aftertouch move every note held on
+/// its channel. An MPE controller plays each note on a channel of its own
+/// (a *member*), so each finger moves only its note, while the wheel of the
+/// zone's *master* channel (1, or 16 for the upper zone) moves them all.
+/// Controllers announce this when they start; since the app may be opened
+/// later, notes spread over several channels, or a member channel sending
+/// slide, count as well. Running status is resolved by the system's MIDI
+/// layer before it reaches us.
+///
+/// The engine names a note by its pitch, so one pitch held on two channels
+/// is one note, and the last to start moves it.
+#[derive(Debug, Clone)]
+pub struct Reader {
+    ch: [Channel; 16],
+    /// Members of the lower zone (channels 2 up) and the upper one (15
+    /// down), if the controller set them.
+    zones: Option<(u8, u8)>,
+    /// It behaves like MPE though it never said so.
+    guessed: bool,
+    /// The channel each pitch was last started on, while it sounds.
+    owner: [Option<u8>; 128],
+    /// The keys that are down (the pedal may hold others).
+    down: u128,
+    pedal: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Channel {
+    /// The wheel, -1 to 1, and its range if the controller set it.
+    wheel: f32,
+    range: Option<f32>,
+    pressure: f32,
+    slide: f32,
+    /// The channel has played a note.
+    used: bool,
+    /// The registered parameter being set (`None`: none).
+    rpn: [Option<u8>; 2],
+}
+
+impl Default for Reader {
+    fn default() -> Reader {
+        Reader { ch: [Channel::default(); 16], zones: None, guessed: false, owner: [None; 128], down: 0, pedal: false }
+    }
+}
+
+/// The dimensions of [`MidiIn::Touch`].
+const BEND: u8 = 0;
+const PRESSURE: u8 = 1;
+const SLIDE: u8 = 2;
+
+impl Reader {
+    /// The master channel of `ch`, if `ch` is a member of an MPE zone.
+    fn master(&self, ch: u8) -> Option<u8> {
+        match self.zones {
+            Some((lower, _)) if ch >= 1 && ch <= lower => Some(0),
+            Some((_, upper)) if ch <= 14 && ch + upper >= 15 => Some(15),
+            None if self.guessed && (1..15).contains(&ch) => Some(0),
             _ => None,
-        },
-        _ => None,
+        }
+    }
+
+    fn range(&self, ch: u8) -> f32 {
+        let default = if self.master(ch).is_some() { MPE_RANGE } else { WHEEL_RANGE };
+        self.ch[ch as usize].range.unwrap_or(default)
+    }
+
+    /// Where dimension `dim` of a note on `ch` is.
+    fn value(&self, ch: u8, dim: u8) -> f32 {
+        let c = &self.ch[ch as usize];
+        let master = self.master(ch);
+        match dim {
+            BEND => {
+                let own = c.wheel * self.range(ch);
+                own + master.map_or(0.0, |m| self.ch[m as usize].wheel * self.range(m))
+            }
+            PRESSURE => c.pressure.max(master.map_or(0.0, |m| self.ch[m as usize].pressure)),
+            // a slide on a plain channel is just a knob (see `parse_cc`)
+            _ => master.map_or(0.0, |_| c.slide),
+        }
+    }
+
+    /// Tells the notes that `ch` moves where dimension `dim` is now.
+    fn moved(&self, ch: u8, dim: u8, out: &mut dyn FnMut(MidiIn)) {
+        for (p, o) in self.owner.iter().enumerate() {
+            if let Some(o) = *o
+                && (o == ch || self.master(o) == Some(ch))
+            {
+                out(MidiIn::Touch { pitch: p as u8, dim, value: self.value(o, dim) });
+            }
+        }
+    }
+
+    /// Reads a message, handing what it plays to `out`. Returns false for
+    /// one that plays nothing.
+    pub fn read(&mut self, bytes: &[u8], out: &mut dyn FnMut(MidiIn)) -> bool {
+        self.take(bytes, out).is_some()
+    }
+
+    fn take(&mut self, bytes: &[u8], out: &mut dyn FnMut(MidiIn)) -> Option<()> {
+        let (&status, data) = bytes.split_first()?;
+        let d = |i: usize| data.get(i).copied().map(|b| b & 0x7f);
+        let ch = status & 0x0f;
+        let c = ch as usize;
+        let unit = |v: u8| v as f32 / 127.0;
+        match status & 0xf0 {
+            0x90 if d(1)? > 0 => {
+                let pitch = d(0)?;
+                self.ch[c].used = true;
+                // chords over several channels of their own: MPE
+                if self.zones.is_none() && !self.guessed {
+                    self.guessed = self.ch[1..15].iter().filter(|c| c.used).count() > 1;
+                }
+                self.owner[pitch as usize] = Some(ch);
+                self.down |= 1 << pitch;
+                out(MidiIn::Note { pitch, velocity: unit(d(1)?), on: true });
+                // what the finger did before the note started
+                for dim in [BEND, PRESSURE, SLIDE] {
+                    let value = self.value(ch, dim);
+                    if value != 0.0 {
+                        out(MidiIn::Touch { pitch, dim, value });
+                    }
+                }
+            }
+            0x90 | 0x80 => {
+                let pitch = d(0)?;
+                d(1)?;
+                let owner = &mut self.owner[pitch as usize];
+                if owner.is_some_and(|o| o != ch) {
+                    // another channel plays this pitch now
+                    return Some(());
+                }
+                self.down &= !(1 << pitch);
+                // the pedal keeps a plain keyboard's notes on its wheel
+                if !self.pedal || self.master(ch).is_some() {
+                    self.owner[pitch as usize] = None;
+                }
+                out(MidiIn::Note { pitch, velocity: 0.0, on: false });
+            }
+            0xa0 => {
+                let (pitch, v) = (d(0)?, d(1)?);
+                if self.owner[pitch as usize] == Some(ch) {
+                    out(MidiIn::Touch { pitch, dim: PRESSURE, value: unit(v) });
+                }
+            }
+            0xd0 => {
+                self.ch[c].pressure = unit(d(0)?);
+                self.moved(ch, PRESSURE, out);
+            }
+            0xe0 => {
+                let v = (d(0)? as i32 | (d(1)? as i32) << 7) - 8192;
+                self.ch[c].wheel = if v < 0 { v as f32 / 8192.0 } else { v as f32 / 8191.0 };
+                self.moved(ch, BEND, out);
+            }
+            0xb0 => {
+                let v = d(1)?;
+                match d(0)? {
+                    64 => {
+                        self.pedal = v >= 64;
+                        if !self.pedal {
+                            // notes released under the pedal are over
+                            for (p, o) in self.owner.iter_mut().enumerate() {
+                                *o = o.filter(|_| self.down >> p & 1 == 1);
+                            }
+                        }
+                        out(MidiIn::Sustain(self.pedal));
+                    }
+                    120 | 123 => {
+                        self.owner = [None; 128];
+                        self.down = 0;
+                        self.pedal = false;
+                        out(MidiIn::AllOff);
+                    }
+                    74 => {
+                        if self.zones.is_none() && (1..15).contains(&ch) && self.ch[c].wheel != 0.0 {
+                            self.guessed = true;
+                        }
+                        self.master(ch)?;
+                        self.ch[c].slide = unit(v);
+                        self.moved(ch, SLIDE, out);
+                    }
+                    101 => self.ch[c].rpn[0] = (v != 127).then_some(v),
+                    100 => self.ch[c].rpn[1] = (v != 127).then_some(v),
+                    6 => match self.ch[c].rpn {
+                        [Some(0), Some(0)] => self.set_range(ch, v as f32),
+                        [Some(0), Some(6)] if ch == 0 || ch == 15 => self.set_zone(ch, v.min(15)),
+                        _ => return None,
+                    },
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// A pitch wheel range; one member's is every member's of its zone.
+    fn set_range(&mut self, ch: u8, semis: f32) {
+        let semis = semis.min(96.0);
+        let zone = self.master(ch);
+        for o in 0..16 {
+            if o == ch || (zone.is_some() && self.master(o) == zone) {
+                self.ch[o as usize].range = Some(semis);
+            }
+        }
+    }
+
+    /// An MPE configuration message: `master`'s zone takes `n` members (0
+    /// ends it), out of the other zone's if they overlap.
+    fn set_zone(&mut self, master: u8, n: u8) {
+        let (mut lower, mut upper) = self.zones.unwrap_or((0, 0));
+        if master == 0 {
+            lower = n;
+            upper = upper.min(14u8.saturating_sub(lower));
+        } else {
+            upper = n;
+            lower = lower.min(14u8.saturating_sub(upper));
+        }
+        self.guessed = false;
+        self.zones = Some((lower, upper));
+        // ranges start over at the zone's own
+        for c in &mut self.ch {
+            c.range = None;
+        }
     }
 }
 
@@ -372,14 +589,14 @@ impl Midi {
             .find(|p| input.port_name(p).is_ok_and(|n| stable_name(&n) == name))
             .ok_or("unplugged")?;
         let (tx, ccs, waker, epoch) = (self.tx.clone(), self.ccs.clone(), self.waker.clone(), self.epoch);
+        let mut reader = Reader::default();
         let conn = input
             .connect(
                 &port,
                 "sat in",
                 move |_, bytes, _| {
-                    if let Some(msg) = parse(bytes) {
+                    if reader.read(bytes, &mut |msg| send(&tx, &waker, epoch, msg)) {
                         count.fetch_add(1, Ordering::Relaxed);
-                        send(&tx, &waker, epoch, msg);
                     } else if let Some(cc) = parse_cc(bytes) {
                         count.fetch_add(1, Ordering::Relaxed);
                         send_cc(&ccs, &waker, cc);
@@ -457,6 +674,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_mpe_controller_moves_each_note_on_its_own() {
+        let mut r = Reader::default();
+        let mut got = |bytes: &[u8]| {
+            let mut v = Vec::new();
+            r.read(bytes, &mut |m| v.push(m));
+            v
+        };
+        let touch = |pitch, dim, value| MidiIn::Touch { pitch, dim, value };
+        let full = [0x7f, 0x7f];
+        // it announces a lower zone of 15 members
+        for (cc, v) in [(101, 0), (100, 6), (6, 15)] {
+            assert_eq!(got(&[0xb0, cc, v]), vec![]);
+        }
+        // a finger lands already bent and pressed: right after its note
+        got(&[0xe1, full[0], full[1]]);
+        got(&[0xd1, 127]);
+        let on = MidiIn::Note { pitch: 60, velocity: 1.0, on: true };
+        assert_eq!(got(&[0x91, 60, 127]), vec![on, touch(60, 0, 48.0), touch(60, 1, 1.0)]);
+        got(&[0x92, 64, 127]);
+        // each channel moves its own note; the master's wheel moves both
+        assert_eq!(got(&[0xb2, 74, 127]), vec![touch(64, 2, 1.0)]);
+        assert_eq!(got(&[0xe2, 0, 0]), vec![touch(64, 0, -48.0)]);
+        assert_eq!(got(&[0xe0, full[0], full[1]]), vec![touch(60, 0, 50.0), touch(64, 0, -46.0)]);
+        // a member's bend range is the whole zone's
+        for (cc, v) in [(101, 0), (100, 0), (6, 24)] {
+            got(&[0xb1, cc, v]);
+        }
+        assert_eq!(got(&[0xe2, full[0], full[1]]), vec![touch(64, 0, 26.0)]);
+        // the pitch struck again on a new channel: that finger has it
+        got(&[0x93, 60, 100]);
+        assert_eq!(got(&[0xe1, 0, 64]), vec![], "the first finger lets go of it");
+        assert_eq!(got(&[0x81, 60, 0]), vec![]);
+        assert_eq!(got(&[0x83, 60, 0]), vec![MidiIn::Note { pitch: 60, velocity: 0.0, on: false }]);
+        assert_eq!(got(&[0xe3, 0, 0]), vec![], "a note that ended is not moved");
+    }
+
+    #[test]
+    fn a_plain_keyboards_wheel_and_aftertouch_move_all_its_notes() {
+        let mut r = Reader::default();
+        let mut got = |bytes: &[u8]| {
+            let mut v = Vec::new();
+            let played = r.read(bytes, &mut |m| v.push(m));
+            (v, played)
+        };
+        let touch = |pitch, dim, value| MidiIn::Touch { pitch, dim, value };
+        got(&[0x90, 60, 100]);
+        got(&[0x90, 67, 100]);
+        assert_eq!(got(&[0xe0, 0x7f, 0x7f]).0, vec![touch(60, 0, 2.0), touch(67, 0, 2.0)]);
+        assert_eq!(got(&[0xe0, 0, 64]).0, vec![touch(60, 0, 0.0), touch(67, 0, 0.0)]);
+        assert_eq!(got(&[0xd0, 127]).0, vec![touch(60, 1, 1.0), touch(67, 1, 1.0)]);
+        assert_eq!(got(&[0xa0, 67, 0]).0, vec![touch(67, 1, 0.0)], "one key's own aftertouch");
+        assert_eq!(got(&[0xb0, 74, 5]), (vec![], false), "a cutoff knob stays a knob");
+        // under the pedal a released note still follows the wheel, until it ends
+        got(&[0xb0, 64, 127]);
+        got(&[0x80, 60, 0]);
+        assert_eq!(got(&[0xe0, 0, 0]).0.len(), 2);
+        got(&[0xb0, 64, 0]);
+        assert_eq!(got(&[0xe0, 0, 64]).0, vec![touch(67, 0, 0.0)]);
+        // notes spread over channels: MPE that was never announced
+        got(&[0x91, 50, 100]);
+        got(&[0x92, 52, 100]);
+        assert_eq!(got(&[0xe1, 0x7f, 0x7f]).0, vec![touch(50, 0, 48.0)]);
+    }
+
+    /// One message on a fresh input.
+    fn parse(bytes: &[u8]) -> Option<MidiIn> {
+        let mut got = None;
+        Reader::default().read(bytes, &mut |m| got = got.or(Some(m)));
+        got
+    }
+
+    #[test]
     fn parses_notes_pedal_and_all_off_on_any_channel() {
         assert_eq!(parse(&[0x93, 60, 127]), Some(MidiIn::Note { pitch: 60, velocity: 1.0, on: true }));
         assert_eq!(parse(&[0x90, 60, 0]), Some(MidiIn::Note { pitch: 60, velocity: 0.0, on: false }));
@@ -470,7 +759,6 @@ mod tests {
         assert_eq!(parse_cc(&[0xb0, 123, 0]), None);
         assert_eq!(parse_cc(&[0x90, 1, 64]), None);
         assert_eq!(parse_cc(&[0xb0, 1]), None);
-        assert_eq!(parse(&[0xe0, 0, 64]), None);
         assert_eq!(parse(&[0x90, 60]), None, "cut short");
         assert_eq!(parse(&[]), None);
     }

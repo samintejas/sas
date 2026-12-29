@@ -306,6 +306,36 @@ mod roll {
     }
 
     #[test]
+    fn note_curves_hit_under_their_notes() {
+        use sat_doc::*;
+        let mut d = fixture();
+        let (module, mut notes) = clip_notes(&d.doc, d.selected, None);
+        let id = CurveId::new();
+        let p = |tick, value| Breakpoint { tick, value, curve: Curve::Linear };
+        let len = notes[0].len;
+        let curves = NoteCurves { bend: vec![p(Ticks(0), 0.0), p(len, 20.0)].into(), ..NoteCurves::default() };
+        notes[0].expr.curves = Some(id);
+        apply(&mut d.doc, Op::SetCurves { id, curves }).unwrap();
+        let op = Op::WritePattern { module: module.unwrap(), clip: d.selected, notes: notes.clone().into() };
+        apply(&mut d.doc, op).unwrap();
+        let mut view = RollView { lane: RollLane::Bend, selected: vec![0], ..RollView::default() };
+        let g = geometry(&d.doc, Some(d.selected), None, panel(), &view).unwrap();
+        let cl = g.curves.as_ref().unwrap();
+        assert_eq!(cl.bend, 24.0, "wide enough for the note");
+        assert_eq!(g.hit(&notes, cl.range.unwrap().center()), RollHit::BendRange);
+        let (i, at) = cl.points[0][1];
+        assert!(matches!(g.hit(&notes, at), RollHit::Curve { note: Some(0), index: Some(k), .. } if k == i));
+        // between its points: a place for a new one
+        let l = &g.layout;
+        let mid = Point::new(l.x_of(notes[0].start + Ticks(len.0 / 2)), l.vel.y1 - 6.0);
+        assert!(matches!(g.hit(&notes, mid), RollHit::Curve { note: Some(0), index: None, pos, .. } if pos < 0.1));
+        // the chooser has every lane, none over another
+        assert!(g.lanes.windows(2).all(|w| w[0].1.y1 <= w[1].1.y0 && w[0].1.height() > 8.0));
+        view.lane = RollLane::Velocity;
+        assert!(geometry(&d.doc, Some(d.selected), None, panel(), &view).unwrap().curves.is_none());
+    }
+
+    #[test]
     fn notes_grid_velocity_and_buttons_hit_where_drawn() {
         let d = fixture();
         let g = geometry(&d.doc, Some(d.selected), None, panel(), &RollView::default()).unwrap();

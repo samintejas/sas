@@ -17,7 +17,7 @@ const VOICES: usize = 8;
 
 fn old_patch() -> Patch {
     let mut note = VModule::new(VKind::NoteIn);
-    note.outs = [0, 1, 2, NONE, NONE];
+    note.outs = [0, 1, 2, NONE, NONE, NONE, NONE];
     note.params[0] = VOICES as f32;
     let mut vco1 = VModule::new(VKind::Vco);
     vco1.ins[0] = 0;
@@ -58,6 +58,8 @@ fn notes(n: usize, frames: usize) -> Vec<NoteEvent> {
             lane: 0,
             feed: 0,
             live: 0,
+            curves: 0,
+            into: 0,
         })
         .collect()
 }

@@ -81,7 +81,9 @@ pub fn from_bytes(bytes: &[u8]) -> Result<Document, FileError> {
         doc = migrate(v, doc).map_err(|e| FileError::Migration(v, e))?;
         v += 1;
     }
-    Ok(serde_json::from_value(doc)?)
+    let mut doc: Document = serde_json::from_value(doc)?;
+    doc.drop_unused_curves();
+    Ok(doc)
 }
 
 /// Upgrades a document from schema `from` to `from + 1`.

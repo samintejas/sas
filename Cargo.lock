@@ -2676,6 +2676,7 @@ dependencies = [
  "criterion",
  "im",
  "sat-doc",
+ "sat-dsp",
  "sat-engine",
  "sat-modules",
 ]

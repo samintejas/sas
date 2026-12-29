@@ -476,6 +476,10 @@ fn is_sampler(kind: &str) -> bool {
     kind == sat_modules::instrument::SAMPLER
 }
 
+fn is_wavetable(kind: &str) -> bool {
+    kind == sat_modules::instrument::WAVETABLE
+}
+
 fn is_plugin(kind: &str) -> bool {
     kind == sat_modules::fx::PLUGIN
 }
@@ -559,7 +563,7 @@ pub fn card_h(doc: &Document, m: &Module) -> f64 {
     let ports = port_rows(sat_modules::ports(&m.kind)) as f64;
     let preview = if is_source(&m.kind) {
         PREVIEW_H
-    } else if is_sampler(&m.kind) {
+    } else if sat_modules::instrument::takes_sound(&m.kind) {
         WAVE_H
     } else if is_plugin(&m.kind) {
         PLUGIN_H
@@ -932,8 +936,9 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
             gknobs: Vec::new(),
         };
     }
-    let preview = if is_source(&m.kind) || is_sampler(&m.kind) || is_plugin(&m.kind) {
-        let h = if is_sampler(&m.kind) {
+    let sound = sat_modules::instrument::takes_sound(&m.kind);
+    let preview = if is_source(&m.kind) || sound || is_plugin(&m.kind) {
+        let h = if sound {
             WAVE_H
         } else if is_plugin(&m.kind) {
             PLUGIN_H
@@ -1622,6 +1627,63 @@ fn draw_sound(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, sound
     }
 }
 
+/// A wavetable oscillator's table: its cycles one behind the other, the
+/// one at the position (live while it moves) drawn bright.
+fn draw_table(
+    p: &mut Painter<'_>,
+    th: &Theme,
+    doc: &Document,
+    m: &Module,
+    sounds: &sat_disk::Pool,
+    live: &LiveMods,
+    pv: Rect,
+) {
+    use sat_modules::instrument as ins;
+    let c = &th.c;
+    p.rrect(pv, 3.0, Rgba::hex(0x101010));
+    let r = sat_modules::macros::resolved(doc, m);
+    let at = |key: &str| r.params.get(key).copied().unwrap_or(0.0);
+    let i = at(ins::TABLE).round().max(0.0) as usize;
+    let own = i >= ins::OWN_TABLE;
+    let small = TextStyle::mono(10.5, c.text_secondary);
+    let table = if own {
+        m.audio.and_then(|a| sounds.get(a)).and_then(sat_engine::wavetable_of)
+    } else {
+        Some(sat_dsp::osc::Wavetable::built_in(i))
+    };
+    let Some(table) = table else {
+        p.text(pv.center().x, pv.center().y, "click to load a wav", &small, Align::Center);
+        return;
+    };
+    let moved = live.get(&(m.id, "pos".to_string())).and_then(|v| v.first()).copied();
+    let pos = moved.unwrap_or(at("pos"));
+    let name = if own { ins::sound_name(doc, m).unwrap_or("") } else { "click to load a wav" };
+    p.text(pv.x0 + 5.0, pv.y0 + 8.0, name, &small, Align::Left);
+    // the back cycles sit up and to the right
+    const ROWS: usize = 9;
+    let (dx, dy) = (18.0, 16.0);
+    let front = Rect::new(pv.x0 + 6.0, pv.y0 + 14.0 + dy, pv.x1 - 6.0 - dx, pv.y1 - 4.0);
+    let line = |p: &mut Painter<'_>, z: f32, w: f64, col: Rgba| {
+        let reader = table.at(z, 1.0 / 128.0);
+        let (ox, oy) = (dx * z as f64, -dy * z as f64);
+        let pts: Vec<Point> = (0..=64)
+            .map(|k| {
+                let t = k as f32 / 64.0;
+                let y = reader.get(t.min(0.9999)).clamp(-1.2, 1.2) as f64;
+                let half = front.height() / 2.0;
+                Point::new(front.x0 + front.width() * t as f64 + ox, front.center().y - y * half * 0.8 + oy)
+            })
+            .collect();
+        p.polyline(&pts, w, col);
+    };
+    if table.frames() > 1 {
+        for k in (0..ROWS).rev() {
+            line(p, k as f32 / (ROWS - 1) as f32, 1.0, Rgba::new(255, 255, 255, 30));
+        }
+    }
+    line(p, pos, 1.8, c.accent_primary);
+}
+
 /// Draws `grid` in `r` and returns its layout.
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
@@ -1838,6 +1900,10 @@ pub fn draw(
             // a sampler's sound
             if let Some(pv) = card.preview.filter(|_| is_sampler(&m.kind)) {
                 draw_sound(p, th, doc, m, sounds, pv);
+            }
+            // a wavetable's cycles
+            if let Some(pv) = card.preview.filter(|_| is_wavetable(&m.kind)) {
+                draw_table(p, th, doc, m, sounds, live, pv);
             }
             // a plugin's name and state
             if let Some(pv) = card.preview.filter(|_| is_plugin(&m.kind)) {

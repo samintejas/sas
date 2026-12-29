@@ -47,7 +47,7 @@ pub fn module_cat(kind: &str) -> Option<&'static str> {
         _ if notefx::is_processor(kind) => "note fx",
         _ if sat_modules::SOURCES.iter().any(|(k, _)| *k == kind) => "notes",
         i::DRUM_RACK | i::BASS_808 | i::SAMPLER | fx::PLUGIN => "instruments",
-        i::VCO | i::NOISE => "oscillator",
+        i::VCO | i::NOISE | i::WAVETABLE | i::UNISON | i::FM_OP | i::STRING => "oscillator",
         i::FILTER | fx::FX_FILTER | fx::EQ => "filter",
         i::ADSR | i::VCA | fx::GATE => "envelope",
         i::LFO => "lfo",

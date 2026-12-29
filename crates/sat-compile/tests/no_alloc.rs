@@ -91,6 +91,42 @@ fn instrument_patches_drums_and_samplers_do_not_allocate() {
         pos: (0.0, 0.0),
     });
     s.h.apply("patch", ops).unwrap();
+    // every oscillator into the bass's filter and voice out
+    let mut osc = Vec::new();
+    for (i, kind) in [ins::WAVETABLE, ins::UNISON, ins::FM_OP, ins::STRING].into_iter().enumerate() {
+        let (m, op) = sat_modules::add_module(s.h.doc(), grid, kind, (200.0, 300.0 * (i + 1) as f32));
+        s.h.apply("osc", [op]).unwrap();
+        osc.push(m);
+    }
+    let cable = |a: ModuleId, pa: &str, b: ModuleId, pb: &str| Op::Connect {
+        id: CableId::new(),
+        from: PortRef::new(a, pa),
+        to: Endpoint::Port(PortRef::new(b, pb)),
+    };
+    s.h.apply(
+        "cables",
+        [
+            cable(osc[0], "out", osc[3], "in"),
+            cable(osc[2], "out", osc[1], "fm"),
+            cable(osc[1], "out", ids[1], "sync"),
+            cable(osc[3], "out", ids[4], "right"),
+        ],
+    )
+    .unwrap();
+    // its notes bend
+    let id = CurveId::new();
+    let p = |tick, value| Breakpoint { tick: Ticks(tick), value, curve: Curve::Linear };
+    let curves = NoteCurves { bend: vec![p(0, 0.0), p(480, 3.0)].into(), ..NoteCurves::default() };
+    let mut ops = vec![Op::SetCurves { id, curves }];
+    for ((module, clip), pattern) in &s.h.doc().patterns {
+        if s.h.doc().clips[clip].track == s.bass {
+            let mut notes = pattern.notes.clone();
+            notes.iter_mut().for_each(|n| n.expr.curves = Some(id));
+            ops.push(Op::WritePattern { module: *module, clip: *clip, notes });
+        }
+    }
+    assert!(ops.len() > 1);
+    s.h.apply("bend", ops).unwrap();
     // a looping sampler on the lead
     let lgrid = s.h.doc().tracks[&s.lead].instrument_zone.unwrap();
     let (smp, op) = sat_modules::add_module(s.h.doc(), lgrid, ins::SAMPLER, (0.0, 0.0));
@@ -142,6 +178,7 @@ fn instrument_patches_drums_and_samplers_do_not_allocate() {
     }
     assert_eq!(sat_compile::build_fx(s.h.doc(), fx_grid).unwrap().0.len(), 9);
     let c = sat_compile::compile_with(s.h.doc(), SR, BLOCK, &sounds).unwrap();
+    let c_nodes = (c.player(s.bass).unwrap(), c.player(s.lead).unwrap());
     let cutoff = c.param_command(&ParamTarget::Module { module: ids[2], param: "cutoff".into() }, 300.0).unwrap();
     let (mut e, mut h) = engine(c.schedule, 64);
     // a knob change that recompiles (a new cable) swaps in a schedule that adopts the voices
@@ -153,9 +190,18 @@ fn instrument_patches_drums_and_samplers_do_not_allocate() {
     h.send(Command::Play).unwrap();
     h.send(cutoff).unwrap();
     h.send(Command::SetRecording(true)).unwrap();
+    // and both are played by an expressive controller
+    let nodes = [c_nodes.0, c_nodes.1];
+    h.send(Command::LiveTargets(sat_engine::LiveTargets::new(nodes))).unwrap();
     let input = vec![0.1f32; BLOCK];
     assert_no_alloc(|| {
-        for _ in 0..400 {
+        for k in 0..400u32 {
+            let pitch = 60 + (k / 40) as u8;
+            match k % 40 {
+                0 => e.midi(sat_engine::MidiIn::Note { pitch, velocity: 0.8, on: true }),
+                39 => e.midi(sat_engine::MidiIn::Note { pitch, velocity: 0.0, on: false }),
+                n => e.midi(sat_engine::MidiIn::Touch { pitch, dim: (n % 3) as u8, value: n as f32 / 40.0 }),
+            }
             e.process_with_input(&input, &input, &mut l, &mut r);
         }
     });

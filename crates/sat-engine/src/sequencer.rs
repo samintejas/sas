@@ -209,7 +209,12 @@ impl Sequencer {
                 let rel = if c.looped { (t - start).rem_euclid(c.len) } else { t - start };
                 if rel > 0 && rel < c.len {
                     for e in c.events.iter().take_while(|e| e.at < rel).filter(|e| e.at + e.len > rel) {
-                        cue(Cue::Start(&NoteEvent { at: rel, len: e.at + e.len - rel, ..*e }));
+                        cue(Cue::Start(&NoteEvent {
+                            at: rel,
+                            len: e.at + e.len - rel,
+                            into: e.into + rel - e.at,
+                            ..*e
+                        }));
                     }
                 }
             }
@@ -259,7 +264,18 @@ mod tests {
     use super::*;
 
     fn ev(at: i64, pitch: u8) -> NoteEvent {
-        NoteEvent { at, len: 10, pitch, velocity: 1.0, expr: crate::NoteExpr::NONE, lane: 0, feed: 0, live: 0 }
+        NoteEvent {
+            at,
+            len: 10,
+            pitch,
+            velocity: 1.0,
+            expr: crate::NoteExpr::NONE,
+            lane: 0,
+            feed: 0,
+            live: 0,
+            curves: 0,
+            into: 0,
+        }
     }
 
     /// Runs samples `from..to` in blocks of 7 and collects (sample, pitch) starts.

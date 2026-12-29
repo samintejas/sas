@@ -52,6 +52,8 @@ ids! {
     ModRouteId,
     /// A group of modules drawn as one card on the patch canvas.
     GroupId,
+    /// The curves a note plays (see [`crate::NoteCurves`]).
+    CurveId,
     /// A clip (a slot in a source grid's clip dock).
     ClipId,
     /// A clip placed on the arrangement timeline.

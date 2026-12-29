@@ -10,6 +10,9 @@
 //! A single-lane euclid's old note edits that sit on its steps become step
 //! edits too.
 //!
+//! A vco's card grew when it got a sync input and a pulse width: what was
+//! patched under one moves down to make room.
+//!
 //! Clips no longer have inlets: a cable into a clip becomes its source
 //! cabled into the track's instrument and on in that clip.
 
@@ -44,7 +47,54 @@ pub fn upgrade(doc: &mut Document) -> usize {
     for id in ids {
         n += usize::from(euclid_edits(doc, id));
     }
+    let mut old: Vec<sat_doc::Module> = doc.modules.values().cloned().collect();
+    old.sort_by_key(|m| m.zone);
+    for zone in old.chunk_by_mut(|a, b| a.zone == b.zone) {
+        make_room(&mut zone.iter_mut().map(|m| (m.kind.as_str(), &mut m.params, &mut m.pos)).collect::<Vec<_>>());
+        for m in zone {
+            if doc.modules[&m.id] != *m {
+                doc.modules.insert(m.id, m.clone());
+            }
+        }
+    }
     n + clip_inlets(doc)
+}
+
+/// How much taller a vco's card got when it was given a sync input and a
+/// pulse width.
+const VCO_GREW: f32 = 80.0;
+/// How much taller a note in's card got with its pressure and slide outs
+/// (added at the same time).
+const NOTE_IN_GREW: f32 = 44.0;
+/// Cards closer together than this sideways are in one column.
+const COLUMN: f32 = 172.0;
+
+/// A module's kind, parameters and place on the canvas.
+pub(crate) type Placed<'a> = (&'a str, &'a mut im::OrdMap<String, f32>, &'a mut (f32, f32));
+
+/// Moves the modules under each vco from before it had a pulse width (and
+/// under the note in beside it) down by as much as their cards grew, and
+/// gives the vco the width it had. The modules share a zone.
+pub(crate) fn make_room(mods: &mut [Placed]) {
+    use crate::instrument::{NOTE_IN, VCO};
+    let old = |m: &Placed| m.0 == VCO && !m.1.contains_key("pw");
+    if !mods.iter().any(old) {
+        return;
+    }
+    let grew = |m: &Placed| match m.0 {
+        NOTE_IN => NOTE_IN_GREW,
+        _ if old(m) => VCO_GREW,
+        _ => 0.0,
+    };
+    let tall: Vec<((f32, f32), f32)> = mods.iter().map(|m| (*m.2, grew(m))).filter(|t| t.1 > 0.0).collect();
+    for m in mods.iter_mut() {
+        if old(m) {
+            m.1.insert("pw".into(), 0.5);
+        }
+        let (x, y) = *m.2;
+        let over = tall.iter().filter(|((tx, ty), _)| (tx - x).abs() < COLUMN && *ty < y);
+        m.2.1 += over.map(|t| t.1).sum::<f32>();
+    }
 }
 
 /// Turns each cable into a clip into the clip playing that source.
@@ -166,6 +216,23 @@ mod tests {
     use super::*;
     use crate::{default_params, effective_notes};
     use sat_doc::*;
+
+    #[test]
+    fn what_sits_under_an_old_vco_moves_down_once() {
+        let at = |kind: &str, pos: (f32, f32)| (kind.to_string(), im::OrdMap::new(), pos);
+        let mut mods = [
+            at("vco", (196.0, 0.0)),
+            at("vco", (196.0, 185.0)),
+            at("adsr", (200.0, 370.0)),
+            at("filter", (392.0, 230.0)),
+        ];
+        for _ in 0..2 {
+            make_room(&mut mods.iter_mut().map(|m| (m.0.as_str(), &mut m.1, &mut m.2)).collect::<Vec<_>>());
+            let y: Vec<f32> = mods.iter().map(|m| m.2.1).collect();
+            assert_eq!(y, [0.0, 265.0, 530.0, 230.0]);
+        }
+        assert_eq!(mods[0].1["pw"], 0.5);
+    }
 
     #[test]
     fn drum_seq_clips_become_lanes_and_play_the_same() {

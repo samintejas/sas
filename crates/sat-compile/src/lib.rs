@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use sat_doc::sat_time::{PPQ, TempoMap, Ticks};
 use sat_doc::*;
+use sat_dsp::osc::Wavetable;
 use sat_engine::{
     AudioClipSegs, AudioPlayer, AudioSeg, AutoClips, AutoCurve, AutoPoint, AutoSpan, Automation, Buses, ClipAuto,
     ClipEnvelope, Command, FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel, Instrument, Keys, LaunchAt, MAX_BACK,
@@ -317,6 +318,61 @@ fn note_expr(e: &sat_doc::Expr) -> sat_engine::NoteExpr {
         vel_range: e.vel_range,
         pan_range: e.pan_range,
         gain_range: e.gain_range,
+    }
+}
+
+/// The curves a track's notes follow, each worked out once.
+struct CurveBook<'a> {
+    doc: &'a Document,
+    tempo: &'a TempoMap,
+    sr: f64,
+    /// By the curves and where in the song they start (0 while the tempo
+    /// never changes: they are then the same everywhere).
+    seen: HashMap<(sat_doc::CurveId, Ticks), u32>,
+    out: Vec<sat_engine::TouchCurves>,
+}
+
+impl<'a> CurveBook<'a> {
+    fn new(doc: &'a Document, tempo: &'a TempoMap, sr: f64) -> CurveBook<'a> {
+        CurveBook { doc, tempo, sr, seen: HashMap::new(), out: Vec::new() }
+    }
+
+    /// The curves of a note starting at `start`, as a note event names
+    /// them, and how far into them it starts.
+    fn of(&mut self, e: &sat_doc::Expr, start: Ticks) -> (u32, i64) {
+        let Some((id, c)) = e.curves.and_then(|id| Some((id, self.doc.curves.get(&id)?))) else { return (0, 0) };
+        if c.is_empty() {
+            return (0, 0);
+        }
+        let steady = self.doc.lanes.get(&self.doc.tempo_lane).is_none_or(|l| l.points.len() < 2);
+        let from = if steady { Ticks::ZERO } else { Ticks((start.0 - e.skip.0).max(0)) };
+        let at = |t: Ticks| self.tempo.tick_to_sample(t, self.sr).round() as i64;
+        let zero = at(from);
+        let into = at(from + e.skip) - zero;
+        if let Some(&n) = self.seen.get(&(id, from)) {
+            return (n, into);
+        }
+        let dims = sat_doc::Dim::ALL.map(|d| {
+            let points = c.get(d).iter().map(|p| AutoPoint {
+                at: at(from + p.tick) - zero,
+                value: p.value,
+                curve: auto_curve(p.curve),
+            });
+            Automation::new(points.collect())
+        });
+        let key = mix(id.0.as_u128() as u64 ^ (id.0.as_u128() >> 64) as u64 ^ mix(from.0 as u64));
+        self.out.push(sat_engine::TouchCurves { key, dims });
+        let n = self.out.len() as u32;
+        self.seen.insert((id, from), n);
+        (n, into)
+    }
+}
+
+fn auto_curve(c: Curve) -> AutoCurve {
+    match c {
+        Curve::Hold => AutoCurve::Hold,
+        Curve::Linear => AutoCurve::Linear,
+        Curve::Bend(b) => AutoCurve::Bend(b),
     }
 }
 
@@ -613,11 +669,7 @@ fn points_automation_with(
             .map(|p| AutoPoint {
                 at: tempo.tick_to_sample(p.tick, sr).round() as i64,
                 value: conv(p.value),
-                curve: match p.curve {
-                    Curve::Hold => AutoCurve::Hold,
-                    Curve::Linear => AutoCurve::Linear,
-                    Curve::Bend(b) => AutoCurve::Bend(b),
-                },
+                curve: auto_curve(p.curve),
             })
             .collect(),
     ))
@@ -654,6 +706,10 @@ fn vkind(kind: &str) -> Option<VKind> {
     Some(match kind {
         ins::NOTE_IN => VKind::NoteIn,
         ins::VCO => VKind::Vco,
+        ins::WAVETABLE => VKind::Wavetable,
+        ins::UNISON => VKind::Unison,
+        ins::FM_OP => VKind::FmOp,
+        ins::STRING => VKind::Pluck,
         ins::NOISE => VKind::Noise,
         ins::MIXER => VKind::Mixer,
         ins::FILTER => VKind::Filter,
@@ -799,6 +855,21 @@ fn edges_of<'d>(
 /// order (modules caught in a cycle are left out), with each module's slot.
 pub fn build_patch(doc: &Document, grid: ZoneId) -> Option<(Patch, Vec<ModuleId>)> {
     build_patch_linked(doc, grid, &Link::default())
+}
+
+/// The wavetables of the modules in `slots`: built in, or made from the
+/// module's own sound (silent until it has one).
+fn tables(doc: &Document, slots: &[ModuleId], sounds: &Sounds) -> Vec<(u8, Arc<Wavetable>)> {
+    let table = |m: &Module| {
+        let i = param_values(doc, m)[0].round().max(0.0) as usize;
+        if i < ins::OWN_TABLE { Some(Wavetable::built_in(i)) } else { sat_engine::wavetable_of(sounds.get(&m.audio?)?) }
+    };
+    slots
+        .iter()
+        .enumerate()
+        .filter_map(|(i, id)| Some((i as u8, doc.modules.get(id).filter(|m| m.kind == ins::WAVETABLE)?)))
+        .filter_map(|(i, m)| Some((i, table(m)?)))
+        .collect()
 }
 
 /// What a track's patch sends across to its fx zone: the instrument
@@ -1099,7 +1170,21 @@ fn build_patch_ending(doc: &Document, grid: ZoneId, link: &Link, end: Option<&st
     let returns = if backs { link.returns.clone() } else { None };
     let buses =
         (!sends.is_empty() || !bus_reads.is_empty()).then(|| link.bus.as_ref().map(|b| b.buses.clone())).flatten();
-    let patch = Patch { mods: out, routes, routed: 0, tap, exports, taps, feedback, returns, bus_reads, sends, buses };
+    let patch = Patch {
+        mods: out,
+        routes,
+        routed: 0,
+        tap,
+        exports,
+        taps,
+        feedback,
+        returns,
+        bus_reads,
+        sends,
+        buses,
+        tables: Vec::new(),
+        curves: Arc::from([]),
+    };
     Some((patch, slots))
 }
 
@@ -1291,7 +1376,8 @@ fn build_instrument(
     link: &Link,
 ) -> Option<(NodeKind, Vec<(ParamTarget, Param)>)> {
     let g = track.instrument_zone?;
-    if let Some((patch, slots)) = build_patch_linked(doc, g, link) {
+    if let Some((mut patch, slots)) = build_patch_linked(doc, g, link) {
+        patch.tables = tables(doc, &slots, sounds);
         let targets = module_targets(doc, &slots);
         if let Some(tap) = &patch.tap {
             let mut keys: Vec<(u8, u8)> = patch.routes.iter().map(|r| (r.module, r.param)).collect();
@@ -1302,13 +1388,13 @@ fn build_instrument(
                 taps.insert((id, key.to_string()), (tap.clone(), row));
             }
         }
-        let i = control(doc, track.id, g, link, Instrument::patch(events, patch));
+        let i = control(doc, track.id, g, link, sounds, Instrument::patch(events, patch));
         return Some((NodeKind::Instrument(Box::new(i)), targets));
     }
     if let Some(m) = doc.modules_on(g).find(|m| m.kind == ins::DRUM_RACK) {
         let v = param_values(doc, m);
         let i = Instrument::drums(events, v[0], v[1], v[2]).with_pads(&rack::engine_map(doc, m));
-        let i = control(doc, track.id, g, link, i);
+        let i = control(doc, track.id, g, link, sounds, i);
         let mut targets = module_targets(doc, &[m.id]);
         // every pad's parts play live, mapped or not
         for note in 0..128u8 {
@@ -1348,7 +1434,7 @@ fn build_instrument(
                 .collect();
             i = i.with_outs(t.clone(), &outs);
         }
-        let i = control(doc, track.id, g, link, i);
+        let i = control(doc, track.id, g, link, sounds, i);
         let ids: Vec<ModuleId> = natives.iter().map(|m| m.id).collect();
         let targets = module_targets(doc, &ids);
         return Some((NodeKind::Instrument(Box::new(i)), targets));
@@ -1390,7 +1476,7 @@ fn keys(doc: &Document, m: &Module, feeds: &[ModuleId]) -> Keys {
 /// `i`, also played by the CV to Notes module of `grid`'s patch modules
 /// (if there is one), and with the track's live knobs moved by them (see
 /// [`sat_modules::live`]).
-fn control(doc: &Document, track: TrackId, grid: ZoneId, link: &Link, i: Instrument) -> Instrument {
+fn control(doc: &Document, track: TrackId, grid: ZoneId, link: &Link, sounds: &Sounds, i: Instrument) -> Instrument {
     let space = sat_modules::live::space(doc, track);
     let end = (!space.is_live()).then_some(ins::CV_TO_NOTES);
     // the outputs moving live knobs need registers, as exports do
@@ -1398,6 +1484,7 @@ fn control(doc: &Document, track: TrackId, grid: ZoneId, link: &Link, i: Instrum
     exports.extend(space.knobs.iter().filter_map(|k| doc.mod_routes.get(&k.route)).map(|r| r.from.clone()));
     let link = Link { exports, taps: None, lanes: link.lanes.clone(), ..Link::default() };
     let Some((mut patch, slots)) = build_patch_ending(doc, grid, &link, end) else { return i };
+    patch.tables = tables(doc, &slots, sounds);
     // nothing reads a control patch's live knob values
     patch.tap = None;
     patch.exports.clear();
@@ -1436,6 +1523,7 @@ fn session_clips(
     tempo: &TempoMap,
     sample_rate: f64,
     lanes: &[ModuleId],
+    book: &mut CurveBook,
 ) -> Vec<SessionClip> {
     let at = |t: Ticks| tempo.tick_to_sample(t, sample_rate).round() as i64;
     let feeds = &sat_modules::feeds(doc, track);
@@ -1449,11 +1537,11 @@ fn session_clips(
                 length: c.length,
             };
             let lane_notes = lanes.iter().map(|m| placement_notes_of(doc, &p, *m));
-            let events = std::iter::once(placement_notes(doc, &p))
-                .chain(lane_notes)
-                .enumerate()
-                .flat_map(|(lane, notes)| {
-                    notes.into_iter().map(move |n| NoteEvent {
+            let mut events = Vec::new();
+            for (lane, notes) in std::iter::once(placement_notes(doc, &p)).chain(lane_notes).enumerate() {
+                for n in notes {
+                    let (curves, into) = book.of(&n.expr, n.start);
+                    events.push(NoteEvent {
                         at: at(n.start),
                         len: (at(n.end) - at(n.start)).max(1),
                         pitch: n.pitch,
@@ -1462,9 +1550,11 @@ fn session_clips(
                         lane: lane as u8,
                         feed: feed_of(feeds, n.source),
                         live: n.live,
-                    })
-                })
-                .collect();
+                        curves,
+                        into,
+                    });
+                }
+            }
             SessionClip { key: clip_key(c.id), events, len: at(c.length).max(1), looped: c.looped }
         })
         .collect()
@@ -1854,6 +1944,7 @@ fn compile_inner(
             }
             TrackKind::Track => {
                 let feeds = sat_modules::feeds(doc, t);
+                let mut book = CurveBook::new(doc, &tempo, sample_rate);
                 let mut events = Vec::new();
                 for p in doc.placements.values().filter(|p| doc.clips.get(&p.clip).is_some_and(|c| c.track == t)) {
                     let lanes = link.lanes.iter().map(|m| placement_notes_of(doc, p, *m));
@@ -1861,6 +1952,7 @@ fn compile_inner(
                         for n in notes {
                             let at = tick_to_sample(n.start);
                             let len = (tick_to_sample(n.end) - at).max(1);
+                            let (curves, into) = book.of(&n.expr, n.start);
                             events.push(NoteEvent {
                                 at,
                                 len,
@@ -1870,6 +1962,8 @@ fn compile_inner(
                                 lane: lane as u8,
                                 feed: feed_of(&feeds, n.source),
                                 live: n.live,
+                                curves,
+                                into,
                             });
                         }
                     }
@@ -1879,9 +1973,11 @@ fn compile_inner(
                     for (target, param) in targets {
                         params.insert(target, (id, param, Conv::Same));
                     }
-                    let clips = session_clips(doc, t, &tempo, sample_rate, &link.lanes);
+                    let clips = session_clips(doc, t, &tempo, sample_rate, &link.lanes, &mut book);
                     let kind = match kind {
-                        NodeKind::Instrument(i) => NodeKind::Instrument(Box::new(i.with_clips(clips))),
+                        NodeKind::Instrument(i) => {
+                            NodeKind::Instrument(Box::new(i.with_clips(clips).with_curves(book.out.into())))
+                        }
                         NodeKind::Synth(s) => NodeKind::Synth(Box::new(s.with_clips(clips))),
                         k => k,
                     };

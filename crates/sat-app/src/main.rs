@@ -77,6 +77,7 @@ use sat_ui::context::{self as ctx, Act, ContextMenu};
 use sat_ui::controls::{self, SILENT_DB};
 use sat_ui::dock::{Dock, DockButton, Handle, PanelButton, Side, Zoom};
 use sat_ui::mixer::{Knob, Levels, MixHit, MixerLayout};
+use sat_ui::note_curves;
 use sat_ui::paint::{Fonts, color};
 use sat_ui::palette::{self, Action, PaletteLayout, PaletteView};
 use sat_ui::panel::{self, PanelView};
@@ -462,6 +463,16 @@ enum RollDrag {
     Box { from: Point, keep: Vec<usize> },
     /// Move point `index` of the clip's envelope for `target`.
     Envelope { target: ParamTarget, index: usize, points: Vec<Breakpoint> },
+    /// Move point `index` of the curve note `note` plays in dimension `dim`;
+    /// `id` names the curves the drag makes for it.
+    Curve {
+        notes: Vec<Note>,
+        note: usize,
+        dim: sat_doc::Dim,
+        id: sat_doc::CurveId,
+        index: usize,
+        points: Vec<Breakpoint>,
+    },
     /// Set a randomize amount from its slider.
     Amount { param: piano_roll::Param, slider: Rect },
     /// Set a quantize slider.
@@ -1128,7 +1139,7 @@ impl App {
             .grid
             .selected
             .filter(|id| {
-                doc.modules.get(id).is_some_and(|m| m.zone == grid && m.kind == sat_modules::instrument::SAMPLER)
+                doc.modules.get(id).is_some_and(|m| m.zone == grid && sat_modules::instrument::takes_sound(&m.kind))
             })
             .or_else(|| doc.modules_on(grid).find(|m| m.kind == sat_modules::instrument::SAMPLER).map(|m| m.id));
         self.load_sound(target, grid, path);
@@ -1152,6 +1163,13 @@ impl App {
             }
         };
         ops.push(Op::SetModuleAudio { module, audio: Some(file.id) });
+        // a wavetable oscillator reads its own sound from now on
+        if doc.modules.get(&module).is_some_and(|m| m.kind == sat_modules::instrument::WAVETABLE) {
+            ops.push(Op::SetValue {
+                target: ParamTarget::Module { module, param: sat_modules::instrument::TABLE.into() },
+                value: sat_modules::instrument::OWN_TABLE as f32,
+            });
+        }
         eprintln!("loaded {} ({} frames at {} Hz)", file.name, file.frames, file.rate);
         self.edit("load sound", ops);
         self.grid.selected = Some(module);
@@ -1856,11 +1874,10 @@ impl App {
                 if let Some(m) = sat_modules::editing_source(doc, clip) {
                     let now: Vec<sat_doc::Note> =
                         doc.pattern(m, clip).map(|p| p.notes.iter().copied().collect()).unwrap_or_default();
+                    let (notes, mut ops) = notes;
                     if now != notes {
-                        self.edit(
-                            "record clip",
-                            vec![Op::WritePattern { module: m, clip, notes: notes.into_iter().collect() }],
-                        );
+                        ops.push(Op::WritePattern { module: m, clip, notes: notes.into_iter().collect() });
+                        self.edit("record clip", ops);
                     }
                 }
                 self.history.end_gesture();
@@ -2223,6 +2240,44 @@ impl App {
         self.roll.selected = e.selected;
     }
 
+    /// Where clip tick `tick` is in the curves of note `n`: on the grid
+    /// (or at the note's end) unless `free`.
+    fn curve_tick(&self, n: &Note, tick: Ticks, free: bool) -> Ticks {
+        let snap = if free { None } else { self.roll.snap };
+        let end = n.start + n.len;
+        let on = roll_edit::snap_round(tick, snap);
+        // short notes are finer than the grid: their ends count as lines
+        let at = [n.start, end, on]
+            .into_iter()
+            .filter(|t| *t >= n.start && *t <= end)
+            .min_by_key(|t| (t.0 - tick.0).abs())
+            .filter(|_| snap.is_some())
+            .unwrap_or(tick);
+        (at - n.start).clamp(Ticks::ZERO, n.len) + n.expr.skip
+    }
+
+    /// Gives note `note` of `notes` its curve in dimension `dim`.
+    fn set_note_curve(
+        &mut self,
+        label: &str,
+        notes: &[Note],
+        note: usize,
+        id: sat_doc::CurveId,
+        dim: sat_doc::Dim,
+        points: &[Breakpoint],
+    ) {
+        let Some((clip, module, ..)) = self.roll_target() else { return };
+        let ops = note_curves::set_ops(self.history.doc(), (module, clip), notes, note, id, dim, points);
+        // a drag that has not moved the point changes nothing
+        let same = ops.iter().all(|o| match o {
+            Op::SetCurves { id, curves } => self.history.doc().curves.get(id) == Some(curves),
+            _ => false,
+        });
+        if !same {
+            self.edit(label, ops);
+        }
+    }
+
     fn press_roll(&mut self, pt: Point, double: bool) {
         let (Some(g), Some((_, _, notes, len))) = (self.roll_geom.clone(), self.roll_target()) else { return };
         let shift = self.mods.shift_key();
@@ -2309,6 +2364,44 @@ impl App {
                             }],
                         );
                         self.roll_drag = Some(RollDrag::Envelope { target, index, points: after });
+                    }
+                }
+            }
+            RollHit::BendRange => {
+                let now = g.curves.as_ref().map_or(12.0, |c| c.bend);
+                self.roll.bend = note_curves::next_range(now);
+            }
+            RollHit::Curve { note: None, .. } => {
+                if !shift {
+                    self.roll.selected.clear();
+                }
+            }
+            RollHit::Curve { note: Some(note), index, tick, pos } => {
+                let Some(cl) = &g.curves else { return };
+                if !self.roll.selected.contains(&note) {
+                    self.roll.selected = vec![note];
+                }
+                let (dim, n) = (cl.dim, notes[note]);
+                let points = note_curves::points(self.history.doc(), &n, dim);
+                let id = sat_doc::CurveId::new();
+                match index {
+                    Some(i) if double => {
+                        self.set_note_curve("delete point", &notes, note, id, dim, &automation::remove(&points, i));
+                    }
+                    Some(index) => {
+                        self.history.begin_gesture("move point");
+                        self.roll_drag = Some(RollDrag::Curve { notes, note, dim, id, index, points });
+                    }
+                    None => {
+                        let free = self.mods.alt_key();
+                        let at = self.curve_tick(&n, tick, free);
+                        let value = note_curves::value_at(dim, pos, cl.bend, free);
+                        let (points, index) = note_curves::insert(&points, dim, at, value);
+                        self.history.begin_gesture("add point");
+                        self.set_note_curve("add point", &notes, note, id, dim, &points);
+                        // the drag goes on from the note as it is now
+                        let notes = self.roll_target().map_or(notes, |t| t.2);
+                        self.roll_drag = Some(RollDrag::Curve { notes, note, dim, id, index, points });
                     }
                 }
             }
@@ -2515,6 +2608,14 @@ impl App {
                 if now.is_none_or(|p| p.iter().ne(after.iter())) {
                     self.edit("move point", vec![Op::SetClipEnvelope { clip: g.clip, target, points: after.into() }]);
                 }
+            }
+            RollDrag::Curve { notes, note, dim, id, index, points } => {
+                let (Some(n), Some(cl)) = (notes.get(note), &g.curves) else { return };
+                let free = self.mods.alt_key();
+                let at = self.curve_tick(n, l.tick_at(pt.x), free);
+                let value = note_curves::value_at(dim, piano_roll::env_pos(l, pt.y), cl.bend, free);
+                let after = automation::move_point(&points, index, at, value);
+                self.set_note_curve("move point", &notes, note, id, dim, &after);
             }
             RollDrag::Quant { which, slider } => {
                 which.set(&mut self.roll.quant, piano_roll::RandomPanel::amount_at(slider, pt.x));

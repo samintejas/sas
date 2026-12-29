@@ -11,6 +11,9 @@
 //! - **overdub**: notes go into the clips already under them; only notes
 //!   where there is no clip get a new one.
 //!
+//! What a finger does to a note while holding it (bend, pressure, slide)
+//! becomes the note's own curves, thinned to the points that matter.
+//!
 //! With the loop on, every pass round the loop lands in the same clip
 //! (the loop's range), so a part can be built up pass by pass.
 
@@ -49,36 +52,137 @@ pub struct Take {
     pub overdub: bool,
 }
 
-/// Pairs the messages into notes at timeline ticks. The pedal holds notes
-/// released while it is down until it comes up; notes still held at `end`
-/// stop there. With a loop, a note held across the wrap stops at the loop end.
-pub fn notes(played: &[Played], end: Ticks, looping: Option<(Ticks, Ticks)>) -> Vec<Note> {
-    let mut out = Vec::new();
-    let mut held: BTreeMap<u8, (Ticks, f32)> = BTreeMap::new();
+/// How far a recorded curve may be from what was played, per [`Dim`].
+const CLOSE: [f32; 3] = [0.03, 0.01, 0.01];
+/// A value held longer than this before it moves is held in the curve too,
+/// rather than sloping all the way to the next one.
+const STILL: Ticks = Ticks(sat_doc::sat_time::PPQ / 48);
+
+/// A note being played.
+struct Held {
+    start: Ticks,
+    velocity: f32,
+    /// Each dimension's values so far, from the note's start.
+    moves: [Vec<Breakpoint>; 3],
+}
+
+impl Held {
+    fn new(start: Ticks, velocity: f32) -> Held {
+        Held { start, velocity, moves: Default::default() }
+    }
+
+    fn touch(&mut self, dim: u8, at: Ticks, value: f32) {
+        let Some(m) = self.moves.get_mut(dim as usize) else { return };
+        let (lo, hi) = Dim::ALL[dim as usize].range();
+        let value = value.clamp(lo, hi);
+        let tick = Ticks((at - self.start).0.max(0));
+        let point = |tick, value| Breakpoint { tick, value, curve: Curve::Linear };
+        if m.is_empty() && tick.0 > 0 {
+            m.push(point(Ticks::ZERO, 0.0));
+        }
+        match m.last().copied() {
+            // the last of several values at one time counts
+            Some(l) if tick <= l.tick => {
+                m.pop();
+                m.push(point(l.tick, value));
+            }
+            Some(l) if (tick - l.tick) > STILL => {
+                m.push(point(tick - STILL, l.value));
+                m.push(point(tick, value));
+            }
+            _ => m.push(point(tick, value)),
+        }
+    }
+
+    /// Its curves, if it moved at all.
+    fn curves(self) -> Option<NoteCurves> {
+        let mut c = NoteCurves::default();
+        for ((dim, m), close) in Dim::ALL.into_iter().zip(&self.moves).zip(CLOSE) {
+            if m.iter().any(|p| p.value.abs() > close) {
+                *c.get_mut(dim) = thinned(m, close).into();
+            }
+        }
+        (!c.is_empty()).then_some(c)
+    }
+}
+
+/// The fewest of `points` whose straight lines stay within `close` of all of
+/// them (Ramer–Douglas–Peucker, in value only).
+pub fn thinned(points: &[Breakpoint], close: f32) -> Vec<Breakpoint> {
+    if points.len() < 3 {
+        return points.to_vec();
+    }
+    let mut keep = vec![false; points.len()];
+    keep[0] = true;
+    keep[points.len() - 1] = true;
+    let mut spans = vec![(0, points.len() - 1)];
+    while let Some((a, b)) = spans.pop() {
+        let (p, q) = (points[a], points[b]);
+        let span = (q.tick - p.tick).0.max(1) as f32;
+        let off = |i: usize| {
+            let x = (points[i].tick - p.tick).0 as f32 / span;
+            (points[i].value - (p.value + (q.value - p.value) * x)).abs()
+        };
+        if let Some(far) = (a + 1..b).max_by(|i, j| off(*i).total_cmp(&off(*j)))
+            && off(far) > close
+        {
+            keep[far] = true;
+            spans.extend([(a, far), (far, b)]);
+        }
+    }
+    let mut out: Vec<Breakpoint> = points.iter().zip(&keep).filter(|(_, k)| **k).map(|(p, _)| *p).collect();
+    // one value throughout is one point
+    if out.iter().all(|p| (p.value - out[0].value).abs() <= close) {
+        out.truncate(1);
+    }
+    out
+}
+
+/// Pairs the messages into notes at timeline ticks, and the ops that add
+/// the curves those notes play. The pedal holds notes released while it is
+/// down until it comes up; notes still held at `end` stop there. With a
+/// loop, a note held across the wrap stops at the loop end.
+pub fn notes(played: &[Played], end: Ticks, looping: Option<(Ticks, Ticks)>) -> (Vec<Note>, Vec<Op>) {
+    let (mut out, mut curves) = (Vec::new(), Vec::new());
+    let mut held: BTreeMap<u8, Held> = BTreeMap::new();
     let mut sustained: BTreeSet<u8> = BTreeSet::new();
     let mut pedal = false;
-    let finish = |out: &mut Vec<Note>, pitch: u8, (start, velocity): (Ticks, f32), at: Ticks| {
+    let mut finish = |pitch: u8, h: Held, at: Ticks| {
+        let (start, velocity) = (h.start, h.velocity);
         let at = match looping {
             Some((_, b)) if at < start => b,
             _ => at,
         };
         let len = Ticks((at - start).0.max(MIN_NOTE.0));
-        out.push(Note { start, len, pitch, velocity, chance: 1.0, expr: Expr::NONE });
+        let id = h.curves().map(|c| {
+            let id = CurveId::new();
+            curves.push(Op::SetCurves { id, curves: c });
+            id
+        });
+        out.push(Note { start, len, pitch, velocity, chance: 1.0, expr: Expr { curves: id, ..Expr::NONE } });
     };
     for p in played {
         match p.msg {
             MidiIn::Note { pitch, velocity, on: true } => {
                 if let Some(h) = held.remove(&pitch) {
-                    finish(&mut out, pitch, h, p.at);
+                    finish(pitch, h, p.at);
                 }
                 sustained.remove(&pitch);
-                held.insert(pitch, (p.at, velocity));
+                held.insert(pitch, Held::new(p.at, velocity));
             }
             MidiIn::Note { pitch, on: false, .. } => {
                 if pedal {
                     sustained.insert(pitch);
                 } else if let Some(h) = held.remove(&pitch) {
-                    finish(&mut out, pitch, h, p.at);
+                    finish(pitch, h, p.at);
+                }
+            }
+            MidiIn::Touch { pitch, dim, value } => {
+                // (a note held past the loop's end stops there)
+                if let Some(h) = held.get_mut(&pitch)
+                    && p.at >= h.start
+                {
+                    h.touch(dim, p.at, value);
                 }
             }
             MidiIn::Sustain(on) => {
@@ -86,14 +190,14 @@ pub fn notes(played: &[Played], end: Ticks, looping: Option<(Ticks, Ticks)>) -> 
                 if !on {
                     for pitch in std::mem::take(&mut sustained) {
                         if let Some(h) = held.remove(&pitch) {
-                            finish(&mut out, pitch, h, p.at);
+                            finish(pitch, h, p.at);
                         }
                     }
                 }
             }
             MidiIn::AllOff => {
                 for (pitch, h) in std::mem::take(&mut held) {
-                    finish(&mut out, pitch, h, p.at);
+                    finish(pitch, h, p.at);
                 }
                 sustained.clear();
                 pedal = false;
@@ -102,10 +206,11 @@ pub fn notes(played: &[Played], end: Ticks, looping: Option<(Ticks, Ticks)>) -> 
     }
     let end = looping.map_or(end, |(_, b)| end.min(b));
     for (pitch, h) in held {
-        finish(&mut out, pitch, h, end.max(h.0));
+        let at = end.max(h.start);
+        finish(pitch, h, at);
     }
     out.sort_by_key(|n| (n.start, n.pitch));
-    out
+    (out, curves)
 }
 
 /// Note starts snapped to the nearest step of `grid`, lengths kept.
@@ -151,14 +256,13 @@ fn bar_ceil(m: &MeterMap, t: Ticks) -> Ticks {
 pub fn record_ops(doc: &Document, track: TrackId, take: &Take) -> (Option<ClipId>, Vec<Op>) {
     let Some(tr) = doc.tracks.get(&track).filter(|t| t.kind == TrackKind::Track) else { return (None, Vec::new()) };
     let Ok(meter) = doc.meter_map() else { return (None, Vec::new()) };
-    let mut played = notes(&take.played, take.end, take.looping);
+    let (mut played, mut ops) = notes(&take.played, take.end, take.looping);
     if let Some(q) = take.quantize {
         played = quantized(played, q);
     }
     if played.is_empty() {
         return (None, Vec::new());
     }
-    let mut ops = Vec::new();
     // the piano roll new clips are wired to, added to the source grid if missing
     let roll = match (track_roll(doc, track), tr.source_zone) {
         (Some(m), _) => m,
@@ -264,20 +368,22 @@ pub fn record_ops(doc: &Document, track: TrackId, take: &Take) -> (Option<ClipId
 pub const EARLY: Ticks = Ticks(sat_doc::sat_time::PPQ / 8);
 
 /// The notes of a launcher recording from `start` to `end` (linear
-/// timeline ticks, the loop unwrapped), relative to `start` and quantized.
-pub fn slot_notes(played: &[Played], start: Ticks, end: Ticks, quantize: Option<Ticks>) -> Vec<Note> {
-    let mut out: Vec<Note> = notes(played, end, None)
+/// timeline ticks, the loop unwrapped), relative to `start` and quantized,
+/// and the ops that add their curves.
+pub fn slot_notes(played: &[Played], start: Ticks, end: Ticks, quantize: Option<Ticks>) -> (Vec<Note>, Vec<Op>) {
+    let (all, curves) = notes(played, end, None);
+    let mut out: Vec<Note> = all
         .into_iter()
         .filter(|n| n.start >= start - EARLY && n.start < end)
         .map(|n| {
             let s = n.start.max(start);
-            Note { start: s - start, len: n.len.min(end - s), ..n }
+            Note { start: s - start, len: n.len.min(end - s), expr: n.expr.from(s - n.start), ..n }
         })
         .collect();
     if let Some(q) = quantize {
         out = quantized(out, q).into_iter().map(|n| Note { start: n.start.min(end - start - MIN_NOTE), ..n }).collect();
     }
-    out
+    (out, curves)
 }
 
 /// A track's piano roll, and the op that adds one to its source grid if it
@@ -293,19 +399,20 @@ fn roll_for(doc: &Document, track: TrackId) -> Option<(ModuleId, Option<Op>)> {
 }
 
 /// The ops for a new looping clip in launcher slot (`scene`, `track`),
-/// `len` long, holding `notes` (relative to its start); its id and the ops.
+/// `len` long, holding `notes` (relative to its start, with the ops that
+/// add their curves); its id and the ops.
 pub fn slot_clip_ops(
     doc: &Document,
     track: TrackId,
     scene: SceneId,
-    notes: Vec<Note>,
+    (notes, curves): (Vec<Note>, Vec<Op>),
     len: Ticks,
 ) -> Option<(ClipId, Vec<Op>)> {
     let tr = doc.tracks.get(&track).filter(|t| t.kind == TrackKind::Track)?;
     let (roll, add) = roll_for(doc, track)?;
     let id = ClipId::new();
     let n = doc.clips_on(track).count();
-    let mut ops: Vec<Op> = add.into_iter().collect();
+    let mut ops: Vec<Op> = curves.into_iter().chain(add).collect();
     ops.extend([Op::AddClip {
         id,
         track,
@@ -336,7 +443,7 @@ pub fn overdub_clip_ops(
     let Some(c) = doc.clips.get(&clip) else { return Vec::new() };
     let Some(m) = roll_of(doc, clip) else { return Vec::new() };
     let len = c.length.0.max(1);
-    let mut add = notes(played, end, None);
+    let (mut add, mut ops) = notes(played, end, None);
     if let Some(q) = quantize {
         // on the clip's own grid
         add = quantized(add.into_iter().map(|n| Note { start: n.start - started, ..n }).collect(), q)
@@ -353,7 +460,8 @@ pub fn overdub_clip_ops(
         all.push(Note { start: Ticks(rel), len: Ticks(n.len.0.min(len)), ..n });
     }
     all.sort_by_key(|n| (n.start, n.pitch));
-    vec![Op::WritePattern { module: m, clip, notes: all.into_iter().collect() }]
+    ops.push(Op::WritePattern { module: m, clip, notes: all.into_iter().collect() });
+    ops
 }
 
 /// Turns loop-wrapped timeline positions back into a straight line: each
@@ -406,7 +514,7 @@ mod tests {
 
     #[test]
     fn messages_pair_into_notes_and_the_pedal_holds_them() {
-        let n = notes(
+        let (n, _) = notes(
             &[on(0, 60), on(100, 64), off(200, 60), pedal(250, true), off(300, 64), pedal(900, false)],
             Ticks(2000),
             None,
@@ -417,19 +525,49 @@ mod tests {
         );
         assert_eq!(n[0].velocity, 0.5);
         // still held when recording stops
-        let n = notes(&[on(500, 67)], Ticks(800), None);
+        let (n, _) = notes(&[on(500, 67)], Ticks(800), None);
         assert_eq!((n[0].start.0, n[0].len.0), (500, 300));
         // held across the loop's wrap: stops at the loop end
-        let n = notes(&[on(3000, 60), off(100, 60)], Ticks(4000), Some((Ticks(0), Ticks(3840))));
+        let (n, _) = notes(&[on(3000, 60), off(100, 60)], Ticks(4000), Some((Ticks(0), Ticks(3840))));
         assert_eq!((n[0].start.0, n[0].len.0), (3000, 840));
         // a quick tap still has some length
-        let n = notes(&[on(10, 60), off(10, 60)], Ticks(100), None);
+        let (n, _) = notes(&[on(10, 60), off(10, 60)], Ticks(100), None);
         assert_eq!(n[0].len, MIN_NOTE);
+    }
+
+    fn touch(at: i64, pitch: u8, dim: u8, value: f32) -> Played {
+        Played { at: Ticks(at), msg: MidiIn::Touch { pitch, dim, value } }
+    }
+
+    #[test]
+    fn what_a_finger_does_becomes_the_notes_curves() {
+        // two notes held together, each moved on its own: one bends up in a
+        // straight line after a while, one is only pressed
+        let mut p = vec![on(100, 60), on(100, 64), touch(100, 64, 1, 0.5)];
+        p.extend((0..=100).map(|k| touch(1_000 + k * 4, 60, 0, k as f32 * 0.02)));
+        p.extend([touch(1_500, 64, 1, 0.503), touch(1_600, 70, 0, 9.0), off(2_000, 60), off(2_000, 64)]);
+        let (n, ops) = notes(&p, Ticks(4_000), None);
+        assert_eq!((n.len(), ops.len()), (2, 2));
+        let of = |n: &Note| {
+            let id = n.expr.curves.unwrap();
+            ops.iter().find(|o| matches!(o, Op::SetCurves { id: i, .. } if *i == id)).cloned()
+        };
+        let Some(Op::SetCurves { curves: a, .. }) = of(&n[0]) else { panic!() };
+        assert!((3..6).contains(&a.bend.len()), "a straight bend is a few points: {}", a.bend.len());
+        assert!(a.pressure.is_empty() && a.slide.is_empty());
+        assert!(a.value(Dim::Bend, Ticks(850)).abs() < 0.05, "flat until it bends");
+        assert!((a.value(Dim::Bend, Ticks(1_100)) - 1.0).abs() < 0.05);
+        assert!((a.value(Dim::Bend, Ticks(1_500)) - 2.0).abs() < 0.05);
+        let Some(Op::SetCurves { curves: b, .. }) = of(&n[1]) else { panic!() };
+        assert_eq!((b.pressure.len(), b.pressure[0].value), (1, 0.5), "held pressure is one point");
+        // a recording keeps them, and one that starts late starts part way in
+        let (cut, _) = slot_notes(&p, Ticks(150), Ticks(4_000), None);
+        assert_eq!((cut[0].start.0, cut[0].expr.skip.0), (0, 50));
     }
 
     #[test]
     fn quantize_snaps_starts_to_the_nearest_step() {
-        let n = notes(&[on(130, 60), off(400, 60), on(350, 62), off(500, 62)], Ticks(1000), None);
+        let (n, _) = notes(&[on(130, 60), off(400, 60), on(350, 62), off(500, 62)], Ticks(1000), None);
         let q = quantized(n, Ticks(240));
         assert_eq!(q.iter().map(|n| (n.start.0, n.len.0)).collect::<Vec<_>>(), vec![(240, 270), (240, 150)]);
     }
@@ -528,7 +666,7 @@ mod tests {
         let played =
             vec![on(BAR - 50, 60), off(BAR + 100, 60), on(BAR * 2, 62), off(BAR * 2 + 80, 62), on(BAR * 3 + 1, 64)];
         let n = slot_notes(&played, Ticks(BAR), Ticks(BAR * 3), None);
-        assert_eq!(n.iter().map(|n| (n.start.0, n.pitch)).collect::<Vec<_>>(), vec![(0, 60), (BAR, 62)]);
+        assert_eq!(n.0.iter().map(|n| (n.start.0, n.pitch)).collect::<Vec<_>>(), vec![(0, 60), (BAR, 62)]);
         let (c, ops) = slot_clip_ops(&doc, t, scene, n, Ticks(BAR * 2)).unwrap();
         run(&mut doc, ops);
         assert_eq!(doc.slots.get(&(scene, t)), Some(&c));

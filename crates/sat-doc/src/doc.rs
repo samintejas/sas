@@ -78,6 +78,10 @@ pub struct Document {
     /// Groups of modules shown as one card.
     #[serde(default, skip_serializing_if = "OrdMap::is_empty")]
     pub groups: OrdMap<GroupId, Group>,
+    /// The curves notes play, by the id in [`Expr::curves`]. Ones no note
+    /// uses any more are dropped when a project is opened.
+    #[serde(default, skip_serializing_if = "OrdMap::is_empty")]
+    pub curves: OrdMap<CurveId, NoteCurves>,
 }
 
 impl Document {
@@ -136,7 +140,31 @@ impl Document {
             midi_map: OrdMap::new(),
             mod_routes: OrdMap::new(),
             groups: OrdMap::new(),
+            curves: OrdMap::new(),
         }
+    }
+
+    /// The curves a note with expressions `e` plays, if it has any.
+    pub fn curves_of(&self, e: &Expr) -> Option<&NoteCurves> {
+        self.curves.get(&e.curves?)
+    }
+
+    /// Drops the curves no note uses. Undo could bring such a note back, so
+    /// this is only for a document with no history yet.
+    pub(crate) fn drop_unused_curves(&mut self) {
+        if self.curves.is_empty() {
+            return;
+        }
+        let used: im::OrdSet<CurveId> = self
+            .patterns
+            .values()
+            .flat_map(|p| {
+                let notes = p.notes.iter().chain(&p.overrides.added).map(|n| n.expr.curves);
+                notes.chain(p.steps.iter().map(|s| s.expr.curves))
+            })
+            .flatten()
+            .collect();
+        self.curves = std::mem::take(&mut self.curves).into_iter().filter(|(id, _)| used.contains(id)).collect();
     }
 
     /// The group `module` is in.
