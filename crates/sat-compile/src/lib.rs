@@ -20,12 +20,18 @@
 
 #![warn(missing_docs)]
 
+mod stretches;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+
+use stretches::Passage;
+pub use stretches::Stretches;
 
 use sat_doc::sat_time::{PPQ, TempoMap, Ticks};
 use sat_doc::*;
 use sat_dsp::osc::Wavetable;
+use sat_dsp::stretch::Kind;
 use sat_engine::{
     AudioClipSegs, AudioPlayer, AudioSeg, AutoClips, AutoCurve, AutoPoint, AutoSpan, Automation, Buses, ClipAuto,
     ClipEnvelope, Command, FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel, Instrument, Keys, LaunchAt, MAX_BACK,
@@ -1568,8 +1574,21 @@ const DECLICK_S: f64 = 0.002;
 /// over the clip's crossfade time (centred on the boundary). Sounds missing
 /// from `sounds` are left out.
 pub fn audio_segments(doc: &Document, track: TrackId, tempo: &TempoMap, sr: f64, sounds: &Sounds) -> Vec<AudioSeg> {
+    placed_audio(doc, track, tempo, sr, &mut Audio { sounds, stretches: &Stretches::new(), missing: Vec::new() })
+}
+
+/// Where audio clips get their sounds.
+struct Audio<'a> {
+    sounds: &'a Sounds,
+    stretches: &'a Stretches,
+    /// Stretched passages not rendered yet, played through the engine's
+    /// grains until they are.
+    missing: Vec<Passage>,
+}
+
+fn placed_audio(doc: &Document, track: TrackId, tempo: &TempoMap, sr: f64, audio: &mut Audio<'_>) -> Vec<AudioSeg> {
     let placed = doc.placements.values().filter(|p| doc.clips.get(&p.clip).is_some_and(|c| c.track == track));
-    let mut out = segments_of(doc, placed.copied(), tempo, sr, sounds);
+    let mut out = segments_of(doc, placed.copied(), tempo, sr, audio);
     out.sort_by_key(|s| s.at);
     out
 }
@@ -1581,7 +1600,7 @@ fn session_audio(
     track: TrackId,
     tempo: &TempoMap,
     sr: f64,
-    sounds: &Sounds,
+    audio: &mut Audio<'_>,
 ) -> Vec<(ClipId, AudioClipSegs)> {
     let declick = (DECLICK_S * sr).round() as i64;
     doc.clips_on(track)
@@ -1590,7 +1609,7 @@ fn session_audio(
             let id = PlacementId::from_u128(0);
             let p = Placement { id, clip: c.id, start: Ticks::ZERO, offset: Ticks::ZERO, length: c.length };
             let len = (tempo.tick_to_sample(c.length, sr).round() as i64).max(1);
-            let mut segs = segments_of(doc, [p], tempo, sr, sounds);
+            let mut segs = segments_of(doc, [p], tempo, sr, audio);
             for s in segs.iter_mut().filter(|s| s.at + s.len >= len) {
                 s.fade_out = s.fade_out.max(declick).min(s.len);
             }
@@ -1605,7 +1624,7 @@ fn segments_of(
     placements: impl IntoIterator<Item = Placement>,
     tempo: &TempoMap,
     sr: f64,
-    sounds: &Sounds,
+    audio: &mut Audio<'_>,
 ) -> Vec<AudioSeg> {
     let s = |t: i64| tempo.tick_to_sample(Ticks(t), sr).round() as i64;
     let declick = (DECLICK_S * sr).round() as i64;
@@ -1633,7 +1652,7 @@ fn segments_of(
                 continue;
             }
             let Some(take) = a.takes.get(cs.take as usize) else { continue };
-            let Some(sound) = sounds.get(&take.audio) else { continue };
+            let Some(sound) = audio.sounds.get(&take.audio) else { continue };
             let interior_start = k > 0;
             let interior_end = k + 1 < segs.len() && en < c.length.0;
             let (mut at, mut fade_in) = if interior_start { (tl(st) - xf / 2, xf) } else { (tl(st), clip_in) };
@@ -1651,54 +1670,105 @@ fn segments_of(
             if len <= 0 {
                 continue;
             }
-            let warp = a.warp.as_ref().map(|w| {
-                let rate = sound.rate as f64;
-                let frame = |ct: i64| take.offset as f64 + w.secs_at(Ticks(ct)) * rate;
-                let tl_f = |ct: i64| tempo.tick_to_sample(Ticks(p.start.0 + ct - p.offset.0), sr);
-                // a point every beat (so tempo changes bend it) and at every pin,
-                // a grain beyond each end for the stretcher
-                let pad = (2 * GRAIN) as f64 * w.bpm.max(20.0) as f64 * PPQ as f64 / (60.0 * sr);
-                let (c0, c1) = (st - pad.ceil() as i64 - PPQ, en + pad.ceil() as i64 + PPQ);
-                let mut cts: Vec<i64> = (c0.div_euclid(PPQ)..=c1.div_euclid(PPQ) + 1).map(|b| b * PPQ).collect();
-                cts.extend(w.markers.iter().map(|m| m.tick.0).filter(|t| (c0..=c1).contains(t)));
-                cts.sort_unstable();
-                cts.dedup();
-                let mut points: Vec<(i64, f64)> = Vec::with_capacity(cts.len());
-                for ct in cts {
-                    let x = tl_f(ct).round() as i64;
-                    if points.last().is_none_or(|q| q.0 < x) {
-                        points.push((x, frame(ct)));
-                    }
-                }
-                let stretch = w.mode == WarpMode::Stretch;
-                let onsets = if stretch {
-                    let hits = onset_cache.entry(take.audio).or_insert_with(|| sat_engine::onsets(sound, 0.5));
-                    let mut v: Vec<i64> = hits
-                        .iter()
-                        .map(|&f| w.tick_at_f((f as f64 - take.offset as f64) / rate))
-                        .filter(|ct| (c0 as f64..=c1 as f64).contains(ct))
-                        .map(|ct| tl_f(ct.round() as i64).round() as i64)
-                        .collect();
-                    v.dedup();
-                    v
-                } else {
-                    Vec::new()
-                };
-                Arc::new(WarpMap { points, stretch, onsets })
-            });
-            let src = match &warp {
-                Some(m) => m.frame_at(at as f64),
-                None => take.offset as f64 + (at - clip0) as f64 * sound.rate as f64 / sr,
-            };
-            out.push(AudioSeg {
+            let seg = |sound: Arc<Sample>, src: f64, warp: Option<Arc<WarpMap>>| AudioSeg {
                 at,
                 len,
-                sound: sound.clone(),
+                sound,
                 src,
                 fade_in: fade_in.clamp(0, len),
                 fade_out: fade_out.clamp(0, len),
                 gain,
                 warp,
+            };
+            let warp = a.warp.as_ref().map(|w| {
+                let rate = sound.rate as f64;
+                let frame = |ct: i64| take.offset as f64 + w.secs_at(Ticks(ct)) * rate;
+                let tl_f = |ct: i64| tempo.tick_to_sample(Ticks(p.start.0 + ct - p.offset.0), sr);
+                // the map over clip time `c0..=c1`, counted from timeline
+                // sample `from`: a point every beat (so tempo changes bend
+                // it) and at every pin
+                let map = |c0: i64, c1: i64, from: f64| {
+                    let mut cts: Vec<i64> = (c0.div_euclid(PPQ)..=c1.div_euclid(PPQ) + 1).map(|b| b * PPQ).collect();
+                    cts.extend(w.markers.iter().map(|m| m.tick.0).filter(|t| (c0..=c1).contains(t)));
+                    cts.sort_unstable();
+                    cts.dedup();
+                    let mut points: Vec<(i64, f64)> = Vec::with_capacity(cts.len());
+                    for ct in cts {
+                        let x = (tl_f(ct) - from).round() as i64;
+                        if points.last().is_none_or(|q| q.0 < x) {
+                            points.push((x, frame(ct)));
+                        }
+                    }
+                    WarpMap {
+                        points,
+                        stretch: w.mode != WarpMode::Repitch,
+                        pitch: w.pitch_factor(),
+                        onsets: Vec::new(),
+                    }
+                };
+                // the sound's transients in there, as (clip time, frame)
+                let mut hits = |c0: i64, c1: i64| -> Vec<(f64, u64)> {
+                    onset_cache
+                        .entry(take.audio)
+                        .or_insert_with(|| sat_engine::onsets(sound, 0.5))
+                        .iter()
+                        .map(|&f| (w.tick_at_f((f as f64 - take.offset as f64) / rate), f))
+                        .filter(|(ct, _)| (c0 as f64..=c1 as f64).contains(ct))
+                        .collect()
+                };
+                let kind = match w.mode {
+                    WarpMode::Tones => Some(Kind::Voice),
+                    WarpMode::Complex => Some(Kind::Full),
+                    WarpMode::Stretch | WarpMode::Repitch => None,
+                };
+                if let Some(kind) = kind {
+                    // whole bars, so moving an edge seldom means rendering again
+                    let bar = 4 * PPQ;
+                    let (mut b0, mut b1) = (st.div_euclid(bar) * bar, (en - 1).div_euclid(bar) * bar + bar);
+                    while tl(b0) > at {
+                        b0 -= bar;
+                    }
+                    while tl(b1) < end {
+                        b1 += bar;
+                    }
+                    let from = tl_f(b0);
+                    // clip ticks to samples of the passage, between ticks too
+                    let x_of = |ct: f64| {
+                        let (a, b) = (tl_f(ct.floor() as i64), tl_f(ct.floor() as i64 + 1));
+                        a + (b - a) * ct.fract() - from
+                    };
+                    let passage = Passage {
+                        audio: take.audio,
+                        sound: sound.clone(),
+                        kind,
+                        map: map(b0, b1, from),
+                        onsets: hits(b0, b1).into_iter().map(|(ct, f)| (x_of(ct), f as f64)).collect(),
+                        len: (tl_f(b1) - from).round() as usize,
+                        rate: sr,
+                    };
+                    if let Some(s) = audio.stretches.get(&passage) {
+                        return Err((s, (at - tl(b0)) as f64));
+                    }
+                    audio.missing.push(passage);
+                }
+                // a grain beyond each end for the stretcher
+                let pad = (2 * GRAIN) as f64 * w.bpm.max(20.0) as f64 * PPQ as f64 / (60.0 * sr);
+                let (c0, c1) = (st - pad.ceil() as i64 - PPQ, en + pad.ceil() as i64 + PPQ);
+                let mut m = map(c0, c1, 0.0);
+                if m.stretch {
+                    m.onsets = hits(c0, c1).iter().map(|(ct, _)| tl_f(ct.round() as i64).round() as i64).collect();
+                    m.onsets.dedup();
+                }
+                Ok(Arc::new(m))
+            });
+            out.push(match warp {
+                // rendered ahead: plays like any sound
+                Some(Err((s, src))) => seg(s, src, None),
+                Some(Ok(m)) => seg(sound.clone(), m.frame_at(at as f64), Some(m)),
+                None => {
+                    let src = take.offset as f64 + (at - clip0) as f64 * sound.rate as f64 / sr;
+                    seg(sound.clone(), src, None)
+                }
             });
         }
     }
@@ -1758,21 +1828,24 @@ pub fn render_range(
     to: Ticks,
     tail: bool,
 ) -> Result<(Vec<f32>, Vec<f32>), CompileError> {
-    render_range_with(doc, sounds, &NoPlugins, sample_rate, from, to, tail)
+    render_range_with(doc, sounds, &NoPlugins, &Stretches::new(), sample_rate, from, to, tail)
 }
 
 /// [`render_range`] with plugin modules running through `plugins` (hosts
-/// started for blocks of [`RENDER_BLOCK`] frames, with offline processors).
+/// started for blocks of [`RENDER_BLOCK`] frames, with offline processors),
+/// and stretched audio kept in `stretches`.
+#[allow(clippy::too_many_arguments)]
 pub fn render_range_with(
     doc: &Document,
     sounds: &Sounds,
     plugins: &dyn Plugins,
+    stretches: &Stretches,
     sample_rate: f64,
     from: Ticks,
     to: Ticks,
     tail: bool,
 ) -> Result<(Vec<f32>, Vec<f32>), CompileError> {
-    let c = compile_inner(doc, sample_rate, RENDER_BLOCK, sounds, plugins, None)?;
+    let c = compile_waiting(doc, sample_rate, RENDER_BLOCK, sounds, plugins, stretches, None)?;
     Ok(render_compiled(c, sample_rate, from, to, tail))
 }
 
@@ -1789,14 +1862,16 @@ pub fn render_track(
     sample_rate: f64,
     track: TrackId,
 ) -> Result<(Vec<f32>, Vec<f32>), CompileError> {
-    render_track_with(doc, sounds, &NoPlugins, sample_rate, track)
+    render_track_with(doc, sounds, &NoPlugins, &Stretches::new(), sample_rate, track)
 }
 
-/// [`render_track`] with plugin modules running through `plugins`.
+/// [`render_track`] with plugin modules running through `plugins` and
+/// stretched audio kept in `stretches`.
 pub fn render_track_with(
     doc: &Document,
     sounds: &Sounds,
     plugins: &dyn Plugins,
+    stretches: &Stretches,
     sample_rate: f64,
     track: TrackId,
 ) -> Result<(Vec<f32>, Vec<f32>), CompileError> {
@@ -1807,11 +1882,114 @@ pub fn render_track_with(
     if let Some(t) = live.tracks.get_mut(&track) {
         t.frozen = None;
     }
-    let c = compile_inner(&live, sample_rate, RENDER_BLOCK, sounds, plugins, Some(track))?;
+    let c = compile_waiting(&live, sample_rate, RENDER_BLOCK, sounds, plugins, stretches, Some(track))?;
     Ok(render_compiled(c, sample_rate, Ticks::ZERO, song_end(&live), true))
 }
 
+/// Which parts of a mix [`render_stems`] renders on their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stems {
+    /// What the master mixes: tracks and groups outside any group, and
+    /// returns. Together they are the mix, before the master's own fx and
+    /// fader.
+    Groups,
+    /// Every track on its own, in a group or not (without the group's fx
+    /// and fader), and returns.
+    Tracks,
+}
+
+impl Stems {
+    /// The tracks that get a stem, in the order they are shown.
+    pub fn of(self, doc: &Document) -> Vec<TrackId> {
+        let own = |t: &TrackId| {
+            let tr = &doc.tracks[t];
+            match (tr.kind, self) {
+                (TrackKind::Return, _) => true,
+                (TrackKind::Track, Stems::Tracks) => true,
+                (TrackKind::Track | TrackKind::Group, Stems::Groups) => tr.parent.is_none(),
+                _ => false,
+            }
+        };
+        doc.tracks_in_order().into_iter().filter(own).collect()
+    }
+}
+
+/// Renders `from..to` of `doc` as [`render_range_with`] does, and hands out
+/// what the strips of `stems` put out (after fader, pan and mute) in blocks
+/// as they are rendered: `out(k, left, right)` gets the next samples of
+/// `stems[k]`. All stems are lined up and equally long. Returns that length
+/// in samples; `out` may stop the render with an error.
+#[allow(clippy::too_many_arguments)]
+pub fn render_stems<E: From<CompileError>>(
+    doc: &Document,
+    sounds: &Sounds,
+    plugins: &dyn Plugins,
+    stretches: &Stretches,
+    sample_rate: f64,
+    (from, to, tail): (Ticks, Ticks, bool),
+    stems: &[TrackId],
+    mut out: impl FnMut(usize, &[f32], &[f32]) -> Result<(), E>,
+) -> Result<usize, E> {
+    let c = compile_waiting(doc, sample_rate, RENDER_BLOCK, sounds, plugins, stretches, None)?;
+    let nodes: Vec<Option<NodeId>> = stems.iter().map(|t| c.strips.get(t).copied()).collect();
+    // what a stem has ready that the mix, later by the master's look-ahead, has not
+    let mut held: Vec<(Vec<f32>, Vec<f32>)> = vec![Default::default(); stems.len()];
+    let mut skip: Vec<Option<usize>> = vec![None; stems.len()];
+    let mut len = 0;
+    run_compiled(c, sample_rate, from, to, tail, |e, n, l, _| {
+        for (k, node) in nodes.iter().enumerate() {
+            let (hl, hr) = &mut held[k];
+            match node.and_then(|id| e.node_output(id)) {
+                Some((buf, late)) => {
+                    let left = skip[k].get_or_insert(late);
+                    let from = (*left).min(n);
+                    *left -= from;
+                    hl.extend_from_slice(&buf.l[from..n]);
+                    hr.extend_from_slice(&buf.r[from..n]);
+                }
+                None => {
+                    hl.resize(l.len(), 0.0);
+                    hr.resize(l.len(), 0.0);
+                }
+            }
+            let m = l.len();
+            out(k, &hl[..m], &hr[..m])?;
+            hl.drain(..m);
+            hr.drain(..m);
+        }
+        len += l.len();
+        Ok::<(), E>(())
+    })?;
+    Ok(len)
+}
+
 fn render_compiled(c: Compiled, sample_rate: f64, from: Ticks, to: Ticks, tail: bool) -> (Vec<f32>, Vec<f32>) {
+    let (mut l, mut r) = (Vec::new(), Vec::new());
+    let done = run_compiled(c, sample_rate, from, to, tail, |_, _, bl, br| {
+        l.extend_from_slice(bl);
+        r.extend_from_slice(br);
+        Ok::<(), std::convert::Infallible>(())
+    });
+    let Ok(quiet) = done;
+    // most of the silence that ended the tail is not worth keeping
+    let keep = l.len() - quiet;
+    l.truncate(keep);
+    r.truncate(keep);
+    (l, r)
+}
+
+/// Runs `c` from `from` to `to` and through the tail, giving `each` the
+/// engine after every block, the block's length, and the mix's next
+/// samples (fewer while look-ahead fills). Returns how many samples of
+/// silence the end can lose.
+fn run_compiled<E>(
+    c: Compiled,
+    sample_rate: f64,
+    from: Ticks,
+    to: Ticks,
+    tail: bool,
+    mut each: impl FnMut(&mut sat_engine::Engine, usize, &[f32], &[f32]) -> Result<(), E>,
+) -> Result<usize, E> {
     const BLOCK: usize = RENDER_BLOCK;
     let (start, end) = (c.sample(from), c.sample(to).max(c.sample(from)));
     // what looks ahead makes the output late: the first samples are not the song yet
@@ -1824,30 +2002,27 @@ fn render_compiled(c: Compiled, sample_rate: f64, from: Ticks, to: Ticks, tail: 
     let body = (end - start) as usize;
     let max = body + if tail { (MAX_TAIL_SECS * sample_rate) as usize } else { 0 };
     let quiet_for = (TAIL_QUIET_SECS * sample_rate) as usize;
-    let (mut l, mut r) = (Vec::with_capacity(body), Vec::with_capacity(body));
     let (mut bl, mut br) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
-    let mut quiet = 0;
-    while l.len() < max {
-        let n = BLOCK.min(max - l.len());
+    let (mut done, mut quiet, mut spare) = (0, 0, 0);
+    while done < max {
+        let n = BLOCK.min(max - done);
         e.process(&mut bl[..n], &mut br[..n]);
         let skip = late.min(n);
         late -= skip;
         for k in skip..n {
-            l.push(bl[k]);
-            r.push(br[k]);
-            if l.len() > body {
+            done += 1;
+            if done > body {
                 quiet = if bl[k].abs().max(br[k].abs()) < TAIL_FLOOR { quiet + 1 } else { 0 };
             }
         }
-        if l.len() > body && quiet >= quiet_for {
-            let keep = l.len() - quiet + quiet_for.min(quiet) / 10;
-            l.truncate(keep);
-            r.truncate(keep);
+        each(&mut e, n, &bl[skip..n], &br[skip..n])?;
+        if done > body && quiet >= quiet_for {
+            spare = quiet - quiet_for.min(quiet) / 10;
             break;
         }
     }
     h.collect_garbage();
-    (l, r)
+    Ok(spare)
 }
 
 /// Compiles `doc` for `sample_rate`, processing at most `max_block` frames
@@ -1863,7 +2038,7 @@ pub fn compile_with(
     max_block: usize,
     sounds: &Sounds,
 ) -> Result<Compiled, CompileError> {
-    compile_inner(doc, sample_rate, max_block, sounds, &NoPlugins, None)
+    compile_waiting(doc, sample_rate, max_block, sounds, &NoPlugins, &Stretches::new(), None)
 }
 
 /// Where plugin modules get their processors: the app's plugin hosts.
@@ -1882,26 +2057,58 @@ impl Plugins for NoPlugins {
 }
 
 /// Like [`compile_with`], with plugin modules running through `plugins`.
+/// Stretched audio comes from `stretches`; what it lacks it is asked to
+/// render, and plays through the engine's grains until a later compile
+/// finds it (see [`Stretches::arrived`]).
 pub fn compile_with_plugins(
     doc: &Document,
     sample_rate: f64,
     max_block: usize,
     sounds: &Sounds,
     plugins: &dyn Plugins,
+    stretches: &Stretches,
 ) -> Result<Compiled, CompileError> {
-    compile_inner(doc, sample_rate, max_block, sounds, plugins, None)
+    let (c, missing) = compile_inner(doc, sample_rate, max_block, sounds, plugins, stretches, None)?;
+    stretches.want(missing);
+    Ok(c)
+}
+
+/// [`compile_inner`], with every stretched passage rendered first.
+fn compile_waiting(
+    doc: &Document,
+    sample_rate: f64,
+    max_block: usize,
+    sounds: &Sounds,
+    plugins: &dyn Plugins,
+    stretches: &Stretches,
+    tap: Option<TrackId>,
+) -> Result<Compiled, CompileError> {
+    // what is missing shows from the audio clips alone; a plugin's
+    // processor can only be taken once
+    let tempo = doc.tempo_map().map_err(CompileError::Tempo)?;
+    let mut audio = Audio { sounds, stretches, missing: Vec::new() };
+    for t in doc.tracks.keys() {
+        placed_audio(doc, *t, &tempo, sample_rate, &mut audio);
+        session_audio(doc, *t, &tempo, sample_rate, &mut audio);
+    }
+    stretches.render(audio.missing);
+    Ok(compile_inner(doc, sample_rate, max_block, sounds, plugins, stretches, tap)?.0)
 }
 
 /// [`compile_with`], with the output taken from `tap`'s pre-strip node
-/// instead of master when it is given.
+/// instead of master when it is given. Also gives the stretched passages
+/// `stretches` lacks.
 fn compile_inner(
     doc: &Document,
     sample_rate: f64,
     max_block: usize,
     sounds: &Sounds,
     plugins: &dyn Plugins,
+    stretches: &Stretches,
     tap: Option<TrackId>,
-) -> Result<Compiled, CompileError> {
+) -> Result<(Compiled, Vec<Passage>), CompileError> {
+    stretches.begin();
+    let mut heard = Audio { sounds, stretches, missing: Vec::new() };
     let tempo = doc.tempo_map().map_err(CompileError::Tempo)?;
     let audible = solo_audible(doc);
     let mut b = ScheduleBuilder::new(sample_rate, max_block);
@@ -1985,8 +2192,8 @@ fn compile_inner(
                     b.node(id, kind, vec![]);
                     id
                 });
-                let segs = audio_segments(doc, t, &tempo, sample_rate, sounds);
-                let clips = session_audio(doc, t, &tempo, sample_rate, sounds);
+                let segs = placed_audio(doc, t, &tempo, sample_rate, &mut heard);
+                let clips = session_audio(doc, t, &tempo, sample_rate, &mut heard);
                 let audio = (!segs.is_empty() || !clips.is_empty()).then(|| {
                     let id = nid(t, SALT_AUDIO);
                     audio_nodes.insert(t, id);
@@ -2176,7 +2383,7 @@ fn compile_inner(
         b.param_auto(a);
     }
     let schedule = b.build(output).map_err(CompileError::Schedule)?;
-    Ok(Compiled {
+    let compiled = Compiled {
         schedule,
         output,
         tempo,
@@ -2190,7 +2397,8 @@ fn compile_inner(
         strips,
         vcas,
         taps,
-    })
+    };
+    Ok((compiled, heard.missing))
 }
 
 #[cfg(test)]

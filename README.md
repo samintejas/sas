@@ -164,20 +164,47 @@ every track assigned to it, along with its gain lane, mute and solo, and the
 tracks' own faders stay where they are. Post-fader sends follow it. A track
 is on one VCA at most, and VCAs do not nest.
 
+A warped audio clip follows the tempo in one of four ways. `beats` plays
+grains that start again at every hit, for drums and loops; on long notes it
+is rough. `tones` is for one voice (a vocal, a bass), `complex` for chords
+and whole mixes; both keep hits sharp. `repitch` changes the speed like a
+tape. The first three also shift the pitch by up to 24 semitones either way,
+in cents with Shift. Voices shifted far sound smaller or bigger, since
+formants move along. `tones` and `complex` are rendered in the background
+after an edit: until they are ready the clip plays as `beats` does and its
+editor says "stretching…". An export waits for them.
+
+A `.wav` dropped on the arrangement becomes an audio clip at the insert
+point: on the selected track if that holds audio clips or nothing yet, else
+on a new one. A tempo in its name ("break 96bpm.wav") warps it to the
+song's. A `.mid` becomes a track for each channel that plays, channel 10 a
+drum rack, with pitch wheel, aftertouch, pedal and MPE kept in the notes; a
+project without clips takes the file's tempo and time signatures as well.
+Export midi writes the arrangement the other way, generated notes included,
+and tracks whose notes bend or slide as MPE. Audio to midi writes down what
+an audio clip plays on a new track: a melody (with its bends, if asked for),
+chords, or drum hits as kick, snare and hats. One clean voice comes out
+best; chords and full mixes want checking by ear.
+
+Stems are the song's parts as WAV files of equal length, rendered in one
+pass: either what the master mixes (groups as one, returns on their own),
+which add up to the song before the master's fx and fader, or every track on
+its own without its group's fx. Silent parts get no file.
+
 | Crate | What it does | State |
 |---|---|---|
 | `sat-time` | ticks (960 PPQ), tempo map with step and linear ramps, meter map, quantisation | done |
 | `sat-doc` | entities, `Op` reducer, transactions, undo with gestures, project bundle with migrations | done |
-| `sat-dsp` | oscillators (polyBLEP), state-variable filter, ADSR, noise, drum voices, gain and pan laws, biquads, eq, compressor, delay, reverb, saturation, limiter | in progress |
+| `sat-dsp` | oscillators (polyBLEP), state-variable filter, ADSR, noise, drum voices, gain and pan laws, biquads, eq, compressor, delay, reverb, saturation, limiter, time stretching and pitch shifting, notes from audio | in progress |
 | `sat-engine` | flat schedule, mixer strips, test synth, patchable voice instrument, drum synth, sampler, audio clip playback with fades and crossfades, session clip launching, fx chains, automation, loop, lock-free commands, schedule swap with state carry-over, offline render | done (single-threaded) |
-| `sat-compile` | document → schedule: track tree, solo, sends, placements and looping clips, audio clip comps, instrument patches, samplers and fx chains from their grids, live parameter mapping, offline render with tail | done |
+| `sat-compile` | document → schedule: track tree, solo, sends, placements and looping clips, audio clip comps, instrument patches, samplers and fx chains from their grids, live parameter mapping, offline render with tail, stems | done |
 | `sat-disk` | WAV import and export (hound), the open project's pool of decoded sounds, writing sounds into the bundle, waveform peaks | in progress |
 | `sat-modules` | built-in modules and their parameter specs: source modules (which editor each opens, the euclid generator, the drum kit, the hand-edit layer), instrument and fx modules, the default voice patch, fx chains and insertion, patching rules | in progress |
 | `sat-theme` | Dots design tokens (`assets/dots/tokens.json`) generated into a Rust `Palette`, plus spacing, radius and type scales | done |
 | `sat-ui` | vello + parley painter, top bar, arrange view, source grid, piano roll, step editors, mixer, shared controls (faders, knobs, meters), hit-testing, headless GPU rendering | in progress |
 | `sat-plug` | CLAP hosting: host processes, the shared-memory block exchange with a time budget, crash and hang detection, the crash-test plugin | in progress |
 | `sat-testplug` | the crash-test plugin as a `.clap` library | done |
-| `sat-app` | the `sat` binary: winit window, vello surface, cpal output running the engine, mixing gestures with undo, open / save / autosave, WAV export (also headless) | in progress |
+| `sat-app` | the `sat` binary: winit window, vello surface, cpal output running the engine, mixing gestures with undo, open / save / autosave, WAV and stem export (also headless), MIDI file import and export | in progress |
 
 ## Phase 1 gate
 
@@ -220,6 +247,7 @@ cargo run --release -p sat-app            # opens the demo set
 cargo run --release -p sat-app -- my.sat  # opens a project bundle
 cargo run --release -p sat-app -- --export song.wav my.sat          # renders it without a window
 cargo run --release -p sat-app -- --export loop.wav --loop --rate 44100  # the demo's loop range
+cargo run --release -p sat-app -- --stems out my.sat                # a WAV for each group, track and return (--tracks: every track)
 ```
 
 Exports are 32-bit float WAV at 48 kHz unless `--rate` says otherwise (from
@@ -240,7 +268,7 @@ the budget the demo set takes, per callback size:
 | Space, Shift+Space, Home, `l` | play, or stop and go back to where play started (clicking the ruler while playing moves that point); pause where it is; back to the start; loop on / off. Settings › editing swaps Space and Shift+Space |
 | top bar: stop, play, record, loop | stop (again: back to the start), play / pause, record onto the armed tracks (arming the selected track if none is; starts the transport; again: stop recording, keep playing), loop on / off |
 | an armed track's in / auto / off | monitor its input always, while stopped or recording, or never |
-| audio clip panel: drag gain, fade in, fade out or xfade up / down, double-click | change it (shift for fine steps), reset it |
+| audio clip panel: drag gain, fade in, fade out, xfade, bpm or pitch up / down, double-click | change it (shift for fine steps), reset it |
 | Ctrl+K (Cmd+K), or the search box | the command palette: type part of a track's name and what to open (`bass fx`, `vox ins`, `mixer`), arrows and Enter to run |
 | Ctrl+1 to Ctrl+5 | session, arrangement, and the selected track's source, instrument or fx grid |
 | `[` / `]`, Alt+Up / Alt+Down | select the previous / next track; in a grid, show the previous / next track's grid of the same kind |
@@ -273,7 +301,10 @@ the budget the demo set takes, per callback size:
 | Ctrl+R, Ctrl+Shift+R | export the song (with its tail) or the loop range to WAV |
 | Ctrl+F | freeze the selected track (render its sources and fx to audio), or unfreeze it |
 | drop a `.sat` folder on the window | open it |
-| drop a `.wav` on the window | load it into the shown instrument grid's (or the selected track's) sampler, adding a sampler if there is none |
+| drop a `.wav` on the window, or file: import audio or midi… | place it as an audio clip at the insert point (else the playhead), warped if its name gives a tempo; several go one after another. Dropped on a patch it loads into the track's sampler instead, adding one if there is none |
+| drop a `.mid` on the window | lay it out on new tracks from the insert point, one for each channel |
+| file: export stems…, export every track…, export midi… | write a folder of WAVs with groups as one, or with every track; write the arrangement's notes as a MIDI file |
+| right-click a clip: export as midi…, audio to midi… | write a notes clip as a MIDI file; write down what an audio clip plays on a new track |
 | click a clip, the ruler, a group's chevron | edit it in the piano roll, move the playhead, fold the group |
 | arrange: click, Shift- or Ctrl-click a clip | select it, add it to the selection or take it out |
 | arrange: drag a clip, drag its left or right edge | move the selection along the timeline and up or down to other tracks (a notes clip moved to another track takes its notes into that track's piano roll or euclid; an audio clip takes its takes and comp), trim or extend it (a looping clip repeats, a one-shot stops at its ends); both snap to the toolbar's snap (1 bar, 1 beat, 1/16, off), Alt trims off the grid. A clip dropped over others trims or replaces what is under it |

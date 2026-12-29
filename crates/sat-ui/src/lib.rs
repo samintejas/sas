@@ -25,6 +25,7 @@ pub mod face;
 pub mod fixture;
 pub mod gfx;
 pub mod icons;
+pub mod import;
 pub mod launch_inspector;
 pub mod links;
 pub mod macros;

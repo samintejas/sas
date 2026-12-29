@@ -1038,7 +1038,9 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     return Err(OpError::BadValue("fades are positive, crossfades 0–500 ms"));
                 }
                 if a.warp.as_ref().is_some_and(|w| !w.valid()) {
-                    return Err(OpError::BadValue("warp: 20–999 bpm, pins rise in time and source"));
+                    return Err(OpError::BadValue(
+                        "warp: 20–999 bpm, up to 24 semitones, pins rise in time and source",
+                    ));
                 }
             }
             d.clips.get_mut(&clip).ok_or_else(|| nf("clip", clip))?.audio = audio;

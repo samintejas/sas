@@ -50,7 +50,8 @@
 //! scatter-once page with some amounts set), `rolled` (the clip's notes scattered once first) and `ranges` (the
 //! clip's notes given every-play ranges first); `quant` shows the quantize page; `cc` a cc lane, `ccmenu` its picker.
 //! `SAT_AUDIO=<words>` shows the "vox" audio clip's editor: `loop` swaps its audio for a generated two-bar
-//! drum loop at 96 bpm, `warp` turns warp on, `pin` adds a pin dragged a sixteenth late, `repitch` sets that mode, `slice` slices it to a new track and shows its notes.
+//! drum loop at 96 bpm, `warp` turns warp on, `pin` adds a pin dragged a sixteenth late, `repitch` or `complex` sets that mode, `pitch` shifts it up a fifth, `slice` slices it to a new track and shows its notes,
+//! `notes` writes down its melody (with `loop`, its drums) on a new track.
 //! `SAT_ARRANGE=<words>` sets the arrangement: `sel` (clips selected), `range` (a time selection), `drag` (the
 //! selection dragged a track down), `loopoff` (the loop brace off), `section` (the verse selected), `rename` (it renamed),
 //! `scrolled` (clips run past the timeline's left edge), `tall` (the 808 track and a lane resized on
@@ -242,8 +243,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             h.apply("pin", [Op::SetClipAudio { clip, audio: Some(a) }]).unwrap();
         }
         if has("repitch") {
-            let a = sat_ui::audio_edit::toggled_mode(h.doc(), clip).unwrap();
+            let a = sat_ui::audio_edit::with_mode(h.doc(), clip, WarpMode::Repitch).unwrap();
             h.apply("mode", [Op::SetClipAudio { clip, audio: Some(a) }]).unwrap();
+        }
+        if has("complex") {
+            let a = sat_ui::audio_edit::with_mode(h.doc(), clip, WarpMode::Complex).unwrap();
+            h.apply("mode", [Op::SetClipAudio { clip, audio: Some(a) }]).unwrap();
+        }
+        if has("pitch") {
+            let mut a = h.doc().clips[&clip].audio.clone().unwrap();
+            a.warp = a.warp.map(|w| Warp { pitch: 7.0, ..w });
+            h.apply("pitch", [Op::SetClipAudio { clip, audio: Some(a) }]).unwrap();
+        }
+        if has("notes") {
+            use sat_ui::import::Listen;
+            let what = if has("loop") { Listen::Drums } else { Listen::Melody { bends: true } };
+            let (_, new, ops) = sat_ui::import::hear_to_track(h.doc(), &demo.sounds, clip, what).unwrap();
+            h.apply("audio to midi", ops).unwrap();
+            demo.selected = new;
         }
         if has("slice") {
             let a = h.doc().clips[&clip].audio.clone().unwrap();
@@ -1118,6 +1135,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         file_menu: false,
         drag_clip: None,
         auto_point: None,
+        stretching: false,
     };
     let t = std::time::Instant::now();
     shell::draw(&mut scene, &mut fonts, &theme, &frame, w, h);

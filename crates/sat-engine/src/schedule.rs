@@ -1571,6 +1571,16 @@ impl Schedule {
         self.mods = mods;
     }
 
+    /// What node `id` put out in the last run, and how late it is in
+    /// samples: behind its inputs, not its own look-ahead.
+    pub(crate) fn node_output(&mut self, id: NodeId) -> Option<(&Buf, usize)> {
+        let i = self.by_id.binary_search_by(|(k, _)| k.cmp(&id)).ok()?;
+        let i = self.by_id[i].1 as usize;
+        let g = self.graph_mut();
+        let lat = g.nodes[i].get_mut().unwrap_or_else(PoisonError::into_inner).lat;
+        Some((g.bufs[i].get_mut().unwrap_or_else(PoisonError::into_inner), lat))
+    }
+
     /// The output buffer.
     pub(crate) fn output(&mut self) -> &Buf {
         let o = self.output;

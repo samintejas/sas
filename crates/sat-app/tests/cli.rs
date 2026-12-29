@@ -26,6 +26,33 @@ fn exports_the_demo_loop_to_a_wav_file() {
 }
 
 #[test]
+fn writes_stems_that_line_up() {
+    let dir = std::env::temp_dir().join(format!("sat-cli-stems-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let project = demo_bundle(&dir, None);
+    let files = |tracks: bool| {
+        let out = dir.join(if tracks { "tracks" } else { "stems" });
+        let mut c = sat();
+        c.arg("--stems").arg(&out).args(["--loop", "--rate", "8000"]);
+        if tracks {
+            c.arg("--tracks");
+        }
+        let run = c.arg(&project).output().unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        let mut names: Vec<_> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().path()).collect();
+        names.sort();
+        names
+    };
+    let (stems, tracks) = (files(false), files(true));
+    assert!(stems.len() > 1 && tracks.len() > stems.len(), "{stems:?} {tracks:?}");
+    let lens: Vec<usize> = stems.iter().chain(&tracks).map(|p| sat_disk::decode(p).unwrap().frames()).collect();
+    assert!(lens.iter().all(|n| *n == lens[0] && *n > 8000), "{lens:?}");
+    // finished files only
+    assert!(stems.iter().chain(&tracks).all(|p| p.extension().unwrap() == "wav"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn rejects_unknown_options() {
     let run = sat().arg("--nope").output().unwrap();
     assert_eq!(run.status.code(), Some(2));

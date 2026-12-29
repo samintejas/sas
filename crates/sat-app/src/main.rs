@@ -48,6 +48,7 @@ mod export;
 mod input;
 mod launcher;
 mod midi;
+mod midi_file;
 mod plugins;
 mod prefs;
 mod presets;
@@ -76,6 +77,7 @@ use sat_ui::browser::{BrowserHit, BrowserLayout, BrowserView};
 use sat_ui::context::{self as ctx, Act, ContextMenu};
 use sat_ui::controls::{self, SILENT_DB};
 use sat_ui::dock::{Dock, DockButton, Handle, PanelButton, Side, Zoom};
+use sat_ui::import::Listen;
 use sat_ui::mixer::{Knob, Levels, MixHit, MixerLayout};
 use sat_ui::note_curves;
 use sat_ui::paint::{Fonts, color};
@@ -123,6 +125,10 @@ struct Playback {
     pool: sat_disk::Pool,
     /// The plugin modules' host processes.
     hosts: plugins::Hosts,
+    /// Stretched audio, rendered beside playback.
+    stretches: sat_compile::Stretches,
+    /// When a schedule with newly rendered audio last went in.
+    stretched_at: Instant,
     /// Where play last started (or was located to while playing): where
     /// stopping returns to.
     play_start: Ticks,
@@ -160,8 +166,10 @@ impl Playback {
         let mut hosts = plugins::Hosts::default();
         hosts.set_bundle(bundle);
         hosts.sync(doc, rate, MAX_BLOCK);
-        let compiled =
-            sat_compile::compile_with_plugins(doc, rate, MAX_BLOCK, pool.sounds(), &hosts).expect("project compiles");
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        let stretches = sat_compile::Stretches::in_background((cores / 2).clamp(1, 3));
+        let compiled = sat_compile::compile_with_plugins(doc, rate, MAX_BLOCK, pool.sounds(), &hosts, &stretches)
+            .expect("project compiles");
         let mut p = Playback {
             status: String::new(),
             handle: None,
@@ -171,6 +179,8 @@ impl Playback {
             clock: None,
             pool,
             hosts,
+            stretches,
+            stretched_at: Instant::now(),
             play_start: Ticks::ZERO,
             xruns_seen: 0,
             midi: midi::Midi::new(midi_inputs),
@@ -299,7 +309,8 @@ impl Playback {
     fn recompile(&mut self, doc: &Document) {
         let rate = self.compiled.schedule.sample_rate();
         self.hosts.sync(doc, rate, MAX_BLOCK);
-        match sat_compile::compile_with_plugins(doc, rate, MAX_BLOCK, self.pool.sounds(), &self.hosts) {
+        let sounds = self.pool.sounds();
+        match sat_compile::compile_with_plugins(doc, rate, MAX_BLOCK, sounds, &self.hosts, &self.stretches) {
             Ok(c) => {
                 self.send(Command::Swap(Box::new(c.schedule.clone())));
                 self.send(Command::SetLoop(c.loop_samples(doc)));
@@ -307,6 +318,18 @@ impl Playback {
             }
             Err(e) => eprintln!("compile failed: {e}"),
         }
+    }
+
+    /// Swaps in stretched audio that has been rendered, all of it at once
+    /// or a few times a second. Returns whether it did.
+    fn take_stretched(&mut self, doc: &Document) -> bool {
+        let soon = self.stretches.waiting() > 0 && self.stretched_at.elapsed() < Duration::from_millis(400);
+        if soon || !self.stretches.arrived() {
+            return false;
+        }
+        self.stretched_at = Instant::now();
+        self.recompile(doc);
+        true
     }
 
     fn playhead(&self) -> Ticks {
@@ -706,6 +729,10 @@ enum Target {
     Slot(ColKey, sat_doc::SceneId),
     /// A list of a clip's launch settings.
     ClipLaunch(ClipId, launcher::LaunchList),
+    /// The ways to stretch an audio clip.
+    WarpMode(ClipId),
+    /// The ways to write an audio clip down as notes.
+    ToMidi(ClipId),
     /// A module in the patch view (on a track).
     PatchModule(ModuleId, TrackId),
     /// A grouped module's knob (`port` false) or port in the patch view.
@@ -1021,7 +1048,12 @@ struct App {
     input_failed: bool,
     rec: Option<Recording>,
     quit: bool,
+    /// What the status bar says for a while, and since when.
+    notice: Option<(String, Instant)>,
 }
+
+/// How long a notice stays in the status bar.
+const NOTICE: Duration = Duration::from_secs(8);
 
 impl App {
     fn edit(&mut self, label: &str, ops: Vec<Op>) {
@@ -1145,6 +1177,151 @@ impl App {
         self.load_sound(target, grid, path);
     }
 
+    /// Shows `msg` in the status bar for a while (and logs it).
+    fn say(&mut self, msg: String) {
+        eprintln!("{msg}");
+        self.notice = Some((msg, Instant::now()));
+    }
+
+    /// Where something brought in goes: the marked spot in the
+    /// arrangement, else the playhead, on the snap grid.
+    fn insert_point(&self) -> Ticks {
+        match &self.arrange.time_sel {
+            Some(s) => s.start,
+            None => self.snap_tick(self.playback.playhead()).max(Ticks::ZERO),
+        }
+    }
+
+    /// A file dropped on the window or picked to import: MIDI becomes
+    /// tracks, a WAV an audio clip (or, on a patch, a sampler's sound), and
+    /// anything else is opened as a project.
+    fn bring_in(&mut self, path: &Path) {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        match ext.as_str() {
+            "mid" | "midi" => self.import_midi(path),
+            "wav" if matches!(self.view, MainView::Grid(_)) => self.drop_sound(path),
+            "wav" => self.import_audio(path),
+            _ => self.open_path(path),
+        }
+    }
+
+    /// Places a WAV in the arrangement as an audio clip.
+    fn import_audio(&mut self, path: &Path) {
+        let file = match self.playback.pool.import(path) {
+            Ok(f) => f,
+            Err(e) => return self.say(format!("cannot load {}: {e}", path.display())),
+        };
+        let (near, at) = (self.arrange.selected_track, self.insert_point());
+        let Some(p) = sat_ui::import::audio_clip_ops(self.history.doc(), &file, near, at) else { return };
+        self.edit("import audio", p.ops);
+        self.arrange.selection = [p.placement].into();
+        self.select_clip(p.clip);
+        self.after_import(at, p.length);
+        self.say(format!("imported {}", file.name));
+    }
+
+    /// Lays a MIDI file out on new tracks.
+    fn import_midi(&mut self, path: &Path) {
+        let song = std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| midi_file::read(&b));
+        let song = match song {
+            Ok(s) if s.parts.is_empty() => return self.say(format!("no notes in {}", path.display())),
+            Ok(s) => s,
+            Err(e) => return self.say(format!("cannot read {}: {e}", path.display())),
+        };
+        let n = song.parts.len();
+        let (near, at) = (self.arrange.selected_track, self.insert_point());
+        let (clip, ops) = midi_file::import_ops(self.history.doc(), song, near, at);
+        self.edit("import midi", ops);
+        if let Some(c) = clip {
+            self.select_clip(c);
+        }
+        self.say(format!("imported {n} track{} from {}", if n == 1 { "" } else { "s" }, project::name_of(path)));
+    }
+
+    /// After an audio import, the next one goes behind it on the same track.
+    fn after_import(&mut self, at: Ticks, len: Ticks) {
+        if let Some(t) = self.arrange.selected_track {
+            let end = at + len;
+            self.arrange.time_sel = Some(TimeSel { start: end, end, tracks: [t].into() });
+        }
+    }
+
+    /// Asks for sound and MIDI files to import.
+    fn import(&mut self) {
+        let dialog = rfd::FileDialog::new()
+            .set_title("Import audio or MIDI")
+            .add_filter("WAV audio, MIDI files", &["wav", "WAV", "mid", "MID", "midi", "MIDI"]);
+        for path in dialog.pick_files().unwrap_or_default() {
+            match path.extension() {
+                Some(e) if e.eq_ignore_ascii_case("wav") => self.import_audio(&path),
+                _ => self.import_midi(&path),
+            }
+        }
+    }
+
+    /// Writes down the notes heard in audio clip `clip` on a new track, the
+    /// `n`th way in [`Listen::ALL`].
+    fn audio_to_midi(&mut self, clip: ClipId, n: usize) {
+        let Some(what) = Listen::ALL.get(n) else { return };
+        match sat_ui::import::hear_to_track(self.history.doc(), &self.playback.pool, clip, *what) {
+            Some((_, new, ops)) => {
+                self.edit("audio to midi", ops);
+                self.select_clip(new);
+            }
+            None => self.say(format!("no {} heard in this clip", what.label().0)),
+        }
+    }
+
+    /// Asks where to write a MIDI file: `clip`'s notes, or the whole song's.
+    fn export_midi(&mut self, clip: Option<ClipId>) {
+        let doc = self.history.doc();
+        let name = match clip.and_then(|c| doc.clips.get(&c)) {
+            Some(c) => export::safe_name(&c.name),
+            None => export::safe_name(&self.project.name),
+        };
+        let bytes = match clip {
+            Some(c) => midi_file::write_clip(doc, c),
+            None => midi_file::write_song(doc, &self.project.name),
+        };
+        let bytes = match bytes {
+            Ok(b) => b,
+            Err(e) => return self.say(format!("nothing to export: {e}")),
+        };
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Export as MIDI")
+            .add_filter("MIDI file", &["mid"])
+            .set_file_name(format!("{name}.mid"));
+        if let Some(dir) = self.project.path.as_ref().and_then(|p| p.parent()) {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.save_file() else { return };
+        match std::fs::write(&path, bytes) {
+            Ok(()) => self.say(format!("exported {}", path.display())),
+            Err(e) => self.say(format!("export failed: {e}")),
+        }
+    }
+
+    /// Asks for a folder and writes the song's stems to a new one in it.
+    fn export_stems(&mut self, stems: sat_compile::Stems) {
+        let mut dialog = rfd::FileDialog::new().set_title("Choose where the stems' folder goes");
+        if let Some(dir) = self.project.path.as_ref().and_then(|p| p.parent()) {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(dir) = dialog.pick_folder() else { return };
+        let name = format!("{} stems", export::safe_name(&self.project.name));
+        // never over the stems of an earlier export
+        let names = std::iter::once(name.clone()).chain((2..).map(|n| format!("{name} {n}")));
+        let Some(dir) = names.map(|n| dir.join(n)).find(|p| !p.exists()) else { return };
+        let rate = self.playback.compiled.schedule.sample_rate();
+        let doc = self.history.doc();
+        let plugins = self.playback.hosts.render_copy(doc, rate);
+        let (sounds, stretches) = (self.playback.pool.sounds(), &self.playback.stretches);
+        match export::export_stems(doc, sounds, &plugins, stretches, rate, export::Span::Song, stems, &dir) {
+            Ok((n, _)) => self.say(format!("exported {n} stems to {}", dir.display())),
+            Err(e) => self.say(format!("export failed: {e}")),
+        }
+    }
+
     /// Imports a WAV and sets it on sampler `module`, or on a new sampler on `grid`.
     fn load_sound(&mut self, module: Option<ModuleId>, grid: sat_doc::ZoneId, path: &Path) {
         let file = match self.playback.pool.import(path) {
@@ -1196,6 +1373,24 @@ impl App {
         if let Some(id) = new {
             self.arrange.selected_clip = Some(id);
         }
+    }
+
+    /// Opens the list under (or over) the audio clip editor's button `tool`.
+    fn open_audio_menu(&mut self, clip: ClipId, tool: sat_ui::audio_edit::AudioTool, at: Point) {
+        use sat_ui::audio_edit::AudioTool;
+        let pick = |i: usize, label: &str, hint| ctx::item(label, hint, Act::Pick(i as u16));
+        if tool == AudioTool::Midi {
+            let rows = Listen::ALL.iter().enumerate().map(|(i, l)| pick(i, l.label().0, l.label().1)).collect();
+            return self.open_menu(rows, Target::ToMidi(clip), at);
+        }
+        let hints = ["drums, loops", "one voice", "chords, mixes", "like a tape"];
+        let rows = sat_doc::WarpMode::ALL
+            .iter()
+            .zip(hints)
+            .enumerate()
+            .map(|(i, (m, hint))| pick(i, m.label(), hint))
+            .collect();
+        self.open_menu(rows, Target::WarpMode(clip), at);
     }
 
     /// Asks for a `.clap` file and hosts it in plugin module `id`, with the
@@ -1266,8 +1461,13 @@ impl App {
             ctx::item("save", k("ctrl s", "cmd s"), Act::SaveProject),
             ctx::item("save as…", k("ctrl shift s", "cmd shift s"), Act::SaveAs),
             ctx::Row::Line,
+            ctx::item("import audio or midi…", "", Act::Import),
+            ctx::Row::Line,
             ctx::item("export song as wav…", k("ctrl r", "cmd r"), Act::ExportSong),
             ctx::item("export loop as wav…", k("ctrl shift r", "cmd shift r"), Act::ExportLoop),
+            ctx::item("export stems…", "groups as one", Act::ExportStems),
+            ctx::item("export every track…", "", Act::ExportTracks),
+            ctx::item("export midi…", "", Act::ExportMidi),
         ]);
         let (w, h) = self.window_size();
         let at = Point::new(button.x0, button.y1 + 4.0);
@@ -1324,7 +1524,14 @@ impl App {
         let rate = self.playback.compiled.schedule.sample_rate();
         let t0 = Instant::now();
         let plugins = self.playback.hosts.render_copy(doc, rate);
-        match sat_compile::render_track_with(doc, self.playback.pool.sounds(), &plugins, rate, t) {
+        match sat_compile::render_track_with(
+            doc,
+            self.playback.pool.sounds(),
+            &plugins,
+            &self.playback.stretches,
+            rate,
+            t,
+        ) {
             Ok((l, r)) => {
                 let secs = l.len() as f64 / rate;
                 let file = self.playback.pool.add_frozen(&name, sat_disk::Sample { rate: rate as f32, l, r });
@@ -1355,9 +1562,10 @@ impl App {
         let Some(path) = dialog.save_file() else { return };
         let rate = self.playback.compiled.schedule.sample_rate();
         let plugins = self.playback.hosts.render_copy(self.history.doc(), rate);
-        match export::export(self.history.doc(), self.playback.pool.sounds(), &plugins, rate, span, &path) {
-            Ok(secs) => eprintln!("exported {} ({secs:.1} s)", path.display()),
-            Err(e) => eprintln!("export failed: {e}"),
+        let (sounds, stretches) = (self.playback.pool.sounds(), &self.playback.stretches);
+        match export::export(self.history.doc(), sounds, &plugins, stretches, rate, span, &path) {
+            Ok(secs) => self.say(format!("exported {} ({secs:.1} s)", path.display())),
+            Err(e) => self.say(format!("export failed: {e}")),
         }
     }
 
@@ -1428,7 +1636,7 @@ impl App {
             outline_scroll: self.outline_scroll,
             macro_folds: self.macro_folds,
             pointer: self.cursor,
-            status: &self.playback.status,
+            status: self.notice.as_ref().map_or(&self.playback.status, |n| &n.0),
             midi: self.playback.midi.listening().then(|| self.playback.midi.lit()),
             midi_map: self
                 .midi_map
@@ -1459,6 +1667,7 @@ impl App {
                 Some(AudioDrag::AutoPoint { index, .. }) => Some(*index),
                 _ => None,
             },
+            stretching: self.playback.stretches.waiting() > 0,
         };
         let mut scene = Scene::new();
         let drawn = shell::draw(&mut scene, &mut self.fonts, &self.theme, &frame, w, h);
@@ -3183,6 +3392,11 @@ impl App {
                     ctx::item("colour", "", Act::ColorClip),
                     ctx::item("loop clip on / off", "", Act::ToggleClipLoop),
                     ctx::item("edit in the clip editor", "click", Act::OpenClip),
+                    if doc.clips.get(&clip).is_some_and(|c| c.audio.is_some()) {
+                        ctx::item("audio to midi…", "", Act::ClipToMidi)
+                    } else {
+                        ctx::item("export as midi…", "", Act::ClipMidi)
+                    },
                 ];
                 (rows, Target::Clips)
             }
@@ -3614,11 +3828,34 @@ impl App {
             Act::SaveAs => self.save(true),
             Act::ExportSong => self.export(export::Span::Song),
             Act::ExportLoop => self.export(export::Span::Loop),
+            Act::ExportStems => self.export_stems(sat_compile::Stems::Groups),
+            Act::ExportTracks => self.export_stems(sat_compile::Stems::Tracks),
+            Act::ExportMidi => self.export_midi(None),
+            Act::Import => self.import(),
+            Act::ClipMidi => self.export_midi(self.arrange.selected_clip),
+            Act::ClipToMidi => {
+                if let Some(clip) = self.arrange.selected_clip {
+                    self.open_audio_menu(clip, sat_ui::audio_edit::AudioTool::Midi, self.cursor);
+                }
+            }
             Act::Pick(n) if matches!(target, Target::File(_)) => {
                 if let Target::File(list) = target
                     && let Some(p) = list.get(n as usize)
                 {
                     self.open_path(p);
+                }
+            }
+            Act::Pick(n) if matches!(target, Target::WarpMode(_)) => {
+                if let Target::WarpMode(clip) = target
+                    && let Some(mode) = sat_doc::WarpMode::ALL.get(n as usize)
+                    && let Some(a) = sat_ui::audio_edit::with_mode(&doc, clip, *mode)
+                {
+                    self.edit("warp mode", vec![Op::SetClipAudio { clip, audio: Some(a) }]);
+                }
+            }
+            Act::Pick(n) if matches!(target, Target::ToMidi(_)) => {
+                if let Target::ToMidi(clip) = target {
+                    self.audio_to_midi(clip, n as usize);
                 }
             }
             Act::Pick(n) if matches!(target, Target::Choice(..)) => {
@@ -5071,7 +5308,10 @@ impl App {
                 if let Some(tool) = l.hit_tool(pt) {
                     let a = match tool {
                         ae::AudioTool::Warp => ae::toggled_warp(doc, clip),
-                        ae::AudioTool::Mode => ae::toggled_mode(doc, clip),
+                        ae::AudioTool::Mode | ae::AudioTool::Midi => {
+                            let Some(r) = l.tools.iter().find(|t| t.0 == tool).map(|t| t.1) else { return };
+                            return self.open_audio_menu(clip, tool, Point::new(r.x0, r.y0));
+                        }
                         ae::AudioTool::Slice => return self.slice_clip(clip),
                     };
                     if let Some(a) = a {
@@ -6294,6 +6534,7 @@ impl App {
             AudioDrag::Field { clip, field, from, start } => {
                 let fine = if self.mods.shift_key() { 0.1 } else { 1.0 };
                 let v = start + (from - self.cursor.y) * field.per_px() * fine;
+                let v = field.stepped(v, self.mods.shift_key());
                 if let Some(a) = sat_ui::audio_edit::with_value(doc, clip, field, v)
                     && doc.clips.get(&clip).and_then(|c| c.audio.as_ref()) != Some(&a)
                 {
@@ -7636,13 +7877,7 @@ impl ApplicationHandler for App {
                     self.zoom_grid(1.0 + delta);
                 }
             }
-            WindowEvent::DroppedFile(path) => {
-                if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
-                    self.drop_sound(&path);
-                } else {
-                    self.open_path(&path);
-                }
-            }
+            WindowEvent::DroppedFile(path) => self.bring_in(&path),
             WindowEvent::KeyboardInput { event, .. } if self.chord_key(&event) => {}
             WindowEvent::KeyboardInput { event, .. } if self.space_key(&event) => {}
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed && !event.repeat => {
@@ -7674,6 +7909,17 @@ impl ApplicationHandler for App {
             g.window.request_redraw();
         }
         self.sync_live();
+        if self.notice.as_ref().is_some_and(|n| n.1.elapsed() >= NOTICE) {
+            self.notice = None;
+            if let Some(g) = &self.gfx {
+                g.window.request_redraw();
+            }
+        }
+        if self.playback.take_stretched(self.history.doc())
+            && let Some(g) = &self.gfx
+        {
+            g.window.request_redraw();
+        }
         self.run_session();
         let v = self.history.version();
         if self.drag.is_none() && self.project.autosave(self.history.doc(), self.playback.pool.sounds(), v, false) {
@@ -7692,7 +7938,11 @@ impl ApplicationHandler for App {
             let midi = &self.playback.midi;
             let light = midi.last_activity.map(|t| t + midi::LIGHT).filter(|t| *t > Instant::now());
             let idle = self.cc_gesture.map(|t| t + CC_IDLE);
-            let at = [self.project.next_autosave(v), Some(midi.next_wake()), light, idle].into_iter().flatten().min();
+            // and look for stretched audio still being rendered
+            let audio = (self.playback.stretches.waiting() > 0).then(|| Instant::now() + Duration::from_millis(30));
+            let notice = self.notice.as_ref().map(|n| n.1 + NOTICE);
+            let wakes = [self.project.next_autosave(v), Some(midi.next_wake()), light, idle, audio, notice];
+            let at = wakes.into_iter().flatten().min();
             el.set_control_flow(at.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
         }
     }
@@ -7769,6 +8019,10 @@ fn load_sounds(bundle: &Path, doc: &Document) -> sat_disk::Pool {
 struct Args {
     project: Option<PathBuf>,
     export: Option<PathBuf>,
+    /// A folder for stems.
+    stems: Option<PathBuf>,
+    /// Every track as a stem, not groups as one.
+    tracks: bool,
     span: Option<export::Span>,
     rate: Option<f64>,
 }
@@ -7779,6 +8033,8 @@ fn parse_args() -> Result<Args, String> {
     while let Some(arg) = it.next() {
         match arg.to_str() {
             Some("--export") => a.export = Some(it.next().ok_or("--export needs a file")?.into()),
+            Some("--stems") => a.stems = Some(it.next().ok_or("--stems needs a folder")?.into()),
+            Some("--tracks") => a.tracks = true,
             Some("--loop") => a.span = Some(export::Span::Loop),
             Some("--rate") => {
                 let v = it.next().ok_or("--rate needs a number")?;
@@ -7793,8 +8049,11 @@ fn parse_args() -> Result<Args, String> {
             _ => return Err("more than one project given".into()),
         }
     }
-    if a.export.is_none() && (a.span.is_some() || a.rate.is_some()) {
-        return Err("--loop and --rate go with --export".into());
+    if a.export.is_none() && a.stems.is_none() && (a.span.is_some() || a.rate.is_some()) {
+        return Err("--loop and --rate go with --export or --stems".into());
+    }
+    if a.stems.is_none() && a.tracks {
+        return Err("--tracks goes with --stems".into());
     }
     Ok(a)
 }
@@ -7805,7 +8064,9 @@ fn main() {
         std::process::exit(sat_plug::host::main(std::env::args().skip(2).collect()));
     }
     let args = parse_args().unwrap_or_else(|e| {
-        eprintln!("sat: {e}\nusage: sat [--export out.wav [--loop] [--rate hz]] [project.sat]");
+        eprintln!(
+            "sat: {e}\nusage: sat [--export out.wav] [--stems folder [--tracks]] [--loop] [--rate hz] [project.sat]"
+        );
         std::process::exit(2);
     });
     let arg = args.project.clone();
@@ -7825,16 +8086,28 @@ fn main() {
             (d.doc, Project::new(None, "demo set".into(), 0), Some(d.selected), d.sounds)
         }
     };
-    if let Some(out) = &args.export {
+    if args.export.is_some() || args.stems.is_some() {
         let span = args.span.unwrap_or(export::Span::Song);
         let rate = args.rate.unwrap_or(FALLBACK_RATE);
         let plugins = plugins::Hosts::for_render(&doc, rate, args.project.as_deref());
-        match export::export(&doc, pool.sounds(), &plugins, rate, span, out) {
-            Ok(secs) => eprintln!("exported {} ({secs:.1} s at {rate} Hz)", out.display()),
+        let stretches = sat_compile::Stretches::new();
+        let done = |r: Result<String, String>| match r {
+            Ok(what) => eprintln!("exported {what} at {rate} Hz)"),
             Err(e) => {
                 eprintln!("sat: export failed: {e}");
                 std::process::exit(1);
             }
+        };
+        if let Some(out) = &args.export {
+            let r = export::export(&doc, pool.sounds(), &plugins, &stretches, rate, span, out);
+            done(r.map(|secs| format!("{} ({secs:.1} s", out.display())));
+        }
+        if let Some(dir) = &args.stems {
+            let stems = if args.tracks { sat_compile::Stems::Tracks } else { sat_compile::Stems::Groups };
+            // plugins start afresh, as they do for the mix
+            let plugins = plugins::Hosts::for_render(&doc, rate, args.project.as_deref());
+            let r = export::export_stems(&doc, pool.sounds(), &plugins, &stretches, rate, span, stems, dir);
+            done(r.map(|(n, secs)| format!("{n} stems to {} ({secs:.1} s", dir.display())));
         }
         return;
     }
@@ -7948,6 +8221,7 @@ fn main() {
         input_failed: false,
         rec: None,
         quit: false,
+        notice: None,
     };
     let el = EventLoop::new().expect("event loop");
     app.playback.set_click(prefs.metronome, prefs.click_db);

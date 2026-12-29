@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use sat_compile::{NoPlugins, Plugins};
+use sat_compile::{NoPlugins, Plugins, Stretches};
 use sat_doc::*;
 use sat_engine::Command;
 use sat_plug::{PlugHost, Status};
@@ -72,7 +72,7 @@ fn play(
     blocks: usize,
     at: Option<(usize, ParamTarget, f32)>,
 ) -> (Vec<f32>, Duration) {
-    let c = sat_compile::compile_with_plugins(doc, RATE, BLOCK, sounds, plugins).unwrap();
+    let c = sat_compile::compile_with_plugins(doc, RATE, BLOCK, sounds, plugins, &Stretches::new()).unwrap();
     let start = c.sample(sat_doc::sat_time::Ticks::quarters(32));
     let cmd = at.as_ref().map(|(_, t, v)| c.param_command(t, *v).expect("a live parameter"));
     let (mut e, mut h) = sat_engine::engine(c.schedule, 8);
@@ -130,8 +130,11 @@ fn a_late_plugin_is_heard_in_time_with_the_other_tracks() {
     let host = PlugHost::spawn(exe, &[], "builtin:late-test", RATE, BLOCK).unwrap();
     assert_eq!(host.hello.latency as usize, late);
     let hosts = Offline(HashMap::from([(m, host)]));
-    let c = sat_compile::compile_with_plugins(&d.doc, RATE, BLOCK, d.sounds.sounds(), &hosts).unwrap();
-    let plain = sat_compile::compile_with_plugins(&d.doc, RATE, BLOCK, d.sounds.sounds(), &NoPlugins).unwrap();
+    let c =
+        sat_compile::compile_with_plugins(&d.doc, RATE, BLOCK, d.sounds.sounds(), &hosts, &Stretches::new()).unwrap();
+    let plain =
+        sat_compile::compile_with_plugins(&d.doc, RATE, BLOCK, d.sounds.sounds(), &NoPlugins, &Stretches::new())
+            .unwrap();
     let base = plain.schedule.latency();
     assert_eq!(c.schedule.latency(), base + late);
     drop(c);

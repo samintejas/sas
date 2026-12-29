@@ -84,6 +84,7 @@ fn renders_the_arrange_view() {
         file_menu: false,
         drag_clip: None,
         auto_point: None,
+        stretching: false,
     };
     let (w, h) = (1280u32, 800u32);
     let mut scene = vello::Scene::new();
@@ -163,6 +164,7 @@ fn renders_the_mixer() {
         file_menu: false,
         drag_clip: None,
         auto_point: None,
+        stretching: false,
     };
     let (w, h) = (1280u32, 800u32);
     let mut scene = vello::Scene::new();

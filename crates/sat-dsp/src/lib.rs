@@ -8,10 +8,13 @@
 
 pub mod bass808;
 pub mod drums;
+pub mod fft;
 pub mod fx;
 pub mod loudness;
 pub mod osc;
 pub mod scale;
+pub mod stretch;
+pub mod transcribe;
 
 use core::f32::consts::{PI, TAU};
 
