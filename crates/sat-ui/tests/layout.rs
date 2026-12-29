@@ -608,53 +608,59 @@ mod steps {
         assert!(lanes.iter().all(|l| l.hits == 0), "plain step rows");
         let track = d.doc.clips[&groove].track;
         assert_eq!((lane_name(&d.doc, track, 36), lane_name(&d.doc, track, 40)), ("kick".into(), "snare".into()));
-        // in a short panel the lanes scroll
-        let low = Rect::new(4.0, 640.0, 1436.0, 896.0);
-        assert!(geometry(&d.doc, Some(groove), None, low, &StepView::default()).unwrap().max_scroll > 0.0);
-        let row = g.lane_row(1).unwrap();
-        assert_eq!(row.cells.len(), PAGE);
-        let (step, r) = row.cells[5];
+        // one ring is picked: its steps, numbers and knobs show
+        let view = StepView { lane: 1, ..Default::default() };
+        let g = geometry(&d.doc, Some(groove), None, panel(), &view).unwrap();
+        assert_eq!((g.lane, g.tabs.len(), g.steps_at.len()), (1, 9, PAGE));
+        let (step, r) = g.steps_at[5];
         assert_eq!(step, 5);
         assert_eq!(g.hit(r.center()), StepHit::LaneCell { lane: 1, step: 5 });
-        assert_eq!(g.hit(row.fields[2].1.center()), StepHit::LaneField { lane: 1, key: "hits" });
-        assert_eq!(g.hit(row.mute.center()), StepHit::LaneMute(1));
-        assert_eq!(g.hit(row.remove.center()), StepHit::LaneRemove(1));
-        assert_eq!(g.hit(row.name.center()), StepHit::LaneName(1));
+        for (k, r) in &g.fields {
+            assert_eq!(g.hit(r.center()), StepHit::LaneField { lane: 1, key: k });
+        }
+        let tab = g.tabs[1];
+        assert_eq!(g.hit(tab.mute.center()), StepHit::LaneMute(1));
+        assert_eq!(g.hit(tab.remove.unwrap().center()), StepHit::LaneRemove(1));
+        assert_eq!(g.hit(tab.rect.center()), StepHit::LaneName(1));
+        assert!(g.tabs[0].remove.is_none(), "only the picked ring can go");
+        assert_eq!(g.hit(g.add_lane.unwrap().center()), StepHit::AddLane);
         assert_eq!(g.hit(g.pages[1].center()), StepHit::Page(1));
         assert_eq!(g.hit(g.inspect[2].1.center()), StepHit::Inspect(StepField::Ratchet));
-        let (c, rings) = g.dial.clone().unwrap();
-        assert_eq!(rings.len(), 9);
-        assert_eq!(g.hit(Point::new(c.x, c.y - rings[0])), StepHit::Dial(Some(0)));
+        // on the circle: the ring under the pointer and its step, from the top
+        let dial = g.dial.clone().unwrap().0;
+        assert_eq!(dial.rings.len(), 9);
+        let c = dial.center;
+        assert_eq!(g.hit(Point::new(c.x, c.y - dial.rings[0])), StepHit::Dial(Some((0, 0))));
+        assert_eq!(g.hit(Point::new(c.x + dial.rings[8], c.y)), StepHit::Dial(Some((8, 4))));
+        assert_eq!(g.hit(c), StepHit::Dial(None));
         // the second page shows steps 16..32, and an out-of-range page clamps
         let g2 = geometry(&d.doc, Some(groove), None, panel(), &StepView { page: 7, ..Default::default() }).unwrap();
-        assert_eq!(g2.page, 1);
-        assert_eq!(g2.lane_row(0).unwrap().cells[0].0, 16);
-        // cells never overlap and stay inside the panel
-        for l in &g.lanes {
-            for w in l.cells.windows(2) {
-                assert!(w[0].1.x1 < w[1].1.x0);
+        assert_eq!((g2.page, g2.steps_at[0].0), (1, 16));
+        let dial = g2.dial.clone().unwrap().0;
+        assert_eq!(g2.hit(Point::new(c.x, c.y + dial.rings[0])), StepHit::Dial(Some((0, 24))));
+        // nothing overlaps or leaves the panel
+        let all: Vec<Rect> = (g.steps_at.iter().map(|s| s.1))
+            .chain(g.tabs.iter().map(|t| t.rect))
+            .chain(g.fields.iter().map(|f| f.1))
+            .chain(g.inspect.iter().map(|f| f.1))
+            .chain(g.add_lane)
+            .collect();
+        for (i, a) in all.iter().enumerate() {
+            assert!(panel().inflate(0.5, 0.5).contains_rect(*a), "{a:?}");
+            for b in &all[i + 1..] {
+                let o = a.intersect(*b);
+                assert!(o.width() < 0.01 || o.height() < 0.01, "{a:?} {b:?}");
             }
-            assert!(l.cells.iter().all(|(_, c)| c.x1 <= panel().x1));
         }
-        // scrolled to the end, the last lane and the add button show
-        let end = StepView { scroll: 1e6, ..Default::default() };
-        let g3 = geometry(&d.doc, Some(groove), None, panel(), &end).unwrap();
-        assert!(g3.lane_row(8).unwrap().row.y1 <= g3.lanes_area.y1 + 0.5);
-        assert_eq!(g3.hit(g3.add_lane.unwrap().center()), StepHit::AddLane);
     }
 
     #[test]
-    fn lanes_and_dial_grow_with_the_panel() {
+    fn the_circle_grows_with_the_panel() {
         let d = fixture();
         let groove = clip(&d.doc, "groove");
         let tall = Rect::new(4.0, 300.0, 1436.0, 896.0);
-        let short = geometry(&d.doc, Some(groove), None, panel(), &StepView::default()).unwrap();
-        let big = geometry(&d.doc, Some(groove), None, tall, &StepView::default()).unwrap();
-        let h = |g: &sat_ui::steps::StepGeom| g.lanes[0].row.height();
-        assert!(h(&big) > h(&short));
-        assert_eq!(big.max_scroll, 0.0, "every lane fits");
-        assert_eq!(big.lanes.len(), 9);
-        assert!(big.dial.unwrap().1[0] > short.dial.unwrap().1[0]);
+        let ring = |r| geometry(&d.doc, Some(groove), None, r, &StepView::default()).unwrap().dial.unwrap().0.rings[0];
+        assert!(ring(tall) > ring(panel()));
     }
 
     #[test]
@@ -663,16 +669,13 @@ mod steps {
         let eu = clip(&d.doc, "euclid");
         let g = geometry(&d.doc, Some(eu), None, panel(), &StepView::default()).unwrap();
         assert_eq!(g.editor, Editor::Euclid);
-        assert_eq!(g.lanes.len(), 1);
+        assert_eq!(g.tabs.len(), 1);
         assert!(g.pages.is_empty());
-        let row = &g.lanes[0];
-        assert_eq!(row.cells.len(), 16);
-        let keys: Vec<&str> = row.fields.iter().map(|k| k.0).collect();
-        assert_eq!(keys, sat_ui::steps::FIELDS);
+        assert_eq!(g.steps_at.len(), 16);
         assert_eq!(g.hit(g.bake.unwrap().center()), StepHit::Bake);
         assert_eq!(g.hit(g.clear.unwrap().center()), StepHit::Clear);
         assert_eq!(g.hit(g.mode.unwrap().center()), StepHit::Mode);
-        assert_eq!(g.hit(row.cells[9].1.center()), StepHit::LaneCell { lane: 0, step: 9 });
+        assert_eq!(g.hit(g.steps_at[9].1.center()), StepHit::LaneCell { lane: 0, step: 9 });
         // the fixture's hand edits (step 3 added, step 9 removed) became step edits
         let on: Vec<i64> = sat_modules::effective_notes(&d.doc, g.module, eu).iter().map(|n| n.start.0 / 240).collect();
         assert_eq!(on, vec![0, 2, 3, 5, 7, 12, 14]);
@@ -788,7 +791,8 @@ mod patch {
         assert_eq!(l.hit(Point::new(out.x + 4.0, out.y + 3.0)), PatchHit::Out(pr.module, "notes"));
         assert_eq!(l.hit(pr.header.center()), PatchHit::Header(pr.module));
         let eu = cards[1];
-        assert_eq!(l.hit(eu.params[1].1.center()), PatchHit::Param(eu.module, "hits"));
+        let hits = eu.face.iter().find(|k| k.key == "hits").unwrap();
+        assert_eq!(l.hit(hits.center()), PatchHit::Param(eu.module, "hits"));
         assert_eq!(l.hit(eu.preview.unwrap().center()), PatchHit::Module(eu.module));
         assert!(cards[1].plays.is_none(), "the unwired euclid feeds nothing");
         assert_eq!(l.hit(Point::new(l.canvas.x1 - 400.0, l.canvas.y1 - 60.0)), PatchHit::Canvas);
@@ -1113,4 +1117,68 @@ mod quick {
         t.delete(true);
         assert_eq!((t.text.as_str(), t.at), ("a", 0));
     }
+}
+
+#[test]
+fn chords_sit_on_the_wheel_the_pads_and_their_own_time() {
+    use sat_modules::chords::{self, Step};
+    use sat_ui::chords::{ChordHit, ChordView, geometry};
+    let d = sat_ui::demo::demo();
+    let clip = d.doc.clips.values().find(|c| c.name == "chords").unwrap().id;
+    let r = Rect::new(0.0, 0.0, 1200.0, 300.0);
+    let view = ChordView { selected: Some(0), ..Default::default() };
+    let g = geometry(&d.doc, Some(clip), None, r, &view).unwrap();
+    // every chord of the key is on the wheel as its degree
+    let w = g.wheel.unwrap();
+    let mut degrees: Vec<u8> = (0..12)
+        .flat_map(|f| [w.spot(f, false), w.spot(f, true)])
+        .filter_map(|p| match g.hit(p) {
+            ChordHit::Pad(Step::Degree(n, 3)) => Some(n),
+            _ => None,
+        })
+        .collect();
+    degrees.sort();
+    assert_eq!(degrees.len(), 6, "all but the diminished one");
+    assert_eq!(g.hit(w.center), ChordHit::Nothing);
+    // what is drawn is what is hit, and nothing lies on another
+    for p in &g.pads {
+        assert_eq!(g.hit(p.rect.center()), ChordHit::Pad(p.step));
+    }
+    for (k, r) in &g.knobs {
+        assert_eq!(g.hit(r.center()), ChordHit::Knob(k));
+    }
+    for (k, r) in &g.drops {
+        assert_eq!(g.hit(r.center()), ChordHit::Drop(k));
+    }
+    for (h, r) in &g.buttons {
+        assert_eq!(g.hit(r.center()), *h);
+    }
+    for (i, r) in g.slots.iter().enumerate() {
+        assert_eq!(g.hit(r.center()), ChordHit::Slot(i));
+    }
+    assert_eq!(g.pad_for_key(1, 5), Some(Step::Degree(4, 4)));
+    assert_eq!(g.slots.len(), chords::progression(&d.doc, g.module, clip).len());
+    // a narrow editor gives up the wheel, not the chords
+    let g = geometry(&d.doc, Some(clip), None, Rect::new(0.0, 0.0, 700.0, 300.0), &view).unwrap();
+    assert!(g.wheel.is_none() && g.lane.width() > 200.0);
+    assert!(g.drops.iter().all(|(_, r)| r.x1 <= g.lane.x1));
+}
+
+#[test]
+fn overlapping_cards_part_and_the_rest_stay() {
+    use sat_ui::patch;
+    let mut d = sat_ui::demo::demo();
+    for t in d.doc.tracks.keys() {
+        assert!(patch::part(&d.doc, *t).is_empty(), "the demo's cards lie clear");
+    }
+    let track = d.doc.clips[&d.selected].track;
+    let zone = d.doc.tracks[&track].instrument_zone.unwrap();
+    let first = d.doc.modules_on(zone).next().unwrap().clone();
+    let pos = (first.pos.0 + 10.0, first.pos.1 + 5.0);
+    let (id, op) = sat_modules::add_module(&d.doc, zone, sat_modules::instrument::LFO, pos);
+    sat_doc::apply(&mut d.doc, op).unwrap();
+    assert!(!patch::part(&d.doc, track).is_empty());
+    patch::part_all(&mut d.doc);
+    assert!(patch::part(&d.doc, track).is_empty(), "once is enough");
+    assert_ne!(d.doc.modules[&id].pos, d.doc.modules[&first.id].pos);
 }

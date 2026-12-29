@@ -5,10 +5,11 @@
 use sat_doc::*;
 use sat_modules::groove;
 use sat_ui::context::{self as ctx, Act, ContextMenu};
-use sat_ui::face::{self, Ctl, Graph};
+use sat_ui::display;
+use sat_ui::face::{self, Control, Ctl, Graph};
 use vello::kurbo::{Point, Rect};
 
-use super::{App, PatchDrag, Target};
+use super::{App, Axis, HandleAxis, PatchDrag, Target};
 
 fn set(module: ModuleId, key: &str, value: f32) -> Op {
     Op::SetValue { target: ParamTarget::Module { module, param: key.into() }, value }
@@ -54,6 +55,54 @@ impl App {
             _ => return false,
         }
         true
+    }
+
+    /// A press on a module's display: it takes hold of the nearest handle.
+    pub fn press_display(&mut self, id: ModuleId, g: Control, pt: Point, double: bool) {
+        let doc = self.history.doc();
+        let (Some(m), Ctl::Graph(graph)) = (doc.modules.get(&id), g.ctl) else { return };
+        let near = display::handles(doc, m, graph, g.rect)
+            .into_iter()
+            .min_by(|a, b| (a.at - pt).hypot().total_cmp(&(b.at - pt).hypot()));
+        let Some(h) = near else { return };
+        let target = |k: &str| ParamTarget::Module { module: id, param: k.into() };
+        let Some(first) = h.x.or(h.y) else { return };
+        self.grid.knob = Some((id, first));
+        // mapping modes pick the control, a double click resets it
+        if self.midi_map.is_some() || self.learn {
+            return self.begin_drag(target(first), Axis::Vertical { travel: 1.0 }, false);
+        }
+        if double {
+            let keys = [h.x, h.y].into_iter().flatten();
+            let back = |k: &str| set(id, k, super::default_value(doc, &target(k)));
+            // one a macro drives stays where the macro has it
+            let ops = keys.filter(|k| sat_modules::macros::bound(doc, id, k).is_none()).map(back).collect();
+            return self.edit("reset", ops);
+        }
+        let axis = |k: &'static str| {
+            let target = match sat_modules::macros::bound(doc, id, k) {
+                Some((index, _)) => ParamTarget::Macro { zone: m.zone, index },
+                None => target(k),
+            };
+            let start = super::position_of(doc, &target);
+            HandleAxis { target, start, travel: display::travel(graph, k, g.rect) }
+        };
+        let (x, y) = (h.x.map(axis), h.y.map(axis));
+        self.history.begin_gesture("display");
+        self.grid_drag = Some(PatchDrag::Handle { from: pt, x, y });
+    }
+
+    /// Moves a display's handle to `pt`.
+    pub fn drag_display(&mut self, from: Point, x: Option<HandleAxis>, y: Option<HandleAxis>, pt: Point) {
+        let fine = if self.mods.shift_key() { 0.25 } else { 1.0 };
+        let d = (pt - from) * fine;
+        let doc = self.history.doc();
+        let to = |a: HandleAxis, by: f64| {
+            let value = super::value_at(doc, &a.target, (a.start + by / a.travel.max(1.0)).clamp(0.0, 1.0));
+            Op::SetValue { target: a.target, value }
+        };
+        let ops: Vec<Op> = x.map(|a| to(a, d.x)).into_iter().chain(y.map(|a| to(a, -d.y))).collect();
+        self.edit("display", ops);
     }
 
     /// Puts step `step` of a groove under `pt`.

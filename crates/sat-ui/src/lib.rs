@@ -20,6 +20,7 @@ pub mod context;
 pub mod controls;
 pub mod demo;
 pub mod demo_sounds;
+pub mod display;
 pub mod dock;
 pub mod face;
 pub mod fixture;

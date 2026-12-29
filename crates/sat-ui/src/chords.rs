@@ -1,11 +1,15 @@
-//! The chord builder's editor in the bottom panel: its knobs, the key's
-//! chords as pads (triads, sevenths, borrowed), common progressions, and the
-//! clip's progression as a lane of chord blocks.
+//! The chord builder's editor in the bottom panel, flat and edge to edge: a
+//! circle of fifths, the key's chords as a grid of pads (triads, sevenths,
+//! ninths, borrowed), the clip's progression with the notes each chord plays,
+//! and how it plays them under it.
 //!
-//! A pad plays its chord while it is held; with "write" on it also goes into
-//! the progression, replacing the selected chord or added after the last.
-//! Keys 1–7 play the triads (with shift the sevenths, with alt the borrowed
-//! chords) without writing.
+//! A chord on the wheel or a pad plays while it is held; with "write" on it
+//! also goes into the progression, replacing the selected chord or added after
+//! the last. The bar under a pad is how well its chord follows the current
+//! one. Keys 1–7 play the triads (with shift the sevenths, with alt the
+//! borrowed chords, with both the ninths) without writing.
+
+use std::f64::consts::{FRAC_PI_2, TAU};
 
 use sat_doc::sat_time::PPQ;
 use sat_doc::*;
@@ -19,25 +23,22 @@ use crate::paint::{Align, Painter, TextStyle};
 use crate::panel::TABS_H;
 use crate::piano_roll::{clip_bar, clip_playhead, tools_rect};
 
-/// Width of the knob card.
-pub const CARD_W: f64 = 330.0;
-/// Height of the body when the editor fits its content.
-pub const FIT_BODY_H: f64 = 252.0;
-/// Width of a pad row's label column.
-const ROW_LABEL_W: f64 = 84.0;
-/// Height of the progression lane.
-const LANE_H: f64 = 46.0;
-
-/// The pad rows' labels.
-pub const ROWS: [&str; 3] = ["triads", "sevenths", "borrowed"];
+/// The knobs down the right edge.
+pub const KNOBS: [&str; 4] = ["octave", "gate", "vel", "swing"];
+/// Width of the knobs.
+const KNOBS_W: f64 = 58.0;
+/// Height of the row of numerals over the pads and of the chords' names.
+const NAMES_H: f64 = 20.0;
+/// Height of the choices under the progression.
+const DROPS_H: f64 = 44.0;
+/// The wheel goes when the editor is narrower than this.
+const WHEEL_FROM: f64 = 860.0;
 
 /// What the chord editor shows besides the document.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChordView {
     /// The selected chord of the progression.
     pub selected: Option<usize>,
-    /// The progression preset on show.
-    pub preset: usize,
     /// Pads write into the progression (otherwise they only play).
     pub write: bool,
     /// The pad held down, lit while it plays.
@@ -46,7 +47,7 @@ pub struct ChordView {
 
 impl Default for ChordView {
     fn default() -> Self {
-        ChordView { selected: None, preset: 0, write: true, held: None }
+        ChordView { selected: None, write: true, held: None }
     }
 }
 
@@ -55,16 +56,16 @@ impl Default for ChordView {
 pub enum ChordHit {
     /// A knob, by parameter key.
     Knob(&'static str),
-    /// A chord pad.
+    /// A choice, by parameter key.
+    Drop(&'static str),
+    /// A chord on a pad or on the wheel.
     Pad(Step),
     /// A chord of the progression.
     Slot(usize),
-    /// The lane where there is no chord.
+    /// The progression where there is no chord.
     Lane,
-    /// Previous / next progression preset.
-    Preset(i32),
-    /// Lay the preset out over the clip.
-    Apply,
+    /// The list of ready-made progressions.
+    Presets,
     /// The write switch.
     Write,
     /// Empty the progression.
@@ -81,6 +82,67 @@ pub enum ChordHit {
     Nothing,
 }
 
+/// A chord on the grid.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pad {
+    /// Its chord.
+    pub step: Step,
+    /// 0 triads, 1 sevenths, 2 ninths, 3 borrowed.
+    pub row: usize,
+    /// The degree it stands on (0 the tonic).
+    pub col: usize,
+    /// Its place.
+    pub rect: Rect,
+}
+
+/// The circle of fifths: major chords outside, minor ones inside.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Wheel {
+    /// Its middle.
+    pub center: Point,
+    /// Radii: the hole, between the rings, the rim.
+    pub radii: [f64; 3],
+}
+
+impl Wheel {
+    fn new(r: Rect) -> Wheel {
+        let rim = r.width().min(r.height()) / 2.0 - 8.0;
+        Wheel { center: r.center(), radii: [rim * 0.4, rim * 0.68, rim] }
+    }
+
+    /// The chord under `pt`, as (fifths clockwise from c, on the minor ring).
+    fn at(&self, pt: Point) -> Option<(usize, bool)> {
+        let v = pt - self.center;
+        let d = v.hypot();
+        if d < self.radii[0] || d > self.radii[2] {
+            return None;
+        }
+        let turn = (v.y.atan2(v.x) + FRAC_PI_2).rem_euclid(TAU) / TAU * 12.0;
+        Some((turn.round() as usize % 12, d < self.radii[1]))
+    }
+
+    /// The middle of a chord's field.
+    pub fn spot(&self, fifths: usize, minor: bool) -> Point {
+        let r = if minor { self.radii[0] + self.radii[1] } else { self.radii[1] + self.radii[2] } / 2.0;
+        let a = fifths as f64 / 12.0 * TAU - FRAC_PI_2;
+        self.center + r * vello::kurbo::Vec2::from_angle(a)
+    }
+}
+
+/// The chord on a field of the wheel. Relative minors share a field's place,
+/// so a minor is a sixth over its major. A chord of the key is its degree
+/// (and follows the scale), any other is fixed.
+fn wheel_step(key: chords::Key, fifths: usize, minor: bool) -> Step {
+    let pc = (fifths * 7 + if minor { 9 } else { 0 }) % 12;
+    let root = ((pc + 12 - key.root as usize % 12) % 12) as u8;
+    let quality = if minor { chords::quality::MIN } else { chords::quality::MAJ };
+    let fixed = Step::Fixed(root, quality);
+    (0..key.degrees().len() as u8)
+        .map(|d| Step::Degree(d, 3))
+        .find(|s| s.resolve(key) == fixed.resolve(key))
+        .unwrap_or(fixed)
+}
+
 /// The chord editor's geometry for one clip.
 #[derive(Debug, Clone)]
 pub struct ChordGeom {
@@ -88,13 +150,19 @@ pub struct ChordGeom {
     pub clip: ClipId,
     /// The chord builder.
     pub module: ModuleId,
+    /// The key chords are in.
+    pub key: chords::Key,
+    /// The wheel, when there is room.
+    pub wheel: Option<Wheel>,
     /// Knobs, by parameter key.
     pub knobs: Vec<(&'static str, Rect)>,
+    /// Choices, by parameter key.
+    pub drops: Vec<(&'static str, Rect)>,
     /// Pads, row by row.
-    pub pads: Vec<(Step, usize, Rect)>,
-    /// The progression lane.
+    pub pads: Vec<Pad>,
+    /// The progression.
     pub lane: Rect,
-    /// The chords on the lane.
+    /// The chords on it.
     pub slots: Vec<Rect>,
     /// Buttons.
     pub buttons: Vec<(ChordHit, Rect)>,
@@ -103,11 +171,18 @@ pub struct ChordGeom {
 impl ChordGeom {
     /// What is under `pt`.
     pub fn hit(&self, pt: Point) -> ChordHit {
-        if let Some((k, _)) = self.knobs.iter().find(|(_, r)| r.contains(pt)) {
+        let over = |v: &[(&'static str, Rect)]| v.iter().find(|(_, r)| r.contains(pt)).map(|(k, _)| *k);
+        if let Some(k) = over(&self.knobs) {
             return ChordHit::Knob(k);
         }
-        if let Some((s, _, _)) = self.pads.iter().find(|(_, _, r)| r.contains(pt)) {
-            return ChordHit::Pad(*s);
+        if let Some(k) = over(&self.drops) {
+            return ChordHit::Drop(k);
+        }
+        if let Some((f, minor)) = self.wheel.and_then(|w| w.at(pt)) {
+            return ChordHit::Pad(wheel_step(self.key, f, minor));
+        }
+        if let Some(p) = self.pads.iter().find(|p| p.rect.contains(pt)) {
+            return ChordHit::Pad(p.step);
         }
         if let Some((h, _)) = self.buttons.iter().find(|(_, r)| r.contains(pt)) {
             return *h;
@@ -121,9 +196,11 @@ impl ChordGeom {
         ChordHit::Nothing
     }
 
-    /// The pad for key `digit` (1–7) in `row` (0 triads, 1 sevenths, 2 borrowed).
+    /// The pad for key `digit` (1–7) in `row` (0 triads, 1 sevenths, 2
+    /// ninths, 3 borrowed).
     pub fn pad_for_key(&self, row: usize, digit: usize) -> Option<Step> {
-        self.pads.iter().filter(|(_, r, _)| *r == row).nth(digit.checked_sub(1)?).map(|(s, _, _)| *s)
+        let col = digit.checked_sub(1)?;
+        self.pads.iter().find(|p| p.row == row && p.col == col).map(|p| p.step)
     }
 }
 
@@ -131,25 +208,6 @@ impl ChordGeom {
 pub fn builder(doc: &Document, clip: ClipId, pick: Option<ModuleId>) -> Option<&Module> {
     let m = doc.modules.get(&crate::panel::panel_source(doc, clip, pick)?)?;
     (m.kind == chords::CHORD_BUILDER).then_some(m)
-}
-
-/// How tall the editor is when it shows everything at its smallest (it
-/// stretches to any taller panel).
-pub fn fit_height() -> f64 {
-    TABS_H + FIT_BODY_H
-}
-
-fn tool_buttons(r: Rect, ty: f64) -> Vec<(ChordHit, Rect)> {
-    let b = |x0: f64, w: f64| Rect::new(x0, ty - 10.0, x0 + w, ty + 10.0);
-    let x = r.x0;
-    let mut v = vec![
-        (ChordHit::Write, b(x, 54.0)),
-        (ChordHit::Preset(-1), b(x + 210.0, 22.0)),
-        (ChordHit::Preset(1), b(x + 410.0, 22.0)),
-        (ChordHit::Apply, b(x + 438.0, 48.0)),
-    ];
-    v.push((ChordHit::Clear, b(r.x1 - 46.0, 46.0)));
-    v
 }
 
 /// Lays out the editor at `r` (the whole bottom panel) for `clip`.
@@ -162,76 +220,107 @@ pub fn geometry(
 ) -> Option<ChordGeom> {
     let clip = doc.clips.get(&clip?)?;
     let m = builder(doc, clip.id, pick)?;
-    let p = chords::Params::in_doc(doc, m);
-    let tools = tools_rect(r);
+    let key = chords::Params::in_doc(doc, m).key;
     let body = Rect::new(r.x0, r.y0 + TABS_H, r.x1, r.y1);
+    let progression = chords::progression(doc, m.id, clip.id);
     let mut g = ChordGeom {
         clip: clip.id,
         module: m.id,
+        key,
+        wheel: None,
         knobs: Vec::new(),
+        drops: Vec::new(),
         pads: Vec::new(),
         lane: Rect::ZERO,
         slots: Vec::new(),
-        buttons: tool_buttons(tools, tools.center().y),
+        buttons: Vec::new(),
     };
-    // knob card
-    let card = Rect::new(body.x0 + 8.0, body.y0 + 8.0, body.x0 + CARD_W, body.y1 - 8.0);
-    let params = sat_modules::params_of(&m.kind);
-    let cols = params.len().div_ceil(2).max(1);
-    let kw = (card.width() - 16.0) / cols as f64;
-    let kh = ((card.height() - 40.0) / 2.0).clamp(40.0, 72.0);
-    for (i, ps) in params.iter().enumerate() {
-        let (col, row) = ((i % cols) as f64, (i / cols) as f64);
-        let x = card.x0 + 8.0 + col * kw;
-        let y = card.y0 + 30.0 + row * kh;
-        g.knobs.push((ps.key, Rect::new(x, y, x + kw, y + kh)));
-    }
-    // pads
-    let area = Rect::new(card.x1 + 12.0, body.y0 + 8.0, body.x1 - 12.0, body.y1 - 8.0);
-    // pads and lane grow with the panel; the lane takes a share of the room
-    let lane_h = ((area.height() - 42.0) * 0.28).clamp(LANE_H, 2.4 * LANE_H);
-    let lane_top = area.y1 - lane_h - 12.0;
-    let rows = chords::pad_rows(p.key);
-    let pads_h = (lane_top - 30.0 - area.y0).max(60.0);
-    let rh = (pads_h / 3.0).min(2.0 * 46.0);
-    let px0 = area.x0 + ROW_LABEL_W;
-    let pw = ((area.x1 - px0) - 6.0 * 6.0) / 7.0;
-    for (ri, row) in rows.iter().enumerate() {
-        let y = area.y0 + ri as f64 * rh;
-        for (i, s) in row.iter().enumerate() {
-            let x = px0 + i as f64 * (pw + 6.0);
-            g.pads.push((*s, ri, Rect::new(x, y + 2.0, x + pw, y + rh - 3.0)));
+    // the header: writing and ready-made progressions left, the selected
+    // chord's buttons right
+    let tools = tools_rect(r);
+    let ty = tools.center().y;
+    let b = |x0: f64, w: f64| Rect::new(x0, ty - 10.0, x0 + w, ty + 10.0);
+    g.buttons.push((ChordHit::Write, b(tools.x0, 48.0)));
+    g.buttons.push((ChordHit::Presets, b(tools.x0 + 52.0, 104.0)));
+    let mut x = tools.x1 - 46.0;
+    g.buttons.push((ChordHit::Clear, b(x, 46.0)));
+    if view.selected.is_some_and(|i| i < progression.len()) {
+        for (h, w) in [
+            (ChordHit::Delete, 58.0),
+            (ChordHit::Length(1), 22.0),
+            (ChordHit::Length(-1), 22.0),
+            (ChordHit::Octave(1), 22.0),
+            (ChordHit::Octave(-1), 22.0),
+            (ChordHit::Invert, 50.0),
+        ] {
+            x -= w + if matches!(h, ChordHit::Length(-1) | ChordHit::Octave(-1)) { 1.0 } else { 5.0 };
+            // the pairs carry their name before them
+            g.buttons.push((h, b(x, w)));
+            if matches!(h, ChordHit::Length(-1) | ChordHit::Octave(-1)) {
+                x -= PAIR_NAME_W;
+            }
         }
     }
-    // the selected chord's tools, over the lane
-    let ty = lane_top - 13.0;
-    let mut x = area.x1;
-    for (h, w) in [
-        (ChordHit::Delete, 26.0),
-        (ChordHit::Length(1), 26.0),
-        (ChordHit::Length(-1), 26.0),
-        (ChordHit::Octave(1), 26.0),
-        (ChordHit::Octave(-1), 26.0),
-        (ChordHit::Invert, 40.0),
-    ] {
-        if view.selected.is_some() {
-            g.buttons.push((h, Rect::new(x - w, ty - 10.0, x, ty + 10.0)));
-        }
-        x -= w + 4.0;
+    // knobs down the right edge
+    let kx = body.x1 - KNOBS_W;
+    let kh = body.height() / KNOBS.len() as f64;
+    for (i, k) in KNOBS.iter().enumerate() {
+        let y = body.y0 + kh * i as f64;
+        g.knobs.push((k, Rect::new(kx, y, body.x1, y + kh)));
     }
-    // the progression lane
-    g.lane = Rect::new(px0, lane_top, area.x1, lane_top + lane_h);
+    // the wheel, then the pads
+    let mut x = body.x0;
+    if body.width() >= WHEEL_FROM {
+        let size = body.height().min(body.width() * 0.26);
+        g.wheel = Some(Wheel::new(Rect::new(x, body.y0, x + size, body.y1)));
+        x += size;
+    }
+    let cols = key.degrees().len();
+    let pw = ((body.width() * 0.34).min(64.0 * cols as f64) / cols as f64).floor();
+    let rows = chords::pad_rows(key);
+    let rh = (body.height() - NAMES_H) / rows.len() as f64;
+    let from = key.parallel();
+    for (row, steps) in rows.iter().enumerate() {
+        let y = body.y0 + NAMES_H + rh * row as f64;
+        for step in steps {
+            let col = match step {
+                Step::Degree(d, _) => *d as usize,
+                Step::Fixed(root, _) => from.degrees().iter().position(|d| d == root).unwrap_or(0),
+            };
+            let px = x + pw * col as f64;
+            g.pads.push(Pad { step: *step, row, col, rect: Rect::new(px, y, px + pw - 1.0, y + rh - 1.0) });
+        }
+    }
+    x += pw * cols as f64;
+    // the progression over its choices
+    g.lane = Rect::new(x, body.y0, kx, body.y1 - DROPS_H);
     let len = clip.length.0.max(1) as f64;
     let xt = |t: i64| g.lane.x0 + t as f64 / len * g.lane.width();
-    for s in chords::progression(doc, m.id, clip.id) {
+    for s in &progression {
         let (a, b) = (xt(s.start.0), xt((s.start.0 + s.len.0).min(clip.length.0)));
-        g.slots.push(Rect::new(a + 1.0, g.lane.y0 + 3.0, (b - 1.0).max(a + 4.0), g.lane.y1 - 3.0));
+        g.slots.push(Rect::new(a, g.lane.y0, (b - 1.0).max(a + 3.0), g.lane.y1));
+    }
+    let mut drops =
+        vec![("voicing", 64.0), ("rhythm", 90.0), ("strum", 52.0), ("bass", 72.0), ("lead", 44.0), ("key", 76.0)];
+    if own_key(m) {
+        drops.extend([("root", 40.0), ("scale", 82.0)]);
+    }
+    let total: f64 = drops.iter().map(|(_, w)| w + 4.0).sum::<f64>() + 12.0;
+    let squeeze = (g.lane.width() / total).min(1.0);
+    let mut x = g.lane.x0 + 8.0 * squeeze;
+    for (k, w) in drops {
+        g.drops.push((k, Rect::new(x, body.y1 - 27.0, x + w * squeeze, body.y1 - 5.0)));
+        x += (w + 4.0) * squeeze;
     }
     Some(g)
 }
 
-fn button(p: &mut Painter<'_>, th: &Theme, r: Rect, label: &str, on: bool) {
-    crate::area::button(p, th, r, label, on);
+/// Room for the name before a pair of buttons.
+const PAIR_NAME_W: f64 = 30.0;
+
+/// Does the module keep its own key instead of the project's?
+fn own_key(m: &Module) -> bool {
+    m.params.get("key").copied().unwrap_or(0.0) >= 0.5
 }
 
 /// Draws the chord editor for the selected clip and returns its geometry.
@@ -253,193 +342,198 @@ pub fn draw(
     let params = chords::Params::in_doc(doc, m);
     let key = params.key;
     let col = th.track(clip_ref.color.0);
-    let tools = tools_rect(r);
-    let ty = tools.center().y;
-    let small = |col: Rgba| TextStyle::mono(11.0, col);
+    let body = Rect::new(r.x0, r.y0 + TABS_H, r.x1, r.y1);
+    let small = |ink: Rgba| TextStyle::mono(9.5, ink);
     let progression = chords::progression(doc, g.module, g.clip);
-    for (h, br) in &g.buttons {
-        match h {
-            ChordHit::Write => button(p, th, *br, "write", view.write),
-            ChordHit::Preset(d) => button(p, th, *br, if *d < 0 { "‹" } else { "›" }, false),
-            ChordHit::Apply => button(p, th, *br, "apply", false),
-            ChordHit::Clear => button(p, th, *br, "clear", false),
-            ChordHit::Invert => button(p, th, *br, "inv", false),
-            ChordHit::Octave(d) => button(p, th, *br, if *d < 0 { "o-" } else { "o+" }, false),
-            ChordHit::Length(d) => button(p, th, *br, if *d < 0 { "-" } else { "+" }, false),
-            ChordHit::Delete => button(p, th, *br, "×", false),
-            _ => {}
+    let playhead = clip_playhead(doc, clip_ref, tr);
+    draw_buttons(p, th, &g, view);
+    // the chord the pads are read against: held, selected, else the last
+    let picked = view.selected.and_then(|i| progression.get(i)).map(Step::of);
+    let now = view.held.or(picked).or_else(|| progression.last().map(Step::of));
+    let lit = view.held.or(picked);
+    if let Some(w) = &g.wheel {
+        draw_wheel(p, th, w, key, now, lit, col);
+    }
+    // pads
+    let Some(first) = g.pads.first().map(|p| p.rect) else { return Some(g) };
+    p.vline(first.x0 - 1.0, body.y0, body.y1, c.border_default);
+    for pad in g.pads.iter().filter(|p| p.row == 0) {
+        let roman = chords::roman(key, pad.step.resolve(key));
+        let ty = body.y0 + NAMES_H / 2.0;
+        p.text(pad.rect.center().x, ty, &roman, &small(c.text_secondary), Align::Center);
+    }
+    for pad in &g.pads {
+        let chord = pad.step.resolve(key);
+        let on = lit.is_some_and(|s| s.resolve(key) == chord);
+        p.rect(pad.rect, if on { col } else { th.tint(if pad.row == 3 { 5 } else { 10 }) });
+        let ink = match (on, pad.row) {
+            (true, _) => th.on_color,
+            (_, 3) => c.text_secondary,
+            _ => c.text_strong,
+        };
+        let st = TextStyle::mono(10.5, ink);
+        let name = chords::name(key, chord);
+        let w = (p.fonts.measure(&name, &st) as f64).min(pad.rect.width() - 4.0);
+        p.text_fit(pad.rect.center().x - w / 2.0, pad.rect.center().y, &name, &st, pad.rect.width() - 2.0);
+        // how well it follows
+        let k = now.map_or(0.0, |n| chords::follows(key, n, pad.step)) as f64;
+        if k > 0.0 && !on {
+            let y = pad.rect.y1;
+            p.rect(Rect::new(pad.rect.x0, y - 2.0, pad.rect.x0 + pad.rect.width() * k, y), col);
         }
     }
-    // key and preset
-    let write = g.buttons.iter().find(|(h, _)| *h == ChordHit::Write).map(|(_, r)| *r).unwrap();
-    let from = if m.params.get("key").copied().unwrap_or(0.0) < 0.5 { "project" } else { "own" };
-    let kx = write.x1 + 14.0;
-    let w = p.text(kx, ty, "key", &small(c.text_secondary), Align::Left);
-    let w2 = p.text(kx + w + 6.0, ty, &key.label(), &TextStyle::mono(12.0, c.text_strong), Align::Left);
-    p.text(kx + w + w2 + 12.0, ty, from, &small(c.text_secondary.alpha(0.7)), Align::Left);
-    if let (Some((_, a)), Some((_, b))) = (
-        g.buttons.iter().find(|(h, _)| *h == ChordHit::Preset(-1)),
-        g.buttons.iter().find(|(h, _)| *h == ChordHit::Preset(1)),
-    ) {
-        let (name, _) = chords::PROGRESSIONS[view.preset % chords::PROGRESSIONS.len()];
-        let mid = Rect::new(a.x1 + 4.0, a.y0, b.x0 - 4.0, a.y1);
-        p.rrect(mid, 4.0, c.bg_field);
-        p.text_fit(mid.x0 + 8.0, ty, name, &TextStyle::mono(11.5, c.text_strong), mid.width() - 12.0);
+    draw_progression(p, th, clip_ref, &g, &params, &progression, view, playhead, col);
+    // the choices
+    let foot = Rect::new(g.lane.x0, g.lane.y1, g.lane.x1, body.y1);
+    p.hline(foot.x0, foot.x1, foot.y0, c.border_default);
+    for (k, dr) in &g.drops {
+        let spec = sat_modules::spec(&m.kind, k).unwrap();
+        let v = sat_modules::macros::value(doc, m.id, k).unwrap_or(spec.default);
+        p.text_fit(dr.x0, dr.y0 - 8.0, spec.label, &small(c.text_secondary), dr.width());
+        crate::face::drop_box(p, th, *dr, "", &spec.show(v));
     }
-    // knob card
-    let card = Rect::new(r.x0 + 8.0, r.y0 + TABS_H + 8.0, r.x0 + CARD_W, r.y1 - 8.0);
-    p.rrect(card, 6.0, c.bg_field);
-    p.rrect_stroke(card.inset(-0.5), 6.0, 1.0, c.border_default);
-    p.text(card.x0 + 12.0, card.y0 + 16.0, &m.name, &TextStyle::mono(12.0, c.text_max).medium(), Align::Left);
-    let n = progression.len();
-    let sub = match n {
-        0 => "no chords yet".to_string(),
-        1 => "1 chord".to_string(),
-        n => format!("{n} chords"),
-    };
-    p.text(card.x1 - 12.0, card.y0 + 16.0, &sub, &small(c.text_secondary), Align::Right);
-    let follows = from == "project";
+    // knobs
+    p.vline(body.x1 - KNOBS_W - 1.0, body.y0, body.y1, c.border_default);
     for (k, kr) in &g.knobs {
         let spec = sat_modules::spec(&m.kind, k).unwrap();
         let v = sat_modules::macros::value(doc, m.id, k).unwrap_or(spec.default);
-        let dim = follows && (*k == "root" || *k == "scale");
-        let kc = if dim { c.text_secondary } else { col };
-        p.text(kr.center().x, kr.y0 + 6.0, spec.label, &TextStyle::mono(10.5, c.text_secondary), Align::Center);
-        let size = (kr.height() - 30.0).clamp(18.0, 30.0);
-        controls::knob(p, th, Point::new(kr.center().x, kr.y0 + 14.0 + size / 2.0), size, spec.pos(v), kc);
-        let vy = (kr.y0 + 20.0 + size).min(kr.y1 - 4.0);
-        let shown = if dim { "–".to_string() } else { spec.show(v) };
-        p.text_fit(kr.x0 + 2.0, vy, &shown, &TextStyle::mono(11.0, c.text_strong), kr.width() - 4.0);
-    }
-    // pad rows
-    let selected_step = view.selected.and_then(|i| progression.get(i)).map(Step::of);
-    for (ri, label) in ROWS.iter().enumerate() {
-        if let Some((_, _, first)) = g.pads.iter().find(|(_, r, _)| *r == ri) {
-            let hint = match ri {
-                0 => "1-7",
-                1 => "shift",
-                _ => "alt",
-            };
-            p.text(first.x0 - ROW_LABEL_W, first.center().y - 6.0, label, &small(c.text_secondary), Align::Left);
-            p.text(
-                first.x0 - ROW_LABEL_W,
-                first.center().y + 7.0,
-                hint,
-                &TextStyle::mono(10.0, c.text_secondary.alpha(0.6)),
-                Align::Left,
-            );
-        }
-    }
-    for (i, (s, ri, pr)) in g.pads.iter().enumerate() {
-        let chord = s.resolve(key);
-        let held = view.held == Some(*s);
-        let used = progression.iter().any(|x| Step::of(x).resolve(key) == chord);
-        let base = if held { col } else { th.grey(0x1b).mix(col, if used { 0.82 } else { 1.0 }) };
-        p.rrect(*pr, 5.0, base);
-        let edge = if selected_step == Some(*s) { c.text_max.alpha(0.9) } else { th.tint(18) };
-        p.rrect_stroke(pr.inset(-0.5), 5.0, 1.0, edge);
-        let fg = if held { th.on_color } else { c.text_max };
-        let sub = if held { th.on_color.alpha(0.75) } else { c.text_secondary };
-        let roman = chords::roman(key, chord);
-        let name = chords::name(key, chord);
-        let two = pr.height() >= 30.0;
-        if two {
-            p.text_fit(
-                pr.x0 + 8.0,
-                pr.center().y - 7.0,
-                &roman,
-                &TextStyle::sans(13.0, fg).medium(),
-                pr.width() - 22.0,
-            );
-            p.text_fit(pr.x0 + 8.0, pr.center().y + 8.0, &name, &TextStyle::mono(10.5, sub), pr.width() - 10.0);
-        } else {
-            p.text_fit(
-                pr.x0 + 6.0,
-                pr.center().y,
-                &format!("{roman} {name}"),
-                &TextStyle::mono(10.5, fg),
-                pr.width() - 8.0,
-            );
-        }
-        let idx = g.pads[..i].iter().filter(|(_, r, _)| r == ri).count();
-        if idx < 7 {
-            p.text(
-                pr.x1 - 6.0,
-                pr.y0 + 8.0,
-                &(idx + 1).to_string(),
-                &TextStyle::mono(9.5, sub.alpha(0.6)),
-                Align::Right,
-            );
-        }
-    }
-    // progression lane
-    let lane = g.lane;
-    p.text(lane.x0 - ROW_LABEL_W, lane.y0 - 13.0, "progression", &small(c.text_secondary), Align::Left);
-    let hint = if view.selected.is_some() {
-        "a pad replaces the selected chord"
-    } else if view.write {
-        "click a pad to add it · click a chord to select it"
-    } else {
-        "pads play only · turn write on to build"
-    };
-    p.text(lane.x0, lane.y0 - 13.0, hint, &TextStyle::mono(10.5, c.text_secondary.alpha(0.7)), Align::Left);
-    p.rrect(lane, 5.0, c.bg_well);
-    let len = clip_ref.length.0.max(1);
-    let bars = (len + PPQ * 4 - 1) / (PPQ * 4);
-    for b in 0..=bars {
-        let x = lane.x0 + (b * PPQ * 4) as f64 / len as f64 * lane.width();
-        if x <= lane.x1 + 0.5 {
-            p.vline(x, lane.y0, lane.y1, th.tint(16));
-            if b < bars {
-                p.text(
-                    x + 3.0,
-                    lane.y1 + 8.0,
-                    &(b + 1).to_string(),
-                    &TextStyle::mono(9.5, c.text_secondary.alpha(0.6)),
-                    Align::Left,
-                );
-            }
-        }
-    }
-    let voiced = chords::voiced(&params, &progression);
-    for (i, (s, sr)) in progression.iter().zip(&g.slots).enumerate() {
-        let chord = Step::of(s).resolve(key);
-        let sel = view.selected == Some(i);
-        p.rrect(*sr, 4.0, col.mix(th.on_color, if sel { 1.0 } else { 0.7 }));
-        if sel {
-            p.rrect_stroke(sr.inset(-1.0), 4.0, 1.5, c.text_max);
-        }
-        let fg = if sel { th.on_color } else { c.text_max };
-        let mut label = chords::name(key, chord);
-        if s.inversion > 0 && !params.lead {
-            label.push_str(&format!(" /{}", s.inversion));
-        }
-        p.text_fit(sr.x0 + 6.0, sr.y0 + 11.0, &label, &TextStyle::mono(11.5, fg).medium(), sr.width() - 8.0);
-        let roman = chords::roman(key, chord);
-        let sub = if sel { th.on_color.alpha(0.7) } else { c.text_secondary };
-        p.text_fit(sr.x0 + 6.0, sr.y0 + 25.0, &roman, &TextStyle::mono(10.0, sub), sr.width() - 8.0);
-        // a sketch of the voicing: each note a tick by pitch
-        if let Some((v, _)) = voiced.get(i) {
-            let (lo, hi) = (36.0, 96.0);
-            for pitch in v {
-                let k = ((*pitch as f64 - lo) / (hi - lo)).clamp(0.0, 1.0);
-                let y = sr.y1 - 3.0 - k * (sr.height() - 6.0);
-                p.rect(Rect::new(sr.x1 - 16.0, y - 0.75, sr.x1 - 6.0, y + 0.75), fg.alpha(0.55));
-            }
-        }
-    }
-    if progression.is_empty() {
-        p.text(
-            lane.center().x,
-            lane.center().y,
-            "no chords: click pads, or pick a progression and apply",
-            &small(c.text_secondary.alpha(0.6)),
-            Align::Center,
-        );
-    }
-    if let Some(t) = clip_playhead(doc, clip_ref, tr) {
-        let x = lane.x0 + t.0 as f64 / len as f64 * lane.width();
-        p.vline(x, lane.y0, lane.y1, c.text_max);
+        controls::knob_at(p, th, *kr, spec.label, spec.pos(v), &spec.show(v), c.text_strong);
     }
     Some(g)
+}
+
+fn draw_buttons(p: &mut Painter<'_>, th: &Theme, g: &ChordGeom, view: &ChordView) {
+    let name = |p: &mut Painter<'_>, r: Rect, s: &str| {
+        p.text(r.x0 - 5.0, r.center().y, s, &TextStyle::mono(9.5, th.c.text_secondary), Align::Right);
+    };
+    for (h, r) in &g.buttons {
+        let label = match h {
+            ChordHit::Write => "write",
+            ChordHit::Clear => "clear",
+            ChordHit::Invert => "invert",
+            ChordHit::Delete => "remove",
+            ChordHit::Octave(-1) | ChordHit::Length(-1) => "−",
+            ChordHit::Octave(_) | ChordHit::Length(_) => "+",
+            _ => "",
+        };
+        match h {
+            ChordHit::Presets => crate::face::drop_box(p, th, *r, "", "progressions"),
+            _ => crate::area::button(p, th, *r, label, *h == ChordHit::Write && view.write),
+        }
+        match h {
+            ChordHit::Octave(-1) => name(p, *r, "oct"),
+            ChordHit::Length(-1) => name(p, *r, "beat"),
+            _ => {}
+        }
+    }
+}
+
+/// Draws the circle of fifths: the key's chords lit, the current one filled,
+/// its best followers with a rim, the current chord's name in the middle.
+fn draw_wheel(
+    p: &mut Painter<'_>,
+    th: &Theme,
+    w: &Wheel,
+    key: chords::Key,
+    now: Option<Step>,
+    lit: Option<Step>,
+    col: Rgba,
+) {
+    let c = &th.c;
+    let minor_third = |s: Step| {
+        let ch = s.resolve(key);
+        (ch.root, chords::QUALITIES[ch.quality as usize].intervals.get(1) == Some(&3))
+    };
+    let current = now.map(minor_third);
+    let sweep = TAU / 12.0;
+    for minor in [false, true] {
+        let (r0, r1) = if minor { (w.radii[0], w.radii[1]) } else { (w.radii[1], w.radii[2]) };
+        for f in 0..12 {
+            let step = wheel_step(key, f, minor);
+            let mine = matches!(step, Step::Degree(..));
+            let on = current == Some(minor_third(step));
+            let fill = match (on, mine) {
+                (true, _) => col.alpha(if lit.is_some() { 1.0 } else { 0.55 }),
+                (_, true) => th.tint(30),
+                _ => th.tint(8),
+            };
+            let a = f as f64 * sweep - FRAC_PI_2 - sweep / 2.0;
+            let gap = 1.0 / r1;
+            p.arc_flat(w.center, (r0 + r1) / 2.0, a + gap, sweep - 2.0 * gap, r1 - r0 - 1.5, fill);
+            let k = now.map_or(0.0, |n| chords::follows(key, n, step)) as f64;
+            if k > 0.0 && !on {
+                p.arc_flat(w.center, r1 - 2.0, a + gap, (sweep - 2.0 * gap) * k, 2.5, col);
+            }
+            let ink = match (on, mine) {
+                (true, _) => th.on_color,
+                (_, true) => c.text_max,
+                _ => c.text_secondary,
+            };
+            let size = if w.radii[2] > 90.0 { 10.5 } else { 9.0 };
+            let name = chords::name(key, step.resolve(key));
+            p.text(w.spot(f, minor).x, w.spot(f, minor).y, &name, &TextStyle::mono(size, ink), Align::Center);
+        }
+    }
+    let name = now.map_or(String::new(), |s| chords::name(key, s.resolve(key)));
+    p.text(w.center.x, w.center.y - 6.0, &name, &TextStyle::sans(14.0, c.text_max).medium(), Align::Center);
+    let st = TextStyle::mono(9.5, c.text_secondary);
+    p.text(w.center.x, w.center.y + 10.0, &key.label(), &st, Align::Center);
+}
+
+/// Draws the clip's chords: their names over the notes each one plays.
+#[allow(clippy::too_many_arguments)]
+fn draw_progression(
+    p: &mut Painter<'_>,
+    th: &Theme,
+    clip: &Clip,
+    g: &ChordGeom,
+    params: &chords::Params,
+    progression: &[ChordSlot],
+    view: &ChordView,
+    playhead: Option<sat_doc::sat_time::Ticks>,
+    col: Rgba,
+) {
+    let c = &th.c;
+    let lane = g.lane;
+    let names = lane.y0 + NAMES_H;
+    p.vline(lane.x0 - 1.0, lane.y0, lane.y1 + DROPS_H, c.border_default);
+    let len = clip.length.0.max(1);
+    let xt = |t: i64| lane.x0 + t as f64 / len as f64 * lane.width();
+    let voiced = chords::voiced(params, progression);
+    let notes = |i: usize| voiced.get(i).into_iter().flat_map(|(v, bass)| v.iter().chain(bass).copied());
+    let all = || (0..voiced.len()).flat_map(notes);
+    let (lo, hi) = (all().min().unwrap_or(48), all().max().unwrap_or(72));
+    let area = Rect::new(lane.x0, names + 8.0, lane.x1, lane.y1 - 8.0);
+    let px = area.height() / (hi - lo + 1).max(12) as f64;
+    for (i, (s, sr)) in progression.iter().zip(&g.slots).enumerate() {
+        let on = view.selected == Some(i);
+        let plays = playhead.is_some_and(|t| t.0 >= s.start.0 && t.0 < s.start.0 + s.len.0);
+        let chord = Step::of(s).resolve(params.key);
+        p.rect(Rect::new(sr.x0, lane.y0, sr.x1, names - 1.0), if on { col } else { th.tint(16) });
+        p.rect(Rect::new(sr.x0, names, sr.x1, sr.y1), th.tint(if i % 2 == 0 { 5 } else { 9 }));
+        let ink = if on { th.on_color } else { c.text_max };
+        let mut name = chords::name(params.key, chord);
+        if s.inversion > 0 && !params.lead {
+            name.push_str(&format!(" /{}", s.inversion));
+        }
+        let y = lane.y0 + NAMES_H / 2.0;
+        p.text_fit(sr.x0 + 6.0, y, &name, &TextStyle::mono(11.0, ink).medium(), sr.width() - 8.0);
+        for n in notes(i) {
+            let y = area.y1 - (n - lo) as f64 * px - px / 2.0;
+            let h = (px * 0.7).clamp(2.0, 5.0) / 2.0;
+            let fill = if plays { c.text_max } else { col.alpha(if on { 1.0 } else { 0.6 }) };
+            p.rect(Rect::new(sr.x0 + 1.0, y - h, (sr.x1 - 1.0).max(sr.x0 + 2.0), y + h), fill);
+        }
+    }
+    for b in 1..(len + PPQ * 4 - 1) / (PPQ * 4) {
+        p.vline(xt(b * PPQ * 4), names, lane.y1, th.tint(20));
+    }
+    if progression.is_empty() {
+        let text = "no chords yet: click one on the wheel or the pads, or pick a progression";
+        let st = TextStyle::sans(12.0, c.text_secondary);
+        p.text_fit(lane.x0 + 12.0, lane.center().y, text, &st, lane.width() - 20.0);
+    }
+    if let Some(t) = playhead {
+        p.vline(xt(t.0), lane.y0, lane.y1, c.text_max);
+    }
 }

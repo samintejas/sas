@@ -974,7 +974,8 @@ fn module_ops(
         let (id, op) = sat_modules::add_module(doc, g, kind, (x, a.pos.1));
         let mut ops = vec![op];
         // what is to the right makes room, if it is in the way
-        let step = patch::CARD_W as f32 + GAP;
+        let new = sat_doc::Module { id, zone: g, kind: kind.into(), ..a.clone() };
+        let step = patch::card_w(&new) as f32 + GAP;
         let right: Vec<_> = doc.modules_on(g).filter(|m| m.id != a.id && m.pos.0 >= x - GAP).collect();
         if right.iter().any(|m| m.pos.0 < x + step) {
             ops.extend(right.iter().map(|m| Op::MoveModule { id: m.id, pos: (m.pos.0 + step, m.pos.1) }));
@@ -1067,10 +1068,7 @@ mod tests {
         };
         assert!(feeds(&doc, id));
         // nothing lies on top of it
-        let me = doc.modules[&id].pos;
-        assert!(
-            doc.modules_on(fx).all(|m| m.id == id || (m.pos.0 - me.0).abs() >= patch::CARD_W as f32 || m.pos.1 != me.1)
-        );
+        assert!(patch::part(&doc, t).is_empty());
         // settings come with it
         let s = SETTINGS.iter().position(|s| !s.knobs.is_empty()).unwrap();
         let (id, ops) = module_ops(&doc, t, SETTINGS[s].kind, Some(s), None, Some((40.0, 60.0))).unwrap();
