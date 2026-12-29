@@ -142,6 +142,8 @@ pub(crate) struct Window {
 impl Window {
     pub(crate) fn parent(&self) -> Result<Parent, String> {
         match self.win.window_handle().map_err(|e| e.to_string())?.as_raw() {
+            // (a C long, which is not as long everywhere)
+            #[allow(clippy::unnecessary_cast)]
             RawWindowHandle::Xlib(h) => Ok(Parent::X11(h.window as u32)),
             RawWindowHandle::Xcb(h) => Ok(Parent::X11(h.window.get())),
             RawWindowHandle::Win32(h) => Ok(Parent::Win32(h.hwnd.get())),
