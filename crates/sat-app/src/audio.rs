@@ -57,6 +57,10 @@ pub struct Health {
     peak: AtomicU32,
     /// The callback runs at real-time priority.
     realtime: AtomicBool,
+    /// The device is gone or its stream no longer runs.
+    lost: AtomicBool,
+    /// Callbacks so far.
+    calls: AtomicU32,
 }
 
 impl Health {
@@ -69,6 +73,17 @@ impl Health {
     /// budget), and resets it.
     pub fn take_peak(&self) -> f32 {
         self.peak.swap(0, Ordering::Relaxed) as f32 / 1000.0
+    }
+
+    /// The stream has ended by itself: the device was unplugged, or the
+    /// sound server went away.
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+
+    /// Callbacks so far; one that stands still is a stream that hangs.
+    pub fn calls(&self) -> u32 {
+        self.calls.load(Ordering::Relaxed)
     }
 
     /// The last callback's load (1.0 = the whole budget).
@@ -174,27 +189,46 @@ pub fn start(engine: Engine, max_block: usize, buffer: Option<u32>, midi: Option
     let host = cpal::default_host();
     let dev = host.default_output_device().ok_or("no output device")?;
     let supported = dev.default_output_config().map_err(|e| e.to_string())?;
-    if supported.sample_format() != cpal::SampleFormat::F32 {
-        return Err(format!("unsupported output format {:?}", supported.sample_format()));
-    }
+    let format = supported.sample_format();
     let mut config: cpal::StreamConfig = supported.config();
     config.buffer_size = buffer_size(buffer, supported.buffer_size());
     let threads = engine.workers() + 1;
     // the engine comes back on failure, so the default can be tried with it
     let slot = Arc::new(std::sync::Mutex::new(Some((engine, midi))));
-    let out = match open(&dev, config, max_block, &slot) {
+    let out = match open(&dev, format, config, max_block, &slot) {
         Ok(out) => Ok(out),
         Err(e) if config.buffer_size != cpal::BufferSize::Default => {
             eprintln!("audio: buffer {:?} refused ({e}); using the device default", config.buffer_size);
             config.buffer_size = cpal::BufferSize::Default;
-            open(&dev, config, max_block, &slot)
+            open(&dev, format, config, max_block, &slot)
         }
         Err(e) => Err(e),
     };
     out.map(|o| Output { threads, ..o })
 }
 
-fn open(dev: &cpal::Device, config: cpal::StreamConfig, max_block: usize, slot: &Slot) -> Result<Output, String> {
+fn open(
+    dev: &cpal::Device,
+    format: cpal::SampleFormat,
+    config: cpal::StreamConfig,
+    max_block: usize,
+    slot: &Slot,
+) -> Result<Output, String> {
+    match format {
+        cpal::SampleFormat::F32 => open_as::<f32>(dev, config, max_block, slot),
+        cpal::SampleFormat::I16 => open_as::<i16>(dev, config, max_block, slot),
+        cpal::SampleFormat::I32 => open_as::<i32>(dev, config, max_block, slot),
+        cpal::SampleFormat::U16 => open_as::<u16>(dev, config, max_block, slot),
+        f => Err(format!("unsupported output format {f:?}")),
+    }
+}
+
+fn open_as<T: cpal::SizedSample + cpal::FromSample<f32>>(
+    dev: &cpal::Device,
+    config: cpal::StreamConfig,
+    max_block: usize,
+    slot: &Slot,
+) -> Result<Output, String> {
     let channels = config.channels as usize;
     let sample_rate = config.sample_rate as f64;
     let name = dev.description().map(|d| d.to_string()).unwrap_or_else(|_| "output".into());
@@ -219,8 +253,9 @@ fn open(dev: &cpal::Device, config: cpal::StreamConfig, max_block: usize, slot: 
     let stream = dev
         .build_output_stream(
             config,
-            move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+            move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
                 let t0 = Instant::now();
+                h_cb.calls.fetch_add(1, Ordering::Relaxed);
                 if !promoted {
                     promoted = true;
                     h_cb.realtime.store(promote(), Ordering::Relaxed);
@@ -233,7 +268,7 @@ fn open(dev: &cpal::Device, config: cpal::StreamConfig, max_block: usize, slot: 
                     midi_in = m;
                 }
                 let Some(engine) = engine.as_mut() else {
-                    data.fill(0.0);
+                    data.fill(T::EQUILIBRIUM);
                     return;
                 };
                 if input.is_none()
@@ -280,11 +315,12 @@ fn open(dev: &cpal::Device, config: cpal::StreamConfig, max_block: usize, slot: 
                     for k in 0..n {
                         let frame = &mut data[(done + k) * channels..(done + k + 1) * channels];
                         for (ch, s) in frame.iter_mut().enumerate() {
-                            *s = match ch {
-                                0 => left[k],
-                                1 => right[k],
+                            // past full scale the device clips anyway; some wrap round
+                            *s = T::from_sample_(match ch {
+                                0 => left[k].clamp(-1.0, 1.0),
+                                1 => right[k].clamp(-1.0, 1.0),
                                 _ => 0.0,
-                            };
+                            });
                         }
                     }
                     done += n;
@@ -296,6 +332,12 @@ fn open(dev: &cpal::Device, config: cpal::StreamConfig, max_block: usize, slot: 
                 cpal::ErrorKind::Xrun => {
                     h_err.xruns.fetch_add(1, Ordering::Relaxed);
                 }
+                // these leave the stream running
+                cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied => {}
+                cpal::ErrorKind::DeviceNotAvailable
+                | cpal::ErrorKind::HostUnavailable
+                | cpal::ErrorKind::StreamInvalidated => h_err.lost.store(true, Ordering::Relaxed),
+                // the watch on the callback count notices if this one ends it
                 _ => eprintln!("audio error: {e}"),
             },
             None,

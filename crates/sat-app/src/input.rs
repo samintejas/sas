@@ -3,7 +3,7 @@
 //! tests). Frames reach the app through a lock-free ring, as stereo pairs.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -23,6 +23,7 @@ pub struct Input {
     pub rate: f32,
     /// Device description, for logs.
     pub name: String,
+    lost: Arc<AtomicBool>,
     _source: Source,
 }
 
@@ -69,7 +70,8 @@ impl Input {
             }
         });
         let latency_us = Arc::new(AtomicU32::new(0));
-        Ok(Input { frames: rx, monitor: Some(mrx), latency_us, rate, name, _source: Source::File(h) })
+        let lost = Arc::new(AtomicBool::new(false));
+        Ok(Input { frames: rx, monitor: Some(mrx), latency_us, rate, name, lost, _source: Source::File(h) })
     }
 
     fn device() -> Result<Input, String> {
@@ -82,7 +84,8 @@ impl Input {
         let (tx, rx) = rtrb::RingBuffer::new(rate as usize * 2 * RING_SECS);
         let (mtx, mrx) = rtrb::RingBuffer::new(rate as usize * 2 * RING_SECS);
         let latency_us = Arc::new(AtomicU32::new(0));
-        let rings = Rings { rec: tx, monitor: mtx, latency_us: latency_us.clone() };
+        let lost = Arc::new(AtomicBool::new(false));
+        let rings = Rings { rec: tx, monitor: mtx, latency_us: latency_us.clone(), lost: lost.clone() };
         let stream = match supported.sample_format() {
             cpal::SampleFormat::F32 => stream::<f32>(&dev, config, channels, rings),
             cpal::SampleFormat::I16 => stream::<i16>(&dev, config, channels, rings),
@@ -91,7 +94,12 @@ impl Input {
             f => return Err(format!("unsupported input format {f:?}")),
         }?;
         stream.play().map_err(|e| e.to_string())?;
-        Ok(Input { frames: rx, monitor: Some(mrx), latency_us, rate, name, _source: Source::Device(stream) })
+        Ok(Input { frames: rx, monitor: Some(mrx), latency_us, rate, name, lost, _source: Source::Device(stream) })
+    }
+
+    /// The device was unplugged.
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
     }
 
     /// The frames for the engine to monitor (once).
@@ -128,6 +136,8 @@ impl Input {
 
 /// What the input callback writes to.
 struct Rings {
+    /// Set when the device goes away.
+    lost: Arc<AtomicBool>,
     rec: rtrb::Producer<f32>,
     monitor: rtrb::Producer<f32>,
     latency_us: Arc<AtomicU32>,
@@ -143,6 +153,7 @@ where
     T: SizedSample,
     f32: FromSample<T>,
 {
+    let lost = rings.lost.clone();
     dev.build_input_stream(
         config,
         move |data: &[T], info: &cpal::InputCallbackInfo| {
@@ -159,7 +170,13 @@ where
                 }
             }
         },
-        |e| eprintln!("input error: {e}"),
+        move |e| match e.kind() {
+            cpal::ErrorKind::DeviceNotAvailable
+            | cpal::ErrorKind::HostUnavailable
+            | cpal::ErrorKind::StreamInvalidated => lost.store(true, Ordering::Relaxed),
+            cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied => {}
+            _ => eprintln!("input error: {e}"),
+        },
         None,
     )
     .map_err(|e| e.to_string())
