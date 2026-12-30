@@ -300,13 +300,13 @@ impl Playback {
         self.playing = false;
         self.clock = None;
         let (engine, mut handle) = sat_engine::engine(self.compiled.schedule.clone(), 1024);
-        // workers run tracks beside the callback, at its priority
+        // workers run tracks beside the callback, at its priority. Without
+        // real-time priority other programs interrupt them halfway through a
+        // track while the callback waits, which drops out far more than one
+        // thread alone does: then there are none, unless asked for
+        let anyway = self.threads.is_some() || !cfg!(target_os = "linux");
         let workers = sat_engine::workers_for(self.threads.map(usize::from));
-        let engine = engine
-            .with_workers(workers, || {
-                audio::promote();
-            })
-            .with_loudness();
+        let engine = engine.with_workers(workers, move || audio::promote() || anyway).with_loudness();
         let _ = handle.send(Command::SetLoop(self.compiled.loop_samples(doc)));
         let at = self.compiled.tempo.tick_to_secs(here.0 as f64) * self.compiled.schedule.sample_rate();
         let _ = handle.send(Command::Locate(at.round() as i64));

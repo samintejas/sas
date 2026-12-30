@@ -372,9 +372,10 @@ impl core::fmt::Debug for Pool {
 }
 
 impl Pool {
-    /// Starts `n` workers; each calls `setup` first (to raise its priority).
-    /// Fewer start if the OS refuses threads.
-    pub(crate) fn new(n: usize, setup: Arc<dyn Fn() + Send + Sync>) -> Pool {
+    /// Starts `n` workers; each calls `setup` first (to raise its priority)
+    /// and only stays if that returns true. Fewer start if the OS refuses
+    /// threads. Waits until every worker has made up its mind.
+    pub(crate) fn new(n: usize, setup: Arc<dyn Fn() -> bool + Send + Sync>) -> Pool {
         let n = n.min(MAX_WORKERS);
         let shared = Arc::new(Shared {
             slot: RwLock::new(None),
@@ -386,12 +387,18 @@ impl Pool {
         });
         let mut joins = Vec::with_capacity(n);
         let mut threads = Vec::with_capacity(n);
+        let (tell, told) = std::sync::mpsc::channel();
         for w in 0..n {
             let sh = shared.clone();
+            let tell = tell.clone();
             let setup = setup.clone();
             let spawned = std::thread::Builder::new().name(format!("sat-dsp-{w}")).spawn(move || {
-                setup();
-                worker(&sh, w);
+                let stays = setup();
+                let _ = tell.send(stays);
+                drop(tell);
+                if stays {
+                    worker(&sh, w);
+                }
             });
             match spawned {
                 Ok(j) => {
@@ -399,6 +406,15 @@ impl Pool {
                     joins.push(j);
                 }
                 Err(_) => break,
+            }
+        }
+        drop(tell);
+        // they all ask for the same thing, so one refusal goes for all
+        if told.iter().any(|stays| !stays) {
+            threads.clear();
+            shared.quit.store(true, Ordering::SeqCst);
+            for j in &joins {
+                j.thread().unpark();
             }
         }
         Pool { shared, threads: threads.into(), joins, gen_: 0 }
@@ -555,6 +571,22 @@ pub(crate) fn plan(inputs: &[Vec<usize>]) -> (Vec<usize>, Vec<Task>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workers_that_get_no_priority_do_not_take_part() {
+        assert_eq!(Pool::new(3, Arc::new(|| true)).workers(), 3);
+        let first = AtomicBool::new(true);
+        // one refusal is enough, and the threads end
+        let p = Pool::new(3, Arc::new(move || !first.swap(false, Ordering::SeqCst)));
+        assert_eq!(p.workers(), 0);
+        for j in p.joins.iter() {
+            let t = Instant::now();
+            while !j.is_finished() && t.elapsed() < Duration::from_secs(5) {
+                std::thread::yield_now();
+            }
+            assert!(j.is_finished());
+        }
+    }
 
     #[test]
     fn chains_fuse_and_tasks_follow_their_sources() {

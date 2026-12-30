@@ -24,7 +24,7 @@ fn main() {
     let end = compiled.tempo.tick_to_secs(sat_compile::song_end(&d.doc).0 as f64);
     let tasks = compiled.schedule.tasks();
     let (e, mut h) = engine(compiled.schedule, 16);
-    let mut e = e.with_workers(workers, || {});
+    let mut e = e.with_workers(workers, || true);
     h.send(Command::Play).unwrap();
     let (mut l, mut r) = (vec![0.0f32; frames], vec![0.0f32; frames]);
     let budget = frames as f64 / rate;

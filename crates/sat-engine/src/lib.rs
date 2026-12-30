@@ -411,9 +411,11 @@ impl Engine {
     /// (at most [`MAX_WORKERS`]; 0 runs everything on the audio thread).
     /// Each worker calls `setup` once when it starts, to raise its
     /// priority to the audio thread's: a worker that is preempted halfway
-    /// through a track holds up the tracks that read it. Call it before
-    /// handing the engine to the audio thread: it spawns threads.
-    pub fn with_workers(mut self, n: usize, setup: impl Fn() + Send + Sync + 'static) -> Engine {
+    /// through a track holds up the tracks that read it. If
+    /// `setup` returns false on any of them, the engine runs without
+    /// workers. Call it before handing the engine to the audio thread: it
+    /// spawns threads.
+    pub fn with_workers(mut self, n: usize, setup: impl Fn() -> bool + Send + Sync + 'static) -> Engine {
         self.pool = None;
         if n > 0 {
             self.pool = Some(parallel::Pool::new(n, Arc::new(setup)));
