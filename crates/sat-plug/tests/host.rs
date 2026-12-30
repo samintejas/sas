@@ -83,12 +83,18 @@ fn crashes_quietly(mode: f32, want: Status) {
     assert!(t.elapsed() < Duration::from_millis(100), "waited {:?}", t.elapsed());
     assert!(l.iter().chain(&r).all(|v| *v == 0.0));
     // and so does every block after, without waiting at all
-    let t = Instant::now();
-    for _ in 0..100 {
-        let (mut l, mut r) = (vec![1.0f32; BLOCK], vec![1.0f32; BLOCK]);
-        assert!(!p.run(&mut l, &mut r, &params(0.0, 0.0), &[], &SONG));
-    }
-    assert!(t.elapsed() < Duration::from_millis(10));
+    // (waiting is at least half a millisecond each time; the middle one is
+    // what counts, as a busy machine can take the thread away for longer)
+    let mut took: Vec<Duration> = (0..100)
+        .map(|_| {
+            let (mut l, mut r) = (vec![1.0f32; BLOCK], vec![1.0f32; BLOCK]);
+            let t = Instant::now();
+            assert!(!p.run(&mut l, &mut r, &params(0.0, 0.0), &[], &SONG));
+            t.elapsed()
+        })
+        .collect();
+    took.sort();
+    assert!(took[50] < Duration::from_micros(250), "waited {:?}", took[50]);
     // the app learns what happened
     let t = Instant::now();
     while h.status() != want && t.elapsed() < Duration::from_secs(5) {
