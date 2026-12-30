@@ -21,7 +21,8 @@ pub fn value_at(spec: &ParamSpec, bind: &MacroBind, v: f32) -> f32 {
     spec.at(pos as f64)
 }
 
-/// `m` with the settings it shares with the project, and every macro-bound parameter set to the value its macro gives it.
+/// `m` with the setting it picked (see [`crate::shared`]), and every
+/// macro-bound parameter set to the value its macro gives it.
 pub fn resolved(doc: &Document, m: &Module) -> Module {
     let Some(g) = doc.zones.get(&m.zone) else { return m.clone() };
     let mut out = m.clone();

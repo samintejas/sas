@@ -474,6 +474,8 @@ mod roll {
         let b = geometry(&d.doc, Some(d.selected), None, panel(), &tall).unwrap();
         assert!(a.layout.rows.len() > 2 * b.layout.rows.len());
         d.doc.key = sat_doc::Key { root: 9, scale: 2 }; // a minor
+        let roll = a.module.unwrap();
+        d.doc.modules.get_mut(&roll).unwrap().params.insert("key".into(), 0.0);
         let fold = RollView { fold: true, lo: Some(57), ..Default::default() };
         let g = geometry(&d.doc, Some(d.selected), None, panel(), &fold).unwrap();
         let l = &g.layout;
@@ -489,10 +491,17 @@ mod roll {
 
     #[test]
     fn the_key_buttons_hit_where_drawn() {
-        let d = fixture();
+        let mut d = fixture();
         let open = RollView::default();
         let g = geometry(&d.doc, Some(d.selected), None, panel(), &open).unwrap();
-        let (_, notes) = clip_notes(&d.doc, d.selected, None);
+        let (roll, notes) = clip_notes(&d.doc, d.selected, None);
+        // no scale to start with: only the button that picks one
+        assert_eq!(g.hit(&notes, g.scale.center()), RollHit::Scale);
+        assert_eq!((g.fold.width(), g.in_key.width()), (0.0, 0.0));
+        d.doc.key = sat_doc::Key { root: 9, scale: 2 };
+        d.doc.modules.get_mut(&roll.unwrap()).unwrap().params.insert("key".into(), 0.0);
+        let g = geometry(&d.doc, Some(d.selected), None, panel(), &open).unwrap();
+        assert_eq!(g.hit(&notes, g.scale.center()), RollHit::Scale);
         assert_eq!(g.hit(&notes, g.fold.center()), RollHit::Fold);
         assert_eq!(g.hit(&notes, g.in_key.center()), RollHit::InKey);
     }

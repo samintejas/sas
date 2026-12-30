@@ -68,7 +68,10 @@ fn a_schema_1_project_with_grids_loads_as_zones() {
     assert!(text.contains("\"grids\"") && text.contains("\"source_grid\"") && !text.contains("\"zone"));
     let env = serde_json::json!({ "format": "sat-project", "schema": 1, "doc": v });
     let bytes = zstd::encode_all(&serde_json::to_vec(&env).unwrap()[..], 3).unwrap();
-    assert_eq!(file::from_bytes(&bytes).unwrap(), doc);
+    let mut back = file::from_bytes(&bytes).unwrap();
+    // left for sat-modules, which knows who shared the scale and groove
+    assert!(std::mem::take(&mut back.old_sharing));
+    assert_eq!(back, doc);
 }
 
 #[test]

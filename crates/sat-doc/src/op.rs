@@ -232,10 +232,14 @@ pub enum Op {
     SetMeter { changes: Vector<MeterChange> },
     /// Sets the loop range.
     SetLoop { range: LoopRange },
-    /// Sets the project's key (root 0–11; scale indexes the scale list).
+    /// Sets the song's scale (root 0–11; scale indexes the scale list).
     SetKey { key: Key },
-    /// Sets the project's groove.
+    /// Sets the song's groove.
     SetGroove { groove: Groove },
+    /// Sets or removes the scale saved in a slot.
+    SetNamedScale { slot: u8, scale: Option<NamedScale> },
+    /// Sets or removes the groove saved in a slot.
+    SetNamedGroove { slot: u8, groove: Option<NamedGroove> },
     /// Sets how long launches in the clip launcher wait.
     SetLaunchQuant { quant: LaunchQuant },
     /// Maps a controller knob to a value (dropping any other knob mapped to
@@ -1427,6 +1431,26 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                 finite(*v, "groove")?;
             }
             d.groove = groove;
+            Structure
+        }
+        Op::SetNamedScale { slot, scale } => {
+            match scale {
+                Some(s) if s.key.root > 11 => return Err(OpError::BadValue("key root must be 0-11")),
+                Some(s) => d.scales.insert(slot, s),
+                None => d.scales.remove(&slot),
+            };
+            Structure
+        }
+        Op::SetNamedGroove { slot, groove } => {
+            match groove {
+                Some(g) => {
+                    for v in g.groove.values.values() {
+                        finite(*v, "groove")?;
+                    }
+                    d.grooves.insert(slot, g)
+                }
+                None => d.grooves.remove(&slot),
+            };
             Structure
         }
         Op::SetLaunchQuant { quant } => {

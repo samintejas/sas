@@ -89,7 +89,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
     const TRANSPOSE_P: [ParamSpec; 2] =
         [p("semis", "semis", -24.0, 24.0, 0.0, Unit::Semis), p("octave", "octave", -3.0, 3.0, 0.0, Unit::Int)];
     const SCALE_P: [ParamSpec; 5] = [
-        p(shared::SHARE, "", 0.0, 1.0, 0.0, Unit::Choice(shared::WHOSE)),
+        p(shared::SHARE, "uses", 0.0, shared::WHOSE_MAX, 0.0, Unit::Choice(shared::WHOSE)),
         p("root", "root", 0.0, 11.0, 0.0, Unit::Choice(scale::ROOTS)),
         p("scale", "scale", 0.0, 13.0, 1.0, Unit::Choice(scale::NAMES)),
         p("shift", "degrees", -14.0, 14.0, 0.0, Unit::Int),
@@ -97,7 +97,8 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
     ];
     const GROOVE_P: [ParamSpec; 6] = {
         let k = crate::groove::KNOBS;
-        [p(shared::SHARE, "", 0.0, 1.0, 0.0, Unit::Choice(shared::WHOSE)), k[0], k[1], k[2], k[3], k[4]]
+        let uses = p(shared::SHARE, "uses", 0.0, shared::WHOSE_MAX, 0.0, Unit::Choice(shared::WHOSE));
+        [uses, k[0], k[1], k[2], k[3], k[4]]
     };
     const CHORD_P: [ParamSpec; 5] = [
         p("chord", "chord", 0.0, 10.0, 2.0, Unit::Choice(CHORDS)),

@@ -1717,6 +1717,7 @@ impl PatchLayout {
                     Ctl::Graph(Graph::Notes | Graph::Dial) => PatchHit::Module(c.module),
                     Ctl::Graph(_) => PatchHit::Graph(c.module),
                     Ctl::Load => PatchHit::Sound(c.module),
+                    Ctl::Uses => PatchHit::Choice(c.module, k.key),
                 };
             }
             if let Some((id, _, _)) = c.mods.iter().find(|(_, _, r)| r.inset((0.0, 1.5)).contains(pt)) {

@@ -1,18 +1,20 @@
 //! Cards that float over the window where they were asked for: a clip's
-//! settings (its length, loop, how it launches and what follows it) and
-//! what modulates a knob. A press outside closes them.
+//! settings (its length, loop, how it launches and what follows it), what
+//! modulates a knob, and the scales and grooves modules pick from. A press outside closes them.
 //!
 //! Layout is pure geometry ([`PopLayout`]) so the app can hit-test presses
 //! and tests can check it without a GPU.
 
 use sat_doc::sat_time::{PPQ, Ticks};
 use sat_doc::*;
+use sat_modules::shared::Place;
 use sat_theme::Theme;
 use vello::kurbo::{Point, Rect};
 
 use crate::launch_inspector::{self, LaunchHit, LaunchSection};
 use crate::mod_inspector::{self, Focus, ModHit, ModSection};
 use crate::paint::{Align, Painter, TextStyle};
+use crate::setting::{self, SettingHit, SettingSection};
 
 /// What a card is about.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -21,6 +23,8 @@ pub enum Pop {
     Clip(ClipId),
     /// What moves a knob, or what a modulation source moves.
     Mods(Focus),
+    /// Scales or grooves, and the one picked.
+    Setting(Place),
 }
 
 /// An open card.
@@ -48,6 +52,8 @@ pub enum PopHit {
     Launch(LaunchHit),
     /// A modulation.
     Mod(ModHit),
+    /// A scale or groove.
+    Setting(SettingHit),
     /// Elsewhere on the card.
     Card,
 }
@@ -76,16 +82,19 @@ pub struct PopLayout {
     pub launch: Option<LaunchSection>,
     /// The modulation list.
     pub mods: Option<ModSection>,
+    /// The scales or grooves.
+    pub setting: Option<SettingSection>,
 }
 
 /// Lays `v`'s card out in `window`; none when what it is about is gone.
 /// `pick` is the source the clip panel edits.
 pub fn layout(doc: &Document, v: &PopView, pick: Option<ModuleId>, window: Rect) -> Option<PopLayout> {
-    let place = |h: f64| {
-        let x0 = v.at.x.min(window.x1 - POP_W - 4.0).max(window.x0 + 4.0);
+    let sized = |w: f64, h: f64| {
+        let x0 = v.at.x.min(window.x1 - w - 4.0).max(window.x0 + 4.0);
         let y0 = if v.at.y + h > window.y1 - 4.0 { (v.at.y - h).max(window.y0 + 4.0) } else { v.at.y };
-        Rect::new(x0, y0, x0 + POP_W, y0 + h)
+        Rect::new(x0, y0, x0 + w, y0 + h)
     };
+    let place = |h: f64| sized(POP_W, h);
     match v.what {
         Pop::Clip(id) => {
             let clip = doc.clips.get(&id)?;
@@ -111,6 +120,7 @@ pub fn layout(doc: &Document, v: &PopView, pick: Option<ModuleId>, window: Rect)
                 commit: grooves.then(|| row(last)),
                 launch: Some(launch_inspector::layout(doc, id, rect.x0, rect.x1, rect.y0 + PAD + rows * ROW_H)),
                 mods: None,
+                setting: None,
             })
         }
         Pop::Mods(f) => {
@@ -127,6 +137,22 @@ pub fn layout(doc: &Document, v: &PopView, pick: Option<ModuleId>, window: Rect)
                 commit: None,
                 launch: None,
                 mods,
+                setting: None,
+            })
+        }
+        Pop::Setting(at) => {
+            let (w, h) = setting::size(doc, at)?;
+            let rect = sized(w, h);
+            Some(PopLayout {
+                what: v.what,
+                rect,
+                length: None,
+                looped: None,
+                capture: None,
+                commit: None,
+                launch: None,
+                mods: None,
+                setting: setting::layout(doc, at, rect),
             })
         }
     }
@@ -161,6 +187,9 @@ impl PopLayout {
         if let Some(h) = self.mods.as_ref().and_then(|m| m.hit(pt)) {
             return Some(PopHit::Mod(h));
         }
+        if let Some(h) = self.setting.as_ref().and_then(|s| s.hit(pt)) {
+            return Some(PopHit::Setting(h));
+        }
         Some(PopHit::Card)
     }
 }
@@ -174,7 +203,14 @@ pub fn length_label(len: Ticks) -> String {
 }
 
 /// Draws the card.
-pub fn draw(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &PopLayout, pointer: Point) {
+pub fn draw(
+    p: &mut Painter<'_>,
+    th: &Theme,
+    doc: &Document,
+    st: &crate::arrange::ArrangeState,
+    l: &PopLayout,
+    pointer: Point,
+) {
     let c = &th.c;
     p.rect(l.rect, c.bg_surface);
     p.rect_stroke_px(l.rect, c.border_strong);
@@ -209,6 +245,9 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, doc: &Document, l: &PopLayout, poin
     }
     if let Some(m) = &l.mods {
         mod_inspector::draw(p, th, doc, m);
+    }
+    if let Some(s) = &l.setting {
+        setting::draw(p, th, doc, st, s, pointer);
     }
 }
 

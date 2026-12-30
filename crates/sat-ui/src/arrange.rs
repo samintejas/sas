@@ -106,6 +106,8 @@ pub enum Rename {
     Track(TrackId),
     /// A clip.
     Clip(ClipId),
+    /// A named scale or groove, by slot.
+    Setting(sat_modules::shared::Sort, u8),
 }
 
 impl ArrangeState {

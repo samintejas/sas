@@ -18,7 +18,7 @@ use serde_json::Value;
 use crate::doc::Document;
 
 /// The schema version this build writes.
-pub const SCHEMA: u32 = 2;
+pub const SCHEMA: u32 = 3;
 const FORMAT: &str = "sat-project";
 const ZSTD_LEVEL: i32 = 3;
 
@@ -98,6 +98,15 @@ fn migrate(from: u32, mut doc: Value) -> Result<Value, String> {
         // 1 -> 2: grids became the zones of a track's patch.
         1 => {
             rename_grid_keys(&mut doc);
+            Ok(doc)
+        }
+        // 2 -> 3: a module picks the song's scale or groove, a named one or
+        // its own, and keeps its own groove knobs. `sat_modules::upgrade`
+        // knows the modules, so it does the rest.
+        2 => {
+            if let Value::Object(map) = &mut doc {
+                map.insert("old_sharing".into(), Value::Bool(true));
+            }
             Ok(doc)
         }
         _ => Err(format!("no migration from schema {from}")),

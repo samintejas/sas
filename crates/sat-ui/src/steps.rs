@@ -388,12 +388,14 @@ pub fn geometry(
                 let (x, y) = (body.x0 + kw * (i % 4) as f64, body.y0 + 2.0 + kh * (i / 4) as f64);
                 g.knobs.push((k, Rect::new(x, y, x + kw, y + kh)));
             }
-            let own = resolved.params.get("key").copied().unwrap_or(0.0) >= 0.5;
+            let own = sat_modules::shared::uses(doc, m) == Some(sat_modules::shared::Uses::Custom);
             for (row, keys) in TURING_DROPS.iter().enumerate() {
                 let y = body.y1 - 27.0 - 42.0 * (TURING_DROPS.len() - 1 - row) as f64;
                 let w = (GEN_W - 16.0 + 4.0) / keys.len() as f64;
                 for (i, k) in keys.iter().enumerate().filter(|(_, k)| own || !matches!(**k, "root" | "scale")) {
                     let x = body.x0 + 8.0 + w * i as f64;
+                    // whose scale it is takes the row when there is no more to pick
+                    let w = if *k == "key" && !own { GEN_W - 12.0 } else { w };
                     g.drops.push((k, Rect::new(x, y, x + w - 4.0, y + 22.0)));
                 }
             }
@@ -956,7 +958,8 @@ fn draw_turing(
     for (k, dr) in &g.drops {
         let (spec, v) = value(k);
         p.text_fit(dr.x0, dr.y0 - 8.0, spec.label, &TextStyle::mono(9.5, c.text_secondary), dr.width());
-        crate::face::drop_box(p, th, *dr, "", &spec.show(v));
+        let v = if *k == "key" { crate::setting::label(doc, m.id, dr.width() > 100.0) } else { spec.show(v) };
+        crate::face::drop_box(p, th, *dr, "", &v);
     }
     p.vline(body.x0 + GEN_W, body.y0, body.y1, c.border_default);
     // each step stands as high as its pitch

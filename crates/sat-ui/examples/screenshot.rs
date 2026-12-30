@@ -26,7 +26,8 @@
 //! `SAT_BACK=1` cables a delay in the selected clip's track fx back into its patch mixer (a block late).
 //! `SAT_VCA=1` puts some of the demo's tracks on two VCAs; `SAT_MIXER_X=<px>` scrolls the mixer.
 //! `SAT_LAUNCH=1` gives a verse clip a follow action, about to bring the next clip, and opens its settings.
-//! `SAT_POP=clip` opens the selected clip's settings.
+//! `SAT_POP=clip` opens the selected clip's settings, `scale` or `groove` the song's from the top bar, `roll` the
+//! piano roll's scale (which then uses the song's, or with `SAT_ROLL=named` one called "chorus").
 //! `SAT_BUS=1` gives the selected clip's track fx a send to bus 2 and a comp whose side chain hears bus 1.
 //! `SAT_LIVE=1` plays the selected clip from a new euclid whose pulses an lfo moves (a live source).
 //! `SAT_LAYERS=1` gives the selected clip's sampler two more samplers of the same sound, and a note split
@@ -62,6 +63,7 @@
 //! 808 track, launches quantized to 4 bars), `edge` (the resize handle on a clip's left edge).
 
 use sat_doc::sat_time::Ticks;
+use sat_modules::shared::{Place, Sort, Uses};
 use sat_ui::arrange::{ArrangeState, TransportView};
 use sat_ui::dock::{Dock, Zoom};
 use sat_ui::gfx::{Gpu, scaled};
@@ -70,6 +72,11 @@ use sat_ui::panel::PanelView;
 use sat_ui::piano_roll::RollView;
 use sat_ui::shell::{self, Frame, MainView};
 use sat_ui::steps::StepView;
+
+/// The piano roll of the selected clip.
+fn demo_roll(d: &sat_ui::demo::Demo) -> Option<sat_doc::ModuleId> {
+    sat_ui::piano_roll::clip_notes(&d.doc, d.selected, None).0
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
@@ -271,6 +278,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Ok(k) = std::env::var("SAT_KEY") {
         let mut it = k.split(',').filter_map(|v| v.trim().parse::<u8>().ok());
         demo.doc.key = sat_doc::Key { root: it.next().unwrap_or(0), scale: it.next().unwrap_or(1) };
+    }
+    if std::env::var("SAT_ROLL").is_ok_and(|v| v.contains("song") || v.contains("named")) {
+        let (slot, op) = sat_modules::shared::add(&demo.doc, Sort::Scale, Uses::Song).expect("a free slot");
+        sat_doc::apply(&mut demo.doc, op).expect("a scale");
+        let key = sat_doc::Key { root: 2, scale: 3 };
+        let op = sat_doc::Op::SetNamedScale { slot, scale: Some(sat_doc::NamedScale { name: "chorus".into(), key }) };
+        sat_doc::apply(&mut demo.doc, op).expect("a scale");
+        let named = std::env::var("SAT_ROLL").is_ok_and(|v| v.contains("named"));
+        let uses = if named { Uses::Named(slot) } else { Uses::Song };
+        if let Some(module) = demo_roll(&demo) {
+            let target = sat_doc::ParamTarget::Module { module, param: "key".into() };
+            sat_doc::apply(&mut demo.doc, sat_doc::Op::SetValue { target, value: uses.value() }).expect("a scale");
+        }
     }
     let roll_words = std::env::var("SAT_ROLL").unwrap_or_default();
     let roll_val = |k: &str| {
@@ -1033,10 +1053,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pop = {
         use sat_ui::pop::{Pop, PopView};
         let clip = launch.is_some() || std::env::var("SAT_POP").is_ok_and(|v| v == "clip");
+        let place = match std::env::var("SAT_POP").as_deref() {
+            Ok("scale") => Some((Place::Shared(Sort::Scale, Uses::Song), (470.0, 40.0))),
+            Ok("groove") => Some((Place::Shared(Sort::Groove, Uses::Song), (620.0, 40.0))),
+            Ok("roll") => demo_roll(&demo).map(|m| (Place::Module(m), (70.0, 560.0))),
+            _ => None,
+        };
         let what = mod_focus
             .map(|(m, k)| Pop::Mods(sat_ui::mod_inspector::Focus::Knob(m, k)))
             .or(clip.then_some(Pop::Clip(demo.selected)));
-        what.map(|what| PopView { what, at: vello::kurbo::Point::new(1100.0, 640.0) })
+        place
+            .map(|(p, at)| PopView { what: Pop::Setting(p), at: at.into() })
+            .or(what.map(|what| PopView { what, at: vello::kurbo::Point::new(1100.0, 640.0) }))
     };
     // SAT_PALETTE=<query> draws the command palette open with that query
     let palette = std::env::var("SAT_PALETTE").ok().map(|query| sat_ui::palette::PaletteView { query, index: 0 });

@@ -54,6 +54,14 @@ pub const INPUTS: &[&str] = &["in 1+2", "in 1", "in 2"];
 /// The recorder's parameters.
 pub const RECORDER_PARAMS: [ParamSpec; 1] = [spec::p("input", "input", 0.0, 2.0, 0.0, Unit::Choice(INPUTS))];
 
+/// A piano roll's parameters: the scale it lights and helps draw in, off to
+/// start with. They change no note.
+pub const ROLL_PARAMS: [ParamSpec; 3] = [
+    spec::p("key", "scale of", 0.0, shared::OFF, shared::OFF, Unit::Choice(shared::WHOSE)),
+    spec::p("root", "root", 0.0, 11.0, 0.0, Unit::Choice(sat_dsp::scale::ROOTS)),
+    spec::p("scale", "scale", 0.0, 13.0, 1.0, Unit::Choice(sat_dsp::scale::NAMES)),
+];
+
 /// The audio output of the recorder.
 pub const AUDIO_OUT: PortSpec = PortSpec { key: "audio", kind: PortKind::Audio, input: false };
 
@@ -128,6 +136,7 @@ pub fn params_of(kind: &str) -> &'static [ParamSpec] {
         TURING => &turing::PARAMS,
         chords::CHORD_BUILDER => &chords::PARAMS,
         RECORDER => &RECORDER_PARAMS,
+        PIANO_ROLL => &ROLL_PARAMS,
         k if notefx::is_processor(k) => notefx::params(k),
         k if fx::is_fx(k) => fx::params(k),
         _ => instrument::params(kind),
@@ -894,7 +903,6 @@ pub fn step_note(start: Ticks, len: Ticks, pitch: u8, velocity: f32) -> Note {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use im::OrdMap;
 
     #[test]
     fn patching_checks_kinds_loops_and_replaces() {
@@ -1116,7 +1124,7 @@ mod tests {
         assert!(!shapes_notes(h.doc(), &ParamTarget::Module { module: m, param: "x".into() }));
         assert_eq!(editor_of(DRUM_SEQ), Editor::PianoRoll, "converted on load");
         assert_eq!(editor_of("anything"), Editor::PianoRoll);
-        assert_eq!(default_params(PIANO_ROLL), OrdMap::new());
+        assert_eq!(shared::Uses::of_value(default_params(PIANO_ROLL)["key"]), shared::Uses::Off);
     }
 
     #[test]

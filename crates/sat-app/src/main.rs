@@ -80,6 +80,7 @@ use sat_doc::{
     ParamTarget, PlacementId, PortRef, TrackFlag, TrackId, TrackKind, ZoneKind,
 };
 use sat_engine::{Command, EngineHandle};
+use sat_modules::shared::{Place, Uses};
 use sat_modules::{Editor, PortKind};
 use sat_ui::area::{EditorType, Slot};
 use sat_ui::arrange::{
@@ -859,8 +860,12 @@ enum Target {
     Unsaved(PathBuf),
     /// A recording that was cut off.
     Take(takes::Cut),
-    /// A groove module's groove.
-    Groove(ModuleId),
+    /// The groove of a module or of a setting.
+    Groove(Place),
+    /// The root of a scale.
+    ScaleRoot(Place),
+    /// Which scale it is.
+    ScaleName(Place),
     /// The ready-made progressions of a chord builder, for a clip.
     Progression(ModuleId, ClipId),
     /// A folder of samples in the browser.
@@ -1108,6 +1113,8 @@ struct App {
     dock_drag: Option<Handle>,
     /// The top bar's tempo being dragged: from where, and what it was.
     tempo_drag: Option<(Point, f64)>,
+    /// A step of a groove being moved on its card, on the display there.
+    groove_drag: Option<(Place, usize, Rect)>,
     /// The card open over the window.
     pop: Option<sat_ui::pop::PopView>,
     /// What the bottom panel shows, and whether it is open, with the view
@@ -1300,6 +1307,7 @@ impl App {
             dock: Dock { panel_h: prefs.dock.roll_h, ..prefs.dock },
             dock_drag: None,
             tempo_drag: None,
+            groove_drag: None,
             pop: None,
             ui_scale: prefs.ui_scale,
             mixer_scroll: 0.0,
@@ -1420,11 +1428,10 @@ impl App {
         }
     }
 
-    /// The scale the edited clip is in: its track's own, or the project's.
+    /// The scale the piano roll on screen draws in; chromatic when it is off.
     fn clip_key(&self) -> sat_doc::Key {
-        let doc = self.history.doc();
-        let clip = self.arrange.selected_clip.and_then(|c| doc.clips.get(&c));
-        clip.map_or(doc.key, |c| sat_modules::shared::key_of(doc, c.track))
+        let roll = self.roll_target().map(|(_, m, _, _)| m);
+        piano_roll::roll_key(self.history.doc(), roll)
     }
 
     fn after_change(&mut self, structural: bool, changes: &[sat_doc::Change]) {
@@ -2188,6 +2195,10 @@ impl App {
         // what the card was about may be gone (undo)
         if drawn.pop.is_none() {
             self.pop = None;
+            // nothing shows the name being typed
+            if matches!(self.arrange.renaming, Some((Rename::Setting(..), _))) {
+                self.arrange.renaming = None;
+            }
         }
         self.pop_layout = drawn.pop;
         self.palette_layout = drawn.palette;
@@ -2765,7 +2776,7 @@ impl App {
 
     fn end_drag(&mut self) {
         self.end_quick_drag();
-        if self.drag.take().is_some() | self.tempo_drag.take().is_some() {
+        if self.drag.take().is_some() | self.tempo_drag.take().is_some() | self.groove_drag.take().is_some() {
             self.history.end_gesture();
         }
         if let Some(d) = self.step_drag.take() {
@@ -3044,6 +3055,11 @@ impl App {
                 if let Some(t) = g.cc_menu.as_ref().and_then(|m| m.entries.get(i)).and_then(|e| e.target.clone()) {
                     self.roll.cc = Some(t);
                     self.roll.lane = piano_roll::RollLane::Cc;
+                }
+            }
+            RollHit::Scale => {
+                if let Some(m) = g.module {
+                    self.open_pop(Pop::Setting(Place::Module(m)), Point::new(g.scale.x0, g.scale.y1 + 2.0));
                 }
             }
             RollHit::Fold => {
@@ -3555,6 +3571,9 @@ impl App {
                     self.tempo_drag = Some((pt, self.bpm()));
                 }
                 return;
+            }
+            if let Some((sort, r)) = shell::song_settings(sl.topbar).into_iter().find(|(_, r)| r.contains(pt)) {
+                return self.open_pop(Pop::Setting(Place::Shared(sort, Uses::Song)), Point::new(r.x0, sl.topbar.y1));
             }
             if bar.metre.contains(pt) {
                 return self.open_metre_menu(bar.metre);
@@ -4547,9 +4566,18 @@ impl App {
                 self.edit("progression", vec![op]);
             }
             Act::Pick(n) if matches!(target, Target::Groove(_)) => {
-                if let Target::Groove(module) = target {
-                    self.set_groove(module, n as usize);
+                if let Target::Groove(place) = target {
+                    self.set_groove(place, n as usize);
                 }
+            }
+            Act::Pick(n) if matches!(target, Target::ScaleRoot(_) | Target::ScaleName(_)) => {
+                let (Target::ScaleRoot(place) | Target::ScaleName(place)) = target else { return };
+                let Some(key) = place.key(self.history.doc()) else { return };
+                let key = match target {
+                    Target::ScaleRoot(_) => sat_doc::Key { root: n as u8, ..key },
+                    _ => sat_doc::Key { scale: n as u8, ..key },
+                };
+                self.edit("scale", place.put_key(self.history.doc(), key));
             }
             Act::Pick(n) if matches!(target, Target::ModSource { .. }) => {
                 if let Target::ModSource { zone, module, knob, sources } = target
@@ -4798,6 +4826,9 @@ impl App {
             Rename::Section(id) => doc.sections.iter().find(|s| s.id == id).map(|s| s.name.clone()),
             Rename::Track(t) => doc.tracks.get(&t).map(|t| t.name.clone()),
             Rename::Clip(c) => doc.clips.get(&c).map(|c| c.name.clone()),
+            Rename::Setting(sort, n) => {
+                sat_modules::shared::named(doc, sort).into_iter().find(|(s, _)| *s == n).map(|(_, name)| name)
+            }
         };
         self.arrange.renaming = name.map(|n| (what, n));
     }
@@ -4813,6 +4844,7 @@ impl App {
         let ops = match what {
             Rename::Section(id) => sat_ui::song::rename_section(doc, id, &name),
             Rename::Track(id) => Some(vec![Op::RenameTrack { id, name }]),
+            Rename::Setting(sort, n) => sat_modules::shared::rename(doc, sort, n, name).map(|op| vec![op]),
             Rename::Clip(id) => {
                 Some(vec![Op::UpdateClip { id, props: sat_doc::ClipProps { name: Some(name), ..Default::default() } }])
             }
@@ -6174,6 +6206,10 @@ impl App {
     fn pick_choice(&mut self, id: ModuleId, key: &'static str, at: Point) {
         let doc = self.history.doc();
         let Some(m) = doc.modules.get(&id) else { return };
+        // whose scale it is, and one that isn't its own, are set on their card
+        if sat_modules::shared::uses_key(&m.kind) == Some(key) || sat_modules::shared::value(doc, m, key).is_some() {
+            return self.open_pop(Pop::Setting(Place::Module(id)), at);
+        }
         let Some(spec) = sat_modules::spec(&m.kind, key) else { return };
         let sat_modules::Unit::Choice(names) = spec.unit else { return };
         let now = sat_modules::macros::value(doc, id, key).unwrap_or(spec.default).round() as usize;
@@ -7032,6 +7068,10 @@ impl App {
                     _ => return,
                 };
                 let Some(k) = l.card(id).and_then(|c| c.face.iter().find(|k| k.key == key)) else { return };
+                if k.ctl == sat_ui::face::Ctl::Uses {
+                    let at = l.to_view(Point::new(k.rect.x0, k.rect.y1 + 2.0));
+                    return self.open_pop(Pop::Setting(Place::Module(id)), at);
+                }
                 let target = ParamTarget::Module { module: id, param: key.into() };
                 let value = k.choice_at(pt, n) as f32;
                 if sat_modules::shared::base_value(doc, &target) != Some(value) {
@@ -7041,7 +7081,7 @@ impl App {
             PatchHit::Dropdown(id, key) => {
                 self.grid.selected = Some(id);
                 if key == sat_ui::face::PRESET {
-                    return self.pick_groove(id, spt);
+                    return self.press_preset(id, spt);
                 }
                 let at = l
                     .card(id)
@@ -7055,7 +7095,7 @@ impl App {
                 let shown =
                     |k: &&sat_ui::face::Control| matches!(k.ctl, sat_ui::face::Ctl::Graph(_)) && k.rect.contains(under);
                 let Some(g) = l.card(id).and_then(|c| c.face.iter().find(shown)).copied() else { return };
-                if !self.press_shared_graph(id, g.ctl, g.rect, pt, double) {
+                if !self.press_shared_graph(id, g.ctl, g.rect, pt, spt, double) {
                     self.press_display(id, g, pt, double);
                 }
             }
@@ -7599,7 +7639,7 @@ impl App {
                 let op = sat_ui::song::set_tempo(self.history.doc(), self.playback.playhead(), v as f32 / 100.0);
                 self.edit("tempo", vec![op]);
             }
-            Action::Key(key) => self.edit("project scale", vec![Op::SetKey { key }]),
+            Action::Key(key) => self.edit("song scale", vec![Op::SetKey { key }]),
             Action::Metronome => self.toggle_metronome(),
             Action::MidiMap => self.toggle_midi_map(),
             Action::Settings(s) => self.settings = Some(s),
@@ -8008,7 +8048,11 @@ impl App {
             return self.palette_key(key);
         }
         // an open menu goes first: esc closes only it
-        if matches!(key, Key::Named(NamedKey::Escape)) && (self.context.take().is_some() || self.pop.take().is_some()) {
+        // (on a card, a name being typed is given up first)
+        let naming = matches!(self.arrange.renaming, Some((Rename::Setting(..), _)));
+        if matches!(key, Key::Named(NamedKey::Escape))
+            && (self.context.take().is_some() || (!naming && self.pop.take().is_some()))
+        {
             return;
         }
         let ctrl = self.mods.control_key() || self.mods.super_key();
@@ -8330,10 +8374,12 @@ impl App {
             || self.bank_drag.is_some()
             || self.browse.drag.is_some()
             || self.tempo_drag.is_some()
+            || self.groove_drag.is_some()
             || self.quick_drag.is_some()
             || self.dock_drag.is_some();
         self.dock_drag_to();
         self.tempo_drag_to();
+        self.drag_setting_step();
         self.drag_to();
         self.step_drag_to();
         self.ring_drag_to();
@@ -8535,6 +8581,7 @@ impl App {
     fn let_go(&mut self) {
         self.dock_drag = None;
         self.tempo_drag = None;
+        self.groove_drag = None;
         self.drag = None;
         self.roll_drag = None;
         self.step_drag = None;

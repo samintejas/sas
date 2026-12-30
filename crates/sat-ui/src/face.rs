@@ -49,8 +49,6 @@ pub enum Glyphs {
     Wave,
     /// Little filter responses (low, band, high pass).
     Filter,
-    /// Bare words: whose settings a module uses, in its header.
-    Words,
 }
 
 /// A display on a card.
@@ -123,6 +121,8 @@ pub enum Ctl {
     Graph(Graph),
     /// The name of the sound a module plays; a click loads another.
     Load,
+    /// Whose setting a module uses, by name; a click opens the list.
+    Uses,
 }
 
 /// One control on a card: what it is, the parameter it sets (empty for a
@@ -215,7 +215,7 @@ fn shown(kind: &str) -> Vec<&'static str> {
         sat_modules::EUCLID => vec!["steps", "hits", "rot", "acc", "note"],
         sat_modules::TURING => vec!["change", "steps", "low", "range", "dens", "gate"],
         sat_modules::chords::CHORD_BUILDER => vec!["voicing", "rhythm", "strum", "octave", "gate", "vel"],
-        SCALE | GROOVE => Vec::new(),
+        SCALE | GROOVE | sat_modules::PIANO_ROLL => Vec::new(),
         _ => sat_modules::params_of(kind).iter().map(|s| s.key).collect(),
     }
 }
@@ -370,11 +370,12 @@ pub const PRESET: &str = "preset";
 const KEYS_H: f64 = 66.0;
 const STEPS_H: f64 = 96.0;
 
-/// Whose settings a module uses, for its header: the project's or its own.
+/// Whose setting a module uses, for its header: the song's, a named one or
+/// its own.
 pub fn share(kind: &str, header: Rect) -> Option<Control> {
     matches!(kind, SCALE | GROOVE).then(|| {
-        let rect = Rect::new(header.x1 - 116.0, header.y0 + 3.0, header.x1 - 30.0, header.y1 - 3.0);
-        Control { ctl: Ctl::Seg(Glyphs::Words), key: sat_modules::shared::SHARE, rect }
+        let rect = Rect::new(header.x1 - 118.0, header.y0 + 3.0, header.x1 - 30.0, header.y1 - 3.0);
+        Control { ctl: Ctl::Uses, key: sat_modules::shared::SHARE, rect }
     })
 }
 
@@ -567,6 +568,7 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, controls:
             Ctl::Knob => draw_knob(p, th, cx, m, c),
             Ctl::Seg(g) => draw_seg(p, th, cx.doc, m, c, g),
             Ctl::Drop => draw_drop(p, th, cx.doc, m, c),
+            Ctl::Uses => draw_uses(p, th, cx.doc, m, c.rect),
             Ctl::Graph(Graph::Keys) => draw_keys(p, th, cx.doc, m, c.rect),
             Ctl::Graph(Graph::Steps) => draw_steps(p, th, cx.doc, m, c.rect),
             // the patch draws these: they show a clip, or a sound
@@ -682,19 +684,6 @@ fn draw_seg(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, s: &Con
     let names = choices(m, s.key);
     let n = names.len().max(1);
     let sel = value(doc, m, s.key).round() as usize;
-    if g == Glyphs::Words {
-        let w = s.rect.width() / n as f64;
-        for (i, name) in names.iter().enumerate() {
-            let on = i == sel;
-            let x = s.rect.x0 + w * (i as f64 + 0.5);
-            let col = if on { c.text_max } else { c.text_secondary };
-            let tw = p.text(x, s.rect.center().y, name, &TextStyle::mono(9.5, col), Align::Center);
-            if on {
-                p.hline(x - tw / 2.0, x + tw / 2.0, s.rect.y1 - 1.0, c.text_max);
-            }
-        }
-        return;
-    }
     let t = s.toggles();
     if t != s.rect
         && let Some(spec) = sat_modules::spec(&m.kind, s.key)
@@ -711,7 +700,7 @@ fn draw_seg(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, s: &Con
         }
         let col = if on { c.text_max } else { c.text_secondary };
         match g {
-            Glyphs::Text | Glyphs::Words => {
+            Glyphs::Text => {
                 p.text(r.center().x, r.center().y, name, &TextStyle::mono(9.5, col), Align::Center);
             }
             Glyphs::Wave => wave_glyph(p, r.inset((-1.0, -6.0)), name, col),
@@ -776,6 +765,22 @@ fn draw_drop(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, d: &Co
     drop_box(p, th, d.rect, spec.map_or("", |s| s.label), &v);
 }
 
+/// Whose setting `m` uses, right-aligned before a chevron.
+fn draw_uses(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, r: Rect) {
+    let c = &th.c;
+    let name = sat_modules::shared::uses_label(doc, m, false);
+    let st = TextStyle::mono(10.5, c.text_strong);
+    let cut: String =
+        if name.chars().count() > 11 { name.chars().take(10).chain(['\u{2026}']).collect() } else { name };
+    p.text(r.x1 - 14.0, r.center().y, &cut, &st, Align::Right);
+    chevron(p, Point::new(r.x1 - 6.0, r.center().y), c.text_secondary);
+}
+
+fn chevron(p: &mut Painter<'_>, at: Point, col: Rgba) {
+    let (x, y) = (at.x, at.y);
+    p.polyline(&[Point::new(x - 3.0, y - 1.5), Point::new(x, y + 1.5), Point::new(x + 3.0, y - 1.5)], 1.2, col);
+}
+
 /// A dropdown: what is chosen, with its name before it when there is room.
 pub(crate) fn drop_box(p: &mut Painter<'_>, th: &Theme, r: Rect, label: &str, v: &str) {
     let c = &th.c;
@@ -787,12 +792,7 @@ pub(crate) fn drop_box(p: &mut Painter<'_>, th: &Theme, r: Rect, label: &str, v:
     } else {
         p.text_fit(r.x0 + 7.0, cy, v, &TextStyle::mono(10.5, c.text_max), r.width() - 22.0);
     }
-    let (x, y) = (r.x1 - 9.0, cy);
-    p.polyline(
-        &[Point::new(x - 3.0, y - 1.5), Point::new(x, y + 1.5), Point::new(x + 3.0, y - 1.5)],
-        1.2,
-        c.text_secondary,
-    );
+    chevron(p, Point::new(r.x1 - 9.0, cy), c.text_secondary);
 }
 
 /// The keys of an octave in `r`: each pitch class and its key, the white
@@ -816,8 +816,13 @@ pub fn key_at(r: Rect, pt: Point) -> Option<u8> {
 }
 
 fn draw_keys(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, r: Rect) {
+    draw_octave(p, th, sat_doc::Key { root: value(doc, m, "root") as u8, scale: value(doc, m, "scale") as u8 }, r);
+}
+
+/// An octave of keys in `r` with scale `key` lit and its root marked.
+pub fn draw_octave(p: &mut Painter<'_>, th: &Theme, key: sat_doc::Key, r: Rect) {
     let c = &th.c;
-    let (root, scale) = (value(doc, m, "root") as i32, value(doc, m, "scale") as usize);
+    let (root, scale) = (key.root as i32, key.scale as usize);
     for (i, (pc, k)) in octave(r).into_iter().enumerate() {
         let black = i >= 7;
         let lit = sat_dsp::scale::contains(pc as i32, root, scale);
@@ -857,21 +862,28 @@ pub fn step_at(r: Rect, pt: Point) -> usize {
 /// The shift and accent that put step `i` of groove `m` under `pt`, with its
 /// knobs as they are.
 pub fn step_for(doc: &Document, m: &Module, r: Rect, i: usize, pt: Point) -> (f32, f32) {
-    use sat_modules::groove::{SHIFT, STEPS};
     let k = |key| value(doc, m, key);
+    step_under(r, i, pt, k("timing") * k("amount"), k("velocity") * k("amount"))
+}
+
+/// The shift and accent that put step `i` under `pt`, played with `timing`
+/// and `velocity`.
+pub fn step_under(r: Rect, i: usize, pt: Point, timing: f32, velocity: f32) -> (f32, f32) {
+    use sat_modules::groove::{SHIFT, STEPS};
     let undo = |v: f32, by: f32| if by.abs() < 0.05 { v } else { v / by };
     let late = ((pt.x - r.x0) / r.width() * STEPS as f64 - i as f64) as f32;
     let loud = ((r.y1 - pt.y) / r.height() / LOUD) as f32 - 1.0;
-    (
-        undo(late, k("timing") * k("amount")).clamp(SHIFT.0, SHIFT.1),
-        undo(loud, k("velocity") * k("amount")).clamp(-1.0, 1.0),
-    )
+    (undo(late, timing).clamp(SHIFT.0, SHIFT.1), undo(loud, velocity).clamp(-1.0, 1.0))
 }
 
 fn draw_steps(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, r: Rect) {
+    draw_groove(p, th, &sat_modules::macros::resolved(doc, m), r);
+}
+
+/// The steps of groove module `m` (its values resolved) in `r`.
+pub fn draw_groove(p: &mut Painter<'_>, th: &Theme, m: &Module, r: Rect) {
     let c = &th.c;
     let n = sat_modules::groove::STEPS;
-    let resolved = sat_modules::macros::resolved(doc, m);
     p.rect(r, c.bg_well);
     let w = r.width() / n as f64;
     let col = c.accent_warning;
@@ -880,7 +892,7 @@ fn draw_steps(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, r: Re
         if i > 0 {
             p.vline(x, r.y0, r.y1, th.tint(if i % 4 == 0 { 40 } else { 12 }));
         }
-        let (late, loud) = sat_modules::groove::step(&resolved, i);
+        let (late, loud) = sat_modules::groove::step(m, i);
         let top = step_top(r, i, late, loud);
         // how far off its place it plays
         if (top.x - x).abs() > 0.5 {
@@ -936,7 +948,13 @@ mod tests {
             let c = layout_of(k, 7, 0.0, w, 0.0);
             // every parameter has a control, but for the generators', whose
             // editors have the rest
-            let whole = ![sat_modules::EUCLID, sat_modules::TURING, sat_modules::chords::CHORD_BUILDER].contains(k);
+            let whole = ![
+                sat_modules::EUCLID,
+                sat_modules::PIANO_ROLL,
+                sat_modules::TURING,
+                sat_modules::chords::CHORD_BUILDER,
+            ]
+            .contains(k);
             for s in sat_modules::params_of(k).iter().filter(|_| whole) {
                 let shared =
                     s.key == sat_modules::shared::SHARE && share(k, Rect::new(0.0, 0.0, 156.0, 24.0)).is_some();

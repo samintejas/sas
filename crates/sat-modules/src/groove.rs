@@ -1,7 +1,7 @@
 //! Grooves: how sixteen steps play, each a little late or early and a
 //! little louder or softer. A groove module applies one to the notes that
-//! pass through it: the project's, shared by every groove module set to it,
-//! or its own (see [`crate::shared`]).
+//! pass through it: the song's, one saved under a name, or its own (see
+//! [`crate::shared`]). How strongly is up to the module's knobs.
 
 use im::OrdMap;
 use sat_doc::sat_time::{PPQ, Ticks};
@@ -14,7 +14,7 @@ use crate::spec::{ParamSpec, Unit, p};
 pub const STEPS: usize = 16;
 /// How far a step may play before or after its place, in sixteenths.
 pub const SHIFT: (f32, f32) = (-0.45, 0.9);
-/// The groove a project starts with.
+/// The groove a song starts with.
 pub const FIRST: &str = "mpc 16-57";
 
 const fn shift(key: &'static str) -> ParamSpec {
@@ -84,10 +84,9 @@ pub fn value_spec(key: &str) -> Option<&'static ParamSpec> {
     KNOBS.iter().find(|s| s.key == key).or_else(|| step_spec(key))
 }
 
-/// Every value's spec, knobs first.
-pub fn all_specs() -> impl Iterator<Item = &'static ParamSpec> {
-    static K: [ParamSpec; 5] = KNOBS;
-    K.iter().chain(SHIFTS.iter()).chain(ACCENTS.iter())
+/// The specs of what a groove is made of: each step's shift and accent.
+pub fn step_specs() -> impl Iterator<Item = &'static ParamSpec> {
+    SHIFTS.iter().chain(ACCENTS.iter())
 }
 
 /// The keys of step `i`'s shift and accent.
@@ -101,11 +100,10 @@ struct Ready {
     /// Shifts and accents, repeated over the bar.
     shifts: &'static [f32],
     accents: &'static [f32],
-    random: f32,
 }
 
 const fn ready(name: &'static str, shifts: &'static [f32], accents: &'static [f32]) -> Ready {
-    Ready { name, shifts, accents, random: 0.0 }
+    Ready { name, shifts, accents }
 }
 
 /// Loud on the beat, softer on the off sixteenths.
@@ -124,7 +122,6 @@ static READY: [Ready; 10] = [
         name: "drunk",
         shifts: &[0.0, 0.22, 0.07, 0.3, 0.12, 0.1, -0.05, 0.26],
         accents: &[0.2, -0.3, 0.0, -0.15, 0.1, -0.35, 0.05, -0.2],
-        random: 0.1,
     },
     ready("push", &[0.0, -0.08, -0.16, -0.08], &[0.0, 0.0, 0.3, 0.0]),
 ];
@@ -137,8 +134,7 @@ pub fn names() -> impl Iterator<Item = &'static str> {
 /// A ready-made groove by name, with every value spelled out.
 pub fn named(name: &str) -> Option<Groove> {
     let r = READY.iter().find(|r| r.name == name)?;
-    let mut values: OrdMap<String, f32> = KNOBS.iter().map(|s| (s.key.to_string(), s.default)).collect();
-    values.insert("random".into(), r.random);
+    let mut values: OrdMap<String, f32> = OrdMap::new();
     for i in 0..STEPS {
         let (s, v) = step_keys(i);
         values.insert(s.into(), r.shifts[i % r.shifts.len()]);
@@ -147,18 +143,39 @@ pub fn named(name: &str) -> Option<Groove> {
     Some(Groove { name: r.name.into(), values })
 }
 
-/// The project's groove: the first one until something is chosen.
-pub fn of_project(doc: &Document) -> Groove {
+/// The song's groove: the first one until something is chosen.
+pub fn of_song(doc: &Document) -> Groove {
     if doc.groove.is_default() { named(FIRST).expect("a ready-made groove") } else { doc.groove.clone() }
 }
 
-/// The groove module `m` plays, whether the project's or its own.
+/// The groove module `m` plays, whether it picked one or has its own.
 pub fn of(doc: &Document, m: &Module) -> Groove {
-    if crate::shared::follows(m) {
-        return of_project(doc);
+    if let Some(g) = crate::shared::uses(doc, m).and_then(|u| crate::shared::groove_of(doc, u)) {
+        return g;
     }
-    let values = all_specs().filter_map(|s| m.params.get(s.key).map(|v| (s.key.to_string(), *v))).collect();
+    let values = step_specs().filter_map(|s| m.params.get(s.key).map(|v| (s.key.to_string(), *v))).collect();
     Groove { name: m.text.clone(), values }
+}
+
+/// The velocity knob's default.
+pub const VELOCITY: f32 = KNOBS[2].default;
+
+/// A groove module (of no document) that plays `groove`, to draw it.
+pub fn module_of(groove: &Groove) -> Module {
+    Module {
+        id: ModuleId::new(),
+        zone: sat_doc::ZoneId::new(),
+        kind: GROOVE.into(),
+        name: groove.name.clone(),
+        params: groove.values.clone(),
+        pos: (0.0, 0.0),
+        audio: None,
+        plugin: None,
+        plugin_state: None,
+        plugin_knobs: Default::default(),
+        slices: Default::default(),
+        text: String::new(),
+    }
 }
 
 fn value(m: &Module, key: &str) -> f32 {
@@ -209,9 +226,9 @@ pub fn play(m: &Module, input: Vec<Note>, len: Ticks, seed: u64) -> Vec<Note> {
     out
 }
 
-/// Ops that make module `m` play `groove`.
+/// Ops that make module `m` play `groove`, as its own.
 pub fn set_ops(m: ModuleId, groove: &Groove) -> Vec<Op> {
-    let mut ops: Vec<Op> = all_specs()
+    let mut ops: Vec<Op> = step_specs()
         .map(|s| Op::SetValue {
             target: ParamTarget::Module { module: m, param: s.key.into() },
             value: s.clamp(groove.values.get(s.key).copied().unwrap_or(s.default)),
@@ -241,7 +258,7 @@ pub fn taken_from(name: &str, notes: &[Note]) -> Option<Groove> {
     let mut g = named("straight")?;
     g.name = format!("{name} feel");
     // the accents as they were, at the velocity knob's default
-    let k = KNOBS[2].default;
+    let k = VELOCITY;
     for (i, (late, loud, n)) in sum.into_iter().enumerate().filter(|(_, s)| s.2 > 0) {
         let (s, v) = step_keys(i);
         g.values.insert(s.into(), (late / n as f32).clamp(SHIFT.0, SHIFT.1));
@@ -292,24 +309,11 @@ mod tests {
     }
 
     fn module(name: &str, set: &[(&str, f32)]) -> Module {
-        let mut params = named(name).unwrap().values;
+        let mut m = module_of(&named(name).unwrap());
         for (k, v) in set {
-            params.insert(k.to_string(), *v);
+            m.params.insert(k.to_string(), *v);
         }
-        Module {
-            id: ModuleId::new(),
-            zone: sat_doc::ZoneId::new(),
-            kind: GROOVE.into(),
-            name: "groove".into(),
-            params,
-            pos: (0.0, 0.0),
-            audio: None,
-            plugin: None,
-            plugin_state: None,
-            plugin_knobs: Default::default(),
-            slices: Default::default(),
-            text: String::new(),
-        }
+        m
     }
 
     const BAR: Ticks = Ticks(PPQ * 4);

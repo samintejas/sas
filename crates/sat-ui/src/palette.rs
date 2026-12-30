@@ -156,7 +156,7 @@ pub fn entries(doc: &Document) -> Vec<Entry> {
     for scale in 0..sat_dsp::scale::NAMES.len() as u8 {
         for root in 0..12 {
             let key = sat_doc::Key { root, scale };
-            let label = format!("project scale · {}", crate::piano_roll::key_label(key));
+            let label = format!("song scale · {}", sat_modules::shared::key_label(key));
             out.push(Entry { label, hint: "", action: Action::Key(key) });
         }
     }
