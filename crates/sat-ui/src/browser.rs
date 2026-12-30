@@ -72,6 +72,7 @@ pub const MODULES: [(&str, &[&str]); 8] = {
                 i::QUANTIZE,
                 i::COMPARE,
                 i::LOGIC,
+                i::CLOCK,
                 i::CLOCK_DIV,
                 i::BUS_SEND,
                 i::BUS_RECEIVE,

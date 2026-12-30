@@ -71,7 +71,11 @@ pub const SETTINGS: &[Setting] = &[
     set(ins::ADSR, "stab", &[("a", 0.002), ("d", 0.3), ("s", 0.2), ("r", 0.08)]),
     set(ins::LFO, "vibrato", &[("wave", 0.0), ("rate", 5.5), ("depth", 0.12)]),
     set(ins::LFO, "slow drift", &[("wave", 1.0), ("rate", 0.12), ("depth", 0.6)]),
-    set(ins::LFO, "trance gate", &[("wave", 3.0), ("rate", 8.0), ("depth", 1.0)]),
+    set(
+        ins::LFO,
+        "trance gate",
+        &[("wave", 3.0), ("rate", 8.0), ("sync", 2.0), ("len", sat_dsp::sync::length("1/16")), ("depth", 1.0)],
+    ),
     set(fx::FX_FILTER, "dark low pass", &[("cutoff", 900.0), ("res", 0.15)]),
     set(fx::FX_FILTER, "clear the lows", &[("mode", 2.0), ("cutoff", 160.0), ("res", 0.05)]),
     set(fx::EQ, "air", &[("high", 6.0)]),
@@ -97,7 +101,7 @@ pub const SETTINGS: &[Setting] = &[
     set(fx::DRIVE, "parallel dirt", &[("drive", 22.0), ("mix", 0.35)]),
     set(fx::CRUSH, "old sampler", &[("bits", 12.0), ("rate", 26_000.0)]),
     set(fx::CRUSH, "broken toy", &[("bits", 5.0), ("rate", 5000.0)]),
-    set(fx::DELAY, "dotted eighth", &[("time", 0.375), ("feedback", 0.5)]),
+    set(fx::DELAY, "dotted eighth", &[("sync", 1.0), ("len", sat_dsp::sync::length("1/8.")), ("feedback", 0.5)]),
     set(fx::DELAY, "slapback", &[("time", 0.09), ("feedback", 0.1), ("mix", 0.35)]),
     set(fx::DELAY, "dub", &[("time", 0.5), ("feedback", 0.82), ("tone", 1800.0), ("mix", 0.4)]),
     set(fx::REVERB, "small room", &[("size", 0.2), ("decay", 0.6), ("pre", 0.005), ("mix", 0.2)]),
@@ -122,10 +126,11 @@ impl Setting {
     /// Ops that turn `module` (of the same kind) to this setting; a bypass
     /// and anything that is not a knob stay.
     pub fn load_ops(&self, module: ModuleId) -> Vec<Op> {
+        let params = self.params();
         crate::params_of(self.kind)
             .iter()
             .map(|p| {
-                let value = self.knobs.iter().find(|(k, _)| *k == p.key).map_or(p.default, |(_, v)| *v);
+                let value = params.get(p.key).copied().unwrap_or(p.default);
                 Op::SetValue { target: sat_doc::ParamTarget::Module { module, param: p.key.into() }, value }
             })
             .collect()
@@ -133,9 +138,7 @@ impl Setting {
 }
 
 fn with(kind: &str, knobs: Knobs) -> im::OrdMap<String, f32> {
-    let mut v = crate::default_params(kind);
-    v.extend(knobs.iter().map(|(k, x)| (k.to_string(), *x)));
-    v
+    crate::params_with(kind, knobs)
 }
 
 /// A whole sound: what a track's instrument and effects become.

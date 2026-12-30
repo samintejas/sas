@@ -2,6 +2,7 @@
 //! and how the value reads.
 
 use sat_doc::sat_time::PPQ;
+use sat_dsp::sync::{LENGTHS, length};
 
 /// What a parameter's number means.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -30,6 +31,8 @@ pub enum Unit {
     Bipolar,
     /// A compression ratio, shown as `4:1`.
     Ratio,
+    /// A note length: a place in [`sat_dsp::sync::LENGTHS`].
+    Length,
 }
 
 /// One parameter of a module.
@@ -57,6 +60,26 @@ pub const fn p(key: &'static str, label: &'static str, min: f32, max: f32, defau
 /// Step lengths as labels for rate choices.
 pub const RATE_LABELS: [&str; 4] = ["1/32", "1/16", "1/8", "1/4"];
 
+/// The switch of a module that can follow the song's clock.
+pub const SYNC: &str = "sync";
+/// Its length once it does, instead of a rate or a time.
+pub const LEN: &str = "len";
+/// What an lfo can run on: its own rate, a length from each note's start,
+/// or a length on the song's grid.
+pub const SYNCS: &[&str] = &["free", "note", "song"];
+/// What an effect can run on.
+pub const FX_SYNCS: &[&str] = &["free", "song"];
+
+/// The switch among `names`.
+pub const fn sync(names: &'static [&'static str]) -> ParamSpec {
+    p(SYNC, "", 0.0, names.len() as f32 - 1.0, 0.0, Unit::Choice(names))
+}
+
+/// The length, `at` by default.
+pub const fn len(at: &str) -> ParamSpec {
+    p(LEN, "length", 0.0, LENGTHS.len() as f32 - 1.0, length(at), Unit::Length)
+}
+
 /// A pitch as a lower-case name and octave, such as `c3`.
 pub fn note_name(p: u8) -> String {
     const N: [&str; 12] = ["c", "c#", "d", "d#", "e", "f", "f#", "g", "g#", "a", "a#", "b"];
@@ -66,7 +89,7 @@ pub fn note_name(p: u8) -> String {
 impl ParamSpec {
     /// Whole numbers only (choices, notes, semitones).
     pub fn whole(&self) -> bool {
-        matches!(self.unit, Unit::Int | Unit::Choice(_) | Unit::Note | Unit::Semis)
+        matches!(self.unit, Unit::Int | Unit::Choice(_) | Unit::Note | Unit::Semis | Unit::Length)
     }
 
     /// The knob maps exponentially (frequencies and times).
@@ -126,6 +149,7 @@ impl ParamSpec {
             Unit::Semis => format!("{:+} st", v as i64),
             Unit::Cents => format!("{:+} c", v.round() as i64),
             Unit::Note => note_name(v as u8),
+            Unit::Length => LENGTHS.get(v as usize).copied().unwrap_or("?").to_string(),
             Unit::Ratio => format!("{}:1", (v * 10.0).round() / 10.0),
             Unit::Pan if v.abs() < 0.005 => "c".into(),
             Unit::Pan if v < 0.0 => format!("{}l", (-v * 100.0).round()),

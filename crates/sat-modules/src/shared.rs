@@ -1,6 +1,6 @@
 //! Settings a module shares with the whole song. A scale or groove module
 //! plays the project's, so a change in one shows in all of them, or its
-//! own. The chord builder and the turing follow the project's scale unless
+//! own. The chord builder, the turing, the chord and the quantizer follow the project's scale unless
 //! they have their own, and so does the piano roll.
 //!
 //! What the project shares lives in the document. [`overlay`] puts it over
@@ -10,7 +10,8 @@
 use sat_doc::{Document, Key, Module, ModuleId, Note, Op, ParamTarget, TrackId};
 use sat_dsp::scale;
 
-use crate::notefx::{GROOVE, SCALE};
+use crate::instrument::QUANTIZE;
+use crate::notefx::{CHORD, GROOVE, SCALE};
 use crate::{TURING, chords::CHORD_BUILDER, groove};
 
 /// The parameter that says whose settings a module uses.
@@ -24,7 +25,7 @@ pub const MOVE: &str = "move";
 /// the project's.
 fn share_key(kind: &str) -> Option<&'static str> {
     match kind {
-        SCALE | GROOVE => Some(SHARE),
+        SCALE | GROOVE | QUANTIZE | CHORD => Some(SHARE),
         TURING | CHORD_BUILDER => Some("key"),
         _ => None,
     }
@@ -42,7 +43,7 @@ pub fn overlay(doc: &Document, m: &mut Module) {
         return;
     }
     match m.kind.as_str() {
-        SCALE | TURING => {
+        SCALE | TURING | QUANTIZE | CHORD => {
             m.params.insert("root".into(), doc.key.root as f32);
             m.params.insert("scale".into(), doc.key.scale as f32);
         }
@@ -62,8 +63,8 @@ pub fn value(doc: &Document, m: &Module, key: &str) -> Option<f32> {
         return None;
     }
     match (m.kind.as_str(), key) {
-        (SCALE | TURING, "root") => Some(doc.key.root as f32),
-        (SCALE | TURING, "scale") => Some(doc.key.scale as f32),
+        (SCALE | TURING | QUANTIZE | CHORD, "root") => Some(doc.key.root as f32),
+        (SCALE | TURING | QUANTIZE | CHORD, "scale") => Some(doc.key.scale as f32),
         (GROOVE, k) => {
             let s = groove::value_spec(k)?;
             Some(if doc.groove.is_default() {
@@ -149,7 +150,8 @@ fn set(module: ModuleId, key: &str, value: f32) -> Op {
 /// - a value of a module that follows the project becomes the project's,
 ///   so it shows in the whole song;
 /// - a module set to its own starts from what it played until then;
-/// - a scale picked on a chord builder or turing gives it its own;
+/// - a scale picked on a chord builder, turing, chord or quantizer gives it
+///   its own;
 /// - with "move notes" on, the notes written in the old scale move along.
 pub fn route(doc: &Document, ops: Vec<Op>) -> Vec<Op> {
     let ours = |op: &Op| match op {
@@ -230,9 +232,9 @@ pub fn route(doc: &Document, ops: Vec<Op>) -> Vec<Op> {
             GROOVE if shares(m) && groove::value_spec(param).is_some() => {
                 groove.get_or_insert_with(|| groove::of_project(doc)).values.insert(param.to_string(), v);
             }
-            TURING | CHORD_BUILDER if in_key && shares(m) => {
+            TURING | CHORD_BUILDER | QUANTIZE | CHORD if in_key && shares(m) => {
                 let k = crate::chords::Key::of_project(doc.key);
-                let (root, scale) = if m.kind == TURING {
+                let (root, scale) = if m.kind != CHORD_BUILDER {
                     (doc.key.root as f32, doc.key.scale as f32)
                 } else {
                     (k.root as f32, k.scale as f32)

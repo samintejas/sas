@@ -654,7 +654,40 @@ pub fn default_params(kind: &str) -> im::OrdMap<String, f32> {
     if kind == instrument::DRUM_RACK {
         v.extend(rack::default_pads());
     }
+    // a new delay follows the song (one saved without the switch has a time
+    // of its own)
+    if kind == fx::DELAY || kind == fx::FILTER_DELAY {
+        v.insert(spec::SYNC.into(), 1.0);
+    }
     v
+}
+
+/// [`default_params`] with `knobs` set. A time or rate set without a word on
+/// what it follows is meant as it is, and so is a scale.
+pub fn params_with(kind: &str, knobs: &[(&str, f32)]) -> im::OrdMap<String, f32> {
+    let mut v = default_params(kind);
+    v.extend(knobs.iter().map(|(k, x)| (k.to_string(), *x)));
+    let has = |k: &str| knobs.iter().any(|(q, _)| *q == k);
+    if (has("time") || has("rate")) && !has(spec::SYNC) && v.contains_key(spec::SYNC) {
+        v.insert(spec::SYNC.into(), 0.0);
+    }
+    if (has("root") || has("scale")) && [notefx::CHORD, instrument::QUANTIZE].contains(&kind) && !has(shared::SHARE) {
+        v.insert(shared::SHARE.into(), 1.0);
+    }
+    v
+}
+
+/// The parameter a module's length stands in for (a rate or a time), if it
+/// can follow the song.
+pub fn timed(kind: &str) -> Option<&'static str> {
+    let specs = params_of(kind);
+    specs.iter().find(|s| s.key == spec::SYNC)?;
+    specs.iter().map(|s| s.key).find(|k| matches!(*k, "rate" | "time"))
+}
+
+/// Does `m` run on a length rather than its own rate or time?
+pub fn synced(m: &Module) -> bool {
+    timed(&m.kind).is_some() && m.params.get(spec::SYNC).is_some_and(|v| *v >= 0.5)
 }
 
 fn sort(v: &mut [Note]) {
@@ -1177,5 +1210,45 @@ mod tests {
         }
         assert_eq!(clip_sources(&doc, clip), vec![euclid], "on in the clip, as nothing else feeds it");
         assert_eq!(ins::heard(&doc, &doc.modules[&sampler]), vec![(Some(euclid), ins::pitch_mask(36, 36))]);
+    }
+
+    #[test]
+    fn new_delays_follow_the_song_and_old_ones_keep_their_time() {
+        for k in [fx::DELAY, fx::FILTER_DELAY] {
+            assert_eq!(default_params(k)[spec::SYNC], 1.0);
+            // one saved before the switch has no value for it
+            assert_eq!(spec(k, spec::SYNC).unwrap().default, 0.0);
+            assert_eq!(params_with(k, &[("time", 0.2)])[spec::SYNC], 0.0);
+            assert_eq!(params_with(k, &[("mix", 0.2)])[spec::SYNC], 1.0);
+            assert_eq!(timed(k), Some("time"));
+        }
+        assert_eq!(timed(instrument::LFO), Some("rate"));
+        assert_eq!(timed(fx::CRUSH), None);
+        assert_eq!(default_params(instrument::LFO)[spec::SYNC], 0.0);
+    }
+
+    #[test]
+    fn a_quantizer_follows_the_song_scale_and_old_ones_keep_theirs() {
+        let mut h = History::new(Document::new(1), 100);
+        let (t, op) = Op::add_track("t", None, 0);
+        h.apply("t", [op, Op::SetKey { key: sat_doc::Key { root: 9, scale: 2 } }]).unwrap();
+        let zone = h.doc().tracks[&t].instrument_zone.unwrap();
+        let (q, op) = add_module(h.doc(), zone, instrument::QUANTIZE, (0.0, 0.0));
+        h.apply("q", [op]).unwrap();
+        let root = |h: &History| macros::resolved(h.doc(), &h.doc().modules[&q]).params["root"];
+        assert_eq!(root(&h), 9.0);
+        // its own, from the song's
+        let set = |k: &str, value| Op::SetValue { target: ParamTarget::Module { module: q, param: k.into() }, value };
+        let ops = shared::route(h.doc(), vec![set("root", 4.0)]);
+        h.apply("own", ops).unwrap();
+        assert_eq!(root(&h), 4.0);
+        assert_eq!(h.doc().key.root, 9);
+        // saved without the switch: its own scale
+        let mut doc = h.doc().clone();
+        let mut m = doc.modules[&q].clone();
+        m.params.remove(shared::SHARE);
+        doc.modules.insert(q, m);
+        upgrade::upgrade(&mut doc);
+        assert_eq!(macros::resolved(&doc, &doc.modules[&q]).params["root"], 4.0);
     }
 }

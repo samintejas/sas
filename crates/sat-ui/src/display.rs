@@ -6,6 +6,8 @@
 //! the nearest of its handles.
 
 use sat_doc::{Document, Module};
+use sat_dsp::sync::SongAt;
+use sat_modules::spec::LEN;
 use sat_theme::{Rgba, Theme};
 use std::f64::consts::{PI, TAU};
 use vello::kurbo::{BezPath, Point, Rect};
@@ -93,15 +95,15 @@ pub fn handles(doc: &Document, m: &Module, g: Graph, rect: Rect) -> Vec<Handle> 
         Graph::Fold => h(at(0.5, 0.5), Some("bias"), Some("fold")),
         Graph::Drive => h(at(0.5, 0.5), Some("bias"), Some("drive")),
         Graph::Crush => h(at(p("rate"), p("bits")), Some("rate"), Some("bits")),
-        Graph::Chorus => h(at(0.25, sway(doc, m, 0.25)), Some("rate"), Some("depth")),
+        Graph::Chorus => h(at(0.25, sway(doc, m, 0.25)), Some(timer(m)), Some("depth")),
         Graph::Comb => h(at(p("delay"), p("feedback")), Some("delay"), Some("feedback")),
         Graph::Notches => h(Point::new(hz_x(r, v("freq")), r.center().y), Some("freq"), Some("feedback")),
-        Graph::Tremolo => h(at(0.5, 0.5), Some("rate"), Some("depth")),
-        Graph::Lfo => h(at(0.5, 0.5), Some("rate"), Some("depth")),
+        Graph::Tremolo => h(at(0.5, 0.5), Some(timer(m)), Some("depth")),
+        Graph::Lfo => h(at(0.5, 0.5), Some(timer(m)), Some("depth")),
         Graph::Bass => h(at((v("decay") / BASS_SECS).min(1.0), 0.1), Some("decay"), Some("punch")),
         Graph::Echoes => {
-            let x = (v("time") / ECHO_SECS).min(1.0);
-            h(at(x, v("feedback").min(1.0)), Some("time"), Some("feedback"))
+            let x = (delay_time(doc, m) / ECHO_SECS).min(1.0);
+            h(at(x, v("feedback").min(1.0)), Some(timer(m)), Some("feedback"))
         }
         Graph::Tail => {
             let pre = v("pre");
@@ -132,7 +134,7 @@ pub fn travel(g: Graph, key: &str, rect: Rect) -> f64 {
         (Graph::Adsr, "a" | "d" | "r") => r.width() / 4.0,
         (Graph::Pluck, "pick") => r.width() * 0.5,
         (Graph::Wave, _) => r.width() * 0.5,
-        (_, "pre" | "bias" | "rate") => r.width(),
+        (_, "pre" | "bias" | "rate" | "len") => r.width(),
         (Graph::Eq, "freq") => r.width() * 0.53,
         (Graph::Notches, "freq") => r.width() * 0.53,
         (Graph::Comp, "thresh") => r.width() * 50.0 / 60.0,
@@ -199,7 +201,37 @@ fn comp_db(doc: &Document, m: &Module, x: f64) -> f64 {
 
 /// How far up a chorus's delay is, `t` across its display.
 fn sway(doc: &Document, m: &Module, t: f64) -> f64 {
-    0.5 + 0.42 * pos(doc, m, "depth") * (TAU * t * cycles(value(doc, m, "rate") as f64)).sin()
+    0.5 + 0.42 * pos(doc, m, "depth") * (TAU * t * cycles(rate(doc, m))).sin()
+}
+
+/// The parameter that sets a module's rate or time: the length, once it
+/// follows the song.
+fn timer(m: &Module) -> &'static str {
+    if sat_modules::synced(m) { LEN } else { sat_modules::timed(&m.kind).unwrap_or(LEN) }
+}
+
+/// The seconds of a module's length, at the song's first tempo.
+fn length_secs(doc: &Document, m: &Module) -> f64 {
+    let bpm = doc.base_value(&sat_doc::ParamTarget::Tempo).unwrap_or(120.0).max(1.0);
+    SongAt::default().beats(value(doc, m, LEN)) * 60.0 / bpm as f64
+}
+
+/// A module's rate in Hz.
+fn rate(doc: &Document, m: &Module) -> f64 {
+    if sat_modules::synced(m) { 1.0 / length_secs(doc, m) } else { value(doc, m, "rate") as f64 }
+}
+
+/// A delay's time in seconds, as the engine takes it: a length too long for
+/// it is halved.
+fn delay_time(doc: &Document, m: &Module) -> f64 {
+    if !sat_modules::synced(m) {
+        return value(doc, m, "time") as f64;
+    }
+    let mut s = length_secs(doc, m);
+    while s > ECHO_SECS {
+        s *= 0.5;
+    }
+    s
 }
 
 /// How many turns of an lfo at `rate` Hz to draw: more when it is faster,
@@ -456,7 +488,7 @@ fn paint(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, full: Rect, 
             // the delay on the left and on the right as they sway
             quarters(p);
             mid_line(p);
-            let side = 0.25 * v("spread") / cycles(v("rate"));
+            let side = 0.25 * v("spread") / cycles(rate(doc, m));
             p.polyline(&plot(r, 160, |t| sway(doc, m, t + side)), 1.4, c.accent_warning);
             p.polyline(&plot(r, 160, |t| sway(doc, m, t)), 1.8, accent);
         }
@@ -491,7 +523,7 @@ fn paint(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, full: Rect, 
             p.polyline(&pts, 1.6, accent);
         }
         Graph::Tremolo | Graph::Lfo => {
-            let n = cycles(v("rate"));
+            let n = cycles(rate(doc, m));
             let depth = v("depth");
             let kind = v("wave").round() as usize;
             let names: &[usize] = if g == Graph::Lfo { &[0, 1, 2, 3] } else { &[0, 1, 3] };
@@ -530,7 +562,7 @@ fn paint(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, full: Rect, 
         }
         Graph::Echoes => {
             sec_grid(p, th, full, r, ECHO_SECS, 0.5);
-            let (time, fb, mix) = (v("time").max(0.01), v("feedback"), v("mix"));
+            let (time, fb, mix) = (delay_time(doc, m).max(0.01), v("feedback"), v("mix"));
             let ping = sat_modules::spec(&m.kind, "ping").is_some() && v("ping") > 0.05;
             let bar = |p: &mut Painter<'_>, s: f64, h: f64, col: Rgba| {
                 let x = r.x0 + r.width() * s / ECHO_SECS;
