@@ -102,6 +102,16 @@ pub enum Graph {
     Table,
     /// A sampler's sound; dragging moves where notes start and loop.
     Sound,
+    /// A ladder filter's response.
+    Ladder,
+    /// The formants of a vowel.
+    Vowel,
+    /// What a wave shaper makes of a level.
+    Shape,
+    /// The bands of a splitter.
+    Bands,
+    /// A drawn curve; its points drag up and down.
+    Curve,
     /// The notes a source plays in the clip.
     Notes,
     /// A euclid's rings.
@@ -193,6 +203,11 @@ pub fn graph_of(kind: &str) -> Option<Graph> {
         ins::UNISON => Graph::Fan,
         ins::FM_OP => Graph::Fm,
         ins::STRING => Graph::Pluck,
+        ins::LADDER => Graph::Ladder,
+        ins::VOWEL => Graph::Vowel,
+        ins::SHAPER => Graph::Shape,
+        ins::BANDS | fx::BAND_SPLIT => Graph::Bands,
+        ins::CURVE => Graph::Curve,
         ins::FOLD => Graph::Fold,
         ins::LFO | fx::FX_LFO => Graph::Lfo,
         ins::BASS_808 => Graph::Bass,
@@ -226,6 +241,8 @@ fn shown(kind: &str) -> Vec<&'static str> {
         sat_modules::TURING => vec!["change", "steps", "low", "range", "dens", "gate"],
         sat_modules::chords::CHORD_BUILDER => vec!["voicing", "rhythm", "strum", "octave", "gate", "vel"],
         SCALE | GROOVE | sat_modules::PIANO_ROLL => Vec::new(),
+        // its points are on its display
+        sat_modules::instrument::CURVE => vec!["shape", LEN],
         // a length takes its rate's or time's place (see [`layout`]), and
         // what a module follows is in its header
         _ => {
@@ -1001,7 +1018,8 @@ mod tests {
             .contains(k);
             for s in sat_modules::params_of(k).iter().filter(|_| whole) {
                 let shared = share(k, Rect::new(0.0, 0.0, 156.0, 24.0)).is_some_and(|c| c.key == s.key)
-                    || s.key == LEN && sat_modules::timed(k).is_some();
+                    || s.key == LEN && sat_modules::timed(k).is_some()
+                    || *k == instrument::CURVE && crate::display::POINTS.contains(&s.key);
                 assert!(shared || c.iter().any(|c| c.key == s.key), "{k}.{}", s.key);
             }
             for (i, a) in c.iter().enumerate() {

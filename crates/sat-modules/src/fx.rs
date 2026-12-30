@@ -62,6 +62,10 @@ pub const FX_RECEIVE: &str = "fx_receive";
 /// range.
 pub const PLUGIN: &str = "clap";
 
+/// Splits a sound into what is below and above a frequency.
+pub const BAND_SPLIT: &str = "band_split";
+/// Moves the pitch.
+pub const PITCH: &str = "pitch_shift";
 /// An lfo that moves the effects' knobs.
 pub const FX_LFO: &str = "fx_lfo";
 /// Random values that move them.
@@ -105,7 +109,7 @@ pub const BYPASS: &str = "bypass";
 pub const BYPASS_INDEX: u8 = 9;
 
 /// Fx modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 31] = [
+pub const MODULES: [(&str, &str); 33] = [
     (FX_IN, "in"),
     (EQ, "eq"),
     (COMP, "comp"),
@@ -123,6 +127,8 @@ pub const MODULES: [(&str, &str); 31] = [
     (REVERB, "reverb"),
     (HALL, "hall"),
     (UTILITY, "utility"),
+    (BAND_SPLIT, "band split"),
+    (PITCH, "pitch shift"),
     (FX_LFO, "fx lfo"),
     (FX_RANDOM, "fx random"),
     (FX_FOLLOWER, "fx follower"),
@@ -160,17 +166,19 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
     };
     const COMP_PORTS: [PortSpec; 3] = [input("in"), input("side"), output("out")];
     const RING_PORTS: [PortSpec; 3] = [input("in"), input("carrier"), output("out")];
+    const BAND_PORTS: [PortSpec; 3] = [input("in"), output("low"), output("high")];
     const SPLIT_PORTS: [PortSpec; 3] = [input("in"), output("a"), output("b")];
     const MERGE_PORTS: [PortSpec; 3] = [input("1"), input("2"), output("out")];
     match kind {
         FX_IN => &IN_PORTS,
         FX_OUT => &OUT_PORTS,
         EQ | DELAY | REVERB | HALL | FILTER_DELAY | DRIVE | LIMITER | FX_FILTER | CHORUS | FLANGER | PHASER
-        | TREMOLO | CRUSH | UTILITY | PLUGIN | FX_SEND | SCOPE | SPECTRUM | HISTORY => &THROUGH,
+        | TREMOLO | CRUSH | PITCH | UTILITY | PLUGIN | FX_SEND | SCOPE | SPECTRUM | HISTORY => &THROUGH,
         FX_RECEIVE => &IN_PORTS,
         COMP | GATE => &COMP_PORTS,
         RING_MOD => &RING_PORTS,
         SPLIT => &SPLIT_PORTS,
+        BAND_SPLIT => &BAND_PORTS,
         MERGE => &MERGE_PORTS,
         FX_LFO => &LFO_PORTS,
         FX_RANDOM => crate::instrument::ports(crate::instrument::RANDOM),
@@ -302,6 +310,13 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
     ];
     const RING_P: [ParamSpec; 2] =
         [p("freq", "freq", 1.0, 5000.0, 200.0, Unit::Hz), p("mix", "mix", 0.0, 1.0, 0.5, Unit::Percent)];
+    const BAND_P: [ParamSpec; 1] = [p("freq", "freq", 30.0, 16_000.0, 200.0, Unit::Hz)];
+    const PITCH_P: [ParamSpec; 4] = [
+        p("semis", "semis", -24.0, 24.0, 12.0, Unit::Semis),
+        p("cents", "cents", -100.0, 100.0, 0.0, Unit::Number),
+        p("grain", "grain", 0.01, 0.2, 0.06, Unit::Seconds),
+        p("mix", "mix", 0.0, 1.0, 1.0, Unit::Percent),
+    ];
     const SPLIT_P: [ParamSpec; 1] = [p("balance", "a · b", 0.0, 1.0, 0.5, Unit::Percent)];
     const MERGE_P: [ParamSpec; 2] = [p("g1", "1", -60.0, 6.0, 0.0, Unit::Db), p("g2", "2", -60.0, 6.0, 0.0, Unit::Db)];
     use crate::instrument::PLUGIN_P;
@@ -331,6 +346,8 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         LIMITER => &LIMITER_P,
         FX_FILTER => &FILTER_P,
         SPLIT => &SPLIT_P,
+        BAND_SPLIT => &BAND_P,
+        PITCH => &PITCH_P,
         MERGE => &MERGE_P,
         CHORUS => &CHORUS_P,
         FLANGER => &FLANGER_P,
@@ -411,7 +428,9 @@ pub fn insert(doc: &Document, grid: ZoneId, kind: &str) -> (ModuleId, Vec<Op>) {
         }
     };
     let id = add(&mut ops, kind, out_pos);
-    let new_out = (out_pos.0 + STEP, out_pos.1);
+    // the bands of a split meet again in a merge
+    let merge = (kind == BAND_SPLIT).then(|| add(&mut ops, MERGE, (out_pos.0 + STEP, out_pos.1)));
+    let new_out = (out_pos.0 + if merge.is_some() { 2.0 * STEP } else { STEP }, out_pos.1);
     if fout.is_some() {
         ops.push(Op::MoveModule { id: out, pos: new_out });
     } else if let Some(Op::AddModule { pos, .. }) =
@@ -434,7 +453,15 @@ pub fn insert(doc: &Document, grid: ZoneId, kind: &str) -> (ModuleId, Vec<Op>) {
         None => PortRef::new(fin, "out"),
     };
     ops.push(Op::Connect { id: CableId::new(), from, to: Endpoint::Port(PortRef::new(id, first(true))) });
-    ops.push(Op::Connect { id: CableId::new(), from: PortRef::new(id, first(false)), to: into_out });
+    let mut last = PortRef::new(id, first(false));
+    if let Some(m) = merge {
+        for (band, port) in [("low", "1"), ("high", "2")] {
+            let to = Endpoint::Port(PortRef::new(m, port));
+            ops.push(Op::Connect { id: CableId::new(), from: PortRef::new(id, band), to });
+        }
+        last = PortRef::new(m, "out");
+    }
+    ops.push(Op::Connect { id: CableId::new(), from: last, to: into_out });
     (id, ops)
 }
 
@@ -547,6 +574,21 @@ mod tests {
             apply(&mut doc, op).unwrap();
         }
         assert!(doc.cables.values().any(|k| k.to == Endpoint::Port(PortRef::new(c, "in"))));
+        // a band split brings a merge, so nothing is lost on the way
+        let (b, ops) = insert(&doc, grid, BAND_SPLIT);
+        for op in ops {
+            apply(&mut doc, op).unwrap();
+        }
+        let merge = doc.modules_on(grid).find(|m| m.kind == MERGE).unwrap().id;
+        assert_eq!(doc.cables.values().filter(|k| k.from.module == b).count(), 2);
+        assert!(names(&doc, grid).contains(&s(&doc.modules[&merge].name, "out")));
+        for k in doc.cables_on(grid) {
+            let has = |p: &PortRef, input| {
+                ports(&doc.modules[&p.module].kind).iter().any(|q| q.key == p.port && q.input == input)
+            };
+            let Endpoint::Port(to) = &k.to else { panic!() };
+            assert!(has(&k.from, false) && has(to, true), "{k:?}");
+        }
         for (k, _) in MODULES {
             for s in params(k) {
                 assert!(s.min < s.max && (s.min..=s.max).contains(&s.default), "{k}.{}", s.key);

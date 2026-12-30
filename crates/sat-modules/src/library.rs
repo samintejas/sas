@@ -724,6 +724,10 @@ pub fn next_after(kind: &str) -> &'static [&'static str] {
 /// The ports a signal goes through `kind` by: the first input and output of
 /// the same sort, notes or audio.
 fn through(kind: &str) -> Option<(&'static str, &'static str)> {
+    // what is split into bands needs putting together again
+    if [ins::BANDS, fx::BAND_SPLIT].contains(&kind) {
+        return None;
+    }
     let ports = crate::ports(kind);
     let input = ports.iter().find(|p| p.input && p.kind != crate::PortKind::Mod)?;
     let output = ports.iter().find(|p| !p.input && p.kind == input.kind)?;
