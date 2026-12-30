@@ -489,6 +489,11 @@ impl ModLines {
 pub struct Chorus(ModLines);
 
 impl Chorus {
+    /// Where its lfo is, 0–1.
+    pub fn phase(&mut self) -> &mut f32 {
+        &mut self.0.phase
+    }
+
     /// A chorus for sample rate `sr`.
     pub fn new(sr: f32) -> Chorus {
         Chorus(ModLines::new(sr))
@@ -507,6 +512,11 @@ impl Chorus {
 pub struct Flanger(ModLines);
 
 impl Flanger {
+    /// Where its lfo is, 0–1.
+    pub fn phase(&mut self) -> &mut f32 {
+        &mut self.0.phase
+    }
+
     /// A flanger for sample rate `sr`.
     pub fn new(sr: f32) -> Flanger {
         Flanger(ModLines::new(sr))
@@ -533,6 +543,11 @@ pub struct Phaser {
 }
 
 impl Phaser {
+    /// Where its lfo is, 0–1.
+    pub fn phase(&mut self) -> &mut f32 {
+        &mut self.phase
+    }
+
     /// Processes a block.
     pub fn process(&mut self, l: &mut [f32], r: &mut [f32], p: &[f32], sr: f32) {
         let (rate, depth, freq, fb) = (p[0].max(0.0), p[1].clamp(0.0, 1.0), p[2], p[3].clamp(0.0, 0.95));
@@ -567,6 +582,11 @@ pub struct Tremolo {
 }
 
 impl Tremolo {
+    /// Where its lfo is, 0–1.
+    pub fn phase(&mut self) -> &mut f32 {
+        &mut self.phase
+    }
+
     fn wave(ph: f32, wave: f32) -> f32 {
         let s = (2.0 * PI * ph).sin();
         match wave.round() as i32 {

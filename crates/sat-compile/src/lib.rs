@@ -752,6 +752,7 @@ fn vkind(kind: &str) -> Option<VKind> {
         ins::RANDOM => VKind::Random,
         ins::COMPARE => VKind::Compare,
         ins::LOGIC => VKind::Logic,
+        ins::CLOCK => VKind::Clock,
         ins::CLOCK_DIV => VKind::ClockDiv,
         ins::RING => VKind::Ring,
         ins::FOLD => VKind::Fold,
@@ -767,6 +768,10 @@ fn param_values(doc: &Document, m: &Module) -> [f32; MAX_PARAMS] {
     let mut v = [0.0; MAX_PARAMS];
     for (i, s) in sat_modules::params_of(&m.kind).iter().take(MAX_PARAMS).enumerate() {
         v[i] = s.clamp(m.params.get(s.key).copied().unwrap_or(s.default));
+    }
+    if m.kind == ins::RANDOM {
+        // what its values on the song's grid are drawn from
+        v[4] = (m.id.0.as_u128() as u32 >> 8) as f32;
     }
     v
 }

@@ -1,5 +1,7 @@
 //! What hosted plugins are told about the song and the notes they play.
 
+use sat_dsp::sync::SongAt;
+
 use crate::metronome::ClickGrid;
 
 /// Where the song is, as a plugin is told each block.
@@ -35,6 +37,26 @@ impl Transport {
             self.beat += n / sample_rate * self.bpm / 60.0;
         }
         self
+    }
+
+    /// Follows `song` over a block of `n` samples, and says where the block
+    /// is; while the song is stopped its clock runs on from where it was.
+    pub(crate) fn follow(&mut self, song: &Transport, n: usize, sample_rate: f64) -> SongAt {
+        if song.playing != 0 {
+            *self = *song;
+        }
+        (self.bpm, self.sig, self.playing) = (song.bpm, song.sig, song.playing);
+        let bar_beats = (self.sig.0.max(1) as f64 * 4.0 / self.sig.1.max(1) as f64).max(0.25);
+        let at = SongAt {
+            beat: self.beat,
+            bar: self.bar as f64 + (self.beat - self.bar_beat) / bar_beats,
+            bar_beats,
+            inc: self.bpm / 60.0 / sample_rate,
+            playing: self.playing != 0,
+            from: 0,
+        };
+        self.beat += n as f64 * at.inc;
+        at
     }
 }
 

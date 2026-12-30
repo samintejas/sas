@@ -15,6 +15,7 @@
 use sat_dsp::bass808::{self, Bass808};
 use sat_dsp::drums::{self, Kit, Pad};
 use sat_dsp::osc::{self, StringParams, Unison, Wavetable};
+use sat_dsp::sync::{SongAt, random_at};
 use sat_dsp::{Adsr, AdsrParams, Mode, Noise, NoiseColor, Osc, Shape, Svf, db_gain, pan_gains, scale};
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -213,7 +214,10 @@ pub enum VKind {
     /// In: audio, cv. Out: audio. Params: level (dB).
     Vca,
     /// In: rate mod (±1 = ±4 oct), sync (restarts on a rising edge). Out:
-    /// -1–1 scaled by depth, 0–1 scaled by depth. Params: rate (Hz), wave, depth.
+    /// -1–1 scaled by depth, 0–1 scaled by depth. Params: rate (Hz), wave,
+    /// depth, sync (0 free at the rate, 1 restarting with each note, 2 on the
+    /// song's grid, where the rate mod does nothing), length (a place in
+    /// [`sat_dsp::sync::LENGTHS`], used in place of the rate by 1 and 2).
     Lfo,
     /// In: audio, right (then the first is the left, and pan a balance).
     /// Params: level (dB), pan.
@@ -233,8 +237,13 @@ pub enum VKind {
     /// In: signal. Out: the signal, smoothed. Params: rise (s), fall (s).
     Slew,
     /// Out: a new random value `rate` times a second (stepped and smoothly
-    /// joined). Params: rate (Hz), depth.
+    /// joined). Params: rate (Hz), depth, sync and length (as [`VKind::Lfo`];
+    /// on the song's grid every voice gets the same values), seed.
     Random,
+    /// The song's clock: no inputs. Out: a pulse every length, 0–1 through
+    /// that length, a pulse at each bar, 1 while the song plays. Params:
+    /// length (a place in [`sat_dsp::sync::LENGTHS`]), pulse width (0–1).
+    Clock,
     /// In: a, b (default 0). Out: 1 while a > b + threshold, its inverse.
     /// Params: threshold.
     Compare,
@@ -618,6 +627,8 @@ pub struct Instrument {
     knobs: Box<[LiveKnob]>,
     /// Their setting, as last read: a live note plays if its bit is set.
     setting: u8,
+    /// Where the song is, running on while it is stopped.
+    song: Transport,
 }
 
 /// A knob of the track's note generators moved by a cable from its
@@ -721,13 +732,14 @@ impl Control {
     }
 
     /// Runs `len` samples and lists the notes they play.
-    fn run(&mut self, sr: f32, len: usize, cv: &Cv) {
+    fn run(&mut self, sr: f32, len: usize, cv: &Cv, now: &SongAt) {
         self.n = 0;
         self.sc.cv = *cv;
         let mut k0 = 0;
         while k0 < len {
             let n = (len - k0).min(POLY_BLOCK);
             self.voice.remaining = crate::LIVE_HOLD;
+            self.sc.song = now.at(k0 as i64);
             run_voice(&self.patch, &self.plan, &mut self.voice, 0, &mut self.sc, &mut self.aux, sr, n);
             self.voice.active = true;
             self.last = n - 1;
@@ -852,6 +864,7 @@ impl Instrument {
             ctl: None,
             knobs: Box::default(),
             setting: 0,
+            song: Transport::default(),
         }
     }
 
@@ -1145,6 +1158,7 @@ impl Instrument {
     pub(crate) fn adopt(&mut self, old: &mut Instrument) {
         self.clock = old.clock;
         self.setting = old.setting;
+        self.song = old.song;
         self.seq.adopt(&old.seq);
         if let (Some(c), Some(o)) = (self.ctl.as_deref_mut(), old.ctl.as_deref()) {
             c.adopt(o);
@@ -1517,10 +1531,11 @@ impl Instrument {
         if self.seq.begin(pos, len) {
             self.release_all();
         }
+        let now = self.song.follow(song, len, sr);
         let sr = sr as f32;
         refresh(&mut self.engine, sr);
         if let Engine::Patch(voices) = &self.engine {
-            voices.0.set_origin(off);
+            voices.0.set_origin(off, &now);
         }
         // a patch runs a block at a time between the notes that start in
         // it (and the control lane notes that end in it)
@@ -1532,7 +1547,7 @@ impl Instrument {
             let Instrument { seq, clock, engine, lanes, ctl, setting, .. } = self;
             let setting = *setting;
             if let (Some(c), Some(_)) = (ctl.as_deref_mut(), pos) {
-                c.run(sr, len, &lanes.now);
+                c.run(sr, len, &lanes.now, &now);
             }
             let Engine::Patch(voices) = engine else { unreachable!() };
             let bank = &*voices.0;
@@ -1587,7 +1602,7 @@ impl Instrument {
         let curves = &**curves;
         let setting = *setting;
         if let (Some(c), Some(_)) = (ctl.as_deref_mut(), pos) {
-            c.run(sr, len, &lanes.now);
+            c.run(sr, len, &lanes.now, &now);
         }
         let mut next = 0;
         let mut from = 0;
@@ -1705,9 +1720,10 @@ fn run_native(engine: &mut Engine, curves: &[TouchCurves], sr: f32, out: &mut cr
             let mut all = voices.0.all();
             let mut ex = [0.0; MAX_EXPORTS];
             let cv = voices.0.cv();
+            let now = all.0[0].song;
             for (k, (a, b)) in ol.iter_mut().zip(or.iter_mut()).enumerate() {
                 let back = voices.0.back_at(&program.patch, off + k);
-                let (l, r) = run_patch(&program.patch, &mut all, sr, &mut ex, &cv, &back);
+                let (l, r) = run_patch(&program.patch, &mut all, sr, &mut ex, &cv, &back, &now, off + k);
                 *a += l;
                 *b += r;
                 if let Some(t) = &program.patch.taps {
@@ -1877,6 +1893,89 @@ fn vco(st: &mut ModState, shape: Shape, inc: f32, pm: f32, pw: f32, sync: Option
     }
 }
 
+/// One sample of an lfo; `now` is the song and `k` the sample in it, `note`
+/// the voice's note.
+#[allow(clippy::too_many_arguments)]
+fn lfo(
+    st: &mut ModState,
+    p: &[f32; MAX_PARAMS],
+    rate: f32,
+    sync: f32,
+    now: &SongAt,
+    k: usize,
+    note: u64,
+    sr: f32,
+) -> (f32, f32, f32) {
+    let sync = high(sync);
+    let edge = sync && !st.hi;
+    st.hi = sync;
+    let shape = Shape::from_index(p[1]);
+    let mult = || (rate.clamp(-2.0, 2.0) * 4.0).exp2();
+    let y = match p[3].round() as i32 {
+        2 => {
+            let at = now.cycle(p[4], k).1;
+            // a restart counts from where the song was
+            if edge {
+                st.a = at;
+            }
+            shape.smooth((at - st.a).rem_euclid(1.0), now.rate(p[4]), 0.5)
+        }
+        1 => {
+            if edge || st.n != note as u32 {
+                st.osc.phase = 0.0;
+                st.n = note as u32;
+            }
+            st.osc.next(shape, now.rate(p[4]) * mult(), 0.0)
+        }
+        _ => {
+            if edge {
+                st.osc.phase = 0.0;
+            }
+            st.osc.next(shape, p[0] * mult() / sr, 0.0)
+        }
+    };
+    (y * p[2], (y + 1.0) * 0.5 * p[2], 0.0)
+}
+
+/// One sample of a random module (see [`lfo`]).
+fn random(st: &mut ModState, p: &[f32; MAX_PARAMS], now: &SongAt, k: usize, note: u64, sr: f32) -> (f32, f32, f32) {
+    let sync = p[2].round() as i32;
+    if sync == 2 {
+        let (n, at) = now.cycle(p[3], k);
+        let seed = p[4] as u32;
+        (st.a, st.b, st.osc.phase) = (random_at(n - 1, seed), random_at(n, seed), at);
+        st.n = 1;
+    } else {
+        // the note it runs for; 0 before its first sample
+        let id = if sync == 1 { (note as u32).wrapping_add(1).max(1) } else { st.n.max(1) };
+        if st.n != id {
+            st.a = st.noise.sample();
+            st.b = st.noise.sample();
+            st.osc.phase = 0.0;
+            st.n = id;
+        }
+        st.osc.phase += if sync == 1 { now.rate(p[3]) } else { p[0].max(0.0) / sr };
+        if st.osc.phase >= 1.0 {
+            st.osc.phase -= st.osc.phase.floor();
+            st.a = st.b;
+            st.b = st.noise.sample();
+        }
+    }
+    let t = st.osc.phase;
+    let q = t * t * (3.0 - 2.0 * t);
+    (st.b * p[1], (st.a + (st.b - st.a) * q) * p[1], 0.0)
+}
+
+/// How long the song clock's bar pulse lasts, in quarter notes.
+const BAR_PULSE: f64 = 0.125;
+
+/// The song clock at sample `k`: pulse, phase, bar pulse, playing.
+fn clock(p: &[f32; MAX_PARAMS], now: &SongAt, k: usize) -> [f32; 4] {
+    let at = now.cycle(p[0], k).1;
+    let f = |x: bool| if x { 1.0 } else { 0.0 };
+    [f(at < p[1]), at, f(now.into_bar(k) < BAR_PULSE), f(now.playing)]
+}
+
 /// What a voice plays at a sample: its pitch, its gate (0 or 1) and which
 /// note it is.
 struct Now {
@@ -1942,7 +2041,9 @@ fn place(vi: usize, n: usize) -> f32 {
     if n > 1 { vi as f32 / (n - 1) as f32 * 2.0 - 1.0 } else { 0.0 }
 }
 
-/// One sample of every active voice; returns the stereo sum.
+/// One sample of every active voice, sample `k` of `now`; returns the stereo
+/// sum.
+#[allow(clippy::too_many_arguments)]
 fn run_patch(
     patch: &Patch,
     voices: &mut Locked,
@@ -1950,6 +2051,8 @@ fn run_patch(
     ex: &mut [f32; MAX_EXPORTS],
     cv: &Cv,
     back: &[f32; MAX_IN],
+    now: &SongAt,
+    k: usize,
 ) -> (f32, f32) {
     let plan = Plan::of(patch);
     let env = patch.has_env();
@@ -2031,16 +2134,7 @@ fn run_patch(
                     (e, 0.0, 0.0)
                 }
                 VKind::Vca => (ins(0, 0.0) * ins(1, 1.0) * db_gain(p[0]), 0.0, 0.0),
-                VKind::Lfo => {
-                    let sync = high(ins(1, 0.0));
-                    if sync && !st.hi {
-                        st.osc.phase = 0.0;
-                    }
-                    st.hi = sync;
-                    let hz = p[0] * (ins(0, 0.0).clamp(-2.0, 2.0) * 4.0).exp2();
-                    let y = st.osc.next(Shape::from_index(p[1]), hz / sr, 0.0);
-                    (y * p[2], (y + 1.0) * 0.5 * p[2], 0.0)
-                }
+                VKind::Lfo => lfo(st, p, ins(0, 0.0), ins(1, 0.0), now, k, v.age, sr),
                 VKind::VoiceOut => {
                     let s = ins(0, 0.0) * db_gain(p[0]) * v.fade.max(0.0) * v.gain;
                     let (gl, gr) = pan_gains((p[1] + v.pan).clamp(-1.0, 1.0));
@@ -2088,21 +2182,10 @@ fn run_patch(
                     st.a = x + (st.a - x) * c;
                     (st.a, 0.0, 0.0)
                 }
-                VKind::Random => {
-                    if st.n == 0 {
-                        st.a = st.noise.sample();
-                        st.b = st.noise.sample();
-                        st.n = 1;
-                    }
-                    st.osc.phase += p[0].max(0.0) / sr;
-                    if st.osc.phase >= 1.0 {
-                        st.osc.phase -= st.osc.phase.floor();
-                        st.a = st.b;
-                        st.b = st.noise.sample();
-                    }
-                    let t = st.osc.phase;
-                    let k = t * t * (3.0 - 2.0 * t);
-                    (st.b * p[1], (st.a + (st.b - st.a) * k) * p[1], 0.0)
+                VKind::Random => random(st, p, now, k, v.age, sr),
+                VKind::Clock => {
+                    let c = clock(p, now, k);
+                    (c[0], c[1], c[2])
                 }
                 VKind::Compare => {
                     let gt = ins(0, 0.0) > ins(1, 0.0) + p[0];
@@ -2155,6 +2238,7 @@ fn run_patch(
                     let c = cv[(p[0] as usize).min(MAX_LANES - 1)];
                     (c[2], c[3])
                 }
+                VKind::Clock => (clock(p, now, k)[3], 0.0),
                 _ => (0.0, 0.0),
             };
             let (o5, o6) = if m.kind == VKind::NoteIn { (t[1], t[2]) } else { (0.0, 0.0) };
@@ -2282,6 +2366,8 @@ struct Scratch {
     cv: Cv,
     /// The signals sent back from the track's fx over this stretch.
     back: [[f32; POLY_BLOCK]; MAX_IN],
+    /// Where the song is over this stretch.
+    song: SongAt,
 }
 
 impl Default for Scratch {
@@ -2301,6 +2387,7 @@ impl Default for Scratch {
             ex: [[0.0; POLY_BLOCK]; MAX_EXPORTS],
             cv: [[0.0; 4]; MAX_LANES],
             back: [[0.0; POLY_BLOCK]; MAX_IN],
+            song: SongAt::default(),
         }
     }
 }
@@ -2325,6 +2412,8 @@ struct Group {
     r: [f32; CHUNK],
     /// Its sum of each export.
     ex: [[f32; CHUNK]; MAX_EXPORTS],
+    /// Where the song is over this block's buffers.
+    song: SongAt,
     /// Some voice played in the last stretch.
     sounding: bool,
     /// Memory for modules that need more than a [`ModState`] (delay lines,
@@ -2340,6 +2429,7 @@ impl Default for Group {
             l: [0.0; CHUNK],
             r: [0.0; CHUNK],
             ex: [[0.0; CHUNK]; MAX_EXPORTS],
+            song: SongAt::default(),
             sounding: false,
             aux: Vec::new(),
         }
@@ -2370,6 +2460,8 @@ pub(crate) struct Bank {
     next: AtomicUsize,
     /// Groups of the open stretch not finished yet.
     left: AtomicUsize,
+    /// Where the open stretch starts in the block's buffers.
+    from: AtomicUsize,
     /// The open stretch's length and sample rate (f32 bits).
     len: AtomicUsize,
     sr: AtomicU32,
@@ -2459,6 +2551,7 @@ impl Bank {
             open: AtomicBool::new(false),
             next: AtomicUsize::new(GROUPS),
             left: AtomicUsize::new(0),
+            from: AtomicUsize::new(0),
             len: AtomicUsize::new(0),
             sr: AtomicU32::new(0),
             cv: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
@@ -2487,8 +2580,12 @@ impl Bank {
     }
 
     /// Sets where the signals sent back from the track's fx stand: the
-    /// sample count at offset `off` of this block (see [`Returns`]).
-    fn set_origin(&self, off: usize) {
+    /// sample count at offset `off` of this block (see [`Returns`]); the
+    /// song is at `now` there.
+    fn set_origin(&self, off: usize, now: &SongAt) {
+        for g in &self.groups {
+            lock(g).song = now.at(-(off as i64));
+        }
         let program = read(&self.program);
         let at = program.patch.returns.as_ref().map_or(0, |r| r.at());
         self.origin.store(at.wrapping_sub(off as u64), Ordering::Relaxed);
@@ -2552,7 +2649,7 @@ impl Bank {
         let mut group = lock(&self.groups[g]);
         let n = self.len.load(Ordering::Relaxed);
         let sr = f32::from_bits(self.sr.load(Ordering::Relaxed));
-        let Group { voices, scratch: sc, l, r, ex, sounding, aux } = &mut **group;
+        let Group { voices, scratch: sc, l, r, ex, song, sounding, aux } = &mut **group;
         let share = aux.len() / GROUP_VOICES;
         *sounding = voices.iter().any(|v| v.active);
         if !*sounding {
@@ -2562,9 +2659,11 @@ impl Bank {
         sc.cv = self.cv();
         let at = self.at.load(Ordering::Relaxed);
         let bat = self.bus_at.load(Ordering::Relaxed);
+        let from = self.from.load(Ordering::Relaxed);
         let mut done = 0;
         while done < n {
             let k = (n - done).min(POLY_BLOCK);
+            sc.song = song.at((from + done) as i64);
             if let Some(ret) = &program.patch.returns {
                 for (i, b) in sc.back.iter_mut().enumerate().take(ret.len()) {
                     for (j, x) in b[..k].iter_mut().enumerate() {
@@ -2604,6 +2703,7 @@ impl Bank {
         while done < len {
             let n = (len - done).min(CHUNK);
             self.len.store(n, Ordering::Relaxed);
+            self.from.store(off + done, Ordering::Relaxed);
             self.at.store(self.origin.load(Ordering::Relaxed).wrapping_add((off + done) as u64), Ordering::Relaxed);
             self.bus_at.store(self.bus_t(off + done), Ordering::Relaxed);
             self.sr.store(sr.to_bits(), Ordering::Relaxed);
@@ -3066,16 +3166,7 @@ fn run_module(
             }
         }
         VKind::Vca => each!(|k, p, ins, _g| (ins(0, 0.0) * ins(1, 1.0) * db_gain(p[0]), 0.0, 0.0)),
-        VKind::Lfo => each!(|k, p, ins, _g| {
-            let sync = high(ins(1, 0.0));
-            if sync && !st.hi {
-                st.osc.phase = 0.0;
-            }
-            st.hi = sync;
-            let hz = p[0] * (ins(0, 0.0).clamp(-2.0, 2.0) * 4.0).exp2();
-            let y = st.osc.next(Shape::from_index(p[1]), hz / sr, 0.0);
-            (y * p[2], (y + 1.0) * 0.5 * p[2], 0.0)
-        }),
+        VKind::Lfo => each!(|k, p, ins, _g| lfo(st, &p, ins(0, 0.0), ins(1, 0.0), &sc.song, k, note, sr)),
         VKind::VoiceOut => {}
         VKind::CvMix => {
             each!(|k, p, ins, _g| (ins(0, 0.0) * p[0] + ins(1, 0.0) * p[1] + ins(2, 0.0) * p[2] + p[3], 0.0, 0.0))
@@ -3116,22 +3207,17 @@ fn run_module(
             st.a = x + (st.a - x) * c;
             (st.a, 0.0, 0.0)
         }),
-        VKind::Random => each!(|k, p, _ins, _g| {
-            if st.n == 0 {
-                st.a = st.noise.sample();
-                st.b = st.noise.sample();
-                st.n = 1;
+        VKind::Random => each!(|k, p, _ins, _g| random(st, &p, &sc.song, k, note, sr)),
+        VKind::Clock => {
+            for k in s0..s1 {
+                let c = clock(&params(patch, i, m, sc, k), &sc.song, k);
+                for (j, o) in c.into_iter().enumerate() {
+                    if m.outs[j] != NONE {
+                        sc.regs[m.outs[j] as usize][k] = o;
+                    }
+                }
             }
-            st.osc.phase += p[0].max(0.0) / sr;
-            if st.osc.phase >= 1.0 {
-                st.osc.phase -= st.osc.phase.floor();
-                st.a = st.b;
-                st.b = st.noise.sample();
-            }
-            let t = st.osc.phase;
-            let q = t * t * (3.0 - 2.0 * t);
-            (st.b * p[1], (st.a + (st.b - st.a) * q) * p[1], 0.0)
-        }),
+        }
         VKind::Compare => each!(|k, p, ins, _g| {
             let gt = ins(0, 0.0) > ins(1, 0.0) + p[0];
             (if gt { 1.0 } else { 0.0 }, if gt { 0.0 } else { 1.0 }, 0.0)
@@ -3301,6 +3387,81 @@ mod tests {
         let (a, b) = both_ways(p, chord(130, 6_000), 50_000);
         assert!(a.iter().any(|x| *x != 0.0));
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn modules_on_the_song_run_the_same_both_ways() {
+        for (sync, len) in [(2.0, 3.0), (1.0, 6.0), (2.0, 14.0)] {
+            let mut p = simple_patch();
+            let mut lfo = VModule::new(VKind::Lfo);
+            lfo.outs = [6, 7, NONE, NONE, NONE, NONE, NONE];
+            lfo.params[..5].copy_from_slice(&[5.0, 0.0, 1.0, sync, len]);
+            let mut rnd = VModule::new(VKind::Random);
+            rnd.outs = [8, 9, NONE, NONE, NONE, NONE, NONE];
+            rnd.params[..5].copy_from_slice(&[9.0, 1.0, sync, len, 77.0]);
+            let mut clk = VModule::new(VKind::Clock);
+            clk.outs = [10, 11, 12, 13, NONE, NONE, NONE];
+            clk.params[..2].copy_from_slice(&[len, 0.3]);
+            let mut mix = VModule::new(VKind::CvMix);
+            mix.ins = [6, 9, 10, NONE];
+            mix.outs[0] = 14;
+            mix.params[..4].copy_from_slice(&[0.3, 0.3, 0.3, 0.0]);
+            p.mods[1].ins[1] = 14;
+            p.mods[1].params[3] = 0.5;
+            p.mods.splice(1..1, [lfo, rnd, clk, mix]);
+            let (a, b) = both_ways(p, chord(130, 6_000), 40_000);
+            assert!(a.iter().any(|x| *x != 0.0));
+            assert_eq!(a, b, "{sync} {len}");
+        }
+    }
+
+    #[test]
+    fn the_clock_and_a_synced_lfo_read_the_song_wherever_it_starts() {
+        // the module's first output, straight to the voice's out
+        let out = |m: VModule, start: i64, frames: usize| {
+            let mut note = VModule::new(VKind::NoteIn);
+            note.params[0] = 1.0;
+            let mut env = VModule::new(VKind::Adsr);
+            env.params[..4].copy_from_slice(&[0.001, 0.05, 1.0, 0.02]);
+            let mut vo = VModule::new(VKind::VoiceOut);
+            vo.ins[0] = 1;
+            let patch = Patch { mods: vec![note, env, m, vo], ..Patch::default() };
+            let mut i = Instrument::patch(vec![NoteEvent::new(start, 400_000, 60, 1.0)], patch);
+            let mut v = Vec::new();
+            while v.len() < frames {
+                let pos = start + v.len() as i64;
+                let beat = pos as f64 / 24_000.0;
+                let song = Transport {
+                    beat,
+                    bar_beat: (beat / 4.0).floor() * 4.0,
+                    bar: (beat / 4.0) as i32,
+                    playing: 1,
+                    ..Transport::default()
+                };
+                let mut b = Buf { l: vec![0.0; 100], r: vec![0.0; 100] };
+                i.process(&mut b, 0, 100, Some(pos), 48_000.0, &song);
+                v.extend_from_slice(&b.l);
+            }
+            v
+        };
+        // an eighth's pulse: up for a quarter of 12000 samples, on the beat
+        let mut clk = VModule::new(VKind::Clock);
+        clk.outs[0] = 1;
+        clk.params[..2].copy_from_slice(&[sat_dsp::sync::length("1/8"), 0.25]);
+        let v = out(clk, 0, 30_000);
+        assert!(v[1000] > 0.5 && v[2990] > 0.5 && v[3010] == 0.0 && v[11_990] == 0.0 && v[12_010] > 0.5);
+        // from the middle of the song it is where it would have been
+        let mut lfo = VModule::new(VKind::Lfo);
+        lfo.outs[0] = 1;
+        lfo.params[..5].copy_from_slice(&[5.0, 0.0, 1.0, 2.0, sat_dsp::sync::length("2 bars")]);
+        let (whole, late) = (out(lfo, 0, 120_000), out(lfo, 100_000, 20_000));
+        for k in 500..20_000 {
+            assert!((whole[100_000 + k] - late[k]).abs() < 1e-3, "{k}");
+        }
+        // with each note it starts at the note
+        lfo.params[3] = 1.0;
+        let noted = out(lfo, 100_000, 20_000);
+        assert!(noted[500].abs() < 0.05 && (noted[19_000] - late[19_000]).abs() > 0.05);
     }
 
     #[test]

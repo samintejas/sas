@@ -99,12 +99,13 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         let k = crate::groove::KNOBS;
         [p(shared::SHARE, "", 0.0, 1.0, 0.0, Unit::Choice(shared::WHOSE)), k[0], k[1], k[2], k[3], k[4]]
     };
-    const CHORD_P: [ParamSpec; 5] = [
+    const CHORD_P: [ParamSpec; 6] = [
         p("chord", "chord", 0.0, 10.0, 2.0, Unit::Choice(CHORDS)),
         p("inversion", "inversion", 0.0, 3.0, 0.0, Unit::Int),
         p("strum", "strum", 0.0, 3.0, 0.0, Unit::Choice(STRUMS)),
         p("root", "key root", 0.0, 11.0, 0.0, Unit::Choice(scale::ROOTS)),
         p("scale", "key", 0.0, 13.0, 1.0, Unit::Choice(scale::NAMES)),
+        p(shared::SHARE, "", 0.0, 1.0, 0.0, Unit::Choice(shared::WHOSE)),
     ];
     const ARP_P: [ParamSpec; 4] = [
         p("rate", "rate", 0.0, 3.0, 1.0, Unit::Choice(&RATE_LABELS)),
