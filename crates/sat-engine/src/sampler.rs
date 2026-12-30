@@ -18,7 +18,10 @@ use std::sync::Arc;
 
 use sat_dsp::{Adsr, AdsrParams, db_gain};
 
-use crate::instrument::{MAX_PARAMS, MAX_VOICES};
+use crate::instrument::MAX_PARAMS;
+
+/// The parameter that says how many voices it has.
+const VOICES: usize = 9;
 use crate::touch::{Touch, TouchCurves};
 
 /// A decoded sound: stereo, at its own sample rate.
@@ -116,14 +119,39 @@ pub(crate) struct SVoice {
 pub(crate) struct Sampler {
     pub(crate) sample: Option<Arc<Sample>>,
     pub(crate) params: [f32; MAX_PARAMS],
-    pub(crate) voices: Box<[SVoice; MAX_VOICES]>,
+    pub(crate) voices: Box<[SVoice]>,
     /// Slice starts in frames, rising (empty: notes repitch the sound).
     pub(crate) slices: Arc<[u64]>,
 }
 
 impl Sampler {
     pub(crate) fn new(sample: Option<Arc<Sample>>, params: [f32; MAX_PARAMS]) -> Sampler {
-        Sampler { sample, params, voices: Box::new([SVoice::default(); MAX_VOICES]), slices: Arc::from([]) }
+        let voices = vec![SVoice::default(); crate::instrument::voices_set(params[VOICES])].into();
+        Sampler { sample, params, voices, slices: Arc::from([]) }
+    }
+
+    /// Room for `n` voices, where the knob can go up mid-song.
+    pub(crate) fn make_room(&mut self, n: usize) {
+        if n > self.voices.len() {
+            self.voices = vec![SVoice::default(); n].into();
+        }
+    }
+
+    /// Takes over the sounding voices of `old`: the newest, where there is
+    /// room for fewer.
+    pub(crate) fn adopt(&mut self, old: &Sampler) {
+        if let Some(same) = self.voices.get_mut(..old.voices.len()) {
+            return same.copy_from_slice(&old.voices);
+        }
+        let mut n = 0;
+        for v in old.voices.iter().filter(|v| v.active) {
+            if n < self.voices.len() {
+                self.voices[n] = *v;
+                n += 1;
+            } else if let Some(oldest) = self.voices.iter_mut().min_by_key(|v| v.age).filter(|o| o.age < v.age) {
+                *oldest = *v;
+            }
+        }
     }
 
     fn start_frame(&self) -> f64 {
@@ -166,9 +194,10 @@ impl Sampler {
         if self.sample.as_ref().is_none_or(|s| s.frames() == 0) {
             return;
         }
-        let slot = (0..MAX_VOICES)
+        let room = crate::instrument::voices_set(self.params[VOICES]).min(self.voices.len());
+        let slot = (0..room)
             .find(|&i| !self.voices[i].active)
-            .unwrap_or_else(|| (0..MAX_VOICES).min_by_key(|&i| self.voices[i].age).unwrap_or(0));
+            .unwrap_or_else(|| (0..room).min_by_key(|&i| self.voices[i].age).unwrap_or(0));
         let n = self.sample.as_ref().map_or(0, |s| s.frames()) as f64;
         let (pos, end, step, slice) = if self.slices.is_empty() {
             (self.start_frame(), n, self.step(pitch as f32, sr), false)
@@ -217,7 +246,7 @@ impl Sampler {
 
     /// Recomputes every voice's speed (tune and root change live).
     pub(crate) fn refresh(&mut self, sr: f32) {
-        for i in 0..MAX_VOICES {
+        for i in 0..self.voices.len() {
             if self.voices[i].active {
                 let pitch = if self.voices[i].slice { self.params[1] } else { self.voices[i].pitch };
                 self.voices[i].step = self.step(pitch, sr);
@@ -333,7 +362,7 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed: 0,
-            live: 0,
+            live: Default::default(),
             set: 0,
             curves: 0,
             into: 0,
@@ -355,7 +384,7 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed: 0,
-            live: 0,
+            live: Default::default(),
             set: 0,
             curves: 0,
             into: 0,
@@ -376,7 +405,7 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed: 0,
-            live: 0,
+            live: Default::default(),
             set: 0,
             curves: 0,
             into: 0,
@@ -399,7 +428,7 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed: 0,
-            live: 0,
+            live: Default::default(),
             set: 0,
             curves: 0,
             into: 0,
@@ -424,7 +453,7 @@ mod tests {
                 expr: crate::NoteExpr::NONE,
                 lane: 0,
                 feed: 0,
-                live: 0,
+                live: Default::default(),
                 set: 0,
                 curves: 0,
                 into: 0,
@@ -448,7 +477,7 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed: 0,
-            live: 0,
+            live: Default::default(),
             set: 0,
             curves: 0,
             into: 0,
@@ -462,5 +491,29 @@ mod tests {
         assert!(v[12_000..20_000].iter().all(|x| x.abs() < 1e-3), "stops at the next slice");
         assert!((v[26_000] - 0.25).abs() < 1e-3, "slice 0: {}", v[26_000]);
         assert!(v[33_000..].iter().all(|x| x.abs() < 1e-3), "and nothing past the slices");
+    }
+
+    #[test]
+    fn it_plays_as_many_notes_as_its_voices_knob_says() {
+        let tone = sine();
+        let playing = |count: f32| {
+            let mut p = [0.0; MAX_PARAMS];
+            (p[1], p[6], p[VOICES]) = (60.0, 0.1, count);
+            let mut s = Sampler::new(Some(tone.clone()), p);
+            for i in 0..100 {
+                let e = crate::NoteEvent::new(0, 40_000, i, 1.0);
+                s.start(&e, e.expr.roll(1.0, i as u64, i), i as u64, 48_000.0);
+            }
+            s
+        };
+        let on = |s: &Sampler| s.voices.iter().filter(|v| v.active).count();
+        assert_eq!([0.0, 16.0, 100.0, 1.0].map(|n| on(&playing(n))), [16, 16, 100, 1]);
+        // turned down, the newest notes play on
+        let mut few = playing(3.0);
+        few.release_all();
+        few.adopt(&playing(100.0));
+        let mut left: Vec<f32> = few.voices.iter().map(|v| v.pitch).collect();
+        left.sort_by(f32::total_cmp);
+        assert_eq!(left, [97.0, 98.0, 99.0]);
     }
 }

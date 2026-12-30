@@ -40,6 +40,11 @@ pub const MAX_PARAMS: usize = 10;
 /// Voices a drum rack or a sampler has, and the fewest a patch has room for
 /// (see [`Patch::room`]).
 pub const MAX_VOICES: usize = 16;
+
+/// How many voices a knob at `v` asks for ([`MAX_VOICES`] when it isn't set).
+pub(crate) fn voices_set(v: f32) -> usize {
+    if v < 1.0 { MAX_VOICES } else { v.round() as usize }
+}
 /// An unconnected input.
 pub const NONE: Reg = Reg::MAX;
 /// Most outputs per module.
@@ -629,11 +634,13 @@ enum Engine {
         level: f32,
         /// What each note plays.
         pads: Box<[Pad; 128]>,
-        voices: Box<[drums::Voice; MAX_VOICES]>,
-        on: [bool; MAX_VOICES],
-        ages: [u64; MAX_VOICES],
+        voices: Box<[drums::Voice]>,
+        on: Box<[bool]>,
+        ages: Box<[u64]>,
         /// Each voice's left and right gain from its note's pan and gain.
-        lr: Box<[(f32, f32); MAX_VOICES]>,
+        lr: Box<[(f32, f32)]>,
+        /// How many of them play.
+        count: usize,
     },
     Sampler(Sampler),
     Bass {
@@ -795,14 +802,14 @@ fn read_settings(knobs: &[LiveKnob], ctl: Option<&Control>, out: &mut [u8]) {
     for k in knobs {
         if let Some(s) = out.get_mut(k.set as usize) {
             let level = k.level(reg_at(&c.sc, k.reg, c.last, 0.0)) * k.stride as usize;
-            *s = (*s as usize + level).min(63) as u8;
+            *s = (*s as usize + level).min(crate::Live::SETTINGS - 1) as u8;
         }
     }
 }
 
 /// Does a live note play at these settings?
 fn plays(e: &NoteEvent, settings: &[u8]) -> bool {
-    e.live == 0 || (e.live >> settings.get(e.set as usize).copied().unwrap_or(0)) & 1 == 1
+    e.live.is_none() || e.live.has(settings.get(e.set as usize).copied().unwrap_or(0) as usize)
 }
 
 /// What a source's clock (or reset) input hears.
@@ -1280,17 +1287,37 @@ impl Instrument {
                 kit: Kit { tune, decay },
                 level: db_gain(level_db),
                 pads: Box::new(std::array::from_fn(|n| Pad::gm(n as u8))),
-                voices: Box::new([drums::Voice::default(); MAX_VOICES]),
-                on: [false; MAX_VOICES],
-                ages: [0; MAX_VOICES],
-                lr: Box::new([(1.0, 1.0); MAX_VOICES]),
+                voices: vec![drums::Voice::default(); MAX_VOICES].into(),
+                on: vec![false; MAX_VOICES].into(),
+                ages: vec![0; MAX_VOICES].into(),
+                lr: vec![(1.0, 1.0); MAX_VOICES].into(),
+                count: MAX_VOICES,
             },
         )
     }
 
+    /// This drum rack or sampler playing `count` notes at once, with room for
+    /// `room` where the knob can go up mid-song.
+    pub fn with_voices(mut self, count: usize, room: usize) -> Instrument {
+        let room = room.max(count).max(1);
+        match &mut self.engine {
+            Engine::Drums { voices, on, ages, lr, count: c, .. } => {
+                *voices = vec![drums::Voice::default(); room].into();
+                *on = vec![false; room].into();
+                *ages = vec![0; room].into();
+                *lr = vec![(1.0, 1.0); room].into();
+                *c = count.max(1);
+            }
+            Engine::Sampler(s) => s.make_room(room),
+            _ => {}
+        }
+        self
+    }
+
     /// The sampler playing `sample` (silent without one). Parameters: level
     /// (dB), root note, tune (semitones), start (0–1), mode ([`crate::PlayMode`]
-    /// index), attack (s), release (s), velocity sensitivity (0–1), loop start (0–1).
+    /// index), attack (s), release (s), velocity sensitivity (0–1), loop start (0–1),
+    /// voices (16 when 0).
     pub fn sampler(events: Vec<NoteEvent>, sample: Option<Arc<Sample>>, params: [f32; MAX_PARAMS]) -> Instrument {
         Instrument::with(events, Engine::Sampler(Sampler::new(sample, params)))
     }
@@ -1474,7 +1501,11 @@ fn set_param(engine: &mut Engine, slot: u16, index: u8, v: f32) -> bool {
             }
             true
         }
-        Engine::Drums { kit, level, .. } => match (slot, index) {
+        Engine::Drums { kit, level, count, voices, .. } => match (slot, index) {
+            (0, 3) => {
+                *count = voices_set(v).min(voices.len());
+                true
+            }
             (0, 0) => {
                 *level = db_gain(v);
                 true
@@ -1546,13 +1577,31 @@ fn adopt(engine: &mut Engine, old: &mut Engine) {
             }
         }
         (Engine::Drums { voices, on, ages, lr, .. }, Engine::Drums { voices: v2, on: o2, ages: a2, lr: l2, .. }) => {
-            **voices = **v2;
-            *on = *o2;
-            *ages = *a2;
-            **lr = **l2;
+            let n = v2.len();
+            if n <= voices.len() {
+                voices[..n].copy_from_slice(v2);
+                on[..n].copy_from_slice(o2);
+                ages[..n].copy_from_slice(a2);
+                lr[..n].copy_from_slice(l2);
+                return;
+            }
+            let mut n = 0;
+            for i in (0..v2.len()).filter(|&i| o2[i]) {
+                // the newest, where there is room for fewer
+                let to = if n < voices.len() {
+                    n += 1;
+                    n - 1
+                } else {
+                    match (0..n).min_by_key(|&k| ages[k]).filter(|&k| ages[k] < a2[i]) {
+                        Some(k) => k,
+                        None => continue,
+                    }
+                };
+                (voices[to], on[to], ages[to], lr[to]) = (v2[i], true, a2[i], l2[i]);
+            }
         }
         (Engine::Sampler(s), Engine::Sampler(o)) if s.same_sound(o) => {
-            *s.voices = *o.voices;
+            s.adopt(o);
         }
         (Engine::Bass { voice, lr, touch, .. }, Engine::Bass { voice: v2, lr: l2, touch: t2, .. }) => {
             *voice = *v2;
@@ -1730,7 +1779,7 @@ fn start_at(engine: &mut Engine, clock: u64, e: &NoteEvent, sr: f32) {
     let rolled = e.expr.roll(e.velocity, clock, e.pitch);
     match engine {
         Engine::Patch(voices) => start_voice(&read(&voices.0.program).patch, &mut voices.0.all(), clock, e),
-        Engine::Drums { pads, voices, on, ages, lr, .. } => {
+        Engine::Drums { pads, voices, on, ages, lr, count, .. } => {
             let pad = pads[(e.pitch as usize).min(127)];
             if !pad.on {
                 return;
@@ -1738,15 +1787,14 @@ fn start_at(engine: &mut Engine, clock: u64, e: &NoteEvent, sr: f32) {
             let kind = pad.kind;
             // a closed hat chokes an open one
             if kind == drums::Kind::ClosedHat {
-                for i in 0..MAX_VOICES {
+                for i in 0..voices.len() {
                     if on[i] && voices[i].kind == drums::Kind::OpenHat {
                         on[i] = false;
                     }
                 }
             }
-            let slot = (0..MAX_VOICES)
-                .find(|&i| !on[i])
-                .unwrap_or_else(|| (0..MAX_VOICES).min_by_key(|&i| ages[i]).unwrap_or(0));
+            let slot =
+                (0..*count).find(|&i| !on[i]).unwrap_or_else(|| (0..*count).min_by_key(|&i| ages[i]).unwrap_or(0));
             voices[slot] = drums::Voice::pad(e.pitch, &pad, rolled.velocity, clock as u32);
             let (gl, gr) = sat_dsp::pan_gains((rolled.pan + pad.pan).clamp(-1.0, 1.0));
             let g = rolled.gain * pad.gain;
@@ -2018,7 +2066,7 @@ fn run_native(engine: &mut Engine, curves: &[TouchCurves], sr: f32, out: &mut cr
         Engine::Drums { kit, level, voices, on, lr, .. } => {
             for (a, b) in ol.iter_mut().zip(or.iter_mut()) {
                 let (mut sl, mut sr_) = (0.0, 0.0);
-                for i in 0..MAX_VOICES {
+                for i in 0..voices.len() {
                     if on[i] {
                         let s = voices[i].next(kit, sr);
                         sl += s * lr[i].0;
@@ -3835,7 +3883,7 @@ mod tests {
                 },
                 lane: 0,
                 feed: 0,
-                live: 0,
+                live: Default::default(),
                 set: 0,
                 curves: 0,
                 into: 0,
@@ -4273,7 +4321,7 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed: 0,
-            live: 0,
+            live: Default::default(),
             set: 0,
             curves: 0,
             into: 0,
@@ -4303,7 +4351,7 @@ mod tests {
                 expr: crate::NoteExpr::NONE,
                 lane: 0,
                 feed: 0,
-                live: 0,
+                live: Default::default(),
                 set: 0,
                 curves: 0,
                 into: 0,
@@ -4333,7 +4381,7 @@ mod tests {
                 expr: crate::NoteExpr::NONE,
                 lane: 0,
                 feed: 0,
-                live: 0,
+                live: Default::default(),
                 set: 0,
                 curves: 0,
                 into: 0,
@@ -4390,7 +4438,7 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed: 0,
-            live: 0,
+            live: Default::default(),
             set: 0,
             curves: 0,
             into: 0,
@@ -4545,7 +4593,7 @@ mod tests {
                 expr: crate::NoteExpr::NONE,
                 lane: 0,
                 feed: 0,
-                live: 0,
+                live: Default::default(),
                 set: 0,
                 curves: 0,
                 into: 0,
@@ -4558,7 +4606,7 @@ mod tests {
                 expr: crate::NoteExpr::NONE,
                 lane: 0,
                 feed: 0,
-                live: 0,
+                live: Default::default(),
                 set: 0,
                 curves: 0,
                 into: 0,
@@ -4571,7 +4619,7 @@ mod tests {
                 expr: crate::NoteExpr::NONE,
                 lane: 0,
                 feed: 0,
-                live: 0,
+                live: Default::default(),
                 set: 0,
                 curves: 0,
                 into: 0,
@@ -4581,7 +4629,7 @@ mod tests {
         let v = render(&mut i, 4096);
         assert!(v.iter().fold(0.0f32, |a, x| a.max(x.abs())) > 0.3);
         let Engine::Drums { on, voices, .. } = &i.engine else { panic!() };
-        assert!(!(0..MAX_VOICES).any(|k| on[k] && voices[k].kind == drums::Kind::OpenHat), "open hat choked");
+        assert!(!(0..voices.len()).any(|k| on[k] && voices[k].kind == drums::Kind::OpenHat), "open hat choked");
         assert!(i.set_param(0, 2, 2.0));
     }
 
@@ -4621,11 +4669,16 @@ mod tests {
         let edges = vec![0.25, 0.75];
         let k = LiveKnob { reg: NONE, base: 0.0, depth: 1.0, scale: 1.0, offset: 0.0, edges, stride: 1, set: 1 };
         assert_eq!((k.level(0.0), k.level(0.5), k.level(0.9)), (0, 1, 2));
-        let e = |live| NoteEvent { live, ..NoteEvent::new(0, 10, 60, 1.0) };
-        assert!(plays(&e(0), &[5]), "an ordinary note always plays");
-        assert!(plays(&e(0b010), &[1]) && !plays(&e(0b010), &[0]) && !plays(&e(0b010), &[2]));
+        let e = |at: &[usize]| {
+            let mut live = crate::Live::default();
+            at.iter().for_each(|i| live.add(*i));
+            NoteEvent { live, ..NoteEvent::new(0, 10, 60, 1.0) }
+        };
+        assert!(plays(&e(&[]), &[5]), "an ordinary note always plays");
+        assert!(plays(&e(&[1]), &[1]) && !plays(&e(&[1]), &[0]) && !plays(&e(&[1]), &[2]));
+        assert!(plays(&e(&[1, 200]), &[200]) && !plays(&e(&[1, 200]), &[72]));
         // each clip's knobs have a setting of their own
-        let of = |set| NoteEvent { set, ..e(0b010) };
+        let of = |set| NoteEvent { set, ..e(&[1]) };
         assert!(!plays(&of(0), &[0, 1]) && plays(&of(1), &[0, 1]));
         // no control patch: the knobs sit at their own setting
         let mut set = [7, 7];
@@ -4644,7 +4697,7 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed,
-            live: 0,
+            live: Default::default(),
             set: 0,
             curves: 0,
             into: 0,
@@ -4683,7 +4736,7 @@ mod tests {
                 expr: crate::NoteExpr::NONE,
                 lane: 0,
                 feed: 0,
-                live: 0,
+                live: Default::default(),
                 set: 0,
                 curves: 0,
                 into: 0,
@@ -4720,7 +4773,7 @@ mod tests {
                 expr: wide,
                 lane: 0,
                 feed: 0,
-                live: 0,
+                live: Default::default(),
                 set: 0,
                 curves: 0,
                 into: 0,
@@ -4742,7 +4795,7 @@ mod tests {
                 expr: wide,
                 lane: 0,
                 feed: 0,
-                live: 0,
+                live: Default::default(),
                 set: 0,
                 curves: 0,
                 into: 0,
@@ -4760,7 +4813,7 @@ mod tests {
                 expr: left,
                 lane: 0,
                 feed: 0,
-                live: 0,
+                live: Default::default(),
                 set: 0,
                 curves: 0,
                 into: 0,

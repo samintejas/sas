@@ -173,7 +173,18 @@ pub fn spec(kind: &str, key: &str) -> Option<&'static ParamSpec> {
 pub fn params_shown(m: &Module) -> impl Iterator<Item = &'static ParamSpec> {
     let plugin = instrument::hosts_plugin(&m.kind);
     let knobs = m.plugin_knobs.len();
-    params_of(&m.kind).iter().filter(move |s| !plugin || instrument::plugin_knob(s.key).is_none_or(|i| i < knobs))
+    let outs = if m.kind == instrument::NOTE_SPLIT { instrument::split_outs(m) } else { usize::MAX };
+    params_of(&m.kind).iter().filter(move |s| {
+        (!plugin || instrument::plugin_knob(s.key).is_none_or(|i| i < knobs))
+            && (outs == usize::MAX || instrument::split_knob(s.key).is_none_or(|i| i < outs))
+    })
+}
+
+/// The ports `m` shows: all of its kind's, but a note split has as many
+/// outputs as it is set to.
+pub fn ports_shown(m: &Module) -> &'static [PortSpec] {
+    let all = ports(&m.kind);
+    if m.kind == instrument::NOTE_SPLIT { &all[..=instrument::split_outs(m)] } else { all }
 }
 
 /// What `m` calls parameter `key`: a plugin's knobs go by the plugin's
@@ -716,7 +727,9 @@ pub fn shapes_notes(doc: &Document, target: &ParamTarget) -> bool {
                 || m.kind == instrument::NOTE_SPLIT
                 // a send's lane and a receive's signal are fixed when compiled
                 || (param == bus::BUS && (bus::is_send(&m.kind) || bus::is_receive(&m.kind)))
-                // so is the table an oscillator reads
+                // so is the room for an instrument's voices
+                || param == instrument::VOICES && instrument::has_voices(&m.kind)
+                // and the table an oscillator reads
                 || (param == instrument::TABLE && m.kind == instrument::WAVETABLE)
         }),
         ParamTarget::Macro { zone: grid, index } => macros::drives_notes(doc, *grid, *index),

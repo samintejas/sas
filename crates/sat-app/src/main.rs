@@ -6419,7 +6419,9 @@ impl App {
         let Some(spec) = sat_modules::spec(&m.kind, key) else { return };
         let sat_modules::Unit::Choice(names) = spec.unit else { return };
         let now = sat_modules::macros::value(doc, id, key).unwrap_or(spec.default).round() as usize;
-        let rows = names.iter().enumerate().map(|(i, n)| {
+        // of the buses, those in use and a free one
+        let n = if key == sat_modules::bus::BUS { sat_modules::bus::offered(doc) } else { names.len() };
+        let rows = names.iter().take(n).enumerate().map(|(i, n)| {
             let label = if i == now { format!("{n}  ✓") } else { n.to_string() };
             ctx::item(label, "", ctx::Act::Pick(i as u16))
         });

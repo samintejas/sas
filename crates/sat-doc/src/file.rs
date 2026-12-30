@@ -18,7 +18,7 @@ use serde_json::Value;
 use crate::doc::Document;
 
 /// The schema version this build writes.
-pub const SCHEMA: u32 = 4;
+pub const SCHEMA: u32 = 5;
 const FORMAT: &str = "sat-project";
 const ZSTD_LEVEL: i32 = 3;
 
@@ -113,7 +113,85 @@ fn migrate(from: u32, mut doc: Value) -> Result<Value, String> {
         // `sat_modules::own` knows which one plays what, so it hands them
         // out.
         3 => Ok(doc),
+        // 4 -> 5: some knobs go further up, so what is kept as a place on
+        // them moves to where the same value is.
+        4 => {
+            stretch_knobs(&mut doc);
+            Ok(doc)
+        }
         _ => Err(format!("no migration from schema {from}")),
+    }
+}
+
+/// Knobs that got a higher maximum in schema 5: (module kind, parameter,
+/// their range before, their range after).
+const STRETCHED: [(&str, &str, f64, f64); 6] = [
+    ("note_in", "voices", 15.0, 127.0),
+    ("bus_send", "bus", 7.0, 98.0),
+    ("bus_receive", "bus", 7.0, 98.0),
+    ("fx_send", "bus", 7.0, 98.0),
+    ("fx_receive", "bus", 7.0, 98.0),
+    ("euclid", "lanes", 31.0, 127.0),
+];
+
+/// Moves knob positions in macros, mod routes, lanes and clip envelopes to
+/// the same values on the [`STRETCHED`] knobs.
+fn stretch_knobs(doc: &mut Value) {
+    let kinds: Vec<(String, String)> = doc
+        .get("modules")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, m)| Some((id.clone(), m.get("kind")?.as_str()?.to_string())))
+        .filter(|(_, kind)| STRETCHED.iter().any(|s| s.0 == kind))
+        .collect();
+    if kinds.is_empty() {
+        return;
+    }
+    // how much of the new range the old one was
+    let by = |v: &Value| -> Option<f64> {
+        let (module, param) = (v.get("module")?.as_str()?, v.get("param")?.as_str()?);
+        let (_, kind) = kinds.iter().find(|(id, _)| id == module)?;
+        STRETCHED.iter().find(|s| s.0 == kind && s.1 == param).map(|s| s.2 / s.3)
+    };
+    let target = |v: &Value| by(v.get("module")?);
+    stretch(doc, &by, &target);
+}
+
+fn stretch(v: &mut Value, by: &dyn Fn(&Value) -> Option<f64>, target: &dyn Fn(&Value) -> Option<f64>) {
+    let scale = |x: Option<&mut Value>, k: f64| {
+        if let Some(x) = x
+            && let Some(n) = x.as_f64()
+        {
+            *x = Value::from(n * k);
+        }
+    };
+    let points = |p: Option<&mut Value>, k: f64| {
+        for p in p.and_then(Value::as_array_mut).into_iter().flatten() {
+            scale(p.get_mut("value"), k);
+        }
+    };
+    // a macro's bind or a mod route
+    if let Some(k) = by(v) {
+        for key in ["lo", "hi", "depth"] {
+            scale(v.get_mut(key), k);
+        }
+    }
+    // a lane
+    if let Some(k) = v.get("target").and_then(target) {
+        points(v.get_mut("points"), k);
+    }
+    // a clip's envelope: a target and its points
+    if let Value::Array(a) = v
+        && a.len() == 2
+        && let Some(k) = target(&a[0])
+    {
+        points(a.get_mut(1), k);
+    }
+    match v {
+        Value::Object(map) => map.values_mut().for_each(|x| stretch(x, by, target)),
+        Value::Array(a) => a.iter_mut().for_each(|x| stretch(x, by, target)),
+        _ => {}
     }
 }
 

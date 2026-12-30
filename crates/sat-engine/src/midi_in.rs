@@ -9,7 +9,7 @@ use crate::NodeId;
 use crate::schedule::Schedule;
 
 /// Most tracks live input plays at once.
-pub const MAX_LIVE_TARGETS: usize = 16;
+pub const MAX_LIVE_TARGETS: usize = 64;
 
 /// A message from a MIDI controller (any channel).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -80,7 +80,7 @@ impl LiveTargets {
 pub(crate) struct LiveInput {
     targets: LiveTargets,
     /// For each pitch: the targets its note started on (`None`: silent).
-    sounding: [Option<LiveTargets>; 128],
+    sounding: Box<[Option<LiveTargets>]>,
     /// Keys that are physically down.
     down: [bool; 128],
     pedal: bool,
@@ -88,7 +88,12 @@ pub(crate) struct LiveInput {
 
 impl Default for LiveInput {
     fn default() -> Self {
-        LiveInput { targets: LiveTargets::default(), sounding: [None; 128], down: [false; 128], pedal: false }
+        LiveInput {
+            targets: LiveTargets::default(),
+            sounding: vec![None; 128].into(),
+            down: [false; 128],
+            pedal: false,
+        }
     }
 }
 

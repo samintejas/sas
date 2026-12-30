@@ -39,9 +39,9 @@ use sat_dsp::stretch::Kind;
 use sat_engine::{
     AudioClipSegs, AudioPlayer, AudioSeg, AutoClips, AutoCurve, AutoPoint, AutoSpan, Automation, Buses, ClipAuto,
     ClipEnvelope, ClockIn, Clocked, Command, FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel, Instrument, Keys,
-    LaunchAt, MAX_OUTS, MAX_PARAMS, Meter, ModCurve, ModTap, Monitor, MonitorMode, NONE, NodeId, NodeKind, NoteEvent,
-    OWN_SIGNAL, Param, ParamAuto, ParamMod, Patch, Pick, Pulse, Reg, Returns, Route, Sample, Schedule, ScheduleBuilder,
-    SessionClip, Strip, Synth, SynthParam, Taps, VKind, VModule, WarpMap, Watch, Wave, db_to_gain,
+    LaunchAt, Live, MAX_OUTS, MAX_PARAMS, Meter, ModCurve, ModTap, Monitor, MonitorMode, NONE, NodeId, NodeKind,
+    NoteEvent, OWN_SIGNAL, Param, ParamAuto, ParamMod, Patch, Pick, Pulse, Reg, Returns, Route, Sample, Schedule,
+    ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, Taps, VKind, VModule, WarpMap, Watch, Wave, db_to_gain,
 };
 use sat_modules::clocked::{CLOCK, RESET};
 use sat_modules::instrument as ins;
@@ -350,7 +350,7 @@ pub struct TimelineNote {
     pub source: ModuleId,
     /// For a live source's note, the settings of the track's live knobs it
     /// plays at (see [`sat_engine::LiveKnob`]); 0 plays always.
-    pub live: u64,
+    pub live: Live,
 }
 
 /// The engine's form of a note's expressions.
@@ -436,11 +436,14 @@ pub fn placement_notes_of(doc: &Document, p: &Placement, module: ModuleId) -> Ve
     let reseeds = sat_modules::reseeds(doc, module);
     let space = sat_modules::live::space(doc, clip.id);
     let live = space.plays_live(doc, module);
-    let notes_at = |cycle: u64| -> Vec<(Note, u64)> {
+    let notes_at = |cycle: u64| -> Vec<(Note, Live)> {
         if live {
             live_notes(doc, &space, module, clip.id, cycle)
         } else {
-            sat_modules::effective_notes_at(doc, module, clip.id, cycle).into_iter().map(|n| (n, 0)).collect()
+            sat_modules::effective_notes_at(doc, module, clip.id, cycle)
+                .into_iter()
+                .map(|n| (n, Live::default()))
+                .collect()
         }
     };
     let mut notes = notes_at(0);
@@ -476,33 +479,34 @@ pub fn placement_notes_of(doc: &Document, p: &Placement, module: ModuleId) -> Ve
 }
 
 /// Every note `module` plays in `clip` at any setting of the track's live
-/// knobs, each with the settings it plays at (0 when it plays at all).
+/// knobs, each with the settings it plays at (none when it plays at all).
 fn live_notes(
     doc: &Document,
     space: &sat_modules::live::Space,
     module: ModuleId,
     clip: ClipId,
     cycle: u64,
-) -> Vec<(Note, u64)> {
-    let mut out: Vec<(Note, u64)> = Vec::new();
+) -> Vec<(Note, Live)> {
+    let mut out: Vec<(Note, Live)> = Vec::new();
     let mut index: HashMap<(i64, i64, u8, u32), usize> = HashMap::new();
-    for i in 0..space.total.min(64) {
+    for i in 0..space.total.min(Live::SETTINGS) {
         let d = space.at(doc, i);
         for n in sat_modules::effective_notes_at(&d, module, clip, cycle) {
             let key = (n.start.0, n.len.0, n.pitch, n.velocity.to_bits());
             match index.get(&key) {
-                Some(&j) => out[j].1 |= 1 << i,
+                Some(&j) => out[j].1.add(i),
                 None => {
                     index.insert(key, out.len());
-                    out.push((n, 1 << i));
+                    let mut at = Live::default();
+                    at.add(i);
+                    out.push((n, at));
                 }
             }
         }
     }
-    let all = if space.total >= 64 { u64::MAX } else { (1u64 << space.total) - 1 };
     for (_, m) in &mut out {
-        if *m == all {
-            *m = 0;
+        if m.count() >= space.total {
+            *m = Live::default();
         }
     }
     out.sort_by(|a, b| a.0.start.cmp(&b.0.start).then(a.0.pitch.cmp(&b.0.pitch)));
@@ -1053,18 +1057,23 @@ fn polarity(doc: &Document, r: &sat_doc::ModRoute) -> (f32, f32) {
 /// Voices to make room for in the patch of `grid`: what its voices knob is
 /// at, or as many as it goes to where something can turn it up mid-song.
 fn voice_room(doc: &Document, grid: ZoneId) -> usize {
-    let Some(m) = doc.modules_on(grid).find(|m| m.kind == ins::NOTE_IN) else { return 0 };
+    doc.modules_on(grid).find(|m| m.kind == ins::NOTE_IN).map_or(0, |m| module_voices(doc, m))
+}
+
+/// The same for the instrument `m`.
+fn module_voices(doc: &Document, m: &Module) -> usize {
     let Some(spec) = sat_modules::params_of(&m.kind).iter().find(|s| s.key == ins::VOICES) else { return 0 };
     let target = ParamTarget::Module { module: m.id, param: spec.key.into() };
     let bound = doc
         .zones
-        .get(&grid)
+        .get(&m.zone)
         .is_some_and(|z| z.slots.values().any(|s| s.binds.iter().any(|b| b.module == m.id && b.param == spec.key)));
     let drawn = doc.lanes.values().any(|l| l.target == target)
         || doc.clips.values().any(|c| {
             c.envelopes.contains_key(&target) || c.snapshot.contains_key(&target) || c.auto.as_ref() == Some(&target)
         });
-    if bound || drawn {
+    let moved = doc.mod_routes.values().any(|r| r.module == m.id && r.param == spec.key);
+    if bound || drawn || moved {
         return spec.max as usize;
     }
     m.params.get(spec.key).copied().unwrap_or(spec.default).round().max(1.0) as usize
@@ -1497,7 +1506,9 @@ fn build_instrument(
     }
     if let Some(m) = doc.modules_on(g).find(|m| m.kind == ins::DRUM_RACK) {
         let v = param_values(doc, m);
-        let i = Instrument::drums(events, v[0], v[1], v[2]).with_pads(&rack::engine_map(doc, m));
+        let i = Instrument::drums(events, v[0], v[1], v[2])
+            .with_voices(v[3] as usize, module_voices(doc, m))
+            .with_pads(&rack::engine_map(doc, m));
         let i = control(doc, g, link, sounds, i, shares, max_block);
         let mut targets = module_targets(doc, &[m.id]);
         // every pad's parts play live, mapped or not
@@ -1520,7 +1531,10 @@ fn build_instrument(
                 let i = if m.kind == ins::SAMPLER {
                     let sound = m.audio.and_then(|a| sounds.get(&a)).cloned();
                     let slices: Arc<[u64]> = m.slices.iter().copied().collect();
-                    Instrument::sampler(Vec::new(), sound, param_values(doc, m)).with_slices(slices)
+                    let v = param_values(doc, m);
+                    Instrument::sampler(Vec::new(), sound, v)
+                        .with_voices(v[9] as usize, module_voices(doc, m))
+                        .with_slices(slices)
                 } else if m.kind == ins::PLUGIN_SYNTH {
                     Instrument::plugged(m.id.0.as_u128() as u64, plugins.processor(m.id), param_values(doc, m))
                 } else {
@@ -1738,7 +1752,7 @@ fn clocked_parts(
                         velocity: n.velocity,
                         expr: n.expr,
                         source,
-                        live: 0,
+                        live: Live::default(),
                     })
                 };
                 let notes = h.notes.iter().enumerate().filter_map(plays).collect();

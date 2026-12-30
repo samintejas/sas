@@ -10,16 +10,19 @@
 //!
 //! A clip's live knobs (at most [`MAX_KNOBS`]) span one space of
 //! settings, at most [`MAX_VARIANTS`] together: each knob's reach split into
-//! levels (the whole numbers it reaches, or evenly spread positions).
+//! fewer levels the more there are (the whole numbers it reaches, or evenly spread positions).
 
 use sat_doc::{ClipId, Document, ModRouteId, ModuleId, Op, ParamTarget, Polarity, ZoneKind};
 
 use crate::spec::ParamSpec;
 
 /// Most settings of a clip's live knobs together (bits of a note's mask).
-pub const MAX_VARIANTS: usize = 64;
-/// Most live knobs in a clip.
-pub const MAX_KNOBS: usize = 2;
+pub const MAX_VARIANTS: usize = 256;
+/// Most settings of one or two: more would take longer to work out and
+/// not be heard.
+const FEW_VARIANTS: usize = 64;
+/// Most live knobs in a clip, two levels each.
+pub const MAX_KNOBS: usize = 8;
 /// Most levels a continuous knob is split into.
 const CONTINUOUS_LEVELS: usize = 16;
 
@@ -102,8 +105,10 @@ pub fn space(doc: &Document, clip: ClipId) -> Space {
     routes.truncate(MAX_KNOBS);
     let budget = match routes.len() {
         0 => return one(),
-        1 => MAX_VARIANTS,
-        _ => (MAX_VARIANTS as f64).powf(1.0 / routes.len() as f64).floor() as usize,
+        1 => FEW_VARIANTS,
+        2 => FEW_VARIANTS.isqrt(),
+        // the most levels that fit
+        n => (2..).take_while(|l: &usize| l.pow(n as u32) <= MAX_VARIANTS).last().unwrap_or(2),
     };
     let mut knobs = Vec::new();
     let mut stride = 1;
@@ -192,7 +197,7 @@ impl Space {
     /// Do `module`'s notes change with the live knobs (it has one, or it
     /// processes notes from a generator that has one)?
     pub fn plays_live(&self, doc: &Document, module: ModuleId) -> bool {
-        self.is_live() && (self.moves(module) || feeds_live(doc, module, self, 0))
+        self.is_live() && (self.moves(module) || feeds_live(doc, module, self, &mut Vec::new()))
     }
 
     /// `doc` with the live knobs set as at settings index `i`.
@@ -229,14 +234,15 @@ pub fn clip_is_live(doc: &Document, clip: ClipId) -> bool {
 }
 
 /// Does `module` (a note processor) take notes from a live generator?
-fn feeds_live(doc: &Document, module: ModuleId, s: &Space, depth: usize) -> bool {
+fn feeds_live(doc: &Document, module: ModuleId, s: &Space, seen: &mut Vec<ModuleId>) -> bool {
     let Some(m) = doc.modules.get(&module) else { return false };
-    if depth > 8 || !crate::notefx::is_processor(&m.kind) {
+    if seen.contains(&module) || !crate::notefx::is_processor(&m.kind) {
         return false;
     }
+    seen.push(module);
     crate::notefx::note_ins(&m.kind)
         .filter_map(|p| crate::upstream(doc, module, p.key))
-        .any(|u| s.moves(u) || feeds_live(doc, u, s, depth + 1))
+        .any(|u| s.moves(u) || feeds_live(doc, u, s, seen))
 }
 
 /// Is `zone` a source zone? (Live knobs only live there.)

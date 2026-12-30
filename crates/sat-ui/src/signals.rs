@@ -98,7 +98,7 @@ pub fn tiles(
         return Vec::new();
     };
     let Some(card) = cards.iter().find(|c| c.module == m.id && c.group.is_none()) else { return Vec::new() };
-    let ports = sat_modules::ports(&m.kind);
+    let ports = sat_modules::ports_shown(m);
     let ins: Vec<_> = ports
         .iter()
         .filter(|p| p.input)

@@ -19,6 +19,7 @@
 
 mod automation;
 mod bits;
+pub use bits::Live;
 mod bus;
 mod control;
 mod fx;
@@ -874,7 +875,7 @@ mod live_tests {
         e.midi(note(60, false));
         e.midi(note(67, false));
         assert!(settle(&mut e) < 1e-3, "both released on their own synth");
-        assert_eq!(LiveTargets::new((0..40).map(NodeId)).nodes().len(), MAX_LIVE_TARGETS);
+        assert_eq!(LiveTargets::new((0..100).map(NodeId)).nodes().len(), MAX_LIVE_TARGETS);
     }
 }
 

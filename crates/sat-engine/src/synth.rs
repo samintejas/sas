@@ -24,7 +24,7 @@ pub struct NoteEvent {
     pub feed: u16,
     /// For a live source's note: the settings of the track's live knobs at
     /// which it plays, one bit each (see [`crate::LiveKnob`]); 0 plays always.
-    pub live: u64,
+    pub live: crate::Live,
     /// Which live knobs those are (see [`crate::LiveKnob::set`]).
     pub set: u16,
     /// How it moves while it sounds: its curves in the instrument's list
@@ -45,7 +45,7 @@ impl NoteEvent {
             expr: NoteExpr::NONE,
             lane: 0,
             feed: 0,
-            live: 0,
+            live: Default::default(),
             set: 0,
             curves: 0,
             into: 0,
@@ -240,7 +240,7 @@ impl Synth {
                 expr: NoteExpr::NONE,
                 lane: 0,
                 feed: crate::ANY_FEED,
-                live: 0,
+                live: Default::default(),
                 set: 0,
                 curves: 0,
                 into: 0,

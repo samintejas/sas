@@ -1160,7 +1160,7 @@ fn an_lfo_on_euclid_pulses_plays_the_clip_live() {
     assert!(
         !sat_modules::live::clip_is_live(s.h.doc(), s.bass_clip) || {
             let p = s.h.doc().placements.values().find(|p| p.clip == s.bass_clip).unwrap();
-            placement_notes(s.h.doc(), p).iter().all(|n| n.live == 0)
+            placement_notes(s.h.doc(), p).iter().all(|n| n.live.is_none())
         }
     );
     // a quarter turn: 4 to 20 pulses, picked as each note starts
@@ -1170,10 +1170,61 @@ fn an_lfo_on_euclid_pulses_plays_the_clip_live() {
     assert_eq!(space.knobs[0].values.len(), 17);
     let p = *s.h.doc().placements.values().find(|p| p.clip == s.bass_clip).unwrap();
     let notes = placement_notes(s.h.doc(), &p);
-    assert!(notes.iter().any(|n| n.live != 0), "notes only some settings play");
+    assert!(notes.iter().any(|n| !n.live.is_none()), "notes only some settings play");
     let live = render(s.h.doc(), 96_000);
     assert_ne!(live, plain, "the lfo moves the pulses");
     assert_eq!(live, render(s.h.doc(), 96_000), "deterministic");
+    // five knobs at once, each with levels to go to
+    for key in ["rot", "note", "gate", "vel"] {
+        let id = ModRouteId::new();
+        let route = ModRoute::new(id, src, from.clone(), euclid, key, 0.2);
+        s.h.apply("route", [Op::SetModRoute { id, route: Some(route) }]).unwrap();
+    }
+    let space = sat_modules::live::space(s.h.doc(), s.bass_clip);
+    assert_eq!(space.knobs.iter().map(|k| k.values.len()).collect::<Vec<_>>(), [3; 5]);
+    assert_ne!(render(s.h.doc(), 96_000), live, "the other knobs move too");
+}
+
+#[test]
+fn a_track_plays_as_many_voices_as_its_knob_says() {
+    use sat_modules::instrument as ins;
+    let mut s = song();
+    let g = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    let (ops, ids) = ins::default_patch_ops(g, &[]);
+    s.h.apply("patch", ops).unwrap();
+    let target = ParamTarget::Module { module: ids[0], param: ins::VOICES.into() };
+    let was = render(s.h.doc(), 48_000);
+    assert_eq!(sat_compile::build_patch(s.h.doc(), g).unwrap().0.room, 8);
+    s.h.apply("voices", [Op::SetValue { target: target.clone(), value: 100.0 }]).unwrap();
+    assert_eq!(sat_compile::build_patch(s.h.doc(), g).unwrap().0.room, 100);
+    assert!(sat_modules::shapes_notes(s.h.doc(), &target), "turning it makes room");
+    assert_eq!(render(s.h.doc(), 48_000), was, "voices that don't play add nothing");
+}
+
+#[test]
+fn a_note_split_grows_to_sixteen_outputs() {
+    use sat_modules::instrument as ins;
+    let mut s = song();
+    let g = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    let src = sat_modules::feeds(s.h.doc(), s.bass)[0];
+    let (a, op) = sat_modules::add_module(s.h.doc(), g, ins::BASS_808, (0.0, 0.0));
+    let (split, more) = sat_modules::add_module(s.h.doc(), g, ins::NOTE_SPLIT, (0.0, 300.0));
+    s.h.apply("add", [op]).unwrap();
+    let one = render(s.h.doc(), 48_000);
+    s.h.apply("add", [more]).unwrap();
+    let shown = |h: &History| sat_modules::ports_shown(&h.doc().modules[&split]).len();
+    assert_eq!(shown(&s.h), 5, "four, as ever");
+    let outs = |n| Op::SetValue { target: ParamTarget::Module { module: split, param: ins::OUTPUTS.into() }, value: n };
+    s.h.apply("sixteen", [outs(16.0)]).unwrap();
+    assert_eq!(shown(&s.h), 17);
+    for (a, pa, b) in [(src, "notes", split), (split, "16", a)] {
+        let ops = sat_modules::patch(s.h.doc(), &PortRef::new(a, pa), &PortRef::new(b, "notes"), None).unwrap();
+        s.h.apply("cable", ops).unwrap();
+    }
+    assert_eq!(render(s.h.doc(), 48_000), one, "the last passes every note");
+    // back to four: the cable waits
+    s.h.apply("four", [outs(4.0)]).unwrap();
+    assert_ne!(render(s.h.doc(), 48_000), one);
 }
 
 #[test]
@@ -1242,6 +1293,16 @@ fn a_send_on_one_track_reaches_a_receive_on_another() {
     assert!(sat_modules::shapes_notes(s.h.doc(), &ParamTarget::Module { module: send, param: bus::BUS.into() }));
     set(&mut s.h, send, bus::BUS, 2.0);
     let ducked = render(s.h.doc(), 48_000);
+    // the last of the buses does the same
+    for m in [send, recv] {
+        set(&mut s.h, m, bus::BUS, bus::BUSES as f32 - 1.0);
+    }
+    assert_eq!(render(s.h.doc(), 48_000), ducked);
+    assert_eq!(bus::offered(s.h.doc()), bus::BUSES);
+    for m in [send, recv] {
+        set(&mut s.h, m, bus::BUS, 2.0);
+    }
+    assert_eq!(bus::offered(s.h.doc()), 8);
     assert!(ducked.0.iter().all(|x| x.is_finite()));
     assert!(rms(&ducked.0) < rms(&apart.0) * 0.95, "the kick ducks the bass: {} vs {}", rms(&ducked.0), rms(&apart.0));
     assert_eq!(render(s.h.doc(), 48_000), ducked, "deterministic");

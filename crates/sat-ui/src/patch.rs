@@ -896,7 +896,7 @@ pub fn to_pos(canvas: Rect, scroll: Vec2, pt: Point) -> (f32, f32) {
 
 /// A card's height for module `m`.
 pub fn card_h(doc: &Document, m: &Module) -> f64 {
-    let ports = port_rows(sat_modules::ports(&m.kind)) as f64;
+    let ports = port_rows(sat_modules::ports_shown(m)) as f64;
     let preview = if sat_modules::fx::for_panel(&m.kind) {
         PICTURE_H
     } else if is_plugin(&m.kind) {
@@ -929,7 +929,7 @@ fn named_port(key: &str) -> bool {
 /// The room left and right of a card's face for its ports' names.
 fn gutters(m: &Module) -> (f64, f64) {
     let side = |input: bool| {
-        let names: Vec<&str> = sat_modules::ports(&m.kind).iter().filter(|p| p.input == input).map(|p| p.key).collect();
+        let names: Vec<&str> = sat_modules::ports_shown(m).iter().filter(|p| p.input == input).map(|p| p.key).collect();
         if beside(m) && (names.len() > 1 || names.iter().any(|n| named_port(n))) {
             names.iter().map(|n| n.chars().count()).max().unwrap_or(0) as f64 * 6.0 + 20.0
         } else {
@@ -946,7 +946,7 @@ pub fn card_w(m: &Module) -> f64 {
     }
     let (l, r) = gutters(m);
     let face = if crate::face::has_face(&m.kind) {
-        crate::face::width(&m.kind)
+        crate::face::width(m)
     } else if sat_modules::fx::for_panel(&m.kind) {
         PICTURE_W
     } else {
@@ -1294,7 +1294,7 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
     let o = to_screen(canvas, scroll, m.pos);
     let head = compact.map_or(HEADER_H, compact_header);
     let h = match compact {
-        Some(_) => head + PORT_H * port_rows(sat_modules::ports(&m.kind)) as f64 + 6.0,
+        Some(_) => head + PORT_H * port_rows(sat_modules::ports_shown(m)) as f64 + 6.0,
         None => card_h(doc, m),
     };
     let rect = Rect::new(o.x, o.y, o.x + card_w(m), o.y + h);
@@ -1302,7 +1302,7 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
     let hy = header.center().y;
     let power =
         sat_modules::fx::bypassable(&m.kind).then(|| Rect::new(rect.x1 - 26.0, hy - 9.0, rect.x1 - 8.0, hy + 9.0));
-    let ports = sat_modules::ports(&m.kind);
+    let ports = sat_modules::ports_shown(m);
     let row_y = |i: usize| header.y1 + PORT_H * (i as f64 + 0.5);
     let ins: Vec<_> =
         ports.iter().filter(|p| p.input).enumerate().map(|(i, p)| (p.key, Point::new(rect.x0, row_y(i)))).collect();
