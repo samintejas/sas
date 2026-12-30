@@ -8,7 +8,7 @@
 //!
 //! Parameter order here is the order the engine reads them in.
 
-use crate::spec::{ParamSpec, SYNCS, Unit, len, p, sync};
+use crate::spec::{FX_SYNCS, ParamSpec, SYNCS, Unit, len, p, sync};
 use crate::{PortKind, PortSpec};
 
 /// Note in: pitch, gate and velocity of the voice.
@@ -64,6 +64,20 @@ pub const LOGIC: &str = "logic";
 pub const CLOCK: &str = "clock";
 /// Clock divider.
 pub const CLOCK_DIV: &str = "clock_div";
+/// Math on two signals.
+pub const MATH: &str = "math";
+/// Picks one of two signals, with a fade.
+pub const SWITCH: &str = "switch";
+/// Turns a gate into another: one length, later, a run, or on the clock.
+pub const PULSE: &str = "pulse";
+/// Counts a clock's pulses in steps.
+pub const COUNT: &str = "step_count";
+/// Remembers a gate until another.
+pub const LATCH: &str = "latch";
+/// Lets some gates through, at random.
+pub const CHANCE_GATE: &str = "chance_gate";
+/// Turns a sound's level into a signal.
+pub const FOLLOWER: &str = "follower";
 /// Ring modulator.
 pub const RING: &str = "ring";
 /// Wavefolder.
@@ -189,7 +203,7 @@ const fn output(key: &'static str, kind: PortKind) -> PortSpec {
 const WAVES: &[&str] = &["sine", "tri", "saw", "square"];
 
 /// Instrument modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 34] = [
+pub const MODULES: [(&str, &str); 41] = [
     (NOTE_IN, "note in"),
     (VCO, "vco"),
     (WAVETABLE, "wavetable"),
@@ -216,6 +230,13 @@ pub const MODULES: [(&str, &str); 34] = [
     (LOGIC, "logic"),
     (CLOCK, "song clock"),
     (CLOCK_DIV, "clock div"),
+    (PULSE, "pulse"),
+    (COUNT, "step counter"),
+    (LATCH, "latch"),
+    (CHANCE_GATE, "chance gate"),
+    (MATH, "math"),
+    (SWITCH, "switch"),
+    (FOLLOWER, "follower"),
     (CV_TO_NOTES, "cv to notes"),
     (BUS_SEND, "send"),
     (BUS_RECEIVE, "receive"),
@@ -225,6 +246,38 @@ pub const MODULES: [(&str, &str); 34] = [
     (SAMPLER, "sampler"),
     (PLUGIN_SYNTH, "plugin instrument"),
 ];
+
+/// A follower's ports, in either zone.
+pub(crate) const FOLLOWER_PORTS: [PortSpec; 2] = [input("in", PortKind::Audio), output("env", PortKind::Mod)];
+
+/// A follower's parameters, in either zone.
+pub(crate) const FOLLOWER_P: [ParamSpec; 3] = [
+    p("attack", "attack", 0.0005, 1.0, 0.005, Unit::Seconds),
+    p("release", "release", 0.005, 5.0, 0.15, Unit::Seconds),
+    p("gain", "gain", -24.0, 36.0, 0.0, Unit::Db),
+];
+
+/// What a math module can do, in engine order.
+pub const MATHS: &[&str] = &[
+    "a + b",
+    "a - b",
+    "a × b",
+    "a ÷ b",
+    "lower",
+    "higher",
+    "average",
+    "distance",
+    "remainder",
+    "a to the b",
+    "round to b",
+    "size of a",
+    "- a",
+    "1 - a",
+    "sine of a",
+];
+
+/// What a pulse module makes of a gate, in engine order.
+pub const PULSES: &[&str] = &["length", "delay", "repeat", "quantize"];
 
 /// Ports of an instrument module kind.
 pub fn ports(kind: &str) -> &'static [PortSpec] {
@@ -272,8 +325,21 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
     const SLEW_PORTS: [PortSpec; 2] = [input("in", Mod), output("out", Mod)];
     const RANDOM_PORTS: [PortSpec; 2] = [output("step", Mod), output("smooth", Mod)];
     const COMPARE_PORTS: [PortSpec; 4] = [input("a", Mod), input("b", Mod), output("gt", Mod), output("lt", Mod)];
-    const LOGIC_PORTS: [PortSpec; 5] =
-        [input("a", Mod), input("b", Mod), output("and", Mod), output("or", Mod), output("xor", Mod)];
+    const LOGIC_PORTS: [PortSpec; 6] = [
+        input("a", Mod),
+        input("b", Mod),
+        output("and", Mod),
+        output("or", Mod),
+        output("xor", Mod),
+        output("not", Mod),
+    ];
+    const MATH_PORTS: [PortSpec; 3] = [input("a", Mod), input("b", Mod), output("out", Mod)];
+    const SWITCH_PORTS: [PortSpec; 4] = [input("a", Mod), input("b", Mod), input("pick", Mod), output("out", Mod)];
+    const PULSE_PORTS: [PortSpec; 3] = [input("gate", Mod), input("clock", Mod), output("out", Mod)];
+    const COUNT_PORTS: [PortSpec; 5] =
+        [input("clock", Mod), input("reset", Mod), output("out", Mod), output("number", Mod), output("end", Mod)];
+    const LATCH_PORTS: [PortSpec; 4] = [input("set", Mod), input("reset", Mod), output("on", Mod), output("off", Mod)];
+    const CHANCE_PORTS: [PortSpec; 3] = [input("gate", Mod), output("yes", Mod), output("no", Mod)];
     const CLOCK_PORTS: [PortSpec; 4] =
         [output("pulse", Mod), output("ramp", Mod), output("bar", Mod), output("playing", Mod)];
     const DIV_PORTS: [PortSpec; 3] = [input("clock", Mod), input("reset", Mod), output("out", Mod)];
@@ -309,6 +375,13 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         LOGIC => &LOGIC_PORTS,
         CLOCK => &CLOCK_PORTS,
         CLOCK_DIV => &DIV_PORTS,
+        MATH => &MATH_PORTS,
+        SWITCH => &SWITCH_PORTS,
+        PULSE => &PULSE_PORTS,
+        COUNT => &COUNT_PORTS,
+        LATCH => &LATCH_PORTS,
+        CHANCE_GATE => &CHANCE_PORTS,
+        FOLLOWER => &FOLLOWER_PORTS,
         RING => &RING_PORTS,
         FOLD => &FOLD_PORTS,
         SPREAD => &SPREAD_PORTS,
@@ -413,11 +486,12 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("amount", "env amt", -1.0, 1.0, 0.4, Unit::Bipolar),
         p("track", "key trk", 0.0, 1.0, 0.5, Unit::Percent),
     ];
-    const ADSR_P: [ParamSpec; 4] = [
+    const ADSR_P: [ParamSpec; 5] = [
         p("a", "a", 0.001, 5.0, 0.005, Unit::Seconds),
         p("d", "d", 0.001, 5.0, 0.2, Unit::Seconds),
         p("s", "s", 0.0, 1.0, 0.6, Unit::Percent),
         p("r", "r", 0.001, 8.0, 0.15, Unit::Seconds),
+        p("loop", "loop", 0.0, 1.0, 0.0, Unit::Choice(&["once", "loop"])),
     ];
     const VCA_P: [ParamSpec; 1] = [p("level", "level", -60.0, 6.0, 0.0, Unit::Db)];
     const LFO_P: [ParamSpec; 5] = [
@@ -450,6 +524,26 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         sync(SYNCS),
         len("1/16"),
     ];
+    const MATH_P: [ParamSpec; 2] =
+        [p("mode", "mode", 0.0, 14.0, 0.0, Unit::Choice(MATHS)), p("b", "b", -24.0, 24.0, 0.0, Unit::Number)];
+    const SWITCH_P: [ParamSpec; 2] = [
+        p("pick", "pick", 0.0, 1.0, 0.0, Unit::Choice(&["a", "b"])),
+        p("fade", "fade", 0.0005, 5.0, 0.005, Unit::Seconds),
+    ];
+    const PULSE_P: [ParamSpec; 5] = [
+        p("mode", "mode", 0.0, 3.0, 0.0, Unit::Choice(PULSES)),
+        p("time", "time", 0.001, 4.0, 0.1, Unit::Seconds),
+        p("repeats", "repeats", 1.0, 32.0, 4.0, Unit::Int),
+        sync(FX_SYNCS),
+        len("1/16"),
+    ];
+    const COUNT_P: [ParamSpec; 2] = [
+        p("steps", "steps", 1.0, 64.0, 8.0, Unit::Int),
+        p("order", "order", 0.0, 3.0, 0.0, Unit::Choice(&["up", "down", "both", "random"])),
+    ];
+    const LATCH_P: [ParamSpec; 1] = [p("mode", "mode", 0.0, 1.0, 0.0, Unit::Choice(&["set", "toggle"]))];
+    const CHANCE_P: [ParamSpec; 1] = [p("chance", "chance", 0.0, 1.0, 0.5, Unit::Percent)];
+    const HOLD_P: [ParamSpec; 1] = [p("mode", "mode", 0.0, 1.0, 0.0, Unit::Choice(&["sample", "track"]))];
     const CLOCK_P: [ParamSpec; 2] = [len("1/16"), p("width", "width", 0.05, 0.95, 0.5, Unit::Percent)];
     const COMPARE_P: [ParamSpec; 1] = [p("thresh", "threshold", -1.0, 1.0, 0.0, Unit::Bipolar)];
     const DIV_P: [ParamSpec; 1] = [p("div", "divide by", 1.0, 32.0, 2.0, Unit::Int)];
@@ -526,6 +620,14 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         COMPARE => &COMPARE_P,
         CLOCK => &CLOCK_P,
         CLOCK_DIV => &DIV_P,
+        MATH => &MATH_P,
+        SWITCH => &SWITCH_P,
+        PULSE => &PULSE_P,
+        COUNT => &COUNT_P,
+        LATCH => &LATCH_P,
+        CHANCE_GATE => &CHANCE_P,
+        SAMPLE_HOLD => &HOLD_P,
+        FOLLOWER => &FOLLOWER_P,
         RING => &RING_P,
         FOLD => &FOLD_P,
         SPREAD => &SPREAD_P,
@@ -639,7 +741,9 @@ pub fn bipolar_out(kind: &str, port: &str) -> bool {
                 | (NOTE_IN, "gate" | "vel" | "gain" | "pressure" | "slide")
                 | (COMPARE, _)
                 | (LOGIC, _)
-                | (CLOCK | CLOCK_DIV, _)
+                | (CLOCK | CLOCK_DIV | PULSE | COUNT | LATCH | CHANCE_GATE | FOLLOWER, _)
+                | (crate::fx::FX_LFO, "uni")
+                | (crate::fx::FX_FOLLOWER, _)
                 | (QUANTIZE, "trig")
         )
 }

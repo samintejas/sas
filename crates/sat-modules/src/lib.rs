@@ -489,7 +489,7 @@ pub fn route_zone(doc: &Document, from: &PortRef, module: ModuleId) -> Option<Zo
     let reaches = match zone.kind {
         ZoneKind::Instrument => true,
         ZoneKind::Source => to.kind == ZoneKind::Instrument,
-        ZoneKind::Fx => false,
+        ZoneKind::Fx => a.zone == b.zone && fx::modulates(&a.kind),
     };
     // an instrument zone's modulation moves its track's note generators
     // live (see [`live`])

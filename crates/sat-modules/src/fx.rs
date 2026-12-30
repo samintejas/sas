@@ -62,6 +62,18 @@ pub const FX_RECEIVE: &str = "fx_receive";
 /// range.
 pub const PLUGIN: &str = "clap";
 
+/// An lfo that moves the effects' knobs.
+pub const FX_LFO: &str = "fx_lfo";
+/// Random values that move them.
+pub const FX_RANDOM: &str = "fx_random";
+/// The level of the audio going in, to move them.
+pub const FX_FOLLOWER: &str = "fx_follower";
+
+/// Is it a modulator among the effects?
+pub fn modulates(kind: &str) -> bool {
+    [FX_LFO, FX_RANDOM, FX_FOLLOWER].contains(&kind)
+}
+
 /// Shows the wave of the audio passing through.
 pub const SCOPE: &str = "scope";
 /// Shows its spectrum.
@@ -88,7 +100,7 @@ pub const BYPASS: &str = "bypass";
 pub const BYPASS_INDEX: u8 = 9;
 
 /// Fx modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 28] = [
+pub const MODULES: [(&str, &str); 31] = [
     (FX_IN, "in"),
     (EQ, "eq"),
     (COMP, "comp"),
@@ -106,6 +118,9 @@ pub const MODULES: [(&str, &str); 28] = [
     (REVERB, "reverb"),
     (HALL, "hall"),
     (UTILITY, "utility"),
+    (FX_LFO, "fx lfo"),
+    (FX_RANDOM, "fx random"),
+    (FX_FOLLOWER, "fx follower"),
     (LIMITER, "limiter"),
     (SPLIT, "split"),
     (MERGE, "mix"),
@@ -146,6 +161,9 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         RING_MOD => &RING_PORTS,
         SPLIT => &SPLIT_PORTS,
         MERGE => &MERGE_PORTS,
+        FX_LFO => crate::instrument::ports(crate::instrument::LFO),
+        FX_RANDOM => crate::instrument::ports(crate::instrument::RANDOM),
+        FX_FOLLOWER => &crate::instrument::FOLLOWER_PORTS,
         _ => &[],
     }
 }
@@ -276,6 +294,19 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
     const SPLIT_P: [ParamSpec; 1] = [p("balance", "a · b", 0.0, 1.0, 0.5, Unit::Percent)];
     const MERGE_P: [ParamSpec; 2] = [p("g1", "1", -60.0, 6.0, 0.0, Unit::Db), p("g2", "2", -60.0, 6.0, 0.0, Unit::Db)];
     use crate::instrument::PLUGIN_P;
+    const LFO_P: [ParamSpec; 5] = [
+        p("rate", "rate", 0.05, 30.0, 1.0, Unit::Hz),
+        p("wave", "wave", 0.0, 3.0, 0.0, Unit::Choice(&["sine", "tri", "saw", "square"])),
+        p("depth", "depth", 0.0, 1.0, 1.0, Unit::Percent),
+        sync(FX_SYNCS),
+        len("1 bar"),
+    ];
+    const RANDOM_P: [ParamSpec; 4] = [
+        p("rate", "rate", 0.05, 50.0, 4.0, Unit::Hz),
+        p("depth", "depth", 0.0, 1.0, 1.0, Unit::Percent),
+        sync(FX_SYNCS),
+        len("1/8"),
+    ];
     match kind {
         FX_IN => &IN_P,
         FX_OUT => &OUT_P,
@@ -298,6 +329,9 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         GATE => &GATE_P,
         UTILITY => &UTILITY_P,
         RING_MOD => &RING_P,
+        FX_LFO => &LFO_P,
+        FX_RANDOM => &RANDOM_P,
+        FX_FOLLOWER => &crate::instrument::FOLLOWER_P,
         PLUGIN => &PLUGIN_P[1..],
         FX_SEND | FX_RECEIVE => &crate::bus::FX_BUS_P,
         _ => &[],
@@ -323,7 +357,7 @@ pub fn bypassed(m: &sat_doc::Module) -> bool {
 const STEP: f32 = 196.0;
 
 /// Ops that add an fx module of `kind` to `grid` and wire it into the chain
-/// just before `out`. An empty grid first gets its `in` and `out`. Returns
+/// just before `out` (a modulator goes beside it). An empty grid first gets its `in` and `out`. Returns
 /// the new module's id.
 pub fn insert(doc: &Document, grid: ZoneId, kind: &str) -> (ModuleId, Vec<Op>) {
     let mut ops = Vec::new();
@@ -335,6 +369,18 @@ pub fn insert(doc: &Document, grid: ZoneId, kind: &str) -> (ModuleId, Vec<Op>) {
     };
     let find = |k: &str| doc.modules_on(grid).find(|m| m.kind == k).map(|m| (m.id, m.pos));
     let (fin, fout) = (find(FX_IN), find(FX_OUT));
+    if modulates(kind) {
+        // no part of the chain: under it, a follower hearing what comes in
+        let row = doc.modules_on(grid).filter(|m| modulates(&m.kind)).map(|m| m.pos);
+        let last = row.reduce(|a, b| if b.0 > a.0 { b } else { a });
+        let pos = last.map_or((0.0, 270.0), |(x, y)| (x + 1.6 * STEP, y));
+        let id = add(&mut ops, kind, pos);
+        if let Some((fin, _)) = fin.filter(|_| kind == FX_FOLLOWER) {
+            let to = Endpoint::Port(PortRef::new(id, "in"));
+            ops.push(Op::Connect { id: CableId::new(), from: PortRef::new(fin, "out"), to });
+        }
+        return (id, ops);
+    }
     if kind == FX_IN || kind == FX_OUT || ports(kind).is_empty() || (fin.is_none() && fout.is_some()) {
         // an end of its own, one no audio goes through, or a grid whose input
         // was removed: just add it
@@ -385,7 +431,7 @@ pub fn insert(doc: &Document, grid: ZoneId, kind: &str) -> (ModuleId, Vec<Op>) {
 /// its first input feeds whatever its outputs did.
 pub fn take_out(doc: &Document, id: ModuleId) -> Vec<Op> {
     let mut ops = vec![Op::RemoveModule { id }];
-    let Some(m) = doc.modules.get(&id) else { return ops };
+    let Some(m) = doc.modules.get(&id).filter(|m| !modulates(&m.kind)) else { return ops };
     let main = ports(&m.kind).iter().find(|p| p.input).map(|p| p.key);
     let on = || doc.cables.values().filter(|k| k.from.module != id);
     let feed: Vec<&PortRef> = on()

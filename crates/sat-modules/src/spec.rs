@@ -31,6 +31,8 @@ pub enum Unit {
     Bipolar,
     /// A compression ratio, shown as `4:1`.
     Ratio,
+    /// A plain number.
+    Number,
     /// A note length: a place in [`sat_dsp::sync::LENGTHS`].
     Length,
 }
@@ -149,6 +151,7 @@ impl ParamSpec {
             Unit::Semis => format!("{:+} st", v as i64),
             Unit::Cents => format!("{:+} c", v.round() as i64),
             Unit::Note => note_name(v as u8),
+            Unit::Number => format!("{}", (v * 100.0).round() / 100.0),
             Unit::Length => LENGTHS.get(v as usize).copied().unwrap_or("?").to_string(),
             Unit::Ratio => format!("{}:1", (v * 10.0).round() / 10.0),
             Unit::Pan if v.abs() < 0.005 => "c".into(),
