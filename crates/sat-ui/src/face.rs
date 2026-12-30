@@ -194,7 +194,7 @@ pub fn graph_of(kind: &str) -> Option<Graph> {
         ins::FM_OP => Graph::Fm,
         ins::STRING => Graph::Pluck,
         ins::FOLD => Graph::Fold,
-        ins::LFO => Graph::Lfo,
+        ins::LFO | fx::FX_LFO => Graph::Lfo,
         ins::BASS_808 => Graph::Bass,
         ins::WAVETABLE => Graph::Table,
         ins::SAMPLER => Graph::Sound,
@@ -436,7 +436,7 @@ pub fn width(kind: &str) -> f64 {
         SCALE => return 184.0,
         GROOVE => return 352.0,
         ins::WAVETABLE | ins::SAMPLER => return SOUND_W + 8.0 + CELL * 4.0,
-        ins::LFO => return 108.0 + CELL * 2.0,
+        ins::LFO | sat_modules::fx::FX_LFO => return 108.0 + CELL * 2.0,
         sat_modules::EUCLID => return FULL + GAP + CELL * 5.0,
         sat_modules::PIANO_ROLL => return 232.0,
         _ => {}
@@ -463,7 +463,7 @@ fn height_of(kind: &str, n: usize) -> f64 {
         }
         SCALE => return KEYS_H + 66.0,
         GROOVE => return STEPS_H + KNOB_ROW_H + 8.0,
-        sat_modules::instrument::LFO => return KNOB_ROW_H + 6.0,
+        sat_modules::instrument::LFO | sat_modules::fx::FX_LFO => return KNOB_ROW_H + 6.0,
         _ => {}
     }
     if graph_of(kind).is_some() {
@@ -512,7 +512,7 @@ fn layout_of(kind: &str, n: usize, x0: f64, x1: f64, y: f64) -> Vec<Control> {
         SCALE => return scale_face(x0, x1, y),
         GROOVE => return groove_face(x0, x1, y),
         ins::WAVETABLE | ins::SAMPLER => return sound_face(kind, x0, x1, y),
-        ins::LFO => return lfo_face(x0, x1, y),
+        ins::LFO | sat_modules::fx::FX_LFO => return lfo_face(x0, x1, y),
         sat_modules::EUCLID => return euclid_face(x0, x1, y),
         _ => {}
     }

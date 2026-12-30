@@ -861,7 +861,8 @@ pub fn card_w(m: &Module) -> f64 {
 /// May the module have a map button?
 fn maps(m: &Module) -> bool {
     let z = module_zone(&m.kind);
-    z != ZoneKind::Fx && sat_modules::ports(&m.kind).iter().any(|p| !p.input && p.kind == PortKind::Mod)
+    (z != ZoneKind::Fx || sat_modules::fx::modulates(&m.kind))
+        && sat_modules::ports(&m.kind).iter().any(|p| !p.input && p.kind == PortKind::Mod)
 }
 
 /// Height of a drum rack's pad rows and add button (0 for other modules).
@@ -1000,7 +1001,7 @@ fn draw_mods(
 pub fn can_map(doc: &Document, m: &Module) -> bool {
     m.kind != sat_modules::instrument::VOICE_OUT
         && sat_modules::ports(&m.kind).iter().any(|p| !p.input && p.kind == PortKind::Mod)
-        && doc.zones.get(&m.zone).is_some_and(|z| z.kind != ZoneKind::Fx)
+        && doc.zones.get(&m.zone).is_some_and(|z| z.kind != ZoneKind::Fx || sat_modules::fx::modulates(&m.kind))
 }
 
 /// A card's mod list: a chip when the module has routes in (or is
