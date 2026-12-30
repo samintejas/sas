@@ -200,7 +200,7 @@ fn run_threads(workers: usize, frames: usize) -> f64 {
     b.node(NodeId(1), NodeKind::Instrument(Box::new(inst)), vec![]);
     let sched = b.build(NodeId(1)).expect("schedule");
     let (e, mut h) = sat_engine::engine(sched, 16);
-    let mut e = e.with_workers(workers, || {});
+    let mut e = e.with_workers(workers, || true);
     h.send(sat_engine::Command::Play).expect("queue");
     let (mut l, mut r) = (vec![0.0f32; 1024], vec![0.0f32; 1024]);
     let t = Instant::now();

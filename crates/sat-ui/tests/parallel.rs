@@ -23,7 +23,7 @@ fn play(workers: usize, from: sat_doc::sat_time::Ticks, frames: usize, cb: usize
     let c = sat_compile::compile_with(&d.doc, SR, 1024, d.sounds.sounds()).unwrap();
     let start = c.sample(from);
     let (e, mut h) = engine(c.schedule, 8);
-    let mut e = e.with_workers(workers, || {});
+    let mut e = e.with_workers(workers, || true);
     assert_eq!(e.workers(), workers);
     h.send(Command::Locate(start)).unwrap();
     h.send(Command::Play).unwrap();
@@ -66,7 +66,7 @@ fn no_thread_allocates_while_the_demo_plays_on_workers() {
     let next = Box::new(sat_compile::compile_with(&d.doc, SR, 1024, d.sounds.sounds()).unwrap().schedule);
     assert!(c.schedule.tasks() > 4, "tracks run as separate tasks: {}", c.schedule.tasks());
     let (e, mut h) = engine(c.schedule, 64);
-    let mut e = e.with_workers(3, || {});
+    let mut e = e.with_workers(3, || true);
     let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
     // workers start up (and park) before counting
     e.process(&mut l, &mut r);

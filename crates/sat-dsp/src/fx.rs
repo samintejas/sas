@@ -135,6 +135,8 @@ impl Comp {
         let (ca, cr) = (coef(att, sr), coef(rel, sr));
         let slope = 1.0 - 1.0 / ratio;
         let mut deepest = 0.0f32;
+        // the gain at the last reduction, which often stands still
+        let (mut at, mut g) = (self.gr, db_gain(makeup - self.gr));
         for i in 0..l.len() {
             let lvl = match side {
                 Some((sl, sr_)) => sl[i].abs().max(sr_[i].abs()),
@@ -145,7 +147,9 @@ impl Comp {
             let c = if target > self.gr { ca } else { cr };
             self.gr = flush(target + c * (self.gr - target));
             deepest = deepest.max(self.gr);
-            let g = db_gain(makeup - self.gr);
+            if self.gr != at {
+                (at, g) = (self.gr, db_gain(makeup - self.gr));
+            }
             l[i] *= g;
             r[i] *= g;
         }
@@ -329,14 +333,14 @@ impl Drive {
     /// Processes a block.
     pub fn process(&mut self, l: &mut [f32], r: &mut [f32], p: &[f32], sr: f32) {
         let (g, bias, level, mix) = (db_gain(p[0]), p[1].clamp(-1.0, 1.0) * 0.5, db_gain(p[3]), p[4].clamp(0.0, 1.0));
-        let norm = 1.0 / g.sqrt();
+        let (norm, rest) = (1.0 / g.sqrt(), bias.tanh());
         for ch in 0..2 {
             self.tone[ch].low_pass(p[2], sr);
             self.dc[ch].high_pass(15.0, sr);
         }
         for (ch, buf) in [l, r].into_iter().enumerate() {
             for x in buf.iter_mut() {
-                let wet = ((*x * g + bias).tanh() - bias.tanh()) * norm;
+                let wet = ((*x * g + bias).tanh() - rest) * norm;
                 let wet = self.dc[ch].process(self.tone[ch].process(wet));
                 *x = (*x * (1.0 - mix) + wet * mix) * level;
             }
@@ -414,10 +418,10 @@ pub struct Filter {
 impl Filter {
     /// Processes a block.
     pub fn process(&mut self, l: &mut [f32], r: &mut [f32], p: &[f32], sr: f32) {
-        let mode = Mode::from_index(p[0]);
+        let (mode, g) = (Mode::from_index(p[0]), Svf::exact_g(p[1], sr));
         for (ch, buf) in [l, r].into_iter().enumerate() {
             for x in buf.iter_mut() {
-                *x = self.f[ch].process(*x, p[1], p[2], sr, mode);
+                *x = self.f[ch].process_g(*x, g, p[2], mode);
             }
         }
     }
@@ -894,7 +898,7 @@ impl FilterDelay {
         for i in 0..l.len() {
             self.time = want + glide * (self.time - want);
             c = hc + sweep * (c - hc);
-            let cut = c.exp();
+            let g = Svf::exact_g(c.exp(), sr);
             let d = self.time;
             let k = d.floor() as usize;
             let frac = d - k as f32;
@@ -903,7 +907,7 @@ impl FilterDelay {
                 let b = &self.buf[ch];
                 let a = b[(self.pos + n - k) % n];
                 let c2 = b[(self.pos + n - k - 1) % n];
-                *w = self.f[ch].process(a + (c2 - a) * frac, cut, res, sr, mode);
+                *w = self.f[ch].process_g(a + (c2 - a) * frac, g, res, mode);
             }
             // ping-pong: the input enters on the left, each side feeds the other
             let mono = (l[i] + r[i]) * 0.5;

@@ -172,11 +172,18 @@ impl Svf {
 
     /// Filters one sample with cutoff `hz` and resonance `res` (0–1).
     pub fn process(&mut self, x: f32, hz: f32, res: f32, sr: f32, mode: Mode) -> f32 {
-        let hz = hz.clamp(10.0, sr * 0.45);
-        self.process_g(x, (PI * hz / sr).tan(), res, mode)
+        self.process_g(x, Svf::exact_g(hz, sr), res, mode)
+    }
+
+    /// The coefficient [`Svf::process`] works out for every sample: with a
+    /// cutoff that stands still, work it out once and use
+    /// [`Svf::process_g`].
+    pub(crate) fn exact_g(hz: f32, sr: f32) -> f32 {
+        (PI * hz.clamp(10.0, sr * 0.45) / sr).tan()
     }
 
     /// [`Svf::process`] with the cutoff given as its coefficient (see [`Svf::g`]).
+    #[inline]
     pub fn process_g(&mut self, x: f32, g: f32, res: f32, mode: Mode) -> f32 {
         let k = 2.0 - 1.98 * res.clamp(0.0, 1.0);
         let a1 = 1.0 / (1.0 + g * (g + k));

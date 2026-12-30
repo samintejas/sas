@@ -76,7 +76,7 @@ fn a_track_that_breaks_is_shut_off_alone_and_starts_again() {
             let host = Host(Bad { how, blocks: Arc::default() });
             let c = compile(&d, &host);
             let (e, mut h) = sat_engine::engine(c.schedule.clone(), 8);
-            let mut e = e.with_workers(workers, || {});
+            let mut e = e.with_workers(workers, || true);
             h.send(Command::Locate(c.sample(Ticks::quarters(32)))).unwrap();
             h.send(Command::Play).unwrap();
             assert!(peak(&mut e, 80) < 4.0, "way {how}: only the bad track went");

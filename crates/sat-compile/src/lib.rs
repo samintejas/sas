@@ -2037,7 +2037,11 @@ fn run_compiled<E: From<CompileError>>(
     let mut late = c.schedule.latency();
     let (e, mut h) = sat_engine::engine(c.schedule, 4);
     // the result is the same on any number of cores
-    let mut e = e.with_workers(progress.workers, progress.setup);
+    let setup = progress.setup;
+    let mut e = e.with_workers(progress.workers, move || {
+        setup();
+        true
+    });
     let _ = h.send(Command::Locate(start));
     let _ = h.send(Command::Play);
     let body = (end - start) as usize;
