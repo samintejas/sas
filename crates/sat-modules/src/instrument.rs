@@ -561,7 +561,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("scale", "scale", 0.0, 13.0, 1.0, Unit::Choice(sat_dsp::scale::NAMES)),
         p("transpose", "transpose", -24.0, 24.0, 0.0, Unit::Semis),
         p("range", "range", 0.0, 48.0, 12.0, Unit::Semis),
-        p(crate::shared::SHARE, "", 0.0, 1.0, 0.0, Unit::Choice(crate::shared::WHOSE)),
+        p(crate::shared::SHARE, "uses", 0.0, crate::shared::WHOSE_MAX, 0.0, Unit::Choice(crate::shared::WHOSE)),
     ];
     const SLEW_P: [ParamSpec; 2] =
         [p("rise", "rise", 0.0005, 5.0, 0.05, Unit::Seconds), p("fall", "fall", 0.0005, 5.0, 0.05, Unit::Seconds)];

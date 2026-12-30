@@ -114,14 +114,13 @@ pub const VOICINGS: [&str; 5] = ["close", "drop 2", "drop 3", "spread", "open"];
 /// How chords are played over their length.
 pub const RHYTHMS: [&str; 10] =
     ["hold", "1/2", "1/4", "1/8", "offbeat", "charleston", "push", "arp up", "arp down", "arp up-down"];
-const KEY_FROM: [&str; 2] = ["project", "own"];
 const OFF_ON: [&str; 2] = ["off", "on"];
 const BASS: [&str; 3] = ["off", "root", "low root"];
 const STRUMS: [&str; 4] = ["off", "1/64", "1/32", "1/16"];
 
 /// The chord builder's parameters, in knob order.
 pub const PARAMS: [ParamSpec; 12] = [
-    p("key", "key", 0.0, 1.0, 0.0, Unit::Choice(&KEY_FROM)),
+    p("key", "scale of", 0.0, crate::shared::WHOSE_MAX, 0.0, Unit::Choice(crate::shared::WHOSE)),
     p("root", "root", 0.0, 11.0, 0.0, Unit::Choice(scale::ROOTS)),
     p("scale", "scale", 0.0, 8.0, 0.0, Unit::Choice(&SCALE_LABELS)),
     p("octave", "octave", 1.0, 6.0, 4.0, Unit::Int),
@@ -149,10 +148,10 @@ pub struct Key {
 }
 
 impl Key {
-    /// The chord builder's key for the project key: scales that are not
+    /// The chord builder's key for a scale: scales that are not
     /// seven-note modes map to the closest one (major pentatonic and whole
     /// tone to major, minor pentatonic and blues to minor).
-    pub fn of_project(k: sat_doc::Key) -> Key {
+    pub fn of_scale(k: sat_doc::Key) -> Key {
         let scale = match k.scale as usize {
             i @ 1..=9 => i - 1,
             11 | 12 => 1,
@@ -209,18 +208,13 @@ pub struct Params {
 }
 
 impl Params {
-    /// Reads the parameters of `m`, taking the key from `project` when the
-    /// module follows it.
-    pub fn of(m: &Module, project: sat_doc::Key) -> Params {
+    /// Reads the parameters of `m` as they are.
+    pub fn of(m: &Module) -> Params {
         let get = |k: &str| {
             let s = spec(k);
             s.clamp(m.params.get(k).copied().unwrap_or(s.default))
         };
-        let key = if get("key") < 0.5 {
-            Key::of_project(project)
-        } else {
-            Key { root: get("root") as u8, scale: get("scale") as usize }
-        };
+        let key = Key { root: get("root") as u8, scale: get("scale") as usize };
         Params {
             key,
             octave: get("octave") as i32,
@@ -235,11 +229,10 @@ impl Params {
         }
     }
 
-    /// The parameters of a chord builder in `doc`, macros applied.
+    /// The parameters of a chord builder in `doc`: in the scale it picked,
+    /// macros applied.
     pub fn in_doc(doc: &Document, m: &Module) -> Params {
-        let track = doc.zones.get(&m.zone).map(|z| z.track);
-        let key = track.map_or(doc.key, |t| crate::shared::key_of(doc, t));
-        Params::of(&crate::macros::resolved(doc, m), key)
+        Params::of(&crate::macros::resolved(doc, m))
     }
 }
 
@@ -980,7 +973,7 @@ mod tests {
             crate::effective_notes(h.doc(), cb, clip).iter().filter(|n| n.start.0 == 0).map(|n| n.pitch).collect()
         };
         assert_eq!(pitches(&h), [60, 64, 67]);
-        // following the project key: a minor moves the progression to a
+        // following the song's scale: a minor moves the progression to a
         h.apply("k", [Op::SetKey { key: sat_doc::Key { root: 9, scale: 2 } }]).unwrap();
         assert_eq!(pitches(&h), [69, 72, 76], "the tonic chord is now a minor");
         // its own key when set to
@@ -1009,10 +1002,10 @@ mod tests {
     }
 
     #[test]
-    fn project_keys_map_to_modes() {
-        assert_eq!(Key::of_project(sat_doc::Key { root: 9, scale: 2 }), A_MIN);
-        assert_eq!(Key::of_project(sat_doc::Key { root: 2, scale: 11 }).scale, 1);
-        assert_eq!(Key::of_project(sat_doc::Key { root: 2, scale: 0 }).scale, 0);
+    fn scales_map_to_modes() {
+        assert_eq!(Key::of_scale(sat_doc::Key { root: 9, scale: 2 }), A_MIN);
+        assert_eq!(Key::of_scale(sat_doc::Key { root: 2, scale: 11 }).scale, 1);
+        assert_eq!(Key::of_scale(sat_doc::Key { root: 2, scale: 0 }).scale, 0);
         assert_eq!(C_MAJ.label(), "c major");
         assert!(PROGRESSIONS.iter().all(|(n, s)| !n.is_empty() && !s.is_empty()));
     }

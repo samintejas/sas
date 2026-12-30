@@ -47,6 +47,7 @@ pub mod randomize;
 pub mod record;
 pub mod roll_edit;
 pub mod session;
+pub mod setting;
 pub mod settings;
 pub mod shell;
 pub mod signals;

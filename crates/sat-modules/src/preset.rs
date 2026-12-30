@@ -104,6 +104,7 @@ pub fn capture(doc: &Document, ids: &[ModuleId], name: &str) -> Preset {
         .iter()
         .map(|m| {
             let c = corner[&m.zone];
+            let m = &crate::shared::portable(doc, m);
             Part {
                 kind: m.kind.clone(),
                 name: m.name.clone(),

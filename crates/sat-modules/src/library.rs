@@ -489,7 +489,7 @@ pub enum Play {
     Roll(&'static [(u8, u8, i8, f32)]),
 }
 
-/// A ready-made pattern of notes, in the project's key.
+/// A ready-made pattern of notes, in the song's scale.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pattern {
     /// Its name.

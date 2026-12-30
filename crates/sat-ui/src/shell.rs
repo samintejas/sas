@@ -3,6 +3,7 @@
 
 use sat_doc::sat_time::{PPQ, Ticks};
 use sat_doc::{Document, ZoneId};
+use sat_modules::shared::Sort;
 use sat_theme::{Rgba, Theme};
 use vello::Scene;
 use vello::kurbo::{Point, Rect};
@@ -113,6 +114,19 @@ pub fn transport(topbar: Rect) -> Transport {
         tempo,
         metre,
     }
+}
+
+/// The song's scale and groove by name, right of the transport. They make
+/// way for the buttons at the end in a narrow window.
+pub fn song_settings(topbar: Rect) -> Vec<(Sort, Rect)> {
+    let cy = topbar.center().y;
+    let from = transport(topbar).buttons[4].1.x1 + 14.0;
+    let end = top_buttons(topbar)[2].1.x0 - 8.0;
+    [(Sort::Scale, from, 150.0), (Sort::Groove, from + 152.0, 160.0)]
+        .into_iter()
+        .filter(|(_, x, w)| x + w <= end)
+        .map(|(s, x, w)| (s, ctrl(cy, x, x + w)))
+        .collect()
 }
 
 /// A clip dragged out of a launcher slot or the arrangement: the clip, the pointer, and where it
@@ -418,6 +432,18 @@ fn topbar(p: &mut Painter<'_>, th: &Theme, f: &Frame<'_>, r: Rect) {
         p.rrect(l.metre, 3.0, c.bg_hover);
     }
     p.text(l.metre.center().x, cy, &format!("{}/{}", sig.num, sig.den), &st, Align::Center);
+    for (sort, br) in song_settings(r) {
+        if hover(br) {
+            p.rrect(br, 3.0, c.bg_hover);
+        }
+        let (what, name) = match sort {
+            Sort::Scale => ("scale", sat_modules::shared::key_label(f.doc.key)),
+            Sort::Groove => ("groove", sat_modules::groove::of_song(f.doc).name),
+        };
+        let w = p.text(br.x0 + 8.0, cy, what, &TextStyle::mono(11.0, c.text_secondary), Align::Left);
+        let x = br.x0 + 16.0 + w;
+        p.text_fit(x, cy, &name, &TextStyle::mono(12.0, c.text_strong), br.x1 - 6.0 - x);
+    }
 }
 
 /// Draws a whole frame of `w`×`h` logical pixels into `scene`.
@@ -523,7 +549,7 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
     let window = Rect::new(0.0, 0.0, w, h);
     let pop = f.pop.and_then(|v| crate::pop::layout(f.doc, &v, f.arrange.panel_source, window));
     if let Some(l) = &pop {
-        crate::pop::draw(&mut p, th, f.doc, l, f.pointer);
+        crate::pop::draw(&mut p, th, f.doc, f.arrange, l, f.pointer);
     }
     if let Some(m) = f.context {
         crate::context::draw(&mut p, th, m, f.pointer);

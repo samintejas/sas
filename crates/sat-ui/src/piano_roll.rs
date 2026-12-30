@@ -44,13 +44,6 @@ pub fn in_key(pitch: u8, key: Key) -> bool {
     sat_dsp::scale::contains(pitch as i32, key.root as i32, key.scale as usize)
 }
 
-/// How the toolbar names a key, like "c major".
-pub fn key_label(key: Key) -> String {
-    let root = sat_dsp::scale::ROOTS[key.root as usize % 12];
-    let name = sat_dsp::scale::NAMES[(key.scale as usize).min(sat_dsp::scale::NAMES.len() - 1)];
-    format!("{root} {name}")
-}
-
 /// `pitch` moved `steps` degrees along `key` (snapped into it first);
 /// chromatic keys move by semitones.
 pub fn key_step(pitch: u8, steps: i32, key: Key) -> u8 {
@@ -81,7 +74,7 @@ pub struct RollLayout {
     pub origin: Ticks,
     /// Horizontal zoom: px per tick.
     pub px_per_tick: f64,
-    /// The project key the rows are shaded for.
+    /// The scale the rows are lit for (chromatic: none).
     pub key: Key,
     /// Only the key's rows are shown.
     pub fold: bool,
@@ -498,6 +491,8 @@ pub enum RollHit {
     },
     /// The bend lane's range label: show more or less.
     BendRange,
+    /// The scale's name: pick or edit it.
+    Scale,
     /// The fold button.
     Fold,
     /// The "in key" button.
@@ -574,7 +569,9 @@ pub struct RollGeom {
     pub snap: Rect,
     /// The button that opens the quantize page.
     pub quantise: Rect,
-    /// The fold button.
+    /// Whose scale the roll shows, by name.
+    pub scale: Rect,
+    /// The fold button (empty without a scale, as is the next).
     pub fold: Rect,
     /// The "in key" button.
     pub in_key: Rect,
@@ -775,6 +772,13 @@ pub fn players(doc: &Document, track: sat_doc::TrackId, source: ModuleId) -> Vec
     if v.len() == 1 && v[0].1 == u128::MAX { Vec::new() } else { v }
 }
 
+/// The scale piano roll `module` lights and draws in; chromatic when it is
+/// off.
+pub fn roll_key(doc: &Document, module: Option<ModuleId>) -> Key {
+    let m = module.and_then(|m| doc.modules.get(&m));
+    m.map_or(sat_modules::shared::CHROMATIC, |m| sat_modules::shared::played_key(doc, m))
+}
+
 /// Lays out the clip panel at `r` for the selected clip.
 pub fn geometry(
     doc: &Document,
@@ -791,10 +795,18 @@ pub fn geometry(
     let roll_right = r.x1 - if view.side.is_some() { SIDE_W } else { 0.0 };
     let area = Rect::new(r.x0, r.y0 + TABS_H, roll_right, r.y1);
     let ins = Rect::new(roll_right, area.y0, r.x1, r.y1);
-    let key = sat_modules::shared::key_of(doc, clip.track);
+    let key = roll_key(doc, module);
     let layout = RollLayout::with(area, clip, &notes, view.lo, view.row_h, view.zoom, view.x0, key, view.fold);
-    let fold = at(bar.x0 + 64.0, 122.0);
-    let in_key = at(fold.x1 + 4.0, 52.0);
+    // the scale gives way in a narrow panel; folding and drawing in key
+    // need one
+    let room = bar.x1 - 200.0 - (bar.x0 + 64.0);
+    let lit = key.scale != 0;
+    let scale = at(
+        bar.x0 + 64.0,
+        if module.is_some() { (room - if lit { 98.0 } else { 0.0 }).clamp(56.0, 158.0) } else { 0.0 },
+    );
+    let fold = if lit { at(scale.x1 + 4.0, 38.0) } else { Rect::ZERO };
+    let in_key = if lit { at(fold.x1 + 4.0, 52.0) } else { Rect::ZERO };
     let dice = at(bar.x1 - 30.0, 26.0);
     let lanes = lane_chooser(&layout, area);
     let lane_target = match view.lane {
@@ -828,6 +840,7 @@ pub fn geometry(
         tools: [(Tool::Draw, at(bar.x0, 26.0)), (Tool::Select, at(bar.x0 + 28.0, 26.0))],
         snap: at(bar.x1 - 194.0, 78.0),
         quantise: at(bar.x1 - 112.0, 76.0),
+        scale,
         fold,
         in_key,
         lanes,
@@ -974,6 +987,9 @@ impl RollGeom {
             if m.rect.contains(pt) {
                 return RollHit::Nothing;
             }
+        }
+        if self.scale.contains(pt) {
+            return RollHit::Scale;
         }
         if self.fold.contains(pt) {
             return RollHit::Fold;
@@ -1293,8 +1309,24 @@ pub fn draw(
     button(p, th, geom.snap, &snap_label(view.snap));
     crate::area::button(p, th, geom.quantise, "quantize", view.side == Some(SidePage::Quantize));
     let key = geom.layout.key;
-    crate::area::button(p, th, geom.fold, &format!("{} rows", key_label(key)), view.fold && key.scale != 0);
-    crate::area::button(p, th, geom.in_key, "in key", view.in_key);
+    if let Some(m) = geom.module {
+        let off = roll_key(doc, Some(m)).scale == 0;
+        let name = crate::setting::label(doc, m, true);
+        let name = if name == "off" { "scale off".to_string() } else { name };
+        let (s, ink) = (geom.scale, if off { c.text_secondary } else { c.text_max });
+        crate::area::widget(p, th, s, false);
+        p.text_fit(s.x0 + 9.0, s.center().y, &name, &TextStyle::sans(11.5, ink), s.width() - 28.0);
+        icons::draw(
+            p,
+            Icon::ChevronDown,
+            Rect::new(s.x1 - 16.0, s.center().y - 4.5, s.x1 - 7.0, s.center().y + 4.5),
+            c.text_primary,
+        );
+    }
+    if key.scale != 0 {
+        crate::area::button(p, th, geom.fold, "fold", view.fold);
+        crate::area::button(p, th, geom.in_key, "in key", view.in_key);
+    }
     let random = view.side == Some(SidePage::Random);
     crate::area::widget(p, th, geom.dice, random);
     let dc = if random { c.accent_primary } else { c.text_strong };
@@ -1432,6 +1464,20 @@ pub fn draw(
             p.rrect(Rect::new(t0, beats.y0 + 1.0, t1.max(t0 + 8.0), beats.y0 + 4.0), 1.5, c.text_secondary.alpha(0.6));
         }
         p.hline(beats.x0, beats.x1, beats.y1 - 1.0, c.border_default);
+        // the pitches a scale module after the roll makes of its notes
+        let scale = source.and_then(|s| sat_modules::shared::scale_after(doc, s, Some(clip.id)));
+        // (one that goes nowhere is not heard)
+        if let Some(m) = scale.filter(|m| doc.cables.values().any(|k| k.from.module == m.id)) {
+            for n in &notes {
+                let to = sat_modules::shared::heard(doc, m, n.pitch);
+                if to == n.pitch || !rl.rows.contains(&to) {
+                    continue;
+                }
+                let at = rl.note_rect(&Note { pitch: to, ..*n });
+                p.rect(at, th.source.alpha(0.14));
+                p.rrect_stroke(at.inset(-0.5), 1.5, 1.0, th.source.alpha(0.55));
+            }
+        }
         // notes; ones outside the key get a warning edge when the key is shaded
         let nc = th.source;
         for (i, n) in notes.iter().enumerate() {

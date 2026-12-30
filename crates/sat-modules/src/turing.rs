@@ -23,7 +23,7 @@ pub const PARAMS: [ParamSpec; 12] = [
     p("change", "change", 0.0, 1.0, 0.1, Unit::Percent),
     p("low", "low", 0.0, 120.0, 48.0, Unit::Note),
     p("range", "range", 1.0, 48.0, 12.0, Unit::Int),
-    p("key", "key", 0.0, 1.0, 0.0, Unit::Choice(crate::shared::WHOSE)),
+    p("key", "scale of", 0.0, crate::shared::WHOSE_MAX, 0.0, Unit::Choice(crate::shared::WHOSE)),
     p("root", "root", 0.0, 11.0, 0.0, Unit::Choice(scale::ROOTS)),
     p("scale", "scale", 0.0, 13.0, 11.0, Unit::Choice(scale::NAMES)),
     p("dens", "dens", 0.0, 1.0, 0.75, Unit::Percent),
@@ -83,8 +83,8 @@ pub(crate) fn mix(mut x: u64) -> u64 {
 }
 
 impl Params {
-    /// The parameters of a turing in `doc`: in the project's scale unless it
-    /// has its own, macros applied.
+    /// The parameters of a turing in `doc`: in the scale it picked, macros
+    /// applied.
     pub fn in_doc(doc: &Document, m: &Module) -> Params {
         Params::of(&crate::macros::resolved(doc, m))
     }

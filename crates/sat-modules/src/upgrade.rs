@@ -16,6 +16,10 @@
 //! A scale module could only have its own scale, and a turing one of five
 //! of its own, from its lowest note: they keep them.
 //!
+//! Groove modules set to the project shared its groove's knobs too, and a
+//! chord builder set to the project followed a scale module on its track:
+//! they get the knobs, and the scale, as their own.
+//!
 //! Clips no longer have inlets: a cable into a clip becomes its source
 //! cabled into the track's instrument and on in that clip.
 
@@ -51,6 +55,7 @@ pub fn upgrade(doc: &mut Document) -> usize {
         n += usize::from(euclid_edits(doc, id));
     }
     own_scales(doc);
+    n += old_sharing(doc);
     let mut old: Vec<sat_doc::Module> = doc.modules.values().cloned().collect();
     old.sort_by_key(|m| m.zone);
     for zone in old.chunk_by_mut(|a, b| a.zone == b.zone) {
@@ -112,6 +117,42 @@ fn own_scales(doc: &mut Document) {
         own_scale(&m.kind, &mut m.params);
         doc.modules.insert(m.id, m);
     }
+}
+
+/// Keeps modules from before the song's and named settings sounding as they
+/// did; returns how many changed.
+fn old_sharing(doc: &mut Document) -> usize {
+    use crate::{chords, groove, notefx, shared};
+    if !std::mem::take(&mut doc.old_sharing) {
+        return 0;
+    }
+    let knobs: Vec<(String, f32)> = groove::KNOBS
+        .iter()
+        .map(|k| (k.key.to_string(), doc.groove.values.get(k.key).copied().unwrap_or(k.default)))
+        .collect();
+    for (k, _) in &knobs {
+        doc.groove.values.remove(k);
+    }
+    let mods: Vec<sat_doc::Module> =
+        doc.modules.values().filter(|m| shared::uses(doc, m) == Some(shared::Uses::Song)).cloned().collect();
+    let mut n = 0;
+    for mut m in mods {
+        if m.kind == notefx::GROOVE {
+            m.params.extend(knobs.iter().cloned());
+        } else if m.kind == chords::CHORD_BUILDER {
+            // the first scale module of its own on the track, in id order
+            let own = doc.modules_on(m.zone).filter(|s| s.kind == notefx::SCALE);
+            let own = own.filter(|s| shared::uses(doc, s) == Some(shared::Uses::Custom)).min_by_key(|s| s.id);
+            let Some(k) = own.map(|s| chords::Key::of_scale(shared::played_key(doc, s))) else { continue };
+            let its = [("root", k.root as f32), ("scale", k.scale as f32), ("key", shared::Uses::Custom.value())];
+            m.params.extend(its.map(|(k, v)| (k.to_string(), v)));
+        } else {
+            continue;
+        }
+        doc.modules.insert(m.id, m);
+        n += 1;
+    }
+    n
 }
 
 /// Kinds with a scale that could once only be their own.
@@ -278,7 +319,7 @@ mod tests {
             text: String::new(),
             watch: None,
         };
-        assert!(!crate::shared::follows(&m));
+        assert_eq!(crate::shared::uses(&Document::new(1), &m), Some(crate::shared::Uses::Custom));
         assert_eq!(crate::turing::Params::of(&m).pitches(), [50, 53, 55, 57, 60, 62]);
         let once = p.clone();
         own_scale(crate::TURING, &mut p);
