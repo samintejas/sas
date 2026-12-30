@@ -333,6 +333,8 @@ impl Monkey {
         let mut kept = doc.clone();
         kept.curves = back.curves.clone();
         assert!(back == kept, "the project comes back different from its file{}", apart(&back, &kept));
+        let homes = sat_ui::homes::housed(&doc);
+        assert!(doc.clips.keys().all(|c| homes.contains(c)), "a clip is in no slot and in no place");
         let p = &self.app.playback;
         let fresh = sat_compile::compile_with_plugins(
             &doc,

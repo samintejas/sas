@@ -7,7 +7,7 @@
 
 use sat_doc::{CableId, Document, Endpoint, ModuleId, Op, PortRef, ZoneId};
 
-use crate::spec::{ParamSpec, Unit, p};
+use crate::spec::{FX_SYNCS, ParamSpec, Unit, len, p, sync};
 use crate::{PortKind, PortSpec};
 
 /// Where the track's audio enters.
@@ -90,7 +90,7 @@ pub fn shows_audio(kind: &str) -> bool {
 /// The parameter key of the bypass switch.
 pub const BYPASS: &str = "bypass";
 /// The engine parameter index the bypass switch is sent to.
-pub const BYPASS_INDEX: u8 = 7;
+pub const BYPASS_INDEX: u8 = 9;
 
 /// Fx modules that can be added: kind and label.
 pub const MODULES: [(&str, &str); 28] = [
@@ -173,11 +173,13 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("release", "release", 0.01, 2.0, 0.15, Unit::Seconds),
         p("makeup", "makeup", 0.0, 24.0, 0.0, Unit::Db),
     ];
-    const DELAY_P: [ParamSpec; 4] = [
+    const DELAY_P: [ParamSpec; 6] = [
         p("time", "time", 0.01, 2.0, 0.375, Unit::Seconds),
         p("feedback", "feedback", 0.0, 0.95, 0.35, Unit::Percent),
         p("tone", "tone", 500.0, 20_000.0, 6000.0, Unit::Hz),
         p("mix", "mix", 0.0, 1.0, 0.3, Unit::Percent),
+        sync(FX_SYNCS),
+        len("1/8."),
     ];
     const REVERB_P: [ParamSpec; 5] = [
         p("size", "size", 0.0, 1.0, 0.6, Unit::Percent),
@@ -195,7 +197,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("width", "width", 0.0, 1.0, 1.0, Unit::Percent),
         p("mix", "mix", 0.0, 1.0, 0.3, Unit::Percent),
     ];
-    const FILTER_DELAY_P: [ParamSpec; 7] = [
+    const FILTER_DELAY_P: [ParamSpec; 9] = [
         p("time", "time", 0.01, 2.0, 0.375, Unit::Seconds),
         p("feedback", "feedback", 0.0, 1.1, 0.45, Unit::Percent),
         p("mode", "mode", 0.0, 2.0, 1.0, Unit::Choice(&["lp", "bp", "hp"])),
@@ -203,6 +205,8 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("res", "res", 0.0, 0.95, 0.3, Unit::Percent),
         p("ping", "ping-pong", 0.0, 1.0, 1.0, Unit::Percent),
         p("mix", "mix", 0.0, 1.0, 0.3, Unit::Percent),
+        sync(FX_SYNCS),
+        len("1/8."),
     ];
     const DRIVE_P: [ParamSpec; 5] = [
         p("drive", "drive", 0.0, 36.0, 6.0, Unit::Db),
@@ -218,33 +222,41 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("cutoff", "cutoff", 20.0, 20_000.0, 8000.0, Unit::Hz),
         p("res", "res", 0.0, 1.0, 0.1, Unit::Percent),
     ];
-    const CHORUS_P: [ParamSpec; 5] = [
+    const CHORUS_P: [ParamSpec; 7] = [
         p("rate", "rate", 0.05, 5.0, 0.8, Unit::Hz),
         p("depth", "depth", 0.0, 1.0, 0.5, Unit::Percent),
         p("delay", "delay", 0.002, 0.04, 0.012, Unit::Seconds),
         p("spread", "spread", 0.0, 1.0, 1.0, Unit::Percent),
         p("mix", "mix", 0.0, 1.0, 0.5, Unit::Percent),
+        sync(FX_SYNCS),
+        len("1/2"),
     ];
-    const FLANGER_P: [ParamSpec; 5] = [
+    const FLANGER_P: [ParamSpec; 7] = [
         p("rate", "rate", 0.05, 5.0, 0.25, Unit::Hz),
         p("depth", "depth", 0.0, 1.0, 0.7, Unit::Percent),
         p("delay", "delay", 0.0005, 0.01, 0.002, Unit::Seconds),
         p("feedback", "feedback", -0.95, 0.95, 0.6, Unit::Bipolar),
         p("mix", "mix", 0.0, 1.0, 0.5, Unit::Percent),
+        sync(FX_SYNCS),
+        len("2 bars"),
     ];
-    const PHASER_P: [ParamSpec; 6] = [
+    const PHASER_P: [ParamSpec; 8] = [
         p("rate", "rate", 0.05, 5.0, 0.4, Unit::Hz),
         p("depth", "depth", 0.0, 1.0, 0.8, Unit::Percent),
         p("freq", "freq", 100.0, 4000.0, 800.0, Unit::Hz),
         p("feedback", "feedback", 0.0, 0.95, 0.5, Unit::Percent),
         p("stages", "stages", 2.0, 12.0, 6.0, Unit::Int),
         p("mix", "mix", 0.0, 1.0, 1.0, Unit::Percent),
+        sync(FX_SYNCS),
+        len("1 bar"),
     ];
-    const TREMOLO_P: [ParamSpec; 4] = [
+    const TREMOLO_P: [ParamSpec; 6] = [
         p("rate", "rate", 0.1, 20.0, 4.0, Unit::Hz),
         p("depth", "depth", 0.0, 1.0, 0.5, Unit::Percent),
         p("wave", "wave", 0.0, 2.0, 0.0, Unit::Choice(&["sine", "tri", "square"])),
         p("stereo", "pan", 0.0, 1.0, 0.0, Unit::Percent),
+        sync(FX_SYNCS),
+        len("1/8"),
     ];
     const CRUSH_P: [ParamSpec; 3] = [
         p("bits", "bits", 1.0, 16.0, 8.0, Unit::Int),
@@ -404,10 +416,7 @@ pub fn chain(grid: ZoneId, effects: &[(&str, &[(&str, f32)])]) -> Vec<Op> {
         std::iter::once((FX_IN, &[][..])).chain(effects.iter().copied()).chain(std::iter::once((FX_OUT, &[][..])));
     for (i, (kind, overrides)) in all.enumerate() {
         let id = ModuleId::new();
-        let mut params = crate::default_params(kind);
-        for (k, v) in overrides {
-            params.insert(k.to_string(), *v);
-        }
+        let params = crate::params_with(kind, overrides);
         let name = crate::label_of(kind).to_string();
         ops.push(Op::AddModule { id, grid, kind: kind.into(), name, params, pos: (i as f32 * STEP, 0.0) });
         if let Some(p) = prev {

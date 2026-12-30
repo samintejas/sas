@@ -10,7 +10,7 @@
 //! `modules>instruments>m:wavetable`), `SAT_BROWSER_TRY=1` as if it were being tried.
 //! `SAT_GRID_CLIPS=<n>` adds n clips to the selected clip's track (to fill the clip dock);
 //! `SAT_GRID_SCROLL=<px>` scrolls the clip dock. `SAT_ZOOM=<zoom>` zooms the patch canvas (scrolled to its start).
-//! `SAT_FACES=instrument|fx|notes` fills the selected clip's instrument zone (fx zone for `fx`)
+//! `SAT_FACES=instrument|fx|notes` (with `:lfo,clock` only those kinds) fills the selected clip's instrument zone (fx zone for `fx`)
 //! with one of every module of that kind, to check their faces.
 //! `SAT_MOD=<words>` routes an lfo and the envelope onto the selected clip's patch filter cutoff
 //! (an lfo is added if there is none), with three voices sounding: `knob` puts the pointer on
@@ -129,7 +129,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let dock = Dock {
         left_open: !has("noleft"),
-        left_shows: if has("browser") { sat_ui::area::EditorType::Browser } else { sat_ui::area::EditorType::Bank },
         panel_open: !has("collapsed"),
         roll_h: if has("tall") { 480.0 } else { sat_ui::dock::PANEL_H },
         zoom: if has("max") {
@@ -932,16 +931,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Ok(which) = std::env::var("SAT_FACES") {
         let track = demo.doc.clips[&demo.selected].track;
         let t = &demo.doc.tracks[&track];
-        let zone = match which.as_str() {
+        let (which, only) = which.split_once(':').unwrap_or((&which, ""));
+        let zone = match which {
             "fx" => t.fx_zones[0],
             "notes" => t.source_zone.unwrap(),
             _ => t.instrument_zone.unwrap(),
         };
-        let kinds: Vec<&str> = match which.as_str() {
+        let mut kinds: Vec<&str> = match which {
             "fx" => sat_modules::fx::MODULES.iter().map(|(k, _)| *k).collect(),
             "notes" => sat_modules::SOURCES.iter().map(|(k, _)| *k).collect(),
             _ => sat_modules::instrument::MODULES.iter().map(|(k, _)| *k).collect(),
         };
+        kinds.retain(|k| only.is_empty() || only.split(',').any(|o| o == *k));
         let mut h = sat_doc::History::new(demo.doc.clone(), 4);
         let old: Vec<_> = h.doc().modules_on(zone).map(|m| sat_doc::Op::RemoveModule { id: m.id }).collect();
         h.apply("clear", old).unwrap();
@@ -1270,7 +1271,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         plugins: &Default::default(),
         session: &session,
         palette: palette.as_ref(),
-        bank: &sat_ui::bank::BankView::default(),
         browser: &browser,
         settings: settings.as_ref(),
         file_menu: false,

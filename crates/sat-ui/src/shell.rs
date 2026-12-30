@@ -7,8 +7,9 @@ use sat_theme::{Rgba, Theme};
 use vello::Scene;
 use vello::kurbo::{Point, Rect};
 
-use crate::area::{EditorType, Slot};
+use crate::area::Slot;
 use crate::arrange::{self, ArrangeLayout, ArrangeState, TransportView};
+use crate::clip_card::{CARD_H, CARD_W, draw_card};
 use crate::dock::{self, Dock, GAP, GRAB, Handle, Side, Zoom};
 use crate::icons::{self, Icon};
 use crate::mixer::{self, Levels, MixerLayout};
@@ -114,7 +115,7 @@ pub fn transport(topbar: Rect) -> Transport {
     }
 }
 
-/// A clip dragged out of the bank: the clip, the pointer, and where it
+/// A clip dragged out of a launcher slot or the arrangement: the clip, the pointer, and where it
 /// would land (and whether it can).
 pub type DragClip = (sat_doc::ClipId, vello::kurbo::Point, Option<(Rect, bool)>);
 
@@ -180,15 +181,13 @@ pub struct Frame<'a> {
     pub session: &'a crate::session::SessionView,
     /// The command palette, when open.
     pub palette: Option<&'a crate::palette::PaletteView>,
-    /// The clip bank's scroll and selection.
-    pub bank: &'a crate::bank::BankView,
     /// The browser's search, folds and selection.
     pub browser: &'a crate::browser::BrowserView,
     /// The settings window, when open.
     pub settings: Option<&'a crate::settings::SettingsView>,
     /// The File menu is open.
     pub file_menu: bool,
-    /// A clip dragged out of the bank: the clip, the pointer, and where it
+    /// A clip dragged out of a launcher slot or the arrangement: the clip, the pointer, and where it
     /// would land (and whether it can).
     pub drag_clip: Option<DragClip>,
     /// Something dragged out of the browser.
@@ -228,8 +227,6 @@ pub struct Drawn {
     pub pop: Option<crate::pop::PopLayout>,
     /// The command palette, when open.
     pub palette: Option<crate::palette::PaletteLayout>,
-    /// The clip bank, when a sidebar shows it.
-    pub bank: Option<crate::bank::BankLayout>,
     /// The browser, when a sidebar shows it.
     pub browser: Option<crate::browser::BrowserLayout>,
     /// The settings window, when open.
@@ -246,7 +243,7 @@ pub struct ShellLayout {
     pub arrange: Rect,
     /// Bottom panel; zero height when closed or while the main view is zoomed.
     pub panel: Rect,
-    /// Left sidebar (clip bank), when it shows.
+    /// Left sidebar (the browser), when it shows.
     pub left: Option<Rect>,
     /// The status bar along the bottom.
     pub status: Rect,
@@ -467,7 +464,6 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
     let mut au = None;
     let mut sg = None;
     let mut cg = None;
-    let mut bk = None;
     let mut br = None;
     if sl.panel.height() > 0.0 {
         p.clip(sl.panel, |p| match f.panel {
@@ -507,15 +503,8 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
             }
         });
     }
-    for (side, r) in [(Side::Left, sl.left)] {
-        let Some(r) = r else { continue };
-        match f.dock.side_shows(side) {
-            EditorType::Browser => {
-                p.clip(r, |p| br = Some(crate::browser::draw(p, th, f.doc, f.sounds, f.browser, r)));
-            }
-            _ => p.clip(r, |p| bk = Some(crate::bank::draw(p, th, f.doc, f.bank, r))),
-        }
-        dock::draw_side_tabs(&mut p, th, r, f.dock.side_shows(side), f.pointer);
+    if let Some(r) = sl.left {
+        p.clip(r, |p| br = Some(crate::browser::draw(p, th, f.doc, f.sounds, f.browser, r)));
     }
     status_bar(&mut p, th, f, &sl);
     if let Some((clip, at, target)) = f.drag_clip {
@@ -524,9 +513,8 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
             p.rrect(r, 4.0, col.alpha(0.14));
             p.rrect_stroke(r.inset(-0.5), 4.0, 1.5, col);
         }
-        let ghost =
-            Rect::new(at.x - 20.0, at.y - 12.0, at.x - 20.0 + crate::bank::CARD_W, at.y - 12.0 + crate::bank::CARD_H);
-        crate::bank::draw_card(&mut p, th, f.doc, clip, ghost, true);
+        let ghost = Rect::new(at.x - 20.0, at.y - 12.0, at.x - 20.0 + CARD_W, at.y - 12.0 + CARD_H);
+        draw_card(&mut p, th, f.doc, clip, ghost);
     }
     if let Some(d) = &f.drag_item {
         crate::browser::draw_drag(&mut p, th, d);
@@ -554,7 +542,6 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
         grid: gl,
         pop,
         palette: pl,
-        bank: bk,
         browser: br,
         settings: st,
     }

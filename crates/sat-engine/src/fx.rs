@@ -7,6 +7,7 @@ use sat_dsp::fx::{
     Chorus, Comp, Crush, Delay, Drive, Eq, Filter, FilterDelay, Flanger, Gate, Hall, Limiter, Phaser, Reverb, RingMod,
     Tremolo, Utility,
 };
+use sat_dsp::sync::SongAt;
 
 use std::sync::Arc;
 
@@ -21,7 +22,9 @@ pub const MAX_FX: usize = 24;
 /// Most stereo registers (connected outputs) in one fx grid.
 pub const MAX_FX_REGS: usize = 32;
 /// Parameter slots per fx module; the last is the bypass switch.
-pub const FX_PARAMS: usize = 8;
+pub const FX_PARAMS: usize = 10;
+/// Parameters an [`External`] processor is given.
+const EXTERNAL_PARAMS: usize = 7;
 
 /// What an fx module does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,7 +113,7 @@ pub struct FxModule {
     pub ins: [u8; 2],
     /// Output registers, [`NONE`] when unconnected.
     pub outs: [u8; 2],
-    /// Parameter values in spec order; `params[7]` > 0.5 bypasses.
+    /// Parameter values in spec order; the last (> 0.5) bypasses.
     pub params: [f32; FX_PARAMS],
 }
 
@@ -233,6 +236,10 @@ pub struct Fx {
     /// Per module, a plugin's input held back as long as the plugin takes,
     /// for when it is bypassed.
     dry: Vec<Line>,
+    /// Where the song is, running on while it is stopped, and over this
+    /// block's buffers.
+    song: Transport,
+    now: SongAt,
 }
 
 impl Fx {
@@ -281,6 +288,8 @@ impl Fx {
             out_imports: Vec::new(),
             ports: Vec::new(),
             probes: None,
+            song: Transport::default(),
+            now: SongAt::default(),
         };
         fx.align();
         fx
@@ -474,6 +483,7 @@ impl Fx {
     /// Takes over tails and envelopes from `old`, module by module (same key
     /// and kind). Swaps buffers rather than copying them; allocation-free.
     pub fn adopt(&mut self, old: &mut Fx) {
+        self.song = old.song;
         for i in 0..self.mods.len() {
             let (key, kind) = (self.mods[i].key, self.mods[i].kind);
             if let Some(j) = old.mods.iter().position(|m| m.key == key && m.kind == kind)
@@ -508,6 +518,7 @@ impl Fx {
 
     /// Processes `out[off..off + len]` in place.
     pub(crate) fn process(&mut self, out: &mut Buf, off: usize, len: usize, song: &Transport) {
+        self.now = self.song.follow(song, len, self.sr as f64).at(-(off as i64));
         self.process_in(out, off, len, song);
         if let Some(probes) = &self.probes
             && let Some(wanted) = probes.wanted(&self.ports)
@@ -631,6 +642,52 @@ impl Fx {
         }
     }
 
+    /// Module `i`'s parameters over `len` samples from `off`: one that
+    /// follows the song gets its time or rate from its length, and its lfo is
+    /// brought to where the song is.
+    fn synced(&mut self, i: usize, mut p: [f32; FX_PARAMS], off: usize, len: usize) -> [f32; FX_PARAMS] {
+        // where its sync switch is (its length comes next)
+        let at = match self.mods[i].kind {
+            FxKind::Delay | FxKind::Tremolo => 4,
+            FxKind::Chorus | FxKind::Flanger => 5,
+            FxKind::Phaser => 6,
+            FxKind::FilterDelay => 7,
+            _ => return p,
+        };
+        if p[at] < 0.5 || len == 0 {
+            return p;
+        }
+        let length = p[at + 1];
+        let phase = match &mut self.states[i] {
+            State::Chorus(x) => x.phase(),
+            State::Flanger(x) => x.phase(),
+            State::Phaser(x) => x.phase(),
+            State::Tremolo(x) => x.phase(),
+            _ => {
+                let mut secs = self.now.beats(length) / self.now.inc / self.sr as f64;
+                // too long a delay echoes at half its length, and so on
+                while secs > Delay::MAX_SECS as f64 {
+                    secs *= 0.5;
+                }
+                p[0] = secs as f32;
+                return p;
+            }
+        };
+        let rate = self.now.rate(length);
+        // it steps before it is read
+        let want = self.now.cycle(length, off).1 - rate;
+        let ahead = (want - *phase + 0.5).rem_euclid(1.0) - 0.5;
+        let mut hurry = 0.0;
+        if ahead.abs() < 1e-3 {
+            *phase = want.rem_euclid(1.0);
+        } else {
+            // the song jumped: it runs on to there rather than click
+            hurry = (ahead.rem_euclid(1.0) / len as f32).min(40.0 / self.sr);
+        }
+        p[0] = (rate + hurry) * self.sr;
+        p
+    }
+
     /// Runs the modules over `out[off..off + len]` (the input already taken).
     fn run(&mut self, out: &mut Buf, off: usize, len: usize, song: &Transport) {
         let r = off..off + len;
@@ -645,6 +702,7 @@ impl Fx {
                     o[k] = core::mem::replace(&mut self.regs[*reg as usize], empty());
                 }
             }
+            let p = self.synced(i, m.params, off, len);
             // an input that is early waits for the other
             for (k, w) in self.waits[i].iter_mut().enumerate().filter(|(_, w)| w.len() > 0) {
                 w.run(&self.regs[m.ins[k] as usize], &mut self.held[k], off, len);
@@ -656,7 +714,7 @@ impl Fx {
                     reg => &self.regs[reg as usize],
                 }
             };
-            let p = &m.params;
+            let p = &p;
             let bypass = p[FX_PARAMS - 1] > 0.5;
             match m.kind {
                 FxKind::In => {
@@ -756,7 +814,7 @@ impl Fx {
                                 let side = side.map(|s| (&s.l[r.clone()], &s.r[r.clone()]));
                                 m.process(l, rr, side, p, sr)
                             }
-                            State::External(e) => e.0.process(l, rr, &p[..FX_PARAMS - 1], &[], song),
+                            State::External(e) => e.0.process(l, rr, &p[..EXTERNAL_PARAMS], &[], song),
                             State::Watch(w) => w.write(l, rr),
                             State::None => {}
                         }
@@ -962,5 +1020,48 @@ mod tests {
         let mut fx = Fx::new(vec![fin, s, m, fout], 48_000.0, 64);
         let out = run(&mut fx, &[0.25; 64], &[0.25; 64]);
         assert!(out.l.iter().all(|x| (x - 0.5).abs() < 1e-6), "both paths at unity");
+    }
+
+    #[test]
+    fn effects_on_the_song_take_their_time_from_it() {
+        let song = |pos: usize, bpm: f64| Transport {
+            beat: pos as f64 / 48_000.0 * bpm / 60.0,
+            bpm,
+            playing: 1,
+            ..Transport::default()
+        };
+        // an impulse through a delay of a dotted eighth, at two tempos
+        for (len, bpm, at) in [("1/8.", 120.0, 18_000), ("1/8.", 90.0, 24_000), ("8 bars", 120.0, 48_000 * 2)] {
+            let mut d = FxModule::new(FxKind::Delay, 3);
+            d.params[..6].copy_from_slice(&[0.01, 0.0, 20_000.0, 1.0, 1.0, sat_dsp::sync::length(len)]);
+            let mut fx = Fx::new(chain(Some(d)), 48_000.0, 64);
+            let mut heard = Vec::new();
+            while heard.len() < 100_000 {
+                let mut b = Buf { l: vec![0.0; 64], r: vec![0.0; 64] };
+                b.l[0] = if heard.is_empty() { 1.0 } else { 0.0 };
+                fx.process(&mut b, 0, 64, &song(heard.len(), bpm));
+                heard.extend_from_slice(&b.l);
+            }
+            let loudest = (0..heard.len()).max_by(|a, b| heard[*a].abs().total_cmp(&heard[*b].abs())).unwrap();
+            assert!(loudest.abs_diff(at) <= 2, "{len} at {bpm}: {loudest}");
+        }
+        // a tremolo dips at the same places of the song however it got there
+        let mut t = FxModule::new(FxKind::Tremolo, 3);
+        t.params[..6].copy_from_slice(&[3.0, 1.0, 0.0, 0.0, 1.0, sat_dsp::sync::length("1/4")]);
+        let render = |from: usize| {
+            let mut fx = Fx::new(chain(Some(t)), 48_000.0, 64);
+            let mut out = Vec::new();
+            while out.len() < 24_000 {
+                let mut b = Buf { l: vec![1.0; 64], r: vec![1.0; 64] };
+                fx.process(&mut b, 0, 64, &song(from + out.len(), 120.0));
+                out.extend_from_slice(&b.l);
+            }
+            out
+        };
+        let (a, b) = (render(0), render(10_240));
+        for k in 0..10_000 {
+            assert!((a[10_240 + k] - b[k]).abs() < 0.02 || k < 2_000, "{k}");
+        }
+        assert!(a[18_000] < 0.05 && a[6_000] > 0.95);
     }
 }

@@ -283,10 +283,9 @@ the budget the demo set takes, per callback size:
 | audio clip panel: drag gain, fade in, fade out, xfade, bpm or pitch up / down, double-click | change it (shift for fine steps), reset it |
 | Ctrl+K (Cmd+K), or the top bar's search icon | the command palette: type part of a track's name and what to open (`bass fx`, `vox ins`, `mixer`, `96` for a tempo), arrows and Enter to run |
 | 1, 2, 3, 4, or the bottom bar's buttons | show the clip editor, the quick-tweak panel or the mixer in the bottom panel (again: close it); open the selected track's patch, or go back to the song. While the chord editor has the focus the numbers play its chords |
-| the tabs at the top of the left sidebar | the clips of the song, or the browser |
 | `[` / `]`, Alt+Up / Alt+Down | select the previous / next track; in a grid, show the previous / next track's grid of the same kind |
 | patch: the track and clip name at the bottom left | a list of every track and its clips: pick one to go to its patch |
-| patch: click a clip in the clip bank | its patch, with that clip picked |
+| patch: the track and clip name at the bottom left | the list of tracks and their clips: pick one to open its patch, + new clip makes one |
 | patch: the tidy icon and the zoom at the bottom right, F | set the modules out in the order the signal runs; full size, or the whole patch in view (a patch opens with all of it in view) |
 | patch: click a module that makes notes (piano roll, euclid, chords…) | its editor in the bottom panel |
 | patch: right-click a knob: modulation… ; right-click a source of modulation: what it moves… | a card with what moves the knob and how far, or every knob the source moves |
@@ -310,11 +309,10 @@ the budget the demo set takes, per callback size:
 | top bar: sidebar icon, file, search, sliders | show or hide the left sidebar, open the File menu, the command palette, settings (also ctrl ,) |
 | settings › interface › theme | carbon light (the default), carbon, graphite or dark |
 | session: + scene, + track | add a scene or a track in the empty rows and columns |
-| a track heading in the clip bank | fold it away or back |
 | Ctrl+= / Ctrl+- / Ctrl+0 | interface scale up / down / back to 90% (a window opens a little under the display's scale so more fits) |
 | Tab | step the bottom panel through the clip editor, the quick-tweak panel and the mixer (a collapsed panel opens) |
 | drag the bottom panel's top edge or a sidebar's inner edge | resize it; dragged far enough it collapses or closes; double-click the edge to collapse or close |
-| Ctrl+J | close the bottom panel, or open it |
+| Ctrl+J | consolidate: the selected clips of each track, or what plays in the time selection, become one clip that sounds the same, also when they come from different clips. Notes stay notes; audio is written to a new sound. Notes and audio on one track are not joined with each other |
 | Ctrl+B | show or hide the left sidebar |
 | Ctrl+Space, or double-click the panel's header | maximize the area under the pointer: the bottom panel over the main view, or the main view over everything; again restores |
 | drag a fader or knob | set level, pan or a send (Shift for fine steps, double-click to reset); one drag is one undo step |
@@ -343,15 +341,16 @@ the budget the demo set takes, per callback size:
 | arrange: drag on empty timeline, click empty timeline | draw a time selection over the tracks you drag across (the clips in it are selected; Shift adds), set the insert point (and the playhead, when stopped) |
 | arrange: drag the loop brace in the ruler, under the sections | move an edge, move the whole loop, or drag outside it to draw a new loop; click the brace to turn the loop on or off |
 | arrange: Alt-drag a clip, Ctrl+D | drag copies (the originals stay), duplicate the selection (or the time selection) right after itself; a copy is a clip of its own playing the same notes or audio |
-| arrange: Ctrl+E | split the selected clips at the insert point or playhead, or the clips in the time selection at its edges; the halves are separate clips |
+| arrange: Ctrl+E | split the selected clips at the insert point or playhead, or the clips in the time selection at its edges; the halves are separate clips. A note that rings over the cut keeps sounding, and is whole again when the halves are consolidated |
 | arrange: Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+A | copy or cut the selection (or what plays in the time selection), paste at the insert point or playhead onto the selected track (several tracks keep their layout), select every clip |
-| arrange: Delete, Left / Right, Up / Down, Ctrl+L, Esc | take the selection out of the arrangement (clips stay in the clip bank) or clear the time selection, nudge by the snap, move to the track above or below, loop over the selection, deselect |
+| arrange: Delete, Left / Right, Up / Down, Ctrl+L, Esc | take the selection out of the arrangement or clear the time selection, nudge by the snap, move to the track above or below, loop over the selection, deselect |
 | arrange: the section lane in the ruler (intro, verse, chorus...) | double-click empty lane to add a section (up to the next one, at most 8 bars), click to select it (and move the playhead there when stopped), double-click or Enter to rename, drag its right edge to resize the marker, drag it to another section boundary or bar to move it and all its music there (the rest of the song closes up and makes room) |
 | arrange: with a section selected, Delete, Alt+Delete, Ctrl+D, Ctrl+L | delete the section and its music (the song closes the gap), remove only the marker, duplicate it and its music right after it (the rest moves later), loop it |
 | arrange: with a time selection, Ctrl+Shift+D, Ctrl+Shift+Delete, Ctrl+I | on every track: duplicate the range right after itself, cut the range out of the song, insert its length of silence at its start; clips, automation (tempo too), sections, the loop and time signatures all move with the song |
-| arrange: right-click a clip, empty timeline, a track header or a section | a menu of what can be done there: split, duplicate, consolidate (join notes clips on a track into one clip), copy, cut, paste, delete, rename, colour, loop on or off; paste, new clip, insert / delete / duplicate time, add a section; rename, colour, duplicate (patch, clips, automation, sends and session slots) or delete a track, add a track, group or return below it, move it up or down, show its automation, freeze it; rename, colour, duplicate, delete or loop a section |
+| arrange: right-click a clip, empty timeline, a track header or a section | a menu of what can be done there: split, duplicate, consolidate, copy, cut, paste, delete, rename, colour, loop on or off; paste, new clip, insert / delete / duplicate time, add a section; rename, colour, duplicate (patch, clips, automation, sends and session slots) or delete a track, add a track, group or return below it, move it up or down, show its automation, freeze it; rename, colour, duplicate, delete or loop a section |
 | Ctrl+T | add a track below the selected one |
-| clip bank (left sidebar): every clip by track, with how often the arrangement and session use it | drag a clip onto its track's lane or a session slot to place it there, double-click to place it at the playhead, + for a new clip, × or Delete to delete an unused (or the selected) clip for good |
+| drag a clip or a piece of one between the arrangement and the launcher | onto a slot: it plays there too, and the arrangement stays as it is (a whole clip is the same clip in both, a piece becomes a clip of its own); onto the timeline: placed there |
+| a clip with no copy left in the launcher or the arrangement | is gone from the song; undo or paste brings it back. Projects from before with unused clips open with them in empty launcher slots |
 | arrange: double-click an empty lane | a new looping clip there, fed by the track's first source module |
 | arrange: a track header's automation button, a lane's + and ×, "automate a parameter…" in a header's menu | start a gain lane (or show / hide the track's lanes); pick anything on the track to automate (gain, pan, its macros, or any knob of its instrument and fx modules, each module opening its parameters); remove the lane. A module or macro lane plays wherever no clip's cc lane for it is playing |
 | arrange: click an automation lane, drag a point, double-click a point | add a breakpoint (snapped to sixteenths; Alt places it freely), move it (its value shows while dragging), delete it; a return's or master's row is its gain lane |
@@ -368,6 +367,7 @@ the budget the demo set takes, per callback size:
 | session: a clip's triangle, a scene's triangle or name, a group's cell | launch it on the next bar (starting the transport if stopped); a scene launches its row and stops tracks with an empty slot |
 | drag a scene's name onto the timeline | the scene goes into the song as a section with its name: every clip of it plays for eight bars (or as long as its longest clip takes to come around past them). It lands between two sections, at a bar line, or at the song's end; what was there moves later |
 | launcher: a clip's name, an empty slot, stop all, Shift+wheel | select it, stop that track, stop everything, scroll scenes that do not fit |
+| launcher: double-click an empty slot; Delete, Ctrl+D, Ctrl+Shift+D on a clicked clip | a new clip there; take the clip out of the slot, duplicate it into the next empty slot, duplicate it linked |
 | source grid: drag a module's header, drag a parameter row, drag the canvas or wheel | move the module, change the value, pan |
 | source grid: drag from a notes out to a clip's inlet, drag a wire off an inlet | wire that clip to the module (replacing its feed), rewire or unplug it |
 | source grid: + module, the dock's +, Delete, Esc | add a piano roll or euclid; add a one-bar clip after the track's last one; remove the selected module; deselect |

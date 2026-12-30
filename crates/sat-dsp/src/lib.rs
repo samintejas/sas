@@ -14,6 +14,7 @@ pub mod loudness;
 pub mod osc;
 pub mod scale;
 pub mod stretch;
+pub mod sync;
 pub mod transcribe;
 
 use core::f32::consts::{PI, TAU};

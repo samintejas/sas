@@ -61,10 +61,8 @@ pub enum Act {
     ClipSettings,
     /// What modulates the knob, or what the module moves, on a card.
     Modulation,
-    /// The slot emptied (the clip stays in the bank).
+    /// The slot emptied (its clip goes with its last copy).
     ClearSlot,
-    /// The clip deleted, wherever it plays.
-    DeleteClip,
     SelectAll,
     // time
     InsertTime,
