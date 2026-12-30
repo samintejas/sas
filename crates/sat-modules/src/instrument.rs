@@ -64,6 +64,16 @@ pub const LOGIC: &str = "logic";
 pub const CLOCK: &str = "clock";
 /// Clock divider.
 pub const CLOCK_DIV: &str = "clock_div";
+/// A ladder filter.
+pub const LADDER: &str = "ladder";
+/// A filter that sings vowels.
+pub const VOWEL: &str = "vowel";
+/// A wave shaper.
+pub const SHAPER: &str = "shaper";
+/// Splits a sound into three bands.
+pub const BANDS: &str = "bands";
+/// A drawn curve.
+pub const CURVE: &str = "curve";
 /// Math on two signals.
 pub const MATH: &str = "math";
 /// Up to eight values, a step at a time.
@@ -207,7 +217,7 @@ const fn output(key: &'static str, kind: PortKind) -> PortSpec {
 const WAVES: &[&str] = &["sine", "tri", "saw", "square"];
 
 /// Instrument modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 43] = [
+pub const MODULES: [(&str, &str); 48] = [
     (NOTE_IN, "note in"),
     (VCO, "vco"),
     (WAVETABLE, "wavetable"),
@@ -237,6 +247,11 @@ pub const MODULES: [(&str, &str); 43] = [
     (PULSE, "pulse"),
     (COUNT, "step counter"),
     (STEPS, "steps"),
+    (CURVE, "curve"),
+    (LADDER, "ladder"),
+    (VOWEL, "vowel"),
+    (SHAPER, "shaper"),
+    (BANDS, "bands"),
     (PHASE, "phase"),
     (LATCH, "latch"),
     (CHANCE_GATE, "chance gate"),
@@ -327,6 +342,12 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
     const VCA_PORTS: [PortSpec; 3] = [input("in", Audio), input("cv", Mod), output("out", Audio)];
     const LFO_PORTS: [PortSpec; 5] =
         [input("rate", Mod), input("sync", Mod), input("phase", Mod), output("out", Mod), output("uni", Mod)];
+    const VOWEL_PORTS: [PortSpec; 3] = [input("in", Audio), input("vowel", Mod), output("out", Audio)];
+    const SHAPER_PORTS: [PortSpec; 3] = [input("in", Audio), input("amount", Mod), output("out", Audio)];
+    const BANDS_PORTS: [PortSpec; 4] =
+        [input("in", Audio), output("low", Audio), output("mid", Audio), output("high", Audio)];
+    const CURVE_PORTS: [PortSpec; 4] =
+        [input("phase", Mod), input("gate", Mod), output("out", Mod), output("both", Mod)];
     const STEPS_PORTS: [PortSpec; 6] = [
         input("clock", Mod),
         input("reset", Mod),
@@ -394,6 +415,11 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         LOGIC => &LOGIC_PORTS,
         CLOCK => &CLOCK_PORTS,
         CLOCK_DIV => &DIV_PORTS,
+        LADDER => &FILTER_PORTS,
+        VOWEL => &VOWEL_PORTS,
+        SHAPER => &SHAPER_PORTS,
+        BANDS => &BANDS_PORTS,
+        CURVE => &CURVE_PORTS,
         STEPS => &STEPS_PORTS,
         PHASE => &PHASE_PORTS,
         MATH => &MATH_PORTS,
@@ -545,6 +571,43 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         sync(SYNCS),
         len("1/16"),
     ];
+    const LADDER_P: [ParamSpec; 6] = [
+        p("mode", "mode", 0.0, 3.0, 0.0, Unit::Choice(&["24", "12", "bp", "hp"])),
+        p("cutoff", "cutoff", 20.0, 20_000.0, 1200.0, Unit::Hz),
+        p("res", "res", 0.0, 1.0, 0.3, Unit::Percent),
+        p("amount", "env amt", -1.0, 1.0, 0.4, Unit::Bipolar),
+        p("track", "key trk", 0.0, 1.0, 0.5, Unit::Percent),
+        p("drive", "drive", 0.0, 24.0, 0.0, Unit::Db),
+    ];
+    const VOWEL_P: [ParamSpec; 4] = [
+        p("vowel", "a e i o u", 0.0, 1.0, 0.0, Unit::Percent),
+        p("amount", "cv amt", -1.0, 1.0, 1.0, Unit::Bipolar),
+        p("size", "size", -12.0, 12.0, 0.0, Unit::Semis),
+        p("sharp", "sharp", 0.0, 1.0, 0.6, Unit::Percent),
+    ];
+    const SHAPER_P: [ParamSpec; 4] = [
+        p("mode", "mode", 0.0, 8.0, 0.0, Unit::Choice(sat_dsp::color::SHAPES)),
+        p("amount", "amount", 0.0, 1.0, 0.3, Unit::Percent),
+        p("bias", "bias", -1.0, 1.0, 0.0, Unit::Bipolar),
+        p("mix", "mix", 0.0, 1.0, 1.0, Unit::Percent),
+    ];
+    const BANDS_P: [ParamSpec; 2] = [
+        p("low", "low · mid", 30.0, 8_000.0, 250.0, Unit::Hz),
+        p("high", "mid · high", 100.0, 16_000.0, 2500.0, Unit::Hz),
+    ];
+    // it starts as a hit that falls away
+    const CURVE_P: [ParamSpec; 10] = [
+        p("c1", "1", 0.0, 1.0, 1.0, Unit::Percent),
+        p("c2", "2", 0.0, 1.0, 0.6, Unit::Percent),
+        p("c3", "3", 0.0, 1.0, 0.36, Unit::Percent),
+        p("c4", "4", 0.0, 1.0, 0.22, Unit::Percent),
+        p("c5", "5", 0.0, 1.0, 0.13, Unit::Percent),
+        p("c6", "6", 0.0, 1.0, 0.07, Unit::Percent),
+        p("c7", "7", 0.0, 1.0, 0.03, Unit::Percent),
+        p("c8", "8", 0.0, 1.0, 0.0, Unit::Percent),
+        p("shape", "shape", 0.0, 1.0, 0.0, Unit::Choice(&["straight", "smooth"])),
+        len("1/4"),
+    ];
     const STEPS_P: [ParamSpec; 10] = [
         p("s1", "1", 0.0, 1.0, 0.0, Unit::Percent),
         p("s2", "2", 0.0, 1.0, 0.0, Unit::Percent),
@@ -655,6 +718,11 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         COMPARE => &COMPARE_P,
         CLOCK => &CLOCK_P,
         CLOCK_DIV => &DIV_P,
+        LADDER => &LADDER_P,
+        VOWEL => &VOWEL_P,
+        SHAPER => &SHAPER_P,
+        BANDS => &BANDS_P,
+        CURVE => &CURVE_P,
         STEPS => &STEPS_P,
         PHASE => &PHASE_P,
         MATH => &MATH_P,
@@ -778,6 +846,7 @@ pub fn bipolar_out(kind: &str, port: &str) -> bool {
                 | (NOTE_IN, "gate" | "vel" | "gain" | "pressure" | "slide")
                 | (COMPARE, _)
                 | (LOGIC, _)
+                | (CURVE, "out")
                 | (CLOCK | CLOCK_DIV | STEPS | PHASE | PULSE | COUNT | LATCH | CHANCE_GATE | FOLLOWER, _)
                 | (crate::fx::FX_LFO, "uni")
                 | (crate::fx::FX_FOLLOWER, _)

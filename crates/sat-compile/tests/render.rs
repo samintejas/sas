@@ -1683,3 +1683,43 @@ fn a_clock_steps_through_a_euclid_a_turing_and_an_arp() {
     let want: Vec<usize> = [0, 3, 6, 14].iter().map(|k| k * 6000).collect();
     near(&got, &want);
 }
+
+#[test]
+fn sound_colours_play_in_a_patch_and_among_the_effects() {
+    use sat_modules::{fx, instrument as ins};
+    let mut s = song();
+    let g = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    s.h.apply("solo", [Op::SetTrackFlag { id: s.bass, flag: TrackFlag::Solo, on: true }]).unwrap();
+    let (ops, ids) = ins::default_patch_ops(g, &[]);
+    s.h.apply("patch", ops).unwrap();
+    let (vco, filter) = (ids[1], ids[2]);
+    let cable = |h: &mut History, a: ModuleId, pa: &str, b: ModuleId, pb: &str| {
+        let ops = sat_modules::patch(h.doc(), &PortRef::new(a, pa), &PortRef::new(b, pb), None).unwrap();
+        h.apply("cable", ops).unwrap();
+    };
+    let plain = render(s.h.doc(), 48_000);
+    // each in turn between the oscillator and the filter
+    for (kind, out) in [(ins::LADDER, "out"), (ins::VOWEL, "out"), (ins::SHAPER, "out"), (ins::BANDS, "mid")] {
+        let (m, op) = sat_modules::add_module(s.h.doc(), g, kind, (0.0, 300.0));
+        s.h.apply("add", [op]).unwrap();
+        cable(&mut s.h, vco, "out", m, "in");
+        cable(&mut s.h, m, out, filter, "in");
+        let got = render(s.h.doc(), 48_000);
+        assert_ne!(got, plain, "{kind}");
+        let (a, b) = (rms(&got.0), rms(&plain.0));
+        assert!(a > 0.02 * b && a < 4.0 * b, "{kind}: {a} {b}");
+        assert!(got.0.iter().all(|x| x.is_finite()));
+    }
+    cable(&mut s.h, vco, "out", filter, "in");
+    assert_eq!(render(s.h.doc(), 48_000), plain);
+    // a split that meets again is as loud; the pitch shifter is not silent
+    let grid = s.h.doc().tracks[&s.bass].fx_zones[0];
+    for kind in [fx::BAND_SPLIT, fx::PITCH] {
+        let (_, ops) = fx::insert(s.h.doc(), grid, kind);
+        s.h.apply("insert", ops).unwrap();
+        let got = render(s.h.doc(), 48_000);
+        let ratio = rms(&got.0) / rms(&plain.0);
+        assert_ne!(got, plain, "{kind}");
+        assert!((0.6..1.3).contains(&ratio), "{kind}: {ratio}");
+    }
+}

@@ -1,8 +1,9 @@
-//! The control modules that work on whatever signal they are given: math,
+//! The sound colours and the control modules that work on whatever signal they are given: math,
 //! a switch, pulse tools, a step counter, a latch, a chance gate and an
 //! envelope follower. One sample at a time, for both voice runners and for
 //! the modulators that sit among the effects.
 
+use sat_dsp::color;
 use sat_dsp::db_gain;
 use sat_dsp::sync::SongAt;
 
@@ -16,7 +17,22 @@ const EDGES: usize = 30;
 /// Is `kind` run by [`step`]?
 pub(crate) fn is_control(kind: VKind) -> bool {
     use VKind::*;
-    matches!(kind, Math | Steps | Phase | Switch | Pulse | Count | Latch | Chance | Follower)
+    matches!(
+        kind,
+        Math | Ladder
+            | Vowel
+            | Shaper
+            | Bands
+            | Curve
+            | Steps
+            | Phase
+            | Switch
+            | Pulse
+            | Count
+            | Latch
+            | Chance
+            | Follower
+    )
 }
 
 fn bit(x: bool) -> f32 {
@@ -78,7 +94,7 @@ fn phase(mode: f32, x: f32, a: f32, st: &mut ModState) -> f32 {
 
 /// The next sample of a control module: `ins(j, d)` reads input `j` (`d`
 /// with nothing cabled), `cabled` says which are, `aux` is the module's own
-/// memory and `k` the sample in `now`.
+/// memory, `k` the sample in `now` and `pitch` the voice's note.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step(
     kind: VKind,
@@ -89,10 +105,53 @@ pub(crate) fn step(
     cabled: impl Fn(usize) -> bool,
     now: &SongAt,
     k: usize,
+    pitch: f32,
     sr: f32,
 ) -> [f32; 4] {
     match kind {
         VKind::Math => [math(p[0], ins(0, 0.0), ins(1, p[1])), 0.0, 0.0, 0.0],
+        VKind::Ladder => {
+            let oct = ins(1, 0.0) * p[3] * 5.0 + (pitch - 60.0) / 12.0 * p[4];
+            let mode = p[0].round() as usize;
+            [color::ladder(aux, ins(0, 0.0), p[1] * oct.exp2(), p[2], p[5], mode, sr), 0.0, 0.0, 0.0]
+        }
+        VKind::Vowel => {
+            let at = p[0] + ins(1, 0.0) * p[1];
+            [color::vowel(aux, ins(0, 0.0), at, p[2], p[3], sr), 0.0, 0.0, 0.0]
+        }
+        VKind::Shaper => {
+            let x = ins(0, 0.0);
+            let y = color::shape(p[0].round() as usize, x + p[2], p[1] + ins(1, 0.0));
+            [x + (y - x) * p[3], 0.0, 0.0, 0.0]
+        }
+        VKind::Bands => {
+            let [l, m, h] = color::bands(aux, ins(0, 0.0), p[0], p[1], sr);
+            [l, m, h, 0.0]
+        }
+        VKind::Curve => {
+            let gate = high(ins(1, 0.0));
+            let at = if cabled(0) {
+                let x = ins(0, 0.0);
+                // a phase at its very end is the end, not the start
+                if x == 1.0 { 1.0 } else { x.rem_euclid(1.0) }
+            } else if cabled(1) {
+                // once through for each gate, then it stays at the end
+                if gate && !st.hi {
+                    (st.a, st.n) = (0.0, 1);
+                }
+                let at = st.a;
+                if st.n > 0 {
+                    st.a = (st.a + now.rate(p[9])).min(1.0);
+                }
+                at
+            } else {
+                now.cycle(p[9], k).1
+            };
+            st.hi = gate;
+            let points: [f32; color::POINTS] = std::array::from_fn(|j| p[j]);
+            let y = color::curve(&points, at, p[8] >= 0.5);
+            [y, 2.0 * y - 1.0, 0.0, 0.0]
+        }
         VKind::Steps => {
             // params: four steps, how many play, the other four, the length
             let count = p[4].round().clamp(1.0, 8.0) as u32;
@@ -304,7 +363,9 @@ mod tests {
         let song = Transport { playing: 1, bpm: 120.0, ..Transport::default() };
         let now = Transport::default().follow(&song, 0, 1000.0);
         let read = |k: usize| move |j: usize, d: f32| ins[j].map_or(d, |v| v.get(k).copied().unwrap_or(0.0));
-        (0..frames).map(|k| step(kind, &mut st, &mut aux, &p, read(k), |j| ins[j].is_some(), &now, k, 1000.0)).collect()
+        (0..frames)
+            .map(|k| step(kind, &mut st, &mut aux, &p, read(k), |j| ins[j].is_some(), &now, k, 60.0, 1000.0))
+            .collect()
     }
 
     /// A signal that is up in the given ranges.
@@ -425,6 +486,24 @@ mod tests {
         // an eighth is 250 samples
         let out = run(VKind::Steps, &p, [None, None, None], 1000);
         assert_eq!(at(&out, &[50, 300, 550, 800]), [0.1, 0.2, 0.3, 0.1]);
+    }
+
+    #[test]
+    fn a_curve_follows_a_phase_a_gate_or_the_song() {
+        let mut p: [f32; 10] = std::array::from_fn(|j| j as f32 / 7.0);
+        (p[8], p[9]) = (0.0, sat_dsp::sync::length("1/8"));
+        let near = |x: f32, y: f32| assert!((x - y).abs() < 0.01, "{x} {y}");
+        let ramp: Vec<f32> = (0..=100).map(|k| k as f32 / 100.0).collect();
+        let out = run(VKind::Curve, &p, [Some(&ramp), None, None], 101);
+        near(out[25][0], 0.25);
+        near(out[25][1], -0.5);
+        near(out[100][0], 1.0);
+        // an eighth is 250 samples: once through for each gate
+        let out = run(VKind::Curve, &p, [None, Some(&gates(&[(100, 110), (600, 610)])), None], 800);
+        for (k, y) in [(50, 0.0), (225, 0.5), (400, 1.0), (599, 1.0), (725, 0.5)] {
+            near(out[k][0], y);
+        }
+        near(run(VKind::Curve, &p, [None, None, None], 400)[375][0], 0.5);
     }
 
     #[test]
