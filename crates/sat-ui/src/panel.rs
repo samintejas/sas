@@ -1,5 +1,5 @@
 //! The bottom panel's header, shared by the clip editor and the mixer: the
-//! editors that gain from room. The clip bank and the macros live in the
+//! editors that gain from room. The browser and the macros live in the
 //! sidebars (see [`crate::dock`]).
 
 use sat_doc::{ClipId, Document, ModuleId};

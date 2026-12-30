@@ -1005,7 +1005,7 @@ impl ArrangeLayout {
                     Some(c) if pt.x < cell.x0 + crate::session::PLAY_W => SessionHit::Launch(row.track, *scene, *c),
                     Some(c) => SessionHit::Select(*scene, *c),
                     None if session_records(doc, row.track) => SessionHit::Record(row.track, *scene),
-                    None => SessionHit::Stop(row.track),
+                    None => SessionHit::Stop(row.track, *scene),
                 },
                 RowKind::Lane(id) if doc.tracks.get(&row.track).is_some_and(|t| t.kind.has_clips()) => {
                     let Some(lane) = doc.lanes.get(&id) else { return Hit::Nothing };

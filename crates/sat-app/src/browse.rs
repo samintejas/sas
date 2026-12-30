@@ -91,7 +91,7 @@ impl App {
 
     /// Does the browser show?
     pub(super) fn browsing(&self) -> bool {
-        self.dock.side_of(EditorType::Browser).is_some()
+        self.dock.side_open(Side::Left)
     }
 
     /// The module of the patch showing that is selected.

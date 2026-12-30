@@ -853,6 +853,45 @@ fn effective_in(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64, dept
     v
 }
 
+/// The least of a note already sounding where a window into its clip opens
+/// that is still played: less is a note that ran on a touch.
+const CHASE_MIN: i64 = sat_doc::sat_time::PPQ / 16;
+
+/// How a clip's note sounds in a window into the clip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Heard {
+    /// The note, from the window's start.
+    pub note: Note,
+    /// It began before the window, and only the rest of it plays.
+    pub begun: bool,
+    /// It would have gone on past the window's end.
+    pub cut: bool,
+}
+
+/// How note `n` of a clip `len` long sounds the `cycle`th time round, in
+/// the window `length` long that opens `offset` into the clip (looped as
+/// often as it takes): a note stops where the clip comes round and where the
+/// window ends, and one the window opens in the middle of plays from there,
+/// so that a clip cut in two sounds as it did.
+pub fn in_window(n: &Note, len: Ticks, cycle: i64, offset: Ticks, length: Ticks) -> Option<Heard> {
+    if n.start >= len {
+        return None;
+    }
+    let at = cycle * len.0 + n.start.0 - offset.0;
+    let end = (at + n.len.0).min((cycle + 1) * len.0 - offset.0);
+    if at >= length.0 || (at < 0 && end < CHASE_MIN) {
+        return None;
+    }
+    let start = at.max(0);
+    let note = Note {
+        start: Ticks(start),
+        len: Ticks((end.min(length.0) - start).max(1)),
+        expr: if at < 0 { n.expr.from(Ticks(-at)) } else { n.expr },
+        ..*n
+    };
+    Some(Heard { note, begun: at < 0, cut: end > length.0 })
+}
+
 /// The clip's hand edits over a generator: (added, removed).
 pub fn edit_counts(doc: &Document, module: ModuleId, clip: ClipId) -> (usize, usize) {
     doc.pattern(module, clip).map(|p| (p.overrides.added.len(), p.overrides.removed.len())).unwrap_or((0, 0))

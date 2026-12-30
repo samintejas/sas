@@ -579,8 +579,8 @@ pub enum SessionHit {
     Select(SceneId, ClipId),
     /// A group's cell in a scene: launch its tracks' clips there.
     Group(TrackId, SceneId),
-    /// An empty slot or a stop button: stop that track (or group).
-    Stop(TrackId),
+    /// An empty slot: stop that track (double-click: a new clip there).
+    Stop(TrackId, SceneId),
     /// An empty slot on an armed track (or the slot recording): record a
     /// clip into it (or finish the one recording).
     Record(TrackId, SceneId),
