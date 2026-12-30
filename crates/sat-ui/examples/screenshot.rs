@@ -30,6 +30,7 @@
 //! piano roll's scale (which then uses the song's, or with `SAT_ROLL=named` one called "chorus"; `heard` puts a scale module after it).
 //! `SAT_BUS=1` gives the selected clip's track fx a send to bus 2 and a comp whose side chain hears bus 1.
 //! `SAT_LIVE=1` plays the selected clip from a new euclid whose pulses an lfo moves (a live source).
+//! `SAT_OWN=1` gives the selected clip a euclid and an arp of its own in place of its note modules.
 //! `SAT_LAYERS=1` gives the selected clip's sampler two more samplers of the same sound, and a note split
 //! sending each its own range of the track's source (`SAT_LAYERS=out`: the third plays into a reverb on its own out).
 //! `SAT_PRESET=name|menu` picks the selected clip's track's instrument modules for a preset and shows the name box
@@ -486,9 +487,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let zone = demo.doc.tracks[&demo.doc.clips[&demo.selected].track].source_zone;
         if let (Some(zone), Some((kind, _))) = (zone, sat_modules::SOURCES.iter().find(|(k, _)| *k == name)) {
             let (id, op) = sat_modules::add_module(&demo.doc, zone, kind, (0.0, 260.0));
-            let on = sat_doc::Op::SetClipSource { clip: demo.selected, module: id, on: true };
+            let on = sat_modules::play_ops(&demo.doc, demo.doc.clips[&demo.selected].track, id, demo.selected);
             let mut h = sat_doc::History::new(demo.doc.clone(), 4);
-            h.apply("add", [op, on]).unwrap();
+            h.apply("add", [vec![op], on].concat()).unwrap();
             demo.doc = h.doc().clone();
             state.panel_source = Some(id);
         }
@@ -607,7 +608,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let lfo = match find(h.doc(), "lfo") {
             Some(l) => l,
             None => {
-                let (id, op) = sat_modules::add_module(h.doc(), zone, "lfo", sat_ui::patch::free_pos(h.doc(), zone));
+                let (id, op) =
+                    sat_modules::add_module(h.doc(), zone, "lfo", sat_ui::patch::free_pos(h.doc(), zone, None));
                 h.apply("lfo", [op]).unwrap();
                 id
             }
@@ -664,7 +666,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let eu = match demo.doc.modules_on(src).find(|m| m.kind == sat_modules::EUCLID) {
                 Some(m) => m.id,
                 None => {
-                    let pos = sat_ui::patch::free_pos(h.doc(), src);
+                    let pos = sat_ui::patch::free_pos(h.doc(), src, Some(demo.selected));
                     let (id, op) = sat_modules::add_module(h.doc(), src, sat_modules::EUCLID, pos);
                     h.apply("euclid", [op]).unwrap();
                     id
@@ -864,7 +866,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (euclid, op) = sat_modules::add_module(h.doc(), src, sat_modules::EUCLID, (at.0, at.1 + 240.0));
         h.apply("euclid", [op]).unwrap();
         let mut ops = sat_modules::play_ops(h.doc(), track, euclid, clip);
-        ops.extend(old.into_iter().map(|m| Op::SetClipSource { clip, module: m, on: false }));
+        ops.extend(old.into_iter().flat_map(|m| sat_modules::unplug_ops(h.doc(), m)));
         h.apply("play", ops).unwrap();
         if let Some(ops) =
             sat_modules::patch(h.doc(), &PortRef::new(euclid, "notes"), &PortRef::new(entry, "notes"), None)
@@ -879,6 +881,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let id = ModRouteId::new();
         let route = ModRoute::new(id, src, PortRef::new(lfo, "uni"), euclid, "hits", 0.15);
         h.apply("route", [Op::SetModRoute { id, route: Some(route) }]).unwrap();
+        demo.doc = h.doc().clone();
+    }
+    if std::env::var_os("SAT_OWN").is_some() {
+        use sat_doc::{Op, ParamTarget, PortRef};
+        let clip = demo.selected;
+        let track = demo.doc.clips[&clip].track;
+        let src = demo.doc.tracks[&track].source_zone.unwrap();
+        let mut h = sat_doc::History::new(demo.doc.clone(), 4);
+        let old: Vec<_> = h.doc().notes_of(clip).map(|m| Op::RemoveModule { id: m.id }).collect();
+        h.apply("make way", old).unwrap();
+        let (euclid, op) = sat_modules::add_module_in(h.doc(), src, sat_modules::EUCLID, (0.0, 0.0), Some(clip));
+        h.apply("euclid", [op]).unwrap();
+        let ops = sat_modules::play_ops(h.doc(), track, euclid, clip);
+        h.apply("play", ops).unwrap();
+        let from = h.doc().modules[&euclid].clone();
+        let at = (sat_ui::patch::card_w(&from) as f32 + 40.0, 0.0);
+        let (arp, op) = sat_modules::add_module_in(h.doc(), src, sat_modules::notefx::ARP, at, Some(clip));
+        let mut ops = vec![op];
+        ops.extend(sat_modules::library::insert_after(h.doc(), &from, arp, sat_modules::notefx::ARP).unwrap());
+        let set =
+            |p: &str, value| Op::SetValue { target: ParamTarget::Module { module: euclid, param: p.into() }, value };
+        ops.extend([set("hits", 5.0), set("steps", 16.0)]);
+        h.apply("arp", ops).unwrap();
+        assert_eq!(sat_modules::clip_sources(h.doc(), clip), [PortRef::new(arp, "notes").module]);
         demo.doc = h.doc().clone();
     }
     if std::env::var_os("SAT_LAYERS").is_some() {
@@ -1222,7 +1248,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let of = |doc: &sat_doc::Document, kind: &str| {
             let tr = &doc.tracks[&track];
             let mut zones = tr.source_zone.into_iter().chain(tr.instrument_zone).chain(tr.fx_zones.iter().copied());
-            zones.find_map(|z| doc.modules_on(z).find(|m| m.kind == kind).map(|m| m.id))
+            let ours = |m: &&sat_doc::Module| m.kind == kind && sat_ui::patch::seen(m, Some(demo.selected));
+            zones.find_map(|z| doc.modules_on(z).find(ours).map(|m| m.id))
         };
         let first_out = |doc: &sat_doc::Document, m: sat_doc::ModuleId| {
             let out = sat_modules::ports(&doc.modules[&m].kind).iter().find(|p| !p.input).expect("an output");
@@ -1241,7 +1268,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let MainView::Grid(z) = view {
             let room = shell::ShellLayout::new(w, h, &dock).arrange;
-            (patch_view.zoom, patch_view.scroll) = sat_ui::patch::fit(&demo.doc, track, room.size());
+            (patch_view.zoom, patch_view.scroll) =
+                sat_ui::patch::fit(&demo.doc, track, Some(demo.selected), room.size());
             let l = sat_ui::patch::layout(&demo.doc, z, room, &patch_view, Some(demo.selected)).unwrap();
             for kind in words.split(',').filter_map(|w| w.strip_prefix("hover=")) {
                 let m = of(&demo.doc, kind);

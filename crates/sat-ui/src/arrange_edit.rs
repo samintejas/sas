@@ -121,6 +121,13 @@ impl Batch {
         Batch { doc: doc.clone(), ops: Vec::new() }
     }
 
+    /// `doc` with `ops` applied (without them if they do not apply).
+    pub fn after(doc: &Document, ops: &[Op]) -> Document {
+        let mut b = Batch::new(doc);
+        b.push(ops.to_vec());
+        b.doc
+    }
+
     /// The document with the ops so far applied.
     pub fn doc(&self) -> &Document {
         &self.doc
@@ -180,49 +187,10 @@ pub fn track_offset(doc: &Document, t: TrackId, rows: i32) -> Option<TrackId> {
     usize::try_from(i).ok().and_then(|i| order.get(i)).copied()
 }
 
-/// The module on `track`'s source grid that a copied notes clip is written
-/// into: one of the same kind as `like` (a piano roll or a generating
-/// euclid), else a piano roll, else a euclid. `None` (with the op adding a
-/// piano roll) when it has none.
-fn notes_home(doc: &Document, track: TrackId, like: Option<&str>) -> Option<(sat_doc::ModuleId, Option<Op>)> {
-    use sat_modules::{EUCLID, PIANO_ROLL};
-    let grid = doc.tracks.get(&track)?.source_zone?;
-    let mut kinds: Vec<&str> = like.into_iter().filter(|k| *k == PIANO_ROLL || *k == EUCLID).collect();
-    kinds.extend([PIANO_ROLL, EUCLID]);
-    for k in kinds {
-        if let Some(m) = doc.modules_on(grid).find(|m| m.kind == k && (k != EUCLID || sat_modules::generating(m))) {
-            return Some((m.id, None));
-        }
-    }
-    let (id, op) = sat_modules::add_module(doc, grid, PIANO_ROLL, (40.0, 40.0));
-    Some((id, Some(op)))
-}
-
-/// Ops that make `home` play `notes` for the new clip `clip`: a piano roll
-/// stores them, a euclid fits them onto its lanes' steps.
-fn write_home(doc: &Document, home: sat_doc::ModuleId, clip: ClipId, notes: Vec<sat_doc::Note>, len: Ticks) -> Vec<Op> {
-    match doc.modules.get(&home) {
-        Some(m) if m.kind == sat_modules::EUCLID => {
-            let lanes = sat_modules::euclid::lanes(&sat_modules::macros::resolved(doc, m));
-            let (steps, extra) = sat_modules::euclid::fit_notes(&lanes, &notes, len);
-            vec![
-                Op::SetSteps { module: home, clip, steps: steps.into() },
-                Op::SetOverrides {
-                    module: home,
-                    clip,
-                    overrides: sat_doc::Overrides { added: extra.into(), removed: Default::default() },
-                },
-            ]
-        }
-        _ => vec![Op::WritePattern { module: home, clip, notes: notes.into() }],
-    }
-}
-
 /// Ops that copy placement `p` onto `target` as a new clip playing `span`.
 /// On its own track this is [`copy_ops`]. On another track the copy keeps
-/// the clip's audio, or the notes it plays (written into the target's piano
-/// roll or euclid, a piano roll added if it has neither), and its gain and
-/// pan envelopes, now for the target.
+/// the clip's audio, or its note modules (which then play the target's
+/// instrument), and its gain and pan envelopes, now for the target.
 pub fn track_copy_ops(
     doc: &Document,
     p: &Placement,
@@ -246,13 +214,11 @@ pub fn track_copy_ops(
     }];
     if let Some(a) = &c.audio {
         ops.push(Op::SetClipAudio { clip: id, audio: Some(a.clone()) });
-    } else if let Some(src) = sat_modules::editing_source(doc, c.id) {
-        let kind = doc.modules.get(&src).map(|m| m.kind.as_str());
-        let notes = sat_modules::effective_notes(doc, src, c.id);
-        let (home, add) = notes_home(doc, target, kind)?;
-        ops.extend(add);
-        ops.extend(sat_modules::play_ops(doc, target, home, id));
-        ops.extend(write_home(doc, home, id, notes, c.length));
+    } else {
+        ops.push(Op::CopyNotes { from: c.id, to: id, patterns: true });
+        for m in sat_modules::clip_sources(doc, c.id) {
+            ops.extend(sat_modules::feed_ops(doc, target, sat_doc::copy_of(m, id)));
+        }
     }
     for (t, points) in &c.envelopes {
         let to = match t {
@@ -712,12 +678,10 @@ mod tests {
         h.apply("copy", ops).unwrap();
         let d = h.doc();
         assert_eq!(d.placements[&pid].start, to.start);
-        let src = sat_doc::PortRef::new(sat_modules::clip_sources(d, p.clip)[0], "notes");
-        assert_eq!(sat_modules::clip_sources(d, id), vec![src.module]);
-        assert_eq!(
-            sat_modules::effective_notes(d, src.module, id),
-            sat_modules::effective_notes(d, src.module, p.clip)
-        );
+        let (from, own) = (sat_modules::clip_sources(d, p.clip), sat_modules::clip_sources(d, id));
+        assert_eq!(own.len(), from.len());
+        assert!(own.iter().all(|m| d.modules[m].clip == Some(id)), "with note modules of its own");
+        assert_eq!(sat_modules::clip_notes(d, id), sat_modules::clip_notes(d, p.clip));
     }
 
     fn notes_placement(doc: &Document) -> Placement {

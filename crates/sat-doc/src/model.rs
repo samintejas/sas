@@ -270,6 +270,11 @@ pub struct Module {
     /// The output a pinned scope shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<PortRef>,
+    /// The clip a note module belongs to: notes belong to the clip, sound
+    /// to the track. `None` for what the whole track has (its instrument,
+    /// its fx, its recorder), and for a note module no clip has yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<ClipId>,
 }
 
 /// The plugin parameter a knob turns.
@@ -808,6 +813,10 @@ pub struct Clip {
     pub snapshot: OrdMap<ParamTarget, f32>,
     /// Seed for generators in this clip.
     pub seed: u64,
+    /// The clip whose dice it rolls: a copy plays the phrase it was copied
+    /// from. `None` for its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dice: Option<ClipId>,
     /// Recorded or imported audio: an audio clip plays this instead of notes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioClip>,
@@ -822,8 +831,9 @@ pub struct Clip {
     /// track, and placements drawn in the lane's row of the arrangement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto: Option<ParamTarget>,
-    /// The source modules that play in this clip: of the modules cabled into
-    /// the track's instrument (its notes input), these play; the rest are off.
+    /// The source modules no clip owns that play in this clip: its recorder,
+    /// and how clips had their notes before each owned its note modules
+    /// (see [`Module::clip`]).
     #[serde(default, skip_serializing_if = "OrdSet::is_empty")]
     pub sources: OrdSet<ModuleId>,
     /// The note processors this clip's notes pass through unchanged: they

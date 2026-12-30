@@ -1453,6 +1453,11 @@ impl App {
     fn edit(&mut self, label: &str, ops: Vec<Op>) {
         // a setting shared with the whole project is changed there
         let mut ops = sat_modules::shared::route(self.history.doc(), ops);
+        // a knob turns in all the selected clips
+        ops.extend(sat_modules::own::mirror(self.history.doc(), &ops, &self.clips_together()));
+        // a new note module is the selected clip's
+        let shown = self.shown_clip();
+        ops.extend(sat_modules::own::follow(self.history.doc(), &ops, shown));
         ops.extend(patch::part_new(self.history.doc(), &ops));
         // a clip goes with its last copy
         let homes = sat_ui::homes::settle(self.history.doc(), &ops);
@@ -1470,6 +1475,35 @@ impl App {
                 self.say(format!("{label}: that is not possible here"));
             }
         }
+    }
+
+    /// The clips of the selected clip's track that are selected with it: a
+    /// knob of its note modules turns in all of them.
+    fn clips_together(&self) -> Vec<ClipId> {
+        let doc = self.history.doc();
+        let Some(one) = self.arrange.selected_clip.and_then(|c| doc.clips.get(&c)) else { return Vec::new() };
+        let mut out = vec![one.id];
+        for p in self.arrange.selection.iter().filter_map(|p| doc.placements.get(p)) {
+            let with = doc.clips.get(&p.clip).is_some_and(|c| c.track == one.track && sat_modules::own::plays_notes(c));
+            if with && !out.contains(&p.clip) {
+                out.push(p.clip);
+            }
+        }
+        out
+    }
+
+    /// The clip whose notes the patch of the selected track shows (see
+    /// [`patch::shown_clip`]).
+    fn shown_clip(&self) -> Option<ClipId> {
+        let doc = self.history.doc();
+        let track = match self.view {
+            MainView::Grid(g) => doc.zones.get(&g).map(|z| z.track),
+            MainView::Arrange => None,
+        };
+        let selected = self.arrange.selected_clip;
+        let track =
+            track.or(selected.and_then(|c| doc.clips.get(&c)).map(|c| c.track)).or(self.arrange.selected_track)?;
+        patch::shown_clip(doc, track, selected)
     }
 
     /// The scale the piano roll on screen draws in; chromatic when it is off.
@@ -1817,7 +1851,7 @@ impl App {
         let module = match module {
             Some(m) => m,
             None => {
-                let pos = patch::free_pos(doc, grid);
+                let pos = patch::free_pos(doc, grid, None);
                 let (id, op) = sat_modules::add_module(doc, grid, sat_modules::instrument::SAMPLER, pos);
                 ops.push(op);
                 id
@@ -2143,6 +2177,7 @@ impl App {
     }
 
     fn redraw(&mut self) {
+        self.grid.together = self.clips_together().len().saturating_sub(1);
         let Some(g) = &self.gfx else { return };
         let size = g.window.inner_size();
         if size.width == 0 || size.height == 0 {
@@ -2184,7 +2219,7 @@ impl App {
             && let Some(z) = self.history.doc().zones.get(&z)
         {
             let canvas = ShellLayout::new(w, h, &self.dock).arrange;
-            let (zoom, scroll) = patch::fit(self.history.doc(), z.track, canvas.size());
+            let (zoom, scroll) = patch::fit(self.history.doc(), z.track, self.arrange.selected_clip, canvas.size());
             // f goes to full size, at the zone it was opened for
             self.grid_back = (zoom < 1.0).then_some((1.0, self.grid.scroll));
             self.grid.zoom = zoom;
@@ -2948,6 +2983,20 @@ impl App {
             self.roll.x0 = Ticks::ZERO;
         }
         self.arrange.selected_clip = clip;
+        // the patch and the panel show this clip's note modules now: the
+        // ones like those that were picked
+        let shown = self.shown_clip();
+        let doc = self.history.doc();
+        let hidden = |m: &ModuleId| doc.modules.get(m).is_some_and(|m| !patch::seen(m, shown));
+        let twin = |m: ModuleId| match doc.modules.get(&m) {
+            Some(x) if hidden(&m) => sat_modules::own::like(doc, x, shown?),
+            _ => Some(m),
+        };
+        self.grid.selected = self.grid.selected.and_then(twin);
+        self.arrange.panel_source = self.arrange.panel_source.and_then(twin);
+        self.grid.picked.retain(|m| !hidden(m));
+        self.grid.knob = self.grid.knob.filter(|(m, _)| !hidden(m));
+        self.grid.mapping = self.grid.mapping.take().filter(|p| !hidden(&p.module));
         // placements of another clip stay selected only alongside one of this clip
         let doc = self.history.doc();
         let of_clip = |p: &PlacementId| doc.placements.get(p).is_some_and(|p| Some(p.clip) == clip);
@@ -4580,7 +4629,8 @@ impl App {
             }
             Act::SavePatchPreset => {
                 if let Target::PatchModule(_, track) = target {
-                    self.name_preset(sat_modules::preset::track_modules(&doc, track));
+                    let clip = patch::shown_clip(&doc, track, self.arrange.selected_clip);
+                    self.name_preset(sat_modules::preset::track_modules(&doc, track, clip));
                 }
             }
             Act::NewProject => self.new_project(),
@@ -5610,7 +5660,7 @@ impl App {
     }
 
     /// Double-click on an empty lane: a new looping clip there, a bar (or one
-    /// snap step, if longer) long, fed by the track's first source module.
+    /// snap step, if longer) long, with note modules of its own.
     fn draw_clip(&mut self, track: TrackId, at: Ticks) {
         let doc = self.history.doc();
         let snap = self.arrange.snap.unwrap_or(Ticks::sixteenths(1));
@@ -5624,14 +5674,11 @@ impl App {
         self.arrange.selection = [pid].into();
     }
 
-    /// Ops for a new looping clip on `track`, `length` long, fed by the
-    /// track's first source module; its id and the ops.
+    /// Ops for a new looping clip on `track`, `length` long, with note modules
+    /// of its own; its id and the ops.
     fn new_clip_ops(&self, track: TrackId, length: Ticks) -> Option<(ClipId, Vec<Op>)> {
         let doc = self.history.doc();
         let tr = doc.tracks.get(&track).filter(|t| t.kind == TrackKind::Track)?;
-        let feed = tr.source_zone.and_then(|g| {
-            doc.modules_on(g).find(|m| sat_modules::ports(&m.kind).iter().any(|p| p.key == "notes" && !p.input))
-        });
         let id = ClipId::new();
         let n = doc.clips_on(track).count();
         let mut ops = vec![Op::AddClip {
@@ -5643,15 +5690,12 @@ impl App {
             looped: true,
             seed: 1,
         }];
-        // a new clip starts as the selected clip's state on this track: the
-        // same sources on; else the first source plays
-        let like = self.arrange.selected_clip.and_then(|c| doc.clips.get(&c)).filter(|c| c.track == track);
-        match (like, feed) {
-            (Some(c), _) if !c.sources.is_empty() => {
-                ops.extend(c.sources.iter().map(|m| Op::SetClipSource { clip: id, module: *m, on: true }))
-            }
-            (_, Some(m)) => ops.extend(sat_modules::play_ops(doc, track, m.id, id)),
-            _ => {}
+        // it starts with a copy of the selected clip's note modules (or the
+        // first clip's), empty of notes
+        let like = patch::shown_clip(doc, track, self.arrange.selected_clip);
+        match like.filter(|c| doc.notes_of(*c).next().is_some()) {
+            Some(from) => ops.push(Op::CopyNotes { from, to: id, patterns: false }),
+            None => ops.extend(sat_ui::midi_record::first_source(doc, track, id)),
         }
         Some((id, ops))
     }
@@ -6920,8 +6964,10 @@ impl App {
             }
             ModHit::Via(id) => {
                 let Some(r) = doc.mod_routes.get(&id) else { return };
-                let outs: Vec<PortRef> =
-                    patch::mod_sources(doc, r.zone, None).into_iter().filter(|o| *o != r.from).collect();
+                let outs: Vec<PortRef> = patch::mod_sources(doc, r.zone, Some(r.module), self.arrange.selected_clip)
+                    .into_iter()
+                    .filter(|o| *o != r.from)
+                    .collect();
                 let mut rows = vec![ctx::Row::Heading("scale by".into())];
                 rows.push(ctx::item(if r.via.is_none() { "nothing  \u{2713}" } else { "nothing" }, "", Act::Pick(0)));
                 for (i, o) in outs.iter().enumerate() {
@@ -6953,7 +6999,7 @@ impl App {
             Some(m) => self.pick_mod_source_for(zone, m, None, at),
             None => {
                 let doc = self.history.doc();
-                let sources = patch::mod_sources(doc, zone, None);
+                let sources = patch::mod_sources(doc, zone, None, self.arrange.selected_clip);
                 let mut rows = vec![ctx::Row::Heading("modulate from".into())];
                 for (i, s) in sources.iter().enumerate() {
                     rows.push(ctx::item(patch::source_name(doc, s), "", ctx::Act::Pick(i as u16)));
@@ -6967,7 +7013,7 @@ impl App {
     fn pick_mod_source_for(&mut self, zone: sat_doc::ZoneId, m: ModuleId, knob: Option<&'static str>, at: Point) {
         let module = Some(m);
         let doc = self.history.doc();
-        let sources = patch::mod_sources(doc, zone, module);
+        let sources = patch::mod_sources(doc, zone, module, self.arrange.selected_clip);
         let mut rows = vec![ctx::Row::Heading("modulate from".into())];
         if sources.is_empty() {
             rows.push(ctx::off("no lfo, envelope or other source here", ""));
@@ -6982,6 +7028,7 @@ impl App {
     /// module's on `zone`.
     fn pick_mod_knob(&mut self, zone: sat_doc::ZoneId, module: Option<ModuleId>, source: PortRef) {
         let doc = self.history.doc();
+        let clip = doc.modules.get(&source.module).and_then(|m| m.clip).or(self.shown_clip());
         let mut knobs = Vec::new();
         let mut rows = vec![ctx::Row::Heading(format!("{} moves", patch::source_name(doc, &source)))];
         let zones: Vec<_> = doc
@@ -6994,6 +7041,7 @@ impl App {
             .iter()
             .flat_map(|z| doc.modules_on(*z))
             .filter(|m| module.is_none_or(|t| t == m.id))
+            .filter(|m| patch::seen(m, clip))
             .filter(|m| sat_modules::route_zone(doc, &source, m.id).is_some())
         {
             if m.kind == sat_modules::instrument::VOICE_OUT {
@@ -7035,7 +7083,7 @@ impl App {
             self.grid.scroll = s;
             return;
         }
-        let (z, s) = patch::fit(self.history.doc(), l.track, l.canvas.size());
+        let (z, s) = patch::fit(self.history.doc(), l.track, self.arrange.selected_clip, l.canvas.size());
         self.grid_back = Some((self.grid.zoom(), self.grid.scroll));
         self.grid.zoom = z;
         self.grid.scroll = s;
@@ -7359,17 +7407,15 @@ impl App {
             PatchHit::Plays(m) => {
                 let doc = self.history.doc();
                 if let Some(c) =
-                    self.arrange.selected_clip.and_then(|c| doc.clips.get(&c)).filter(|c| c.track == l.track)
+                    patch::shown_clip(doc, l.track, self.arrange.selected_clip).and_then(|c| doc.clips.get(&c))
                 {
                     let clip = c.id;
                     let processor = doc.modules.get(&m).is_some_and(|m| sat_modules::notefx::is_processor(&m.kind));
                     if processor && (c.thru.contains(&m) || sat_modules::processes(doc, m, clip)) {
                         // the clip's notes go through it as they are, or not
                         let thru = !c.thru.contains(&m);
-                        return self.edit("clip module", vec![Op::SetClipThru { clip, module: m, thru }]);
+                        self.edit("clip module", vec![Op::SetClipThru { clip, module: m, thru }]);
                     }
-                    let on = !c.sources.contains(&m);
-                    self.edit("clip source", vec![Op::SetClipSource { clip: c.id, module: m, on }]);
                 }
             }
             PatchHit::Group(g) if double => self.toggle_group(g),
@@ -7674,7 +7720,7 @@ impl App {
                 let target = near(Some(kind));
                 let ops = match target {
                     Some((m, key)) => {
-                        let clip = self.arrange.selected_clip;
+                        let clip = self.shown_clip();
                         match sat_modules::patch_in(doc, &from, &PortRef::new(m, key), detach, clip) {
                             Some(ops) => ops,
                             // no fit: everything stays as it was
@@ -8037,7 +8083,8 @@ impl App {
         let Some(p) = self.presets.get(n).cloned() else { return };
         presets::ready(&p);
         let doc = self.history.doc();
-        let (made, ops) = sat_modules::preset::place(doc, t, &p, |zone| patch::free_pos(doc, zone));
+        let shown = patch::shown_clip(doc, t, self.arrange.selected_clip);
+        let (made, ops) = sat_modules::preset::place(doc, t, &p, |zone| patch::free_pos(doc, zone, shown));
         let Some(first) = made.first().copied() else { return };
         let zone = doc.modules.get(&first).map(|m| m.zone);
         self.edit("add preset", ops);

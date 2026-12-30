@@ -1166,7 +1166,7 @@ fn an_lfo_on_euclid_pulses_plays_the_clip_live() {
     // a quarter turn: 4 to 20 pulses, picked as each note starts
     s.h.apply("depth", [route(0.25)]).unwrap();
     assert!(sat_modules::live::clip_is_live(s.h.doc(), s.bass_clip));
-    let space = sat_modules::live::space(s.h.doc(), s.bass);
+    let space = sat_modules::live::space(s.h.doc(), s.bass_clip);
     assert_eq!(space.knobs[0].values.len(), 17);
     let p = *s.h.doc().placements.values().find(|p| p.clip == s.bass_clip).unwrap();
     let notes = placement_notes(s.h.doc(), &p);
@@ -1621,7 +1621,7 @@ fn a_clock_steps_through_a_euclid_a_turing_and_an_arp() {
     let pulse = |h: &mut History, len| h.apply("pulse", [set(clk, "len", sat_dsp::sync::length(len))]).unwrap();
     let play = |h: &mut History, m: ModuleId, old: ModuleId| {
         let mut ops = sat_modules::play_ops(h.doc(), s.bass, m, s.bass_clip);
-        ops.push(Op::SetClipSource { clip: s.bass_clip, module: old, on: false });
+        ops.extend(sat_modules::unplug_ops(h.doc(), old));
         h.apply("play", ops).unwrap();
     };
     let near = |a: &[usize], b: &[usize]| {
@@ -1682,4 +1682,61 @@ fn a_clock_steps_through_a_euclid_a_turing_and_an_arp() {
     let got = onsets(&render(s.h.doc(), 96_000).0);
     let want: Vec<usize> = [0, 3, 6, 14].iter().map(|k| k * 6000).collect();
     near(&got, &want);
+}
+
+#[test]
+fn forty_clips_each_play_a_euclid_of_their_own() {
+    use sat_modules::EUCLID;
+    let mut s = song();
+    let doc = s.h.doc();
+    let src = doc.tracks[&s.bass].source_zone.unwrap();
+    let (eu, op) = sat_modules::add_module(doc, src, EUCLID, (0.0, 200.0));
+    s.h.apply("add", [op]).unwrap();
+    let ops = sat_modules::wire(s.h.doc(), eu, s.bass_clip);
+    s.h.apply("wire", ops).unwrap();
+    let set = |m, k: &str, v| Op::SetValue { target: ParamTarget::Module { module: m, param: k.into() }, value: v };
+    s.h.apply("four in sixteen", [set(eu, "steps", 16.0), set(eu, "hits", 4.0)]).unwrap();
+    // a beat each, one after another
+    let old: Vec<Op> =
+        s.h.doc()
+            .placements
+            .values()
+            .filter(|p| p.clip == s.bass_clip)
+            .map(|p| p.id)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|id| Op::RemovePlacement { id })
+            .collect();
+    s.h.apply("clear", old).unwrap();
+    let place = |clip, i: i64| Op::AddPlacement {
+        id: PlacementId::new(),
+        clip,
+        start: Ticks::quarters(i),
+        offset: Ticks::ZERO,
+        length: Ticks::quarters(1),
+    };
+    for i in 0..40 {
+        let new = ClipId::new();
+        s.h.apply("copy", [Op::DuplicateClip { src: s.bass_clip, id: new, cable: None }, place(new, i)]).unwrap();
+        let own = sat_modules::clip_sources(s.h.doc(), new)[0];
+        // every other one is silent: its own knob, not the others'
+        if i % 2 == 1 {
+            s.h.apply("none", [set(own, "hits", 0.0)]).unwrap();
+        }
+    }
+    s.h.apply("solo", [Op::SetTrackFlag { id: s.bass, flag: TrackFlag::Solo, on: true }]).unwrap();
+    let doc = s.h.doc();
+    assert_eq!(doc.modules_on(src).filter(|m| m.kind == EUCLID).count(), 41);
+    let mut by: Vec<(i64, usize)> = doc
+        .placements
+        .values()
+        .filter(|p| doc.clips[&p.clip].track == s.bass)
+        .map(|p| (p.start.0, placement_notes(doc, p).len()))
+        .collect();
+    by.sort();
+    assert_eq!(by.len(), 40);
+    assert!(by.iter().enumerate().all(|(i, (_, n))| *n == 1 - i % 2), "{by:?}");
+    // the last one that plays is heard too
+    let at = 38 * 24_000;
+    assert!(rms(&render(doc, 39 * 24_000).0[at..]) > 0.001);
 }

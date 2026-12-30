@@ -50,7 +50,7 @@ fn without_reseed_the_phrase_repeats_and_a_new_clip_seed_changes_it() {
     let steps = sat_modules::gen_steps(h.doc(), m, c).unwrap();
     assert!(shown.iter().all(|n| steps.pitches[(n.start.0 / steps.rate.0) as usize] == n.pitch));
     let mut doc = h.doc().clone();
-    doc.clips[&c].seed ^= 0xdead;
+    doc.clips.get_mut(&c).unwrap().seed ^= 0xdead;
     assert_ne!(sat_modules::effective_notes(&doc, m, c), shown);
 }
 

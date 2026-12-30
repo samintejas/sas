@@ -80,7 +80,7 @@ pub fn note_track_ops(
     if let Some(src) = src {
         let (roll, op) = sat_modules::add_module(doc, src, sat_modules::PIANO_ROLL, (0.0, 0.0));
         ops.push(op);
-        ops.extend(sat_modules::play_ops(doc, track, roll, clip));
+        ops.extend(sat_modules::play_ops(&crate::arrange_edit::Batch::after(doc, &ops), track, roll, clip));
         ops.extend(t.curves);
         ops.push(Op::WritePattern { module: roll, clip, notes: t.notes.into_iter().collect() });
     }

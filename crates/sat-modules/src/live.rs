@@ -8,17 +8,17 @@
 //! it (sample and hold per note, like hardware sequencers do with CV on a
 //! knob).
 //!
-//! A track's live knobs (at most [`MAX_KNOBS`]) span one space of
+//! A clip's live knobs (at most [`MAX_KNOBS`]) span one space of
 //! settings, at most [`MAX_VARIANTS`] together: each knob's reach split into
 //! levels (the whole numbers it reaches, or evenly spread positions).
 
-use sat_doc::{ClipId, Document, ModRouteId, ModuleId, Op, ParamTarget, Polarity, TrackId, ZoneKind};
+use sat_doc::{ClipId, Document, ModRouteId, ModuleId, Op, ParamTarget, Polarity, ZoneKind};
 
 use crate::spec::ParamSpec;
 
-/// Most settings of a track's live knobs together (bits of a note's mask).
+/// Most settings of a clip's live knobs together (bits of a note's mask).
 pub const MAX_VARIANTS: usize = 64;
-/// Most live knobs on a track.
+/// Most live knobs in a clip.
 pub const MAX_KNOBS: usize = 2;
 /// Most levels a continuous knob is split into.
 const CONTINUOUS_LEVELS: usize = 16;
@@ -49,7 +49,7 @@ pub struct LiveKnob {
     pub stride: usize,
 }
 
-/// A track's live knobs and how many settings they span.
+/// A clip's live knobs and how many settings they span.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Space {
     /// The knobs.
@@ -80,11 +80,14 @@ pub fn polarity(doc: &Document, r: &sat_doc::ModRoute) -> (f32, f32) {
     }
 }
 
-/// The live knobs of `track`: routes onto its generators' knobs.
-pub fn space(doc: &Document, track: TrackId) -> Space {
-    let Some(zone) = doc.tracks.get(&track).and_then(|t| t.source_zone) else { return one() };
+/// The live knobs of `clip`: routes onto the knobs of the generators it
+/// has.
+pub fn space(doc: &Document, clip: ClipId) -> Space {
+    let track = doc.clips.get(&clip).map(|c| c.track);
+    let Some(zone) = track.and_then(|t| doc.tracks.get(&t)).and_then(|t| t.source_zone) else { return one() };
     let mut routes: Vec<&sat_doc::ModRoute> = doc
         .routes_on(zone)
+        .filter(|r| doc.in_clip(r.module, clip))
         .filter(|r| doc.modules.get(&r.module).is_some_and(|m| crate::generating(m) && takes_live(&m.kind, &r.param)))
         .collect();
     routes.sort_by_key(|r| r.id);
@@ -219,8 +222,7 @@ impl Space {
 /// Does `clip` play live (a source it plays has a live knob, or a clock
 /// steps through it)?
 pub fn clip_is_live(doc: &Document, clip: ClipId) -> bool {
-    let Some(c) = doc.clips.get(&clip) else { return false };
-    let s = space(doc, c.track);
+    let s = space(doc, clip);
     crate::clip_sources(doc, clip)
         .into_iter()
         .any(|m| s.plays_live(doc, m) || crate::clocked::clocked_by(doc, m).is_some())

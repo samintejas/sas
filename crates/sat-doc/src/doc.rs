@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::id::*;
 use crate::model::*;
+use crate::shelf::Shelf;
 
 /// Tempo of a new project.
 pub const DEFAULT_BPM: f32 = 120.0;
@@ -33,11 +34,11 @@ pub struct Document {
     #[serde(alias = "grids")]
     pub zones: OrdMap<ZoneId, Zone>,
     /// All modules.
-    pub modules: OrdMap<ModuleId, Module>,
+    pub modules: Shelf<ModuleId, Module>,
     /// All cables.
     pub cables: OrdMap<CableId, Cable>,
     /// All clips.
-    pub clips: OrdMap<ClipId, Clip>,
+    pub clips: Shelf<ClipId, Clip>,
     /// Patterns keyed by (source module, clip).
     #[serde(with = "entries")]
     pub patterns: OrdMap<(ModuleId, ClipId), Pattern>,
@@ -139,9 +140,9 @@ impl Document {
             root: Vector::new(),
             tracks: OrdMap::unit(master, master_track),
             zones: OrdMap::unit(master_fx, fx),
-            modules: OrdMap::new(),
+            modules: Shelf::new(),
             cables: OrdMap::new(),
-            clips: OrdMap::new(),
+            clips: Shelf::new(),
             patterns: OrdMap::new(),
             placements: OrdMap::new(),
             scenes: Vector::new(),

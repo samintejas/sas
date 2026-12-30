@@ -15,7 +15,8 @@ Phase 2 (shell + arrange) is done: the app opens, plays, mixes and saves a
 project file end to end. Phase 3 (source grid) is done: notes are edited
 in the piano roll or the euclid sequencer (any number of lanes, with hand
 edits over them; it replaced the drum sequencer) and heard while the set plays, and each track's source grid shows its
-modules and the clip dock, where cables decide which module feeds each clip.
+modules. Every clip owns its note modules: a new clip or a copy gets its own to
+change, while the instrument and the effects belong to the track.
 Note processors (transpose, scale, chord, arp, chance, velocity, merge) chain
 between a source and its clip: the clip plays the chain's output while its
 editor edits the notes at the head of the chain.
@@ -292,7 +293,9 @@ the budget the demo set takes, per callback size:
 | scale and groove modules: project, own | use the setting the whole song shares (a change in one shows in every module set to project), or one for this patch only, which starts as a copy |
 | scale module: click a key, its root and scale, notes: stay or move | set the scale; with move, the notes already written keep their step of the scale when it changes. The piano roll, the chord builder and the turing follow the track's scale module, or else the project's scale |
 | groove module: its name, drag a step, its knobs | pick a groove (straight, mpc, swing, late snare…) or take the timing and accents of the picked clip; place each sixteenth later or earlier, louder or softer; pull notes onto the grid first, and set how much of the timing, accents and chance to use |
-| patch: the dot on a note module | switch it on or off in the picked clip: a generator stops playing, a note effect lets the notes through as they are |
+| patch: the dot on a note effect | let the picked clip's notes through as they are, or change them again |
+| patch: pick another clip (in the song, or from the name at the bottom left) | the patch shows that clip's own note modules beside the track's instrument and effects. A knob, a cable or another module there changes that clip only; the instrument and the effects are the same for every clip of the track |
+| patch: with several clips of a track selected | a knob of a note module turns in all of them that have that module (the name at the bottom left says how many) |
 | the length button in a note editor's header, or right-click a clip: clip settings | a card with the clip's length, loop and launch settings, and capture to piano roll: write down what a generator plays as notes to edit, and switch it off in this clip; write the groove into the notes does the same with a groove |
 | double-click a mixer strip, a track header or a session column header | open that track's grid (double-click opens a track's instrument, a bus's fx) |
 | click a mixer strip while a patch is shown | the patch follows to that track |
@@ -337,7 +340,7 @@ the budget the demo set takes, per callback size:
 | right-click a clip: export as midi…, audio to midi… | write a notes clip as a MIDI file; write down what an audio clip plays on a new track |
 | click a clip, the ruler, a group's chevron | edit it in the piano roll, move the playhead, fold the group |
 | arrange: click, Shift- or Ctrl-click a clip | select it, add it to the selection or take it out |
-| arrange: drag a clip, drag its left or right edge | move the selection along the timeline and up or down to other tracks (a notes clip moved to another track takes its notes into that track's piano roll or euclid; an audio clip takes its takes and comp), trim or extend it (a looping clip repeats, a one-shot stops at its ends); both snap to the toolbar's snap (1 bar, 1 beat, 1/8, 1/16, off), Alt trims off the grid. A clip dropped over others trims or replaces what is under it |
+| arrange: drag a clip, drag its left or right edge | move the selection along the timeline and up or down to other tracks (a notes clip moved to another track takes its note modules along and plays that track's instrument; an audio clip takes its takes and comp), trim or extend it (a looping clip repeats, a one-shot stops at its ends); both snap to the toolbar's snap (1 bar, 1 beat, 1/8, 1/16, off), Alt trims off the grid. A clip dropped over others trims or replaces what is under it |
 | arrange: drag on empty timeline, click empty timeline | draw a time selection over the tracks you drag across (the clips in it are selected; Shift adds), set the insert point (and the playhead, when stopped) |
 | arrange: drag the loop brace in the ruler, under the sections | move an edge, move the whole loop, or drag outside it to draw a new loop; click the brace to turn the loop on or off |
 | arrange: Alt-drag a clip, Ctrl+D | drag copies (the originals stay), duplicate the selection (or the time selection) right after itself; a copy is a clip of its own playing the same notes or audio |

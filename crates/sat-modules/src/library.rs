@@ -547,8 +547,8 @@ impl Pattern {
     }
 
     /// Ops that add it to `track` as a new looping clip, in bars `bar` long.
-    /// Its notes come from the track's piano roll, or a generator of its own
-    /// at `pos` (other clips don't play it). Returns the clip too.
+    /// Its notes come from a module of its own at `pos` (or the piano roll
+    /// no clip has yet). Returns the clip too.
     pub fn ops(&self, doc: &Document, track: TrackId, bar: Ticks, pos: (f32, f32)) -> Option<(ClipId, Vec<Op>)> {
         let t = doc.tracks.get(&track).filter(|t| t.kind == TrackKind::Track)?;
         let zone = t.source_zone?;
@@ -564,7 +564,7 @@ impl Pattern {
             looped: true,
             seed: 1,
         }];
-        let roll = doc.modules_on(zone).find(|m| m.kind == crate::PIANO_ROLL).map(|m| m.id);
+        let roll = doc.modules_on(zone).find(|m| m.kind == crate::PIANO_ROLL && m.clip.is_none()).map(|m| m.id);
         let module = match roll.filter(|_| kind == crate::PIANO_ROLL) {
             Some(m) => m,
             None => {
@@ -741,6 +741,9 @@ pub fn insert_after(doc: &Document, after: &Module, new: ModuleId, kind: &str) -
     let zone = doc.zones.get(&after.zone)?;
     let out = PortRef::new(after.id, from.key);
     let mut ops = Vec::new();
+    if after.clip.is_some() {
+        ops.push(Op::SetModuleClip { module: new, clip: after.clip });
+    }
     let new_out = PortRef::new(new, output);
     for k in doc.cables.values().filter(|k| k.from == out) {
         let Endpoint::Port(to) = &k.to else { continue };

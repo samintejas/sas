@@ -29,7 +29,9 @@ fn copy(doc: &Document, clip: ClipId) -> Option<(ClipId, Vec<Op>)> {
 pub fn bring_back(from: &Document, clip: ClipId, doc: &Document) -> Vec<Op> {
     let Some(c) = from.clips.get(&clip) else { return Vec::new() };
     let id = clip;
-    let there = |m: &ModuleId| doc.modules.contains_key(m);
+    let modules = sat_modules::own::bring_back(from, clip, doc);
+    let back = |m: &ModuleId| from.modules.get(m).is_some_and(|m| m.clip == Some(clip));
+    let there = |m: &ModuleId| doc.modules.contains_key(m) || back(m);
     let mut ops = vec![Op::AddClip {
         id,
         track: c.track,
@@ -39,6 +41,7 @@ pub fn bring_back(from: &Document, clip: ClipId, doc: &Document) -> Vec<Op> {
         looped: c.looped,
         seed: c.seed,
     }];
+    ops.extend(modules);
     if c.audio.is_some() {
         ops.push(Op::SetClipAudio { clip, audio: c.audio.clone() });
     }
@@ -47,7 +50,9 @@ pub fn bring_back(from: &Document, clip: ClipId, doc: &Document) -> Vec<Op> {
         ops.push(Op::SetClipAuto { clip, target: c.auto.clone() });
     }
     // (of a module that is gone, nothing is left to set)
-    let has = |t: &ParamTarget| doc.base_value(t).is_some();
+    let has = |t: &ParamTarget| {
+        doc.base_value(t).is_some() || matches!(t, ParamTarget::Module { module, .. } if back(module))
+    };
     let envelopes = c.envelopes.iter().filter(|(t, _)| has(t));
     ops.extend(envelopes.map(|(t, p)| Op::SetClipEnvelope { clip, target: t.clone(), points: p.clone() }));
     let snapshot = c.snapshot.iter().filter(|(t, _)| has(t));

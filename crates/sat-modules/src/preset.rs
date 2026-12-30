@@ -155,12 +155,14 @@ pub fn capture(doc: &Document, ids: &[ModuleId], name: &str) -> Preset {
     Preset { name: name.to_string(), modules, cables, routes, knobs, ports }
 }
 
-/// Every module of `track`'s zones.
-pub fn track_modules(doc: &Document, track: TrackId) -> Vec<ModuleId> {
+/// Every module of `track`'s zones that `clip` plays through: the track's
+/// own and that clip's.
+pub fn track_modules(doc: &Document, track: TrackId, clip: Option<ClipId>) -> Vec<ModuleId> {
     let Some(t) = doc.tracks.get(&track) else { return Vec::new() };
     let zones: Vec<ZoneId> =
         t.source_zone.into_iter().chain(t.instrument_zone).chain(t.fx_zones.iter().copied()).collect();
-    doc.modules.values().filter(|m| zones.contains(&m.zone)).map(|m| m.id).collect()
+    let ours = |m: &&Module| zones.contains(&m.zone) && (m.clip.is_none() || m.clip == clip);
+    doc.modules.values().filter(ours).map(|m| m.id).collect()
 }
 
 /// The zone of `track` a module kind goes in.
@@ -300,7 +302,7 @@ mod tests {
         let r = ModRoute::new(rid, ig, PortRef::new(lfo, "out"), ids[2], "cutoff", 0.4);
         h.apply("route", [Op::SetModRoute { id: rid, route: Some(r) }]).unwrap();
         let doc = h.doc().clone();
-        let p = capture(&doc, &track_modules(&doc, a), "wobble bass");
+        let p = capture(&doc, &track_modules(&doc, a, None), "wobble bass");
         let p = from_json(&to_json(&p)).unwrap();
         assert_eq!(p.name, "wobble bass");
         assert_eq!(p.routes.len(), 1);
