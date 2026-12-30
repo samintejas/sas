@@ -234,9 +234,13 @@ pub fn graph_of(kind: &str) -> Option<Graph> {
 }
 
 /// The parameters a card shows, in order: the generators keep the rest for
-/// their editors.
-fn shown(kind: &str) -> Vec<&'static str> {
+/// their editors. A note split shows the ranges of its `n` outputs.
+fn shown(kind: &str, n: usize) -> Vec<&'static str> {
     match kind {
+        sat_modules::instrument::NOTE_SPLIT => {
+            let all = sat_modules::params_of(kind).iter().map(|s| s.key);
+            all.filter(|k| sat_modules::instrument::split_knob(k).is_none_or(|i| i < n)).collect()
+        }
         sat_modules::EUCLID => vec!["steps", "hits", "rot", "acc", "note"],
         sat_modules::TURING => vec!["change", "steps", "low", "range", "dens", "gate"],
         sat_modules::chords::CHORD_BUILDER => vec!["voicing", "rhythm", "strum", "octave", "gate", "vel"],
@@ -258,12 +262,16 @@ struct Parts {
     segs: Vec<(&'static str, Glyphs, f64)>,
     drops: Vec<(&'static str, f64)>,
     knobs: Vec<&'static str>,
+    /// Most knobs side by side.
+    row: usize,
 }
 
-fn parts(kind: &str) -> Parts {
-    let mut out = Parts { segs: Vec::new(), drops: Vec::new(), knobs: Vec::new() };
+fn parts(kind: &str, n: usize) -> Parts {
+    // a note split's ranges stand two to a row
+    let row = if kind == sat_modules::instrument::NOTE_SPLIT { 4 } else { 5 };
+    let mut out = Parts { segs: Vec::new(), drops: Vec::new(), knobs: Vec::new(), row };
     let longest = |names: &[&str]| names.iter().map(|n| n.chars().count()).max().unwrap_or(0) as f64;
-    for key in shown(kind) {
+    for key in shown(kind, n) {
         let Some(s) = sat_modules::spec(kind, key) else { continue };
         match s.unit {
             Unit::Choice(names) if names.len() <= 4 => {
@@ -308,8 +316,9 @@ impl Parts {
     /// Knobs in a row, and rows of them.
     fn rows(&self, graph: bool) -> (usize, usize) {
         let n = self.knobs.len();
-        let rows = if graph || n <= 5 { 1 } else { n.div_ceil(5).max(2) };
-        (n.div_ceil(rows).max(1), rows)
+        let rows = if graph || n <= self.row { 1 } else { n.div_ceil(self.row) };
+        let per = if self.row < 5 && rows > 1 { self.row } else { n.div_ceil(rows).max(1) };
+        (per, rows)
     }
 }
 
@@ -350,7 +359,7 @@ fn sound_face(kind: &str, x0: f64, x1: f64, y: f64) -> Vec<Control> {
     let c = |ctl, key, rect| Control { ctl, key, rect };
     let mid = x0 + SOUND_W;
     let mut out = Vec::new();
-    let parts = parts(kind);
+    let parts = parts(kind, 0);
     if kind == sat_modules::instrument::WAVETABLE {
         out.push(c(Ctl::Drop, "table", Rect::new(x0, y, x0 + 84.0, y + SEG_H)));
         out.push(c(Ctl::Load, "", Rect::new(x0 + 88.0, y, mid, y + SEG_H)));
@@ -361,7 +370,7 @@ fn sound_face(kind: &str, x0: f64, x1: f64, y: f64) -> Vec<Control> {
         out.push(c(Ctl::Seg(Glyphs::Text), "mode", Rect::new(x0, y + FULL - SEG_H, mid, y + FULL)));
     }
     let (first, step) = (y + 6.0, FULL - KNOB_ROW_H - 10.0);
-    for (i, row) in parts.knobs.chunks(4).enumerate() {
+    for (i, row) in parts.knobs.chunks(parts.knobs.len().div_ceil(2)).enumerate() {
         knob_row(&mut out, row, mid + 8.0, x1, first + step * i as f64, false);
     }
     out
@@ -378,7 +387,7 @@ fn euclid_face(x0: f64, x1: f64, y: f64) -> Vec<Control> {
     let top = FULL - KNOB_ROW_H - GAP;
     let mut out =
         vec![g(Graph::Dial, Rect::new(x0, y, x0 + FULL, y + FULL)), g(Graph::Notes, Rect::new(mid, y, x1, y + top))];
-    knob_row(&mut out, &shown(sat_modules::EUCLID), mid, x1, y + top + GAP, false);
+    knob_row(&mut out, &shown(sat_modules::EUCLID, 0), mid, x1, y + top + GAP, false);
     out
 }
 
@@ -445,20 +454,34 @@ fn groove_face(x0: f64, x1: f64, y: f64) -> Vec<Control> {
     out
 }
 
-/// The width of a module's face.
-pub fn width(kind: &str) -> f64 {
+/// The width of `m`'s face.
+pub fn width(m: &Module) -> f64 {
+    width_of(&m.kind, count(m))
+}
+
+/// How many plugin knobs or note split outputs `m` has.
+fn count(m: &Module) -> usize {
+    if m.kind == sat_modules::instrument::NOTE_SPLIT {
+        sat_modules::instrument::split_outs(m)
+    } else {
+        m.plugin_knobs.len()
+    }
+}
+
+fn width_of(kind: &str, n: usize) -> f64 {
     use sat_modules::instrument as ins;
     match kind {
         _ if hosts_plugin(kind) => return PLUGIN_CELL * PLUGIN_ROW as f64,
         SCALE => return 184.0,
         GROOVE => return 352.0,
-        ins::WAVETABLE | ins::SAMPLER => return SOUND_W + 8.0 + CELL * 4.0,
+        ins::WAVETABLE => return SOUND_W + 8.0 + CELL * 4.0,
+        ins::SAMPLER => return SOUND_W + 8.0 + CELL * 5.0,
         ins::LFO | sat_modules::fx::FX_LFO => return 108.0 + CELL * 2.0,
         sat_modules::EUCLID => return FULL + GAP + CELL * 5.0,
         sat_modules::PIANO_ROLL => return 232.0,
         _ => {}
     }
-    let p = parts(kind);
+    let p = parts(kind, n);
     let graph = graph_of(kind).is_some();
     let knobs = p.rows(graph).0 as f64 * if p.knobs.is_empty() { 0.0 } else { CELL };
     let w = if p.split() || p.knobs.is_empty() { p.flat().max(knobs) } else { p.left() + knobs };
@@ -469,10 +492,11 @@ pub fn width(kind: &str) -> f64 {
 
 /// The height of `m`'s face.
 pub fn height(m: &Module) -> f64 {
-    height_of(&m.kind, m.plugin_knobs.len())
+    height_of(&m.kind, count(m))
 }
 
-/// The height of a face of `kind`, with `n` knobs for a plugin.
+/// The height of a face of `kind`, with `n` knobs for a plugin or outputs for
+/// a note split.
 fn height_of(kind: &str, n: usize) -> f64 {
     match kind {
         _ if hosts_plugin(kind) => {
@@ -486,7 +510,7 @@ fn height_of(kind: &str, n: usize) -> f64 {
     if graph_of(kind).is_some() {
         return FULL + 4.0;
     }
-    let p = parts(kind);
+    let p = parts(kind, n);
     let rows = if p.knobs.is_empty() { 0 } else { p.rows(false).1 };
     let split = if p.split() || rows == 0 { SEG_H + GAP } else { 0.0 };
     rows as f64 * KNOB_ROW_H + split + 6.0
@@ -494,7 +518,7 @@ fn height_of(kind: &str, n: usize) -> f64 {
 
 /// Lays `m`'s face out between `x0` and `x1`, from `y`.
 pub fn layout(m: &Module, x0: f64, x1: f64, y: f64) -> Vec<Control> {
-    let mut out = layout_of(&m.kind, m.plugin_knobs.len(), x0, x1, y);
+    let mut out = layout_of(&m.kind, count(m), x0, x1, y);
     if sat_modules::synced(m) {
         let timed = sat_modules::timed(&m.kind);
         for c in out.iter_mut().filter(|c| Some(c.key) == timed) {
@@ -534,7 +558,7 @@ fn layout_of(kind: &str, n: usize, x0: f64, x1: f64, y: f64) -> Vec<Control> {
         _ => {}
     }
     let mut out = Vec::new();
-    let parts = parts(kind);
+    let parts = parts(kind, n);
     let graph = graph_of(kind);
     let (per, rows) = parts.rows(graph.is_some());
     let bare = parts.knobs.is_empty() && parts.left() == 0.0;
@@ -1005,7 +1029,7 @@ mod tests {
             if !has_face(k) {
                 continue;
             }
-            let w = width(k);
+            let w = width_of(k, 7);
             let c = layout_of(k, 7, 0.0, w, 0.0);
             // every parameter has a control, but for the generators', whose
             // editors have the rest
@@ -1017,7 +1041,9 @@ mod tests {
             ]
             .contains(k);
             for s in sat_modules::params_of(k).iter().filter(|_| whole) {
-                let shared = share(k, Rect::new(0.0, 0.0, 156.0, 24.0)).is_some_and(|c| c.key == s.key)
+                let hidden = instrument::split_knob(s.key).is_some_and(|i| i >= 7);
+                let shared = hidden
+                    || share(k, Rect::new(0.0, 0.0, 156.0, 24.0)).is_some_and(|c| c.key == s.key)
                     || s.key == LEN && sat_modules::timed(k).is_some()
                     || *k == instrument::CURVE && crate::display::POINTS.contains(&s.key);
                 assert!(shared || c.iter().any(|c| c.key == s.key), "{k}.{}", s.key);
@@ -1029,12 +1055,30 @@ mod tests {
                     assert!(o.width() <= 0.5 || o.height() <= 0.5, "{k}: {a:?} {b:?}");
                 }
             }
-            assert!(w <= 420.0, "{k} is {w} wide");
+            assert!(w <= 450.0, "{k} is {w} wide");
         }
-        let has = |k: &str, ctl| layout_of(k, 7, 0.0, width(k), 0.0).iter().any(|c| c.ctl == ctl);
+        let has = |k: &str, ctl| layout_of(k, 7, 0.0, width_of(k, 7), 0.0).iter().any(|c| c.ctl == ctl);
         assert!(has("adsr", Ctl::Graph(Graph::Adsr)));
         assert!(has("filter", Ctl::Seg(Glyphs::Filter)));
         assert!(has("vco", Ctl::Seg(Glyphs::Wave)));
         assert!(has(sat_modules::EUCLID, Ctl::Graph(Graph::Dial)));
+    }
+
+    #[test]
+    fn a_note_split_shows_the_ranges_of_its_outputs() {
+        use sat_modules::instrument as ins;
+        let mut h = sat_doc::History::new(sat_doc::Document::new(1), 4);
+        let (track, op) = sat_doc::Op::add_track("t", None, 0);
+        h.apply("track", [op]).unwrap();
+        let zone = h.doc().tracks[&track].instrument_zone.unwrap();
+        let (split, op) = sat_modules::add_module(h.doc(), zone, ins::NOTE_SPLIT, (0.0, 0.0));
+        h.apply("split", [op]).unwrap();
+        let mut m = h.doc().modules[&split].clone();
+        for n in [1, 4, 16] {
+            m.params.insert(ins::OUTPUTS.into(), n as f32);
+            let face = layout(&m, 0.0, width(&m), 0.0);
+            assert_eq!(face.len(), 2 * n + 1, "{n} outputs");
+            assert!(face.iter().all(|c| c.rect.y1 <= height(&m) + 0.5));
+        }
     }
 }

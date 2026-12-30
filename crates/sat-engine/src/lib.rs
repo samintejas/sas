@@ -18,6 +18,8 @@
 #![warn(missing_docs)]
 
 mod automation;
+mod bits;
+pub use bits::Live;
 mod bus;
 mod control;
 mod fx;
@@ -44,12 +46,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 pub use automation::{AutoCurve, AutoPoint, Automation};
-pub use bus::{BUS_DELAY, BUSES, Buses, MAX_BUS_SENDS};
-pub use fx::{External, FX_PARAMS, Fx, FxKind, FxModule, MAX_FX, MAX_FX_REGS, OWN_SIGNAL};
+pub use bus::{BUS_DELAY, Buses};
+pub use fx::{External, FX_PARAMS, Fx, FxKind, FxModule, OWN_SIGNAL};
 pub use instrument::{
-    ANY_FEED, BACK_DELAY, CV_FEED, ClockIn, FEEDBACK_DELAY, Instrument, Keys, LiveKnob, MAX_BACK, MAX_BUS_READS,
-    MAX_EXPORTS, MAX_FEEDBACK, MAX_LANES, MAX_LAYERS, MAX_MODS, MAX_OUTS, MAX_PARAMS, MAX_REGS, MAX_ROUTES, MAX_VOICES,
-    MOD_TICK, ModTap, NONE, Patch, Pulse, Returns, Route, Taps, VKind, VModule, pitch_range,
+    ANY_FEED, BACK_DELAY, BUS_SIGNAL, CV_FEED, ClockIn, FEEDBACK_DELAY, Instrument, Keys, LiveKnob, MAX_OUTS,
+    MAX_PARAMS, MAX_VOICES, MOD_TICK, ModTap, NONE, Patch, Pick, Pulse, Reg, Returns, Route, Taps, VKind, VModule,
+    pitch_range,
 };
 pub use metronome::ClickGrid;
 pub use midi_in::{LiveTargets, MAX_LIVE_TARGETS, MidiIn};
@@ -65,7 +67,7 @@ pub use schedule::{
     Alarm, Buf, Meter, NodeId, NodeKind, Param, Schedule, ScheduleBuilder, ScheduleError, Strip, db_to_gain,
 };
 pub use schedule::{AutoClips, AutoSpan, ClipAuto, ClipEnvelope, LaneLaunch, MOD_TERMS, ModCurve, ParamAuto, ParamMod};
-pub use sequencer::{Clocked, LaunchAt, MAX_CLOCKS, SessionClip};
+pub use sequencer::{Clocked, LaunchAt, SessionClip};
 pub use synth::{NoteEvent, NoteExpr, Rolled, Synth, SynthParam, Wave};
 pub use touch::{TOUCH_DIMS, TouchCurves};
 pub use transport::{PlugEvent, Transport};
@@ -873,7 +875,7 @@ mod live_tests {
         e.midi(note(60, false));
         e.midi(note(67, false));
         assert!(settle(&mut e) < 1e-3, "both released on their own synth");
-        assert_eq!(LiveTargets::new((0..40).map(NodeId)).nodes().len(), MAX_LIVE_TARGETS);
+        assert_eq!(LiveTargets::new((0..100).map(NodeId)).nodes().len(), MAX_LIVE_TARGETS);
     }
 }
 

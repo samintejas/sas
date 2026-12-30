@@ -15,7 +15,7 @@ use crate::transport::{PlugEvent, Transport};
 use crate::{NoteEvent, Rolled};
 
 /// Most notes held at once.
-const MAX_HELD: usize = 64;
+const MAX_HELD: usize = 128;
 /// Most events in one block. The last few are kept for releases.
 pub(crate) const MAX_EVENTS: usize = 512;
 /// Events kept free for releases: one for each note held.

@@ -59,7 +59,7 @@ pub struct Clocked {
     /// See `from`.
     pub until: i64,
     /// Which of the instrument's clocks plays it.
-    pub clock: u8,
+    pub clock: u16,
     /// Its count starts here; otherwise it carries on from the part before.
     pub restart: bool,
     /// Steps in a round (at least 1).
@@ -71,10 +71,11 @@ pub struct Clocked {
     pub notes: Vec<(u32, NoteEvent)>,
 }
 
-/// Most clocks a track's sources have.
-pub const MAX_CLOCKS: usize = 8;
-/// Most notes waiting for their place inside a step.
+/// Room for notes waiting for their place inside a step, on top of
+/// [`STEPS_AHEAD`] times what the clocks' fullest steps have.
 const WAITING: usize = 64;
+/// See [`WAITING`].
+const STEPS_AHEAD: usize = 4;
 /// A pulse this long after the last (samples) says nothing of the pace.
 const SLOWEST: i64 = 48_000 * 20;
 
@@ -90,16 +91,6 @@ struct Count {
     /// A pulse, and a reset, come this sample.
     tick: bool,
     reset: bool,
-}
-
-/// The notes waiting for their place in a step.
-#[derive(Debug, Clone)]
-struct Waiting([Option<(i64, NoteEvent)>; WAITING]);
-
-impl Default for Waiting {
-    fn default() -> Waiting {
-        Waiting([None; WAITING])
-    }
 }
 
 /// What happens at a sample.
@@ -135,10 +126,12 @@ pub(crate) struct Sequencer {
     expect: Option<i64>,
     /// What the clocks play in the arrangement.
     clocked: Vec<Clocked>,
-    counts: [Count; MAX_CLOCKS],
+    /// Where each clock is: as many as the parts name.
+    counts: Box<[Count]>,
     /// Any clock had a pulse or a reset since the last sample.
     ticked: bool,
-    waiting: Box<Waiting>,
+    /// The notes waiting for their place in a step.
+    waiting: Box<[Option<(i64, NoteEvent)>]>,
     /// The first sample a waiting note is due.
     due: Option<i64>,
     /// The node was just replaced: the counts carry on over the gap.
@@ -146,7 +139,7 @@ pub(crate) struct Sequencer {
 }
 
 fn tidy(parts: &mut Vec<Clocked>) {
-    parts.retain(|p| p.count > 0 && (p.clock as usize) < MAX_CLOCKS);
+    parts.retain(|p| p.count > 0);
     for p in parts.iter_mut() {
         p.notes.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.at.cmp(&b.1.at)).then(a.1.pitch.cmp(&b.1.pitch)));
     }
@@ -170,12 +163,37 @@ impl Sequencer {
             tidy(&mut c.clocked);
         }
         self.clips = clips;
+        self.make_room();
+    }
+
+    /// Room for every clock and what waits inside its steps.
+    fn make_room(&mut self) {
+        let parts = || self.clips.iter().flat_map(|c| &c.clocked).chain(&self.clocked);
+        let clocks = parts().map(|p| p.clock as usize + 1).max().unwrap_or(0);
+        let mut full = vec![0; clocks];
+        for p in parts() {
+            for step in p.notes.chunk_by(|a, b| a.0 == b.0) {
+                let late = step.iter().filter(|(_, e)| e.at > 0).count();
+                full[p.clock as usize] = late.max(full[p.clock as usize]);
+            }
+        }
+        self.counts = vec![Count::default(); clocks].into();
+        self.waiting =
+            vec![None; if clocks == 0 { 0 } else { WAITING + STEPS_AHEAD * full.iter().sum::<usize>() }].into();
+    }
+
+    /// Control lanes its notes play on.
+    pub(crate) fn lanes(&self) -> usize {
+        let clocked = self.clips.iter().flat_map(|c| &c.clocked).chain(&self.clocked);
+        let notes = self.events.iter().chain(self.clips.iter().flat_map(|c| &c.events));
+        notes.chain(clocked.flat_map(|p| p.notes.iter().map(|(_, e)| e))).map(|e| e.lane as usize).max().unwrap_or(0)
     }
 
     /// What the clocks play in the arrangement.
     pub(crate) fn set_clocked(&mut self, mut parts: Vec<Clocked>) {
         tidy(&mut parts);
         self.clocked = parts;
+        self.make_room();
     }
 
     /// Clock `c` has a pulse this sample (call before [`Sequencer::step`]).
@@ -197,7 +215,7 @@ impl Sequencer {
     /// Drops the notes waiting inside a step.
     fn drop_waiting(&mut self) {
         if self.due.take().is_some() {
-            self.waiting.0 = [None; WAITING];
+            self.waiting.fill(None);
         }
     }
 
@@ -214,10 +232,15 @@ impl Sequencer {
         });
         self.expect = None;
         self.crel = None;
-        self.counts = old.counts;
+        for (c, o) in self.counts.iter_mut().zip(&old.counts) {
+            *c = *o;
+        }
         // (copied in place: this runs on the audio thread)
-        self.waiting.0 = old.waiting.0;
-        self.due = old.due;
+        self.due = None;
+        for (slot, o) in self.waiting.iter_mut().zip(old.waiting.iter().filter(|w| w.is_some())) {
+            *slot = *o;
+            self.due = o.map(|(d, _)| self.due.map_or(d, |n| n.min(d)));
+        }
         self.carry = true;
     }
 
@@ -253,7 +276,7 @@ impl Sequencer {
             for c in &mut self.counts {
                 c.last = c.last.map(|t| t - by);
             }
-            for (t, _) in self.waiting.0.iter_mut().flatten() {
+            for (t, _) in self.waiting.iter_mut().flatten() {
                 *t -= by;
             }
             self.due = self.due.map(|t| t - by);
@@ -302,7 +325,7 @@ impl Sequencer {
     pub(crate) fn begin(&mut self, pos: Option<i64>, len: usize) -> bool {
         let mut jumped = false;
         if self.starts(pos) {
-            self.counts = Default::default();
+            self.counts.fill(Count::default());
             self.drop_waiting();
         }
         self.carry = false;
@@ -327,7 +350,7 @@ impl Sequencer {
         }
         if self.due.is_some_and(|d| d <= t) {
             let mut next: Option<i64> = None;
-            for slot in &mut self.waiting.0 {
+            for slot in &mut self.waiting {
                 match slot {
                     Some((d, e)) if *d <= t => {
                         cue(Cue::Start(e));
@@ -383,7 +406,7 @@ impl Sequencer {
                     let e = NoteEvent { at: scaled(e.at), len: scaled(e.len).max(1), ..*e };
                     if e.at <= 0 {
                         cue(Cue::Start(&e));
-                    } else if let Some(slot) = self.waiting.0.iter_mut().find(|s| s.is_none()) {
+                    } else if let Some(slot) = self.waiting.iter_mut().find(|s| s.is_none()) {
                         let d = t + e.at;
                         *slot = Some((d, e));
                         self.due = Some(self.due.map_or(d, |n| n.min(d)));
@@ -490,7 +513,7 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed: 0,
-            live: 0,
+            live: Default::default(),
             set: 0,
             curves: 0,
             into: 0,

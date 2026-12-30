@@ -9,10 +9,6 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::instrument::POLY_BLOCK;
 
-/// Buses a project has.
-pub const BUSES: usize = 8;
-/// Most sends writing to the buses, over all tracks.
-pub const MAX_BUS_SENDS: usize = 32;
 /// How late a receive hears its bus, in samples: one internal block. The
 /// schedule runs at most this many samples at a time while buses are used.
 pub const BUS_DELAY: usize = POLY_BLOCK;
@@ -27,16 +23,14 @@ const RING: usize = 2 * BUS_DELAY;
 #[derive(Debug)]
 pub struct Buses {
     /// The bus of each lane.
-    lanes: Box<[u8]>,
+    lanes: Box<[u16]>,
     data: Box<[AtomicU32]>,
     at: AtomicU64,
 }
 
 impl Buses {
-    /// Buses written by sends to `lanes` (the bus of each send, at most
-    /// [`MAX_BUS_SENDS`]), all silent.
-    pub fn new(mut lanes: Vec<u8>) -> Buses {
-        lanes.truncate(MAX_BUS_SENDS);
+    /// Buses written by sends to `lanes` (the bus of each send), all silent.
+    pub fn new(lanes: Vec<u16>) -> Buses {
         let data = (0..lanes.len() * 2 * RING).map(|_| AtomicU32::new(0)).collect();
         Buses { lanes: lanes.into(), data, at: AtomicU64::new(0) }
     }

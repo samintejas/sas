@@ -1160,7 +1160,7 @@ fn an_lfo_on_euclid_pulses_plays_the_clip_live() {
     assert!(
         !sat_modules::live::clip_is_live(s.h.doc(), s.bass_clip) || {
             let p = s.h.doc().placements.values().find(|p| p.clip == s.bass_clip).unwrap();
-            placement_notes(s.h.doc(), p).iter().all(|n| n.live == 0)
+            placement_notes(s.h.doc(), p).iter().all(|n| n.live.is_none())
         }
     );
     // a quarter turn: 4 to 20 pulses, picked as each note starts
@@ -1170,10 +1170,61 @@ fn an_lfo_on_euclid_pulses_plays_the_clip_live() {
     assert_eq!(space.knobs[0].values.len(), 17);
     let p = *s.h.doc().placements.values().find(|p| p.clip == s.bass_clip).unwrap();
     let notes = placement_notes(s.h.doc(), &p);
-    assert!(notes.iter().any(|n| n.live != 0), "notes only some settings play");
+    assert!(notes.iter().any(|n| !n.live.is_none()), "notes only some settings play");
     let live = render(s.h.doc(), 96_000);
     assert_ne!(live, plain, "the lfo moves the pulses");
     assert_eq!(live, render(s.h.doc(), 96_000), "deterministic");
+    // five knobs at once, each with levels to go to
+    for key in ["rot", "note", "gate", "vel"] {
+        let id = ModRouteId::new();
+        let route = ModRoute::new(id, src, from.clone(), euclid, key, 0.2);
+        s.h.apply("route", [Op::SetModRoute { id, route: Some(route) }]).unwrap();
+    }
+    let space = sat_modules::live::space(s.h.doc(), s.bass_clip);
+    assert_eq!(space.knobs.iter().map(|k| k.values.len()).collect::<Vec<_>>(), [3; 5]);
+    assert_ne!(render(s.h.doc(), 96_000), live, "the other knobs move too");
+}
+
+#[test]
+fn a_track_plays_as_many_voices_as_its_knob_says() {
+    use sat_modules::instrument as ins;
+    let mut s = song();
+    let g = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    let (ops, ids) = ins::default_patch_ops(g, &[]);
+    s.h.apply("patch", ops).unwrap();
+    let target = ParamTarget::Module { module: ids[0], param: ins::VOICES.into() };
+    let was = render(s.h.doc(), 48_000);
+    assert_eq!(sat_compile::build_patch(s.h.doc(), g).unwrap().0.room, 8);
+    s.h.apply("voices", [Op::SetValue { target: target.clone(), value: 100.0 }]).unwrap();
+    assert_eq!(sat_compile::build_patch(s.h.doc(), g).unwrap().0.room, 100);
+    assert!(sat_modules::shapes_notes(s.h.doc(), &target), "turning it makes room");
+    assert_eq!(render(s.h.doc(), 48_000), was, "voices that don't play add nothing");
+}
+
+#[test]
+fn a_note_split_grows_to_sixteen_outputs() {
+    use sat_modules::instrument as ins;
+    let mut s = song();
+    let g = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    let src = sat_modules::feeds(s.h.doc(), s.bass)[0];
+    let (a, op) = sat_modules::add_module(s.h.doc(), g, ins::BASS_808, (0.0, 0.0));
+    let (split, more) = sat_modules::add_module(s.h.doc(), g, ins::NOTE_SPLIT, (0.0, 300.0));
+    s.h.apply("add", [op]).unwrap();
+    let one = render(s.h.doc(), 48_000);
+    s.h.apply("add", [more]).unwrap();
+    let shown = |h: &History| sat_modules::ports_shown(&h.doc().modules[&split]).len();
+    assert_eq!(shown(&s.h), 5, "four, as ever");
+    let outs = |n| Op::SetValue { target: ParamTarget::Module { module: split, param: ins::OUTPUTS.into() }, value: n };
+    s.h.apply("sixteen", [outs(16.0)]).unwrap();
+    assert_eq!(shown(&s.h), 17);
+    for (a, pa, b) in [(src, "notes", split), (split, "16", a)] {
+        let ops = sat_modules::patch(s.h.doc(), &PortRef::new(a, pa), &PortRef::new(b, "notes"), None).unwrap();
+        s.h.apply("cable", ops).unwrap();
+    }
+    assert_eq!(render(s.h.doc(), 48_000), one, "the last passes every note");
+    // back to four: the cable waits
+    s.h.apply("four", [outs(4.0)]).unwrap();
+    assert_ne!(render(s.h.doc(), 48_000), one);
 }
 
 #[test]
@@ -1242,6 +1293,16 @@ fn a_send_on_one_track_reaches_a_receive_on_another() {
     assert!(sat_modules::shapes_notes(s.h.doc(), &ParamTarget::Module { module: send, param: bus::BUS.into() }));
     set(&mut s.h, send, bus::BUS, 2.0);
     let ducked = render(s.h.doc(), 48_000);
+    // the last of the buses does the same
+    for m in [send, recv] {
+        set(&mut s.h, m, bus::BUS, bus::BUSES as f32 - 1.0);
+    }
+    assert_eq!(render(s.h.doc(), 48_000), ducked);
+    assert_eq!(bus::offered(s.h.doc()), bus::BUSES);
+    for m in [send, recv] {
+        set(&mut s.h, m, bus::BUS, 2.0);
+    }
+    assert_eq!(bus::offered(s.h.doc()), 8);
     assert!(ducked.0.iter().all(|x| x.is_finite()));
     assert!(rms(&ducked.0) < rms(&apart.0) * 0.95, "the kick ducks the bass: {} vs {}", rms(&ducked.0), rms(&apart.0));
     assert_eq!(render(s.h.doc(), 48_000), ducked, "deterministic");
@@ -1779,4 +1840,110 @@ fn forty_clips_each_play_a_euclid_of_their_own() {
     // the last one that plays is heard too
     let at = 38 * 24_000;
     assert!(rms(&render(doc, 39 * 24_000).0[at..]) > 0.001);
+}
+
+#[test]
+fn a_track_has_as_many_clocks_and_modules_as_it_is_given() {
+    use sat_modules::{EUCLID, instrument as ins};
+    let mut s = song();
+    let doc = s.h.doc();
+    let (g, src) = (doc.tracks[&s.bass].instrument_zone.unwrap(), doc.tracks[&s.bass].source_zone.unwrap());
+    let roll = sat_modules::feeds(doc, s.bass)[0];
+    let set = |m, k: &str, v| Op::SetValue { target: ParamTarget::Module { module: m, param: k.into() }, value: v };
+    let cable = |h: &mut History, a: ModuleId, pa: &str, b: ModuleId, pb: &str| {
+        let ops = sat_modules::patch(h.doc(), &PortRef::new(a, pa), &PortRef::new(b, pb), None).unwrap();
+        h.apply("cable", ops).unwrap();
+    };
+    let (ops, ids) = ins::default_patch_ops(g, &[]);
+    s.h.apply("patch", ops).unwrap();
+    let adsr = ids[5];
+    let short = [set(adsr, "a", 0.001), set(adsr, "d", 0.01), set(adsr, "s", 1.0), set(adsr, "r", 0.002)];
+    s.h.apply("short", short).unwrap();
+    s.h.apply("solo", [Op::SetTrackFlag { id: s.bass, flag: TrackFlag::Solo, on: true }]).unwrap();
+    s.h.apply("unplug", sat_modules::unplug_ops(s.h.doc(), roll)).unwrap();
+    // thirty euclids, each stepped by a clock of its own; only the last has notes
+    let mut last = roll;
+    for i in 0..30 {
+        let (clk, op) = sat_modules::add_module(s.h.doc(), g, ins::CLOCK, (0.0, 400.0 + 10.0 * i as f32));
+        s.h.apply("clock", [op, set(clk, "len", sat_dsp::sync::length("1/8"))]).unwrap();
+        let (eu, op) = sat_modules::add_module(s.h.doc(), src, EUCLID, (0.0, 200.0 + 10.0 * i as f32));
+        s.h.apply("euclid", [op, set(eu, "steps", 8.0), set(eu, "hits", 0.0)]).unwrap();
+        s.h.apply("play", sat_modules::play_ops(s.h.doc(), s.bass, eu, s.bass_clip)).unwrap();
+        cable(&mut s.h, clk, "pulse", eu, "clock");
+        last = eu;
+    }
+    s.h.apply("four", [set(last, "hits", 4.0)]).unwrap();
+    let hits = onsets(&render(s.h.doc(), 96_000).0);
+    // every other eighth, where the grid would play every other sixteenth
+    assert!(hits.len() >= 3 && hits.windows(2).all(|w| (w[1] - w[0]).abs_diff(24_000) < 60), "{hits:?}");
+
+    // the voice through a hundred more modules, each as it comes
+    let before = render(s.h.doc(), 24_000);
+    let out = ids.iter().copied().find(|m| s.h.doc().modules[m].kind == ins::VOICE_OUT).unwrap();
+    let from = s.h.doc().cables_on(g).find(|k| k.to == Endpoint::Port(PortRef::new(out, "in"))).unwrap().from.clone();
+    let mut at = from;
+    for i in 0..100 {
+        let (m, op) = sat_modules::add_module(s.h.doc(), g, ins::ATTEN, (300.0 + i as f32, 0.0));
+        s.h.apply("atten", [op, set(m, "amount", 1.0), set(m, "offset", 0.0)]).unwrap();
+        cable(&mut s.h, at.module, &at.port, m, "in");
+        at = PortRef::new(m, "out");
+    }
+    cable(&mut s.h, at.module, &at.port, out, "in");
+    assert_eq!(render(s.h.doc(), 24_000), before, "they pass it on unchanged");
+    assert!(sat_compile::build_patch(s.h.doc(), g).unwrap().0.mods.len() > 130);
+}
+
+#[test]
+fn an_input_reads_the_cable_of_the_clip_that_plays() {
+    use sat_modules::{EUCLID, instrument as ins};
+    let mut s = song();
+    let doc = s.h.doc();
+    let (g, src) = (doc.tracks[&s.bass].instrument_zone.unwrap(), doc.tracks[&s.bass].source_zone.unwrap());
+    let set = |m, k: &str, v| Op::SetValue { target: ParamTarget::Module { module: m, param: k.into() }, value: v };
+    let (ops, ids) = ins::default_patch_ops(g, &[]);
+    s.h.apply("patch", ops).unwrap();
+    s.h.apply("solo", [Op::SetTrackFlag { id: s.bass, flag: TrackFlag::Solo, on: true }]).unwrap();
+    let old: Vec<PlacementId> = doc_placements(s.h.doc(), s.bass);
+    s.h.apply("clear", old.into_iter().map(|id| Op::RemovePlacement { id })).unwrap();
+    // the voice through a level the clips move
+    let out = ids.iter().copied().find(|m| s.h.doc().modules[m].kind == ins::VOICE_OUT).unwrap();
+    let (vca, op) = sat_modules::add_module(s.h.doc(), g, ins::VCA, (900.0, 0.0));
+    s.h.apply("vca", [op]).unwrap();
+    let cable = |h: &mut History, a: PortRef, b: PortRef| {
+        let ops = sat_modules::patch(h.doc(), &a, &b, None).unwrap();
+        h.apply("cable", ops).unwrap();
+    };
+    let into = Endpoint::Port(PortRef::new(out, "in"));
+    let from = s.h.doc().cables_on(g).find(|k| k.to == into).unwrap().from.clone();
+    cable(&mut s.h, from, PortRef::new(vca, "in"));
+    cable(&mut s.h, PortRef::new(vca, "out"), PortRef::new(out, "in"));
+    // two clips, a bar each: one sends its euclid's gate there, the other
+    // its velocity
+    let second = ClipId::new();
+    s.h.apply("copy", [Op::DuplicateClip { src: s.bass_clip, id: second, cable: None }]).unwrap();
+    for (i, (clip, port)) in [(s.bass_clip, "gate"), (second, "vel")].into_iter().enumerate() {
+        let (eu, op) = sat_modules::add_module(s.h.doc(), src, EUCLID, (0.0, 400.0));
+        let on = [set(eu, "steps", 16.0), set(eu, "hits", 16.0), set(eu, "gate", 1.0), set(eu, "vel", 0.0)];
+        s.h.apply("euclid", [op, Op::SetModuleClip { module: eu, clip: Some(clip) }].into_iter().chain(on)).unwrap();
+        cable(&mut s.h, PortRef::new(eu, port), PortRef::new(vca, "cv"));
+        let place = Op::AddPlacement {
+            id: PlacementId::new(),
+            clip,
+            start: Ticks::quarters(4 * i as i64),
+            offset: Ticks::ZERO,
+            length: Ticks::quarters(4),
+        };
+        s.h.apply("place", [place]).unwrap();
+    }
+    let to = Endpoint::Port(PortRef::new(vca, "cv"));
+    assert_eq!(s.h.doc().cables_on(g).filter(|k| k.to == to).count(), 2);
+    // the gate opens it; a velocity of nothing shuts it
+    let bar = 4 * 24_000;
+    let l = render(s.h.doc(), 2 * bar).0;
+    assert!(rms(&l[..bar]) > 0.01, "{}", rms(&l[..bar]));
+    assert!(rms(&l[bar + 100..]) < 1e-6, "{}", rms(&l[bar + 100..]));
+}
+
+fn doc_placements(doc: &Document, track: TrackId) -> Vec<PlacementId> {
+    doc.placements.values().filter(|p| doc.clips[&p.clip].track == track).map(|p| p.id).collect()
 }

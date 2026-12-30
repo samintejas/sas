@@ -20,7 +20,7 @@ use crate::spec::{RATE_LABELS, Unit, p, rate_ticks};
 pub const RATES: [Ticks; 4] = [Ticks(PPQ / 8), Ticks(PPQ / 4), Ticks(PPQ / 2), Ticks(PPQ)];
 
 /// Most lanes one euclid holds.
-pub const MAX_LANES: usize = 32;
+pub const MAX_LANES: usize = 128;
 
 /// The lane-count parameter.
 pub const LANES: &str = "lanes";
@@ -668,6 +668,6 @@ mod tests {
         assert_eq!(parse("rot"), Some((0, "rot")));
         assert_eq!(spec("l2.swing").unwrap().label, "swing");
         assert_eq!(spec(LANES).unwrap().max, MAX_LANES as f32);
-        assert!(spec("l0.hits").is_none() && spec("l99.hits").is_none());
+        assert!(spec("l0.hits").is_none() && spec("l128.hits").is_none());
     }
 }

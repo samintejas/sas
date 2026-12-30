@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 
 /// Most ports seen at once.
-pub const PROBES: usize = 16;
+pub const PROBES: usize = 64;
 /// Samples kept of each (a power of two): about a sixth of a second.
 pub const PROBE_FRAMES: usize = 8192;
 /// Spans kept of each, for slow signals.
@@ -20,17 +20,17 @@ pub const PROBE_SPANS: usize = 1024;
 pub const PROBE_STEP: usize = 256;
 
 /// A port a node can show: its key (never 0) and the register it is in.
-pub type ProbePort = (u64, u8);
+pub type ProbePort = (u64, crate::Reg);
 
 /// Which pictures a node writes in a stretch: (picture, register).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Wanted {
-    list: [(u8, u8); PROBES],
+    list: [(u8, crate::Reg); PROBES],
     n: usize,
 }
 
 impl Wanted {
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, u8)> + '_ {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, crate::Reg)> + '_ {
         self.list[..self.n].iter().map(|(p, r)| (*p as usize, *r))
     }
 }
@@ -130,13 +130,13 @@ impl Probe {
 #[derive(Debug)]
 pub struct Probes {
     /// Pictures in use, a bit each.
-    on: AtomicU32,
+    on: AtomicU64,
     all: Box<[Probe]>,
 }
 
 impl Default for Probes {
     fn default() -> Probes {
-        Probes { on: AtomicU32::new(0), all: (0..PROBES).map(|_| Probe::new()).collect() }
+        Probes { on: AtomicU64::new(0), all: (0..PROBES).map(|_| Probe::new()).collect() }
     }
 }
 
@@ -150,7 +150,7 @@ impl Probes {
     /// Shows these ports and no others (at most [`PROBES`]; one thread).
     /// Those already shown carry on.
     pub fn show(&self, keys: &[u64]) {
-        let mut on = 0u32;
+        let mut on = 0u64;
         for (i, p) in self.all.iter().enumerate() {
             let key = p.key.load(Relaxed);
             if key != 0 && keys.contains(&key) {
@@ -250,7 +250,7 @@ mod tests {
     #[test]
     fn more_ports_than_pictures_shows_the_first() {
         let p = Probes::default();
-        let keys: Vec<u64> = (1..=40).collect();
+        let keys: Vec<u64> = (1..=PROBES as u64 + 40).collect();
         p.show(&keys);
         assert!(p.get(PROBES as u64).is_some() && p.get(PROBES as u64 + 1).is_none());
     }

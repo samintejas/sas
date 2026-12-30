@@ -121,8 +121,30 @@ pub const STRING: &str = "string";
 /// to `lo4`/`hi4`), to send each part to its own sampler or 808.
 /// (Stored as `key_split`, its first name, so saved sets keep loading.)
 pub const NOTE_SPLIT: &str = "key_split";
+/// A note in's parameter: how many notes sound at once.
+pub const VOICES: &str = "voices";
 /// Outputs of a note split.
-pub const SPLIT_OUTS: usize = 4;
+pub const SPLIT_OUTS: usize = 16;
+/// The parameter that says how many of them a note split shows.
+pub const OUTPUTS: &str = "outs";
+/// The most voices an instrument can be set to: one for each key.
+pub const MAX_VOICES: f32 = 128.0;
+
+/// Does [`VOICES`] say how many notes `kind` plays at once?
+pub fn has_voices(kind: &str) -> bool {
+    matches!(kind, NOTE_IN | SAMPLER | DRUM_RACK)
+}
+
+/// How many outputs the note split `m` has.
+pub fn split_outs(m: &sat_doc::Module) -> usize {
+    m.params.get(OUTPUTS).map_or(4, |v| v.round().clamp(1.0, SPLIT_OUTS as f32) as usize)
+}
+
+/// The output of a note split that knob `key` sets a range of (0-based).
+pub fn split_knob(key: &str) -> Option<usize> {
+    let n = key.strip_prefix("lo").or_else(|| key.strip_prefix("hi"))?;
+    n.parse::<usize>().ok()?.checked_sub(1)
+}
 
 /// Can `kind` be one of several instruments layered on a track (a
 /// sampler, an 808 or a plugin)?
@@ -156,10 +178,16 @@ pub fn pitch_mask(lo: u8, hi: u8) -> u128 {
 /// CV to Notes cabled in passes all its notes, a note split its range of
 /// what reaches it; nothing cabled hears everything.
 pub fn heard(doc: &sat_doc::Document, m: &sat_doc::Module) -> Vec<(Option<sat_doc::ModuleId>, u128)> {
-    heard_at(doc, m, 0)
+    heard_at(doc, m, &mut Vec::new())
 }
 
-fn heard_at(doc: &sat_doc::Document, m: &sat_doc::Module, depth: usize) -> Vec<(Option<sat_doc::ModuleId>, u128)> {
+/// [`heard`], inside the splits `path` (a cable back into one is no source).
+fn heard_at(
+    doc: &sat_doc::Document,
+    m: &sat_doc::Module,
+    path: &mut Vec<sat_doc::ModuleId>,
+) -> Vec<(Option<sat_doc::ModuleId>, u128)> {
+    path.push(m.id);
     let mut out = Vec::new();
     let mut cabled = false;
     for k in doc.cables_on(m.zone) {
@@ -169,12 +197,12 @@ fn heard_at(doc: &sat_doc::Document, m: &sat_doc::Module, depth: usize) -> Vec<(
         cabled = true;
         match doc.modules.get(&k.from.module) {
             Some(f) if f.kind == NOTE_SPLIT => {
-                if depth >= 8 {
+                if path.contains(&f.id) {
                     continue;
                 }
                 let Some((lo, hi)) = split_range(f, &k.from.port) else { continue };
                 let range = pitch_mask(lo, hi);
-                out.extend(heard_at(doc, f, depth + 1).into_iter().map(|(s, p)| (s, p & range)));
+                out.extend(heard_at(doc, f, path).into_iter().map(|(s, p)| (s, p & range)));
             }
             Some(f) => out.push((Some(f.id), u128::MAX)),
             None => {}
@@ -183,6 +211,7 @@ fn heard_at(doc: &sat_doc::Document, m: &sat_doc::Module, depth: usize) -> Vec<(
     if !cabled {
         out.push((None, u128::MAX));
     }
+    path.pop();
     out
 }
 
@@ -191,9 +220,9 @@ pub fn plays_from(doc: &sat_doc::Document, m: &sat_doc::Module, source: sat_doc:
     heard(doc, m).into_iter().filter(|(s, _)| s.is_none_or(|s| s == source)).fold(0, |a, (_, p)| a | p)
 }
 
-/// The key range of output `out` ("1"–"4") of a note split.
+/// The key range of output `out` ("1" and up) of a note split.
 pub fn split_range(m: &sat_doc::Module, out: &str) -> Option<(u8, u8)> {
-    let i: usize = out.parse().ok().filter(|i| (1..=SPLIT_OUTS).contains(i))?;
+    let i: usize = out.parse().ok().filter(|i| (1..=split_outs(m)).contains(i))?;
     let spec = params(NOTE_SPLIT);
     let get = |k: usize| {
         let s = &spec[k];
@@ -387,8 +416,25 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
     const FOLD_PORTS: [PortSpec; 3] = [input("in", Audio), input("fold", Mod), output("out", Audio)];
     const SPREAD_PORTS: [PortSpec; 3] = [input("in", Mod), output("out", Mod), output("place", Mod)];
     const CV_NOTES_PORTS: [PortSpec; 3] = [input("pitch", Mod), input("gate", Mod), output("notes", Notes)];
-    const SPLIT_PORTS: [PortSpec; 5] =
-        [input("notes", Notes), output("1", Notes), output("2", Notes), output("3", Notes), output("4", Notes)];
+    const SPLIT_PORTS: [PortSpec; SPLIT_OUTS + 1] = [
+        input("notes", Notes),
+        output("1", Notes),
+        output("2", Notes),
+        output("3", Notes),
+        output("4", Notes),
+        output("5", Notes),
+        output("6", Notes),
+        output("7", Notes),
+        output("8", Notes),
+        output("9", Notes),
+        output("10", Notes),
+        output("11", Notes),
+        output("12", Notes),
+        output("13", Notes),
+        output("14", Notes),
+        output("15", Notes),
+        output("16", Notes),
+    ];
     const SEND_PORTS: [PortSpec; 1] = [input("in", Mod)];
     const RECEIVE_PORTS: [PortSpec; 1] = [output("out", Mod)];
     match kind {
@@ -471,7 +517,7 @@ pub fn plugin_knob(param: &str) -> Option<usize> {
 /// Parameters of an instrument module kind, in engine order.
 pub fn params(kind: &str) -> &'static [ParamSpec] {
     const NOTE_IN_P: [ParamSpec; 2] =
-        [p("voices", "voices", 1.0, 16.0, 8.0, Unit::Int), p("bend", "transpose", -24.0, 24.0, 0.0, Unit::Semis)];
+        [p(VOICES, "voices", 1.0, MAX_VOICES, 8.0, Unit::Int), p("bend", "transpose", -24.0, 24.0, 0.0, Unit::Semis)];
     const VCO_P: [ParamSpec; 6] = [
         p("wave", "wave", 0.0, 3.0, 2.0, Unit::Choice(WAVES)),
         p("tune", "tune", -24.0, 24.0, 0.0, Unit::Semis),
@@ -653,7 +699,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
     ];
     const SPREAD_P: [ParamSpec; 1] = [p("amount", "amount", -1.0, 1.0, 0.1, Unit::Bipolar)];
     // a kick, a snare, a closed hat and everything above
-    const SPLIT_P: [ParamSpec; 8] = [
+    const SPLIT_P: [ParamSpec; 2 * SPLIT_OUTS + 1] = [
         p("lo1", "1 from", 0.0, 127.0, 36.0, Unit::Note),
         p("hi1", "1 to", 0.0, 127.0, 36.0, Unit::Note),
         p("lo2", "2 from", 0.0, 127.0, 38.0, Unit::Note),
@@ -662,15 +708,42 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("hi3", "3 to", 0.0, 127.0, 42.0, Unit::Note),
         p("lo4", "4 from", 0.0, 127.0, 43.0, Unit::Note),
         p("hi4", "4 to", 0.0, 127.0, 127.0, Unit::Note),
+        // the ones added later pass every note until they are set
+        p("lo5", "5 from", 0.0, 127.0, 0.0, Unit::Note),
+        p("hi5", "5 to", 0.0, 127.0, 127.0, Unit::Note),
+        p("lo6", "6 from", 0.0, 127.0, 0.0, Unit::Note),
+        p("hi6", "6 to", 0.0, 127.0, 127.0, Unit::Note),
+        p("lo7", "7 from", 0.0, 127.0, 0.0, Unit::Note),
+        p("hi7", "7 to", 0.0, 127.0, 127.0, Unit::Note),
+        p("lo8", "8 from", 0.0, 127.0, 0.0, Unit::Note),
+        p("hi8", "8 to", 0.0, 127.0, 127.0, Unit::Note),
+        p("lo9", "9 from", 0.0, 127.0, 0.0, Unit::Note),
+        p("hi9", "9 to", 0.0, 127.0, 127.0, Unit::Note),
+        p("lo10", "10 from", 0.0, 127.0, 0.0, Unit::Note),
+        p("hi10", "10 to", 0.0, 127.0, 127.0, Unit::Note),
+        p("lo11", "11 from", 0.0, 127.0, 0.0, Unit::Note),
+        p("hi11", "11 to", 0.0, 127.0, 127.0, Unit::Note),
+        p("lo12", "12 from", 0.0, 127.0, 0.0, Unit::Note),
+        p("hi12", "12 to", 0.0, 127.0, 127.0, Unit::Note),
+        p("lo13", "13 from", 0.0, 127.0, 0.0, Unit::Note),
+        p("hi13", "13 to", 0.0, 127.0, 127.0, Unit::Note),
+        p("lo14", "14 from", 0.0, 127.0, 0.0, Unit::Note),
+        p("hi14", "14 to", 0.0, 127.0, 127.0, Unit::Note),
+        p("lo15", "15 from", 0.0, 127.0, 0.0, Unit::Note),
+        p("hi15", "15 to", 0.0, 127.0, 127.0, Unit::Note),
+        p("lo16", "16 from", 0.0, 127.0, 0.0, Unit::Note),
+        p("hi16", "16 to", 0.0, 127.0, 127.0, Unit::Note),
+        p(OUTPUTS, "outputs", 1.0, SPLIT_OUTS as f32, 4.0, Unit::Int),
     ];
     const CV_NOTES_P: [ParamSpec; 2] =
         [p("velocity", "velocity", 0.0, 1.0, 0.8, Unit::Percent), p("note", "note", 0.0, 127.0, 36.0, Unit::Note)];
     const VOICE_OUT_P: [ParamSpec; 2] =
         [p("level", "level", -60.0, 6.0, -6.0, Unit::Db), p("pan", "pan", -1.0, 1.0, 0.0, Unit::Pan)];
-    const DRUM_P: [ParamSpec; 3] = [
+    const DRUM_P: [ParamSpec; 4] = [
         p("level", "level", -60.0, 6.0, -3.0, Unit::Db),
         p("tune", "tune", -12.0, 12.0, 0.0, Unit::Semis),
         p("decay", "decay", 0.25, 4.0, 1.0, Unit::Percent),
+        p(VOICES, "voices", 1.0, MAX_VOICES, 16.0, Unit::Int),
     ];
     const BASS_808_P: [ParamSpec; 7] = [
         p("level", "level", -60.0, 6.0, -4.0, Unit::Db),
@@ -681,7 +754,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("drive", "drive", 0.0, 1.0, 0.3, Unit::Percent),
         p("tone", "tone", 80.0, 16_000.0, 2400.0, Unit::Hz),
     ];
-    const SAMPLER_P: [ParamSpec; 9] = [
+    const SAMPLER_P: [ParamSpec; 10] = [
         p("level", "level", -60.0, 6.0, -6.0, Unit::Db),
         p("root", "root", 0.0, 127.0, 60.0, Unit::Note),
         p("tune", "tune", -24.0, 24.0, 0.0, Unit::Semis),
@@ -691,6 +764,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("release", "release", 0.002, 8.0, 0.08, Unit::Seconds),
         p("vel", "vel sens", 0.0, 1.0, 0.7, Unit::Percent),
         p("loop", "loop from", 0.0, 0.95, 0.0, Unit::Percent),
+        p(VOICES, "voices", 1.0, MAX_VOICES, 16.0, Unit::Int),
     ];
     match kind {
         NOTE_IN => &NOTE_IN_P,
