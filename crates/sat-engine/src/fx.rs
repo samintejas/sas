@@ -2,6 +2,7 @@
 //! over stereo registers, processing the track's audio in place before the
 //! mixer strip. Everything is allocated in [`Fx::new`].
 
+use sat_dsp::color::{self, PitchShift};
 use sat_dsp::fx::{
     Chorus, Comp, Crush, Delay, Drive, Eq, Filter, FilterDelay, Flanger, Gate, Hall, Limiter, Phaser, Reverb, RingMod,
     Tremolo, Utility,
@@ -57,6 +58,10 @@ pub enum FxKind {
     Filter,
     /// One input to two outputs.
     Split,
+    /// One input to two outputs: below and above a frequency.
+    Bands,
+    /// Pitch shifter.
+    Pitch,
     /// Two inputs to one output.
     Merge,
     /// Chorus.
@@ -156,6 +161,8 @@ enum State {
     External(Ext),
     Watch(Arc<Watch>),
     Mod(Box<ModState>),
+    Bands(Box<[[f32; color::SPLIT]; 2]>),
+    Pitch(Box<PitchShift>),
 }
 
 /// A boxed [`External`] that the derives can handle.
@@ -195,6 +202,8 @@ impl State {
             FxKind::RingMod => State::RingMod(RingMod::default()),
             FxKind::Watch => State::Watch(Arc::default()),
             FxKind::Mod(_) => State::Mod(Box::default()),
+            FxKind::Bands => State::Bands(Box::default()),
+            FxKind::Pitch => State::Pitch(Box::new(PitchShift::new(sr))),
             _ => State::None,
         }
     }
@@ -799,6 +808,21 @@ impl Fx {
                         }
                     }
                 }
+                FxKind::Bands => {
+                    let State::Bands(z) = &mut self.states[i] else { continue };
+                    let src = input(0);
+                    for k in r.clone() {
+                        let l = color::split(&mut z[0], src.l[k], p[0], sr);
+                        let rr = color::split(&mut z[1], src.r[k], p[0], sr);
+                        // bypassed, everything goes out low
+                        let (l, rr) = if bypass { ((src.l[k], 0.0), (src.r[k], 0.0)) } else { (l, rr) };
+                        for (o, (l, rr)) in o.iter_mut().zip([(l.0, rr.0), (l.1, rr.1)]) {
+                            if !o.l.is_empty() {
+                                (o.l[k], o.r[k]) = (l, rr);
+                            }
+                        }
+                    }
+                }
                 FxKind::Mod(kind) => {
                     let State::Mod(st) = &mut self.states[i] else { continue };
                     let (a, b) = (input(0), input(1));
@@ -814,7 +838,7 @@ impl Fx {
                             _ => {
                                 // the louder side
                                 let x = if a.l[k].abs() > a.r[k].abs() { a.l[k] } else { a.r[k] };
-                                let y = control::step(kind, st, &mut [], p, |_, _| x, |_| true, &self.now, k, sr);
+                                let y = control::step(kind, st, &mut [], p, |_, _| x, |_| true, &self.now, k, 60.0, sr);
                                 (y[0], y[1], y[2])
                             }
                         };
@@ -891,7 +915,8 @@ impl Fx {
                             }
                             State::External(e) => e.0.process(l, rr, &p[..EXTERNAL_PARAMS], &[], song),
                             State::Watch(w) => w.write(l, rr),
-                            State::Mod(_) | State::None => {}
+                            State::Pitch(x) => x.process(l, rr, p, sr),
+                            State::Mod(_) | State::Bands(_) | State::None => {}
                         }
                     }
                 }

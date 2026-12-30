@@ -122,8 +122,36 @@ pub fn handles(doc: &Document, m: &Module, g: Graph, rect: Rect) -> Vec<Handle> 
             }
             out
         }
+        Graph::Ladder => {
+            let y = filter_y(r, ladder_db(v("mode"), 1.0, v("res")));
+            h(Point::new(r.x0 + r.width() * p("cutoff"), y), Some("cutoff"), Some("res"))
+        }
+        Graph::Vowel => h(at(v("vowel"), 0.1 + 0.8 * v("sharp")), Some("vowel"), Some("sharp")),
+        Graph::Shape => h(at(0.5, 0.5), Some("bias"), Some("amount")),
+        Graph::Bands => split_keys(m)
+            .iter()
+            .map(|k| Handle { at: Point::new(hz_x(r, v(k)), r.center().y), x: Some(k), y: None })
+            .collect(),
+        Graph::Curve => POINTS
+            .iter()
+            .enumerate()
+            .map(|(i, k)| Handle { at: at(i as f64 / 7.0, v(k)), x: None, y: Some(k) })
+            .collect(),
         Graph::Keys | Graph::Steps | Graph::Notes | Graph::Dial => Vec::new(),
     }
+}
+
+/// The points of a drawn curve.
+pub const POINTS: [&str; 8] = ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"];
+
+/// The knobs that say where a splitter splits.
+fn split_keys(m: &Module) -> &'static [&'static str] {
+    if m.kind == sat_modules::fx::BAND_SPLIT { &["freq"] } else { &["low", "high"] }
+}
+
+/// A ladder's response in dB at `ratio` × its cutoff.
+fn ladder_db(mode: f64, ratio: f64, res: f64) -> f64 {
+    20.0 * f64::from(sat_dsp::color::ladder_gain(mode.round() as usize, ratio as f32, res as f32)).max(1e-4).log10()
 }
 
 /// How far a drag over all of `rect` turns parameter `key` of display `g`:
@@ -136,6 +164,12 @@ pub fn travel(g: Graph, key: &str, rect: Rect) -> f64 {
         (Graph::Wave, _) => r.width() * 0.5,
         (_, "pre" | "bias" | "rate" | "len") => r.width(),
         (Graph::Eq, "freq") => r.width() * 0.53,
+        // knobs over part of what is drawn, 20 Hz to 20 kHz
+        (Graph::Bands, "low") => r.width() * 0.81,
+        (Graph::Bands, "high") => r.width() * 0.73,
+        (Graph::Bands, _) => r.width() * 0.91,
+        (Graph::Curve | Graph::Shape, k) if k != "bias" => r.height(),
+        (Graph::Vowel, "sharp") => r.height() * 0.8,
         (Graph::Notches, "freq") => r.width() * 0.53,
         (Graph::Comp, "thresh") => r.width() * 50.0 / 60.0,
         _ if handles_up(g, key) => r.height(),
@@ -328,9 +362,13 @@ fn paint(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, full: Rect, 
             fill(p, &pts, r.y1, soft);
             p.polyline(&pts, 1.8, accent);
         }
-        Graph::Filter => {
+        Graph::Filter | Graph::Ladder => {
             hz_grid(p, th, full, r);
             let (mode, res) = (v("mode").round() as usize, v("res"));
+            let response = |mode, ratio, res| match g {
+                Graph::Ladder => ladder_db(mode as f64, ratio, res),
+                _ => response(mode, ratio, res),
+            };
             let at = |cut: f64| -> Vec<Point> {
                 (0..=96)
                     .map(|i| {
@@ -461,6 +499,50 @@ fn paint(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, full: Rect, 
             p.polyline(&[at(0.0, 0.5), at(pick, 0.5 + pull), at(1.0, 0.5)], 1.8, accent);
             let w = r.width() * pos(doc, m, "decay");
             p.rect(Rect::new(r.x0, full.y1 - 3.0, r.x0 + w, full.y1 - 1.0), accent.alpha(0.6));
+        }
+        Graph::Vowel => {
+            quarters(p);
+            let (vow, size, sharp) = (v("vowel") as f32, v("size") as f32, v("sharp") as f32);
+            let gain = |hz: f64| f64::from(sat_dsp::color::vowel_gain(hz as f32, vow, size, sharp));
+            let pts = plot(r, 200, |t| 0.95 + 20.0 * gain(20.0 * 1000f64.powf(t)).max(1e-3).log10() / 42.0);
+            fill(p, &pts, r.y1, soft);
+            p.polyline(&pts, 1.8, accent);
+            // which vowel it is nearest to
+            for (i, name) in sat_dsp::color::VOWELS.iter().enumerate() {
+                let near = (vow * 4.0 - i as f32).abs() < 0.5;
+                let x = r.x0 + r.width() * (0.04 + 0.92 * i as f64 / 4.0);
+                let style = TextStyle::mono(10.0, if near { accent } else { c.text_secondary });
+                p.text(x, r.y1 - 5.0, name, &style, Align::Center);
+            }
+        }
+        Graph::Shape => {
+            let (mode, amount) = (v("mode").round() as usize, v("amount") as f32);
+            let (bias, mix) = (v("bias"), v("mix"));
+            let shape = |x: f64| f64::from(sat_dsp::color::shape(mode, x as f32, amount));
+            transfer(p, &|x| x + (shape(x + bias) - x) * mix);
+        }
+        Graph::Bands => {
+            hz_grid(p, th, full, r);
+            let cuts: Vec<f64> = split_keys(m).iter().map(|k| v(k)).collect();
+            let below = |hz: f64, cut: f64| 1.0 / (1.0 + (hz / cut).powi(4));
+            let above = |hz: f64, cut: f64| 1.0 - below(hz, cut);
+            for i in 0..=cuts.len() {
+                let gain = |hz: f64| {
+                    let lo = if i > 0 { above(hz, cuts[i - 1]) } else { 1.0 };
+                    lo * cuts.get(i).map_or(1.0, |c| below(hz, *c))
+                };
+                let pts = plot(r, 160, |t| 0.8 + 20.0 * gain(20.0 * 1000f64.powf(t)).max(1e-3).log10() / 50.0);
+                fill(p, &pts, r.y1, soft);
+                p.polyline(&pts, 1.6, if i % 2 == 0 { accent } else { c.accent_warning });
+            }
+        }
+        Graph::Curve => {
+            quarters(p);
+            let points: [f32; 8] = std::array::from_fn(|i| v(POINTS[i]) as f32);
+            let smooth = v("shape") >= 0.5;
+            let pts = plot(r, 210, |t| f64::from(sat_dsp::color::curve(&points, t as f32, smooth)));
+            fill(p, &pts, r.y1, soft);
+            p.polyline(&pts, 1.8, accent);
         }
         Graph::Fold => {
             let gain = 1.0 + 7.0 * v("fold");

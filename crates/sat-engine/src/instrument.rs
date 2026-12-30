@@ -258,6 +258,16 @@ pub enum VKind {
     /// Params: mode (add, subtract, multiply, divide, min, max, average,
     /// distance, modulo, power, round to b, size, negate, 1 - a, sine), b.
     Math,
+    /// A four-pole ladder filter.
+    Ladder,
+    /// Formants: sings a vowel.
+    Vowel,
+    /// A wave shaper.
+    Shaper,
+    /// Splits a sound into three bands.
+    Bands,
+    /// A curve read by a phase, the song or once for each gate.
+    Curve,
     /// Up to eight values in a row, stepped by a clock, a phase or the song.
     Steps,
     /// Reshapes a phase (a ramp from 0 to 1).
@@ -2429,6 +2439,11 @@ fn run_patch(
                     (ins(0, 0.0) + p[0] * at, at, 0.0)
                 }
                 VKind::Math
+                | VKind::Ladder
+                | VKind::Vowel
+                | VKind::Shaper
+                | VKind::Bands
+                | VKind::Curve
                 | VKind::Steps
                 | VKind::Phase
                 | VKind::Switch
@@ -2439,7 +2454,7 @@ fn run_patch(
                 | VKind::Follower => {
                     let aux = &mut aux[plan.aux[i] as usize..];
                     let aux = &mut aux[..aux_of(m.kind)];
-                    let y = control::step(m.kind, st, aux, p, ins, |j| m.ins[j] != NONE, now, k, sr);
+                    let y = control::step(m.kind, st, aux, p, ins, |j| m.ins[j] != NONE, now, k, pitch, sr);
                     fourth = y[3];
                     (y[0], y[1], y[2])
                 }
@@ -2522,6 +2537,9 @@ fn aux_of(k: VKind) -> usize {
         VKind::Wavetable | VKind::Unison => osc::UNISON_AUX,
         VKind::Pluck => osc::STRING_AUX,
         VKind::Pulse => control::PULSE_AUX,
+        VKind::Ladder => sat_dsp::color::LADDER,
+        VKind::Vowel => sat_dsp::color::VOWEL,
+        VKind::Bands => sat_dsp::color::BANDS,
         _ => 0,
     }
 }
@@ -3507,6 +3525,11 @@ fn run_module(
             }
         }
         VKind::Math
+        | VKind::Ladder
+        | VKind::Vowel
+        | VKind::Shaper
+        | VKind::Bands
+        | VKind::Curve
         | VKind::Steps
         | VKind::Phase
         | VKind::Switch
@@ -3520,7 +3543,7 @@ fn run_module(
             for k in s0..s1 {
                 let p = params(patch, i, m, sc, k);
                 let ins = |j: usize, d: f32| reg_at(sc, m.ins[j], k, d);
-                let y = control::step(m.kind, st, aux, &p, ins, |j| m.ins[j] != NONE, &sc.song, k, sr);
+                let y = control::step(m.kind, st, aux, &p, ins, |j| m.ins[j] != NONE, &sc.song, k, sc.pitch[k], sr);
                 for (j, o) in y.into_iter().enumerate() {
                     if m.outs[j] != NONE {
                         sc.regs[m.outs[j] as usize][k] = o;
@@ -3749,8 +3772,19 @@ mod tests {
                 m(VKind::Lfo, &[NONE, NONE, 26], &[27], &[1.0, 0.0, 1.0]),
                 m(VKind::Switch, &[21, 27, 13], &[22], &[0.0, 0.003]),
                 m(VKind::Follower, &[22], &[23], &[0.002, 0.03, 3.0]),
+                m(
+                    VKind::Curve,
+                    &[if song > 0.0 { 9 } else { NONE }, 8],
+                    &[28, 29],
+                    &[0.0, 1.0, 0.3, 0.8, 0.2, 0.9, 0.5, 0.0, song, len],
+                ),
+                m(VKind::Shaper, &[6, 28], &[30], &[mode as f32 * 2.0, 0.5, 0.1, 0.8]),
+                m(VKind::Ladder, &[30, 29], &[31], &[mode as f32, 900.0, 0.8, 0.5, 0.5, 6.0]),
+                m(VKind::Vowel, &[31, 28], &[32], &[0.2, 0.5, 3.0, 0.6]),
+                m(VKind::Bands, &[32], &[33, 34, 35], &[300.0, 2000.0]),
+                m(VKind::Math, &[34, 23], &[36], &[0.0, 0.0]),
             ];
-            p.mods[1].ins[1] = 23;
+            p.mods[1].ins[1] = 36;
             p.mods[1].params[3] = 0.5;
             let env = p.mods.iter_mut().find(|m| m.kind == VKind::Adsr).unwrap();
             env.params[4] = song;
