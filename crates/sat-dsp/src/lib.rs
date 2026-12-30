@@ -149,6 +149,13 @@ pub struct Svf {
     ic2: f32,
 }
 
+/// Values too small to matter become zero. A filter fed silence would
+/// otherwise ring down into numbers so small (denormals) that computing
+/// with them takes many times longer.
+pub(crate) fn flush(x: f32) -> f32 {
+    if x.abs() < 1e-20 { 0.0 } else { x }
+}
+
 /// `tan(x)` for `0 <= x < 1.42` (a filter's warped cutoff), by a 7/6 Padé
 /// approximant: within a few parts in a billion, and much cheaper.
 pub fn fast_tan(x: f32) -> f32 {
@@ -178,8 +185,8 @@ impl Svf {
         let v3 = x - self.ic2;
         let v1 = a1 * self.ic1 + a2 * v3;
         let v2 = self.ic2 + a2 * self.ic1 + a3 * v3;
-        self.ic1 = 2.0 * v1 - self.ic1;
-        self.ic2 = 2.0 * v2 - self.ic2;
+        self.ic1 = flush(2.0 * v1 - self.ic1);
+        self.ic2 = flush(2.0 * v2 - self.ic2);
         if !self.ic1.is_finite() || !self.ic2.is_finite() {
             *self = Svf::default();
             return 0.0;
@@ -346,6 +353,18 @@ pub fn pan_gains(pan: f32) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_filter_fed_silence_comes_to_rest() {
+        for mode in [Mode::LowPass, Mode::BandPass, Mode::HighPass] {
+            let mut f = Svf::default();
+            f.process(1.0, 60.0, 0.1, 48_000.0, mode);
+            for _ in 0..48_000 {
+                f.process(0.0, 60.0, 0.1, 48_000.0, mode);
+            }
+            assert_eq!(f, Svf::default());
+        }
+    }
 
     fn rms(v: &[f32]) -> f32 {
         (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt()
