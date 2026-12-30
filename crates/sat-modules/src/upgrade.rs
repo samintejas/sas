@@ -108,9 +108,9 @@ pub(crate) fn make_room(mods: &mut [Placed]) {
 
 /// Keeps the scales of modules from before they could follow the project's.
 fn own_scales(doc: &mut Document) {
-    use crate::{TURING, notefx::SCALE, shared::SHARE};
+    use crate::{TURING, shared::SHARE};
     let old = |m: &&sat_doc::Module| {
-        (m.kind == SCALE && !m.params.contains_key(SHARE)) || (m.kind == TURING && !m.params.contains_key("key"))
+        (keyed(&m.kind) && !m.params.contains_key(SHARE)) || (m.kind == TURING && !m.params.contains_key("key"))
     };
     let mods: Vec<sat_doc::Module> = doc.modules.values().filter(old).cloned().collect();
     for mut m in mods {
@@ -155,10 +155,15 @@ fn old_sharing(doc: &mut Document) -> usize {
     n
 }
 
+/// Kinds with a scale that could once only be their own.
+fn keyed(kind: &str) -> bool {
+    [crate::notefx::SCALE, crate::notefx::CHORD, crate::instrument::QUANTIZE].contains(&kind)
+}
+
 /// Gives a scale or turing from before the project's scale its own.
 pub(crate) fn own_scale(kind: &str, params: &mut im::OrdMap<String, f32>) {
-    use crate::{TURING, notefx::SCALE, shared::SHARE};
-    if kind == SCALE && !params.contains_key(SHARE) {
+    use crate::{TURING, shared::SHARE};
+    if keyed(kind) && !params.contains_key(SHARE) {
         params.insert(SHARE.into(), 1.0);
     }
     if kind == TURING && !params.contains_key("key") {

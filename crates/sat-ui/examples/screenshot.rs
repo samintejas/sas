@@ -10,7 +10,7 @@
 //! `modules>instruments>m:wavetable`), `SAT_BROWSER_TRY=1` as if it were being tried.
 //! `SAT_GRID_CLIPS=<n>` adds n clips to the selected clip's track (to fill the clip dock);
 //! `SAT_GRID_SCROLL=<px>` scrolls the clip dock. `SAT_ZOOM=<zoom>` zooms the patch canvas (scrolled to its start).
-//! `SAT_FACES=instrument|fx|notes` fills the selected clip's instrument zone (fx zone for `fx`)
+//! `SAT_FACES=instrument|fx|notes` (with `:lfo,clock` only those kinds) fills the selected clip's instrument zone (fx zone for `fx`)
 //! with one of every module of that kind, to check their faces.
 //! `SAT_MOD=<words>` routes an lfo and the envelope onto the selected clip's patch filter cutoff
 //! (an lfo is added if there is none), with three voices sounding: `knob` puts the pointer on
@@ -27,7 +27,7 @@
 //! `SAT_VCA=1` puts some of the demo's tracks on two VCAs; `SAT_MIXER_X=<px>` scrolls the mixer.
 //! `SAT_LAUNCH=1` gives a verse clip a follow action, about to bring the next clip, and opens its settings.
 //! `SAT_POP=clip` opens the selected clip's settings, `scale` or `groove` the song's from the top bar, `roll` the
-//! piano roll's scale (which then uses the song's, or with `SAT_ROLL=named` one called "chorus").
+//! piano roll's scale (which then uses the song's, or with `SAT_ROLL=named` one called "chorus"; `heard` puts a scale module after it).
 //! `SAT_BUS=1` gives the selected clip's track fx a send to bus 2 and a comp whose side chain hears bus 1.
 //! `SAT_LIVE=1` plays the selected clip from a new euclid whose pulses an lfo moves (a live source).
 //! `SAT_LAYERS=1` gives the selected clip's sampler two more samplers of the same sound, and a note split
@@ -278,6 +278,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Ok(k) = std::env::var("SAT_KEY") {
         let mut it = k.split(',').filter_map(|v| v.trim().parse::<u8>().ok());
         demo.doc.key = sat_doc::Key { root: it.next().unwrap_or(0), scale: it.next().unwrap_or(1) };
+    }
+    if std::env::var("SAT_ROLL").is_ok_and(|v| v.contains("heard"))
+        && let Some(roll) = demo_roll(&demo)
+    {
+        let out = sat_doc::PortRef::new(roll, "notes");
+        let (scale, op) = sat_modules::add_module(&demo.doc, demo.doc.modules[&roll].zone, "scale", (290.0, 200.0));
+        sat_doc::apply(&mut demo.doc, op).expect("a scale module");
+        // between the roll and what it plays
+        let was: Vec<sat_doc::Cable> = demo.doc.cables.values().filter(|k| k.from == out).cloned().collect();
+        for k in &was {
+            let (id, from) = (sat_doc::CableId::new(), sat_doc::PortRef::new(scale, "notes"));
+            let op = sat_doc::Op::Connect { id, from, to: k.to.clone() };
+            sat_doc::apply(&mut demo.doc, op).expect("a cable");
+        }
+        let to = sat_doc::PortRef::new(scale, "in");
+        for op in sat_modules::patch_in(&demo.doc, &out, &to, None, None).expect("a cable") {
+            sat_doc::apply(&mut demo.doc, op).expect("a cable");
+        }
+        for k in was {
+            sat_doc::apply(&mut demo.doc, sat_doc::Op::Disconnect { id: k.id }).expect("a cable");
+        }
     }
     if std::env::var("SAT_ROLL").is_ok_and(|v| v.contains("song") || v.contains("named")) {
         let (slot, op) = sat_modules::shared::add(&demo.doc, Sort::Scale, Uses::Song).expect("a free slot");
@@ -949,16 +970,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Ok(which) = std::env::var("SAT_FACES") {
         let track = demo.doc.clips[&demo.selected].track;
         let t = &demo.doc.tracks[&track];
-        let zone = match which.as_str() {
+        let (which, only) = which.split_once(':').unwrap_or((&which, ""));
+        let zone = match which {
             "fx" => t.fx_zones[0],
             "notes" => t.source_zone.unwrap(),
             _ => t.instrument_zone.unwrap(),
         };
-        let kinds: Vec<&str> = match which.as_str() {
+        let mut kinds: Vec<&str> = match which {
             "fx" => sat_modules::fx::MODULES.iter().map(|(k, _)| *k).collect(),
             "notes" => sat_modules::SOURCES.iter().map(|(k, _)| *k).collect(),
             _ => sat_modules::instrument::MODULES.iter().map(|(k, _)| *k).collect(),
         };
+        kinds.retain(|k| only.is_empty() || only.split(',').any(|o| o == *k));
         let mut h = sat_doc::History::new(demo.doc.clone(), 4);
         let old: Vec<_> = h.doc().modules_on(zone).map(|m| sat_doc::Op::RemoveModule { id: m.id }).collect();
         h.apply("clear", old).unwrap();

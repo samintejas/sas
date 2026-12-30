@@ -1,7 +1,7 @@
 //! Settings modules pick from. The song has a scale and a groove, and more
 //! can be saved under a name. They change no note by themselves: a scale,
-//! groove, turing or chord builder module picks the song's, a named one, or
-//! has its own (custom). Nothing is inherited, so a module always says what
+//! groove, chord, quantizer, turing or chord builder module picks the song's,
+//! a named one, or has its own (custom). Nothing is inherited, so a module always says what
 //! it uses. A piano roll picks a scale too, or none: it lights that scale's
 //! rows and helps drawing in it, and changes no note.
 //!
@@ -13,7 +13,8 @@ use sat_doc::{Document, Groove, Key, Module, ModuleId, NamedGroove, NamedScale, 
 use sat_dsp::scale;
 pub use sat_dsp::scale::{NAMES, ROOTS};
 
-use crate::notefx::{ARP, CHANCE, GROOVE, MERGE_NOTES, SCALE, VELOCITY};
+use crate::instrument::QUANTIZE;
+use crate::notefx::{ARP, CHANCE, CHORD, GROOVE, MERGE_NOTES, SCALE, VELOCITY};
 use crate::{PIANO_ROLL, TURING, chords::CHORD_BUILDER, groove};
 
 /// The parameter that says whose settings a scale or groove uses.
@@ -82,7 +83,7 @@ pub enum Sort {
 /// The sort of setting modules of `kind` pick, if they do.
 pub fn sort_of(kind: &str) -> Option<Sort> {
     match kind {
-        SCALE | TURING | CHORD_BUILDER | PIANO_ROLL => Some(Sort::Scale),
+        SCALE | TURING | QUANTIZE | CHORD | CHORD_BUILDER | PIANO_ROLL => Some(Sort::Scale),
         GROOVE => Some(Sort::Groove),
         _ => None,
     }
@@ -91,7 +92,7 @@ pub fn sort_of(kind: &str) -> Option<Sort> {
 /// The parameter of `kind` that says whose settings it uses.
 pub fn uses_key(kind: &str) -> Option<&'static str> {
     match kind {
-        SCALE | GROOVE => Some(SHARE),
+        SCALE | GROOVE | QUANTIZE | CHORD => Some(SHARE),
         TURING | CHORD_BUILDER | PIANO_ROLL => Some("key"),
         _ => None,
     }

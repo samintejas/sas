@@ -1465,7 +1465,9 @@ pub fn draw(
         }
         p.hline(beats.x0, beats.x1, beats.y1 - 1.0, c.border_default);
         // the pitches a scale module after the roll makes of its notes
-        if let Some(m) = source.and_then(|s| sat_modules::shared::scale_after(doc, s, Some(clip.id))) {
+        let scale = source.and_then(|s| sat_modules::shared::scale_after(doc, s, Some(clip.id)));
+        // (one that goes nowhere is not heard)
+        if let Some(m) = scale.filter(|m| doc.cables.values().any(|k| k.from.module == m.id)) {
             for n in &notes {
                 let to = sat_modules::shared::heard(doc, m, n.pitch);
                 if to == n.pitch || !rl.rows.contains(&to) {

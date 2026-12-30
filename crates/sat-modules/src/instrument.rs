@@ -8,7 +8,7 @@
 //!
 //! Parameter order here is the order the engine reads them in.
 
-use crate::spec::{ParamSpec, Unit, p};
+use crate::spec::{ParamSpec, SYNCS, Unit, len, p, sync};
 use crate::{PortKind, PortSpec};
 
 /// Note in: pitch, gate and velocity of the voice.
@@ -59,6 +59,9 @@ pub const RANDOM: &str = "random";
 pub const COMPARE: &str = "compare";
 /// Gate logic: and, or, xor.
 pub const LOGIC: &str = "logic";
+/// The song's clock: a pulse every length, a ramp through it, a pulse at
+/// each bar, and whether the song plays.
+pub const CLOCK: &str = "clock";
 /// Clock divider.
 pub const CLOCK_DIV: &str = "clock_div";
 /// Ring modulator.
@@ -186,7 +189,7 @@ const fn output(key: &'static str, kind: PortKind) -> PortSpec {
 const WAVES: &[&str] = &["sine", "tri", "saw", "square"];
 
 /// Instrument modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 33] = [
+pub const MODULES: [(&str, &str); 34] = [
     (NOTE_IN, "note in"),
     (VCO, "vco"),
     (WAVETABLE, "wavetable"),
@@ -211,6 +214,7 @@ pub const MODULES: [(&str, &str); 33] = [
     (RANDOM, "random"),
     (COMPARE, "compare"),
     (LOGIC, "logic"),
+    (CLOCK, "song clock"),
     (CLOCK_DIV, "clock div"),
     (CV_TO_NOTES, "cv to notes"),
     (BUS_SEND, "send"),
@@ -270,6 +274,8 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
     const COMPARE_PORTS: [PortSpec; 4] = [input("a", Mod), input("b", Mod), output("gt", Mod), output("lt", Mod)];
     const LOGIC_PORTS: [PortSpec; 5] =
         [input("a", Mod), input("b", Mod), output("and", Mod), output("or", Mod), output("xor", Mod)];
+    const CLOCK_PORTS: [PortSpec; 4] =
+        [output("pulse", Mod), output("ramp", Mod), output("bar", Mod), output("playing", Mod)];
     const DIV_PORTS: [PortSpec; 3] = [input("clock", Mod), input("reset", Mod), output("out", Mod)];
     const RING_PORTS: [PortSpec; 3] = [input("in", Audio), input("carrier", Audio), output("out", Audio)];
     const FOLD_PORTS: [PortSpec; 3] = [input("in", Audio), input("fold", Mod), output("out", Audio)];
@@ -301,6 +307,7 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         RANDOM => &RANDOM_PORTS,
         COMPARE => &COMPARE_PORTS,
         LOGIC => &LOGIC_PORTS,
+        CLOCK => &CLOCK_PORTS,
         CLOCK_DIV => &DIV_PORTS,
         RING => &RING_PORTS,
         FOLD => &FOLD_PORTS,
@@ -413,10 +420,12 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("r", "r", 0.001, 8.0, 0.15, Unit::Seconds),
     ];
     const VCA_P: [ParamSpec; 1] = [p("level", "level", -60.0, 6.0, 0.0, Unit::Db)];
-    const LFO_P: [ParamSpec; 3] = [
+    const LFO_P: [ParamSpec; 5] = [
         p("rate", "rate", 0.05, 30.0, 2.0, Unit::Hz),
         p("wave", "wave", 0.0, 3.0, 0.0, Unit::Choice(WAVES)),
         p("depth", "depth", 0.0, 1.0, 0.3, Unit::Percent),
+        sync(SYNCS),
+        len("1/4"),
     ];
     const CV_MIX_P: [ParamSpec; 4] = [
         p("g1", "1", -1.0, 1.0, 1.0, Unit::Bipolar),
@@ -426,16 +435,22 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
     ];
     const ATTEN_P: [ParamSpec; 2] =
         [p("amount", "amount", -1.0, 1.0, 1.0, Unit::Bipolar), p("offset", "offset", -1.0, 1.0, 0.0, Unit::Bipolar)];
-    const QUANT_P: [ParamSpec; 4] = [
+    const QUANT_P: [ParamSpec; 5] = [
         p("root", "root", 0.0, 11.0, 0.0, Unit::Choice(sat_dsp::scale::ROOTS)),
         p("scale", "scale", 0.0, 13.0, 1.0, Unit::Choice(sat_dsp::scale::NAMES)),
         p("transpose", "transpose", -24.0, 24.0, 0.0, Unit::Semis),
-        p("range", "cv range", 0.0, 48.0, 12.0, Unit::Semis),
+        p("range", "range", 0.0, 48.0, 12.0, Unit::Semis),
+        p(crate::shared::SHARE, "uses", 0.0, crate::shared::WHOSE_MAX, 0.0, Unit::Choice(crate::shared::WHOSE)),
     ];
     const SLEW_P: [ParamSpec; 2] =
         [p("rise", "rise", 0.0005, 5.0, 0.05, Unit::Seconds), p("fall", "fall", 0.0005, 5.0, 0.05, Unit::Seconds)];
-    const RANDOM_P: [ParamSpec; 2] =
-        [p("rate", "rate", 0.05, 50.0, 4.0, Unit::Hz), p("depth", "depth", 0.0, 1.0, 1.0, Unit::Percent)];
+    const RANDOM_P: [ParamSpec; 4] = [
+        p("rate", "rate", 0.05, 50.0, 4.0, Unit::Hz),
+        p("depth", "depth", 0.0, 1.0, 1.0, Unit::Percent),
+        sync(SYNCS),
+        len("1/16"),
+    ];
+    const CLOCK_P: [ParamSpec; 2] = [len("1/16"), p("width", "width", 0.05, 0.95, 0.5, Unit::Percent)];
     const COMPARE_P: [ParamSpec; 1] = [p("thresh", "threshold", -1.0, 1.0, 0.0, Unit::Bipolar)];
     const DIV_P: [ParamSpec; 1] = [p("div", "divide by", 1.0, 32.0, 2.0, Unit::Int)];
     const RING_P: [ParamSpec; 1] = [p("mix", "mix", 0.0, 1.0, 1.0, Unit::Percent)];
@@ -509,6 +524,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         SLEW => &SLEW_P,
         RANDOM => &RANDOM_P,
         COMPARE => &COMPARE_P,
+        CLOCK => &CLOCK_P,
         CLOCK_DIV => &DIV_P,
         RING => &RING_P,
         FOLD => &FOLD_P,
@@ -623,7 +639,7 @@ pub fn bipolar_out(kind: &str, port: &str) -> bool {
                 | (NOTE_IN, "gate" | "vel" | "gain" | "pressure" | "slide")
                 | (COMPARE, _)
                 | (LOGIC, _)
-                | (CLOCK_DIV, _)
+                | (CLOCK | CLOCK_DIV, _)
                 | (QUANTIZE, "trig")
         )
 }

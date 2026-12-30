@@ -11,6 +11,8 @@ use sat_doc::{Document, Module};
 use sat_modules::Unit;
 use sat_modules::instrument::{hosts_plugin, plugin_knob};
 use sat_modules::notefx::{GROOVE, SCALE};
+use sat_modules::shared::SHARE;
+use sat_modules::spec::{LEN, SYNC};
 use sat_theme::{Rgba, Theme};
 use vello::kurbo::{Point, Rect};
 
@@ -43,6 +45,8 @@ const ARC_SWEEP: f64 = std::f64::consts::PI * 1.5;
 /// How choices are drawn on toggles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Glyphs {
+    /// Bare words: what clock a module follows, in its header.
+    Words,
     /// Their names.
     Text,
     /// Little waveforms (sine, triangle, saw, square).
@@ -138,6 +142,12 @@ pub struct Control {
 }
 
 impl Control {
+    /// Is it in the card's header (whose settings a module uses, or whose
+    /// clock)?
+    pub fn in_header(&self) -> bool {
+        self.ctl == Ctl::Seg(Glyphs::Words)
+    }
+
     /// A knob's centre.
     pub fn center(&self) -> Point {
         Point::new(self.rect.center().x, self.rect.y0 + 12.0 + KNOB_R + 1.5)
@@ -216,7 +226,13 @@ fn shown(kind: &str) -> Vec<&'static str> {
         sat_modules::TURING => vec!["change", "steps", "low", "range", "dens", "gate"],
         sat_modules::chords::CHORD_BUILDER => vec!["voicing", "rhythm", "strum", "octave", "gate", "vel"],
         SCALE | GROOVE | sat_modules::PIANO_ROLL => Vec::new(),
-        _ => sat_modules::params_of(kind).iter().map(|s| s.key).collect(),
+        // a length takes its rate's or time's place (see [`layout`]), and
+        // what a module follows is in its header
+        _ => {
+            let timed = sat_modules::timed(kind).is_some();
+            let shown = |k: &&str| ![SHARE, SYNC].contains(k) && !(timed && *k == LEN);
+            sat_modules::params_of(kind).iter().map(|s| s.key).filter(shown).collect()
+        }
     }
 }
 
@@ -370,13 +386,15 @@ pub const PRESET: &str = "preset";
 const KEYS_H: f64 = 66.0;
 const STEPS_H: f64 = 96.0;
 
-/// Whose setting a module uses, for its header: the song's, a named one or
-/// its own.
+/// Whose setting a module uses (the song's, a named one or its own), or whose
+/// clock, for its header.
 pub fn share(kind: &str, header: Rect) -> Option<Control> {
-    matches!(kind, SCALE | GROOVE).then(|| {
-        let rect = Rect::new(header.x1 - 118.0, header.y0 + 3.0, header.x1 - 30.0, header.y1 - 3.0);
-        Control { ctl: Ctl::Uses, key: sat_modules::shared::SHARE, rect }
-    })
+    let key = [SHARE, SYNC].into_iter().find(|k| sat_modules::spec(kind, k).is_some())?;
+    let w = if key == SHARE { 86.0 } else { 33.0 * choices_of(kind, key).len() as f64 };
+    // the switch of an effect is further right
+    let rect = Rect::new(header.x1 - 30.0 - w, header.y0 + 3.0, header.x1 - 30.0, header.y1 - 3.0);
+    let ctl = if key == SHARE { Ctl::Uses } else { Ctl::Seg(Glyphs::Words) };
+    Some(Control { ctl, key, rect })
 }
 
 /// The controls of a scale: its keys, the root and scale by name, whether
@@ -427,7 +445,9 @@ pub fn width(kind: &str) -> f64 {
     let graph = graph_of(kind).is_some();
     let knobs = p.rows(graph).0 as f64 * if p.knobs.is_empty() { 0.0 } else { CELL };
     let w = if p.split() || p.knobs.is_empty() { p.flat().max(knobs) } else { p.left() + knobs };
-    w.max(if graph { 208.0 } else { 64.0 })
+    // a switch in the header needs room beside the name
+    let header = share(kind, Rect::ZERO).map_or(0.0, |c| c.rect.width() + 112.0);
+    w.max(if graph { 208.0 } else { 64.0 }).max(header)
 }
 
 /// The height of `m`'s face.
@@ -457,7 +477,14 @@ fn height_of(kind: &str, n: usize) -> f64 {
 
 /// Lays `m`'s face out between `x0` and `x1`, from `y`.
 pub fn layout(m: &Module, x0: f64, x1: f64, y: f64) -> Vec<Control> {
-    layout_of(&m.kind, m.plugin_knobs.len(), x0, x1, y)
+    let mut out = layout_of(&m.kind, m.plugin_knobs.len(), x0, x1, y);
+    if sat_modules::synced(m) {
+        let timed = sat_modules::timed(&m.kind);
+        for c in out.iter_mut().filter(|c| Some(c.key) == timed) {
+            c.key = LEN;
+        }
+    }
+    out
 }
 
 /// A plugin's knobs, those that turn something, in rows of four.
@@ -673,7 +700,11 @@ fn compact(s: &str) -> String {
 }
 
 fn choices(m: &Module, key: &str) -> &'static [&'static str] {
-    match sat_modules::spec(&m.kind, key).map(|s| s.unit) {
+    choices_of(&m.kind, key)
+}
+
+fn choices_of(kind: &str, key: &str) -> &'static [&'static str] {
+    match sat_modules::spec(kind, key).map(|s| s.unit) {
         Some(Unit::Choice(n)) => n,
         _ => &[],
     }
@@ -684,6 +715,19 @@ fn draw_seg(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, s: &Con
     let names = choices(m, s.key);
     let n = names.len().max(1);
     let sel = value(doc, m, s.key).round() as usize;
+    if g == Glyphs::Words {
+        let w = s.rect.width() / n as f64;
+        for (i, name) in names.iter().enumerate() {
+            let on = i == sel;
+            let x = s.rect.x0 + w * (i as f64 + 0.5);
+            let col = if on { c.text_max } else { c.text_secondary };
+            let tw = p.text(x, s.rect.center().y, name, &TextStyle::mono(9.5, col), Align::Center);
+            if on {
+                p.hline(x - tw / 2.0, x + tw / 2.0, s.rect.y1 - 1.0, c.text_max);
+            }
+        }
+        return;
+    }
     let t = s.toggles();
     if t != s.rect
         && let Some(spec) = sat_modules::spec(&m.kind, s.key)
@@ -700,7 +744,7 @@ fn draw_seg(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, s: &Con
         }
         let col = if on { c.text_max } else { c.text_secondary };
         match g {
-            Glyphs::Text => {
+            Glyphs::Text | Glyphs::Words => {
                 p.text(r.center().x, r.center().y, name, &TextStyle::mono(9.5, col), Align::Center);
             }
             Glyphs::Wave => wave_glyph(p, r.inset((-1.0, -6.0)), name, col),
@@ -956,8 +1000,8 @@ mod tests {
             ]
             .contains(k);
             for s in sat_modules::params_of(k).iter().filter(|_| whole) {
-                let shared =
-                    s.key == sat_modules::shared::SHARE && share(k, Rect::new(0.0, 0.0, 156.0, 24.0)).is_some();
+                let shared = share(k, Rect::new(0.0, 0.0, 156.0, 24.0)).is_some_and(|c| c.key == s.key)
+                    || s.key == LEN && sat_modules::timed(k).is_some();
                 assert!(shared || c.iter().any(|c| c.key == s.key), "{k}.{}", s.key);
             }
             for (i, a) in c.iter().enumerate() {

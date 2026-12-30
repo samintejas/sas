@@ -38,7 +38,7 @@ pub enum Action {
     Loop,
     /// Set the tempo at the playhead, in hundredths of a bpm.
     Tempo(u32),
-    /// Set the project's scale.
+    /// Set the song's scale.
     Key(sat_doc::Key),
     /// The metronome on or off.
     Metronome,

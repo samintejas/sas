@@ -288,3 +288,41 @@ fn pick(i: usize, name: &str, on: bool) -> ctx::Row {
 fn picks<'a>(names: impl Iterator<Item = &'a str>, on: impl Fn(usize, &str) -> bool) -> Vec<ctx::Row> {
     names.enumerate().map(|(i, n)| pick(i, n, on(i, n))).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_roll_picks_the_songs_scale_and_saves_one_under_a_name() {
+        let d = sat_ui::demo::demo();
+        let project = crate::project::Project::new(None, "setting test".into(), 0);
+        let mut app = App::new(d.doc, project, Some(d.selected), d.sounds);
+        let song = Key { root: 9, scale: 2 };
+        app.edit("song scale", vec![Op::SetKey { key: song }]);
+        let (_, roll, notes, _) = app.roll_target().unwrap();
+        assert_eq!(app.clip_key(), shared::CHROMATIC);
+        let place = Place::Module(roll);
+        app.open_pop(Pop::Setting(place), Point::ZERO);
+        app.press_setting(place, SettingHit::Pick(Uses::Song), Point::ZERO, false);
+        assert_eq!(app.clip_key(), song);
+        // saved under a name, typed on the card
+        app.press_setting(place, SettingHit::Add, Point::ZERO, false);
+        let Some((Rename::Setting(Sort::Scale, n), text)) = &mut app.arrange.renaming else { panic!("no name typed") };
+        let n = *n;
+        *text = "chorus".into();
+        // a key there changes the named one, not the song's
+        app.press_setting(place, SettingHit::Key(4), Point::ZERO, false);
+        assert_eq!(app.history.doc().scales[&n].name, "chorus");
+        assert_eq!((app.clip_key().root, app.history.doc().key), (4, song));
+        // the song's card removes it: the roll keeps the scale as its own
+        let top = Place::Shared(Sort::Scale, Uses::Named(n));
+        app.open_pop(Pop::Setting(top), Point::ZERO);
+        app.press_setting(top, SettingHit::Remove(n), Point::ZERO, false);
+        assert_eq!(app.pop.unwrap().what, Pop::Setting(Place::Shared(Sort::Scale, Uses::Song)));
+        let doc = app.history.doc();
+        assert_eq!(shared::uses(doc, &doc.modules[&roll]), Some(Uses::Custom));
+        assert_eq!(app.clip_key().root, 4);
+        assert_eq!(app.roll_target().unwrap().2, notes, "written notes stay");
+    }
+}

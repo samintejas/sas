@@ -1011,7 +1011,11 @@ fn mod_list(doc: &Document, view: &PatchView, c: &mut Card) {
     if can_map(doc, m) {
         let right = c.power.map_or(c.rect.x1 - 8.0, |pw| pw.x0 - 4.0);
         let hy = c.header.center().y;
-        c.map = Some(Rect::new(right - 34.0, hy - 8.0, right, hy + 8.0));
+        let map = Rect::new(right - 34.0, hy - 8.0, right, hy + 8.0);
+        c.map = Some(map);
+        for k in c.face.iter_mut().filter(|k| k.in_header()) {
+            k.rect = k.rect + Vec2::new((map.x0 - 6.0 - k.rect.x1).min(0.0), 0.0);
+        }
     }
     let n = doc.routes_to_module(c.module).count();
     let selected = view.selected == Some(c.module);
@@ -1147,7 +1151,16 @@ fn reaches(doc: &Document, from: &Module, zone: ZoneId) -> bool {
 
 /// The knobs of a module a route can move (continuous parameters).
 pub fn mod_knobs(m: &Module) -> Vec<&'static str> {
-    sat_modules::params_shown(m).filter(|s| !matches!(s.unit, sat_modules::Unit::Choice(_))).map(|s| s.key).collect()
+    // of a length and the rate or time it stands in for, the one in use
+    let idle = match sat_modules::timed(&m.kind) {
+        Some(k) if sat_modules::synced(m) => k,
+        Some(_) => sat_modules::spec::LEN,
+        None => "",
+    };
+    sat_modules::params_shown(m)
+        .filter(|s| !matches!(s.unit, sat_modules::Unit::Choice(_)) && s.key != idle)
+        .map(|s| s.key)
+        .collect()
 }
 
 /// A short name for a route's source: "lfo" or "lfo uni".
@@ -1698,7 +1711,7 @@ impl PatchLayout {
             if c.plays.is_some_and(|r| r.contains(pt)) {
                 return PatchHit::Plays(c.module);
             }
-            let whose = c.face.iter().find(|k| k.key == sat_modules::shared::SHARE && k.rect.contains(pt));
+            let whose = c.face.iter().find(|k| k.in_header() && k.rect.contains(pt));
             if let Some(k) = whose {
                 return PatchHit::Choice(c.module, k.key);
             }
@@ -2245,7 +2258,7 @@ pub fn draw(
             }
             let kind = sat_modules::label_of(&m.kind);
             let right = card.map.or(card.power).or(card.plays).map_or(r.x1 - 10.0, |pw| pw.x0 - 6.0);
-            let shares = card.face.iter().any(|k| k.key == sat_modules::shared::SHARE);
+            let shares = card.face.iter().any(|k| k.in_header());
             if kind != m.name && !shares && !card.plugin {
                 p.text(right, hy, kind, &TextStyle::mono(10.5, c.text_secondary), Align::Right);
             }
