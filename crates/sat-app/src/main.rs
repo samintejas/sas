@@ -1267,6 +1267,14 @@ struct App {
     plug_step: Option<hosting::Step>,
 }
 
+/// The track a song opens on: `clip`'s, else its first (a song's tracks
+/// have their sound and panel before they have clips).
+fn track_shown(doc: &Document, clip: Option<ClipId>) -> Option<TrackId> {
+    clip.and_then(|c| doc.clips.get(&c))
+        .map(|c| c.track)
+        .or_else(|| doc.tracks_in_order().into_iter().find(|t| doc.tracks[t].kind == TrackKind::Track))
+}
+
 /// How long a notice stays in the status bar.
 const NOTICE: Duration = Duration::from_secs(8);
 
@@ -1275,11 +1283,8 @@ impl App {
     fn new(doc: Document, project: Project, selected: Option<ClipId>, pool: sat_disk::Pool) -> App {
         let saved = prefs::Prefs::load(prefs::Prefs::defaults());
         let playback = Playback::start(&doc, pool, saved.buffer, saved.threads, saved.midi_inputs);
-        let mut arrange = ArrangeState {
-            selected_clip: selected,
-            selected_track: selected.and_then(|c| doc.clips.get(&c)).map(|c| c.track),
-            ..Default::default()
-        };
+        let mut arrange =
+            ArrangeState { selected_clip: selected, selected_track: track_shown(&doc, selected), ..Default::default() };
         // the settings kept from the last run
         let prefs = prefs::Prefs::load(prefs::Prefs { snap: arrange.snap, ..prefs::Prefs::defaults() });
         arrange.snap = prefs.snap;
@@ -1452,11 +1457,8 @@ impl App {
         self.playback.stop();
         self.session.clear();
         let first = doc.clips.keys().next().copied();
-        self.arrange = ArrangeState {
-            selected_clip: first,
-            selected_track: first.and_then(|c| doc.clips.get(&c)).map(|c| c.track),
-            ..Default::default()
-        };
+        self.arrange =
+            ArrangeState { selected_clip: first, selected_track: track_shown(&doc, first), ..Default::default() };
         self.last_clip.clear();
         if let Some((c, t)) = first.and_then(|c| doc.clips.get(&c)).map(|x| (x.id, x.track)) {
             self.last_clip.insert(t, c);

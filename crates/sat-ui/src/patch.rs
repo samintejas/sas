@@ -713,6 +713,8 @@ fn is_wavetable(kind: &str) -> bool {
     kind == sat_modules::instrument::WAVETABLE
 }
 
+/// Stands before the clip's name in the corner of a patch.
+const NOTES_OF: &str = "notes:";
 /// Size of a scope's picture and its like, and of notes.
 pub const PICTURE_H: f64 = 152.0;
 const PICTURE_W: f64 = 236.0;
@@ -1335,7 +1337,8 @@ pub fn layout(
     let corner = |x0: f64, x1: f64| Rect::new(x0, r.y1 - CORNER_H + 4.0, x1, r.y1 - 6.0);
     let clip = selected_clip.and_then(|c| doc.clips.get(&c)).filter(|c| c.track == track);
     // sans at 13 px runs a little under 7 px a letter
-    let letters = doc.tracks[&track].name.chars().count() + clip.map_or(0, |c| c.name.chars().count() + 1);
+    let letters =
+        doc.tracks[&track].name.chars().count() + clip.map_or(0, |c| c.name.chars().count() + 1 + NOTES_OF.len());
     let place = corner(r.x0 + 6.0, r.x0 + 54.0 + letters as f64 * 7.2);
     let percent = corner(r.x1 - 52.0, r.x1 - 6.0);
     let tidy = corner(percent.x0 - 30.0, percent.x0 - 2.0);
@@ -2467,7 +2470,9 @@ pub fn draw(
     x += 16.0;
     x += p.text(x, cy, &tr.name, &TextStyle::sans(13.0, c.text_max).medium(), Align::Left);
     if let Some(clip) = focus {
-        x += 7.0 + p.text(x + 7.0, cy, &clip.name, &TextStyle::sans(13.0, c.text_primary), Align::Left);
+        // the patch is the track's; only its notes are the clip's
+        x += 10.0 + p.text(x + 10.0, cy, NOTES_OF, &TextStyle::sans(13.0, c.text_secondary), Align::Left);
+        x += 5.0 + p.text(x + 5.0, cy, &clip.name, &TextStyle::sans(13.0, c.text_primary), Align::Left);
     }
     icons::draw(p, Icon::ChevronDown, Rect::new(x + 7.0, cy - 5.0, x + 17.0, cy + 5.0), c.text_secondary);
     boxed(p, l.tidy);
