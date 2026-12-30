@@ -48,16 +48,22 @@ fn scope(p: &mut Painter<'_>, th: &Theme, heard: Option<&Watch>, r: Rect) {
     p.hline(r.x0, r.x1, mid.round(), c.border_default);
     let Some(w) = heard else { return };
     let mono: Vec<f32> = w.last(SCOPE * 2).into_iter().map(|(l, r)| (l + r) * 0.5).collect();
-    let from = trigger(&mono, SCOPE);
-    let shown = &mono[from..from + SCOPE];
+    wave(p, &mono, SCOPE, c.text_strong, r);
+}
+
+/// Draws `shown` samples out of `x` as a standing wave across `r`.
+pub fn wave(p: &mut Painter<'_>, x: &[f32], shown: usize, col: sat_theme::Rgba, r: Rect) {
+    let n = shown;
+    let from = trigger(x, n);
+    let shown = &x[from..from + n];
     let half = r.height() / 2.0 - 4.0;
-    let y = |v: f32| mid - v.clamp(-1.0, 1.0) as f64 * half;
+    let y = |v: f32| r.center().y - v.clamp(-1.0, 1.0) as f64 * half;
     // a point or two per pixel: its lowest and highest
     let cols = r.width().max(1.0) as usize;
     let mut pts = Vec::with_capacity(cols * 2);
     for i in 0..cols {
-        let (a, b) = (i * SCOPE / cols, ((i + 1) * SCOPE / cols).clamp(i * SCOPE / cols + 1, SCOPE));
-        let s = &shown[a.min(SCOPE - 1)..b];
+        let (a, b) = (i * n / cols, ((i + 1) * n / cols).clamp(i * n / cols + 1, n));
+        let s = &shown[a.min(n - 1)..b];
         let x = r.x0 + i as f64;
         if s.len() < 3 {
             pts.push(Point::new(x, y(s[0])));
@@ -67,7 +73,7 @@ fn scope(p: &mut Painter<'_>, th: &Theme, heard: Option<&Watch>, r: Rect) {
         let up = s[s.len() - 1] >= s[0];
         pts.extend([Point::new(x, y(if up { lo } else { hi })), Point::new(x + 0.5, y(if up { hi } else { lo }))]);
     }
-    p.polyline(&pts, 1.3, c.text_strong);
+    p.polyline(&pts, 1.3, col);
 }
 
 /// The spectrum of the last frames, in dB, one number for each of `cols`

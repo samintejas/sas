@@ -1282,3 +1282,62 @@ fn zoomed_out_every_port_can_still_be_picked() {
         }
     }
 }
+
+#[test]
+fn the_clicked_module_shows_its_signals_and_a_cable_shows_its_own() {
+    // taking a module away needs more stack in a debug build than a test's thread has
+    let thread = std::thread::Builder::new().stack_size(8 << 20).spawn(look_at_a_patch).unwrap();
+    thread.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+}
+
+fn look_at_a_patch() {
+    use sat_modules::{instrument as ins, signals};
+    use sat_ui::patch::{self, PatchHit, PatchView};
+    let demo = sat_ui::demo::demo();
+    let mut h = History::new(demo.doc, 8);
+    let track = h.doc().clips[&demo.selected].track;
+    let zone = h.doc().tracks[&track].instrument_zone.unwrap();
+    let filter = h.doc().modules_on(zone).find(|m| m.kind == ins::FILTER).unwrap().id;
+    let room = Rect::new(0.0, 0.0, 1200.0, 600.0);
+    let (zoom, scroll) = patch::fit(h.doc(), track, room.size());
+    let mut view = PatchView { zoom, scroll, ..Default::default() };
+    let lay = |doc: &Document, view: &PatchView| patch::layout(doc, zone, room, view, None).unwrap();
+    // nothing is looked at until something is clicked
+    let l = lay(h.doc(), &view);
+    assert!(l.tiles.is_empty());
+    assert!(sat_ui::signals::looked_at(h.doc(), Some(&l), None).is_empty());
+    // a cable under the pointer hands over the output it comes from
+    let grid = (0..300).step_by(7).flat_map(|y| (0..1200).step_by(11).map(move |x| Point::new(x as f64, y as f64)));
+    let on: Vec<_> = grid.filter_map(|p| l.cable_at(h.doc(), p)).collect();
+    assert!(!on.is_empty());
+    for (port, cable) in on {
+        assert!(cable.is_none_or(|k| h.doc().cables[&k].from == port));
+    }
+    view.selected = Some(filter);
+    let l = lay(h.doc(), &view);
+    let keys: Vec<_> = l.tiles.iter().map(|t| (t.key, t.input)).collect();
+    assert_eq!(keys, [("in", true), ("cutoff", true), ("out", false)]);
+    assert_eq!(sat_ui::signals::looked_at(h.doc(), Some(&l), None).len(), 3);
+    for (i, t) in l.tiles.iter().enumerate() {
+        assert!(room.contains_rect(t.rect));
+        assert_eq!(l.hit(t.pin.center()), PatchHit::Pin(i));
+        assert_eq!(l.hit(t.rect.center()), PatchHit::Scope(i));
+    }
+    // pinned, it is a card of the panel and no module of the patch
+    let port = l.tiles[2].port.clone();
+    let ops = signals::toggle_pin(h.doc(), &port);
+    h.apply("pin", ops).unwrap();
+    let pin = signals::pinned(h.doc(), &port).unwrap();
+    assert!(sat_ui::quick::order(h.doc(), track).contains(&Some(pin)));
+    assert!(lay(h.doc(), &view).card(pin).is_none());
+    assert_eq!(patch::fit(h.doc(), track, room.size()), (zoom, scroll));
+    // a copy of the track watches its own filter
+    let (copy, ops) = sat_ui::tracks::duplicate_track(h.doc(), track).unwrap();
+    h.apply("copy", ops).unwrap();
+    let doc = h.doc();
+    let watch = doc.modules_on(doc.tracks[&copy].fx_zones[0]).find_map(|m| m.watch.clone()).unwrap();
+    assert_eq!(doc.zones[&doc.modules[&watch.module].zone].track, copy);
+    let ops = signals::toggle_pin(h.doc(), &port);
+    h.apply("unpin", ops).unwrap();
+    assert!(signals::pinned(h.doc(), &port).is_none());
+}

@@ -136,6 +136,20 @@ pub fn lane_key(target: &ParamTarget) -> u64 {
     h.finish().max(1)
 }
 
+/// The ports of `module` that landed in registers, for [`Patch::ports`].
+fn shown_ports<'a>(doc: &'a Document, module: ModuleId, outs: &'a [u8]) -> impl Iterator<Item = (u64, u8)> + 'a {
+    let ports = sat_modules::ports(&doc.modules[&module].kind).iter().filter(|p| !p.input);
+    ports
+        .zip(outs)
+        .filter(|(_, r)| **r != NONE)
+        .map(move |(p, r)| (sat_modules::signals::port_key(&PortRef::new(module, p.key)), *r))
+}
+
+/// The ports pinned to the panel: they are kept even with no cable.
+fn pinned(doc: &Document) -> impl Iterator<Item = PortRef> + '_ {
+    doc.modules.values().filter_map(|m| m.watch.clone())
+}
+
 /// The engine's key for a clip.
 pub fn clip_key(clip: ClipId) -> u64 {
     clip.0.as_u128() as u64
@@ -1082,9 +1096,11 @@ fn build_patch_ending(doc: &Document, grid: ZoneId, link: &Link, end: Option<&st
     };
     let mut extra = link.exports.clone();
     extra.extend(sent.iter().map(|(p, _)| p.clone()));
+    extra.extend(pinned(doc));
     let keep = |k: &str| vkind(k).is_some() || k == ins::BUS_RECEIVE;
     let nodes = graph(doc, grid, keep, MAX_MODS, MAX_REGS, &extra, &foreign, Some(&mut feedback));
     let mut backs = false;
+    let mut ports = Vec::new();
     let mut bus_reads: Vec<u8> = Vec::new();
     for (m, i, o) in nodes {
         let lane = link.lanes.iter().position(|l| *l == m.id);
@@ -1139,6 +1155,10 @@ fn build_patch_ending(doc: &Document, grid: ZoneId, link: &Link, end: Option<&st
             }
             None => param_values(doc, m),
         };
+        // the fx shows its own ports
+        if !back {
+            ports.extend(shown_ports(doc, m.id, &vm.outs));
+        }
         out.push(vm);
         slots.push(m.id);
     }
@@ -1223,6 +1243,8 @@ fn build_patch_ending(doc: &Document, grid: ZoneId, link: &Link, end: Option<&st
         buses,
         tables: Vec::new(),
         curves: Arc::from([]),
+        ports,
+        probes: None,
     };
     Some((patch, slots))
 }
@@ -1285,6 +1307,8 @@ struct FxBuild {
     bused: bool,
     /// (layer out, register).
     out_imports: Vec<(u8, u8)>,
+    /// The ports it can show.
+    ports: Vec<(u64, u8)>,
 }
 
 fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild> {
@@ -1295,7 +1319,9 @@ fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild>
     }
     let mut out = Vec::new();
     let mut slots = Vec::new();
-    for (m, i, o) in graph(doc, grid, |k| fx_kind(k).is_some(), MAX_FX, MAX_FX_REGS, &link.backs, &[], None) {
+    let mut extra = link.backs.clone();
+    extra.extend(pinned(doc));
+    for (m, i, o) in graph(doc, grid, |k| fx_kind(k).is_some(), MAX_FX, MAX_FX_REGS, &extra, &[], None) {
         let mut fm = FxModule::new(fx_kind(&m.kind)?, m.id.0.as_u128() as u64);
         for (j, r) in i.iter().take(2).enumerate() {
             fm.ins[j] = *r;
@@ -1391,7 +1417,9 @@ fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild>
         .map(|b| slots.iter().enumerate().filter_map(|(i, m)| Some((i as u8, *b.fx.get(m)?))).collect())
         .unwrap_or_default();
     let bused = out.iter().any(|m| matches!(m.kind, FxKind::BusSend | FxKind::BusRecv));
-    Some(FxBuild { mods: out, slots, imports, routes, sends, lanes, bused, out_imports })
+    let mut ports: Vec<(u64, u8)> = slots.iter().zip(&out).flat_map(|(m, f)| shown_ports(doc, *m, &f.outs)).collect();
+    ports.extend(out_imports.iter().map(|(i, r)| (sat_modules::signals::port_key(&link.outs[*i as usize]), *r)));
+    Some(FxBuild { mods: out, slots, imports, routes, sends, lanes, bused, out_imports, ports })
 }
 
 /// Live parameter targets of the modules in `slots`: every spec parameter,
@@ -1579,6 +1607,10 @@ fn control(
     patch.tap = None;
     patch.exports.clear();
     patch.taps = None;
+    // beside a voice patch, the voices show the same ports
+    if doc.modules_on(grid).any(|m| m.kind == ins::VOICE_OUT) {
+        patch.ports.clear();
+    }
     let knobs = space
         .knobs
         .iter()
@@ -2478,7 +2510,10 @@ fn compile_inner(
         let fx =
             if frozen.is_some() { None } else { tr.fx_zones.front().and_then(|g| build_fx_linked(doc, *g, &link)) };
         let pre = match (pre, fx) {
-            (Some(src), Some(FxBuild { mods: chain, slots, imports, routes, sends, lanes, bused, out_imports })) => {
+            (
+                Some(src),
+                Some(FxBuild { mods: chain, slots, imports, routes, sends, lanes, bused, out_imports, ports }),
+            ) => {
                 let id = nid(t, SALT_FX);
                 for (target, param) in module_targets(doc, &slots) {
                     params.insert(target, (id, param, Conv::Same));
@@ -2508,6 +2543,7 @@ fn compile_inner(
                 if let Some(plan) = link.bus.as_ref().filter(|_| bused) {
                     fx = fx.with_buses(plan.buses.clone(), lanes);
                 }
+                fx = fx.with_ports(ports);
                 for (slot, m) in slots.iter().enumerate() {
                     if let Some(w) = fx.watch(slot) {
                         watches.insert(*m, w.clone());

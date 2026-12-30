@@ -25,6 +25,7 @@ pub mod notefx;
 pub mod preset;
 pub mod rack;
 pub mod shared;
+pub mod signals;
 pub mod spec;
 pub mod turing;
 pub mod upgrade;

@@ -49,6 +49,7 @@ pub mod roll_edit;
 pub mod session;
 pub mod settings;
 pub mod shell;
+pub mod signals;
 pub mod slice;
 pub mod song;
 pub mod starter;

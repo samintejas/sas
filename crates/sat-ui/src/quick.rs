@@ -14,6 +14,7 @@ use crate::icons::{self, Icon};
 use crate::paint::{Align, Fonts, Painter, TextStyle};
 use crate::patch::LiveMods;
 use crate::patch::kind_color;
+use crate::signals;
 
 /// A card: a module, or the macros.
 pub type CardId = Option<ModuleId>;
@@ -138,6 +139,8 @@ pub struct Card {
     pub large: Option<Rect>,
     /// Turns the module off and on.
     pub power: Option<Rect>,
+    /// Takes a pinned scope off the panel.
+    pub unpin: Option<Rect>,
     /// Under the title (empty while folded).
     pub body: Rect,
     /// The macros' knobs.
@@ -164,6 +167,8 @@ pub enum QuickHit {
     Bar,
     /// The large view's arrow.
     Large(CardId),
+    /// The pin that takes a pinned scope off.
+    Unpin(ModuleId),
     /// A module's power switch.
     Power(ModuleId),
     /// A macro's knob.
@@ -280,7 +285,9 @@ impl QuickLayout {
         let picture = |id: &CardId| {
             !folded(id)
                 && size(id).width.is_none()
-                && id.and_then(|m| doc.modules.get(&m)).is_some_and(|m| fx::shows_audio(&m.kind))
+                && id
+                    .and_then(|m| doc.modules.get(&m))
+                    .is_some_and(|m| fx::shows_audio(&m.kind) || m.kind == fx::SIGNAL)
         };
         let n = ids.iter().filter(|id| picture(id)).count();
         let spare = r.width() - ADD_W - widths.iter().sum::<f64>();
@@ -341,6 +348,11 @@ impl QuickLayout {
         if c.learn.is_some_and(|r| r.contains(pt)) {
             return QuickHit::Learn;
         }
+        if let (Some(r), Some(m)) = (c.unpin, c.id)
+            && r.contains(pt)
+        {
+            return QuickHit::Unpin(m);
+        }
         if let (Some(r), Some(m)) = (c.power, c.id)
             && r.contains(pt)
         {
@@ -390,6 +402,7 @@ fn card(doc: &Document, id: CardId, mapped: &[MacroRef], rect: Rect, folded: boo
         fold: None,
         large: None,
         power: None,
+        unpin: None,
         body: Rect::ZERO,
         knobs: Vec::new(),
         learn: None,
@@ -403,6 +416,10 @@ fn card(doc: &Document, id: CardId, mapped: &[MacroRef], rect: Rect, folded: boo
     let mut x = rect.x1 - 8.0;
     if module.is_some_and(|m| fx::bypassable(&m.kind)) {
         out.power = Some(Rect::new(x - 18.0, cy - 9.0, x, cy + 9.0));
+        x -= 20.0;
+    }
+    if module.is_some_and(|m| m.kind == fx::SIGNAL) {
+        out.unpin = Some(Rect::new(x - 18.0, cy - 9.0, x, cy + 9.0));
         x -= 20.0;
     }
     let mut button = || {
@@ -467,6 +484,7 @@ pub fn draw(
     view: &QuickView,
     learn: bool,
     live: &LiveMods,
+    clip: Option<ClipId>,
     pointer: Point,
     r: Rect,
 ) -> QuickLayout {
@@ -485,7 +503,7 @@ pub fn draw(
             if card.rect.x1 < r.x0 || card.rect.x0 > r.x1 {
                 continue;
             }
-            draw_card(p, th, doc, t, view, learn, live, large, card);
+            draw_card(p, th, doc, t, view, learn, live, clip, large, card);
         }
         if let Some((id, x)) = view.drag
             && l.moved(id, x).is_some()
@@ -515,15 +533,23 @@ fn draw_card(
     view: &QuickView,
     learn: bool,
     live: &LiveMods,
+    clip: Option<ClipId>,
     large: bool,
     card: &Card,
 ) {
     let c = &th.c;
     let r = card.rect;
     let module = card.id.and_then(|m| doc.modules.get(&m));
-    let (name, col) = match module {
-        Some(m) => (m.name.as_str(), kind_color(ZoneKind::Fx)),
-        None => ("macros", th.track(t.color.0)),
+    let pinned = module.and_then(|m| m.watch.as_ref());
+    let title = pinned.map(|p| crate::patch::source_name(doc, p));
+    let (name, col) = match (module, pinned) {
+        // a pinned scope is named and coloured by what it shows
+        (_, Some(p)) => {
+            let zone = doc.modules.get(&p.module).and_then(|m| doc.zones.get(&m.zone));
+            (title.as_deref().unwrap_or_default(), kind_color(zone.map_or(ZoneKind::Fx, |z| z.kind)))
+        }
+        (Some(m), _) => (m.name.as_str(), kind_color(ZoneKind::Fx)),
+        (None, _) => ("macros", th.track(t.color.0)),
     };
     let off = module.is_some_and(fx::bypassed);
     // the colour along the top, a tint behind the title, a hairline after
@@ -548,7 +574,11 @@ fn draw_card(
     let cy = card.title.center().y + 1.0;
     square(p, cy);
     p.hline(r.x0, r.x1 - 1.0, card.title.y1 - 1.0, c.border_subtle);
-    let end = [card.power, card.large, card.fold, card.learn].into_iter().flatten().map(|a| a.x0).fold(r.x1, f64::min);
+    let end = [card.power, card.unpin, card.large, card.fold, card.learn]
+        .into_iter()
+        .flatten()
+        .map(|a| a.x0)
+        .fold(r.x1, f64::min);
     let x = r.x0 + 26.0;
     if learn && card.id.is_none() {
         let st = TextStyle::sans(12.0, c.accent_primary);
@@ -562,6 +592,11 @@ fn draw_card(
             let x = x + w + 8.0;
             p.text_fit(x, cy, &t.name, &TextStyle::sans(12.0, c.text_secondary), end - 4.0 - x);
         }
+        if let Some(port) = pinned {
+            let x = x + w + 8.0;
+            let st = TextStyle::mono(11.0, c.text_secondary);
+            p.text_fit(x, cy, &signals::reading(doc, port, live), &st, end - 4.0 - x);
+        }
     }
     let shrink = if large { Icon::ChevronDown } else { Icon::ChevronUp };
     let map = if learn { c.accent_primary } else { c.text_strong };
@@ -569,6 +604,7 @@ fn draw_card(
         (card.large, shrink, c.text_secondary),
         (card.fold, Icon::ChevronLeft, c.text_secondary),
         (card.learn, Icon::Plus, map),
+        (card.unpin, Icon::Pin, c.accent_primary),
     ] {
         if let Some(a) = a {
             icons::draw(p, icon, Rect::from_center_size(a.center(), (10.0, 10.0)), ink);
@@ -586,6 +622,7 @@ fn draw_card(
             let typing = view.typing.as_ref().filter(|x| x.module == m.id);
             draw_notes(p, th, m, typing, card.body);
         }
+        Some(Module { watch: Some(port), .. }) => signals::draw(p, th, doc, port, clip, live, card.body),
         Some(m) => {
             let (heard, rate) = live.heard(m.id);
             crate::visual::draw(p, th, &m.kind, heard.filter(|_| !off), rate, card.body);

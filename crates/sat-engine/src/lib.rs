@@ -31,6 +31,7 @@ mod parallel;
 mod player;
 mod plugged;
 mod preview;
+mod probe;
 mod sampler;
 mod schedule;
 mod sequencer;
@@ -57,6 +58,7 @@ pub use onsets::{MIN_GAP_S, onsets};
 pub use parallel::{MAX_WORKERS, auto_workers, workers_for};
 pub use player::{AudioClipSegs, AudioPlayer, AudioSeg, GRAIN, WarpMap};
 pub use preview::Preview;
+pub use probe::{PROBE_FRAMES, PROBE_SPANS, PROBE_STEP, PROBES, Probe, ProbePort, Probes};
 pub use sampler::{PlayMode, SLICE_BASE, Sample, wavetable_of};
 pub use sat_dsp::loudness::{Loudness, LoudnessReading};
 pub use schedule::{

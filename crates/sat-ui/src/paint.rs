@@ -153,6 +153,15 @@ pub struct Painter<'a> {
     pub fonts: &'a mut Fonts,
 }
 
+/// The way a cable hangs from `a` (an output) to `b` (an input).
+pub fn cable_path(a: Point, b: Point) -> BezPath {
+    let k = ((b.x - a.x).abs() * 0.5).max(40.0);
+    let mut p = BezPath::new();
+    p.move_to(a);
+    p.curve_to(Point::new(a.x + k, a.y), Point::new(b.x - k, b.y), b);
+    p
+}
+
 impl Painter<'_> {
     /// Fills a rectangle.
     pub fn rect(&mut self, r: Rect, c: Rgba) {
@@ -218,10 +227,7 @@ impl Painter<'_> {
     /// A cable from `a` to `b`: a cubic curve that leaves `a` to the right
     /// and arrives at `b` from the left, dashed when `dashed`.
     pub fn cable(&mut self, a: Point, b: Point, width: f64, c: Rgba, dashed: bool) {
-        let k = ((b.x - a.x).abs() * 0.5).max(40.0);
-        let mut p = BezPath::new();
-        p.move_to(a);
-        p.curve_to(Point::new(a.x + k, a.y), Point::new(b.x - k, b.y), b);
+        let p = cable_path(a, b);
         let mut st = Stroke::new(width).with_caps(vello::kurbo::Cap::Round);
         if dashed {
             st = st.with_dashes(0.0, [4.0, 4.0]);
@@ -240,6 +246,12 @@ impl Painter<'_> {
             st = st.with_dashes(0.0, [4.0, 4.0]);
         }
         self.scene.stroke(&st, Affine::IDENTITY, color(c), None, &p);
+    }
+
+    /// A line along a path.
+    pub fn stroke_path(&mut self, p: &BezPath, width: f64, c: Rgba) {
+        let st = Stroke::new(width).with_caps(vello::kurbo::Cap::Round);
+        self.scene.stroke(&st, Affine::IDENTITY, color(c), None, p);
     }
 
     /// A filled path.

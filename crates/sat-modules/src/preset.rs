@@ -86,7 +86,12 @@ pub struct Route {
 
 /// The modules `ids` (in document order) as a preset called `name`.
 pub fn capture(doc: &Document, ids: &[ModuleId], name: &str) -> Preset {
-    let mut mods: Vec<&sat_doc::Module> = doc.modules.values().filter(|m| ids.contains(&m.id)).collect();
+    let mut mods: Vec<&sat_doc::Module> = doc
+        .modules
+        .values()
+        // a pinned scope belongs to the panel
+        .filter(|m| ids.contains(&m.id) && m.kind != crate::fx::SIGNAL)
+        .collect();
     mods.sort_by(|a, b| a.pos.0.total_cmp(&b.pos.0).then(a.pos.1.total_cmp(&b.pos.1)).then(a.id.cmp(&b.id)));
     let index: HashMap<ModuleId, usize> = mods.iter().enumerate().map(|(i, m)| (m.id, i)).collect();
     // positions from the group's corner, zone by zone

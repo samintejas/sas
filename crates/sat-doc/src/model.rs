@@ -267,6 +267,9 @@ pub struct Module {
     /// What is written on a notes module.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
+    /// The output a pinned scope shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<PortRef>,
 }
 
 /// The plugin parameter a knob turns.

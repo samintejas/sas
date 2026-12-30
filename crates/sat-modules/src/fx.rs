@@ -83,10 +83,15 @@ pub const HISTORY: &str = "level_history";
 /// Text to remember things by; no audio goes through it.
 pub const NOTES: &str = "notes";
 
+/// A scope pinned to the panel: it shows the output its `watch` names, of
+/// any module on the track. It is not in the patch, and nothing goes
+/// through it.
+pub const SIGNAL: &str = "signal";
+
 /// Is it one of the modules the quick-tweak panel can show? None of them
 /// changes the sound, so their order never matters.
 pub fn for_panel(kind: &str) -> bool {
-    shows_audio(kind) || kind == NOTES
+    shows_audio(kind) || kind == NOTES || kind == SIGNAL
 }
 
 /// Does it show the audio passing through?

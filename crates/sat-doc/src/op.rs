@@ -149,6 +149,8 @@ pub enum Op {
     SetPluginKnobs { module: ModuleId, knobs: Vector<PluginKnob> },
     /// Writes on a notes module.
     SetModuleText { module: ModuleId, text: String },
+    /// Sets the output a pinned scope shows.
+    SetModuleWatch { module: ModuleId, port: Option<PortRef> },
     /// Puts a track's quick-tweak cards in order (`None`: the macros).
     SetPanel { track: TrackId, order: Vector<Option<ModuleId>> },
     /// Sizes and folds a track's quick-tweak cards.
@@ -395,7 +397,13 @@ fn drop_module(d: &mut Document, m: ModuleId) {
         |g| g.slots.values().any(drives),
         |g| g.slots.update_where(drives, |s| s.binds.retain(|b| b.module != m)),
     );
+    // a scope pinned to one of its ports goes with it
+    let pins: Vec<ModuleId> =
+        d.modules.values().filter(|x| x.watch.as_ref().is_some_and(|w| w.module == m)).map(|x| x.id).collect();
     d.modules.remove(&m);
+    for p in pins {
+        drop_module(d, p);
+    }
 }
 
 fn drop_clip(d: &mut Document, c: ClipId) {
@@ -729,6 +737,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     plugin_knobs: Vector::new(),
                     slices: Vector::new(),
                     text: String::new(),
+                    watch: None,
                 },
             );
             Structure
@@ -803,6 +812,16 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
         Op::SetModuleText { module, text } => {
             d.modules.get_mut(&module).ok_or_else(|| nf("module", module))?.text = text;
             Cosmetic
+        }
+        Op::SetModuleWatch { module, port } => {
+            if let Some(p) = &port
+                && !d.modules.contains_key(&p.module)
+            {
+                return Err(nf("module", p.module));
+            }
+            d.modules.get_mut(&module).ok_or_else(|| nf("module", module))?.watch = port;
+            // the port may need a place in the engine of its own
+            Structure
         }
         Op::SetPanel { track, order } => {
             d.tracks.get_mut(&track).ok_or_else(|| nf("track", track))?.panel = order;

@@ -6,6 +6,7 @@
 //! `cargo run --release -p sat-ui --example audio_load -- [callback frames] [rate] [workers]`
 //!
 //! Workers are threads beside the audio thread (default: none).
+//! `SAT_LOAD_SCOPES=1` looks at as many signals as the engine takes, as the patch's scopes do.
 
 use std::time::Instant;
 
@@ -20,8 +21,15 @@ fn main() {
     let rate: f64 = args.next().and_then(|a| a.parse().ok()).unwrap_or(48_000.0);
     let workers: usize = args.next().and_then(|a| a.parse().ok()).unwrap_or(0);
     let d = sat_ui::demo::demo();
-    let compiled = sat_compile::compile_with(&d.doc, rate, 1024, d.sounds.sounds()).expect("compiles");
+    let mut compiled = sat_compile::compile_with(&d.doc, rate, 1024, d.sounds.sounds()).expect("compiles");
     let end = compiled.tempo.tick_to_secs(sat_compile::song_end(&d.doc).0 as f64);
+    // as in the app: always there, on or off
+    let probes = std::sync::Arc::new(sat_engine::Probes::default());
+    compiled.schedule.set_probes(&probes);
+    if std::env::var_os("SAT_LOAD_SCOPES").is_some() {
+        let ports = d.doc.cables.values().map(|k| sat_modules::signals::port_key(&k.from));
+        probes.show(&ports.collect::<Vec<_>>());
+    }
     let tasks = compiled.schedule.tasks();
     let (e, mut h) = engine(compiled.schedule, 16);
     let mut e = e.with_workers(workers, || true);

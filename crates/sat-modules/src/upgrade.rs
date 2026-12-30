@@ -276,6 +276,7 @@ mod tests {
             plugin_knobs: Default::default(),
             slices: Default::default(),
             text: String::new(),
+            watch: None,
         };
         assert!(!crate::shared::follows(&m));
         assert_eq!(crate::turing::Params::of(&m).pitches(), [50, 53, 55, 57, 60, 62]);

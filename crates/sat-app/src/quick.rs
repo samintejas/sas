@@ -52,6 +52,7 @@ impl App {
                 let now = (t, id);
                 self.quick.large = (self.quick.large != Some(now)).then_some(now);
             }
+            QuickHit::Unpin(m) => self.take_out(m),
             QuickHit::Power(m) => self.toggle_bypass(m),
             QuickHit::Knob(m) => {
                 let target = ParamTarget::Macro { zone: m.zone, index: m.index };
@@ -374,5 +375,48 @@ mod tests {
         let l = drag(&mut app, l.bar.unwrap().center(), &[5000.0]);
         assert!(app.quick.scroll > 0.0 && app.quick.scroll == l.max_scroll);
         assert_eq!(l.cards.last().unwrap().rect.x1.round(), l.add.x0.round());
+    }
+
+    #[test]
+    fn a_scope_is_pinned_to_the_panel_and_taken_off() {
+        // taking a module away needs more stack in a debug build than a test's thread has
+        let thread = std::thread::Builder::new().stack_size(8 << 20).spawn(pin_and_unpin).unwrap();
+        thread.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+    }
+
+    fn pin_and_unpin() {
+        let d = sat_ui::demo::demo();
+        let project = crate::project::Project::new(None, "scopes".into(), 0);
+        let mut app = App::new(d.doc, project, Some(d.selected), d.sounds);
+        app.playback.output = None;
+        app.open_patch();
+        app.lay_out(1400.0, 900.0);
+        let track = app.arrange.selected_track.unwrap();
+        let zone = app.history.doc().tracks[&track].instrument_zone.unwrap();
+        let vco = app.history.doc().modules_on(zone).find(|m| m.kind == "vco").unwrap().id;
+        let port = PortRef::new(vco, "out");
+        let key = sat_modules::signals::port_key(&port);
+        // the engine looks at nothing until a module is clicked
+        assert!(app.playback.probes.get(key).is_none());
+        app.grid.selected = Some(vco);
+        app.lay_out(1400.0, 900.0);
+        assert!(app.playback.probes.get(key).is_some());
+        // its pin puts it in the panel, where it stays when the module is let go
+        app.panel = PanelView::Mixer;
+        let pin = app.grid_layout.as_ref().unwrap().tiles.iter().find(|t| t.port == port).unwrap().pin.center();
+        app.cursor = pin;
+        app.press_grid(pin, false);
+        assert!(app.panel == PanelView::Quick && app.grid.selected == Some(vco));
+        app.grid.selected = None;
+        app.lay_out(1400.0, 900.0);
+        assert!(app.playback.probes.get(key).is_some());
+        // its card's pin takes it off again, and the engine stops looking
+        let l = app.quick_layout.clone().unwrap();
+        let at = l.cards.iter().find_map(|c| c.unpin).unwrap().center();
+        app.press_quick(at, false);
+        app.cursor = Point::new(0.0, 0.0);
+        app.lay_out(1400.0, 900.0);
+        assert!(sat_modules::signals::pinned(app.history.doc(), &port).is_none());
+        assert!(app.playback.probes.get(key).is_none());
     }
 }
