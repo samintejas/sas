@@ -11,6 +11,12 @@ use super::*;
 pub(super) enum QuickDrag {
     /// A card by its title, from where.
     Card(CardId, Point),
+    /// A card by its right edge: where that was taken hold of, and how wide
+    /// the card was.
+    Width(CardId, f64, f64),
+    /// The handle that scrolls: where it was taken hold of, and how far
+    /// the cards were scrolled.
+    Scroll(f64, f64),
     /// An end of a macro's range over one knob.
     Range { mac: MacroRef, bind: usize, hi: bool, bar: (f64, f64) },
 }
@@ -27,10 +33,20 @@ impl App {
             self.end_typing();
         }
         match hit {
-            QuickHit::Title(id) if double => {
-                self.quick.large = None;
-                self.fold_card(t, id);
+            QuickHit::Fold(id) => self.fold_card(t, id),
+            QuickHit::Edge(id) if double => {
+                // as wide as suits it again
+                let mut sizes = self.history.doc().tracks[&t].panel_sizes.clone();
+                if sizes.remove(&id).is_some() {
+                    self.edit("size card", vec![Op::SetPanelSizes { track: t, sizes }]);
+                }
             }
+            QuickHit::Edge(id) => {
+                let Some(c) = l.cards.iter().find(|c| c.id == id) else { return };
+                self.history.begin_gesture("size card");
+                self.quick_drag = Some(QuickDrag::Width(id, pt.x, c.rect.width()));
+            }
+            QuickHit::Bar => self.quick_drag = Some(QuickDrag::Scroll(pt.x, self.quick.scroll)),
             QuickHit::Title(id) => self.quick_drag = Some(QuickDrag::Card(id, pt)),
             QuickHit::Large(id) => {
                 let now = (t, id);
@@ -88,8 +104,34 @@ impl App {
     }
 
     fn fold_card(&mut self, t: TrackId, id: CardId) {
-        if !self.quick.folded.remove(&(t, id)) {
-            self.quick.folded.insert((t, id));
+        let Some(tr) = self.history.doc().tracks.get(&t) else { return };
+        let mut sizes = tr.panel_sizes.clone();
+        let mut s = sizes.get(&id).copied().unwrap_or_default();
+        s.folded = !s.folded;
+        sizes.insert(id, s);
+        self.quick.large = None;
+        self.edit(if s.folded { "fold card" } else { "unfold card" }, vec![Op::SetPanelSizes { track: t, sizes }]);
+    }
+
+    /// Card `id` dragged to `w` wide: too narrow, it folds.
+    fn size_card(&mut self, id: CardId, w: f64) {
+        let Some(l) = &self.quick_layout else { return };
+        let Some((t, tr)) = l.track.and_then(|t| Some((t, self.history.doc().tracks.get(&t)?))) else { return };
+        let mut sizes = tr.panel_sizes.clone();
+        // the others keep the width they have, or they would move the edge
+        for c in l.cards.iter().filter(|c| c.id != id) {
+            let s = sizes.entry(c.id).or_default();
+            if !s.folded && s.width.is_none() {
+                s.width = Some(c.rect.width() as f32);
+            }
+        }
+        let s = sizes.entry(id).or_default();
+        s.folded = w < quick::FOLD_BELOW;
+        if !s.folded {
+            s.width = Some(w.clamp(quick::MIN_W, quick::MAX_W) as f32);
+        }
+        if sizes != tr.panel_sizes {
+            self.edit("size card", vec![Op::SetPanelSizes { track: t, sizes }]);
         }
     }
 
@@ -120,6 +162,16 @@ impl App {
                     self.quick.drag = Some((id, self.cursor.x));
                 }
             }
+            Some(QuickDrag::Width(id, from, w)) => {
+                if self.cursor.x != from {
+                    self.size_card(id, w + self.cursor.x - from);
+                }
+            }
+            Some(QuickDrag::Scroll(from, was)) => {
+                let Some((l, b)) = self.quick_layout.as_ref().and_then(|l| Some((l, l.bar?))) else { return };
+                let room = (l.add.x0 - l.body.x0 - b.width()).max(1.0);
+                self.quick.scroll = (was + (self.cursor.x - from) * l.max_scroll / room).clamp(0.0, l.max_scroll);
+            }
             Some(QuickDrag::Range { mac, bind, hi, bar }) => {
                 let at = ((self.cursor.x - bar.0) / bar.1).clamp(0.0, 1.0) as f32;
                 let doc = self.history.doc();
@@ -141,9 +193,20 @@ impl App {
     /// Lets go of what was held.
     pub(super) fn end_quick_drag(&mut self) {
         match self.quick_drag.take() {
-            Some(QuickDrag::Range { .. }) => self.history.end_gesture(),
-            Some(QuickDrag::Card(..)) => {
-                let Some((id, x)) = self.quick.drag.take() else { return };
+            Some(QuickDrag::Range { .. } | QuickDrag::Width(..)) => self.history.end_gesture(),
+            Some(QuickDrag::Scroll(..)) => {}
+            Some(QuickDrag::Card(pressed, _)) => {
+                let Some((id, x)) = self.quick.drag.take() else {
+                    // a click on a folded card opens it
+                    let t = self.quick_layout.as_ref().and_then(|l| l.track);
+                    let sizes = t.and_then(|t| Some((t, &self.history.doc().tracks.get(&t)?.panel_sizes)));
+                    if let Some((t, s)) = sizes
+                        && s.get(&pressed).is_some_and(|s| s.folded)
+                    {
+                        self.fold_card(t, pressed);
+                    }
+                    return;
+                };
                 if let Some(l) = &self.quick_layout
                     && let (Some(track), Some(order)) = (l.track, l.moved(id, x))
                 {
@@ -168,6 +231,14 @@ impl App {
         }
     }
 
+    /// The pointer is on the edge a card is sized by.
+    pub(super) fn on_card_edge(&self) -> bool {
+        self.panel == PanelView::Quick
+            && self.palette.is_none()
+            && self.quick_drag.is_none()
+            && self.quick_layout.as_ref().is_some_and(|l| matches!(l.hit(self.cursor), QuickHit::Edge(_)))
+    }
+
     /// The menu of what was right-clicked in the panel.
     pub(super) fn quick_menu(&self, pt: Point) -> Option<(Vec<ctx::Row>, Target)> {
         let l = self.quick_layout.as_ref().filter(|_| self.panel == PanelView::Quick)?;
@@ -175,9 +246,8 @@ impl App {
         match l.hit(pt) {
             QuickHit::Knob(m) => Some((vec![ctx::item("clear macro", "", Act::Delete)], Target::QuickMacro(m))),
             QuickHit::Title(id) | QuickHit::Card(id) => {
-                let folded = self.quick.folded.contains(&(t, id));
-                let mut rows =
-                    vec![ctx::item(if folded { "unfold" } else { "fold" }, "double-click", Act::ToggleGroup)];
+                let folded = self.history.doc().tracks.get(&t)?.panel_sizes.get(&id).is_some_and(|s| s.folded);
+                let mut rows = vec![ctx::item(if folded { "unfold" } else { "fold" }, "", Act::ToggleGroup)];
                 if id.is_some() {
                     rows.push(ctx::item("remove", "", Act::Delete));
                 }
@@ -242,5 +312,67 @@ impl App {
             _ => {}
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sat_ui::quick::QuickLayout;
+    use vello::kurbo::Rect;
+
+    fn lay(app: &mut App) -> QuickLayout {
+        let l = QuickLayout::new(
+            app.history.doc(),
+            app.arrange.selected_track,
+            &app.quick,
+            Rect::new(0.0, 500.0, 900.0, 800.0),
+        );
+        app.quick_layout = Some(l.clone());
+        l
+    }
+
+    #[test]
+    fn cards_are_sized_folded_and_scrolled_with_the_mouse() {
+        let d = sat_ui::demo::demo();
+        let project = crate::project::Project::new(None, "cards".into(), 0);
+        let mut app = App::new(d.doc, project, Some(d.selected), d.sounds);
+        let t = app.arrange.selected_track.unwrap();
+        app.add_card(t, 0);
+        app.add_card(t, 1);
+        app.quick.scroll = 0.0;
+        let was = lay(&mut app);
+        let (id, r) = (was.cards[0].id, was.cards[0].rect);
+        let drag = |app: &mut App, from: Point, to: &[f64]| {
+            app.cursor = from;
+            app.press_quick(from, false);
+            for x in to {
+                app.cursor = Point::new(*x, from.y);
+                app.quick_drag_to();
+                lay(app);
+            }
+            app.end_quick_drag();
+            lay(app)
+        };
+        // wider by its edge, and the others keep their width
+        let edge = Point::new(r.x1, r.y0 + 60.0);
+        let l = drag(&mut app, edge, &[r.x1 + 20.0, r.x1 + 100.0]);
+        assert_eq!(l.cards[0].rect.width(), r.width() + 100.0);
+        assert_eq!(l.cards[1].rect.width(), was.cards[1].rect.width());
+        // one undo takes the whole drag back
+        app.history.undo();
+        assert_eq!(lay(&mut app), was);
+        // dragged very narrow it folds, and a click opens it
+        let l = drag(&mut app, edge, &[r.x1 - 60.0, r.x0 + 30.0]);
+        assert_eq!(l.cards[0].rect.width(), quick::FOLDED_W);
+        let l = drag(&mut app, l.cards[0].rect.center(), &[]);
+        assert!(l.cards[0].rect.width() >= quick::MIN_W && l.cards[0].id == id);
+        // its arrow folds it too
+        let l = drag(&mut app, l.cards[0].fold.unwrap().center(), &[]);
+        assert_eq!(l.cards[0].rect.width(), quick::FOLDED_W);
+        // the handle scrolls to the end
+        let l = drag(&mut app, l.bar.unwrap().center(), &[5000.0]);
+        assert!(app.quick.scroll > 0.0 && app.quick.scroll == l.max_scroll);
+        assert_eq!(l.cards.last().unwrap().rect.x1.round(), l.add.x0.round());
     }
 }
