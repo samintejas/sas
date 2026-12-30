@@ -16,6 +16,7 @@ use vello::kurbo::{Point, Rect};
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Painter, TextStyle};
 use crate::patch::{self, Card, LiveMods, PatchView};
+use crate::quick::QuickLayout;
 
 /// Height of a scope in the patch, its title included.
 pub const TILE_H: f64 = 56.0;
@@ -54,6 +55,28 @@ pub struct Hover {
     pub cable: Option<CableId>,
     /// All of it, on screen.
     pub rect: Rect,
+}
+
+/// The engine's keys for the signals on screen, which it is to keep
+/// pictures of: the patch's scopes and the panel's.
+pub fn looked_at(doc: &Document, patch: Option<&patch::PatchLayout>, panel: Option<&QuickLayout>) -> Vec<u64> {
+    let tiles = patch.into_iter().flat_map(|l| l.tiles.iter().map(|t| &t.port));
+    let hover = patch.and_then(|l| l.hover.as_ref()).map(|h| &h.port);
+    let pinned = panel.into_iter().flat_map(|l| {
+        let open = l.cards.iter().filter(|c| c.body.height() > 0.0 && c.rect.x1 > l.body.x0 && c.rect.x0 < l.body.x1);
+        open.filter_map(|c| doc.modules.get(&c.id?)?.watch.as_ref())
+    });
+    let mut keys: Vec<u64> = hover
+        .into_iter()
+        .chain(tiles)
+        .chain(pinned)
+        // notes are drawn from the clip
+        .filter(|p| patch::port_kind(doc, p.module, &p.port) != PortKind::Notes)
+        .map(signals::port_key)
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
 }
 
 fn overlap(a: Rect, b: Rect) -> f64 {
@@ -117,9 +140,11 @@ pub fn tiles(
         (all.x0 + w / 2.0).round()
     };
     let side = |list: Vec<(PortRef, &'static str)>, input: bool, x0: f64, x1: f64| {
+        // the side with fewer is as high as the other
+        let h = h / list.len().max(1) as f64;
         list.into_iter().enumerate().map(move |(i, (port, key))| {
-            let y = all.y0 + i as f64 * TILE_H;
-            let rect = Rect::new(x0, y, x1, y + TILE_H);
+            let y = all.y0 + i as f64 * h;
+            let rect = Rect::new(x0, y, x1, y + h);
             Tile { port, key, input, rect, pin: Rect::new(x1 - 19.0, y, x1, y + HEAD_H) }
         })
     };
@@ -200,7 +225,7 @@ pub fn reading(doc: &Document, port: &PortRef, live: &LiveMods) -> String {
         PortKind::Audio => {
             // NaN never wins a comparison
             let peak = s.last(4096).iter().fold(0.0f32, |a, v| a.max(v.abs()));
-            if peak < 1e-5 { String::new() } else { format!("{:.0} dB", 20.0 * peak.log10()) }
+            if peak < 1e-5 { String::new() } else { format!("{} dB", (20.0 * peak.log10()).round() as i32) }
         }
         PortKind::Mod => match s.now() {
             Some(v) if port.port == "pitch" => {

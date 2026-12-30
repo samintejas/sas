@@ -138,7 +138,10 @@ pub fn lane_key(target: &ParamTarget) -> u64 {
 /// The ports of `module` that landed in registers, for [`Patch::ports`].
 fn shown_ports<'a>(doc: &'a Document, module: ModuleId, outs: &'a [u8]) -> impl Iterator<Item = (u64, u8)> + 'a {
     let ports = sat_modules::ports(&doc.modules[&module].kind).iter().filter(|p| !p.input);
-    ports.zip(outs).filter(|(_, r)| **r != NONE).map(move |(p, r)| (sat_modules::signals::port_key(&PortRef::new(module, p.key)), *r))
+    ports
+        .zip(outs)
+        .filter(|(_, r)| **r != NONE)
+        .map(move |(p, r)| (sat_modules::signals::port_key(&PortRef::new(module, p.key)), *r))
 }
 
 /// The ports pinned to the panel: they are kept even with no cable.
@@ -2324,7 +2327,10 @@ fn compile_inner(
         let fx =
             if frozen.is_some() { None } else { tr.fx_zones.front().and_then(|g| build_fx_linked(doc, *g, &link)) };
         let pre = match (pre, fx) {
-            (Some(src), Some(FxBuild { mods: chain, slots, imports, routes, sends, lanes, bused, out_imports, ports })) => {
+            (
+                Some(src),
+                Some(FxBuild { mods: chain, slots, imports, routes, sends, lanes, bused, out_imports, ports }),
+            ) => {
                 let id = nid(t, SALT_FX);
                 for (target, param) in module_targets(doc, &slots) {
                     params.insert(target, (id, param, Conv::Same));

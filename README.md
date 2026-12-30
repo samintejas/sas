@@ -379,6 +379,9 @@ the budget the demo set takes, per callback size:
 | panel: drag a macro, map, right-click a macro | play it; map the next touched knob in the patch to a free macro; clear it |
 | right-click a knob in the patch | map it to a macro, or take it off its macro |
 | panel: + , drag a card's title, double-click it, its arrow, its dot | add a scope, spectrum, level history or notes to the track; move the card; fold it; show it as wide as the panel (large macros show what each one moves: drag a range's ends); switch it off |
+| patch: click a module | live scopes appear at its cabled inputs and outputs; click elsewhere and they go |
+| patch: point at a cable | see what goes through it: sound as a wave, control signals as their last three seconds, notes as the clip plays them |
+| patch: a scope's pin, or right-click a cable or port | keep that scope in the panel, or take it off (its pin in the panel does too) |
 | panel: click the notes | write in them; Esc or a click outside ends it |
 | mixer: a group's arrow | fold its tracks away, in the mixer and the track list alike |
 | a parameter row with a macro badge (m1–m16) | drag it to play its macro |
@@ -438,6 +441,7 @@ cargo run --release -p sat-ui --example screenshot -- ins.png 2 clip instrument 
 cargo run --release -p sat-ui --example screenshot -- fx.png 2 clip fx       # its fx grid
 cargo run --release -p sat-ui --example screenshot -- smp.png 2 ah instrument  # the vox sampler
 cargo run --release -p sat-ui --example screenshot -- pan.png 2 panel       # quick-tweak panel (SAT_QUICK=cards,fold,large,wide,learn,typing)
+cargo run --release -p sat-ui --example screenshot -- sig.png 2 panel grid   # live signals (SAT_SCOPES=click=filter,hover=adsr,pin=lfo)
 cargo run --release -p sat-ui --example screenshot -- mac.png 2 macros instrument  # the panel under the patch (SAT_DOCK=collapsed,max,focus,noleft for other layouts)
 cargo run --release -p sat-ui --example screenshot -- ses.png 2 clip session  # session view
 ```

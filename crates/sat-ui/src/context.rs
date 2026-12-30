@@ -130,6 +130,8 @@ pub enum Act {
     Ungroup,
     /// Shows a member's knob or port on its group's card, or stops.
     ToggleOnGroup,
+    /// Pins a scope of a signal to the panel, or takes it off.
+    PinScope,
 }
 
 /// One row: a label, a shortcut hint, and what it does (`None` greys it out).

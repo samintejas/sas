@@ -168,7 +168,11 @@ pub fn draw(p: &mut Painter<'_>, icon: Icon, r: Rect, c: Rgba) {
         }
         Icon::Pin => {
             p.polyline(&[pt(-0.45, -0.7), pt(0.45, -0.7)], w, c);
-            p.polyline(&[pt(-0.25, -0.7), pt(-0.25, -0.1), pt(-0.55, 0.2), pt(0.55, 0.2), pt(0.25, -0.1), pt(0.25, -0.7)], w, c);
+            p.polyline(
+                &[pt(-0.25, -0.7), pt(-0.25, -0.1), pt(-0.55, 0.2), pt(0.55, 0.2), pt(0.25, -0.1), pt(0.25, -0.7)],
+                w,
+                c,
+            );
             p.line(pt(0.0, 0.2), pt(0.0, 0.85), w, c);
         }
         Icon::Plus => {

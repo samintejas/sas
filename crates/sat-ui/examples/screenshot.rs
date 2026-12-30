@@ -39,6 +39,9 @@
 //! `SAT_QUICK=<words>` fills the quick-tweak panel (view `panel`): `cards` adds a level history and
 //! notes to the selected clip's track, `fold` folds the scope, `large` shows the macros large (`wide` the
 //! spectrum), `learn` waits for a knob to map, `typing` has the caret in the notes.
+//! `SAT_SCOPES=<word>[,<word>...]` plays the song into the selected clip and shows live signals on the selected clip's
+//! track, its patch fitted (view `grid`): `click=<module kind>` selects that module, `hover=<kind>` puts the pointer
+//! on a cable out of it, `pin=<kind>` pins its first output to the panel.
 //! `SAT_UI_SCALE` sets the interface scale (0.9).
 //! `SAT_LAUNCHER=0` hides the clip launcher beside the arrangement (shown, with the verse playing, by default),
 //! `SAT_TIMELINE=0` the timeline;
@@ -1140,20 +1143,108 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if quick_has("large") {
         quick.large = Some((demo.doc.clips[&demo.selected].track, None));
     }
+    let mut patch_view = sat_ui::patch::PatchView {
+        knob: mod_knob,
+        selected: mod_src,
+        open_mods: mod_open,
+        mapping: mod_map,
+        scroll: match zoom {
+            Some(_) => vello::kurbo::Vec2::ZERO,
+            None => jump + vello::kurbo::Vec2::new(if mod_live { 170.0 } else { 0.0 }, 0.0),
+        },
+        zoom: zoom.unwrap_or(1.0),
+        picked: if preset_word.as_deref() == Some("name") {
+            let track = demo.doc.clips[&demo.selected].track;
+            let zone = demo.doc.tracks[&track].instrument_zone.unwrap();
+            demo.doc.modules_on(zone).map(|m| m.id).collect()
+        } else {
+            Vec::new()
+        },
+        naming: (preset_word.as_deref() == Some("name")).then(|| "wobble bass".to_string()),
+        ..Default::default()
+    };
+    let mut playhead = Ticks(6 * 3840 + 960 + 240);
+    let mut pointer = vello::kurbo::Point::new(700.0, 300.0);
+    if let Ok(words) = std::env::var("SAT_SCOPES") {
+        use sat_modules::signals;
+        let track = demo.doc.clips[&demo.selected].track;
+        let of = |doc: &sat_doc::Document, kind: &str| {
+            let tr = &doc.tracks[&track];
+            let mut zones = tr.source_zone.into_iter().chain(tr.instrument_zone).chain(tr.fx_zones.iter().copied());
+            zones.find_map(|z| doc.modules_on(z).find(|m| m.kind == kind).map(|m| m.id))
+        };
+        let first_out = |doc: &sat_doc::Document, m: sat_doc::ModuleId| {
+            let out = sat_modules::ports(&doc.modules[&m].kind).iter().find(|p| !p.input).expect("an output");
+            sat_doc::PortRef::new(m, out.key)
+        };
+        let mut hist = sat_doc::History::new(demo.doc.clone(), 4);
+        for kind in words.split(',').filter_map(|w| w.strip_prefix("pin=")) {
+            if let Some(m) = of(hist.doc(), kind) {
+                let ops = signals::toggle_pin(hist.doc(), &first_out(hist.doc(), m));
+                hist.apply("pin", ops).unwrap();
+            }
+        }
+        demo.doc = hist.doc().clone();
+        for kind in words.split(',').filter_map(|w| w.strip_prefix("click=")) {
+            patch_view.selected = of(&demo.doc, kind);
+        }
+        if let MainView::Grid(z) = view {
+            let room = shell::ShellLayout::new(w, h, &dock).arrange;
+            (patch_view.zoom, patch_view.scroll) = sat_ui::patch::fit(&demo.doc, track, room.size());
+            let l = sat_ui::patch::layout(&demo.doc, z, room, &patch_view, Some(demo.selected)).unwrap();
+            for kind in words.split(',').filter_map(|w| w.strip_prefix("hover=")) {
+                let m = of(&demo.doc, kind);
+                let on = (0..(room.width() * room.height()) as usize / 9).map(|i| {
+                    let n = (room.width() / 3.0) as usize;
+                    vello::kurbo::Point::new(room.x0 + (i % n) as f64 * 3.0, room.y0 + (i / n) as f64 * 3.0)
+                });
+                let hits: Vec<_> =
+                    on.filter(|p| l.cable_at(&demo.doc, *p).is_some_and(|(port, _)| Some(port.module) == m)).collect();
+                pointer = hits.get(hits.len() / 2).copied().unwrap_or(pointer);
+            }
+        }
+        // three seconds of the song, up to where the playhead stands: in the clip
+        if let Some(p) = demo.doc.placements.values().filter(|p| p.clip == demo.selected).min_by_key(|p| p.start) {
+            playhead = p.start + Ticks(2 * 3840 + 1500);
+        }
+        let mut c = sat_compile::compile_with(&demo.doc, 48_000.0, 256, demo.sounds.sounds()).unwrap();
+        let probes = std::sync::Arc::new(sat_engine::Probes::default());
+        c.schedule.set_probes(&probes);
+        let mut keys: Vec<u64> = Vec::new();
+        if let MainView::Grid(z) = view {
+            let room = shell::ShellLayout::new(w, h, &dock).arrange;
+            let mut l = sat_ui::patch::layout(&demo.doc, z, room, &patch_view, Some(demo.selected)).unwrap();
+            l.hover = l.cable_at(&demo.doc, pointer).map(|(p, k)| sat_ui::signals::hover(p, k, pointer, room));
+            keys = sat_ui::signals::looked_at(&demo.doc, Some(&l), None);
+        }
+        keys.extend(demo.doc.modules.values().filter_map(|m| m.watch.as_ref()).map(signals::port_key));
+        probes.show(&keys);
+        let end = (c.tempo.tick_to_secs(playhead.0 as f64) * 48_000.0) as i64;
+        let (mut e, mut handle) = sat_engine::engine(c.schedule, 64);
+        handle.send(sat_engine::Command::Locate((end - 144_000).max(0))).unwrap();
+        handle.send(sat_engine::Command::Play).unwrap();
+        let (mut a, mut b) = ([0.0f32; 256], [0.0f32; 256]);
+        for _ in 0..144_000 / 256 {
+            e.process(&mut a, &mut b);
+        }
+        live_mods.probes = Some(probes);
+        live_mods.rate = 48_000.0;
+        let on = |p: &&sat_doc::Placement| playhead >= p.start && playhead < p.start + p.length;
+        for p in demo.doc.placements.values().filter(on) {
+            let clip = &demo.doc.clips[&p.clip];
+            let at = (playhead - p.start + p.offset).0.rem_euclid(clip.length.0);
+            live_mods.playing.insert(clip.track, (clip.id, Ticks(at)));
+        }
+    }
     let frame = Frame {
         context: None,
         doc: &demo.doc,
         name: "untitled set",
         arrange: &state,
-        transport: TransportView {
-            playhead: Ticks(6 * 3840 + 960 + 240),
-            playing: true,
-            recording: false,
-            ..Default::default()
-        },
+        transport: TransportView { playhead, playing: true, recording: false, ..Default::default() },
         dock,
         pop,
-        pointer: vello::kurbo::Point::new(700.0, 300.0),
+        pointer,
         status: "built-in output @ 48000 Hz",
         job: None,
         midi: std::env::var("SAT_MIDI_LIT").ok().map(|v| v == "1"),
@@ -1173,26 +1264,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         },
         view,
-        grid: &sat_ui::patch::PatchView {
-            knob: mod_knob,
-            selected: mod_src,
-            open_mods: mod_open,
-            mapping: mod_map,
-            scroll: match zoom {
-                Some(_) => vello::kurbo::Vec2::ZERO,
-                None => jump + vello::kurbo::Vec2::new(if mod_live { 170.0 } else { 0.0 }, 0.0),
-            },
-            zoom: zoom.unwrap_or(1.0),
-            picked: if preset_word.as_deref() == Some("name") {
-                let track = demo.doc.clips[&demo.selected].track;
-                let zone = demo.doc.tracks[&track].instrument_zone.unwrap();
-                demo.doc.modules_on(zone).map(|m| m.id).collect()
-            } else {
-                Vec::new()
-            },
-            naming: (preset_word.as_deref() == Some("name")).then(|| "wobble bass".to_string()),
-            ..Default::default()
-        },
+        grid: &patch_view,
         learn: quick_has("learn"),
         sounds: &demo.sounds,
         plugins: &Default::default(),

@@ -1845,9 +1845,8 @@ impl PatchLayout {
         let at = self.to_world(pt);
         let reach = CABLE_GRAB / self.zoom;
         let back = back_cables(doc, &self.wires);
-        let far = |path: &BezPath| {
-            path.segments().map(|s| s.nearest(at, 0.5).distance_sq).fold(f64::MAX, f64::min).sqrt()
-        };
+        let far =
+            |path: &BezPath| path.segments().map(|s| s.nearest(at, 0.5).distance_sq).fold(f64::MAX, f64::min).sqrt();
         let wires = self.wires.iter().map(|w| (far(&self.path_of(doc, w, &back)), Some(w.cable)));
         let thru = self.thru.iter().map(|(a, b)| (far(&self.around(*a, *b)), None));
         let (d, cable) = wires.chain(thru).min_by(|a, b| a.0.total_cmp(&b.0))?;
@@ -2542,7 +2541,8 @@ pub fn draw(
     });
     p.clip(l.canvas, |p| {
         signals::draw_tiles(p, th, doc, &l.tiles, selected_clip, live, pointer);
-        if let Some(h) = &l.hover {
+        // what the selected module's scopes show already needs no second one
+        if let Some(h) = l.hover.as_ref().filter(|h| l.tiles.iter().all(|t| t.port != h.port)) {
             signals::draw_hover(p, th, doc, h, selected_clip, live);
         }
     });
