@@ -3,12 +3,8 @@
 
 use core::f32::consts::PI;
 
+use crate::flush;
 use crate::{Mode, Svf, db_gain};
-
-/// Flushes values too small to matter (denormals) to zero.
-fn flush(x: f32) -> f32 {
-    if x.abs() < 1e-20 { 0.0 } else { x }
-}
 
 /// One-pole smoothing coefficient for a time constant in seconds.
 fn coef(secs: f32, sr: f32) -> f32 {

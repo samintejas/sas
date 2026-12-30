@@ -197,11 +197,47 @@ fn normalize(l: &mut [f32], r: &mut [f32], peak: f32) {
     }
 }
 
-/// The drum kit as one sound and where each pad's slice starts (frames).
-fn make_kit() -> (Sample, Vec<u64>) {
+/// A metal kick: a hard click of the beater over a short, deep thump.
+fn rock_kick(rate: f32) -> Vec<f32> {
+    let n = secs(0.5, rate);
+    let (mut osc, mut noise, mut click) = (Osc::default(), Noise::new(13), Svf::default());
+    (0..n)
+        .map(|i| {
+            let t = i as f32 / rate;
+            let hz = 56.0 + 230.0 * (-t / 0.014).exp();
+            let body = osc.next(Shape::Sine, hz / rate, 0.0) * env(t, 0.22);
+            let beater = click.process(noise.sample(), 4200.0, 0.45, rate, Mode::BandPass) * env(t, 0.02);
+            ((body * 2.2 + beater * 2.6).tanh()) * 0.95
+        })
+        .collect()
+}
+
+/// A big rock snare: a deep shell with a ring to it under long wires.
+fn rock_snare(rate: f32) -> Vec<f32> {
+    let n = secs(0.6, rate);
+    let (mut a, mut b, mut c, mut noise) = (Osc::default(), Osc::default(), Osc::default(), Noise::new(53));
+    let (mut hp, mut crack) = (Svf::default(), Svf::default());
+    (0..n)
+        .map(|i| {
+            let t = i as f32 / rate;
+            let drop = 1.0 + 0.6 * (-t / 0.007).exp();
+            let shell = a.next(Shape::Sine, 196.0 * drop / rate, 0.0) * env(t, 0.2)
+                + b.next(Shape::Sine, 348.0 * drop / rate, 0.0) * 0.5 * env(t, 0.14)
+                + c.next(Shape::Sine, 811.0 / rate, 0.0) * 0.12 * env(t, 0.22);
+            let x = noise.sample();
+            let wires = hp.process(x, 1100.0, 0.1, rate, Mode::HighPass) * env(t, 0.32);
+            let snap = crack.process(x, 2600.0, 0.4, rate, Mode::BandPass) * env(t, 0.03);
+            ((shell * 1.3 + wires * 0.9 + snap * 1.2) * 1.5).tanh() * (t / 0.0005).min(1.0)
+        })
+        .collect()
+}
+
+/// A drum kit as one sound and where each pad's slice starts (frames);
+/// `rock` hits harder in a bigger room.
+fn make_kit(rock: bool) -> (Sample, Vec<u64>) {
     let rate = RATE;
     type Hit = ((Vec<f32>, Vec<f32>), f32);
-    let hits: Vec<Hit> = vec![
+    let mut hits: Vec<Hit> = vec![
         (roomy(kick(rate), 0.12, 0.5, rate), 1.0),
         (roomy(rim(rate), 0.2, 0.6, rate), 0.55),
         (roomy(snare(rate), 0.32, 0.9, rate), 0.9),
@@ -219,6 +255,11 @@ fn make_kit() -> (Sample, Vec<u64>) {
         (roomy(tom(rate, 175.0), 0.3, 0.8, rate), 0.78),
         (roomy(cymbal(rate, 1.8, true), 0.1, 1.0, rate), 0.36),
     ];
+    if rock {
+        hits[0].0 = roomy(rock_kick(rate), 0.1, 0.5, rate);
+        hits[2] = (roomy(rock_snare(rate), 0.35, 1.1, rate), 0.95);
+        hits[13].1 = 0.6;
+    }
     let (mut l, mut r, mut slices) = (Vec::new(), Vec::new(), Vec::new());
     for ((mut hl, mut hr), peak) in hits {
         normalize(&mut hl, &mut hr, peak);
@@ -320,6 +361,10 @@ pub struct Sounds {
     pub kit: Sample,
     /// Where each kit pad starts, in frames.
     pub slices: Vec<u64>,
+    /// The same pads as a big rock kit.
+    pub rock: Sample,
+    /// Where each of its pads starts, in frames.
+    pub rock_slices: Vec<u64>,
     /// A 4-bar riser at the demo tempo.
     pub riser: Sample,
     /// A 2-bar downlifter.
@@ -336,10 +381,13 @@ pub struct Sounds {
 pub fn sounds(bar: f32) -> &'static Sounds {
     static SOUNDS: OnceLock<Sounds> = OnceLock::new();
     SOUNDS.get_or_init(|| {
-        let (kit, slices) = make_kit();
+        let (kit, slices) = make_kit(false);
+        let (rock, rock_slices) = make_kit(true);
         Sounds {
             kit,
             slices,
+            rock,
+            rock_slices,
             riser: sweep(bar * 4.0, true, 3),
             downlifter: sweep(bar * 2.0, false, 9),
             impact: impact(),

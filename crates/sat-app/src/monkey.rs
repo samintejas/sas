@@ -477,7 +477,11 @@ fn random_use_never_breaks_the_app() {
         Err(_) => 0..4,
     };
     let steps = std::env::var("SAT_MONKEY_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(150);
-    let failed: Vec<String> = seeds.filter_map(|s| run(s, steps).err()).collect();
+    // on as much stack as the app's own thread has: a debug build copies whole
+    // tree nodes of modules on it, more than the 2 MB a test's thread gets
+    let all = move || seeds.filter_map(|s| run(s, steps).err()).collect::<Vec<String>>();
+    let thread = std::thread::Builder::new().stack_size(8 << 20).spawn(all).expect("a thread");
+    let failed = thread.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
 }
 

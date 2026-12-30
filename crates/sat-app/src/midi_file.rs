@@ -473,7 +473,10 @@ mod tests {
     fn the_demo_exports_every_note_track() {
         let d = sat_ui::demo::demo();
         let s = read(&write_song(&d.doc, "demo").unwrap()).unwrap();
-        assert!(s.parts.len() >= 5 && s.parts.iter().any(|p| p.drums), "{}", s.parts.len());
+        assert!(s.parts.len() >= 5, "{}", s.parts.len());
+        // a drum rack goes out on the drum channel
+        let f = read(&write_song(&sat_ui::fixture::fixture().doc, "fixture").unwrap()).unwrap();
+        assert!(f.parts.iter().any(|p| p.drums));
         let clip = d.doc.clips.values().find(|c| !sat_modules::clip_notes(&d.doc, c.id).is_empty()).unwrap();
         assert_eq!(read(&write_clip(&d.doc, clip.id).unwrap()).unwrap().parts.len(), 1);
     }

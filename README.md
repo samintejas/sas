@@ -50,8 +50,8 @@ grid's parameters over a range. The bottom panel's quick-tweak row shows the
 selected track's macros next to its scopes, spectrums, level histories and
 notes, which are fx modules that let the sound through as it is. Knobs,
 macros and bypass switches change the sound live while it plays. The demo song is made with
-built-in modules only (its vocal is a sampler playing a generated "ah"),
-which is the phase 4 gate. Sounds live in the bundle's `audio/` folder; an
+built-in modules only, down to its guitars and the leads that sing its tune;
+this is the phase 4 gate. Sounds live in the bundle's `audio/` folder; an
 imported sound is copied there when the project is saved. Phase 5 (session +
 recording) has started with the session view: a clip launcher where scenes
 are rows and tracks and groups are columns. Clips, scenes and groups launch
@@ -70,8 +70,7 @@ clips hold takes of the same passage and a comp that picks which take plays
 where: each comp boundary is an equal-power crossfade (20 ms by default) and
 the clip has its own fades. In the arrange view an audio clip shows its
 comped waveform with its crossfades and fade handles, and its takes in lanes
-underneath; swiping a lane comps that take in. The demo's vocal is three
-generated takes, each flubbing a different note, comped into one. Recording
+underneath; swiping a lane comps that take in. Recording
 captures the default input onto the armed tracks: each pass becomes a take,
 and with the loop on every time round the loop is another take of the same
 clip, comped in where it was sung. Selecting an audio clip shows its comp
@@ -97,7 +96,7 @@ plays (`dens`). Its seed comes from the project seed and the clip, so it
 plays and exports the same every time; with `reseed` on, every time round a
 looping clip plays a fresh phrase from (clip seed, loop count). Its step
 editor shows each step's pitch, and hand edits, clear and bake work as on
-the euclid. The demo has a reseeding turing track over its second half. Ctrl+Shift+F (or "freeze"
+the euclid. Ctrl+Shift+F (or "freeze"
 in the palette) freezes the selected track: its sources are rendered
 through its fx into the bundle's `freeze/` folder and played in place of
 them, which spares the CPU and sounds the same (fader, pan, sends and
