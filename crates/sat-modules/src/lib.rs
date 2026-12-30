@@ -12,6 +12,7 @@
 
 pub mod bus;
 pub mod chords;
+pub mod clocked;
 pub mod drum;
 pub mod euclid;
 pub mod fx;
@@ -24,6 +25,7 @@ pub mod notefx;
 pub mod preset;
 pub mod rack;
 pub mod shared;
+pub mod signals;
 pub mod spec;
 pub mod turing;
 pub mod upgrade;
@@ -113,6 +115,17 @@ pub const SOURCE_PORTS: [PortSpec; 5] = [
     PortSpec { key: "cv", kind: PortKind::Mod, input: false },
 ];
 
+/// The same for a source a clock can step through.
+const CLOCKED_PORTS: [PortSpec; 7] = [
+    clocked::CLOCK_IN,
+    clocked::RESET_IN,
+    SOURCE_PORTS[0],
+    SOURCE_PORTS[1],
+    SOURCE_PORTS[2],
+    SOURCE_PORTS[3],
+    SOURCE_PORTS[4],
+];
+
 /// Whether a module kind is a source whose notes also go out as CV.
 pub fn sends_cv(kind: &str) -> bool {
     matches!(kind, PIANO_ROLL | DRUM_SEQ | EUCLID | TURING | chords::CHORD_BUILDER)
@@ -121,7 +134,8 @@ pub fn sends_cv(kind: &str) -> bool {
 /// The ports of a module kind.
 pub fn ports(kind: &str) -> &'static [PortSpec] {
     match kind {
-        PIANO_ROLL | DRUM_SEQ | EUCLID | TURING | chords::CHORD_BUILDER => &SOURCE_PORTS,
+        EUCLID | TURING => &CLOCKED_PORTS,
+        PIANO_ROLL | DRUM_SEQ | chords::CHORD_BUILDER => &SOURCE_PORTS,
         RECORDER => &[AUDIO_OUT],
         k if notefx::is_processor(k) => notefx::ports(k),
         k if fx::is_fx(k) => fx::ports(k),
@@ -322,7 +336,9 @@ pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableI
         && doc.zones.get(&a.zone).is_some_and(|z| z.kind == ZoneKind::Instrument);
     // the track's fx can feed its instrument zone back, a block late
     let across = doc.backward(a.zone, b.zone);
-    if !(doc.forward(a.zone, b.zone) || across) || (a.id == b.id && !feeds_back) || !out.kind.fits(inp.kind) {
+    // and a patch module's signal can clock a note source
+    let clocks = inp.kind == PortKind::Mod && doc.route_reaches(a.zone, b.zone);
+    if !(doc.forward(a.zone, b.zone) || across || clocks) || (a.id == b.id && !feeds_back) || !out.kind.fits(inp.kind) {
         return None;
     }
     if !plays_into(doc, a, b, inp) {
@@ -559,7 +575,7 @@ pub fn editing_source(doc: &Document, clip: ClipId) -> Option<ModuleId> {
         if !notefx::is_processor(kind) {
             return Some(m);
         }
-        let first = notefx::ports(kind).iter().find(|p| p.input)?.key;
+        let first = notefx::note_ins(kind).next()?.key;
         m = upstream(doc, m, first)?;
     }
     None
@@ -588,7 +604,7 @@ pub fn editing_sources(doc: &Document, clip: ClipId) -> Vec<(ModuleId, bool)> {
         if depth >= MAX_CHAIN {
             return;
         }
-        for port in notefx::ports(kind).iter().filter(|p| p.input) {
+        for port in notefx::note_ins(kind) {
             if let Some(up) = upstream(doc, m, port.key) {
                 walk(doc, up, depth + 1, out);
             }
@@ -624,7 +640,7 @@ pub fn chain(doc: &Document, module: ModuleId) -> Vec<ModuleId> {
     let mut i = 0;
     while let Some(m) = out.get(i).and_then(|m| doc.modules.get(m)) {
         i += 1;
-        for p in notefx::ports(&m.kind).iter().filter(|p| p.input) {
+        for p in notefx::note_ins(&m.kind) {
             if let Some(u) = upstream(doc, m.id, p.key).filter(|u| !out.contains(u)) {
                 out.push(u);
             }
@@ -733,9 +749,7 @@ fn reseeds_in(doc: &Document, module: ModuleId, depth: usize) -> bool {
             _ => false,
         };
         return dice
-            || notefx::ports(&m.kind)
-                .iter()
-                .filter(|p| p.input)
+            || notefx::note_ins(&m.kind)
                 .filter_map(|p| upstream(doc, module, p.key))
                 .any(|u| reseeds_in(doc, u, depth + 1));
     }
@@ -751,20 +765,26 @@ pub fn base_notes(doc: &Document, module: ModuleId, clip: ClipId) -> Vec<Note> {
 /// [`base_notes`] for the `cycle`th time round a looping clip (only a
 /// generator that [`reseeds`] differs from cycle to cycle).
 pub fn base_notes_at(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64) -> Vec<Note> {
-    base_in(doc, module, clip, cycle, 0)
+    base_in(doc, module, clip, cycle, 0, None)
 }
 
-fn base_in(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64, depth: usize) -> Vec<Note> {
+/// A module's notes, worked out already.
+type Given<'a> = Option<(ModuleId, &'a [Note])>;
+
+fn base_in(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64, depth: usize, given: Given) -> Vec<Note> {
+    if let Some((_, notes)) = given.filter(|(m, _)| *m == module) {
+        return notes.to_vec();
+    }
     let (Some(m), Some(c)) = (doc.modules.get(&module), doc.clips.get(&clip)) else { return Vec::new() };
     if notefx::is_processor(&m.kind) {
         if depth >= MAX_CHAIN {
             return Vec::new();
         }
-        let inputs: Vec<Vec<Note>> = notefx::ports(&m.kind)
-            .iter()
-            .filter(|p| p.input)
+        let inputs: Vec<Vec<Note>> = notefx::note_ins(&m.kind)
             .map(|p| {
-                upstream(doc, module, p.key).map(|u| effective_in(doc, u, clip, cycle, depth + 1)).unwrap_or_default()
+                upstream(doc, module, p.key)
+                    .map(|u| effective_in(doc, u, clip, cycle, depth + 1, given))
+                    .unwrap_or_default()
             })
             .collect();
         if c.thru.contains(&module) {
@@ -844,11 +864,22 @@ pub fn effective_notes(doc: &Document, module: ModuleId, clip: ClipId) -> Vec<No
 
 /// [`effective_notes`] for the `cycle`th time round a looping clip.
 pub fn effective_notes_at(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64) -> Vec<Note> {
-    effective_in(doc, module, clip, cycle, 0)
+    effective_in(doc, module, clip, cycle, 0, None)
 }
 
-fn effective_in(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64, depth: usize) -> Vec<Note> {
-    let mut v = base_in(doc, module, clip, cycle, depth);
+/// [`effective_notes_at`], with the notes of a module in its chain given.
+pub(crate) fn effective_after(
+    doc: &Document,
+    module: ModuleId,
+    clip: ClipId,
+    cycle: u64,
+    given: (ModuleId, &[Note]),
+) -> Vec<Note> {
+    effective_in(doc, module, clip, cycle, 0, Some(given))
+}
+
+fn effective_in(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64, depth: usize, given: Given) -> Vec<Note> {
+    let mut v = base_in(doc, module, clip, cycle, depth, given);
     if let Some(p) = doc.pattern(module, clip) {
         let o = &p.overrides;
         // a hand-added note replaces a generated one in the same slot
@@ -1117,7 +1148,8 @@ mod tests {
         h.apply("add", [op]).unwrap();
         assert_eq!(h.doc().modules[&e].name, "euclid");
         assert_eq!(h.doc().modules[&e2].name, "euclid 2");
-        assert_eq!(ports(EUCLID), &SOURCE_PORTS);
+        assert_eq!(ports(PIANO_ROLL), &SOURCE_PORTS);
+        assert_eq!(ports(EUCLID)[2..], SOURCE_PORTS);
         h.apply("wire", wire(h.doc(), e, c)).unwrap();
         // the euclid alone plays the clip (nothing takes notes here, so no cable)
         assert_eq!(clip_sources(h.doc(), c), vec![e]);

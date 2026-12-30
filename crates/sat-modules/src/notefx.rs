@@ -55,11 +55,19 @@ const fn notes_in(key: &'static str) -> PortSpec {
 pub fn ports(kind: &str) -> &'static [PortSpec] {
     const ONE: [PortSpec; 2] = [notes_in("in"), crate::NOTES_OUT];
     const TWO: [PortSpec; 3] = [notes_in("a"), notes_in("b"), crate::NOTES_OUT];
+    const CLOCKED: [PortSpec; 4] =
+        [notes_in("in"), crate::clocked::CLOCK_IN, crate::clocked::RESET_IN, crate::NOTES_OUT];
     match kind {
         MERGE_NOTES => &TWO,
+        ARP => &CLOCKED,
         k if is_processor(k) => &ONE,
         _ => &[],
     }
+}
+
+/// The inputs of a processor that take notes, in order.
+pub fn note_ins(kind: &str) -> impl Iterator<Item = &'static PortSpec> {
+    ports(kind).iter().filter(|p| p.input && p.kind == PortKind::Notes)
 }
 
 /// Chord shapes, in choice order.
@@ -223,6 +231,17 @@ pub fn process(m: &Module, inputs: &[Vec<Note>], len: Ticks, seed: u64) -> Vec<N
     }
 }
 
+/// Steps before an arp plays `held` notes over again; `None` when it never
+/// does (random).
+pub(crate) fn arp_round(m: &Module, held: usize) -> Option<usize> {
+    let n = held * get(m, "octaves") as usize;
+    match get(m, "mode") as usize {
+        2 if n > 1 => Some(2 * n - 2),
+        3 => None,
+        _ => Some(n.max(1)),
+    }
+}
+
 fn arp(m: &Module, input: &[Note], len: Ticks, seed: u64) -> Vec<Note> {
     let rate = rate_ticks(get(m, "rate"));
     let mode = get(m, "mode") as usize;
@@ -289,6 +308,7 @@ mod tests {
             plugin_knobs: Default::default(),
             slices: Default::default(),
             text: String::new(),
+            watch: None,
         }
     }
 

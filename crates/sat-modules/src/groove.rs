@@ -175,6 +175,7 @@ pub fn module_of(groove: &Groove) -> Module {
         plugin_knobs: Default::default(),
         slices: Default::default(),
         text: String::new(),
+        watch: None,
     }
 }
 

@@ -16,8 +16,14 @@ fn the_demo_set_plays_without_allocating() {
     const SR: f64 = 48_000.0;
     const BLOCK: usize = 256;
     let d = sat_ui::demo::demo();
-    let c = sat_compile::compile_with(&d.doc, SR, 1024, d.sounds.sounds()).unwrap();
-    let next = Box::new(sat_compile::compile_with(&d.doc, SR, 1024, d.sounds.sounds()).unwrap().schedule);
+    let mut c = sat_compile::compile_with(&d.doc, SR, 1024, d.sounds.sounds()).unwrap();
+    // with as many signals looked at as there is room for
+    let probes = std::sync::Arc::new(sat_engine::Probes::default());
+    let used = d.doc.cables.values().map(|k| sat_modules::signals::port_key(&k.from));
+    probes.show(&used.collect::<Vec<_>>());
+    c.schedule.set_probes(&probes);
+    let mut next = Box::new(sat_compile::compile_with(&d.doc, SR, 1024, d.sounds.sounds()).unwrap().schedule);
+    next.set_probes(&probes);
     let end = c.tempo.tick_to_secs(sat_compile::song_end(&d.doc).0 as f64);
     let blocks = (end * SR / BLOCK as f64).ceil() as usize;
     let (mut e, mut h) = engine(c.schedule, 64);

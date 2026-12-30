@@ -458,6 +458,9 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
     match f.view {
         _ if !sl.main_shown() => {}
         MainView::Grid(g) => {
+            // nothing in the patch is under a pointer that is over a menu
+            let over = f.context.is_some() || f.pop.is_some() || f.palette.is_some() || f.settings.is_some();
+            let pointer = if over { Point::new(-1.0, -1.0) } else { f.pointer };
             p.clip(sl.arrange, |p| {
                 gl = patch::draw(
                     p,
@@ -469,7 +472,7 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
                     f.sounds,
                     f.plugins,
                     f.live_mods,
-                    f.pointer,
+                    pointer,
                     sl.arrange,
                 )
             });
@@ -517,7 +520,8 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
             }
             PanelView::Quick => {
                 let track = f.arrange.selected_track;
-                ql = Some(crate::quick::draw(p, th, f.doc, track, f.quick, f.learn, f.live_mods, f.pointer, sl.panel))
+                let (clip, live) = (f.arrange.selected_clip, f.live_mods);
+                ql = Some(crate::quick::draw(p, th, f.doc, track, f.quick, f.learn, live, clip, f.pointer, sl.panel))
             }
             PanelView::Mixer => {
                 let (track, folded) = (f.arrange.selected_track, &f.arrange.collapsed);

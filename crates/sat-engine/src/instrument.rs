@@ -26,7 +26,7 @@ use crate::control::{self, is_control};
 use crate::latency::Line;
 use crate::plugged::{Late, Plugged};
 use crate::sampler::{Sample, Sampler};
-use crate::sequencer::{Cue, Sequencer, SessionClip};
+use crate::sequencer::{Clocked, Cue, MAX_CLOCKS, Sequencer, SessionClip};
 use crate::synth::NoteEvent;
 use crate::touch::{Touch, TouchCurves};
 use crate::transport::Transport;
@@ -258,6 +258,10 @@ pub enum VKind {
     /// Params: mode (add, subtract, multiply, divide, min, max, average,
     /// distance, modulo, power, round to b, size, negate, 1 - a, sine), b.
     Math,
+    /// Up to eight values in a row, stepped by a clock, a phase or the song.
+    Steps,
+    /// Reshapes a phase (a ramp from 0 to 1).
+    Phase,
     /// In: a, b, pick (high: b; default the param). Out: the one picked.
     /// Params: pick, fade (s) between them.
     Switch,
@@ -516,6 +520,11 @@ pub struct Patch {
     pub tables: Vec<(u8, Arc<Wavetable>)>,
     /// The curves its notes follow (kept by [`Instrument::with_curves`]).
     pub curves: Arc<[TouchCurves]>,
+    /// The ports it can show, and the pictures it shows them in (set by
+    /// [`crate::Schedule::set_probes`]).
+    pub ports: Vec<crate::ProbePort>,
+    /// See `ports`.
+    pub probes: Option<Arc<crate::Probes>>,
 }
 
 impl Patch {
@@ -533,6 +542,12 @@ impl Patch {
 
     fn table(&self, module: usize) -> Option<&Wavetable> {
         self.tables.iter().find(|(m, _)| *m as usize == module).map(|(_, t)| &**t)
+    }
+
+    /// The pictures of its ports somebody is looking at.
+    fn wanted(&self) -> Option<(&crate::Probes, crate::probe::Wanted)> {
+        let p = self.probes.as_deref()?;
+        Some((p, p.wanted(&self.ports)?))
     }
 
     fn has_env(&self) -> bool {
@@ -652,6 +667,8 @@ pub struct Instrument {
     ctl: Option<Box<Control>>,
     /// The track's live knobs (see [`LiveKnob`]).
     knobs: Box<[LiveKnob]>,
+    /// What the clock inputs of the track's sources hear.
+    clocks: Box<[ClockIn]>,
     /// Their setting, as last read: a live note plays if its bit is set.
     setting: u8,
     /// Where the song is, running on while it is stopped.
@@ -703,6 +720,66 @@ fn plays(e: &NoteEvent, setting: u8) -> bool {
     e.live == 0 || (e.live >> setting) & 1 == 1
 }
 
+/// What a source's clock (or reset) input hears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Pulse {
+    /// Nothing is cabled.
+    #[default]
+    None,
+    /// A register of the control patch: each time it rises above 0.
+    Reg(u8),
+    /// The notes of another source, by their control lane.
+    Lane(u8),
+}
+
+/// A source's clock and reset inputs (see [`crate::Clocked`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClockIn {
+    /// Each pulse plays the next step.
+    pub clock: Pulse,
+    /// Each pulse starts over.
+    pub reset: Pulse,
+}
+
+impl ClockIn {
+    /// The register input `i` (clock, reset) reads, if it reads one.
+    fn reg(&self, i: usize) -> Option<u8> {
+        match [self.clock, self.reset][i] {
+            Pulse::Reg(r) => Some(r),
+            _ => None,
+        }
+    }
+}
+
+/// Hands the pulses at sample `k` to the sequencer, from `next` in the
+/// control patch's list on.
+fn clock_ticks(seq: &mut Sequencer, ctl: Option<&Control>, next: &mut usize, k: usize) {
+    let Some(c) = ctl else { return };
+    while let Some(&(at, clock, input)) = c.pulses[..c.np].get(*next).filter(|p| p.0 as usize <= k) {
+        debug_assert!(at as usize == k);
+        if input == 0 {
+            seq.tick(clock as usize)
+        } else {
+            seq.reset(clock as usize)
+        }
+        *next += 1;
+    }
+}
+
+/// The note `e` starts: the clocks that hear its lane have a pulse. One
+/// that starts later this sample plays with the next.
+fn lane_ticks(seq: &mut Sequencer, clocks: &[ClockIn], lanes: u8) {
+    for (i, c) in clocks.iter().enumerate() {
+        let hears = |p: Pulse| matches!(p, Pulse::Lane(l) if lanes >> l & 1 == 1);
+        if hears(c.reset) {
+            seq.reset(i);
+        }
+        if hears(c.clock) {
+            seq.tick(i);
+        }
+    }
+}
+
 /// Most notes a control patch plays in one block.
 const CTL_EVENTS: usize = 128;
 
@@ -729,6 +806,12 @@ pub struct Control {
     /// This block's notes: (sample, pitch, on).
     events: [(u32, u8, bool); CTL_EVENTS],
     n: usize,
+    /// The clocks it drives, whether each one's inputs were high, and this
+    /// block's pulses: (sample, clock, input).
+    clocks: Vec<ClockIn>,
+    high: [[bool; 2]; MAX_CLOCKS],
+    pulses: [(u32, u8, u8); CTL_EVENTS],
+    np: usize,
     /// The last sample of the last stretch run (where registers are read).
     last: usize,
 }
@@ -754,6 +837,10 @@ impl Control {
             held: None,
             events: [(0, 0, false); CTL_EVENTS],
             n: 0,
+            clocks: Vec::new(),
+            high: [[false; 2]; MAX_CLOCKS],
+            pulses: [(0, 0, 0); CTL_EVENTS],
+            np: 0,
             last: 0,
         }
     }
@@ -761,6 +848,7 @@ impl Control {
     /// Runs `len` samples and lists the notes they play.
     fn run(&mut self, sr: f32, len: usize, cv: &Cv, now: &SongAt) {
         self.n = 0;
+        self.np = 0;
         self.sc.cv = *cv;
         let mut k0 = 0;
         while k0 < len {
@@ -768,8 +856,27 @@ impl Control {
             self.voice.remaining = crate::LIVE_HOLD;
             self.sc.song = now.at(k0 as i64);
             run_voice(&self.patch, &self.plan, &mut self.voice, 0, &mut self.sc, &mut self.aux, sr, n);
+            if let Some((probes, wanted)) = self.patch.wanted() {
+                for (i, reg) in wanted.iter() {
+                    for (k, v) in self.sc.regs[reg as usize][..n].iter().enumerate() {
+                        probes.put(i, k, *v);
+                    }
+                    probes.advance(i, n);
+                }
+            }
             self.voice.active = true;
             self.last = n - 1;
+            for (k, c) in (0..n).flat_map(|k| (0..self.clocks.len()).map(move |c| (k, c))) {
+                for input in [1, 0] {
+                    let Some(r) = self.clocks[c].reg(input) else { continue };
+                    let now = high(reg_at(&self.sc, r, k, 0.0));
+                    let was = std::mem::replace(&mut self.high[c][input], now);
+                    if now && !was && self.np < CTL_EVENTS {
+                        self.pulses[self.np] = ((k0 + k) as u32, c as u8, input as u8);
+                        self.np += 1;
+                    }
+                }
+            }
             for k in 0..n {
                 let gate = high(reg_at(&self.sc, self.gate, k, 0.0));
                 if gate == self.was {
@@ -795,6 +902,7 @@ impl Control {
     fn adopt(&mut self, old: &Control) {
         self.was = old.was;
         self.held = old.held;
+        self.high = old.high;
         let (p, op) = (&self.patch.mods, &old.patch.mods);
         if p.len() == op.len() && p.iter().zip(op).all(|(a, b)| a.kind == b.kind && a.outs == b.outs) {
             self.voice = old.voice;
@@ -890,6 +998,7 @@ impl Instrument {
             lanes: Lanes::default(),
             ctl: None,
             knobs: Box::default(),
+            clocks: Box::default(),
             setting: 0,
             song: Transport::default(),
         }
@@ -932,8 +1041,22 @@ impl Instrument {
     /// [`LiveKnob`]). A patch with neither plays nothing and is dropped.
     pub fn with_control(mut self, mut patch: Patch) -> Instrument {
         sanitize(&mut patch);
-        let c = Control::new(patch);
-        self.ctl = (c.gate != NONE || !self.knobs.is_empty()).then(|| Box::new(c));
+        let mut c = Control::new(patch);
+        let on_reg = |c: &ClockIn| c.reg(0).is_some() || c.reg(1).is_some();
+        if self.clocks.iter().any(on_reg) {
+            c.clocks = self.clocks.to_vec();
+        }
+        self.ctl = (c.gate != NONE || !self.knobs.is_empty() || !c.clocks.is_empty()).then(|| Box::new(c));
+        self
+    }
+
+    /// The same instrument with sources a clock steps through: what each
+    /// clock hears, and what it plays in the arrangement (session clips
+    /// bring their own). Comes before [`Instrument::with_control`].
+    pub fn with_clocks(mut self, mut clocks: Vec<ClockIn>, parts: Vec<Clocked>) -> Instrument {
+        clocks.truncate(MAX_CLOCKS);
+        self.clocks = clocks.into_boxed_slice();
+        self.seq.set_clocked(parts);
         self
     }
 
@@ -1555,8 +1678,15 @@ impl Instrument {
         sr: f64,
         song: &Transport,
     ) {
+        if self.seq.starts(pos)
+            && let Some(c) = self.ctl.as_deref_mut()
+        {
+            // a clock that is high where the song starts is a pulse
+            c.high = Default::default();
+        }
         if self.seq.begin(pos, len) {
             self.release_all();
+            self.seq.keep();
         }
         let now = self.song.follow(song, len, sr);
         let sr = sr as f32;
@@ -1571,7 +1701,7 @@ impl Instrument {
         if let Engine::Patch(voices) = &self.engine
             && voices.0.blockwise()
         {
-            let Instrument { seq, clock, engine, lanes, ctl, setting, .. } = self;
+            let Instrument { seq, clock, engine, lanes, ctl, setting, clocks, .. } = self;
             let setting = *setting;
             if let (Some(c), Some(_)) = (ctl.as_deref_mut(), pos) {
                 c.run(sr, len, &lanes.now, &now);
@@ -1579,6 +1709,7 @@ impl Instrument {
             let Engine::Patch(voices) = engine else { unreachable!() };
             let bank = &*voices.0;
             let mut from = 0;
+            let (mut pulse, mut heard) = (0, 0u8);
             let mut ends = lanes.next_end();
             for k in 0..len {
                 let Some(t0) = pos else { break };
@@ -1591,6 +1722,7 @@ impl Instrument {
                     ends = lanes.next_end();
                 }
                 let mut touched = false;
+                clock_ticks(seq, ctl.as_deref(), &mut pulse, k);
                 seq.step(t, |c| {
                     if from < k {
                         bank.run(out, off + from, k - from, sr);
@@ -1605,6 +1737,7 @@ impl Instrument {
                         }
                         Cue::Start(ev) if !plays(ev, setting) => {}
                         Cue::Start(ev) if ev.lane > 0 => {
+                            heard |= 1 << (ev.lane - 1).min(7);
                             lanes.start(ev, t);
                             bank.set_cv(&lanes.now);
                             touched = true;
@@ -1617,6 +1750,7 @@ impl Instrument {
                 });
                 if touched {
                     ends = lanes.next_end();
+                    lane_ticks(seq, clocks, std::mem::take(&mut heard));
                 }
             }
             bank.run(out, off + from, len - from, sr);
@@ -1625,7 +1759,7 @@ impl Instrument {
         // the drum rack, the sampler, the 808 and a patch with feedback run
         // a stretch at a time too, between the notes that start in it (and
         // those its control patch plays)
-        let Instrument { seq, clock, engine, curves, lanes, ctl, setting, .. } = self;
+        let Instrument { seq, clock, engine, curves, lanes, ctl, setting, clocks, .. } = self;
         let curves = &**curves;
         let setting = *setting;
         if let (Some(c), Some(_)) = (ctl.as_deref_mut(), pos) {
@@ -1633,6 +1767,7 @@ impl Instrument {
         }
         let mut next = 0;
         let mut from = 0;
+        let (mut pulse, mut heard) = (0, 0u8);
         let mut ends = lanes.next_end();
         for k in 0..len {
             let Some(t0) = pos else { break };
@@ -1656,6 +1791,7 @@ impl Instrument {
                 ends = lanes.next_end();
             }
             let mut touched = false;
+            clock_ticks(seq, ctl.as_deref(), &mut pulse, k);
             seq.step(t, |c| {
                 if from < k {
                     run_native(engine, curves, sr, out, off + from, k - from);
@@ -1670,6 +1806,7 @@ impl Instrument {
                     }
                     Cue::Start(e) if !plays(e, setting) => {}
                     Cue::Start(e) if e.lane > 0 => {
+                        heard |= 1 << (e.lane - 1).min(7);
                         lanes.start(e, t);
                         set_cv(engine, &lanes.now);
                         touched = true;
@@ -1679,10 +1816,21 @@ impl Instrument {
             });
             if touched {
                 ends = lanes.next_end();
+                lane_ticks(seq, clocks, std::mem::take(&mut heard));
             }
         }
         run_native(engine, curves, sr, out, off + from, len - from);
         finish(engine, out, off, len, song);
+    }
+
+    /// Shows its ports in `probes`.
+    pub(crate) fn set_probes(&mut self, probes: &Arc<crate::Probes>) {
+        if let Engine::Patch(voices) = &self.engine {
+            write(&voices.0.program).patch.probes = Some(probes.clone());
+        }
+        if let Some(c) = &mut self.ctl {
+            c.patch.probes = Some(probes.clone());
+        }
     }
 
     /// Hands the control lanes to the patch.
@@ -1928,6 +2076,7 @@ pub(crate) fn lfo(
     p: &[f32; MAX_PARAMS],
     rate: f32,
     sync: f32,
+    phase: Option<f32>,
     now: &SongAt,
     k: usize,
     note: u64,
@@ -1939,6 +2088,8 @@ pub(crate) fn lfo(
     let shape = Shape::from_index(p[1]);
     let mult = || (rate.clamp(-2.0, 2.0) * 4.0).exp2();
     let y = match p[3].round() as i32 {
+        // a phase cabled in is where it is
+        _ if phase.is_some() => shape.smooth(phase.unwrap_or(0.0).rem_euclid(1.0), 0.0, 0.5),
         2 => {
             let at = now.cycle(p[4], k).1;
             // a restart counts from where the song was
@@ -2169,7 +2320,9 @@ fn run_patch(
                     (e, 0.0, 0.0)
                 }
                 VKind::Vca => (ins(0, 0.0) * ins(1, 1.0) * db_gain(p[0]), 0.0, 0.0),
-                VKind::Lfo => lfo(st, p, ins(0, 0.0), ins(1, 0.0), now, k, v.age, sr),
+                VKind::Lfo => {
+                    lfo(st, p, ins(0, 0.0), ins(1, 0.0), (m.ins[2] != NONE).then(|| ins(2, 0.0)), now, k, v.age, sr)
+                }
                 VKind::VoiceOut => {
                     let s = ins(0, 0.0) * db_gain(p[0]) * v.fade.max(0.0) * v.gain;
                     let (gl, gr) = pan_gains((p[1] + v.pan).clamp(-1.0, 1.0));
@@ -2262,6 +2415,8 @@ fn run_patch(
                     (ins(0, 0.0) + p[0] * at, at, 0.0)
                 }
                 VKind::Math
+                | VKind::Steps
+                | VKind::Phase
                 | VKind::Switch
                 | VKind::Pulse
                 | VKind::Count
@@ -2525,6 +2680,9 @@ pub(crate) struct Bank {
     /// The same for the buses (see [`crate::Buses`]).
     bus_origin: AtomicU64,
     bus_at: AtomicU64,
+    /// The voice whose signals are shown in the open stretch
+    /// ([`MAX_VOICES`]: none).
+    shown: AtomicUsize,
 }
 
 /// An instrument's handle on its voices; a clone copies them.
@@ -2610,6 +2768,7 @@ impl Bank {
             at: AtomicU64::new(0),
             bus_origin: AtomicU64::new(0),
             bus_at: AtomicU64::new(0),
+            shown: AtomicUsize::new(MAX_VOICES),
         };
         // locked once here: on some platforms (macOS) a lock allocates on
         // first use, which must not happen on the audio thread
@@ -2710,6 +2869,7 @@ impl Bank {
         sc.cv = self.cv();
         let at = self.at.load(Ordering::Relaxed);
         let bat = self.bus_at.load(Ordering::Relaxed);
+        let shown = self.shown.load(Ordering::Relaxed);
         let from = self.from.load(Ordering::Relaxed);
         let mut done = 0;
         while done < n {
@@ -2736,7 +2896,16 @@ impl Bank {
             }
             for (j, v) in voices.iter_mut().enumerate().filter(|(_, v)| v.active) {
                 let aux = &mut aux[j * share..(j + 1) * share];
-                run_voice(&program.patch, &program.plan, v, g + GROUPS * j, sc, aux, sr, k);
+                let ran = run_voice(&program.patch, &program.plan, v, g + GROUPS * j, sc, aux, sr, k);
+                if g + GROUPS * j == shown
+                    && let Some((probes, wanted)) = program.patch.wanted()
+                {
+                    for (i, reg) in wanted.iter() {
+                        for (s, x) in sc.regs[reg as usize][..ran].iter().enumerate() {
+                            probes.put(i, done + s, *x);
+                        }
+                    }
+                }
             }
             l[done..done + k].copy_from_slice(&sc.l[..k]);
             r[done..done + k].copy_from_slice(&sc.r[..k]);
@@ -2744,6 +2913,31 @@ impl Bank {
                 to[done..done + k].copy_from_slice(&from[..k]);
             }
             done += k;
+        }
+    }
+
+    /// Picks the voice whose signals are shown in the stretch about to open,
+    /// the newest one held (else the newest), if any are looked at. The
+    /// pictures start out empty, for when it ends or there is none.
+    fn look(&self, n: usize) {
+        self.shown.store(MAX_VOICES, Ordering::Relaxed);
+        let program = read(&self.program);
+        let Some((probes, wanted)) = program.patch.wanted() else { return };
+        for (i, _) in wanted.iter() {
+            (0..n).for_each(|k| probes.put(i, k, f32::NAN));
+        }
+        let all = self.all();
+        let newest = (0..MAX_VOICES).filter(|vi| all.get(*vi).active).max_by_key(|vi| {
+            let v = all.get(*vi);
+            (v.remaining >= 0, v.age)
+        });
+        self.shown.store(newest.unwrap_or(MAX_VOICES), Ordering::Relaxed);
+    }
+
+    /// Ends the stretch in the pictures.
+    fn looked(&self, n: usize) {
+        if let Some((probes, wanted)) = read(&self.program).patch.wanted() {
+            wanted.iter().for_each(|(i, _)| probes.advance(i, n));
         }
     }
 
@@ -2759,6 +2953,7 @@ impl Bank {
             self.bus_at.store(self.bus_t(off + done), Ordering::Relaxed);
             self.sr.store(sr.to_bits(), Ordering::Relaxed);
             self.left.store(GROUPS, Ordering::Relaxed);
+            self.look(n);
             // a claim reads the counter, so it sees everything stored before it
             self.next.store(0, Ordering::Release);
             self.open.store(true, Ordering::Release);
@@ -2767,6 +2962,7 @@ impl Bank {
                 std::hint::spin_loop();
             }
             self.open.store(false, Ordering::Relaxed);
+            self.looked(n);
             let o = off + done;
             let all = self.all();
             for g in &all.0 {
@@ -2804,7 +3000,8 @@ impl Bank {
 
 /// Runs `n` samples of one voice, adding what it plays to the scratch sum.
 /// With modulation the block is cut after every modulation tick, where the
-/// routes read their sources.
+/// routes read their sources. Returns how many samples it played before it
+/// ended.
 #[allow(clippy::too_many_arguments)]
 fn run_voice(
     patch: &Patch,
@@ -2815,7 +3012,7 @@ fn run_voice(
     aux: &mut [f32],
     sr: f32,
     n: usize,
-) {
+) -> usize {
     let env = patch.has_env();
     for k in 0..n {
         let gate = v.remaining >= 0;
@@ -2953,10 +3150,11 @@ fn run_voice(
             if let Some(t) = &patch.tap {
                 t.clear(vi);
             }
-            return;
+            return upto;
         }
         s0 = s1;
     }
+    n
 }
 
 fn reg_at(sc: &Scratch, i: u8, k: usize, default: f32) -> f32 {
@@ -3217,7 +3415,17 @@ fn run_module(
             }
         }
         VKind::Vca => each!(|k, p, ins, _g| (ins(0, 0.0) * ins(1, 1.0) * db_gain(p[0]), 0.0, 0.0)),
-        VKind::Lfo => each!(|k, p, ins, _g| lfo(st, &p, ins(0, 0.0), ins(1, 0.0), &sc.song, k, note, sr)),
+        VKind::Lfo => each!(|k, p, ins, _g| lfo(
+            st,
+            &p,
+            ins(0, 0.0),
+            ins(1, 0.0),
+            (m.ins[2] != NONE).then(|| ins(2, 0.0)),
+            &sc.song,
+            k,
+            note,
+            sr
+        )),
         VKind::VoiceOut => {}
         VKind::CvMix => {
             each!(|k, p, ins, _g| (ins(0, 0.0) * p[0] + ins(1, 0.0) * p[1] + ins(2, 0.0) * p[2] + p[3], 0.0, 0.0))
@@ -3284,7 +3492,15 @@ fn run_module(
                 }
             }
         }
-        VKind::Math | VKind::Switch | VKind::Pulse | VKind::Count | VKind::Latch | VKind::Chance | VKind::Follower => {
+        VKind::Math
+        | VKind::Steps
+        | VKind::Phase
+        | VKind::Switch
+        | VKind::Pulse
+        | VKind::Count
+        | VKind::Latch
+        | VKind::Chance
+        | VKind::Follower => {
             let aux = &mut aux[plan.aux[i] as usize..];
             let aux = &mut aux[..aux_of(m.kind)];
             for k in s0..s1 {
@@ -3508,7 +3724,15 @@ mod tests {
                 m(VKind::Logic, &[14, 12], &[16, 17, 18, 19], &[]),
                 m(VKind::SampleHold, &[6, 19], &[20], &[song]),
                 m(VKind::Math, &[9, 20], &[21], &[mode as f32]),
-                m(VKind::Switch, &[21, 15, 13], &[22], &[0.0, 0.003]),
+                m(
+                    VKind::Steps,
+                    &[8, 11, if song > 0.0 { 9 } else { NONE }],
+                    &[24, 25],
+                    &[0.1, 0.9, 0.3, 0.7, 4.0, 0.0, 0.0, 0.0, 0.0, len],
+                ),
+                m(VKind::Phase, &[9, 24], &[26], &[mode as f32 + 2.0 * song, 0.2]),
+                m(VKind::Lfo, &[NONE, NONE, 26], &[27], &[1.0, 0.0, 1.0]),
+                m(VKind::Switch, &[21, 27, 13], &[22], &[0.0, 0.003]),
                 m(VKind::Follower, &[22], &[23], &[0.002, 0.03, 3.0]),
             ];
             p.mods[1].ins[1] = 23;

@@ -109,6 +109,7 @@ use sat_ui::roll_edit::{self, Edited};
 use sat_ui::session::{ColKey, Due, SessionHit, SessionView};
 use sat_ui::settings::{Section, SettingsHit, SettingsLayout, SettingsView};
 use sat_ui::shell::{self, BottomButton, Frame, MainView, ShellLayout, TopButton, TransportButton};
+use sat_ui::signals;
 use sat_ui::steps::{StepField, StepGeom, StepHit, StepView};
 use vello::kurbo::{Point, Rect, Vec2};
 use vello::util::{RenderContext, RenderSurface};
@@ -151,6 +152,8 @@ struct OutputWatch {
 struct Playback {
     handle: Option<EngineHandle>,
     compiled: Compiled,
+    /// The signals looked at, kept from one schedule to the next.
+    probes: Arc<sat_engine::Probes>,
     output: Option<audio::Output>,
     playing: bool,
     /// Used when there is no audio device: a wall clock drives the playhead.
@@ -210,12 +213,15 @@ impl Playback {
         hosts.sync(doc, rate, MAX_BLOCK);
         let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
         let stretches = sat_compile::Stretches::in_background((cores / 2).clamp(1, 3));
-        let compiled = sat_compile::compile_with_plugins(doc, rate, MAX_BLOCK, pool.sounds(), &hosts, &stretches)
+        let mut compiled = sat_compile::compile_with_plugins(doc, rate, MAX_BLOCK, pool.sounds(), &hosts, &stretches)
             .expect("project compiles");
+        let probes = Arc::new(sat_engine::Probes::default());
+        compiled.schedule.set_probes(&probes);
         let mut p = Playback {
             status: String::new(),
             handle: None,
             compiled,
+            probes,
             output: None,
             playing: false,
             clock: None,
@@ -435,7 +441,8 @@ impl Playback {
         self.hosts.sync(doc, rate, MAX_BLOCK);
         let sounds = self.pool.sounds();
         match sat_compile::compile_with_plugins(doc, rate, MAX_BLOCK, sounds, &self.hosts, &self.stretches) {
-            Ok(c) => {
+            Ok(mut c) => {
+                c.schedule.set_probes(&self.probes);
                 self.send(Command::Swap(Box::new(c.schedule.clone())));
                 self.send(Command::SetLoop(c.loop_samples(doc)));
                 self.compiled = c;
@@ -890,6 +897,8 @@ enum Target {
     QuickMacro(sat_ui::quick::MacroRef),
     /// A card of a track's panel.
     QuickCard(TrackId, sat_ui::quick::CardId),
+    /// What goes through a cable or a port.
+    Signal(PortRef),
     /// The tracks and clips a patch can switch to.
     Places(Vec<pop::Place>),
     /// A knob in the patch.
@@ -2097,6 +2106,12 @@ impl App {
                 out.watches.insert(m.id, w.clone());
             }
         }
+        out.probes = Some(self.playback.probes.clone());
+        if self.playback.playing {
+            let at = self.playback.playhead();
+            out.playing =
+                [track, panel].into_iter().flatten().filter_map(|t| Some((t, self.sounding(t, at)?))).collect();
+        }
         if track.is_none() {
             return out;
         }
@@ -2110,6 +2125,21 @@ impl App {
             }
         }
         out
+    }
+
+    /// The clip `track` plays at `at`, and how far in it is.
+    fn sounding(&self, track: TrackId, at: Ticks) -> Option<(ClipId, Ticks)> {
+        let doc = self.history.doc();
+        let (clip, into) = if self.session.following.contains(&track) {
+            (*self.session.playing.get(&track)?, at - *self.session.started.get(&track)?)
+        } else {
+            let mine =
+                |pl: &sat_doc::Placement| doc.clips.get(&pl.clip).is_some_and(|c| c.track == track && !c.is_auto());
+            let on = |pl: &&sat_doc::Placement| at >= pl.start && at < pl.start + pl.length && mine(pl);
+            let pl = doc.placements.values().find(on)?;
+            (pl.clip, at - pl.start + pl.offset)
+        };
+        Some((clip, Ticks(into.0.rem_euclid(doc.clips.get(&clip)?.length.0.max(1)))))
     }
 
     fn redraw(&mut self) {
@@ -2257,6 +2287,9 @@ impl App {
         }
         self.browser_layout = drawn.browser;
         self.settings_layout = drawn.settings;
+        // the engine keeps pictures of what is on screen, and of nothing else
+        let looked = signals::looked_at(self.history.doc(), self.grid_layout.as_ref(), self.quick_layout.as_ref());
+        self.playback.probes.show(&looked);
         scene
     }
 
@@ -3856,22 +3889,42 @@ impl App {
             self.edit("remove modulation", vec![Op::SetModRoute { id, route: None }]);
             return;
         }
-        // a grouped module's port: show it on the group's card, or stop
+        // a cable, a port or a scope: pin what goes through it. A grouped
+        // module's port: show it on the group's card, or stop
         if matches!(self.view, MainView::Grid(_))
             && let Some(l) = self.grid_layout.as_ref()
         {
+            let doc = self.history.doc();
+            let signal = match l.hit(pt) {
+                PatchHit::Pin(i) | PatchHit::Scope(i) => l.tiles.get(i).map(|t| t.port.clone()),
+                PatchHit::Out(m, key) => Some(PortRef::new(m, key)),
+                PatchHit::In(m, key) => sat_modules::signals::into(doc, m, key),
+                _ => l.cable_at(doc, pt).map(|(p, _)| p),
+            };
+            let pin = signal.map(|p| {
+                let label = if sat_modules::signals::pinned(doc, &p).is_some() {
+                    "take scope off the panel"
+                } else {
+                    "pin scope to the panel"
+                };
+                (ctx::item(label, "", Act::PinScope), p)
+            });
             let item = match l.hit(pt) {
                 PatchHit::In(m, key) | PatchHit::Out(m, key) => Some((m, key)),
                 _ => None,
             };
             if let Some((module, key)) = item
-                && let Some(g) = self.history.doc().group_of(module)
+                && let Some(g) = doc.group_of(module)
             {
                 let shown = g.ports.iter().any(|(m, k)| *m == module && k == key);
                 let label = if shown { "hide port from group card" } else { "show port on group card" };
-                let rows = vec![ctx::item(label, "", Act::ToggleOnGroup)];
+                let mut rows = vec![ctx::item(label, "", Act::ToggleOnGroup)];
+                rows.extend(pin.map(|(row, _)| row));
                 self.open_menu(rows, Target::GroupItem { module, key, port: true }, pt);
                 return;
+            }
+            if let Some((row, port)) = pin {
+                return self.open_menu(vec![row], Target::Signal(port), pt);
             }
         }
         // a knob in the patch: what modulates it, and a macro for it, or none
@@ -4283,6 +4336,12 @@ impl App {
             }
             (act, Target::QuickAdd(_) | Target::QuickMacro(_) | Target::QuickCard(..)) => {
                 return self.quick_act(act, &target);
+            }
+            (Act::PinScope, Target::Signal(p)) => return self.toggle_pin(p),
+            (Act::PinScope, Target::GroupItem { module, key, .. }) => {
+                let out = PortRef::new(*module, *key);
+                let port = sat_modules::signals::into(self.history.doc(), *module, key).unwrap_or(out);
+                return self.toggle_pin(&port);
             }
             (Act::Pick(i), Target::Places(v)) => {
                 if let Some(p) = v.get(i as usize).copied() {
@@ -6035,6 +6094,11 @@ impl App {
             };
             redraw |= knob != self.grid.knob;
             self.grid.knob = knob;
+            // the scope over a cable comes, follows the pointer and goes
+            if let Some(l) = &self.grid_layout {
+                let on_pin = |pt: Point| matches!(l.hit(pt), PatchHit::Pin(_));
+                redraw |= l.hover.is_some() || on_pin(self.cursor) || l.cable_at(doc, self.cursor).is_some();
+            }
         }
         let handle = self.dock_drag.or_else(|| {
             let busy = self.drag.is_some() || self.clip_drag.is_some() || self.slot_drag.is_some();
@@ -7052,6 +7116,7 @@ impl App {
         }
         // a click in another zone's region puts that zone in focus, where it is
         if l.canvas.contains(pt)
+            && !matches!(hit, PatchHit::Pin(_) | PatchHit::Scope(_))
             && let Some((_, z)) = l.zone_at(self.history.doc(), pt).filter(|(k, _)| *k != l.kind)
         {
             self.view = MainView::Grid(z);
@@ -7320,7 +7385,12 @@ impl App {
                     self.grid_drag = Some(PatchDrag::Cards { from: pt + self.grid.scroll, start });
                 }
             }
-            PatchHit::Minimap => {}
+            PatchHit::Pin(i) => {
+                if let Some(t) = l.tiles.get(i) {
+                    self.toggle_pin(&t.port);
+                }
+            }
+            PatchHit::Minimap | PatchHit::Scope(_) => {}
             PatchHit::Canvas => {
                 self.grid.selected = None;
                 self.grid.picked.clear();
@@ -7764,6 +7834,22 @@ impl App {
         }
         self.panel = v;
         self.dock.open_panel();
+    }
+
+    /// Pins a scope of `port` to the panel, and shows it there, or takes it
+    /// off.
+    fn toggle_pin(&mut self, port: &PortRef) {
+        let doc = self.history.doc();
+        let on = sat_modules::signals::pinned(doc, port).is_none();
+        let ops = sat_modules::signals::toggle_pin(doc, port);
+        self.edit(if on { "pin scope" } else { "unpin scope" }, ops);
+        if on {
+            self.panel = PanelView::Quick;
+            self.dock.open_panel();
+            self.quick.large = None;
+            // it stands last: scroll it into view
+            self.quick.scroll = f64::MAX;
+        }
     }
 
     /// Opens the selected track's patch, or goes back to the song.

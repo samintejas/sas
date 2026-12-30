@@ -1279,6 +1279,19 @@ impl Schedule {
         &self.alarm
     }
 
+    /// Shows the ports its tracks can show in `probes`; its copies do too.
+    /// Until then it shows none, so a render never writes into pictures of
+    /// what plays.
+    pub fn set_probes(&mut self, probes: &Arc<crate::Probes>) {
+        for n in self.nodes_mut() {
+            match &mut n.kind {
+                NodeKind::Instrument(i) => i.set_probes(probes),
+                NodeKind::Fx(f) => f.set_probes(probes),
+                _ => {}
+            }
+        }
+    }
+
     /// How late its output is, in samples: every track is held back to
     /// line up with the one whose modules look furthest ahead.
     pub fn latency(&self) -> usize {

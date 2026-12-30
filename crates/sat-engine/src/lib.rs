@@ -31,6 +31,7 @@ mod parallel;
 mod player;
 mod plugged;
 mod preview;
+mod probe;
 mod sampler;
 mod schedule;
 mod sequencer;
@@ -46,9 +47,9 @@ pub use automation::{AutoCurve, AutoPoint, Automation};
 pub use bus::{BUS_DELAY, BUSES, Buses, MAX_BUS_SENDS};
 pub use fx::{External, FX_PARAMS, Fx, FxKind, FxModule, MAX_FX, MAX_FX_REGS, OWN_SIGNAL};
 pub use instrument::{
-    ANY_FEED, BACK_DELAY, CV_FEED, FEEDBACK_DELAY, Instrument, Keys, LiveKnob, MAX_BACK, MAX_BUS_READS, MAX_EXPORTS,
-    MAX_FEEDBACK, MAX_LANES, MAX_LAYERS, MAX_MODS, MAX_OUTS, MAX_PARAMS, MAX_REGS, MAX_ROUTES, MAX_VOICES, MOD_TICK,
-    ModTap, NONE, Patch, Returns, Route, Taps, VKind, VModule, pitch_range,
+    ANY_FEED, BACK_DELAY, CV_FEED, ClockIn, FEEDBACK_DELAY, Instrument, Keys, LiveKnob, MAX_BACK, MAX_BUS_READS,
+    MAX_EXPORTS, MAX_FEEDBACK, MAX_LANES, MAX_LAYERS, MAX_MODS, MAX_OUTS, MAX_PARAMS, MAX_REGS, MAX_ROUTES, MAX_VOICES,
+    MOD_TICK, ModTap, NONE, Patch, Pulse, Returns, Route, Taps, VKind, VModule, pitch_range,
 };
 pub use metronome::ClickGrid;
 pub use midi_in::{LiveTargets, MAX_LIVE_TARGETS, MidiIn};
@@ -57,13 +58,14 @@ pub use onsets::{MIN_GAP_S, onsets};
 pub use parallel::{MAX_WORKERS, auto_workers, workers_for};
 pub use player::{AudioClipSegs, AudioPlayer, AudioSeg, GRAIN, WarpMap};
 pub use preview::Preview;
+pub use probe::{PROBE_FRAMES, PROBE_SPANS, PROBE_STEP, PROBES, Probe, ProbePort, Probes};
 pub use sampler::{PlayMode, SLICE_BASE, Sample, wavetable_of};
 pub use sat_dsp::loudness::{Loudness, LoudnessReading};
 pub use schedule::{
     Alarm, Buf, Meter, NodeId, NodeKind, Param, Schedule, ScheduleBuilder, ScheduleError, Strip, db_to_gain,
 };
 pub use schedule::{AutoClips, AutoSpan, ClipAuto, ClipEnvelope, LaneLaunch, MOD_TERMS, ModCurve, ParamAuto, ParamMod};
-pub use sequencer::{LaunchAt, SessionClip};
+pub use sequencer::{Clocked, LaunchAt, MAX_CLOCKS, SessionClip};
 pub use synth::{NoteEvent, NoteExpr, Rolled, Synth, SynthParam, Wave};
 pub use touch::{TOUCH_DIMS, TouchCurves};
 pub use transport::{PlugEvent, Transport};
