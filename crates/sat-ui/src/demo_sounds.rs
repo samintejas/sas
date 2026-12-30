@@ -204,10 +204,10 @@ fn rock_kick(rate: f32) -> Vec<f32> {
     (0..n)
         .map(|i| {
             let t = i as f32 / rate;
-            let hz = 48.0 + 190.0 * (-t / 0.016).exp();
-            let body = osc.next(Shape::Sine, hz / rate, 0.0) * env(t, 0.36);
+            let hz = 56.0 + 230.0 * (-t / 0.014).exp();
+            let body = osc.next(Shape::Sine, hz / rate, 0.0) * env(t, 0.22);
             let beater = click.process(noise.sample(), 4200.0, 0.45, rate, Mode::BandPass) * env(t, 0.02);
-            ((body * 2.2 + beater * 2.0).tanh()) * 0.95
+            ((body * 2.2 + beater * 2.6).tanh()) * 0.95
         })
         .collect()
 }

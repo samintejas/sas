@@ -14,7 +14,8 @@ use sat_doc::sat_time::{PPQ, Ticks};
 use sat_doc::*;
 use sat_modules::chords::{self, Step};
 use sat_modules::fx::{
-    CHORUS, COMP, CRUSH, DRIVE, EQ, FILTER_DELAY, FX_FILTER, HALL, LIMITER, PHASER, REVERB, TREMOLO, UTILITY,
+    CHORUS, COMP, CRUSH, DRIVE, EQ, FILTER_DELAY, FX_FILTER, FX_RECEIVE, FX_SEND, HALL, LIMITER, PHASER, REVERB,
+    TREMOLO, UTILITY,
 };
 use sat_modules::instrument::{
     ADSR, ATTEN, BASS_808, CV_MIX, FILTER, FM_OP, FOLD, LFO, MIXER, NOTE_IN, SAMPLER, SLEW, STRING, UNISON, VCA, VCO,
@@ -166,6 +167,36 @@ impl B {
             .collect();
         self.ops.extend(ops);
         ids
+    }
+
+    /// Sends what leaves `from` on `track`'s fx grid to side-chain bus `bus`,
+    /// through a low-pass at `cutoff` if one is given.
+    fn key(&mut self, doc: &Document, track: TrackId, from: ModuleId, bus: usize, cutoff: Option<f32>) {
+        let grid = self.fx_grid(doc, track);
+        let mut from = from;
+        if let Some(hz) = cutoff {
+            let low = self.module(grid, FX_FILTER, (392.0, 330.0 + 200.0 * bus as f32), &[("cutoff", hz)]);
+            self.cable(from, "out", low, "in");
+            from = low;
+        }
+        let send = self.module(grid, FX_SEND, (588.0, 330.0 + 200.0 * bus as f32), &[("bus", bus as f32)]);
+        self.cable(from, "out", send, "in");
+    }
+
+    /// Turns `comp`, on `track`'s fx grid, down by what side-chain bus `bus`
+    /// carries instead of by what goes through it.
+    fn ducked_by(&mut self, doc: &Document, track: TrackId, comp: ModuleId, bus: usize) {
+        let grid = self.fx_grid(doc, track);
+        let hear = self.module(grid, FX_RECEIVE, (0.0, 330.0 + 200.0 * bus as f32), &[("bus", bus as f32)]);
+        self.cable(hear, "out", comp, "side");
+    }
+
+    fn cable(&mut self, from: ModuleId, out: &str, to: ModuleId, port: &str) {
+        self.ops.push(Op::Connect {
+            id: CableId::new(),
+            from: PortRef::new(from, out),
+            to: Endpoint::Port(PortRef::new(to, port)),
+        });
     }
 
     /// The first module of `kind` added to `grid`, with its parameters.
@@ -334,7 +365,7 @@ const LEAD: Patch = (
         (VCO, (588.0, 0.0), &[("wave", 2.0), ("level", 0.6)]),
         (VCO, (588.0, 300.0), &[("wave", 3.0), ("fine", 8.0), ("level", 0.35), ("pw", 0.3)]),
         (MIXER, (784.0, 0.0), &[("g1", 0.0), ("g2", -2.0), ("g3", -60.0)]),
-        (FILTER, (980.0, 0.0), &[("cutoff", 2600.0), ("res", 0.3), ("amount", 0.35), ("track", 0.5)]),
+        (FILTER, (980.0, 0.0), &[("cutoff", 4500.0), ("res", 0.3), ("amount", 0.35), ("track", 0.5)]),
         (VCA, (1176.0, 0.0), &[]),
         (VOICE_OUT, (1372.0, 0.0), &[("level", -2.0)]),
         (ADSR, (784.0, 300.0), &[("a", 0.008), ("d", 0.4), ("s", 0.65), ("r", 0.25)]),
@@ -455,7 +486,7 @@ const PLUCK: Patch = (
     ],
 );
 
-/// The verse's lead, played like a voice: a saw and a narrow pulse that
+/// The verse's lead, played like a voice: stacked saws and a narrow pulse that
 /// glide from note to note. A note's pressure brings in the vibrato and opens
 /// the filter.
 const VOICE: Patch = (
@@ -465,12 +496,12 @@ const VOICE: Patch = (
         (LFO, (0.0, 330.0), &[("rate", 5.6), ("depth", 0.35)]),
         (ATTEN, (196.0, 230.0), &[("amount", 1.0)]),
         (CV_MIX, (392.0, 0.0), &[("g1", 1.0), ("g2", 1.0)]),
-        (VCO, (588.0, 0.0), &[("wave", 2.0), ("level", 0.5)]),
+        (UNISON, (588.0, 0.0), &[("voices", 3.0), ("detune", 9.0), ("width", 0.5), ("level", 0.6)]),
         (VCO, (588.0, 300.0), &[("wave", 3.0), ("fine", -7.0), ("level", 0.35), ("pw", 0.22)]),
         (MIXER, (784.0, 0.0), &[("g1", 0.0), ("g2", -3.0), ("g3", -60.0)]),
         (ADSR, (392.0, 300.0), &[("a", 0.02), ("d", 0.5), ("s", 0.75), ("r", 0.22)]),
         (CV_MIX, (784.0, 300.0), &[("g1", 0.6), ("g2", 0.5)]),
-        (FILTER, (980.0, 0.0), &[("cutoff", 1500.0), ("res", 0.22), ("amount", 0.45), ("track", 0.6)]),
+        (FILTER, (980.0, 0.0), &[("cutoff", 3200.0), ("res", 0.28), ("amount", 0.45), ("track", 0.6)]),
         (VCA, (1176.0, 0.0), &[]),
         (VOICE_OUT, (1372.0, 0.0), &[("level", -3.0)]),
     ],
@@ -502,7 +533,7 @@ const ANTHEM: Patch = (
         (UNISON, (196.0, 0.0), &[("voices", 7.0), ("detune", 17.0), ("width", 0.9), ("level", 0.6)]),
         (VCO, (196.0, 400.0), &[("wave", 3.0), ("tune", -12.0), ("level", 0.3), ("pw", 0.4)]),
         (MIXER, (392.0, 0.0), &[("g1", 0.0), ("g2", -4.0), ("g3", -60.0)]),
-        (FILTER, (588.0, 0.0), &[("cutoff", 4200.0), ("res", 0.15), ("amount", 0.3), ("track", 0.4)]),
+        (FILTER, (588.0, 0.0), &[("cutoff", 7500.0), ("res", 0.15), ("amount", 0.3), ("track", 0.4)]),
         (VCA, (784.0, 0.0), &[]),
         (VOICE_OUT, (980.0, 0.0), &[("level", -8.0)]),
         (ADSR, (392.0, 330.0), &[("a", 0.006), ("d", 0.5), ("s", 0.75), ("r", 0.18)]),
@@ -809,6 +840,10 @@ pub fn demo() -> Demo {
     let s_break = b.clip(sub, bseq, "808 break", 1, 16, long(0.75), &[(60, 8)]);
     let s_drop = b.clip(sub, bseq, "808 drop", 1, 16, long(0.9), &[(36, 16), (72, 16)]);
 
+    // under the riff it holds the open chords' roots
+    let under = RIFF.iter().filter(|r| r.3).map(|(s, l, r, _)| n(*s, *l, low_root(*r), 0.75)).collect();
+    let s_riff = b.clip(sub, bseq, "808 riff", 1, 4, under, &[(8, 8), (52, 8)]);
+
     let (reese, rseq, rins) = b.track("reese", 1, Some(low), Some((sat_modules::PIANO_ROLL, "piano roll")));
     let reese_mods = b.patch(rins, REESE);
     let riff_bass: Vec<Note> = RIFF
@@ -1021,7 +1056,7 @@ pub fn demo() -> Demo {
         sung.push(note);
     }
     let v_verse = b.clip(voice, vseq, "verse", 7, 16, sung, &[(16, 16)]);
-    b.cc(v_verse, voice_mods[10], "cutoff", &[(0.0, 1100.0, Curve::Bend(0.3)), (16.0, 2600.0, Curve::Linear)]);
+    b.cc(v_verse, voice_mods[10], "cutoff", &[(0.0, 2600.0, Curve::Bend(0.3)), (16.0, 5500.0, Curve::Linear)]);
 
     // the drops: the tune in octaves, the second time with a voice under it
     let (anthem, nseq, nins) = b.track("anthem", 7, Some(tune), Some((sat_modules::PIANO_ROLL, "piano roll")));
@@ -1102,7 +1137,18 @@ pub fn demo() -> Demo {
     let (gl, gr) = (gtrs[0], gtrs[1]);
     let scenes: [(&str, Vec<(TrackId, ClipId)>); 7] = [
         ("intro", vec![(brk, x_thin), (pads, c_pads), (keys, y_main)]),
-        ("riff", vec![(kit, k_riff), (reese, r_riff), (gl.0, gl.1), (gr.0, gr.1), (lead, selected), (chops, c_chops)]),
+        (
+            "riff",
+            vec![
+                (kit, k_riff),
+                (sub, s_riff),
+                (reese, r_riff),
+                (gl.0, gl.1),
+                (gr.0, gr.1),
+                (lead, selected),
+                (chops, c_chops),
+            ],
+        ),
         (
             "verse",
             vec![
@@ -1151,21 +1197,21 @@ pub fn demo() -> Demo {
         (pads, hall, -8.0),
         (keys, hall, -8.0),
         (keys, echo, -12.0),
-        (lead, hall, -11.0),
-        (lead, echo, -9.0),
+        (lead, hall, -15.0),
+        (lead, echo, -12.0),
         (arp, echo, -12.0),
         (arp, hall, -14.0),
-        (gl.0, room, -16.0),
-        (gr.0, room, -16.0),
+        (gl.0, room, -20.0),
+        (gr.0, room, -20.0),
         (chops, hall, -9.0),
         (chops, echo, -10.0),
-        (voice, hall, -10.0),
+        (voice, hall, -13.0),
         (voice, echo, -12.0),
-        (anthem, hall, -12.0),
-        (anthem, echo, -14.0),
+        (anthem, hall, -17.0),
+        (anthem, echo, -18.0),
         (tape, hall, -4.0),
         (tape, echo, -8.0),
-        (kit, room, -8.0),
+        (kit, room, -13.0),
         (kit, hall, -24.0),
         (brk, room, -14.0),
         (fx, hall, -10.0),
@@ -1177,19 +1223,19 @@ pub fn demo() -> Demo {
         (kit, -0.5),
         (brk, -3.5),
         (low, -2.0),
-        (sub, -10.0),
-        (reese, -8.0),
-        (guitars, -4.0),
+        (sub, -5.5),
+        (reese, -6.0),
+        (guitars, -1.5),
         (gl.0, -3.0),
         (gr.0, -3.0),
         (music, -3.0),
         (pads, -4.0),
         (keys, -5.0),
         (arp, -9.0),
-        (lead, -7.0),
+        (lead, 0.0),
         (tune, 0.0),
-        (voice, -4.0),
-        (anthem, -4.0),
+        (voice, -0.5),
+        (anthem, -0.5),
         (tape, -5.0),
         (chops, -8.0),
         (fx, -9.0),
@@ -1203,15 +1249,23 @@ pub fn demo() -> Demo {
     b.ops.push(Op::SetValue { target: ParamTarget::Pan(arp), value: 0.15 });
 
     // ---- fx
-    b.fx(
+    // the mix makes room by ducking: the kick (bus a) pushes the low end
+    // down, the whole kit (b) the guitars and pads, the leads (c) what is
+    // behind them
+    const KICK: usize = 0;
+    const DRUMS: usize = 1;
+    const LEADS: usize = 2;
+    let kit_fx = b.fx(
         &doc,
         kit,
         &[
-            (COMP, &[("thresh", -18.0), ("ratio", 4.0), ("attack", 0.012), ("release", 0.09), ("makeup", 4.0)]),
-            (EQ, &[("low", 2.5), ("mid", -3.0), ("high", 3.0), ("freq", 450.0)]),
-            (DRIVE, &[("drive", 7.0), ("tone", 11_000.0), ("level", -2.0), ("mix", 0.4)]),
+            (COMP, &[("thresh", -16.0), ("ratio", 3.0), ("attack", 0.02), ("release", 0.07), ("makeup", 3.0)]),
+            (EQ, &[("low", 1.0), ("mid", -5.0), ("high", 4.0), ("freq", 420.0)]),
+            (DRIVE, &[("drive", 7.0), ("tone", 14_000.0), ("level", -2.0), ("mix", 0.35)]),
         ],
     );
+    b.key(&doc, kit, kit_fx[2], KICK, Some(110.0));
+    b.key(&doc, kit, kit_fx[2], DRUMS, None);
     // the break: crunched and squashed, as if off an old sampler
     let brk_fx = b.fx(
         &doc,
@@ -1231,29 +1285,42 @@ pub fn demo() -> Demo {
             (COMP, &[("thresh", -12.0), ("ratio", 2.0), ("attack", 0.015), ("release", 0.15), ("makeup", 1.5)]),
         ],
     );
-    b.fx(&doc, sub, &[(EQ, &[("low", 1.5), ("high", -3.0)])]);
-    b.fx(
+    // the sub: mono, alone down there, and out of the kick's way
+    let sub_fx = b.fx(
+        &doc,
+        sub,
+        &[
+            (COMP, &[("thresh", -14.0), ("ratio", 5.0), ("attack", 0.001), ("release", 0.05)]),
+            (FX_FILTER, &[("mode", 0.0), ("cutoff", 1800.0), ("res", 0.0)]),
+            (UTILITY, &[("width", 0.0)]),
+        ],
+    );
+    b.ducked_by(&doc, sub, sub_fx[0], KICK);
+    let reese_fx = b.fx(
         &doc,
         reese,
         &[
             (DRIVE, &[("drive", 14.0), ("bias", 0.2), ("tone", 5000.0), ("level", -2.0), ("mix", 0.7)]),
-            (FX_FILTER, &[("mode", 2.0), ("cutoff", 60.0), ("res", 0.1)]),
-            (EQ, &[("mid", 2.0), ("high", -2.0), ("freq", 800.0)]),
+            (FX_FILTER, &[("mode", 2.0), ("cutoff", 120.0), ("res", 0.1)]),
+            (EQ, &[("mid", 3.0), ("freq", 900.0)]),
             (COMP, &[("thresh", -18.0), ("ratio", 4.0), ("attack", 0.01), ("release", 0.1), ("makeup", 3.0)]),
+            (COMP, &[("thresh", -16.0), ("ratio", 3.0), ("attack", 0.001), ("release", 0.05)]),
         ],
     );
+    b.ducked_by(&doc, reese, reese_fx[4], KICK);
     // each guitar's rig: a tight low end into two gain stages and a cabinet
     for (g, mid) in [(gl.0, 2200.0), (gr.0, 1700.0)] {
         b.fx(
             &doc,
             g,
             &[
-                (FX_FILTER, &[("mode", 2.0), ("cutoff", 110.0), ("res", 0.1)]),
+                (FX_FILTER, &[("mode", 2.0), ("cutoff", 130.0), ("res", 0.1)]),
                 (EQ, &[("low", -2.0), ("mid", 3.0), ("freq", 800.0)]),
                 (DRIVE, &[("drive", 26.0), ("bias", 0.15), ("tone", 7000.0), ("level", -3.0)]),
                 (DRIVE, &[("drive", 14.0), ("bias", -0.1), ("tone", 5200.0), ("level", -4.0)]),
                 (FX_FILTER, &[("mode", 0.0), ("cutoff", 5000.0), ("res", 0.25)]),
-                (EQ, &[("low", 6.0), ("mid", 1.0), ("freq", mid)]),
+                (EQ, &[("low", 2.0), ("mid", 1.0), ("freq", mid)]),
+                (FX_FILTER, &[("mode", 2.0), ("cutoff", 120.0), ("res", 0.1)]),
             ],
         );
     }
@@ -1263,18 +1330,27 @@ pub fn demo() -> Demo {
         &[
             (FX_FILTER, &[("mode", 0.0), ("cutoff", 20_000.0), ("res", 0.2)]),
             (COMP, &[("thresh", -16.0), ("ratio", 2.0), ("attack", 0.02), ("release", 0.12), ("makeup", 1.0)]),
-            (EQ, &[("low", 1.0), ("mid", -2.0), ("freq", 450.0)]),
+            (EQ, &[("mid", -4.0), ("high", 1.5), ("freq", 380.0)]),
+            (COMP, &[("thresh", -10.0), ("ratio", 1.8), ("attack", 0.001), ("release", 0.05)]),
+            (COMP, &[("thresh", -16.0), ("ratio", 1.3), ("attack", 0.005), ("release", 0.12)]),
         ],
     );
+    b.ducked_by(&doc, guitars, gtr_bus[3], DRUMS);
+    b.ducked_by(&doc, guitars, gtr_bus[4], LEADS);
     let pad_fx = b.fx(
         &doc,
         pads,
         &[
             (CHORUS, &[("rate", 0.4), ("depth", 0.6), ("delay", 0.015), ("mix", 0.5)]),
             (FX_FILTER, &[("mode", 0.0), ("cutoff", 600.0), ("res", 0.15)]),
-            (EQ, &[("low", -7.0), ("high", 1.5), ("freq", 1200.0)]),
+            (FX_FILTER, &[("mode", 2.0), ("cutoff", 260.0), ("res", 0.0)]),
+            (EQ, &[("low", -3.0), ("high", 2.0), ("freq", 1200.0)]),
+            (COMP, &[("thresh", -16.0), ("ratio", 1.6), ("attack", 0.002), ("release", 0.1)]),
+            (COMP, &[("thresh", -18.0), ("ratio", 1.4), ("attack", 0.005), ("release", 0.15)]),
         ],
     );
+    b.ducked_by(&doc, pads, pad_fx[4], DRUMS);
+    b.ducked_by(&doc, pads, pad_fx[5], LEADS);
     b.fx(
         &doc,
         keys,
@@ -1303,42 +1379,45 @@ pub fn demo() -> Demo {
             (PHASER, &[("rate", 0.15), ("depth", 0.6), ("mix", 0.35)]),
         ],
     );
-    b.fx(
+    let lead_fx = b.fx(
         &doc,
         lead,
         &[
-            (DRIVE, &[("drive", 10.0), ("tone", 7000.0), ("level", -4.0), ("mix", 0.6)]),
+            (DRIVE, &[("drive", 18.0), ("tone", 9500.0), ("level", -4.0), ("mix", 0.8)]),
             (CHORUS, &[("rate", 0.6), ("depth", 0.3), ("mix", 0.25)]),
-            (EQ, &[("low", -5.0), ("high", 1.0)]),
+            (EQ, &[("low", -5.0), ("high", 2.0)]),
             (sat_modules::fx::SCOPE, &[]),
             (sat_modules::fx::SPECTRUM, &[]),
         ],
     );
+    b.key(&doc, lead, lead_fx[2], LEADS, None);
     b.fx(
         &doc,
         chops,
         &[(EQ, &[("low", -8.0), ("high", 2.0)]), (CRUSH, &[("bits", 10.0), ("rate", 16_000.0), ("mix", 0.3)])],
     );
-    b.fx(
+    let voice_fx = b.fx(
         &doc,
         voice,
         &[
-            (DRIVE, &[("drive", 9.0), ("tone", 8000.0), ("level", -3.0), ("mix", 0.4)]),
+            (DRIVE, &[("drive", 20.0), ("tone", 9500.0), ("level", -4.0), ("mix", 0.8)]),
             (COMP, &[("thresh", -20.0), ("ratio", 3.0), ("attack", 0.01), ("release", 0.12), ("makeup", 3.0)]),
             (CHORUS, &[("rate", 0.5), ("depth", 0.25), ("mix", 0.3)]),
-            (EQ, &[("low", -4.0), ("mid", 2.0), ("high", 1.0), ("freq", 1800.0)]),
+            (EQ, &[("low", -4.0), ("mid", 3.0), ("high", 3.0), ("freq", 2400.0)]),
         ],
     );
-    b.fx(
+    b.key(&doc, voice, voice_fx[3], LEADS, None);
+    let anthem_fx = b.fx(
         &doc,
         anthem,
         &[
-            (FX_FILTER, &[("mode", 2.0), ("cutoff", 180.0), ("res", 0.1)]),
-            (DRIVE, &[("drive", 6.0), ("tone", 10_000.0), ("level", -2.0), ("mix", 0.4)]),
+            (FX_FILTER, &[("mode", 2.0), ("cutoff", 260.0), ("res", 0.1)]),
+            (DRIVE, &[("drive", 14.0), ("tone", 11_000.0), ("level", -3.0), ("mix", 0.65)]),
             (COMP, &[("thresh", -18.0), ("ratio", 3.0), ("attack", 0.008), ("release", 0.1), ("makeup", 3.0)]),
             (EQ, &[("mid", 2.0), ("high", 2.0), ("freq", 2500.0)]),
         ],
     );
+    b.key(&doc, anthem, anthem_fx[3], LEADS, None);
     b.fx(
         &doc,
         tape,
@@ -1357,7 +1436,11 @@ pub fn demo() -> Demo {
     let hall_fx = b.fx(
         &doc,
         hall,
-        &[(HALL, &[("size", 0.75), ("decay", 3.2), ("pre", 0.03), ("damp", 6000.0), ("mod", 0.6), ("mix", 1.0)])],
+        &[
+            (HALL, &[("size", 0.6), ("decay", 1.6), ("pre", 0.035), ("damp", 8000.0), ("mod", 0.4), ("mix", 1.0)]),
+            // no reverb below the leads
+            (FX_FILTER, &[("mode", 2.0), ("cutoff", 450.0), ("res", 0.0)]),
+        ],
     );
     let echo_fx = b.fx(
         &doc,
@@ -1377,15 +1460,15 @@ pub fn demo() -> Demo {
             (UTILITY, &[("width", 1.3)]),
         ],
     );
-    b.fx(&doc, room, &[(REVERB, &[("size", 0.35), ("decay", 0.9), ("pre", 0.008), ("lowcut", 180.0), ("mix", 1.0)])]);
+    b.fx(&doc, room, &[(REVERB, &[("size", 0.25), ("decay", 0.5), ("pre", 0.012), ("lowcut", 350.0), ("mix", 1.0)])]);
     b.fx(
         &doc,
         doc.master,
         &[
-            (EQ, &[("low", 1.0), ("high", 1.5)]),
-            (COMP, &[("thresh", -14.0), ("ratio", 2.0), ("attack", 0.02), ("release", 0.2), ("makeup", 2.0)]),
+            (EQ, &[("high", 1.5)]),
+            (COMP, &[("thresh", -12.0), ("ratio", 1.6), ("attack", 0.03), ("release", 0.12), ("makeup", 1.0)]),
             (UTILITY, &[("gain", 3.0)]),
-            (LIMITER, &[("ceiling", -1.9), ("release", 0.1)]),
+            (LIMITER, &[("ceiling", -2.5), ("release", 0.1)]),
         ],
     );
 
@@ -1472,9 +1555,10 @@ pub fn demo() -> Demo {
         m(hall_fx[0], "decay"),
         &[
             (0.0, 3.2, Curve::Hold),
+            (8.0, 1.6, Curve::Hold),
             (60.0, 3.2, Curve::Bend(0.4)),
             (67.0, 8.0, Curve::Hold),
-            (72.0, 3.2, Curve::Hold),
+            (72.0, 1.6, Curve::Hold),
             (88.0, 5.0, Curve::Linear),
         ],
     );
