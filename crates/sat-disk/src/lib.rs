@@ -43,15 +43,7 @@ pub enum DiskError {
 /// Decodes a WAV file (8–32 bit integer or 32-bit float, any channel count;
 /// channels past the second are dropped).
 pub fn decode(path: &Path) -> Result<Sample, DiskError> {
-    read(hound::WavReader::open(path)?)
-}
-
-/// Decodes a WAV file held in memory, as [`decode`] does.
-pub fn decode_bytes(wav: &[u8]) -> Result<Sample, DiskError> {
-    read(hound::WavReader::new(wav)?)
-}
-
-fn read<R: io::Read>(mut r: hound::WavReader<R>) -> Result<Sample, DiskError> {
+    let mut r = hound::WavReader::open(path)?;
     let spec = r.spec();
     let data: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => r.samples::<f32>().collect::<Result<_, _>>()?,

@@ -1,13 +1,12 @@
 //! The demo song: a modern rock take on the traditional "House of the
-//! Rising Sun", in A minor at 165 bpm, sung by a real singer (see
-//! `assets/README.md` for whose recording it is) and built
-//! from the DAW's own document ops so it opens, plays and exports like any
-//! project. Drop-tuned guitars (plucked strings into two drives and a
+//! Rising Sun", in A minor at 165 bpm, its tune played by expressive lead
+//! synths, and built from the DAW's own document ops so it opens, plays and
+//! exports like any project. Drop-tuned guitars (plucked strings into two drives and a
 //! cabinet filter) and a big kit in half time trade with a chopped
 //! breakbeat, an 808 and vapor pads. It shows off song sections,
 //! arrangement automation with curves, clip CC lanes, per-note
-//! randomisation, the chord builder, sliced samplers, warped vocals, the
-//! string, unison and fm oscillators and the wavefolder. The screenshot
+//! randomisation, the chord builder, sliced samplers, per-note bends and
+//! pressure, the string, unison and fm oscillators and the wavefolder. The screenshot
 //! tool, the tests and the app all open it.
 
 use im::{OrdMap, Vector};
@@ -456,6 +455,120 @@ const PLUCK: Patch = (
     ],
 );
 
+/// The verse's lead, played like a voice: a saw and a narrow pulse that
+/// glide from note to note. A note's pressure brings in the vibrato and opens
+/// the filter.
+const VOICE: Patch = (
+    &[
+        (NOTE_IN, (0.0, 0.0), &[("voices", 1.0)]),
+        (SLEW, (196.0, 0.0), &[("rise", 0.03), ("fall", 0.03)]),
+        (LFO, (0.0, 330.0), &[("rate", 5.6), ("depth", 0.35)]),
+        (ATTEN, (196.0, 230.0), &[("amount", 1.0)]),
+        (CV_MIX, (392.0, 0.0), &[("g1", 1.0), ("g2", 1.0)]),
+        (VCO, (588.0, 0.0), &[("wave", 2.0), ("level", 0.5)]),
+        (VCO, (588.0, 300.0), &[("wave", 3.0), ("fine", -7.0), ("level", 0.35), ("pw", 0.22)]),
+        (MIXER, (784.0, 0.0), &[("g1", 0.0), ("g2", -3.0), ("g3", -60.0)]),
+        (ADSR, (392.0, 300.0), &[("a", 0.02), ("d", 0.5), ("s", 0.75), ("r", 0.22)]),
+        (CV_MIX, (784.0, 300.0), &[("g1", 0.6), ("g2", 0.5)]),
+        (FILTER, (980.0, 0.0), &[("cutoff", 1500.0), ("res", 0.22), ("amount", 0.45), ("track", 0.6)]),
+        (VCA, (1176.0, 0.0), &[]),
+        (VOICE_OUT, (1372.0, 0.0), &[("level", -3.0)]),
+    ],
+    &[
+        (0, "pitch", 1, "in"),
+        (2, "out", 3, "in"),
+        (0, "pressure", 3, "cv"),
+        (1, "out", 4, "1"),
+        (3, "out", 4, "2"),
+        (4, "out", 5, "pitch"),
+        (4, "out", 6, "pitch"),
+        (5, "out", 7, "1"),
+        (6, "out", 7, "2"),
+        (0, "gate", 8, "gate"),
+        (8, "env", 9, "1"),
+        (0, "pressure", 9, "2"),
+        (7, "out", 10, "in"),
+        (9, "out", 10, "cutoff"),
+        (10, "out", 11, "in"),
+        (8, "env", 11, "cv"),
+        (11, "out", 12, "in"),
+    ],
+);
+
+/// The drops' lead: seven wide saws over a square an octave down, bright.
+const ANTHEM: Patch = (
+    &[
+        (NOTE_IN, (0.0, 0.0), &[("voices", 6.0)]),
+        (UNISON, (196.0, 0.0), &[("voices", 7.0), ("detune", 17.0), ("width", 0.9), ("level", 0.6)]),
+        (VCO, (196.0, 400.0), &[("wave", 3.0), ("tune", -12.0), ("level", 0.3), ("pw", 0.4)]),
+        (MIXER, (392.0, 0.0), &[("g1", 0.0), ("g2", -4.0), ("g3", -60.0)]),
+        (FILTER, (588.0, 0.0), &[("cutoff", 4200.0), ("res", 0.15), ("amount", 0.3), ("track", 0.4)]),
+        (VCA, (784.0, 0.0), &[]),
+        (VOICE_OUT, (980.0, 0.0), &[("level", -8.0)]),
+        (ADSR, (392.0, 330.0), &[("a", 0.006), ("d", 0.5), ("s", 0.75), ("r", 0.18)]),
+    ],
+    &[
+        (0, "pitch", 1, "pitch"),
+        (0, "pitch", 2, "pitch"),
+        (1, "out", 3, "1"),
+        (2, "out", 3, "2"),
+        (3, "out", 4, "in"),
+        (4, "out", 5, "in"),
+        (5, "out", 6, "in"),
+        (0, "gate", 7, "gate"),
+        (7, "env", 5, "cv"),
+        (7, "env", 4, "cutoff"),
+    ],
+);
+
+/// A soft triangle and an fm bell that wander in pitch: a tune off a worn tape.
+const TAPE: Patch = (
+    &[
+        (NOTE_IN, (0.0, 0.0), &[("voices", 4.0)]),
+        (LFO, (0.0, 330.0), &[("rate", 0.8), ("depth", 0.22)]),
+        (CV_MIX, (196.0, 0.0), &[("g1", 1.0), ("g2", 1.0)]),
+        (VCO, (392.0, 0.0), &[("wave", 1.0), ("level", 0.6)]),
+        (FM_OP, (392.0, 330.0), &[("ratio", 3.0), ("feedback", 0.1), ("level", 0.25)]),
+        (MIXER, (588.0, 0.0), &[("g1", 0.0), ("g2", -4.0), ("g3", -60.0)]),
+        (VCA, (784.0, 0.0), &[]),
+        (VOICE_OUT, (980.0, 0.0), &[("level", -4.0)]),
+        (ADSR, (588.0, 330.0), &[("a", 0.03), ("d", 1.4), ("s", 0.5), ("r", 1.2)]),
+    ],
+    &[
+        (0, "pitch", 2, "1"),
+        (1, "out", 2, "2"),
+        (2, "out", 3, "pitch"),
+        (2, "out", 4, "pitch"),
+        (3, "out", 5, "1"),
+        (4, "out", 5, "2"),
+        (5, "out", 6, "in"),
+        (6, "out", 7, "in"),
+        (0, "gate", 8, "gate"),
+        (8, "env", 6, "cv"),
+    ],
+);
+
+/// Short saw chords through a resonant filter, for gated stabs.
+const STAB: Patch = (
+    &[
+        (NOTE_IN, (0.0, 0.0), &[("voices", 8.0)]),
+        (UNISON, (196.0, 0.0), &[("voices", 5.0), ("detune", 24.0), ("width", 1.0), ("level", 0.6)]),
+        (FILTER, (392.0, 0.0), &[("cutoff", 1100.0), ("res", 0.35), ("amount", 0.6), ("track", 0.2)]),
+        (VCA, (588.0, 0.0), &[]),
+        (VOICE_OUT, (784.0, 0.0), &[("level", -6.0)]),
+        (ADSR, (392.0, 330.0), &[("a", 0.001), ("d", 0.16), ("s", 0.35), ("r", 0.05)]),
+    ],
+    &[
+        (0, "pitch", 1, "pitch"),
+        (1, "out", 2, "in"),
+        (2, "out", 3, "in"),
+        (3, "out", 4, "in"),
+        (0, "gate", 5, "gate"),
+        (5, "env", 3, "cv"),
+        (5, "env", 2, "cutoff"),
+    ],
+);
+
 /// The guitars' riff in drop a, over four bars: (start, length) in
 /// sixteenths, root, and struck open (loud and bright) or palm muted.
 const RIFF: [(i64, i64, u8, bool); 26] = [
@@ -506,46 +619,49 @@ const CHANGES: [(Step, u8); 16] = {
     [AM, C, DM, F, AM, C, E, E, AM, C, F, E, E, AM, AM, E]
 };
 
-/// The sung verse: where each syllable that matters starts in the
-/// recording (seconds) and the beat it lands on, counted from a beat ahead
-/// of the first bar.
-const SUNG: [(f64, f64); 22] = [
-    (0.08, 1.0),
-    (1.47, 5.0),
-    (2.51, 8.0),
-    (3.21, 10.0),
-    (3.85, 12.0),
-    (4.93, 16.0),
-    (5.35, 17.0),
-    (6.58, 20.0),
-    (7.58, 23.0),
-    (8.33, 25.0),
-    // the end of "sun": the breath after it takes up the slack
-    (8.95, 26.7),
-    (9.78, 31.5),
-    (10.35, 33.0),
-    (11.13, 35.0),
-    (11.93, 37.0),
-    (12.85, 39.5),
-    (13.54, 41.0),
-    (14.16, 43.0),
-    (15.18, 46.0),
-    (16.38, 49.0),
-    (17.53, 52.0),
-    (17.90, 53.0),
+/// The tune over the sixteen bars of [`CHANGES`]: (start, length) in
+/// sixteenths, and pitch. The gaps between its lines are for answers.
+const TUNE: [(i64, i64, u8); 32] = [
+    (0, 6, 69),
+    (6, 2, 69),
+    (8, 4, 71),
+    (12, 4, 72),
+    (16, 8, 76),
+    (24, 4, 74),
+    (28, 4, 72),
+    (32, 18, 69),
+    (60, 4, 81),
+    (64, 6, 81),
+    (70, 2, 81),
+    (72, 8, 79),
+    (80, 8, 76),
+    (88, 4, 72),
+    (92, 4, 74),
+    (96, 8, 76),
+    (124, 2, 81),
+    (126, 2, 81),
+    (128, 6, 81),
+    (134, 2, 81),
+    (136, 4, 79),
+    (140, 4, 76),
+    (144, 8, 76),
+    (152, 4, 74),
+    (156, 4, 72),
+    (160, 8, 69),
+    (168, 8, 72),
+    (176, 14, 71),
+    (190, 2, 69),
+    (192, 8, 68),
+    (200, 8, 64),
+    (208, 14, 69),
 ];
 
-/// The vocal, decoded once per process.
-fn vocal() -> &'static sat_disk::Sample {
-    static VOCAL: std::sync::OnceLock<sat_disk::Sample> = std::sync::OnceLock::new();
-    VOCAL.get_or_init(|| {
-        sat_disk::decode_bytes(include_bytes!("../../../assets/vocals/rising_sun.wav")).expect("a wav file")
-    })
-}
-
-/// A quarter-note position, fractions allowed.
-fn beat(b: f64) -> Ticks {
-    Ticks((b * PPQ as f64).round() as i64)
+/// The nearest tone of the chord on `root` (as in [`CHANGES`]) that is at
+/// least a third below `pitch`: the second voice.
+fn below(pitch: u8, root: u8) -> u8 {
+    let third = if matches!(root, 33 | 38) { 3 } else { 4 };
+    let tones = [root % 12, (root + third) % 12, (root + 7) % 12];
+    (0..pitch - 2).rev().find(|p| tones.contains(&(p % 12))).expect("a tone below")
 }
 
 /// Ticks a sound of `secs` lasts at the demo tempo, rounded up to a sixteenth.
@@ -851,16 +967,14 @@ pub fn demo() -> Demo {
     ];
     let hook: Vec<Note> = hook_notes.iter().map(|(s, l, p)| rnd(n(*s, *l, *p, 0.8), 1.0, 0.08, 0.0, 0.0)).collect();
     let selected = b.clip(lead, lseq, "hook", 3, 8, hook, &[(8, 8), (52, 8)]);
-    // in the drops it answers the singer, in the gaps between the lines
+    // in the drops it answers the tune, in the gaps between its lines
     let gaps = [
         (52, 4, 81),
         (56, 4, 84),
-        (60, 4, 81),
         (104, 4, 80),
         (108, 4, 83),
         (112, 6, 88),
         (118, 6, 86),
-        (124, 4, 83),
         (222, 4, 76),
         (226, 6, 81),
         (232, 4, 84),
@@ -878,85 +992,80 @@ pub fn demo() -> Demo {
         &[(0.0, 0.12, Curve::Hold), (6.5, 0.12, Curve::Bend(0.5)), (8.0, 0.5, Curve::Linear)],
     );
 
-    // ---- vocals
-    let vocals = b.group("vocals", 7, None);
-    let (vox, _, _) = b.track("vox", 7, Some(vocals), None);
-    let (dubs, _, _) = b.track("vox dubs", 7, Some(vocals), None);
-    let (tape, _, _) = b.track("vox tape", 7, Some(vocals), None);
-    let sung = pool(&mut b, 0xb0, "rising sun vocal", vocal());
-    let take = AudioClip::single(Take { audio: sung, name: "take 1".into(), offset: 0 });
-    // the verse on the grid, every syllable pinned to its beat
-    let verse = |pitch: f32, gain_db: f32| AudioClip {
-        gain_db,
-        fade_in: Ticks::sixteenths(1),
-        fade_out: Ticks::sixteenths(4),
-        warp: Some(Warp {
-            mode: WarpMode::Tones,
-            pitch,
-            markers: SUNG.iter().map(|(secs, at)| WarpMarker { tick: beat(*at), secs: *secs }).collect(),
-            ..Warp::at(BPM)
-        }),
-        ..take.clone()
-    };
-    for (at, name, gain) in [(16, "verse", -3.0), (36, "chorus", 0.0), (72, "chorus 2", 0.0)] {
-        b.audio_clip(vox, name, 7, bars(at) - beat(1.0), beat(57.0), verse(0.0, gain));
+    // ---- the tune: a singing lead, a wide one for the drops, a worn tape, stabs
+    let tune = b.group("melody", 7, None);
+    let (voice, vseq, vins) = b.track("voice", 7, Some(tune), Some((sat_modules::PIANO_ROLL, "piano roll")));
+    let voice_mods = b.patch(vins, VOICE);
+    // phrased as a singer would: long notes are scooped into from below, then
+    // swell, and the vibrato comes in with the swell
+    let mut sung = Vec::new();
+    for (s, l, p) in TUNE {
+        let mut note = n(s, l, p, if l >= 6 { 0.85 } else { 0.75 });
+        if l >= 6 {
+            let (id, end) = (CurveId::from_u128(b.fixed_id()), l as f64 / 16.0);
+            let curves = NoteCurves {
+                bend: [bp(0.0, -1.0, Curve::Bend(-0.4)), bp(0.045, 0.0, Curve::Linear)].into_iter().collect(),
+                pressure: [
+                    bp(0.0, 0.1, Curve::Hold),
+                    bp(end * 0.3, 0.1, Curve::Bend(0.3)),
+                    bp(end * 0.75, 0.8, Curve::Linear),
+                    bp(end, 0.3, Curve::Linear),
+                ]
+                .into_iter()
+                .collect(),
+                ..NoteCurves::default()
+            };
+            b.ops.push(Op::SetCurves { id, curves });
+            note.expr.curves = Some(id);
+        }
+        sung.push(note);
     }
-    // the drops double it an octave down, the last one an octave up as well
-    b.audio_clip(dubs, "octave down", 7, bars(36) - beat(1.0) + Ticks(12), beat(57.0), verse(-12.0, 0.0));
-    b.audio_clip(dubs, "octave up", 7, bars(72) - beat(1.0) + Ticks(9), beat(57.0), verse(12.0, -3.0));
-    // the vapor: a line at half speed and an octave down, as off a slowed tape
-    let slowed = |secs: f64| AudioClip {
-        fade_in: Ticks::sixteenths(2),
-        fade_out: beat(2.0),
-        warp: Some(Warp {
-            mode: WarpMode::Repitch,
-            markers: Vector::unit(WarpMarker { tick: Ticks::ZERO, secs }),
-            ..Warp::at(BPM * 2.0)
-        }),
-        ..take.clone()
-    };
-    b.audio_clip(tape, "slowed", 7, bars(1), beat(23.0), slowed(0.0));
-    b.audio_clip(tape, "slowed 2", 7, bars(61), beat(21.0), slowed(14.95));
-    b.audio_clip(tape, "slowed 3", 7, bars(89), beat(20.0), slowed(16.3));
+    let v_verse = b.clip(voice, vseq, "verse", 7, 16, sung, &[(16, 16)]);
+    b.cc(v_verse, voice_mods[10], "cutoff", &[(0.0, 1100.0, Curve::Bend(0.3)), (16.0, 2600.0, Curve::Linear)]);
 
-    let (chops, cseq, cins) = b.track("chops", 7, Some(vocals), Some((sat_modules::PIANO_ROLL, "piano roll")));
-    let chopper =
-        b.module(cins, SAMPLER, (0.0, 0.0), &[("mode", 0.0), ("release", 0.04), ("vel", 0.5), ("level", -4.0)]);
-    b.ops.push(Op::SetModuleAudio { module: chopper, audio: Some(sung) });
-    // a slice at every pinned syllable
-    let rate = vocal().rate as f64;
-    b.ops.push(Op::SetModuleSlices { module: chopper, slices: SUNG.iter().map(|(s, _)| (s * rate) as u64).collect() });
-    let sl = |k: u8| sat_engine::SLICE_BASE + k;
-    // "sun", "call" and "god" cut up against the riff
-    let stabs: Vec<Note> = [
-        (4, 2, 9),
-        (7, 1, 9),
-        (10, 2, 9),
-        (14, 2, 6),
-        (20, 2, 9),
-        (23, 1, 9),
-        (26, 4, 18),
-        (36, 2, 9),
-        (39, 1, 9),
-        (42, 2, 6),
-        (44, 3, 6),
-        (52, 1, 9),
-        (53, 1, 9),
-        (54, 1, 9),
-        (56, 6, 18),
-    ]
-    .iter()
-    .map(|(s, l, k)| rnd(n(*s, *l, sl(*k), 0.8), 1.0, 0.1, 0.35, 0.0))
-    .collect();
-    let c_chops = b.clip(chops, cseq, "chops", 7, 4, stabs, &[(52, 8)]);
-    // the builds stutter one syllable faster and faster
+    // the drops: the tune in octaves, the second time with a voice under it
+    let (anthem, nseq, nins) = b.track("anthem", 7, Some(tune), Some((sat_modules::PIANO_ROLL, "piano roll")));
+    b.patch(nins, ANTHEM);
+    let octaves: Vec<Note> = TUNE.iter().flat_map(|(s, l, p)| [n(*s, *l, *p, 0.95), n(*s, *l, *p - 12, 0.7)]).collect();
+    let second =
+        TUNE.iter().filter(|t| t.1 >= 4).map(|(s, l, p)| n(*s, *l, below(*p, CHANGES[(*s / 16) as usize].1), 0.75));
+    let both: Vec<Note> = octaves.iter().copied().chain(second).collect();
+    let n_drop = b.clip(anthem, nseq, "anthem", 7, 16, octaves, &[(36, 16)]);
+    b.clip(anthem, nseq, "anthem 2", 7, 16, both, &[(72, 16)]);
+
+    // the tape: its first line in the intro, half of it in the break, its end at the end
+    let (tape, tseq, tins) = b.track("tape", 7, Some(tune), Some((sat_modules::PIANO_ROLL, "piano roll")));
+    b.patch(tins, TAPE);
+    let worn = |lo: i64, hi: i64| -> Vec<Note> {
+        TUNE.iter().filter(|t| (lo..hi).contains(&t.0)).map(|(s, l, p)| n(*s, *l, *p, 0.7)).collect()
+    };
+    b.clip(tape, tseq, "first line", 7, 8, worn(0, 60), &[(0, 8)]);
+    let t_break = b.clip(tape, tseq, "half the tune", 7, 8, worn(0, 124), &[(60, 8)]);
+    let end = [(16, 8, 76), (24, 8, 72), (32, 8, 71), (40, 32, 69)].map(|(s, l, p)| n(s, l, p, 0.6)).to_vec();
+    b.clip(tape, tseq, "last line", 7, 8, end, &[(88, 8)]);
+
+    let (chops, cseq, cins) = b.track("stabs", 7, Some(tune), Some((sat_modules::PIANO_ROLL, "piano roll")));
+    let stab_mods = b.patch(cins, STAB);
+    let chord = |at: i64, len: i64, root: u8, vel: f32| {
+        [24, 31, 36].map(|up| rnd(n(at, len, root + up, vel), 1.0, 0.08, 0.3, 0.0))
+    };
+    // on the riff's open chords, the long ones gated
+    let mut stabs: Vec<Note> = Vec::new();
+    for (s, l, r, _) in RIFF.iter().filter(|r| r.3) {
+        for k in (0..*l).step_by(2) {
+            stabs.extend(chord(s + k, 1, *r, 0.9 - 0.08 * k as f32));
+        }
+    }
+    let c_chops = b.clip(chops, cseq, "stabs", 7, 4, stabs, &[(52, 8)]);
+    // the builds stutter a chord faster and faster as the filter opens
     let stutter: Vec<Note> = [0, 4, 8, 12, 16, 20, 24, 28]
         .into_iter()
         .chain((32..48).step_by(2))
         .chain(48..60)
-        .map(|s| n(s, if s < 32 { 2 } else { 1 }, sl(9), 0.4 + 0.5 * s as f32 / 60.0))
+        .flat_map(|s| chord(s, if s < 32 { 2 } else { 1 }, if s < 32 { 38 } else { 40 }, 0.4 + 0.5 * s as f32 / 60.0))
         .collect();
     let c_stutter = b.clip(chops, cseq, "stutter", 7, 4, stutter, &[(32, 4), (68, 4)]);
+    b.cc(c_stutter, stab_mods[2], "cutoff", &[(0.0, 400.0, Curve::Bend(0.4)), (4.0, 4000.0, Curve::Linear)]);
 
     // ---- ear candy: vinyl, risers, impacts, a reversed crash
     let (fx, _, _) = b.track("fx", 5, None, None);
@@ -1004,6 +1113,7 @@ pub fn demo() -> Demo {
                 (pads, c_pads),
                 (keys, y_main),
                 (arp, a_main),
+                (voice, v_verse),
             ],
         ),
         ("build", vec![(kit, k_build), (pads, c_rise), (arp, a_rise), (chops, c_stutter)]),
@@ -1019,9 +1129,10 @@ pub fn demo() -> Demo {
                 (pads, c_pads),
                 (arp, a_drop),
                 (lead, l_answer),
+                (anthem, n_drop),
             ],
         ),
-        ("break", vec![(brk, x_thin), (sub, s_break), (pads, c_pads), (keys, y_main), (arp, a_main)]),
+        ("break", vec![(brk, x_thin), (sub, s_break), (pads, c_pads), (keys, y_main), (arp, a_main), (tape, t_break)]),
         ("outro", vec![(kit, k_end), (gl.0, gl.4), (gr.0, gr.4), (pads, c_out)]),
     ];
     for (i, (name, slots)) in scenes.into_iter().enumerate() {
@@ -1048,11 +1159,12 @@ pub fn demo() -> Demo {
         (gr.0, room, -16.0),
         (chops, hall, -9.0),
         (chops, echo, -10.0),
-        (vox, hall, -13.0),
-        (dubs, hall, -14.0),
+        (voice, hall, -10.0),
+        (voice, echo, -12.0),
+        (anthem, hall, -12.0),
+        (anthem, echo, -14.0),
         (tape, hall, -4.0),
         (tape, echo, -8.0),
-        (vox, echo, -15.0),
         (kit, room, -8.0),
         (kit, hall, -24.0),
         (brk, room, -14.0),
@@ -1075,11 +1187,11 @@ pub fn demo() -> Demo {
         (keys, -5.0),
         (arp, -9.0),
         (lead, -7.0),
-        (vocals, 0.0),
-        (vox, -2.0),
-        (dubs, -9.0),
+        (tune, 0.0),
+        (voice, -4.0),
+        (anthem, -4.0),
         (tape, -5.0),
-        (chops, -6.0),
+        (chops, -8.0),
         (fx, -9.0),
         (hall, -6.0),
         (echo, -9.0),
@@ -1209,21 +1321,22 @@ pub fn demo() -> Demo {
     );
     b.fx(
         &doc,
-        vox,
+        voice,
         &[
-            (FX_FILTER, &[("mode", 2.0), ("cutoff", 110.0), ("res", 0.1)]),
-            (COMP, &[("thresh", -22.0), ("ratio", 4.0), ("attack", 0.004), ("release", 0.09), ("makeup", 6.0)]),
-            (DRIVE, &[("drive", 8.0), ("tone", 9000.0), ("level", -2.0), ("mix", 0.25)]),
-            (EQ, &[("low", -4.0), ("mid", 2.0), ("high", 6.0), ("freq", 3200.0)]),
+            (DRIVE, &[("drive", 9.0), ("tone", 8000.0), ("level", -3.0), ("mix", 0.4)]),
+            (COMP, &[("thresh", -20.0), ("ratio", 3.0), ("attack", 0.01), ("release", 0.12), ("makeup", 3.0)]),
+            (CHORUS, &[("rate", 0.5), ("depth", 0.25), ("mix", 0.3)]),
+            (EQ, &[("low", -4.0), ("mid", 2.0), ("high", 1.0), ("freq", 1800.0)]),
         ],
     );
     b.fx(
         &doc,
-        dubs,
+        anthem,
         &[
             (FX_FILTER, &[("mode", 2.0), ("cutoff", 180.0), ("res", 0.1)]),
-            (COMP, &[("thresh", -24.0), ("ratio", 5.0), ("attack", 0.003), ("release", 0.08), ("makeup", 6.0)]),
-            (CHORUS, &[("rate", 0.5), ("depth", 0.5), ("mix", 0.6)]),
+            (DRIVE, &[("drive", 6.0), ("tone", 10_000.0), ("level", -2.0), ("mix", 0.4)]),
+            (COMP, &[("thresh", -18.0), ("ratio", 3.0), ("attack", 0.008), ("release", 0.1), ("makeup", 3.0)]),
+            (EQ, &[("mid", 2.0), ("high", 2.0), ("freq", 2500.0)]),
         ],
     );
     b.fx(
@@ -1272,7 +1385,7 @@ pub fn demo() -> Demo {
             (EQ, &[("low", 1.0), ("high", 1.5)]),
             (COMP, &[("thresh", -14.0), ("ratio", 2.0), ("attack", 0.02), ("release", 0.2), ("makeup", 2.0)]),
             (UTILITY, &[("gain", 3.0)]),
-            (LIMITER, &[("ceiling", -1.6), ("release", 0.1)]),
+            (LIMITER, &[("ceiling", -1.9), ("release", 0.1)]),
         ],
     );
 

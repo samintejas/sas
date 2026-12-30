@@ -50,8 +50,8 @@ grid's parameters over a range. The bottom panel's quick-tweak row shows the
 selected track's macros next to its scopes, spectrums, level histories and
 notes, which are fx modules that let the sound through as it is. Knobs,
 macros and bypass switches change the sound live while it plays. The demo song is made with
-built-in modules only, down to its guitars, but for its vocal, which a person
-sang (credited in `assets/README.md`); this is the phase 4 gate. Sounds live in the bundle's `audio/` folder; an
+built-in modules only, down to its guitars and the leads that sing its tune;
+this is the phase 4 gate. Sounds live in the bundle's `audio/` folder; an
 imported sound is copied there when the project is saved. Phase 5 (session +
 recording) has started with the session view: a clip launcher where scenes
 are rows and tracks and groups are columns. Clips, scenes and groups launch

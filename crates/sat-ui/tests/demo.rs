@@ -69,17 +69,8 @@ fn the_demo_shows_off_the_toolbox() {
     // the drums are multi-lane euclids now (the old drum sequencer converted)
     assert!(!kinds.contains(&sat_modules::DRUM_SEQ));
     assert!(doc.modules.values().any(|m| m.kind == sat_modules::EUCLID && sat_modules::euclid::lane_count(m) > 4));
-    // two sliced kits and the sliced vocal
-    assert_eq!(doc.modules.values().filter(|m| !m.slices.is_empty()).count(), 3);
-    // a warped, comped vocal
-    let warped = doc.clips.values().filter_map(|c| c.audio.as_ref()).filter(|a| a.warp.is_some()).count();
-    assert!(warped >= 2);
-    assert!(
-        doc.clips
-            .values()
-            .filter_map(|c| c.audio.as_ref())
-            .any(|a| a.warp.as_ref().is_some_and(|w| w.markers.len() > 9))
-    );
+    // the two sliced kits
+    assert_eq!(doc.modules.values().filter(|m| !m.slices.is_empty()).count(), 2);
     // cc lanes on clips, arrangement lanes with curves
     let cc = doc.clips.values().flat_map(|c| c.envelopes.keys()).filter(|t| matches!(t, ParamTarget::Module { .. }));
     assert!(cc.count() >= 3);
@@ -95,19 +86,24 @@ fn the_demo_shows_off_the_toolbox() {
 }
 
 #[test]
-fn the_singer_is_in_time() {
+fn the_tune_is_in_key_and_leaves_room_for_the_answers() {
     let d = demo();
-    let named = |n: &str| d.doc.clips.values().find(|c| c.name == n).unwrap();
-    for n in ["verse", "chorus", "chorus 2"] {
-        let c = named(n);
-        let warp = c.audio.as_ref().unwrap().warp.as_ref().unwrap();
-        // every pin moves forward, inside the clip, and only the breath after
-        // "sun" is stretched past what a voice can take
-        for (a, b) in warp.markers.iter().zip(warp.markers.iter().skip(1)) {
-            let beats = (b.tick.0 - a.tick.0) as f64 / sat_doc::sat_time::PPQ as f64;
-            let speed = (b.secs - a.secs) / (beats * 60.0 / sat_ui::demo::BPM as f64);
-            assert!((0.7..1.6).contains(&speed) || a.secs == 8.95, "{n}: {speed} at {}", a.secs);
-            assert!(b.tick < c.length);
+    let notes = |clip: &str| {
+        let c = d.doc.clips.values().find(|c| c.name == clip).unwrap().id;
+        let p = d.doc.patterns.iter().find(|(k, _)| k.1 == c).unwrap().1;
+        p.notes.iter().copied().collect::<Vec<_>>()
+    };
+    let (tune, answers) = (notes("verse"), notes("answers"));
+    // a minor with the g sharp of its e major chords
+    for n in tune.iter().chain(&answers).chain(&notes("anthem 2")) {
+        assert!([9, 11, 0, 2, 4, 5, 7, 8].contains(&(n.pitch % 12)), "{}", n.pitch);
+    }
+    for a in &answers {
+        for t in &tune {
+            assert!(a.start + a.len <= t.start || t.start + t.len <= a.start, "{:?} over {:?}", a.start, t.start);
         }
     }
+    // it is phrased with bends and pressure
+    let shaped = tune.iter().filter_map(|n| n.expr.curves).filter(|c| !d.doc.curves[c].bend.is_empty()).count();
+    assert!(shaped > 10, "{shaped}");
 }

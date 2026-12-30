@@ -625,8 +625,8 @@ mod tests {
     fn a_track_with_audio_and_no_instrument_records_audio() {
         let d = crate::demo::demo();
         let named = |n: &str| d.doc.tracks.values().find(|t| t.name == n).unwrap().id;
-        assert!(!records_notes(&d.doc, named("vox")) && !records_notes(&d.doc, named("fx")));
-        assert!(records_notes(&d.doc, named("lead")) && records_notes(&d.doc, named("chops")));
+        assert!(!records_notes(&d.doc, named("fx")));
+        assert!(records_notes(&d.doc, named("lead")) && records_notes(&d.doc, named("voice")));
     }
 
     #[test]
