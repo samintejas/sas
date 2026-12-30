@@ -1780,3 +1780,109 @@ fn forty_clips_each_play_a_euclid_of_their_own() {
     let at = 38 * 24_000;
     assert!(rms(&render(doc, 39 * 24_000).0[at..]) > 0.001);
 }
+
+#[test]
+fn a_track_has_as_many_clocks_and_modules_as_it_is_given() {
+    use sat_modules::{EUCLID, instrument as ins};
+    let mut s = song();
+    let doc = s.h.doc();
+    let (g, src) = (doc.tracks[&s.bass].instrument_zone.unwrap(), doc.tracks[&s.bass].source_zone.unwrap());
+    let roll = sat_modules::feeds(doc, s.bass)[0];
+    let set = |m, k: &str, v| Op::SetValue { target: ParamTarget::Module { module: m, param: k.into() }, value: v };
+    let cable = |h: &mut History, a: ModuleId, pa: &str, b: ModuleId, pb: &str| {
+        let ops = sat_modules::patch(h.doc(), &PortRef::new(a, pa), &PortRef::new(b, pb), None).unwrap();
+        h.apply("cable", ops).unwrap();
+    };
+    let (ops, ids) = ins::default_patch_ops(g, &[]);
+    s.h.apply("patch", ops).unwrap();
+    let adsr = ids[5];
+    let short = [set(adsr, "a", 0.001), set(adsr, "d", 0.01), set(adsr, "s", 1.0), set(adsr, "r", 0.002)];
+    s.h.apply("short", short).unwrap();
+    s.h.apply("solo", [Op::SetTrackFlag { id: s.bass, flag: TrackFlag::Solo, on: true }]).unwrap();
+    s.h.apply("unplug", sat_modules::unplug_ops(s.h.doc(), roll)).unwrap();
+    // thirty euclids, each stepped by a clock of its own; only the last has notes
+    let mut last = roll;
+    for i in 0..30 {
+        let (clk, op) = sat_modules::add_module(s.h.doc(), g, ins::CLOCK, (0.0, 400.0 + 10.0 * i as f32));
+        s.h.apply("clock", [op, set(clk, "len", sat_dsp::sync::length("1/8"))]).unwrap();
+        let (eu, op) = sat_modules::add_module(s.h.doc(), src, EUCLID, (0.0, 200.0 + 10.0 * i as f32));
+        s.h.apply("euclid", [op, set(eu, "steps", 8.0), set(eu, "hits", 0.0)]).unwrap();
+        s.h.apply("play", sat_modules::play_ops(s.h.doc(), s.bass, eu, s.bass_clip)).unwrap();
+        cable(&mut s.h, clk, "pulse", eu, "clock");
+        last = eu;
+    }
+    s.h.apply("four", [set(last, "hits", 4.0)]).unwrap();
+    let hits = onsets(&render(s.h.doc(), 96_000).0);
+    // every other eighth, where the grid would play every other sixteenth
+    assert!(hits.len() >= 3 && hits.windows(2).all(|w| (w[1] - w[0]).abs_diff(24_000) < 60), "{hits:?}");
+
+    // the voice through a hundred more modules, each as it comes
+    let before = render(s.h.doc(), 24_000);
+    let out = ids.iter().copied().find(|m| s.h.doc().modules[m].kind == ins::VOICE_OUT).unwrap();
+    let from = s.h.doc().cables_on(g).find(|k| k.to == Endpoint::Port(PortRef::new(out, "in"))).unwrap().from.clone();
+    let mut at = from;
+    for i in 0..100 {
+        let (m, op) = sat_modules::add_module(s.h.doc(), g, ins::ATTEN, (300.0 + i as f32, 0.0));
+        s.h.apply("atten", [op, set(m, "amount", 1.0), set(m, "offset", 0.0)]).unwrap();
+        cable(&mut s.h, at.module, &at.port, m, "in");
+        at = PortRef::new(m, "out");
+    }
+    cable(&mut s.h, at.module, &at.port, out, "in");
+    assert_eq!(render(s.h.doc(), 24_000), before, "they pass it on unchanged");
+    assert!(sat_compile::build_patch(s.h.doc(), g).unwrap().0.mods.len() > 130);
+}
+
+#[test]
+fn an_input_reads_the_cable_of_the_clip_that_plays() {
+    use sat_modules::{EUCLID, instrument as ins};
+    let mut s = song();
+    let doc = s.h.doc();
+    let (g, src) = (doc.tracks[&s.bass].instrument_zone.unwrap(), doc.tracks[&s.bass].source_zone.unwrap());
+    let set = |m, k: &str, v| Op::SetValue { target: ParamTarget::Module { module: m, param: k.into() }, value: v };
+    let (ops, ids) = ins::default_patch_ops(g, &[]);
+    s.h.apply("patch", ops).unwrap();
+    s.h.apply("solo", [Op::SetTrackFlag { id: s.bass, flag: TrackFlag::Solo, on: true }]).unwrap();
+    let old: Vec<PlacementId> = doc_placements(s.h.doc(), s.bass);
+    s.h.apply("clear", old.into_iter().map(|id| Op::RemovePlacement { id })).unwrap();
+    // the voice through a level the clips move
+    let out = ids.iter().copied().find(|m| s.h.doc().modules[m].kind == ins::VOICE_OUT).unwrap();
+    let (vca, op) = sat_modules::add_module(s.h.doc(), g, ins::VCA, (900.0, 0.0));
+    s.h.apply("vca", [op]).unwrap();
+    let cable = |h: &mut History, a: PortRef, b: PortRef| {
+        let ops = sat_modules::patch(h.doc(), &a, &b, None).unwrap();
+        h.apply("cable", ops).unwrap();
+    };
+    let into = Endpoint::Port(PortRef::new(out, "in"));
+    let from = s.h.doc().cables_on(g).find(|k| k.to == into).unwrap().from.clone();
+    cable(&mut s.h, from, PortRef::new(vca, "in"));
+    cable(&mut s.h, PortRef::new(vca, "out"), PortRef::new(out, "in"));
+    // two clips, a bar each: one sends its euclid's gate there, the other
+    // its velocity
+    let second = ClipId::new();
+    s.h.apply("copy", [Op::DuplicateClip { src: s.bass_clip, id: second, cable: None }]).unwrap();
+    for (i, (clip, port)) in [(s.bass_clip, "gate"), (second, "vel")].into_iter().enumerate() {
+        let (eu, op) = sat_modules::add_module(s.h.doc(), src, EUCLID, (0.0, 400.0));
+        let on = [set(eu, "steps", 16.0), set(eu, "hits", 16.0), set(eu, "gate", 1.0), set(eu, "vel", 0.0)];
+        s.h.apply("euclid", [op, Op::SetModuleClip { module: eu, clip: Some(clip) }].into_iter().chain(on)).unwrap();
+        cable(&mut s.h, PortRef::new(eu, port), PortRef::new(vca, "cv"));
+        let place = Op::AddPlacement {
+            id: PlacementId::new(),
+            clip,
+            start: Ticks::quarters(4 * i as i64),
+            offset: Ticks::ZERO,
+            length: Ticks::quarters(4),
+        };
+        s.h.apply("place", [place]).unwrap();
+    }
+    let to = Endpoint::Port(PortRef::new(vca, "cv"));
+    assert_eq!(s.h.doc().cables_on(g).filter(|k| k.to == to).count(), 2);
+    // the gate opens it; a velocity of nothing shuts it
+    let bar = 4 * 24_000;
+    let l = render(s.h.doc(), 2 * bar).0;
+    assert!(rms(&l[..bar]) > 0.01, "{}", rms(&l[..bar]));
+    assert!(rms(&l[bar + 100..]) < 1e-6, "{}", rms(&l[bar + 100..]));
+}
+
+fn doc_placements(doc: &Document, track: TrackId) -> Vec<PlacementId> {
+    doc.placements.values().filter(|p| doc.clips[&p.clip].track == track).map(|p| p.id).collect()
+}

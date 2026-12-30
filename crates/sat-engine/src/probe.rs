@@ -20,17 +20,17 @@ pub const PROBE_SPANS: usize = 1024;
 pub const PROBE_STEP: usize = 256;
 
 /// A port a node can show: its key (never 0) and the register it is in.
-pub type ProbePort = (u64, u8);
+pub type ProbePort = (u64, crate::Reg);
 
 /// Which pictures a node writes in a stretch: (picture, register).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Wanted {
-    list: [(u8, u8); PROBES],
+    list: [(u8, crate::Reg); PROBES],
     n: usize,
 }
 
 impl Wanted {
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, u8)> + '_ {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, crate::Reg)> + '_ {
         self.list[..self.n].iter().map(|(p, r)| (*p as usize, *r))
     }
 }

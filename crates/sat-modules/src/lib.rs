@@ -675,7 +675,7 @@ pub fn editing_sources(doc: &Document, clip: ClipId) -> Vec<(ModuleId, bool)> {
 }
 
 /// Longest chain of note processors followed.
-const MAX_CHAIN: usize = 32;
+const MAX_CHAIN: usize = 256;
 
 /// The module patched into `port` of `module`.
 pub(crate) fn upstream(doc: &Document, module: ModuleId, port: &str) -> Option<ModuleId> {

@@ -121,6 +121,8 @@ pub const STRING: &str = "string";
 /// to `lo4`/`hi4`), to send each part to its own sampler or 808.
 /// (Stored as `key_split`, its first name, so saved sets keep loading.)
 pub const NOTE_SPLIT: &str = "key_split";
+/// A note in's parameter: how many notes sound at once.
+pub const VOICES: &str = "voices";
 /// Outputs of a note split.
 pub const SPLIT_OUTS: usize = 4;
 

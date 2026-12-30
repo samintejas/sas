@@ -1,15 +1,15 @@
 //! What a track's clips share in its one instrument.
 //!
 //! Every clip has its own note modules, but only one clip plays at a time:
-//! what the engine has a few of (note feeds, control lanes, clocks, live
-//! knobs) is counted for the clips wired differently, not for every clip. A
+//! what the engine keeps running (note feeds, control lanes, clocks, live
+//! knobs) is there for the clips wired differently, not for every clip. A
 //! copy of a clip is wired like the one it is a copy of, so it takes no
 //! more.
 
 use std::collections::{BTreeMap, HashMap};
 
 use sat_doc::*;
-use sat_engine::{CV_FEED, Clocked, MAX_CLOCKS, MAX_LANES};
+use sat_engine::Clocked;
 use sat_modules::clocked::{CLOCK, RESET, clocked_by, pulses};
 use sat_modules::live::{self, Space};
 
@@ -41,8 +41,8 @@ fn alike<K: Ord + Clone>(doc: &Document, items: impl IntoIterator<Item = (Module
 }
 
 /// The source modules whose CV the instrument zone's cables and routes
-/// read, and those that clock another source, by lane (at most
-/// [`MAX_LANES`], in a stable order).
+/// read, and those that clock another source, by lane (in
+/// a stable order).
 pub(crate) fn lanes_of(doc: &Document, tr: &Track) -> Vec<Vec<ModuleId>> {
     let (Some(sg), Some(ig)) = (tr.source_zone, tr.instrument_zone) else { return Vec::new() };
     let mut wired: BTreeMap<ModuleId, Vec<String>> = BTreeMap::new();
@@ -76,9 +76,7 @@ pub(crate) fn lanes_of(doc: &Document, tr: &Track) -> Vec<Vec<ModuleId>> {
         v.dedup();
         (m, v)
     });
-    let mut out = alike(doc, items);
-    out.truncate(MAX_LANES);
-    out
+    alike(doc, items)
 }
 
 /// What a clock or reset input hears, the same for clips wired alike.
@@ -91,10 +89,10 @@ enum Heard {
 
 /// The feeds, clocks and live knobs of a track's clips.
 pub(crate) struct Shares {
-    feeds: HashMap<ModuleId, u8>,
+    feeds: HashMap<ModuleId, u16>,
     /// The clocked modules, one for each clock.
     pub clocks: Vec<ModuleId>,
-    clock_of: HashMap<ModuleId, u8>,
+    clock_of: HashMap<ModuleId, u16>,
     /// What the clocks play in the arrangement.
     pub parts: Vec<Clocked>,
     /// The clips' live knobs, those that are alike once.
@@ -122,7 +120,7 @@ impl Shares {
                 inputs.push(to);
                 inputs.len() - 1
             });
-            feed_of.insert(*m, i.min(CV_FEED as usize - 1) as u8);
+            feed_of.insert(*m, i as u16);
         }
         // the clocked modules, by what their clock and reset hear
         let sources = feeds.iter().chain(link.members.iter().flatten());
@@ -133,9 +131,8 @@ impl Shares {
             None => Heard::Nothing,
             Some(p) => link.lane(p.module).map_or(Heard::Port(p), Heard::Lane),
         };
-        let mut clocks = alike(doc, clocked.into_iter().map(|m| (m, [CLOCK, RESET].map(|p| heard(m, p)))));
-        clocks.truncate(MAX_CLOCKS);
-        let clock_of = clocks.iter().enumerate().flat_map(|(i, v)| v.iter().map(move |m| (*m, i as u8))).collect();
+        let clocks = alike(doc, clocked.into_iter().map(|m| (m, [CLOCK, RESET].map(|p| heard(m, p)))));
+        let clock_of = clocks.iter().enumerate().flat_map(|(i, v)| v.iter().map(move |m| (*m, i as u16))).collect();
         // the live knobs, one set for the clips that have the same
         let mut spaces: Vec<Space> = Vec::new();
         let mut set_of = HashMap::new();
@@ -162,12 +159,12 @@ impl Shares {
 
     /// The feed index ([`sat_engine::NoteEvent::feed`]) of notes from
     /// `source`, if it feeds the instrument.
-    pub fn feed(&self, source: ModuleId) -> Option<u8> {
+    pub fn feed(&self, source: ModuleId) -> Option<u16> {
         self.feeds.get(&source).copied()
     }
 
     /// The clock that steps module `m`.
-    pub fn clock(&self, m: ModuleId) -> Option<u8> {
+    pub fn clock(&self, m: ModuleId) -> Option<u16> {
         self.clock_of.get(&m).copied()
     }
 

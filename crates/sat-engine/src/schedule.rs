@@ -82,7 +82,7 @@ pub enum Param {
     /// Parameter `index` of module `slot` of an instrument.
     Module {
         /// Module slot in the patch (0 for the drum rack; a rack pad is its note + 1).
-        slot: u8,
+        slot: u16,
         /// Parameter index.
         index: u8,
     },
@@ -1091,7 +1091,7 @@ impl ParamAuto {
 }
 
 /// Most modulation terms on one parameter.
-pub const MOD_TERMS: usize = 8;
+pub const MOD_TERMS: usize = 16;
 
 /// How a knob position (0 to 1) maps to a parameter's value, the way the
 /// document's parameter specs map it.

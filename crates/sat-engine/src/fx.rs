@@ -13,21 +13,17 @@ use sat_dsp::{Noise, db_gain};
 use std::sync::Arc;
 
 use crate::control;
-use crate::instrument::{MAX_ROUTES, MOD_TICK, ModState, ModTap, NONE, Returns, Route, Taps, VKind, lfo, random};
+use crate::instrument::{MOD_TICK, ModState, ModTap, NONE, Reg, Returns, Route, Taps, VKind, lfo, random};
 use crate::latency::Line;
 use crate::schedule::Buf;
 use crate::transport::{PlugEvent, Transport};
 use crate::watch::Watch;
 
-/// Most modules in one fx grid.
-pub const MAX_FX: usize = 24;
-/// Most stereo registers (connected outputs) in one fx grid.
-pub const MAX_FX_REGS: usize = 32;
 /// Parameter slots per fx module; the last is the bypass switch.
 pub const FX_PARAMS: usize = 10;
 /// Added to a register's number in [`Route::src`] and [`Route::via`] to read
 /// it rather than a signal of the patch (see [`Fx::with_routes`]).
-pub const OWN_SIGNAL: u8 = 128;
+pub const OWN_SIGNAL: Reg = 1 << 15;
 /// Parameters an [`External`] processor is given.
 const EXTERNAL_PARAMS: usize = 7;
 
@@ -124,9 +120,9 @@ pub struct FxModule {
     /// A stable key (from the module's id) so state survives recompiles.
     pub key: u64,
     /// Input registers, [`NONE`] when unconnected.
-    pub ins: [u8; 2],
+    pub ins: [Reg; 2],
     /// Output registers, [`NONE`] when unconnected.
-    pub outs: [u8; 2],
+    pub outs: [Reg; 2],
     /// Parameter values in spec order; the last (> 0.5) bypasses.
     pub params: [f32; FX_PARAMS],
 }
@@ -225,27 +221,27 @@ pub struct Fx {
     /// The track's patch signals, and which register each one fills:
     /// (signal, register).
     taps: Option<Arc<Taps>>,
-    imports: Vec<(u8, u8)>,
+    imports: Vec<(u16, Reg)>,
     /// Knobs the patch signals move: `src` and `via` are signal indices.
     routes: Vec<Route>,
     /// The modules' own parameter values while routes move them.
     base: Vec<[f32; FX_PARAMS]>,
     /// What each register held at the last sample run, for its own routes.
-    last: [f32; MAX_FX_REGS],
+    last: Vec<f32>,
     /// Live knob positions of the moved knobs, one row per (module, param).
     knobs: Option<Arc<ModTap>>,
     /// Where it sends signals back to the track's patch, and the register
     /// of each (sent as the mean of its two channels).
     returns: Option<Arc<Returns>>,
-    sends: Vec<u8>,
+    sends: Vec<Reg>,
     /// The project's buses, and the lane each send module writes:
     /// (slot, lane).
     buses: Option<Arc<crate::Buses>>,
-    lanes: Vec<(u8, u8)>,
+    lanes: Vec<(u16, u16)>,
     /// The track's instrument layers with outs of their own, and which
     /// register each out fills: (out, register).
     outs: Option<Arc<Taps>>,
-    out_imports: Vec<(u8, u8)>,
+    out_imports: Vec<(u16, Reg)>,
     /// The ports it can show, and the pictures it shows them in.
     ports: Vec<crate::ProbePort>,
     probes: Option<Arc<crate::Probes>>,
@@ -267,8 +263,7 @@ pub struct Fx {
 impl Fx {
     /// Builds the node for `mods` (in run order) at `sample_rate`, for
     /// blocks of at most `max_block` frames.
-    pub fn new(mut mods: Vec<FxModule>, sample_rate: f64, max_block: usize) -> Fx {
-        mods.truncate(MAX_FX);
+    pub fn new(mods: Vec<FxModule>, sample_rate: f64, max_block: usize) -> Fx {
         let sr = sample_rate as f32;
         let nregs = mods
             .iter()
@@ -276,15 +271,7 @@ impl Fx {
             .filter(|r| **r != NONE)
             .map(|r| *r as usize + 1)
             .max()
-            .unwrap_or(0)
-            .min(MAX_FX_REGS);
-        for m in &mut mods {
-            for r in m.ins.iter_mut().chain(m.outs.iter_mut()) {
-                if *r != NONE && *r as usize >= nregs {
-                    *r = NONE;
-                }
-            }
-        }
+            .unwrap_or(0);
         let buf = || Buf { l: vec![0.0; max_block], r: vec![0.0; max_block] };
         let mut fx = Fx {
             latency: 0,
@@ -311,7 +298,7 @@ impl Fx {
             taps: None,
             imports: Vec::new(),
             routes: Vec::new(),
-            last: [0.0; MAX_FX_REGS],
+            last: vec![0.0; nregs],
             knobs: None,
             returns: None,
             sends: Vec::new(),
@@ -331,8 +318,8 @@ impl Fx {
     /// Works out how late each register is and makes the lines that hold
     /// the earlier inputs back.
     fn align(&mut self) {
-        let mut late = [0usize; MAX_FX_REGS];
-        let at = |late: &[usize; MAX_FX_REGS], reg: u8| if reg == NONE { None } else { Some(late[reg as usize]) };
+        let mut late = vec![0usize; self.regs.len()];
+        let at = |late: &[usize], reg: Reg| if reg == NONE { None } else { Some(late[reg as usize]) };
         // the track's audio reaches every out at once
         let mut end = 0;
         for i in 0..self.mods.len() {
@@ -373,7 +360,7 @@ impl Fx {
 
     /// The same node sending registers `sends` back to the track's patch
     /// through `returns` (signal `i` from register `sends[i]`).
-    pub fn with_returns(mut self, returns: Arc<Returns>, mut sends: Vec<u8>) -> Fx {
+    pub fn with_returns(mut self, returns: Arc<Returns>, mut sends: Vec<Reg>) -> Fx {
         sends.truncate(returns.len());
         self.sends = sends;
         self.returns = Some(returns);
@@ -382,7 +369,7 @@ impl Fx {
 
     /// The same node hearing `buses` in its receives, and sending to them
     /// from its sends: `lanes` gives each send's lane (slot, lane).
-    pub fn with_buses(mut self, buses: Arc<crate::Buses>, mut lanes: Vec<(u8, u8)>) -> Fx {
+    pub fn with_buses(mut self, buses: Arc<crate::Buses>, mut lanes: Vec<(u16, u16)>) -> Fx {
         let n = self.mods.len();
         lanes.retain(|(m, l)| (*m as usize) < n && (*l as usize) < buses.sends());
         self.lanes = lanes;
@@ -390,15 +377,19 @@ impl Fx {
         self
     }
 
+    /// Adds the registers `imports` fill that no module has.
+    fn grow(&mut self, imports: &[(u16, Reg)]) {
+        let max_block = self.input.l.len();
+        let need = imports.iter().map(|(_, r)| *r as usize + 1).max().unwrap_or(0).max(self.regs.len());
+        self.regs.resize_with(need, || Buf::new(max_block));
+        self.last.resize(need, 0.0);
+    }
+
     /// The same node reading the track's layer outs from `taps` (out `i`
     /// is channels `2i` and `2i + 1`): `imports` fill registers (out,
     /// register; a register past the modules' own is added).
-    pub fn with_outs(mut self, taps: Arc<Taps>, imports: Vec<(u8, u8)>) -> Fx {
-        let max_block = self.input.l.len();
-        let need = imports.iter().map(|(_, r)| *r as usize + 1).max().unwrap_or(0).min(MAX_FX_REGS);
-        while self.regs.len() < need {
-            self.regs.push(Buf { l: vec![0.0; max_block], r: vec![0.0; max_block] });
-        }
+    pub fn with_outs(mut self, taps: Arc<Taps>, imports: Vec<(u16, Reg)>) -> Fx {
+        self.grow(&imports);
         self.out_imports = imports.into_iter().filter(|(_, r)| (*r as usize) < self.regs.len()).collect();
         self.outs = Some(taps);
         self
@@ -450,12 +441,8 @@ impl Fx {
     /// `imports` fill registers (signal, register; a register past the
     /// modules' own is added), `routes` move knobs (their `src` and `via`
     /// are signal indices, `module` a slot).
-    pub fn with_taps(mut self, taps: Arc<Taps>, imports: Vec<(u8, u8)>, routes: Vec<Route>) -> Fx {
-        let max_block = self.input.l.len();
-        let need = imports.iter().map(|(_, r)| *r as usize + 1).max().unwrap_or(0).min(MAX_FX_REGS);
-        while self.regs.len() < need {
-            self.regs.push(Buf { l: vec![0.0; max_block], r: vec![0.0; max_block] });
-        }
+    pub fn with_taps(mut self, taps: Arc<Taps>, imports: Vec<(u16, Reg)>, routes: Vec<Route>) -> Fx {
+        self.grow(&imports);
         self.imports = imports.into_iter().filter(|(_, r)| (*r as usize) < self.regs.len()).collect();
         self.taps = Some(taps);
         self.with_routes(routes)
@@ -468,7 +455,7 @@ impl Fx {
     pub fn with_routes(mut self, mut routes: Vec<Route>) -> Fx {
         routes.retain(|r| (r.module as usize) < self.mods.len() && (r.param as usize) < FX_PARAMS - 1);
         routes.sort_by_key(|r| (r.module, r.param));
-        self.knobs = (!routes.is_empty()).then(|| Arc::new(ModTap::default()));
+        self.knobs = (!routes.is_empty()).then(|| Arc::new(ModTap::new(routes.len(), 1)));
         self.routes = routes;
         self
     }
@@ -480,7 +467,7 @@ impl Fx {
     }
 
     /// The (module, param) each route moves, in route order.
-    pub fn route_keys(&self) -> impl Iterator<Item = (u8, u8)> + '_ {
+    pub fn route_keys(&self) -> impl Iterator<Item = (u16, u8)> + '_ {
         self.routes.iter().map(|r| (r.module, r.param))
     }
 
@@ -511,7 +498,7 @@ impl Fx {
     }
 
     /// Sets parameter `index` of module `slot`.
-    pub fn set_param(&mut self, slot: u8, index: u8, v: f32) -> bool {
+    pub fn set_param(&mut self, slot: u16, index: u8, v: f32) -> bool {
         match self.mods.get_mut(slot as usize) {
             Some(m) if (index as usize) < FX_PARAMS => {
                 m.params[index as usize] = v;
@@ -526,7 +513,9 @@ impl Fx {
     pub fn adopt(&mut self, old: &mut Fx) {
         self.song = old.song;
         if self.mods.iter().map(|m| (m.key, m.outs)).eq(old.mods.iter().map(|m| (m.key, m.outs))) {
-            self.last = old.last;
+            for (x, y) in self.last.iter_mut().zip(&old.last) {
+                *x = *y;
+            }
         }
         for i in 0..self.mods.len() {
             let (key, kind) = (self.mods[i].key, self.mods[i].kind);
@@ -666,7 +655,7 @@ impl Fx {
     fn modulate(&mut self, k: usize) {
         let taps = self.taps.as_deref();
         let last = &self.last;
-        let signal = |src: u8| match src.checked_sub(OWN_SIGNAL) {
+        let signal = |src: Reg| match src.checked_sub(OWN_SIGNAL) {
             Some(reg) => last.get(reg as usize).copied().unwrap_or(0.0),
             None => taps.map_or(0.0, |t| t.get(src as usize, k)),
         };
@@ -685,9 +674,7 @@ impl Fx {
             }
             let pos = pos.clamp(0.0, 1.0);
             self.mods[m].params[p] = first.curve.raw(pos);
-            if let Some(t) = &self.knobs
-                && row < MAX_ROUTES
-            {
+            if let Some(t) = &self.knobs {
                 t.set(row, 0, pos);
             }
             row += 1;
@@ -1183,7 +1170,7 @@ mod tests {
             let to = mods.len();
             mods.insert(to - 1, m);
             let curve = crate::ModCurve { min: -60.0, max: 6.0, log: false, whole: false };
-            let route = Route::new(to as u8, 0, 5 + OWN_SIGNAL, -0.5, curve);
+            let route = Route::new(to as u16, 0, 5 + OWN_SIGNAL, -0.5, curve);
             let flat = run(&mut Fx::new(mods.clone(), 48_000.0, 64), &l, &l);
             assert!((flat.l[40_000] - 0.5).abs() < 1e-3);
             let moved = run(&mut Fx::new(mods, 48_000.0, 64).with_routes(vec![route]), &l, &l);
