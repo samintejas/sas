@@ -1820,7 +1820,7 @@ impl PatchLayout {
     }
 
     /// The input port nearest `pt` within grabbing distance (for dropping a
-    /// cable), of those that take `kind` if given.
+    /// cable), of those a cable carrying `kind` fits into if given.
     pub fn input_near(&self, doc: &Document, pt: Point, kind: Option<PortKind>) -> Option<(ModuleId, &'static str)> {
         let pt = self.to_world(pt);
         let grab = PORT_GRAB * 2.0 / self.zoom.min(1.0);
@@ -1834,7 +1834,7 @@ impl PatchLayout {
             })
             .map(|(m, k, p)| (m, k, (p - pt).hypot()))
             .filter(|(_, _, d)| *d <= grab)
-            .filter(|(m, k, _)| kind.is_none_or(|want| port_kind(doc, *m, k) == want))
+            .filter(|(m, k, _)| kind.is_none_or(|have| have.fits(port_kind(doc, *m, k))))
             .min_by(|a, b| a.2.total_cmp(&b.2))
             .map(|(m, k, _)| (m, k))
     }

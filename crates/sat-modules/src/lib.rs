@@ -71,6 +71,15 @@ pub enum PortKind {
     Mod,
 }
 
+impl PortKind {
+    /// May a cable from an output of this kind go into an input of kind
+    /// `input`? Audio and control are the same thing at the same rate, so
+    /// each goes into the other; notes only go into notes.
+    pub fn fits(self, input: PortKind) -> bool {
+        (self == PortKind::Notes) == (input == PortKind::Notes)
+    }
+}
+
 /// A port on a module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PortSpec {
@@ -291,8 +300,8 @@ pub fn wire(doc: &Document, module: ModuleId, clip: ClipId) -> Vec<Op> {
 /// the instrument zone forward to the track's fx zone, or from that fx zone
 /// back to the instrument zone, a block late), moving the cable
 /// `moving` if one is being dragged and replacing whatever fed `to`.
-/// `None` when the ports do not fit: an output must feed an input of the
-/// same kind on another module, without making a loop.
+/// `None` when the ports do not fit (see [`PortKind::fits`]), when the cable
+/// would make a loop where none may be, or when nothing could play it.
 pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableId>) -> Option<Vec<Op>> {
     let (a, b) = (doc.modules.get(&from.module)?, doc.modules.get(&to.module)?);
     let out = ports(&a.kind).iter().find(|p| p.key == from.port && !p.input)?;
@@ -304,7 +313,10 @@ pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableI
         && doc.zones.get(&a.zone).is_some_and(|z| z.kind == ZoneKind::Instrument);
     // the track's fx can feed its instrument zone back, a block late
     let across = doc.backward(a.zone, b.zone);
-    if !(doc.forward(a.zone, b.zone) || across) || (a.id == b.id && !feeds_back) || out.kind != inp.kind {
+    if !(doc.forward(a.zone, b.zone) || across) || (a.id == b.id && !feeds_back) || !out.kind.fits(inp.kind) {
+        return None;
+    }
+    if !plays_into(doc, a, b, inp) {
         return None;
     }
     let cables: Vec<&Cable> = doc.cables_on(b.zone).filter(|k| Some(k.id) != moving).collect();
@@ -339,6 +351,18 @@ pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableI
     }
     ops.push(Op::Connect { id: CableId::new(), from: from.clone(), to: dest });
     Some(ops)
+}
+
+/// Is there a signal in the outputs of `a` that `b`'s input `inp` can hear?
+/// An instrument that plays notes itself (a sampler, an 808) runs beside
+/// the voice patch, so its sound only goes to the fx zone; a recorder's
+/// goes to its clips.
+fn plays_into(doc: &Document, a: &Module, b: &Module, inp: &PortSpec) -> bool {
+    if inp.kind == PortKind::Notes {
+        return true;
+    }
+    let fx = doc.zones.get(&b.zone).is_some_and(|z| z.kind == ZoneKind::Fx);
+    a.kind != RECORDER && (!instrument::native(&a.kind) || fx)
 }
 
 /// [`patch`], and a source that now feeds the instrument (straight or
@@ -453,7 +477,7 @@ pub fn backward_cables(doc: &Document, zone: ZoneId) -> Vec<CableId> {
 }
 
 /// The zone a route from output `from` to a knob of `module` belongs to:
-/// the knob's zone, when `from` is a modulation output of a patch module
+/// the knob's zone, when `from` is an output (control or audio) of a patch module
 /// in that zone or the track's instrument zone feeding its fx zone.
 pub fn route_zone(doc: &Document, from: &PortRef, module: ModuleId) -> Option<ZoneId> {
     let (a, b) = (doc.modules.get(&from.module)?, doc.modules.get(&module)?);
@@ -473,7 +497,8 @@ pub fn route_zone(doc: &Document, from: &PortRef, module: ModuleId) -> Option<Zo
         && to.kind == ZoneKind::Source
         && zone.track == to.track
         && is_generator(&b.kind);
-    (out.kind == PortKind::Mod && a.id != b.id && ((reaches && doc.forward(a.zone, b.zone)) || live)).then_some(b.zone)
+    let moves = out.kind != PortKind::Notes && a.kind != RECORDER && !instrument::native(&a.kind);
+    (moves && a.id != b.id && ((reaches && doc.forward(a.zone, b.zone)) || live)).then_some(b.zone)
 }
 
 /// Which editor the bottom panel opens for a source module.
@@ -884,8 +909,12 @@ mod tests {
         }
         let [note, vco, filter, vca, _out, adsr] = ids[..] else { panic!() };
         let pr = |m, k: &str| PortRef::new(m, k);
-        // audio into a mod input and input to input do not fit
-        assert!(patch(&doc, &pr(vco, "out"), &pr(filter, "cutoff"), None).is_none());
+        // audio goes into a control input and control into an audio one
+        assert!(patch(&doc, &pr(vco, "out"), &pr(filter, "cutoff"), None).is_some());
+        assert!(patch(&doc, &pr(adsr, "env"), &pr(vca, "in"), None).is_some());
+        assert_eq!(route_zone(&doc, &pr(vco, "out"), filter), Some(grid));
+        // but not into notes, and an input is no output
+        assert!(patch(&doc, &pr(vco, "out"), &pr(note, "notes"), None).is_none());
         assert!(patch(&doc, &pr(vco, "pitch"), &pr(filter, "in"), None).is_none());
         // a voice patch takes cables back (they feed back a sample late),
         // into the module itself too
