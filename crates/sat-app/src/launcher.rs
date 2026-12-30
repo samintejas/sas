@@ -142,7 +142,11 @@ impl App {
                 self.scene_drag = Some((scene, pt));
                 return;
             }
-            SessionHit::Stop(t) => {
+            SessionHit::Stop(t, scene) => {
+                if double {
+                    // double-click an empty slot: a new clip to write in
+                    return self.new_slot_clip(t, Some(scene));
+                }
                 // an empty slot is its track's, like empty timeline
                 self.focus_track(t);
                 self.track_focus = true;
@@ -157,20 +161,60 @@ impl App {
                 let all: std::collections::BTreeSet<ColKey> = tracks.chain(lanes).collect();
                 all.into_iter().map(|k| (k, None, None)).collect()
             }
-            SessionHit::Select(_, c) => {
+            SessionHit::Select(scene, c) => {
                 self.select_clip(c);
+                self.slot_focus = doc_key(self.history.doc(), c).map(|k| (k, scene));
                 if double {
                     return self.open_editor();
                 }
                 // dragged on, the clip goes where it is dropped (the
                 // arrangement, or another slot of its own)
-                self.bank_drag = Some((c, pt));
+                self.slot_drag = Some((c, pt));
                 return;
             }
             SessionHit::AddScene => return self.add_scene(),
             SessionHit::Nothing => return,
         };
         self.launch(launches, None);
+    }
+
+    /// A new clip of one bar on track `t`, in `scene` or its first empty slot,
+    /// open to write in.
+    pub fn new_slot_clip(&mut self, t: TrackId, scene: Option<SceneId>) {
+        let doc = self.history.doc();
+        let bar = sat_ui::song::bar_at(doc, Ticks::ZERO).1;
+        let Some((id, mut ops)) = self.new_clip_ops(t, bar) else { return };
+        let k = ColKey::Track(t);
+        let (scene, add) = scene.map_or_else(|| sat_ui::homes::free_scene(doc, &k), |s| (s, None));
+        ops.extend(add);
+        ops.push(k.set_slot(scene, Some(id)));
+        self.edit("new clip", ops);
+        self.select_clip(id);
+        self.slot_focus = Some((k, scene));
+    }
+
+    /// Keys for the launcher slot clicked last: delete its clip, or
+    /// duplicate it (with shift, linked).
+    pub fn slot_key(&mut self, key: &winit::keyboard::Key) -> bool {
+        use winit::keyboard::{Key, NamedKey};
+        let Some((k, scene)) = self.slot_focus.clone() else { return false };
+        if self.panel_focus || k.slot(self.history.doc(), scene).is_none() {
+            return false;
+        }
+        let ctrl = self.mods.control_key() || self.mods.super_key();
+        let act = match key {
+            Key::Named(NamedKey::Delete | NamedKey::Backspace) if !ctrl => Act::ClearSlot,
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("d") => {
+                if self.mods.shift_key() {
+                    Act::DuplicateLinked
+                } else {
+                    Act::Duplicate
+                }
+            }
+            _ => return false,
+        };
+        self.slot_act(act, k, scene);
+        true
     }
 
     /// A scene's name held and moved: over the timeline it shows where in
@@ -388,6 +432,11 @@ impl App {
     }
 }
 
+/// The launcher column of clip `c`.
+fn doc_key(doc: &Document, c: ClipId) -> Option<ColKey> {
+    doc.clips.get(&c).map(ColKey::of)
+}
+
 /// Which of a clip's launch settings an open list is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchList {
@@ -405,16 +454,15 @@ pub fn slot_menu(doc: &Document, clip: ClipId) -> Vec<ctx::Row> {
         ctx::item("clip settings", "", Act::ClipSettings),
         ctx::item("edit in the patch", "double-click", Act::OpenClip),
         ctx::Row::Line,
-        ctx::item("duplicate", "", Act::Duplicate),
-        ctx::item("duplicate linked", "", Act::DuplicateLinked),
+        ctx::item("duplicate", "ctrl d", Act::Duplicate),
+        ctx::item("duplicate linked", "ctrl shift d", Act::DuplicateLinked),
         if shared { ctx::item("make unique", "", Act::MakeUnique) } else { ctx::off("make unique", "") },
         ctx::Row::Line,
         ctx::item("rename", "", Act::RenameClip),
         ctx::item("colour", "", Act::ColorClip),
         ctx::item(if looped { "loop clip off" } else { "loop clip on" }, "", Act::ToggleClipLoop),
         ctx::Row::Line,
-        ctx::item("remove from slot", "", Act::ClearSlot),
-        ctx::item("delete clip", "", Act::DeleteClip),
+        ctx::item("delete", "del", Act::ClearSlot),
     ]
 }
 
@@ -449,11 +497,7 @@ impl App {
                 let looped = Some(!clip.looped);
                 self.edit("loop clip", update(ClipProps { looped, ..Default::default() }));
             }
-            Act::ClearSlot => self.edit("remove from slot", vec![k.set_slot(scene, None)]),
-            Act::DeleteClip => {
-                self.edit("delete clip", vec![Op::RemoveClip { id }]);
-                self.fix_selection();
-            }
+            Act::ClearSlot => self.edit("delete clip", vec![k.set_slot(scene, None)]),
             Act::OpenClip => self.open_editor(),
             Act::ClipSettings => self.open_clip_settings(self.cursor),
             _ => {}

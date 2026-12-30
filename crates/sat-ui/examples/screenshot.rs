@@ -126,7 +126,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let dock = Dock {
         left_open: !has("noleft"),
-        left_shows: if has("browser") { sat_ui::area::EditorType::Browser } else { sat_ui::area::EditorType::Bank },
         panel_open: !has("collapsed"),
         roll_h: if has("tall") { 480.0 } else { sat_ui::dock::PANEL_H },
         zoom: if has("max") {
@@ -1192,7 +1191,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         plugins: &Default::default(),
         session: &session,
         palette: palette.as_ref(),
-        bank: &sat_ui::bank::BankView::default(),
         browser: &browser,
         settings: settings.as_ref(),
         file_menu: false,

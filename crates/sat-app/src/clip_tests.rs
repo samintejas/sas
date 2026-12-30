@@ -1,0 +1,284 @@
+//! Clips between the launcher and the arrangement, by mouse and keys.
+
+use sat_doc::sat_time::PPQ;
+use sat_doc::{AudioClip, Color};
+
+use super::*;
+
+const BAR: i64 = PPQ * 4;
+
+fn app(doc: Document, sounds: sat_disk::Pool) -> App {
+    let mut app = App::new(doc, Project::new(None, "clips".into(), 0), None, sounds);
+    app.arrange.launcher = true;
+    app.arrange.timeline = true;
+    app.arrange.snap = Some(Ticks(BAR));
+    app.lay_out(1800.0, 1100.0);
+    app
+}
+
+fn demo() -> App {
+    let d = sat_ui::demo::demo();
+    app(d.doc, d.sounds)
+}
+
+fn drag(app: &mut App, from: Point, to: Point) {
+    app.cursor = from;
+    app.last_click = None;
+    app.press();
+    for t in [0.3, 1.0] {
+        app.cursor = from + (to - from) * t;
+        app.moved();
+        app.lay_out(1800.0, 1100.0);
+    }
+    app.released();
+    app.lay_out(1800.0, 1100.0);
+}
+
+fn ctrl(app: &mut App, c: &str) {
+    app.mods = ModifiersState::CONTROL;
+    app.key(&Key::Character(c.into()));
+    app.mods = ModifiersState::empty();
+    app.lay_out(1800.0, 1100.0);
+}
+
+fn delete(app: &mut App) {
+    app.key(&Key::Named(NamedKey::Delete));
+    app.lay_out(1800.0, 1100.0);
+}
+
+/// A notes clip on screen in the arrangement: its place and where to grab it.
+fn a_place(app: &App) -> (PlacementId, Point) {
+    let doc = app.history.doc();
+    let l = app.layout.as_ref().unwrap();
+    let c = l.clips.iter().find(|c| {
+        let clip = &doc.clips[&c.clip];
+        clip.audio.is_none() && !clip.is_auto() && c.rect.width() > 40.0 && l.timeline.contains(c.rect.center())
+    });
+    c.map(|c| (c.placement, c.rect.center())).unwrap()
+}
+
+/// The middle of track `t`'s slot in the `i`th scene.
+fn slot(app: &App, t: TrackId, i: usize) -> Point {
+    let l = app.layout.as_ref().unwrap();
+    let row = l.rows.iter().find(|r| r.track == t && r.kind == RowKind::Track).unwrap();
+    let r = l.slot_rect(row, i).unwrap();
+    Point::new(r.x1 - 8.0, r.center().y)
+}
+
+#[test]
+fn cutting_the_last_copy_deletes_the_clip_and_paste_brings_it_back() {
+    let mut app = demo();
+    let (id, at) = a_place(&app);
+    // a clip with one copy
+    let p = app.history.doc().placements[&id];
+    let (own, pid, ops) = arrange_edit::copy_ops(app.history.doc(), &p, Span::of(&p)).unwrap();
+    app.edit("copy", [ops, vec![Op::RemovePlacement { id }]].concat());
+    app.lay_out(1800.0, 1100.0);
+    drag(&mut app, at, at);
+    assert_eq!(app.arrange.selection, [pid].into());
+    let notes = sat_modules::clip_notes(app.history.doc(), own);
+    let before = app.history.doc().clone();
+    ctrl(&mut app, "x");
+    assert!(!app.history.doc().clips.contains_key(&own));
+    assert_ne!(app.arrange.selected_clip, Some(own));
+    app.undo(false);
+    assert!(*app.history.doc() == before, "one step");
+    app.undo(true);
+    ctrl(&mut app, "v");
+    let back = app.history.doc().placements[app.arrange.selection.first().unwrap()];
+    assert_eq!(sat_modules::clip_notes(app.history.doc(), back.clip), notes);
+    assert!(!app.history.doc().clips.contains_key(&own));
+}
+
+#[test]
+fn a_piece_dragged_to_the_launcher_and_back() {
+    let mut app = demo();
+    let (id, at) = a_place(&app);
+    let doc = app.history.doc().clone();
+    let p = doc.placements[&id];
+    let t = doc.clips[&p.clip].track;
+    // cut a bar into it, and take what is left of the cut
+    app.arrange.selection = [id].into();
+    app.arrange.time_sel = Some(TimeSel { start: p.start + Ticks(BAR), end: p.start + Ticks(BAR), tracks: [t].into() });
+    ctrl(&mut app, "e");
+    let cut = app.history.doc().clone();
+    assert_eq!(cut.placements[&id].length, Ticks(BAR));
+    app.arrange.selection.clear();
+    app.arrange.time_sel = None;
+    let l = app.layout.as_ref().unwrap();
+    let r = l.clips.iter().find(|c| c.placement == id).unwrap().rect;
+    let grab = Point::new(r.center().x, at.y);
+    let empty = |d: &Document| d.scenes.iter().position(|s| !d.slots.contains_key(&(s.id, t)));
+    let i = empty(&cut).unwrap_or(0);
+    let to = slot(&app, t, i);
+    drag(&mut app, grab, to);
+    let d = app.history.doc().clone();
+    let scene = d.scenes[i].id;
+    let clip = d.slots[&(scene, t)];
+    assert_eq!(d.clips[&clip].length, Ticks(BAR));
+    assert_eq!(d.placements, cut.placements, "it stays in the arrangement");
+    assert_eq!(app.arrange.selected_clip, Some(clip));
+    // from the slot onto the timeline, past everything else
+    let l = app.layout.as_ref().unwrap();
+    let row = l.rows.iter().find(|r| r.track == t && r.kind == RowKind::Track).unwrap();
+    let onto = Point::new(l.timeline.x1 - 40.0, row.y + 10.0);
+    let from = slot(&app, t, i);
+    drag(&mut app, from, onto);
+    let d = app.history.doc();
+    assert_eq!(d.placements.values().filter(|p| p.clip == clip).count(), 1);
+    assert_eq!(d.slots[&(scene, t)], clip);
+    // deleted from its slot it is still in the song
+    let from = slot(&app, t, i);
+    drag(&mut app, from, from);
+    delete(&mut app);
+    let d = app.history.doc();
+    assert!(!d.slots.contains_key(&(scene, t)) && d.clips.contains_key(&clip));
+}
+
+#[test]
+fn an_empty_slot_takes_a_new_clip_and_delete_removes_it() {
+    let mut app = demo();
+    let doc = app.history.doc().clone();
+    let t = arrange_edit::clip_tracks(&doc)[0];
+    let (scene, k) = (doc.scenes[0].id, ColKey::Track(t));
+    app.edit("empty", vec![k.set_slot(scene, None)]);
+    app.lay_out(1800.0, 1100.0);
+    let n = app.history.doc().clips.len();
+    let at = slot(&app, t, 0);
+    app.cursor = at;
+    app.last_click = None;
+    for _ in 0..2 {
+        app.press();
+        app.released();
+        app.lay_out(1800.0, 1100.0);
+    }
+    let made = app.history.doc().slots[&(scene, t)];
+    assert_eq!((app.history.doc().clips.len(), app.arrange.selected_clip), (n + 1, Some(made)));
+    ctrl(&mut app, "d");
+    assert_eq!(app.history.doc().clips.len(), n + 2);
+    let at = slot(&app, t, 0);
+    drag(&mut app, at, at);
+    delete(&mut app);
+    assert!(!app.history.doc().clips.contains_key(&made));
+}
+
+#[test]
+fn projects_with_unused_clips_open_with_them_in_the_launcher() {
+    let d = sat_ui::demo::demo();
+    let mut doc = d.doc;
+    let id = doc.placements.values().next().unwrap().clip;
+    let gone: Vec<PlacementId> = doc.placements.values().filter(|p| p.clip == id).map(|p| p.id).collect();
+    gone.iter().for_each(|p| {
+        doc.placements.remove(p);
+    });
+    doc.slots = doc.slots.into_iter().filter(|(_, c)| *c != id).collect();
+    let app = app(doc.clone(), d.sounds);
+    assert_eq!(app.history.doc().clips, doc.clips);
+    assert_eq!(app.history.doc().slots.values().filter(|c| **c == id).count(), 1);
+    assert!(app.notice.as_ref().unwrap().0.starts_with("1 unused clip moved"));
+}
+
+/// Two recordings on one track, cut and moved: the second warped, faded and
+/// louder.
+fn audio() -> (App, TrackId, Vec<PlacementId>) {
+    let mut doc = Document::new(3);
+    let mut pool = sat_disk::Pool::new();
+    let (t, add) = Op::add_track("vox", None, 0);
+    let mut ops = vec![add];
+    let mut ids = Vec::new();
+    for (i, f) in [0.031f32, 0.017].into_iter().enumerate() {
+        let l: Vec<f32> = (0..4 * 48_000).map(|n| (n as f32 * f).sin() * 0.4 * (1.0 - n as f32 / 2e5)).collect();
+        let r = l.iter().map(|x| x * 0.5).collect();
+        let file = pool.add(&format!("take {i}"), sat_disk::Sample { rate: 48_000.0, l, r });
+        let mut a = AudioClip::single(sat_doc::Take { audio: file.id, name: file.name.clone(), offset: 100 });
+        if i == 1 {
+            a.warp = Some(sat_doc::Warp::at(110.0));
+            a.fade_in = Ticks(700);
+            a.gain_db = 3.0;
+        }
+        let (clip, id) = (ClipId::new(), PlacementId::new());
+        ids.push(id);
+        ops.push(Op::AddAudio { file });
+        let length = Ticks(BAR);
+        let name = format!("take {i}");
+        ops.push(Op::AddClip { id: clip, track: t, name, color: Color(2), length, looped: false, seed: 1 });
+        ops.push(Op::SetClipAudio { clip, audio: Some(a) });
+        // the first loses its first beat, the second its last
+        let (start, offset) = [(BAR + PPQ, PPQ), (BAR * 3, 0)][i];
+        let (start, offset, length) = (Ticks(start), Ticks(offset), Ticks(BAR - PPQ));
+        ops.push(Op::AddPlacement { id, clip, start, offset, length });
+    }
+    for op in ops {
+        sat_doc::apply(&mut doc, op).unwrap();
+    }
+    (app(doc, pool), t, ids)
+}
+
+fn heard(app: &App, doc: &Document) -> Vec<f32> {
+    let end = Ticks(BAR * 5);
+    let (l, r) = sat_compile::render_range(doc, app.playback.pool.sounds(), 48_000.0, Ticks::ZERO, end, false).unwrap();
+    l.into_iter().chain(r).collect()
+}
+
+fn apart(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+}
+
+#[test]
+fn audio_consolidates_into_one_clip_that_sounds_the_same() {
+    let (mut app, t, ids) = audio();
+    let before = heard(&app, app.history.doc());
+    assert!(before.iter().any(|x| x.abs() > 0.2));
+    app.arrange.selection = ids.iter().copied().collect();
+    app.arrange.selected_track = Some(t);
+    ctrl(&mut app, "j");
+    app.jobs.settle();
+    assert!(app.take_jobs());
+    let doc = app.history.doc().clone();
+    assert_eq!((doc.placements.len(), doc.clips.len()), (1, 1), "in place of both");
+    let p = *doc.placements.values().next().unwrap();
+    assert_eq!(Span::of(&p), Span { start: Ticks(BAR + PPQ), offset: Ticks::ZERO, length: Ticks(BAR * 3 - PPQ * 2) });
+    let after = heard(&app, &doc);
+    let d = apart(&before, &after);
+    assert!(d < 2e-3, "{d}");
+    app.undo(false);
+    assert_eq!(app.history.doc().clips.len(), 2, "one step to undo");
+    // what changes meanwhile is not lost
+    app.arrange.selection = ids.iter().copied().collect();
+    ctrl(&mut app, "j");
+    app.edit("away", vec![Op::RemovePlacement { id: ids[1] }]);
+    app.jobs.settle();
+    assert!(app.take_jobs());
+    assert_eq!(app.history.doc().placements.len(), 1);
+    assert!(app.notice.as_ref().unwrap().0.contains("changed while"));
+}
+
+#[test]
+fn a_cut_piece_of_audio_in_the_launcher_sounds_the_same() {
+    let (app, t, ids) = audio();
+    let doc = app.history.doc();
+    for id in ids {
+        let p = doc.placements[&id];
+        // the middle of it
+        let p =
+            sat_doc::Placement { start: p.start + Ticks(PPQ), offset: p.offset + Ticks(PPQ), length: Ticks(PPQ), ..p };
+        let mut cut = doc.clone();
+        cut.placements = [(p.id, p)].into_iter().collect();
+        let (clip, ops) = sat_ui::join::piece(&cut, &p).unwrap();
+        let mut d = cut.clone();
+        for op in ops {
+            sat_doc::apply(&mut d, op).unwrap();
+        }
+        assert_eq!((d.clips[&clip].track, d.clips[&clip].length), (t, Ticks(PPQ)));
+        let at = sat_doc::Placement { clip, offset: Ticks::ZERO, ..p };
+        d.placements = [(at.id, at)].into_iter().collect();
+        // (but for the short fades at its edges)
+        let (a, b) = (heard(&app, &cut), heard(&app, &d));
+        let sr = |t: Ticks| (t.0 as f64 / PPQ as f64 * 24_000.0) as usize;
+        let (x, y) = (sr(p.start) + 200, sr(p.start + p.length) - 200);
+        assert!(a[x..y].iter().any(|v| v.abs() > 0.1));
+        let d = apart(&a[x..y], &b[x..y]);
+        assert!(d < 0.02, "{d}");
+    }
+}

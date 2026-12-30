@@ -21,6 +21,8 @@ pub enum Place {
     Track(TrackId),
     /// A clip of the same track.
     Clip(ClipId),
+    /// A new clip on that track, in the launcher.
+    NewClip(TrackId),
 }
 
 /// Goes to view `to`. The song and the patch each remember what the bottom
@@ -161,6 +163,7 @@ impl App {
                 let on = self.arrange.selected_clip == Some(c.id);
                 row(c.name.clone(), self.theme.track(c.color.0), 1, on, Place::Clip(c.id));
             }
+            row("+ new clip".into(), self.theme.c.text_secondary, 1, false, Place::NewClip(t));
         }
         self.open_menu(rows, Target::Places(places), at);
     }
@@ -170,6 +173,7 @@ impl App {
         match place {
             Place::Track(t) => self.select_track(t),
             Place::Clip(c) => self.select_clip(c),
+            Place::NewClip(t) => self.new_slot_clip(t, None),
         }
     }
 
@@ -243,7 +247,8 @@ mod tests {
         }
         // an empty launcher slot is its track's too
         let other = doc.tracks.values().find(|t| t.name == "808").unwrap().id;
-        app.session_hit(sat_ui::session::SessionHit::Stop(other), false, Point::ZERO);
+        let scene = doc.scenes[0].id;
+        app.session_hit(sat_ui::session::SessionHit::Stop(other, scene), false, Point::ZERO);
         assert_eq!(app.arrange.selected_track, Some(other));
     }
 

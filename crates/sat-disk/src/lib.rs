@@ -285,17 +285,22 @@ impl Pool {
     /// Adds a frozen track render; it is saved in the bundle's `freeze/`
     /// folder rather than `audio/`.
     pub fn add_frozen(&mut self, name: &str, sound: Ready) -> AudioFile {
-        let mut f = self.add_ready(AudioId::new(), name, sound);
+        let mut f = self.add_ready_with(AudioId::new(), name, sound);
         f.file = format!("{FREEZE_DIR}/{}", f.file);
         f
     }
 
     /// Like [`Pool::add`] with a fixed id, for reproducible projects.
     pub fn add_with_id(&mut self, id: AudioId, name: &str, sample: Sample) -> AudioFile {
-        self.add_ready(id, name, Ready::new(sample))
+        self.add_ready_with(id, name, Ready::new(sample))
     }
 
-    fn add_ready(&mut self, id: AudioId, name: &str, sound: Ready) -> AudioFile {
+    /// [`Pool::add`] for a sound made ready on another thread.
+    pub fn add_ready(&mut self, name: &str, sound: Ready) -> AudioFile {
+        self.add_ready_with(AudioId::new(), name, sound)
+    }
+
+    fn add_ready_with(&mut self, id: AudioId, name: &str, sound: Ready) -> AudioFile {
         let sample = &sound.sample;
         let f = AudioFile {
             id,
