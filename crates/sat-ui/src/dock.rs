@@ -2,20 +2,17 @@
 //!
 //! - The **bottom panel** holds the editors that gain from room: the clip
 //!   editor and the mixer. The bottom bar's buttons show them; drag its top
-//!   edge to resize it, close it with ctrl j, or maximize it over the main
+//!   edge to resize it, drag it low to close it, or maximize it over the main
 //!   view with ctrl space over it.
-//! - The **left sidebar** holds the clips, next to the lanes they are dragged
-//!   onto (ctrl b), or the browser or the inspector, by the tabs at its top.
+//! - The **left sidebar** holds the browser (ctrl b).
 //!
 //! The sidebar resizes from its inner edge and closes when dragged narrow.
 //! Ctrl space over the main view zooms it to fill the window; again restores.
 
-use sat_theme::{Rgba, Theme};
+use sat_theme::Rgba;
 use vello::kurbo::{Point, Rect};
 
-use crate::area::EditorType;
-use crate::paint::{Align, Painter, TextStyle};
-use crate::panel::TABS_H;
+use crate::paint::Painter;
 
 /// Gap between docked areas; the resize handles sit in it.
 pub const GAP: f64 = 1.0;
@@ -80,7 +77,7 @@ pub enum Handle {
 /// the project.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Dock {
-    /// The left sidebar (clip bank) shows.
+    /// The left sidebar shows.
     pub left_open: bool,
     /// Its width.
     pub left_w: f64,
@@ -90,23 +87,13 @@ pub struct Dock {
     pub panel_h: f64,
     /// The height the piano roll and the mixer share.
     pub roll_h: f64,
-    /// What the left sidebar shows.
-    pub left_shows: EditorType,
     /// An area zoomed to fill the window.
     pub zoom: Option<Zoom>,
 }
 
 impl Default for Dock {
     fn default() -> Dock {
-        Dock {
-            left_open: true,
-            left_w: LEFT_W,
-            panel_open: true,
-            panel_h: PANEL_H,
-            roll_h: PANEL_H,
-            left_shows: EditorType::Bank,
-            zoom: None,
-        }
+        Dock { left_open: true, left_w: LEFT_W, panel_open: true, panel_h: PANEL_H, roll_h: PANEL_H, zoom: None }
     }
 }
 
@@ -132,25 +119,6 @@ impl Dock {
     /// animates, so the panel is ready the frame it is asked for.
     pub fn fit(&mut self, kind: PanelKind) {
         self.panel_h = self.target(kind);
-    }
-
-    /// What a sidebar shows.
-    pub fn side_shows(&self, s: Side) -> EditorType {
-        match s {
-            Side::Left => self.left_shows,
-        }
-    }
-
-    /// Shows `ty` in sidebar `s`.
-    pub fn set_side_shows(&mut self, s: Side, ty: EditorType) {
-        match s {
-            Side::Left => self.left_shows = ty,
-        }
-    }
-
-    /// Whether the editor shows in an open sidebar, and which.
-    pub fn side_of(&self, ty: EditorType) -> Option<Side> {
-        [Side::Left].into_iter().find(|s| self.side_open(*s) && self.side_shows(*s) == ty)
     }
 
     /// Shows or hides a sidebar. Leaves a zoom of the main view, so the
@@ -240,30 +208,6 @@ impl Dock {
     }
 }
 
-/// The left sidebar's tabs, for a sidebar at `r`, sharing its width.
-pub fn side_tabs(r: Rect) -> Vec<(EditorType, Rect)> {
-    let all = EditorType::choices(crate::area::Slot::Left);
-    let w = r.width() / all.len() as f64;
-    let x = |i: usize| (r.x0 + i as f64 * w).round();
-    all.iter().enumerate().map(|(i, t)| (*t, Rect::new(x(i), r.y0, x(i + 1), r.y0 + TABS_H))).collect()
-}
-
-/// Draws the left sidebar's tabs, `shown` underlined.
-pub fn draw_side_tabs(p: &mut Painter<'_>, th: &Theme, r: Rect, shown: EditorType, pointer: Point) {
-    let c = &th.c;
-    p.rect(Rect::new(r.x0, r.y0, r.x1, r.y0 + TABS_H), c.bg_surface);
-    p.hline(r.x0, r.x1, r.y0 + TABS_H - 1.0, c.border_default);
-    for (t, tr) in side_tabs(r) {
-        let on = t == shown;
-        let col = if on || tr.contains(pointer) { c.text_max } else { c.text_secondary };
-        let label = if t == EditorType::Bank { "clips" } else { t.label() };
-        p.text(tr.center().x, tr.center().y, label, &TextStyle::sans(12.0, col), Align::Center);
-        if on {
-            p.rect(Rect::new(tr.x0, tr.y1 - 2.0, tr.x1, tr.y1), c.accent_primary);
-        }
-    }
-}
-
 /// The docked areas a shortcut or command shows and hides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockButton {
@@ -345,13 +289,5 @@ mod tests {
             assert_eq!(d.panel_h, 250.0);
         }
         assert_eq!(d.roll_h, 480.0, "the group's height is untouched");
-    }
-
-    #[test]
-    fn the_sidebar_shows_one_editor() {
-        let mut d = Dock::default();
-        d.set_side_shows(Side::Left, EditorType::Browser);
-        assert_eq!(d.side_of(EditorType::Browser), Some(Side::Left));
-        assert_eq!(d.side_of(EditorType::Bank), None);
     }
 }

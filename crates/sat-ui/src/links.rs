@@ -23,6 +23,53 @@ fn copy(doc: &Document, clip: ClipId) -> Option<(ClipId, Vec<Op>)> {
     Some((id, vec![Op::DuplicateClip { src: clip, id, cable }, Op::UpdateClip { id, props }]))
 }
 
+/// Ops that add `clip` of `from`, an earlier state of the song, to `doc`
+/// again under its own id, with what it plays on the modules still there.
+/// (A sound that is gone makes them not apply.)
+pub fn bring_back(from: &Document, clip: ClipId, doc: &Document) -> Vec<Op> {
+    let Some(c) = from.clips.get(&clip) else { return Vec::new() };
+    let id = clip;
+    let there = |m: &ModuleId| doc.modules.contains_key(m);
+    let mut ops = vec![Op::AddClip {
+        id,
+        track: c.track,
+        name: c.name.clone(),
+        color: c.color,
+        length: c.length,
+        looped: c.looped,
+        seed: c.seed,
+    }];
+    if c.audio.is_some() {
+        ops.push(Op::SetClipAudio { clip, audio: c.audio.clone() });
+    }
+    ops.push(Op::SetClipLaunch { clip, launch: c.launch });
+    if c.auto.is_some() {
+        ops.push(Op::SetClipAuto { clip, target: c.auto.clone() });
+    }
+    // (of a module that is gone, nothing is left to set)
+    let has = |t: &ParamTarget| doc.base_value(t).is_some();
+    let envelopes = c.envelopes.iter().filter(|(t, _)| has(t));
+    ops.extend(envelopes.map(|(t, p)| Op::SetClipEnvelope { clip, target: t.clone(), points: p.clone() }));
+    let snapshot = c.snapshot.iter().filter(|(t, _)| has(t));
+    ops.extend(snapshot.map(|(t, v)| Op::SetSnapshot { clip, target: t.clone(), value: Some(*v) }));
+    for ((module, _), p) in from.patterns.iter().filter(|((m, c), _)| *c == clip && there(m)) {
+        let module = *module;
+        ops.push(Op::WritePattern { module, clip, notes: p.notes.clone() });
+        if !p.overrides.is_empty() {
+            ops.push(Op::SetOverrides { module, clip, overrides: p.overrides.clone() });
+        }
+        if !p.chords.is_empty() {
+            ops.push(Op::WriteChords { module, clip, chords: p.chords.clone() });
+        }
+        if !p.steps.is_empty() {
+            ops.push(Op::SetSteps { module, clip, steps: p.steps.clone() });
+        }
+    }
+    ops.extend(c.sources.iter().filter(|m| there(m)).map(|m| Op::SetClipSource { clip, module: *m, on: true }));
+    ops.extend(c.thru.iter().filter(|m| there(m)).map(|m| Op::SetClipThru { clip, module: *m, thru: true }));
+    ops
+}
+
 /// Ops that put `clip`'s own copy in column `k`'s slot in `scene`: the copy
 /// and the ops.
 pub fn copy_to_slot(doc: &Document, k: &ColKey, scene: SceneId, clip: ClipId) -> Option<(ClipId, Vec<Op>)> {
@@ -130,6 +177,17 @@ mod tests {
             full = apply_all(&full, ops);
         }
         assert_eq!(full.scenes.len(), doc.scenes.len() + 1);
+    }
+
+    #[test]
+    fn every_clip_of_the_demo_can_be_brought_back() {
+        let doc = crate::demo::demo().doc;
+        for id in doc.clips.keys() {
+            let gone = apply_all(&doc, vec![Op::RemoveClip { id: *id }]);
+            let back = apply_all(&gone, bring_back(&doc, *id, &gone));
+            assert_eq!(back.clips, doc.clips);
+            assert_eq!(back.patterns, doc.patterns);
+        }
     }
 
     #[test]

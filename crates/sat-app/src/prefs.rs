@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use sat_doc::sat_time::Ticks;
-use sat_ui::area::{EditorType, Slot};
 use sat_ui::dock::Dock;
 
 /// The settings.
@@ -54,10 +53,6 @@ pub struct Prefs {
 
 fn path() -> Option<PathBuf> {
     Some(crate::places::config()?.join("settings"))
-}
-
-fn side(name: &str) -> Option<EditorType> {
-    EditorType::choices(Slot::Left).iter().copied().find(|t| t.label() == name)
 }
 
 impl Prefs {
@@ -154,7 +149,6 @@ impl Prefs {
                 "panel_open" => p.dock.panel_open = flag.unwrap_or(p.dock.panel_open),
                 "left_w" => p.dock.left_w = num.map_or(p.dock.left_w, |w| w.clamp(160.0, 900.0)),
                 "roll_h" => p.dock.roll_h = num.map_or(p.dock.roll_h, |h| h.clamp(120.0, 1400.0)),
-                "left_shows" => p.dock.left_shows = side(v).unwrap_or(p.dock.left_shows),
                 _ => {}
             }
         }
@@ -174,7 +168,7 @@ impl Prefs {
             .collect();
         format!(
             "# sat settings\ntheme = {}\nui_scale = {:.2}\nsnap = {}\nlauncher = {}\ntimeline = {}\nnote_len = {}\nstop_returns = {}\naudio_buffer = {}\nengine_threads = {}\n\
-             left_open = {}\nleft_w = {:.0}\nleft_shows = {}\n\
+             left_open = {}\nleft_w = {:.0}\n\
              panel_open = {}\nroll_h = {:.0}\nmidi_inputs = {}\n\
              metronome = {}\nclick_db = {}\ncount_in = {}\nrec_quantize = {}\noverdub = {}\n{lists}",
             self.look.label(),
@@ -188,7 +182,6 @@ impl Prefs {
             self.threads.map_or("auto".to_string(), |n| n.to_string()),
             d.left_open,
             d.left_w,
-            d.left_shows.label(),
             d.panel_open,
             d.roll_h,
             self.midi_inputs
@@ -251,7 +244,6 @@ mod tests {
         p.stop_returns = false;
         p.buffer = None;
         p.threads = Some(2);
-        p.dock.left_shows = EditorType::Browser;
         p.dock.left_w = 300.0;
         p.dock.panel_open = false;
         p.folders = vec!["/music/one = two".into(), "/kits".into()];

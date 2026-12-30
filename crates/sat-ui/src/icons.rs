@@ -56,8 +56,6 @@ pub enum Icon {
     Pulse,
     /// Power switch (bypass).
     Power,
-    /// Cards (clip bank).
-    Cards,
     /// A knob (inspector).
     Knob,
     /// Piano keys (clip editor).
@@ -263,13 +261,6 @@ pub fn draw(p: &mut Painter<'_>, icon: Icon, r: Rect, c: Rgba) {
                 .collect();
             p.polyline(&pts, w, c);
             p.line(pt(0.0, -0.7), pt(0.0, -0.1), w, c);
-        }
-        Icon::Cards => {
-            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                let q = Rect::from_center_size(pt(x * 0.36, y * 0.33), (0.6 * s, 0.5 * s));
-                p.rrect_stroke(q, 1.5, 1.0, c);
-                p.rect(Rect::new(q.x0, q.y0, q.x1, q.y0 + 0.16 * s), c);
-            }
         }
         Icon::Tidy => {
             p.vline(cx - 0.7 * s, cy - 0.75 * s, cy + 0.75 * s, c);

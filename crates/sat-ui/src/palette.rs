@@ -129,7 +129,7 @@ pub fn entries(doc: &Document) -> Vec<Entry> {
         Entry { label: "left sidebar".into(), hint: "ctrl b", action: Action::Dock(crate::dock::DockButton::Left) },
         Entry {
             label: "bottom panel · collapse / open".into(),
-            hint: "ctrl j",
+            hint: "",
             action: Action::Dock(crate::dock::DockButton::Panel),
         },
         Entry { label: "bottom panel · maximize".into(), hint: "ctrl space", action: Action::Maximize },

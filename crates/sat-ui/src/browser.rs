@@ -17,7 +17,7 @@ use sat_modules::library::{self, PATTERNS, SETTINGS, SOUNDS};
 use sat_theme::{Rgba, Theme};
 use vello::kurbo::{Point, Rect};
 
-use crate::area::{self, HEADER_H};
+use crate::area;
 use crate::demo_sounds;
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Painter, TextStyle};
@@ -808,7 +808,7 @@ fn alone(kind: &str, setting: Option<usize>) -> (Document, sat_doc::ModuleId) {
 impl BrowserLayout {
     /// Lays out the browser in the area `r`.
     pub fn new(view: &BrowserView, doc: &Document, r: Rect) -> BrowserLayout {
-        let y = r.y0 + HEADER_H;
+        let y = r.y0;
         let end = Rect::new(r.x1 - 28.0, y, r.x1 - 4.0, y + SEARCH_H);
         let search = Rect::new(r.x0, y, end.x0, y + SEARCH_H);
         let top = y + SEARCH_H;
@@ -1314,7 +1314,7 @@ mod tests {
         assert_eq!(v.step(&doc, 1).unwrap().label, "super wide");
         v.query = "zzz".into();
         assert!(labels(&v, &doc).is_empty());
-        assert_eq!(BrowserLayout::new(&v, &doc, R).hit(&v, Point::new(250.0, HEADER_H + 10.0)), BrowserHit::Clear);
+        assert_eq!(BrowserLayout::new(&v, &doc, R).hit(&v, Point::new(250.0, 10.0)), BrowserHit::Clear);
     }
 
     #[test]

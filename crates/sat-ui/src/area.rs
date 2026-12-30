@@ -45,8 +45,6 @@ pub enum EditorType {
     Quick,
     /// The mixer.
     Mixer,
-    /// The clip bank.
-    Bank,
     /// Everything that can be added: tracks, modules, effects.
     Browser,
 }
@@ -62,7 +60,6 @@ impl EditorType {
             EditorType::Clip => "clip",
             EditorType::Quick => "panel",
             EditorType::Mixer => "mixer",
-            EditorType::Bank => "clip bank",
             EditorType::Browser => "browser",
         }
     }
@@ -77,7 +74,6 @@ impl EditorType {
             EditorType::Clip => Icon::Keys,
             EditorType::Quick => Icon::Knob,
             EditorType::Mixer => Icon::Sliders,
-            EditorType::Bank => Icon::Cards,
             EditorType::Browser => Icon::Folder,
         }
     }
@@ -88,7 +84,7 @@ impl EditorType {
         match slot {
             Slot::Main => &[Arrange, InstrumentGrid],
             Slot::Panel => &[Clip, Quick, Mixer],
-            Slot::Left => &[Bank, Browser],
+            Slot::Left => &[Browser],
         }
     }
 }

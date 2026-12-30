@@ -129,6 +129,11 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
         let order = tr.panel.iter().filter(|m| m.is_none_or(|m| ids.modules.contains_key(&m)));
         ops.push(Op::SetPanel { track: id, order: order.map(|m| m.map(|m| ids.modules[&m])).collect() });
     }
+    if !tr.panel_sizes.is_empty() {
+        let of = |m: &Option<ModuleId>| m.map_or(Some(None), |m| ids.modules.get(&m).map(|n| Some(*n)));
+        let sizes = tr.panel_sizes.iter().filter_map(|(m, s)| Some((of(m)?, *s))).collect();
+        ops.push(Op::SetPanelSizes { track: id, sizes });
+    }
     // clips, before the cables that feed their inlets
     for c in doc.all_clips_on(t) {
         let n = ClipId::new();

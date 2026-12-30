@@ -122,6 +122,7 @@ impl Document {
             monitor: Monitor::Off,
             vca: None,
             panel: Vector::new(),
+            panel_sizes: OrdMap::new(),
             frozen: None,
         };
         let fx = Zone::new(master_fx, master, ZoneKind::Fx);

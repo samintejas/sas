@@ -84,17 +84,30 @@ impl WarpMap {
         let i = self.onsets.partition_point(|&o| o <= t);
         let anchor = i.checked_sub(1).map(|k| self.onsets[k]);
         let (mut l, mut r) = self.grains(sound, anchor, t, ratio);
-        // the slice before rings on briefly under a new hit
+        // the slice before rings on briefly under a new hit, unless it plays
+        // the same (at the sound's own tempo), which would double the hit
+        let before = i.checked_sub(2).map(|k| self.onsets[k]);
         if let Some(a) = anchor
             && t - a < SLICE_XF
+            && !self.runs_on(before, a, t, ratio)
         {
-            let before = i.checked_sub(2).map(|k| self.onsets[k]);
             let (pl, pr) = self.grains(sound, before, t, ratio);
             let g = 1.0 - (t - a) as f32 / SLICE_XF as f32;
             l += pl * g;
             r += pr * g;
         }
         (l, r)
+    }
+
+    /// Whether the grains from `before` read the sound at `t` just where the
+    /// slice from `anchor` does.
+    fn runs_on(&self, before: Option<i64>, anchor: i64, t: i64, ratio: f64) -> bool {
+        let hop = GRAIN / 2;
+        let base = before.unwrap_or(0);
+        let last = base + (t - base).div_euclid(hop) * hop;
+        let origin = |g: i64| self.frame_at(g as f64) - g as f64 * ratio;
+        let here = origin(anchor);
+        [last, last - hop].into_iter().all(|g| (origin(g) - here).abs() < 1.0)
     }
 
     /// Two grains overlapping at `t` on a grid every half grain from
@@ -598,6 +611,32 @@ mod tests {
         let (x, y) = (render(&mut a, 0, 16_000), render(&mut b, 0, 16_000));
         for (i, (x, y)) in x.iter().zip(&y).enumerate().skip(GRAIN as usize) {
             assert!((x - y).abs() < 1e-4, "{i}: {x} {y}");
+        }
+    }
+
+    #[test]
+    fn hits_at_the_sounds_own_speed_are_not_doubled() {
+        let snd = sine(300.0, 20_000);
+        let map = WarpMap {
+            points: vec![(0, 0.0), (16_000, 16_000.0)],
+            stretch: true,
+            pitch: 1.0,
+            onsets: vec![0, 5_000, 9_100],
+        };
+        let seg = |warp| AudioSeg {
+            at: 0,
+            len: 16_000,
+            sound: snd.clone(),
+            src: 0.0,
+            fade_in: 0,
+            fade_out: 0,
+            gain: 1.0,
+            warp,
+        };
+        let (mut a, mut b) = (AudioPlayer::new(vec![seg(Some(Arc::new(map)))]), AudioPlayer::new(vec![seg(None)]));
+        let (x, y) = (render(&mut a, 0, 16_000), render(&mut b, 0, 16_000));
+        for (i, (x, y)) in x.iter().zip(&y).enumerate() {
+            assert!((x - y).abs() < 1e-3, "{i}: {x} {y}");
         }
     }
 }

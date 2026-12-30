@@ -151,6 +151,8 @@ pub enum Op {
     SetModuleText { module: ModuleId, text: String },
     /// Puts a track's quick-tweak cards in order (`None`: the macros).
     SetPanel { track: TrackId, order: Vector<Option<ModuleId>> },
+    /// Sizes and folds a track's quick-tweak cards.
+    SetPanelSizes { track: TrackId, sizes: OrdMap<Option<ModuleId>, CardSize> },
 
     // --- values ---
     /// Sets the base value of a parameter, macro, fader, pan or send level.
@@ -558,6 +560,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     monitor: if kind.has_clips() { Monitor::Auto } else { Monitor::Off },
                     vca: None,
                     panel: Vector::new(),
+                    panel_sizes: OrdMap::new(),
                     frozen: None,
                 },
             );
@@ -807,6 +810,13 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
         }
         Op::SetPanel { track, order } => {
             d.tracks.get_mut(&track).ok_or_else(|| nf("track", track))?.panel = order;
+            Cosmetic
+        }
+        Op::SetPanelSizes { track, sizes } => {
+            if sizes.values().any(|s| s.width.is_some_and(|w| !w.is_finite() || w < 0.0)) {
+                return Err(OpError::BadValue("card width"));
+            }
+            d.tracks.get_mut(&track).ok_or_else(|| nf("track", track))?.panel_sizes = sizes;
             Cosmetic
         }
         Op::MoveModule { id, pos } => {

@@ -133,7 +133,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let dock = Dock {
         left_open: !has("noleft"),
-        left_shows: if has("browser") { sat_ui::area::EditorType::Browser } else { sat_ui::area::EditorType::Bank },
         panel_open: !has("collapsed"),
         roll_h: if has("tall") { 480.0 } else { sat_ui::dock::PANEL_H },
         zoom: if has("max") {
@@ -1170,16 +1169,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let x = lp * (0.2 + 0.6 * (-beat * 2.0).exp());
             heard.write(&[x], &[x * 0.9]);
         }
+        let mut sizes = None;
         for m in demo.doc.modules_on(zone) {
             if fx::shows_audio(&m.kind) {
                 live_mods.watches.insert(m.id, heard.clone());
             }
             if m.kind == fx::SCOPE && quick_has("fold") {
-                quick.folded.insert((track, Some(m.id)));
+                let size = sat_doc::CardSize { folded: true, ..Default::default() };
+                let t = h.doc().tracks[&track].clone();
+                sizes = Some(t.panel_sizes.update(Some(m.id), size));
             }
             if m.kind == fx::SPECTRUM && quick_has("wide") {
                 quick.large = Some((track, Some(m.id)));
             }
+        }
+        if let Some(s) = sizes {
+            demo.doc.tracks.get_mut(&track).unwrap().panel_sizes = s;
         }
     }
     if quick_has("large") {
@@ -1243,7 +1248,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         plugins: &Default::default(),
         session: &session,
         palette: palette.as_ref(),
-        bank: &sat_ui::bank::BankView::default(),
         browser: &browser,
         settings: settings.as_ref(),
         file_menu: false,

@@ -429,7 +429,7 @@ pub fn placement_notes_of(doc: &Document, p: &Placement, module: ModuleId) -> Ve
     };
     let mut notes = notes_at(0);
     let len = clip.length.0;
-    let (win_start, win_end) = (p.offset.0, p.offset.0 + p.length.0);
+    let win_end = p.offset.0 + p.length.0;
     let cycles = if clip.looped { ((win_end + len - 1) / len).max(1) } else { 1 };
     let clip_salt = (clip.id.0.as_u128() as u64) ^ clip.seed ^ doc.seed;
     let mut out = Vec::new();
@@ -438,28 +438,19 @@ pub fn placement_notes_of(doc: &Document, p: &Placement, module: ModuleId) -> Ve
             notes = notes_at(k as u64);
         }
         for (i, (n, mask)) in notes.iter().enumerate() {
-            if n.start.0 >= len {
-                continue;
-            }
-            let ct = k * len + n.start.0;
-            if ct < win_start || ct >= win_end {
-                continue;
-            }
+            let Some(h) = sat_modules::in_window(n, clip.length, k, p.offset, p.length) else { continue };
             if n.chance < 1.0 {
-                let h = mix(clip_salt ^ mix(k as u64) ^ (i as u64).wrapping_mul(0x1000_0001));
-                if (h >> 40) as f32 / (1u64 << 24) as f32 >= n.chance {
+                let dice = mix(clip_salt ^ mix(k as u64) ^ (i as u64).wrapping_mul(0x1000_0001));
+                if (dice >> 40) as f32 / (1u64 << 24) as f32 >= n.chance {
                     continue;
                 }
             }
-            let start = p.start.0 + ct - win_start;
-            // a note stops at the end of the clip cycle and of the placement
-            let end = (start + n.len.0).min(p.start.0 + (k * len + len) - win_start).min(p.start.0 + p.length.0);
             out.push(TimelineNote {
-                start: Ticks(start),
-                end: Ticks(end),
+                start: p.start + h.note.start,
+                end: p.start + h.note.start + h.note.len,
                 pitch: n.pitch,
                 velocity: n.velocity,
-                expr: n.expr,
+                expr: h.note.expr,
                 source: module,
                 live: *mask,
             });

@@ -9,7 +9,7 @@
 //!   click m / s / arm buttons; tab switches the bottom panel between clip and mixer
 //! - docked areas: drag the bottom panel's top edge or a sidebar's inner edge to
 //!   resize (drag it far to close; double-click the edge to collapse / close);
-//!   ctrl j collapses or opens the bottom panel, ctrl b the clip bank (left),
+//!   ctrl b shows or hides the browser (left),
 //!   ctrl alt b the inspector with the selected track's macros (right);
 //!   ctrl space maximizes the area under the pointer (the panel over the main
 //!   view, or the main view over everything), again restores
@@ -44,6 +44,8 @@
 
 mod audio;
 mod browse;
+#[cfg(test)]
+mod clip_tests;
 mod cushion;
 mod export;
 mod hosting;
@@ -82,13 +84,12 @@ use sat_doc::{
 use sat_engine::{Command, EngineHandle};
 use sat_modules::shared::{Place, Uses};
 use sat_modules::{Editor, PortKind};
-use sat_ui::area::{EditorType, Slot};
+use sat_ui::area::Slot;
 use sat_ui::arrange::{
     ArrangeLayout, ArrangeState, Hit, LoopPart, Rename, RowKind, RowSize, TimeSel, Tool as SongTool, TransportView,
 };
 use sat_ui::arrange_edit::{self, Span};
 use sat_ui::automation;
-use sat_ui::bank::{BankHit, BankLayout, BankView};
 use sat_ui::browser::{BrowserLayout, BrowserView};
 use sat_ui::context::{self as ctx, Act, ContextMenu};
 use sat_ui::controls::{self, SILENT_DB};
@@ -801,13 +802,24 @@ enum AudioDrag {
     Pin { clip: ClipId, index: usize, len: i64, wave: (f64, f64) },
 }
 
-/// What dropping a clip from the bank does.
+/// What dropping a clip from a launcher slot does.
 #[derive(Debug, Clone, Copy)]
 enum Drop {
     /// Place it in the arrangement at this tick.
     Arrange(Ticks),
     /// Put it in its track's (or its lane's) launcher slot in this scene.
     Slot(sat_doc::SceneId),
+}
+
+/// Whether a drag of clips moves copies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Copies {
+    /// It moves the clips themselves.
+    No,
+    /// It will, once the pointer moves.
+    ToMake,
+    /// It does.
+    Made,
 }
 
 /// A drag on a clip placement in the arrange view. Each keeps the span the
@@ -817,7 +829,7 @@ enum ClipDrag {
     /// Moving the selection, grabbed by `anchor` at `press`: along the
     /// timeline live, and to other tracks on release. `copy` (alt at the
     /// press) moves copies instead, made once the pointer has moved.
-    Move { anchor: PlacementId, items: Vec<(PlacementId, Span)>, press: Point, copy: bool, add: bool },
+    Move { anchor: PlacementId, items: Vec<(PlacementId, Span)>, press: Point, copy: Copies, add: bool },
     /// Dragging its left or right edge.
     Trim { placement: PlacementId, from: Span, x: f64, right: bool },
 }
@@ -1169,9 +1181,6 @@ struct App {
     held: Option<launcher::Held>,
     /// The inspector's follow action chance being dragged: its clip and bar.
     chance_drag: Option<(ClipId, Rect)>,
-    /// The clip bank's scroll and selection.
-    bank: BankView,
-    bank_layout: Option<BankLayout>,
     /// The browser's search, folds and selection, and its layout.
     browser: BrowserView,
     browser_layout: Option<BrowserLayout>,
@@ -1184,8 +1193,8 @@ struct App {
     /// The settings window's section, when open, and its layout.
     settings: Option<Section>,
     settings_layout: Option<SettingsLayout>,
-    /// A clip being dragged out of the bank, and where the press was.
-    bank_drag: Option<(ClipId, Point)>,
+    /// A clip being dragged out of a launcher slot, and where the press was.
+    slot_drag: Option<(ClipId, Point)>,
     /// Macro learn mode: the next touched parameter maps to a free macro.
     learn: bool,
     /// MIDI map mode (Live's ctrl m): `None` when off, else the control
@@ -1223,8 +1232,9 @@ struct App {
     /// The last press was in the bottom panel (keys go to its editor), else
     /// in the main view (keys edit clips there).
     panel_focus: bool,
-    /// The last press was in the clip bank (delete removes its selected clip).
-    bank_focus: bool,
+    /// The launcher slot the last press was on: its clip is what delete
+    /// deletes and ctrl d duplicates.
+    slot_focus: Option<(ColKey, sat_doc::SceneId)>,
     /// The clip last picked on each track, so selecting a track again
     /// brings back the clip it showed.
     last_clip: HashMap<TrackId, ClipId>,
@@ -1282,12 +1292,27 @@ fn track_shown(doc: &Document, clip: Option<ClipId>) -> Option<TrackId> {
         .or_else(|| doc.tracks_in_order().into_iter().find(|t| doc.tracks[t].kind == TrackKind::Track))
 }
 
+/// `doc` with the clips that play nowhere, which projects from before used to
+/// keep in a clip bank, put in the launcher, and what to say about that.
+fn housed(mut doc: Document) -> (Document, Option<String>) {
+    let ops = sat_ui::homes::house_all(&doc);
+    let n = ops.iter().filter(|op| matches!(op, Op::SetSlot { .. } | Op::SetAutoSlot { .. })).count();
+    for op in ops {
+        if let Err(e) = sat_doc::apply(&mut doc, op) {
+            eprintln!("unused clips: {e}");
+        }
+    }
+    let s = if n == 1 { "" } else { "s" };
+    (doc, (n > 0).then(|| format!("{n} unused clip{s} moved from the clip bank to the launcher")))
+}
+
 /// How long a notice stays in the status bar.
 const NOTICE: Duration = Duration::from_secs(8);
 
 impl App {
     /// The app showing `doc`, before it has a window.
     fn new(doc: Document, project: Project, selected: Option<ClipId>, pool: sat_disk::Pool) -> App {
+        let (doc, moved) = housed(doc);
         let saved = prefs::Prefs::load(prefs::Prefs::defaults());
         let playback = Playback::start(&doc, pool, saved.buffer, saved.threads, saved.midi_inputs);
         let mut arrange =
@@ -1346,8 +1371,6 @@ impl App {
             session: SessionView { dice: now_nanos(), ..SessionView::default() },
             held: None,
             chance_drag: None,
-            bank: BankView::default(),
-            bank_layout: None,
             browser: BrowserView {
                 presets: presets::load().into_iter().map(|p| p.name).collect(),
                 saved: prefs.saved.clone(),
@@ -1360,7 +1383,7 @@ impl App {
             quick_drag: None,
             settings: None,
             settings_layout: None,
-            bank_drag: None,
+            slot_drag: None,
             learn: false,
             midi_map: None,
             cc_gesture: None,
@@ -1384,7 +1407,7 @@ impl App {
             clipboard: Default::default(),
             auto_drag: None,
             panel_focus: false,
-            bank_focus: false,
+            slot_focus: None,
             last_clip: HashMap::new(),
             track_focus: false,
             recent: recent::load(),
@@ -1412,6 +1435,9 @@ impl App {
             plug_step: None,
         };
         app.playback.set_click(prefs.metronome, prefs.click_db);
+        if let Some(s) = moved {
+            app.say(s);
+        }
         app
     }
 
@@ -1419,8 +1445,17 @@ impl App {
         // a setting shared with the whole project is changed there
         let mut ops = sat_modules::shared::route(self.history.doc(), ops);
         ops.extend(patch::part_new(self.history.doc(), &ops));
+        // a clip goes with its last copy
+        let homes = sat_ui::homes::settle(self.history.doc(), &ops);
+        let gone = homes.iter().any(|op| matches!(op, Op::RemoveClip { .. }));
+        ops.extend(homes);
         match self.history.apply(label, ops) {
-            Ok(tx) => self.after_change(tx.is_structural(), &tx.changes),
+            Ok(tx) => {
+                self.after_change(tx.is_structural(), &tx.changes);
+                if gone {
+                    self.fix_selection();
+                }
+            }
             Err(e) => {
                 eprintln!("{label}: {e}");
                 self.say(format!("{label}: that is not possible here"));
@@ -1460,6 +1495,10 @@ impl App {
 
     /// Replaces the document (after open or new) and resets the view.
     fn load(&mut self, doc: Document) {
+        let (doc, moved) = housed(doc);
+        if let Some(s) = moved {
+            self.say(s);
+        }
         self.jobs.cancel_freeze(None);
         self.playback.stop();
         self.session.clear();
@@ -1471,7 +1510,7 @@ impl App {
             self.last_clip.insert(t, c);
         }
         self.track_focus = false;
-        self.bank.selected = first;
+        self.slot_focus = None;
         self.mixer_scroll = 0.0;
         self.levels = Levels::new();
         self.roll = RollView {
@@ -1721,7 +1760,7 @@ impl App {
         match (what, result) {
             (_, Err(e)) => self.say(e),
             (_, Ok(jobs::Done::Said(s))) => self.say(s),
-            (jobs::For::Freeze(t, was), Ok(jobs::Done::Frozen(sound))) => {
+            (jobs::For::Freeze(t, was), Ok(jobs::Done::Sound(sound))) => {
                 let doc = self.history.doc();
                 let Some(tr) = doc.tracks.get(&t).filter(|tr| tr.frozen.is_none()) else { return true };
                 if jobs::Heard::of(doc, t) != *was {
@@ -1735,7 +1774,17 @@ impl App {
                     vec![Op::AddAudio { file }, Op::SetFrozen { id: t, frozen: Some(sat_doc::Frozen { audio }) }],
                 );
             }
-            (jobs::For::Export, Ok(jobs::Done::Frozen(_))) => {}
+            (jobs::For::Consolidate(j), Ok(jobs::Done::Sound(sound))) => {
+                let file = self.playback.pool.add_ready(j.name(), sound);
+                match j.done(self.history.doc(), file) {
+                    Some((_, id, ops)) => {
+                        self.edit("consolidate", ops);
+                        self.select_placed([id].into());
+                    }
+                    None => self.say(format!("{} changed while it was consolidated: do it again", j.name())),
+                }
+            }
+            (jobs::For::Export, Ok(jobs::Done::Sound(_))) => {}
         }
         true
     }
@@ -2004,7 +2053,7 @@ impl App {
             let plugins = plugins::Hosts::for_render(&doc, rate);
             let (l, r) = sat_compile::render_track_with(&doc, &sounds, &plugins, &stretches, rate, t, p)
                 .map_err(|e| format!("cannot freeze {name}: {e}"))?;
-            Ok(jobs::Done::Frozen(sat_disk::Ready::new(sat_disk::Sample { rate: rate as f32, l, r })))
+            Ok(jobs::Done::Sound(sat_disk::Ready::new(sat_disk::Sample { rate: rate as f32, l, r })))
         });
     }
 
@@ -2083,11 +2132,12 @@ impl App {
         if self.input.is_none() && !self.input_failed && monitored(self.history.doc()) {
             self.ensure_input();
         }
-        // a clip dragged out of the bank, once it has moved, and where it would land
+        // a clip dragged out of a slot or into one, once it has moved, and where it would land
         let drag_clip = self
-            .bank_drag
+            .slot_drag
             .filter(|(_, from)| (self.cursor - *from).hypot() > 4.0)
-            .map(|(c, _)| (c, self.cursor, self.drop_target(c).map(|(r, ok, _)| (r, ok))));
+            .map(|(c, _)| (c, self.cursor, self.drop_target(c).map(|(r, ok, _)| (r, ok))))
+            .or_else(|| self.over_launcher().map(|(c, _, cell)| (c, self.cursor, cell.map(|r| (r, true)))));
         self.browse_view();
         let drag_item = self.browser_ghost();
         let settings = self.settings.map(|s| self.settings_view(s));
@@ -2151,7 +2201,6 @@ impl App {
             plugins: &plugin_views,
             session: &self.session,
             palette: self.palette.as_ref(),
-            bank: &self.bank,
             browser: &self.browser,
             settings: settings.as_ref(),
             file_menu: matches!(self.context, Some((_, Target::File(_)))),
@@ -2202,10 +2251,6 @@ impl App {
         }
         self.pop_layout = drawn.pop;
         self.palette_layout = drawn.palette;
-        if let Some(b) = &drawn.bank {
-            self.bank.scroll = self.bank.scroll.min(b.max_scroll);
-        }
-        self.bank_layout = drawn.bank;
         if let Some(b) = &drawn.browser {
             self.browser.scroll = b.scroll;
             self.browser.reveal = false;
@@ -2795,8 +2840,9 @@ impl App {
         if self.audio_drag.take().is_some() || self.chance_drag.take().is_some() {
             self.history.end_gesture();
         }
+        let scene = self.over_launcher().map(|(_, s, _)| s);
         if let Some(d) = self.clip_drag.take() {
-            self.end_clip_drag(d);
+            self.end_clip_drag(d, scene);
             self.history.end_gesture();
         }
         if let Some(d) = self.sel_drag.take()
@@ -2840,10 +2886,10 @@ impl App {
         }
     }
 
-    /// Selects `clip`, wherever it was clicked (arrangement, launcher, clip
-    /// bank, a grid's clip row). Like Live, one selection drives every view:
+    /// Selects `clip`, wherever it was clicked (arrangement, launcher,
+    /// a patch's clip list). Like Live, one selection drives every view:
     /// its track becomes the selected track (mixer strip, inspector, grids),
-    /// the bank and launcher highlight it, the note editor edits it, and a
+    /// the launcher highlights it, the note editor edits it, and a
     /// patch on screen moves to its track.
     fn select_clip(&mut self, clip: ClipId) {
         self.set_clip(Some(clip));
@@ -2857,8 +2903,8 @@ impl App {
     }
 
     /// Makes `clip` the edited clip without touching the track: resets the
-    /// editors' per-clip state when it changes and keeps the clip bank's
-    /// highlight and the arrangement's clip selection in step with it.
+    /// editors' per-clip state when it changes and keeps the arrangement's
+    /// clip selection in step with it.
     fn set_clip(&mut self, clip: Option<ClipId>) {
         if self.arrange.selected_clip != clip {
             self.steps.page = 0;
@@ -2869,7 +2915,6 @@ impl App {
             self.roll.x0 = Ticks::ZERO;
         }
         self.arrange.selected_clip = clip;
-        self.bank.selected = clip;
         // placements of another clip stay selected only alongside one of this clip
         let doc = self.history.doc();
         let of_clip = |p: &PlacementId| doc.placements.get(p).is_some_and(|p| Some(p.clip) == clip);
@@ -2932,12 +2977,17 @@ impl App {
             self.arrange.selected_track = None;
             self.track_focus = false;
         }
+        if self.slot_focus.as_ref().is_some_and(|(k, s)| k.slot(doc, *s).is_none()) {
+            self.slot_focus = None;
+        }
         if self.arrange.selected_clip.is_some_and(|c| !doc.clips.contains_key(&c)) {
-            self.arrange.selected_clip = None;
+            // another clip of the track takes its place
+            let next = self.arrange.selected_track.and_then(|t| self.clip_for_track(t));
+            let selection = std::mem::take(&mut self.arrange.selection);
+            self.set_clip(next);
+            self.arrange.selection = selection;
         }
-        if self.bank.selected.is_some_and(|c| !doc.clips.contains_key(&c)) {
-            self.bank.selected = None;
-        }
+        let doc = self.history.doc();
         if let MainView::Grid(g) = self.view
             && !doc.zones.contains_key(&g)
         {
@@ -3522,20 +3572,9 @@ impl App {
         self.panel_focus = slot == Some(Slot::Panel);
         // a press on a header or strip sets it again
         self.track_focus = false;
-        let side = match slot {
-            Some(Slot::Left) => Some(Side::Left),
-            _ => None,
-        };
-        self.bank_focus = side.is_some_and(|s| self.dock.side_shows(s) == EditorType::Bank);
-        if let (Some(side), Some(r)) = (side, slot.and_then(|s| sl.slot_rect(s))) {
-            if let Some((ty, _)) = sat_ui::dock::side_tabs(r).into_iter().find(|(_, t)| t.contains(pt)) {
-                self.dock.set_side_shows(side, ty);
-                return self.prefs().save();
-            }
-            return match self.dock.side_shows(side) {
-                EditorType::Browser => self.press_browser(pt, double),
-                _ => self.press_bank(pt, double),
-            };
+        self.slot_focus = None;
+        if slot == Some(Slot::Left) {
+            return self.press_browser(pt, double);
         }
         if sl.panel.contains(pt) {
             return self.press_panel(sl, pt, double);
@@ -3917,16 +3956,13 @@ impl App {
                 self.arrange.time_sel = None;
                 self.arrange.selected_section = None;
                 self.select_clip(clip);
-                let notes = self.arrange.selection.iter().all(|p| {
-                    doc.placements.get(p).and_then(|p| doc.clips.get(&p.clip)).is_some_and(|c| c.audio.is_none())
-                });
                 let shared = !sat_ui::links::unique_placements(&doc, &self.arrange.selection).is_empty();
                 let rows = vec![
                     ctx::item("split at playhead", "ctrl e", Act::Split),
                     ctx::item("duplicate", "ctrl d", Act::Duplicate),
                     ctx::item("duplicate linked", "ctrl shift d", Act::DuplicateLinked),
                     if shared { ctx::item("make unique", "", Act::MakeUnique) } else { ctx::off("make unique", "") },
-                    if notes { ctx::item("consolidate", "", Act::Consolidate) } else { ctx::off("consolidate", "") },
+                    ctx::item("consolidate", "ctrl j", Act::Consolidate),
                     ctx::item("loop selection", "ctrl l", Act::LoopSelection),
                     ctx::Row::Line,
                     ctx::item("copy", "ctrl c", Act::Copy),
@@ -3973,6 +4009,7 @@ impl App {
                     } else {
                         ctx::off("new clip here", "")
                     },
+                    time("consolidate", "ctrl j", Act::Consolidate),
                     ctx::Row::Line,
                     time("insert time", "ctrl i", Act::InsertTime),
                     time("delete time", "ctrl shift del", Act::DeleteTime),
@@ -3985,7 +4022,7 @@ impl App {
                 let range = self.arrange.time_sel.as_ref().filter(|_| in_range && is_track).map(|r| (r.start, r.end));
                 if let Some((start, end)) = range {
                     let mut rows = rows;
-                    rows.insert(7, time("automation to launcher clips", "", Act::AutomationClip));
+                    rows.insert(8, time("automation to launcher clips", "", Act::AutomationClip));
                     return self.open_menu(rows, Target::Capture { track: t, start, end, scene: None }, pt);
                 }
                 (rows, Target::Lane(is_track.then_some(t), at))
@@ -4123,13 +4160,16 @@ impl App {
                 ];
                 (rows, Target::LaneRange { lane, start, end, scene: Some(scene) })
             }
-            Hit::Session(SessionHit::Stop(t) | SessionHit::Record(t, _))
+            Hit::Session(SessionHit::Stop(t, _) | SessionHit::Record(t, _))
                 if doc.tracks.get(&t).is_some_and(|x| x.kind == TrackKind::Track) =>
             {
                 // an empty slot: an automation clip of the loop's automation
                 let scene = layout.scene_heads.iter().find(|(_, h)| (h.x0..h.x1).contains(&pt.x)).map(|(s, _)| *s);
                 let (start, end) = loop_or_song(&doc);
-                let rows = vec![ctx::item("new automation clip", "from the loop", Act::AutomationClip)];
+                let rows = vec![
+                    ctx::item("new clip", "double-click", Act::NewClip),
+                    ctx::item("new automation clip", "from the loop", Act::AutomationClip),
+                ];
                 (rows, Target::Capture { track: t, start, end, scene })
             }
             _ => return,
@@ -4321,6 +4361,9 @@ impl App {
             }
             return;
         }
+        if let (Act::NewClip, Target::Capture { track, scene, .. }) = (act, &target) {
+            return self.new_slot_clip(*track, *scene);
+        }
         if act == Act::AutomationClip {
             let target = if matches!(target, Target::Capture { .. }) { Some(target) } else { capture };
             if let Some(Target::Capture { track, start, end, scene }) = target {
@@ -4361,19 +4404,7 @@ impl App {
             Act::InsertTime => self.press_key(ctrl, ch("i")),
             Act::DeleteTime => self.press_key(ctrl | ModifiersState::SHIFT, Key::Named(NamedKey::Delete)),
             Act::DuplicateTime => self.press_key(ctrl | ModifiersState::SHIFT, ch("d")),
-            Act::Consolidate => {
-                let ids: Vec<PlacementId> = self.arrange.selection.iter().copied().collect();
-                match arrange_edit::consolidate_ops(&doc, &ids) {
-                    Some((pid, ops)) => {
-                        self.edit("consolidate", ops);
-                        self.arrange.selection = [pid].into();
-                        if let Some(c) = self.history.doc().placements.get(&pid).map(|p| p.clip) {
-                            self.select_clip(c);
-                        }
-                    }
-                    None => self.say("consolidate joins notes clips on one track".into()),
-                }
-            }
+            Act::Consolidate => self.press_key(ctrl, ch("j")),
             Act::ToggleClipLoop => {
                 let ops = clips
                     .iter()
@@ -4876,7 +4907,6 @@ impl App {
     /// Shows the browser with its search taking the keys, cleared: where
     /// modules are found and added.
     fn search_browser(&mut self) {
-        self.dock.set_side_shows(Side::Left, EditorType::Browser);
         if self.dock.zoom == Some(Zoom::Main) {
             self.dock.zoom = None;
         }
@@ -5328,12 +5358,18 @@ impl App {
             self.arrange.selection.iter().filter_map(|id| doc.placements.get(id).map(|q| (*id, Span::of(q)))).collect();
         let copy = self.mods.alt_key();
         self.history.begin_gesture(if copy { "copy clip" } else { "move clip" });
-        self.clip_drag = Some(ClipDrag::Move { anchor: placement, items, press: self.cursor, copy, add });
+        self.clip_drag = Some(ClipDrag::Move {
+            anchor: placement,
+            items,
+            press: self.cursor,
+            copy: if copy { Copies::ToMake } else { Copies::No },
+            add,
+        });
     }
 
     fn clip_drag_to(&mut self) {
         let Some(mut d) = self.clip_drag.clone() else { return };
-        if let ClipDrag::Move { anchor, items, press, copy: true, add } = &d {
+        if let ClipDrag::Move { anchor, items, press, copy: Copies::ToMake, add } = &d {
             if (self.cursor - *press).hypot() < 3.0 {
                 return;
             }
@@ -5358,9 +5394,11 @@ impl App {
             if let Some(c) = self.history.doc().placements.get(&new_anchor).map(|p| p.clip) {
                 self.select_clip(c);
             }
-            d = ClipDrag::Move { anchor: new_anchor, items: copies, press: *press, copy: false, add: *add };
+            d = ClipDrag::Move { anchor: new_anchor, items: copies, press: *press, copy: Copies::Made, add: *add };
             self.clip_drag = Some(d.clone());
         }
+        // over the launcher the clips stay where they were: it gets copies
+        let away = self.over_launcher().is_some();
         let Some(l) = self.layout.as_ref() else { return };
         // alt trims off the grid (alt at the press already chose a copy for moves)
         let snap = if self.mods.alt_key() && matches!(d, ClipDrag::Trim { .. }) { None } else { self.arrange.snap };
@@ -5372,6 +5410,7 @@ impl App {
                 // the grabbed clip snaps; the others keep their distance to it
                 let first = items.iter().map(|(_, s)| s.start.0).min().unwrap_or(0);
                 let shift = (arrange_edit::moved(doc, from, delta, snap).start.0 - from.start.0).max(-first);
+                let shift = if away { 0 } else { shift };
                 let ops: Vec<Op> = items
                     .iter()
                     .filter(|(id, s)| doc.placements.get(id).is_some_and(|p| p.start.0 != s.start.0 + shift))
@@ -5380,7 +5419,7 @@ impl App {
                 if !ops.is_empty() {
                     self.edit("clip", ops);
                 }
-                self.arrange.drag_rows = self.drag_rows(&items, press);
+                self.arrange.drag_rows = if away { 0 } else { self.drag_rows(&items, press) };
             }
             ClipDrag::Trim { placement, from, x, right } => {
                 let Some(clip) = doc.placements.get(&placement).and_then(|p| doc.clips.get(&p.clip)) else { return };
@@ -5391,6 +5430,25 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Clips of the arrangement being dragged over the launcher: the one
+    /// held, the scene under the pointer and the slot it goes in there (its
+    /// own track's, whichever row the pointer is on), if that shows.
+    fn over_launcher(&self) -> Option<(ClipId, sat_doc::SceneId, Option<Rect>)> {
+        let Some(ClipDrag::Move { anchor, press, .. }) = &self.clip_drag else { return None };
+        let l = self.layout.as_ref()?;
+        let pt = self.cursor;
+        l.scenes_view().filter(|r| r.contains(pt) && (pt - *press).hypot() > 4.0)?;
+        let i = l.scene_heads.iter().position(|(_, h)| (h.x0..h.x1).contains(&pt.x))?;
+        let doc = self.history.doc();
+        let c = doc.clips.get(&doc.placements.get(anchor)?.clip)?;
+        let row = l.rows.iter().find(|r| match (&c.auto, r.kind) {
+            (None, RowKind::Track) => r.track == c.track,
+            (Some(x), RowKind::Lane(id)) => doc.lanes.get(&id).is_some_and(|l| l.target == *x),
+            _ => false,
+        });
+        Some((c.id, l.scene_heads[i].0, row.and_then(|r| l.slot_rect(r, i))))
     }
 
     /// How many clip tracks up or down the pointer has moved the dragged
@@ -5422,7 +5480,23 @@ impl App {
     /// Ends a clip drag: clips dragged to other tracks move there (in the
     /// same undo step), and a click on a clip of a larger selection selects
     /// just it.
-    fn end_clip_drag(&mut self, d: ClipDrag) {
+    fn end_clip_drag(&mut self, d: ClipDrag, scene: Option<sat_doc::SceneId>) {
+        if let (Some(scene), ClipDrag::Move { items, copy, .. }) = (scene, &d) {
+            self.arrange.drag_rows = 0;
+            let ids: Vec<PlacementId> = items.iter().map(|(id, _)| *id).collect();
+            let Some((made, mut ops)) = sat_ui::join::to_slots(self.history.doc(), &ids, scene) else { return };
+            if *copy == Copies::Made {
+                // the copies made for the drag went to the launcher
+                ops.extend(ids.iter().map(|id| Op::RemovePlacement { id: *id }));
+            }
+            self.edit("clip to launcher", ops);
+            if let Some(c) = made.first() {
+                self.select_clip(*c);
+                let k = self.history.doc().clips.get(c).map(ColKey::of);
+                self.slot_focus = k.map(|k| (k, scene));
+            }
+            return;
+        }
         let rows = std::mem::take(&mut self.arrange.drag_rows);
         let (anchor, items, press, add) = match d {
             ClipDrag::Move { anchor, items, press, add, .. } => (anchor, items, press, add),
@@ -5523,43 +5597,6 @@ impl App {
         Some((id, ops))
     }
 
-    fn press_bank(&mut self, pt: Point, double: bool) {
-        let Some(l) = self.bank_layout.clone() else { return };
-        match l.hit(pt) {
-            BankHit::Card(c) => {
-                self.bank.selected = Some(c);
-                self.select_clip(c);
-                self.arrange.selection.clear();
-                if double {
-                    // at the playhead, on the clip's own track
-                    let at = self.playback.playhead();
-                    let snap = self.arrange.snap.unwrap_or(Ticks::sixteenths(1));
-                    self.place_clip(c, sat_ui::song::snap_floor(self.history.doc(), at, Some(snap)));
-                } else {
-                    self.bank_drag = Some((c, pt));
-                }
-            }
-            BankHit::Delete(c) => {
-                self.edit("delete clip", vec![Op::RemoveClip { id: c }]);
-                self.bank.selected = None;
-            }
-            BankHit::Add(t) => {
-                let bar = sat_ui::song::bar_at(self.history.doc(), Ticks::ZERO).1;
-                if let Some((id, ops)) = self.new_clip_ops(t, bar) {
-                    self.edit("new clip", ops);
-                    self.select_clip(id);
-                    self.bank.selected = Some(id);
-                }
-            }
-            BankHit::Fold(t) => {
-                if !self.bank.folded.remove(&t) {
-                    self.bank.folded.insert(t);
-                }
-            }
-            BankHit::Nothing => self.bank.selected = None,
-        }
-    }
-
     /// Places `clip` in the arrangement at `start`, whole, and selects it.
     fn place_clip(&mut self, clip: ClipId, start: Ticks) {
         let Some(length) = self.history.doc().clips.get(&clip).map(|c| c.length) else { return };
@@ -5572,7 +5609,7 @@ impl App {
         self.arrange.selection = [id].into();
     }
 
-    /// Where a clip dragged out of the bank would land under the pointer:
+    /// Where a clip dragged out of a launcher slot would land under the pointer:
     /// its outline, whether it may land there (only on its own track), and
     /// what dropping does.
     fn drop_target(&self, clip: ClipId) -> Option<(Rect, bool, Drop)> {
@@ -5625,7 +5662,7 @@ impl App {
         }
     }
 
-    /// Drops a clip dragged out of the bank.
+    /// Drops a clip dragged out of a launcher slot.
     fn drop_clip(&mut self, clip: ClipId) {
         match self.drop_target(clip) {
             Some((_, true, Drop::Arrange(start))) => self.place_clip(clip, start),
@@ -5676,7 +5713,7 @@ impl App {
     /// Arrangement keys while the main view has focus. With a time
     /// selection they act on the range (over its tracks), else on the
     /// selected clips: Delete, Ctrl+D duplicate (with shift, linked), Ctrl+E split (at the
-    /// range's edges, or at the insert point or playhead), Ctrl+C / X / V,
+    /// range's edges, or at the insert point or playhead), Ctrl+J consolidate, Ctrl+C / X / V,
     /// Ctrl+A select all, Ctrl+L loop, Left / Right nudge by the snap,
     /// Up / Down move to the next track, Esc deselect.
     fn arrange_key(&mut self, key: &Key) -> bool {
@@ -5823,6 +5860,13 @@ impl App {
                 self.edit("split", batch.ops);
                 self.arrange.selection = made;
             }
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("j") => {
+                let at = match &range {
+                    Some(r) => sat_ui::join::ranged(&doc, &r.tracks, r.start, r.end),
+                    None => sat_ui::join::spanned(&doc, sel.iter().map(|p| &p.id)),
+                };
+                self.consolidate(at);
+            }
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("l") => {
                 let (start, end) = match &range {
                     Some(r) => (r.start, r.end),
@@ -5874,6 +5918,58 @@ impl App {
             _ => return false,
         }
         true
+    }
+
+    /// Makes each of these stretches of the arrangement one clip: notes and
+    /// automation at once, as one step, audio when it has been rendered.
+    fn consolidate(&mut self, at: Vec<sat_ui::join::Stretch>) {
+        use sat_ui::join::{self, Join};
+        if at.is_empty() {
+            return self.say("no clips to consolidate there".into());
+        }
+        let mut batch = arrange_edit::Batch::new(self.history.doc());
+        let mut made = std::collections::BTreeSet::new();
+        let (mut renders, mut mixed) = (Vec::new(), false);
+        for s in &at {
+            match join::consolidate(batch.doc(), s) {
+                Some(Join::Now(_, id, ops)) => {
+                    if batch.push(ops) {
+                        made.insert(id);
+                    }
+                }
+                Some(Join::Render(j)) => renders.push(j),
+                Some(Join::Mixed) => mixed = true,
+                None => {}
+            }
+        }
+        if !batch.ops.is_empty() {
+            self.edit("consolidate", batch.ops);
+            self.select_placed(made);
+        }
+        if mixed {
+            self.say("audio and notes on one track do not go into one clip: consolidate them separately".into());
+        }
+        for j in renders {
+            let (_, sounds, stretches, rate) = self.render_copy();
+            let doc = j.doc.clone();
+            let (start, end) = (j.at.start, j.at.end);
+            self.jobs.add(format!("consolidating {}", j.name()), jobs::For::Consolidate(j), move |p| {
+                let none = plugins::Hosts::for_render(&doc, rate);
+                let (l, r) =
+                    sat_compile::render_range_with(&doc, &sounds, &none, &stretches, rate, start, end, false, p)
+                        .map_err(|e| format!("cannot consolidate: {e}"))?;
+                Ok(jobs::Done::Sound(sat_disk::Ready::new(sat_disk::Sample { rate: rate as f32, l, r })))
+            });
+        }
+    }
+
+    /// Selects these places in the arrangement, and the first one's clip.
+    fn select_placed(&mut self, made: std::collections::BTreeSet<PlacementId>) {
+        if let Some(c) = made.first().and_then(|p| self.history.doc().placements.get(p)).map(|p| p.clip) {
+            self.select_clip(c);
+        }
+        self.arrange.selection = made;
+        self.arrange.time_sel = None;
     }
 
     /// Makes `clip` a step longer or shorter (a bar, a beat below a bar).
@@ -5941,7 +6037,7 @@ impl App {
             self.grid.knob = knob;
         }
         let handle = self.dock_drag.or_else(|| {
-            let busy = self.drag.is_some() || self.clip_drag.is_some() || self.bank_drag.is_some();
+            let busy = self.drag.is_some() || self.clip_drag.is_some() || self.slot_drag.is_some();
             self.shell.filter(|_| !busy && self.palette.is_none()).and_then(|sl| sl.handle_at(self.cursor))
         });
         let icon = match &self.clip_drag {
@@ -5954,6 +6050,8 @@ impl App {
             None if self.loop_drag.is_some_and(|d| matches!(d.part, LoopPart::Start | LoopPart::End)) => {
                 CursorIcon::EwResize
             }
+            None if matches!(self.quick_drag, Some(quick::QuickDrag::Width(..))) => CursorIcon::ColResize,
+            None if self.on_card_edge() => CursorIcon::ColResize,
             None if self.view == MainView::Arrange && self.palette.is_none() => {
                 match self.layout.as_ref().map(|l| l.hit_with(Some(self.history.doc()), self.cursor)) {
                     Some(Hit::ClipEdge { .. } | Hit::LoopStrip(LoopPart::Start | LoopPart::End, _)) => {
@@ -8099,7 +8197,6 @@ impl App {
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("b") => {
                 return self.dock.toggle_side(Side::Left);
             }
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("j") => return self.dock.toggle_panel(),
             // interface scale, like a browser's zoom
             Key::Character(c) if ctrl && matches!(c.as_str(), "=" | "+" | "-" | "0") => {
                 self.ui_scale = match c.as_str() {
@@ -8117,12 +8214,7 @@ impl App {
             _ => {}
         }
         self.context = None;
-        if self.bank_focus
-            && self.dock.side_of(EditorType::Bank).is_some()
-            && matches!(key, Key::Named(NamedKey::Delete | NamedKey::Backspace))
-            && let Some(c) = self.bank.selected.take()
-        {
-            self.edit("delete clip", vec![Op::RemoveClip { id: c }]);
+        if self.slot_key(key) {
             return self.update_title();
         }
         // Delete on a selected track (its header or mixer strip
@@ -8236,18 +8328,9 @@ impl App {
             }
             return;
         }
-        let side = match self.shell.and_then(|sl| sl.slot_at(self.cursor)) {
-            Some(Slot::Left) => Some(Side::Left),
-            _ => None,
-        };
-        if let Some(side) = side {
-            if self.dock.side_shows(side) == EditorType::Browser {
-                let max = self.browser_layout.as_ref().map_or(0.0, |b| b.max_scroll);
-                self.browser.scroll = (self.browser.scroll - dy).clamp(0.0, max);
-            } else {
-                let max = self.bank_layout.as_ref().map_or(0.0, |b| b.max_scroll);
-                self.bank.scroll = (self.bank.scroll - dy).clamp(0.0, max);
-            }
+        if self.shell.and_then(|sl| sl.slot_at(self.cursor)) == Some(Slot::Left) {
+            let max = self.browser_layout.as_ref().map_or(0.0, |b| b.max_scroll);
+            self.browser.scroll = (self.browser.scroll - dy).clamp(0.0, max);
             return;
         }
         if let Some(sl) = self.shell
@@ -8371,7 +8454,7 @@ impl App {
             || self.auto_drag.is_some()
             || self.step_drag.is_some()
             || self.ring_drag.is_some()
-            || self.bank_drag.is_some()
+            || self.slot_drag.is_some()
             || self.browse.drag.is_some()
             || self.tempo_drag.is_some()
             || self.groove_drag.is_some()
@@ -8406,7 +8489,7 @@ impl App {
         }
         self.release_held();
         self.dock_drag = None;
-        if let Some((clip, from)) = self.bank_drag.take()
+        if let Some((clip, from)) = self.slot_drag.take()
             && (self.cursor - from).hypot() > 4.0
         {
             self.drop_clip(clip);
@@ -8586,7 +8669,7 @@ impl App {
         self.roll_drag = None;
         self.step_drag = None;
         self.ring_drag = None;
-        self.bank_drag = None;
+        self.slot_drag = None;
         self.browse.drag = None;
         self.quick_drag = None;
         self.chance_drag = None;
