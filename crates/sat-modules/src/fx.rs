@@ -147,6 +147,12 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
     const IN_PORTS: [PortSpec; 1] = [output("out")];
     const OUT_PORTS: [PortSpec; 1] = [input("in")];
     const THROUGH: [PortSpec; 2] = [input("in"), output("out")];
+    const LFO_PORTS: [PortSpec; 4] = {
+        const fn port(key: &'static str, input: bool) -> PortSpec {
+            PortSpec { key, kind: crate::PortKind::Mod, input }
+        }
+        [port("rate", true), port("sync", true), port("out", false), port("uni", false)]
+    };
     const COMP_PORTS: [PortSpec; 3] = [input("in"), input("side"), output("out")];
     const RING_PORTS: [PortSpec; 3] = [input("in"), input("carrier"), output("out")];
     const SPLIT_PORTS: [PortSpec; 3] = [input("in"), output("a"), output("b")];
@@ -161,7 +167,7 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         RING_MOD => &RING_PORTS,
         SPLIT => &SPLIT_PORTS,
         MERGE => &MERGE_PORTS,
-        FX_LFO => crate::instrument::ports(crate::instrument::LFO),
+        FX_LFO => &LFO_PORTS,
         FX_RANDOM => crate::instrument::ports(crate::instrument::RANDOM),
         FX_FOLLOWER => &crate::instrument::FOLLOWER_PORTS,
         _ => &[],

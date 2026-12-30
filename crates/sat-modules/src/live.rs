@@ -216,11 +216,14 @@ impl Space {
     }
 }
 
-/// Does `clip` play live (a source it plays has a live knob)?
+/// Does `clip` play live (a source it plays has a live knob, or a clock
+/// steps through it)?
 pub fn clip_is_live(doc: &Document, clip: ClipId) -> bool {
     let Some(c) = doc.clips.get(&clip) else { return false };
     let s = space(doc, c.track);
-    crate::clip_sources(doc, clip).into_iter().any(|m| s.plays_live(doc, m))
+    crate::clip_sources(doc, clip)
+        .into_iter()
+        .any(|m| s.plays_live(doc, m) || crate::clocked::clocked_by(doc, m).is_some())
 }
 
 /// Does `module` (a note processor) take notes from a live generator?
@@ -229,9 +232,7 @@ fn feeds_live(doc: &Document, module: ModuleId, s: &Space, depth: usize) -> bool
     if depth > 8 || !crate::notefx::is_processor(&m.kind) {
         return false;
     }
-    crate::notefx::ports(&m.kind)
-        .iter()
-        .filter(|p| p.input)
+    crate::notefx::note_ins(&m.kind)
         .filter_map(|p| crate::upstream(doc, module, p.key))
         .any(|u| s.moves(u) || feeds_live(doc, u, s, depth + 1))
 }

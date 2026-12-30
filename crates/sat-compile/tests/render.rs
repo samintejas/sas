@@ -1507,3 +1507,107 @@ fn an_lfo_among_the_effects_moves_an_effects_knob() {
         s.h.apply("off", [Op::SetModRoute { id, route: None }]).unwrap();
     }
 }
+
+/// The samples where a sound sets in after `gap` samples of quiet or less.
+fn onsets(l: &[f32]) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let mut quiet = 1000;
+    for (k, x) in l.iter().enumerate() {
+        if x.abs() > 1e-4 {
+            if quiet >= 400 {
+                out.push(k);
+            }
+            quiet = 0;
+        } else {
+            quiet += 1;
+        }
+    }
+    out
+}
+
+#[test]
+fn a_clock_steps_through_a_euclid_a_turing_and_an_arp() {
+    use sat_modules::{EUCLID, TURING, clocked, instrument as ins, notefx};
+    let mut s = song();
+    let doc = s.h.doc();
+    let (g, src) = (doc.tracks[&s.bass].instrument_zone.unwrap(), doc.tracks[&s.bass].source_zone.unwrap());
+    let roll = sat_modules::feeds(doc, s.bass)[0];
+    let set = |m, k: &str, v| Op::SetValue { target: ParamTarget::Module { module: m, param: k.into() }, value: v };
+    let cable = |h: &mut History, a: ModuleId, pa: &str, b: ModuleId, pb: &str| {
+        let ops = sat_modules::patch(h.doc(), &PortRef::new(a, pa), &PortRef::new(b, pb), None).unwrap();
+        h.apply("cable", ops).unwrap();
+    };
+    // a patch that is only heard while a note is on, alone in the song
+    let (ops, ids) = ins::default_patch_ops(g, &[]);
+    s.h.apply("patch", ops).unwrap();
+    let adsr = ids[5];
+    let short = [set(adsr, "a", 0.001), set(adsr, "d", 0.01), set(adsr, "s", 1.0), set(adsr, "r", 0.002)];
+    s.h.apply("short", short).unwrap();
+    s.h.apply("solo", [Op::SetTrackFlag { id: s.bass, flag: TrackFlag::Solo, on: true }]).unwrap();
+    let (clk, op) = sat_modules::add_module(s.h.doc(), g, ins::CLOCK, (0.0, 400.0));
+    s.h.apply("clock", [op]).unwrap();
+    let pulse = |h: &mut History, len| h.apply("pulse", [set(clk, "len", sat_dsp::sync::length(len))]).unwrap();
+    let play = |h: &mut History, m: ModuleId, old: ModuleId| {
+        let mut ops = sat_modules::play_ops(h.doc(), s.bass, m, s.bass_clip);
+        ops.push(Op::SetClipSource { clip: s.bass_clip, module: old, on: false });
+        h.apply("play", ops).unwrap();
+    };
+    let near = |a: &[usize], b: &[usize]| {
+        assert!(a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) < 60), "{a:?} {b:?}");
+    };
+    let mut old = roll;
+    for kind in [EUCLID, TURING] {
+        let (m, op) = sat_modules::add_module(s.h.doc(), src, kind, (0.0, 200.0));
+        s.h.apply("source", [op]).unwrap();
+        play(&mut s.h, m, old);
+        old = m;
+        if kind == EUCLID {
+            s.h.apply("three in eight", [set(m, "steps", 8.0), set(m, "hits", 3.0)]).unwrap();
+        }
+        // the grid, at 1/16 and at 1/8
+        let slow = render(s.h.doc(), 96_000).0;
+        s.h.apply("rate", [set(m, "rate", 2.0)]).unwrap();
+        let eighths = onsets(&render(s.h.doc(), 96_000).0);
+        s.h.apply("rate", [set(m, "rate", 1.0)]).unwrap();
+        assert!(eighths.len() > 2, "{kind}: {eighths:?}");
+        // a clock on 1/16 plays what the grid does; on 1/8 half as fast
+        cable(&mut s.h, clk, "pulse", m, "clock");
+        assert_eq!(clocked::clocked_by(s.h.doc(), m), Some(m));
+        assert!(sat_modules::live::clip_is_live(s.h.doc(), s.bass_clip));
+        pulse(&mut s.h, "1/16");
+        near(&onsets(&render(s.h.doc(), 96_000).0), &onsets(&slow));
+        pulse(&mut s.h, "1/8");
+        near(&onsets(&render(s.h.doc(), 96_000).0), &eighths);
+        assert_eq!(render(s.h.doc(), 96_000), render(s.h.doc(), 96_000), "deterministic");
+    }
+    // an arp on the held notes of a roll: triplets no grid rate has
+    let (arp, op) = sat_modules::add_module(s.h.doc(), src, notefx::ARP, (300.0, 200.0));
+    s.h.apply("arp", [op, set(arp, "gate", 0.4)]).unwrap();
+    let note = |at, pitch, len| Note {
+        start: Ticks::sixteenths(at),
+        len: Ticks::sixteenths(len),
+        ..sat_modules::step_note(Ticks::ZERO, Ticks(1), pitch, 0.8)
+    };
+    let notes = Vector::from(vec![note(0, 48, 8), note(0, 52, 8), note(12, 55, 4)]);
+    s.h.apply("chord", [Op::WritePattern { module: roll, clip: s.bass_clip, notes }]).unwrap();
+    cable(&mut s.h, roll, "notes", arp, "in");
+    play(&mut s.h, arp, old);
+    cable(&mut s.h, clk, "pulse", arp, "clock");
+    pulse(&mut s.h, "1/8t");
+    let held = clocked::held(s.h.doc(), arp, arp, s.bass_clip, 0);
+    let pitches: Vec<Vec<u8>> = held.iter().map(|h| h.notes.iter().map(|n| n.pitch).collect()).collect();
+    assert_eq!(pitches, [vec![48, 52], vec![55]]);
+    let got = onsets(&render(s.h.doc(), 96_000).0);
+    // a triplet eighth is 8000 samples: six while the chord is held, then
+    // three from the fourth beat
+    let want: Vec<usize> = (0..6).chain(9..12).map(|k| k * 8000).collect();
+    near(&got, &want);
+    // one source's notes clock another: the euclid's three hits
+    let ops = [set(clk, "len", sat_dsp::sync::length("1/16"))];
+    s.h.apply("back", ops).unwrap();
+    let euclid = s.h.doc().modules_on(src).find(|m| m.kind == EUCLID).unwrap().id;
+    cable(&mut s.h, euclid, "gate", arp, "clock");
+    let got = onsets(&render(s.h.doc(), 96_000).0);
+    let want: Vec<usize> = [0, 3, 6, 14].iter().map(|k| k * 6000).collect();
+    near(&got, &want);
+}

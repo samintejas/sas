@@ -66,6 +66,10 @@ pub const CLOCK: &str = "clock";
 pub const CLOCK_DIV: &str = "clock_div";
 /// Math on two signals.
 pub const MATH: &str = "math";
+/// Up to eight values, a step at a time.
+pub const STEPS: &str = "steps";
+/// Reshapes a phase.
+pub const PHASE: &str = "phase";
 /// Picks one of two signals, with a fade.
 pub const SWITCH: &str = "switch";
 /// Turns a gate into another: one length, later, a run, or on the clock.
@@ -203,7 +207,7 @@ const fn output(key: &'static str, kind: PortKind) -> PortSpec {
 const WAVES: &[&str] = &["sine", "tri", "saw", "square"];
 
 /// Instrument modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 41] = [
+pub const MODULES: [(&str, &str); 43] = [
     (NOTE_IN, "note in"),
     (VCO, "vco"),
     (WAVETABLE, "wavetable"),
@@ -232,6 +236,8 @@ pub const MODULES: [(&str, &str); 41] = [
     (CLOCK_DIV, "clock div"),
     (PULSE, "pulse"),
     (COUNT, "step counter"),
+    (STEPS, "steps"),
+    (PHASE, "phase"),
     (LATCH, "latch"),
     (CHANCE_GATE, "chance gate"),
     (MATH, "math"),
@@ -276,6 +282,9 @@ pub const MATHS: &[&str] = &[
     "sine of a",
 ];
 
+/// What a phase module makes of a phase, in engine order.
+pub const PHASES: &[&str] = &["shift", "faster", "slower", "reverse", "bend", "there and back", "in steps"];
+
 /// What a pulse module makes of a gate, in engine order.
 pub const PULSES: &[&str] = &["length", "delay", "repeat", "quantize"];
 
@@ -316,7 +325,17 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
     const FILTER_PORTS: [PortSpec; 3] = [input("in", Audio), input("cutoff", Mod), output("out", Audio)];
     const ADSR_PORTS: [PortSpec; 2] = [input("gate", Mod), output("env", Mod)];
     const VCA_PORTS: [PortSpec; 3] = [input("in", Audio), input("cv", Mod), output("out", Audio)];
-    const LFO_PORTS: [PortSpec; 4] = [input("rate", Mod), input("sync", Mod), output("out", Mod), output("uni", Mod)];
+    const LFO_PORTS: [PortSpec; 5] =
+        [input("rate", Mod), input("sync", Mod), input("phase", Mod), output("out", Mod), output("uni", Mod)];
+    const STEPS_PORTS: [PortSpec; 6] = [
+        input("clock", Mod),
+        input("reset", Mod),
+        input("phase", Mod),
+        output("out", Mod),
+        output("gate", Mod),
+        output("end", Mod),
+    ];
+    const PHASE_PORTS: [PortSpec; 3] = [input("phase", Mod), input("amount", Mod), output("out", Mod)];
     const VOICE_OUT_PORTS: [PortSpec; 2] = [input("in", Audio), input("right", Audio)];
     const CV_MIX_PORTS: [PortSpec; 4] = [input("1", Mod), input("2", Mod), input("3", Mod), output("out", Mod)];
     const ATTEN_PORTS: [PortSpec; 3] = [input("in", Mod), input("cv", Mod), output("out", Mod)];
@@ -375,6 +394,8 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         LOGIC => &LOGIC_PORTS,
         CLOCK => &CLOCK_PORTS,
         CLOCK_DIV => &DIV_PORTS,
+        STEPS => &STEPS_PORTS,
+        PHASE => &PHASE_PORTS,
         MATH => &MATH_PORTS,
         SWITCH => &SWITCH_PORTS,
         PULSE => &PULSE_PORTS,
@@ -524,6 +545,20 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         sync(SYNCS),
         len("1/16"),
     ];
+    const STEPS_P: [ParamSpec; 10] = [
+        p("s1", "1", 0.0, 1.0, 0.0, Unit::Percent),
+        p("s2", "2", 0.0, 1.0, 0.0, Unit::Percent),
+        p("s3", "3", 0.0, 1.0, 0.0, Unit::Percent),
+        p("s4", "4", 0.0, 1.0, 0.0, Unit::Percent),
+        p("steps", "steps", 1.0, 8.0, 8.0, Unit::Int),
+        p("s5", "5", 0.0, 1.0, 0.0, Unit::Percent),
+        p("s6", "6", 0.0, 1.0, 0.0, Unit::Percent),
+        p("s7", "7", 0.0, 1.0, 0.0, Unit::Percent),
+        p("s8", "8", 0.0, 1.0, 0.0, Unit::Percent),
+        len("1/16"),
+    ];
+    const PHASE_P: [ParamSpec; 2] =
+        [p("mode", "mode", 0.0, 6.0, 0.0, Unit::Choice(PHASES)), p("amount", "amount", 0.0, 1.0, 0.0, Unit::Percent)];
     const MATH_P: [ParamSpec; 2] =
         [p("mode", "mode", 0.0, 14.0, 0.0, Unit::Choice(MATHS)), p("b", "b", -24.0, 24.0, 0.0, Unit::Number)];
     const SWITCH_P: [ParamSpec; 2] = [
@@ -620,6 +655,8 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         COMPARE => &COMPARE_P,
         CLOCK => &CLOCK_P,
         CLOCK_DIV => &DIV_P,
+        STEPS => &STEPS_P,
+        PHASE => &PHASE_P,
         MATH => &MATH_P,
         SWITCH => &SWITCH_P,
         PULSE => &PULSE_P,
@@ -741,7 +778,7 @@ pub fn bipolar_out(kind: &str, port: &str) -> bool {
                 | (NOTE_IN, "gate" | "vel" | "gain" | "pressure" | "slide")
                 | (COMPARE, _)
                 | (LOGIC, _)
-                | (CLOCK | CLOCK_DIV | PULSE | COUNT | LATCH | CHANCE_GATE | FOLLOWER, _)
+                | (CLOCK | CLOCK_DIV | STEPS | PHASE | PULSE | COUNT | LATCH | CHANCE_GATE | FOLLOWER, _)
                 | (crate::fx::FX_LFO, "uni")
                 | (crate::fx::FX_FOLLOWER, _)
                 | (QUANTIZE, "trig")

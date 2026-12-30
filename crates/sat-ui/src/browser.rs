@@ -77,6 +77,8 @@ pub const MODULES: [(&str, &[&str]); 8] = {
                 i::CLOCK,
                 i::CLOCK_DIV,
                 i::COUNT,
+                i::STEPS,
+                i::PHASE,
                 i::PULSE,
                 i::CHANCE_GATE,
                 i::LATCH,
