@@ -55,12 +55,23 @@ pub struct Document {
     /// The audio pool: sound files the project uses.
     #[serde(default)]
     pub audio: OrdMap<AudioId, AudioFile>,
-    /// The project's key (C major in projects saved before it existed).
+    /// The song's scale (C major in projects saved before it existed). It
+    /// changes no note by itself: modules pick it.
     #[serde(default)]
     pub key: Key,
-    /// The project's groove.
+    /// The song's groove, for modules to pick.
     #[serde(default, skip_serializing_if = "Groove::is_default")]
     pub groove: Groove,
+    /// The scales saved under a name, by slot, for modules to pick.
+    #[serde(default, skip_serializing_if = "OrdMap::is_empty")]
+    pub scales: OrdMap<u8, NamedScale>,
+    /// The grooves saved under a name, by slot, for modules to pick.
+    #[serde(default, skip_serializing_if = "OrdMap::is_empty")]
+    pub grooves: OrdMap<u8, NamedGroove>,
+    /// Saved by a build that shared the project's scale and groove in the
+    /// old way; converting the project as it loads clears it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub old_sharing: bool,
     /// Song sections, sorted by start and never overlapping.
     #[serde(default, skip_serializing_if = "Vector::is_empty")]
     pub sections: Vector<Section>,
@@ -140,6 +151,9 @@ impl Document {
             audio: OrdMap::new(),
             key: Key::default(),
             groove: Groove::default(),
+            scales: OrdMap::new(),
+            grooves: OrdMap::new(),
+            old_sharing: false,
             sections: Vector::new(),
             launch_quant: LaunchQuant::Bar,
             auto_slots: OrdMap::new(),

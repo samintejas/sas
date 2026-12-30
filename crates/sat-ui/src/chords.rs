@@ -300,10 +300,11 @@ pub fn geometry(
         let (a, b) = (xt(s.start.0), xt((s.start.0 + s.len.0).min(clip.length.0)));
         g.slots.push(Rect::new(a, g.lane.y0, (b - 1.0).max(a + 3.0), g.lane.y1));
     }
-    let mut drops =
-        vec![("voicing", 64.0), ("rhythm", 90.0), ("strum", 52.0), ("bass", 72.0), ("lead", 44.0), ("key", 76.0)];
-    if own_key(m) {
-        drops.extend([("root", 40.0), ("scale", 82.0)]);
+    let mut drops = vec![("voicing", 64.0), ("rhythm", 90.0), ("strum", 52.0), ("bass", 72.0), ("lead", 44.0)];
+    if sat_modules::shared::uses(doc, m) == Some(sat_modules::shared::Uses::Custom) {
+        drops.extend([("key", 76.0), ("root", 40.0), ("scale", 82.0)]);
+    } else {
+        drops.push(("key", 128.0));
     }
     let total: f64 = drops.iter().map(|(_, w)| w + 4.0).sum::<f64>() + 12.0;
     let squeeze = (g.lane.width() / total).min(1.0);
@@ -317,11 +318,6 @@ pub fn geometry(
 
 /// Room for the name before a pair of buttons.
 const PAIR_NAME_W: f64 = 30.0;
-
-/// Does the module keep its own key instead of the project's?
-fn own_key(m: &Module) -> bool {
-    m.params.get("key").copied().unwrap_or(0.0) >= 0.5
-}
 
 /// Draws the chord editor for the selected clip and returns its geometry.
 #[allow(clippy::too_many_arguments)]
@@ -390,7 +386,9 @@ pub fn draw(
         let spec = sat_modules::spec(&m.kind, k).unwrap();
         let v = sat_modules::macros::value(doc, m.id, k).unwrap_or(spec.default);
         p.text_fit(dr.x0, dr.y0 - 8.0, spec.label, &small(c.text_secondary), dr.width());
-        crate::face::drop_box(p, th, *dr, "", &spec.show(v));
+        let values = sat_modules::shared::uses(doc, m) != Some(sat_modules::shared::Uses::Custom);
+        let v = if *k == "key" { crate::setting::label(doc, m.id, values) } else { spec.show(v) };
+        crate::face::drop_box(p, th, *dr, "", &v);
     }
     // knobs
     p.vline(body.x1 - KNOBS_W - 1.0, body.y0, body.y1, c.border_default);

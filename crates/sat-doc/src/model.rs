@@ -1344,9 +1344,8 @@ pub struct Lane {
     pub points: Vector<Breakpoint>,
 }
 
-/// The project's key: a root pitch class and a scale, indexing
-/// `sat_dsp::scale::ROOTS` and `sat_dsp::scale::NAMES`. The piano roll
-/// highlights and snaps to it; sources can follow it.
+/// A scale: a root pitch class and a scale, indexing
+/// `sat_dsp::scale::ROOTS` and `sat_dsp::scale::NAMES`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Key {
     /// Root pitch class, 0 (c) to 11 (b).
@@ -1355,9 +1354,8 @@ pub struct Key {
     pub scale: u8,
 }
 
-/// The project's groove: what every groove module set to the project plays.
-/// Its values are the module's parameters by key; one that is missing is at
-/// its default.
+/// A groove: how the steps of a bar play. Its values are a groove module's
+/// step parameters by key; one that is missing is at its default.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Groove {
     /// The groove it started from.
@@ -1373,6 +1371,24 @@ impl Groove {
     pub fn is_default(&self) -> bool {
         *self == Groove::default()
     }
+}
+
+/// A scale saved under a name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NamedScale {
+    /// Its name.
+    pub name: String,
+    /// The scale.
+    pub key: Key,
+}
+
+/// A groove saved under a name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NamedGroove {
+    /// Its name.
+    pub name: String,
+    /// The groove.
+    pub groove: Groove,
 }
 
 impl Default for Key {

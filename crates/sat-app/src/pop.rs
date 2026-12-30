@@ -100,7 +100,11 @@ impl App {
         let Some(hit) = l.hit(pt) else {
             self.pop = None;
             // the button that opened it only closes it
-            return matches!(l.what, Pop::Clip(_)) && self.on_settings_button(pt);
+            return match l.what {
+                Pop::Clip(_) => self.on_settings_button(pt),
+                Pop::Setting(place) => self.on_setting_button(place, pt),
+                _ => false,
+            };
         };
         match (hit, l.what) {
             (PopHit::Length(longer), Pop::Clip(c)) => self.step_clip_length(c, longer),
@@ -123,6 +127,7 @@ impl App {
                 }
             }
             (PopHit::Launch(h), _) => self.press_launch_section(h, pt, double),
+            (PopHit::Setting(h), Pop::Setting(place)) => self.press_setting(place, h, pt, double),
             (PopHit::Mod(h), _) => self.press_mod_section(h, pt, double),
             _ => {}
         }
