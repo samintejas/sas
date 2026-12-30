@@ -286,14 +286,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sat_doc::apply(&mut demo.doc, op).expect("a scale module");
         // between the roll and what it plays
         let was: Vec<sat_doc::Cable> = demo.doc.cables.values().filter(|k| k.from == out).cloned().collect();
-        for k in &was {
-            let (id, from) = (sat_doc::CableId::new(), sat_doc::PortRef::new(scale, "notes"));
-            let op = sat_doc::Op::Connect { id, from, to: k.to.clone() };
-            sat_doc::apply(&mut demo.doc, op).expect("a cable");
-        }
-        let to = sat_doc::PortRef::new(scale, "in");
-        for op in sat_modules::patch_in(&demo.doc, &out, &to, None, None).expect("a cable") {
-            sat_doc::apply(&mut demo.doc, op).expect("a cable");
+        let mut ends = vec![(out, sat_doc::PortRef::new(scale, "in"))];
+        ends.extend(was.iter().filter_map(|k| match &k.to {
+            sat_doc::Endpoint::Port(to) => Some((sat_doc::PortRef::new(scale, "notes"), to.clone())),
+            _ => None,
+        }));
+        for (from, to) in ends {
+            for op in sat_modules::patch_in(&demo.doc, &from, &to, None, None).expect("a cable") {
+                sat_doc::apply(&mut demo.doc, op).expect("a cable");
+            }
         }
         for k in was {
             sat_doc::apply(&mut demo.doc, sat_doc::Op::Disconnect { id: k.id }).expect("a cable");
