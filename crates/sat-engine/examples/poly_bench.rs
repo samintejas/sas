@@ -117,7 +117,7 @@ impl PolyRunner {
         // params resolved once per block (in the real runner: base + modulation at the tick)
         let (s1, s2) = (Shape::Saw, Shape::Saw);
         let (t2, f2) = (7.0f32, 5.0f32 / 100.0);
-        let ap = AdsrParams { a: 0.005, d: 0.3, s: 0.6, r: 0.2 };
+        let ap = AdsrParams { a: 0.005, d: 0.3, s: 0.6, r: 0.2, looped: false };
         let (cut, res, amt, key) = (800.0f32, 0.3f32, 0.5f32, 0.5f32);
         let lvl = db_gain(-6.0);
         let (gl, gr) = pan_gains(0.0);

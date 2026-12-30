@@ -244,6 +244,8 @@ pub struct AdsrParams {
     pub s: f32,
     /// Release, seconds.
     pub r: f32,
+    /// Start over at the sustain level while the gate holds.
+    pub looped: bool,
 }
 
 fn coef(seconds: f32, sr: f32) -> f32 {
@@ -275,7 +277,8 @@ impl Adsr {
                 self.level = s + (self.level - s) * c;
                 if (self.level - s).abs() < 1e-4 {
                     self.level = s;
-                    self.stage = Stage::Sustain;
+                    // (with nowhere to fall it would never stop starting)
+                    self.stage = if p.looped && s < 1.0 { Stage::Attack } else { Stage::Sustain };
                 }
             }
             Stage::Sustain => self.level = s,
@@ -412,7 +415,7 @@ mod tests {
     #[test]
     fn envelopes_run_their_stages() {
         let sr = 1000.0;
-        let p = AdsrParams { a: 0.01, d: 0.05, s: 0.5, r: 0.05 };
+        let p = AdsrParams { a: 0.01, d: 0.05, s: 0.5, r: 0.05, looped: false };
         let mut e = Adsr::default();
         let up: Vec<f32> = (0..10).map(|_| e.next(true, &p, sr)).collect();
         assert!((up[9] - 1.0).abs() < 1e-6);
