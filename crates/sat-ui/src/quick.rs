@@ -4,8 +4,6 @@
 //! something (scope, spectrum, level history, notes), so no card's place
 //! ever changes the sound.
 
-use std::collections::BTreeSet;
-
 use sat_doc::*;
 use sat_modules::fx;
 use sat_theme::{Rgba, Theme};
@@ -32,6 +30,16 @@ pub const CELL_H: f64 = 80.0;
 pub const PICTURE_W: (f64, f64) = (300.0, 460.0);
 /// Width of a notes card.
 pub const NOTES_W: f64 = 300.0;
+/// A card dragged narrower than this folds.
+pub const FOLD_BELOW: f64 = 80.0;
+/// The narrowest an open card gets.
+pub const MIN_W: f64 = 140.0;
+/// The widest a card is dragged.
+pub const MAX_W: f64 = 1600.0;
+/// How near a card's right edge takes hold of it.
+const EDGE: f64 = 4.0;
+/// Height of the strip along the bottom that scrolls.
+const BAR_H: f64 = 8.0;
 /// Width of the + after the last card.
 pub const ADD_W: f64 = 40.0;
 /// Knob diameter.
@@ -48,8 +56,6 @@ const LINE_H: f64 = 19.0;
 pub struct QuickView {
     /// How far it is scrolled sideways.
     pub scroll: f64,
-    /// Cards folded to a strip.
-    pub folded: BTreeSet<(TrackId, CardId)>,
     /// The card shown large, alone in the panel.
     pub large: Option<(TrackId, CardId)>,
     /// A card dragged by its title, and where it would go.
@@ -126,6 +132,8 @@ pub struct Card {
     pub rect: Rect,
     /// Its title.
     pub title: Rect,
+    /// Folds it to a strip.
+    pub fold: Option<Rect>,
     /// Opens the large view, or closes it.
     pub large: Option<Rect>,
     /// Turns the module off and on.
@@ -134,7 +142,7 @@ pub struct Card {
     pub body: Rect,
     /// The macros' knobs.
     pub knobs: Vec<(MacroRef, Rect)>,
-    /// The free cell that maps the next knob touched.
+    /// The macros' + in their title: maps the next knob touched.
     pub learn: Option<Rect>,
     /// What the macros move (large view).
     pub ranges: Vec<RangeBar>,
@@ -145,15 +153,22 @@ pub struct Card {
 /// What is under a point of the panel.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum QuickHit {
-    /// A card's title: drag to move it, double-click to fold it.
+    /// A card's title: drag to move it. A folded card is all title: a
+    /// click opens it.
     Title(CardId),
+    /// The arrow that folds a card.
+    Fold(CardId),
+    /// A card's right edge: drag to size it, double-click for its own size.
+    Edge(CardId),
+    /// The handle that scrolls the cards.
+    Bar,
     /// The large view's arrow.
     Large(CardId),
     /// A module's power switch.
     Power(ModuleId),
     /// A macro's knob.
     Knob(MacroRef),
-    /// The free macro.
+    /// The macros' +.
     Learn,
     /// An end of a macro's range over one knob (`hi`: its upper end).
     Range(MacroRef, usize, bool),
@@ -176,8 +191,11 @@ pub struct QuickLayout {
     pub body: Rect,
     /// Its cards, left to right.
     pub cards: Vec<Card>,
-    /// Adds a card.
+    /// Adds a card: after the last one, or at the right end when they
+    /// don't all fit.
     pub add: Rect,
+    /// The handle that scrolls, when they don't all fit.
+    pub bar: Option<Rect>,
     /// How far it can scroll.
     pub max_scroll: f64,
 }
@@ -211,19 +229,26 @@ pub fn macros(doc: &Document, track: TrackId) -> Vec<MacroRef> {
         .collect()
 }
 
-/// Rows and columns for `n` cells in a card `h` high: two rows, more when
-/// there is room and use for them.
-fn cells(n: usize, h: f64) -> (usize, usize) {
-    let fit = ((h / CELL_H) as usize).max(1);
-    let rows = n.div_ceil(4).max(2).min(fit);
-    (rows, n.div_ceil(rows).max(4))
+/// Rows of macros a card `h` high has room for.
+fn rows_in(h: f64) -> usize {
+    ((h / CELL_H) as usize).max(1)
 }
 
+/// The width that suits a card.
 fn width(doc: &Document, id: CardId, h: f64, macros: usize) -> f64 {
     match id.and_then(|m| doc.modules.get(&m)) {
-        None => cells(macros + 1, h).1 as f64 * CELL_W + 1.0,
+        // two rows of macros, more when there is room and use for them
+        None => macros.div_ceil(macros.div_ceil(4).max(2).min(rows_in(h))).max(4) as f64 * CELL_W + 1.0,
         Some(m) if m.kind == fx::NOTES => NOTES_W,
         Some(_) => PICTURE_W.0,
+    }
+}
+
+/// The narrowest a card gets: every macro stays in sight.
+fn least(id: CardId, h: f64, macros: usize) -> f64 {
+    match id {
+        None => (macros.div_ceil(rows_in(h)) as f64 * CELL_W + 1.0).max(MIN_W),
+        Some(_) => MIN_W,
     }
 }
 
@@ -232,21 +257,31 @@ impl QuickLayout {
     pub fn new(doc: &Document, track: Option<TrackId>, view: &QuickView, r: Rect) -> QuickLayout {
         let track = track.filter(|t| doc.tracks.contains_key(t));
         let Some(t) = track else {
-            return QuickLayout { track, body: r, cards: Vec::new(), add: Rect::ZERO, max_scroll: 0.0 };
+            return QuickLayout { track, body: r, cards: Vec::new(), add: Rect::ZERO, bar: None, max_scroll: 0.0 };
         };
         let ids = order(doc, t);
         let mapped = macros(doc, t);
         let body_h = r.height() - TITLE_H;
         if let Some((_, id)) = view.large.filter(|(x, id)| *x == t && ids.contains(id)) {
             let card = card(doc, id, &mapped, r, false, true);
-            return QuickLayout { track, body: r, cards: vec![card], add: Rect::ZERO, max_scroll: 0.0 };
+            return QuickLayout { track, body: r, cards: vec![card], add: Rect::ZERO, bar: None, max_scroll: 0.0 };
         }
-        let folded = |id: &CardId| view.folded.contains(&(t, *id));
-        let mut widths: Vec<f64> =
-            ids.iter().map(|id| if folded(id) { FOLDED_W } else { width(doc, *id, body_h, mapped.len()) }).collect();
-        // pictures take up the room that is left
-        let picture =
-            |id: &CardId| !folded(id) && id.and_then(|m| doc.modules.get(&m)).is_some_and(|m| fx::shows_audio(&m.kind));
+        let size = |id: &CardId| doc.tracks[&t].panel_sizes.get(id).copied().unwrap_or_default();
+        let folded = |id: &CardId| size(id).folded;
+        let mut widths: Vec<f64> = ids
+            .iter()
+            .map(|id| match size(id) {
+                s if s.folded => FOLDED_W,
+                CardSize { width: Some(w), .. } => (w as f64).max(least(*id, body_h, mapped.len())),
+                _ => width(doc, *id, body_h, mapped.len()),
+            })
+            .collect();
+        // pictures nobody sized take up the room that is left
+        let picture = |id: &CardId| {
+            !folded(id)
+                && size(id).width.is_none()
+                && id.and_then(|m| doc.modules.get(&m)).is_some_and(|m| fx::shows_audio(&m.kind))
+        };
         let n = ids.iter().filter(|id| picture(id)).count();
         let spare = r.width() - ADD_W - widths.iter().sum::<f64>();
         if n > 0 && spare > 0.0 {
@@ -257,9 +292,15 @@ impl QuickLayout {
                 }
             }
         }
-        let total = widths.iter().sum::<f64>() + ADD_W;
-        let max_scroll = (total - r.width()).max(0.0);
-        let mut x = r.x0 - view.scroll.clamp(0.0, max_scroll);
+        let (total, room) = (widths.iter().sum::<f64>(), (r.width() - ADD_W).max(1.0));
+        let max_scroll = (total - room).max(0.0);
+        let scroll = view.scroll.clamp(0.0, max_scroll);
+        let bar = (max_scroll > 0.0).then(|| {
+            let w = (room * room / total).max(40.0).min(room);
+            let x = r.x0 + (room - w) * scroll / max_scroll;
+            Rect::new(x, r.y1 - BAR_H, x + w, r.y1)
+        });
+        let mut x = r.x0 - scroll;
         let cards = ids
             .iter()
             .zip(&widths)
@@ -269,7 +310,8 @@ impl QuickLayout {
                 card(doc, *id, &mapped, rect, folded(id), false)
             })
             .collect();
-        QuickLayout { track, body: r, cards, add: Rect::new(x, r.y0, x + ADD_W, r.y1), max_scroll }
+        let x = x.min(r.x0 + room);
+        QuickLayout { track, body: r, cards, add: Rect::new(x, r.y0, x + ADD_W, r.y1), bar, max_scroll }
     }
 
     /// What is under `pt`.
@@ -280,9 +322,24 @@ impl QuickLayout {
         if self.add.contains(pt) {
             return QuickHit::Add;
         }
+        if self.bar.is_some_and(|b| b.contains(pt)) {
+            return QuickHit::Bar;
+        }
+        // one card shown large has no edge to drag
+        if self.add.width() > 0.0
+            && let Some(c) = self.cards.iter().find(|c| (c.rect.x1 - pt.x).abs() <= EDGE)
+        {
+            return QuickHit::Edge(c.id);
+        }
         let Some(c) = self.cards.iter().find(|c| c.rect.contains(pt)) else { return QuickHit::Nothing };
         if c.large.is_some_and(|r| r.contains(pt)) {
             return QuickHit::Large(c.id);
+        }
+        if c.fold.is_some_and(|r| r.contains(pt)) {
+            return QuickHit::Fold(c.id);
+        }
+        if c.learn.is_some_and(|r| r.contains(pt)) {
+            return QuickHit::Learn;
         }
         if let (Some(r), Some(m)) = (c.power, c.id)
             && r.contains(pt)
@@ -294,9 +351,6 @@ impl QuickLayout {
         }
         if let Some((m, _)) = c.knobs.iter().find(|(_, r)| r.contains(pt)) {
             return QuickHit::Knob(*m);
-        }
-        if c.learn.is_some_and(|r| r.contains(pt)) {
-            return QuickHit::Learn;
         }
         if let Some(b) = c.ranges.iter().find(|b| b.bar.inflate(6.0, 7.0).contains(pt)) {
             return QuickHit::Range(b.mac, b.bind, pt.x > b.bar.center().x);
@@ -333,6 +387,7 @@ fn card(doc: &Document, id: CardId, mapped: &[MacroRef], rect: Rect, folded: boo
         id,
         rect,
         title: if folded { rect } else { Rect::new(rect.x0, rect.y0, rect.x1, rect.y0 + TITLE_H) },
+        fold: None,
         large: None,
         power: None,
         body: Rect::ZERO,
@@ -350,7 +405,13 @@ fn card(doc: &Document, id: CardId, mapped: &[MacroRef], rect: Rect, folded: boo
         out.power = Some(Rect::new(x - 18.0, cy - 9.0, x, cy + 9.0));
         x -= 20.0;
     }
-    out.large = Some(Rect::new(x - 18.0, cy - 9.0, x, cy + 9.0));
+    let mut button = || {
+        x -= 20.0;
+        Rect::new(x + 2.0, cy - 9.0, x + 20.0, cy + 9.0)
+    };
+    out.large = Some(button());
+    out.fold = (!large).then(&mut button);
+    out.learn = module.is_none().then(&mut button);
     out.body = Rect::new(rect.x0, rect.y0 + TITLE_H, rect.x1 - 1.0, rect.y1);
     let b = out.body;
     if let Some(m) = module {
@@ -375,8 +436,9 @@ fn card(doc: &Document, id: CardId, mapped: &[MacroRef], rect: Rect, folded: boo
         }
         return out;
     }
-    let n = mapped.len() + 1;
-    let (rows, cols) = cells(n, b.height());
+    let n = mapped.len().max(1);
+    let cols = (((b.width() + 0.5) / CELL_W) as usize).max(n.div_ceil(rows_in(b.height()))).max(1);
+    let rows = n.div_ceil(cols);
     // the rows spread over the height, but stay together in a tall panel
     let ch = (b.height() / rows as f64).min(130.0);
     let y0 = b.y0 + (b.height() - ch * rows as f64) / 2.0;
@@ -387,7 +449,6 @@ fn card(doc: &Document, id: CardId, mapped: &[MacroRef], rect: Rect, folded: boo
         Rect::new(b.x0 + c * w, y, b.x0 + (c + 1.0) * w, y + CELL_H)
     };
     out.knobs = mapped.iter().enumerate().map(|(i, m)| (*m, cell(i))).collect();
-    out.learn = Some(cell(n - 1));
     out
 }
 
@@ -418,16 +479,13 @@ pub fn draw(
         return l;
     };
     let large = view.large.is_some_and(|(x, id)| x == t.id && l.cards.iter().any(|c| c.id == id));
-    p.clip(r, |p| {
+    let shown = if l.bar.is_some() { Rect::new(r.x0, r.y0, l.add.x0, r.y1) } else { r };
+    p.clip(shown, |p| {
         for card in &l.cards {
             if card.rect.x1 < r.x0 || card.rect.x0 > r.x1 {
                 continue;
             }
             draw_card(p, th, doc, t, view, learn, live, large, card);
-        }
-        if l.add.width() > 0.0 {
-            let ink = if l.add.contains(pointer) { c.text_max } else { c.text_secondary };
-            icons::draw(p, Icon::Plus, Rect::from_center_size(l.add.center(), (14.0, 14.0)), ink);
         }
         if let Some((id, x)) = view.drag
             && l.moved(id, x).is_some()
@@ -436,6 +494,15 @@ pub fn draw(
             p.rect(Rect::new(at - 1.0, r.y0, at + 1.0, r.y1), c.accent_primary);
         }
     });
+    if l.add.width() > 0.0 {
+        let ink = if l.add.contains(pointer) { c.text_max } else { c.text_secondary };
+        icons::draw(p, Icon::Plus, Rect::from_center_size(l.add.center(), (14.0, 14.0)), ink);
+    }
+    if let Some(b) = l.bar {
+        p.vline(l.add.x0, r.y0, r.y1, c.border_default);
+        let ink = if b.contains(pointer) { c.text_secondary } else { c.border_strong };
+        p.rect(Rect::new(b.x0, b.y1 - 4.0, b.x1, b.y1), ink);
+    }
     l
 }
 
@@ -481,18 +548,30 @@ fn draw_card(
     let cy = card.title.center().y + 1.0;
     square(p, cy);
     p.hline(r.x0, r.x1 - 1.0, card.title.y1 - 1.0, c.border_subtle);
-    let title = TextStyle::sans(12.0, if off { c.text_secondary } else { c.text_strong });
-    let w = p.text(r.x0 + 26.0, cy, name, &title, Align::Left);
-    if let Some(a) = card.large {
-        let icon = if large { Icon::ChevronDown } else { Icon::ChevronUp };
-        icons::draw(p, icon, Rect::from_center_size(a.center(), (10.0, 10.0)), c.text_secondary);
-        if learn && card.id.is_none() {
-            let room = a.x0 - 6.0 - (r.x0 + 34.0 + w);
-            p.text_fit(r.x0 + 34.0 + w, cy, "click a knob to map it", &TextStyle::sans(11.0, c.accent_primary), room);
-        } else if card.id.is_none() {
+    let end = [card.power, card.large, card.fold, card.learn].into_iter().flatten().map(|a| a.x0).fold(r.x1, f64::min);
+    let x = r.x0 + 26.0;
+    if learn && card.id.is_none() {
+        let st = TextStyle::sans(12.0, c.accent_primary);
+        p.text_fit(x, cy, "click a knob to map", &st, end - 4.0 - x);
+    } else {
+        let title = TextStyle::sans(12.0, if off { c.text_secondary } else { c.text_strong });
+        let w = (p.fonts.measure(name, &title) as f64).min(end - 4.0 - x);
+        p.text_fit(x, cy, name, &title, end - 4.0 - x);
+        if card.id.is_none() {
             // whose panel this is: the track's, whichever clip is picked
-            let room = a.x0 - 6.0 - (r.x0 + 34.0 + w);
-            p.text_fit(r.x0 + 34.0 + w, cy, &t.name, &TextStyle::sans(12.0, c.text_secondary), room);
+            let x = x + w + 8.0;
+            p.text_fit(x, cy, &t.name, &TextStyle::sans(12.0, c.text_secondary), end - 4.0 - x);
+        }
+    }
+    let shrink = if large { Icon::ChevronDown } else { Icon::ChevronUp };
+    let map = if learn { c.accent_primary } else { c.text_strong };
+    for (a, icon, ink) in [
+        (card.large, shrink, c.text_secondary),
+        (card.fold, Icon::ChevronLeft, c.text_secondary),
+        (card.learn, Icon::Plus, map),
+    ] {
+        if let Some(a) = a {
+            icons::draw(p, icon, Rect::from_center_size(a.center(), (10.0, 10.0)), ink);
         }
     }
     if let Some(a) = card.power {
@@ -564,17 +643,9 @@ fn draw_macros(p: &mut Painter<'_>, th: &Theme, doc: &Document, learn: bool, car
             p.rect(Rect::new(x - 1.5, b.bar.y0 - 3.0, x + 1.5, b.bar.y1 + 3.0), c.text_strong);
         }
     }
-    if let Some(cell) = card.learn {
-        let at = knob_center(cell);
-        let ink = if learn { c.accent_primary } else { c.text_disabled };
-        for k in 0..12 {
-            let a = k as f64 / 12.0 * std::f64::consts::TAU;
-            p.arc(at, KNOB * 0.38, a, std::f64::consts::TAU / 24.0, 1.2, ink);
-        }
-        icons::draw(p, Icon::Plus, Rect::from_center_size(at, (11.0, 11.0)), ink);
-        if card.knobs.is_empty() {
-            p.text(at.x, cell.y0 + 69.0, "map", &TextStyle::mono(10.5, ink), Align::Center);
-        }
+    if card.knobs.is_empty() {
+        let (at, st) = (card.body.center(), TextStyle::sans(12.0, c.text_secondary));
+        p.text(at.x, at.y, "+ maps a knob here", &st, Align::Center);
     }
 }
 

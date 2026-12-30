@@ -5922,6 +5922,8 @@ impl App {
             None if self.loop_drag.is_some_and(|d| matches!(d.part, LoopPart::Start | LoopPart::End)) => {
                 CursorIcon::EwResize
             }
+            None if matches!(self.quick_drag, Some(quick::QuickDrag::Width(..))) => CursorIcon::ColResize,
+            None if self.on_card_edge() => CursorIcon::ColResize,
             None if self.view == MainView::Arrange && self.palette.is_none() => {
                 match self.layout.as_ref().map(|l| l.hit_with(Some(self.history.doc()), self.cursor)) {
                     Some(Hit::ClipEdge { .. } | Hit::LoopStrip(LoopPart::Start | LoopPart::End, _)) => {

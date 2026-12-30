@@ -138,6 +138,20 @@ pub struct Track {
     /// macros; cards it does not name follow.
     #[serde(default, skip_serializing_if = "Vector::is_empty")]
     pub panel: Vector<Option<ModuleId>>,
+    /// How wide those cards are, for the ones sized or folded by hand.
+    #[serde(default, with = "entries", skip_serializing_if = "OrdMap::is_empty")]
+    pub panel_sizes: OrdMap<Option<ModuleId>, CardSize>,
+}
+
+/// How much of the quick-tweak panel a card takes.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CardSize {
+    /// Its width, `None` being as wide as suits it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<f32>,
+    /// Folded to a strip.
+    pub folded: bool,
 }
 
 /// A track's frozen render: its sources through its fx, before the strip,

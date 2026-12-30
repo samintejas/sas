@@ -1078,7 +1078,14 @@ mod quick {
         assert_eq!(order(h.doc(), t), [None, ids[1], ids[3], ids[4]]);
         assert_eq!(h.doc().cables_on(zone).count(), cables - 1);
         // folded, they all fit and the pictures share the room left
-        view.folded = [(t, ids[4])].into();
+        let fold = CardSize { folded: true, ..Default::default() };
+        let size = |sizes: &[(Option<ModuleId>, CardSize)]| Op::SetPanelSizes {
+            track: t,
+            sizes: sizes.iter().copied().collect(),
+        };
+        assert!(l.bar.is_some_and(|b| l.hit(b.center()) == QuickHit::Bar));
+        assert_eq!(l.add.x1, PANEL.x1, "the + stays in sight");
+        h.apply("fold", [size(&[(ids[4], fold)])]).unwrap();
         view.scroll = 1e9;
         let l = QuickLayout::new(h.doc(), Some(t), &view, PANEL);
         assert_eq!(l.cards[3].rect.width(), sat_ui::quick::FOLDED_W);
@@ -1086,6 +1093,17 @@ mod quick {
         assert_eq!(l.cards[1].rect.width(), l.cards[2].rect.width());
         assert_eq!(l.hit(l.cards[3].body.center()), QuickHit::Nothing);
         assert_eq!(l.hit(l.cards[3].rect.center()), QuickHit::Title(ids[4]));
+        // a card sized by hand keeps that; its edge is there to drag
+        let wide = |w| CardSize { width: Some(w), folded: false };
+        h.apply("size", [size(&[(ids[1], wide(500.0)), (None, wide(20.0)), (ids[4], fold)])]).unwrap();
+        let l = QuickLayout::new(h.doc(), Some(t), &view, PANEL);
+        assert_eq!(l.cards[1].rect.width(), 500.0);
+        let c = &l.cards[0];
+        assert!(c.rect.width() >= sat_ui::quick::MIN_W);
+        assert!(c.knobs.iter().all(|(_, r)| r.x1 <= c.rect.x1 && r.y1 <= c.rect.y1 + 1e-9), "every macro is in sight");
+        assert_eq!(l.hit(Point::new(c.rect.x1 - 2.0, c.rect.center().y)), QuickHit::Edge(None));
+        assert_eq!(l.hit(c.fold.unwrap().center()), QuickHit::Fold(None));
+        assert!(c.title.contains(c.learn.unwrap().center()), "the + takes no room from the macros");
         // a copy of the track keeps its cards as they stand
         let (copy, ops) = sat_ui::tracks::duplicate_track(h.doc(), t).unwrap();
         h.apply("copy", ops).unwrap();
@@ -1093,6 +1111,7 @@ mod quick {
             order(h.doc(), t).iter().map(|c| c.map(|m| h.doc().modules[&m].kind.clone())).collect()
         };
         assert_eq!(kinds(copy), kinds(t));
+        assert_eq!(h.doc().tracks[&copy].panel_sizes.len(), 3);
     }
 
     #[test]
