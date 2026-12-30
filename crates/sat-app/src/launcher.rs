@@ -143,6 +143,10 @@ impl App {
                 return;
             }
             SessionHit::Stop(t) => {
+                // an empty slot is its track's, like empty timeline
+                self.focus_track(t);
+                self.track_focus = true;
+                let doc = self.history.doc();
                 session::tracks_of(doc, t).into_iter().map(|t| (ColKey::Track(t), None, None)).collect()
             }
             SessionHit::Record(t, scene) => return self.record_slot(t, scene),

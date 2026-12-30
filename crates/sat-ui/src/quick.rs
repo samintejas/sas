@@ -489,6 +489,10 @@ fn draw_card(
         if learn && card.id.is_none() {
             let room = a.x0 - 6.0 - (r.x0 + 34.0 + w);
             p.text_fit(r.x0 + 34.0 + w, cy, "click a knob to map it", &TextStyle::sans(11.0, c.accent_primary), room);
+        } else if card.id.is_none() {
+            // whose panel this is: the track's, whichever clip is picked
+            let room = a.x0 - 6.0 - (r.x0 + 34.0 + w);
+            p.text_fit(r.x0 + 34.0 + w, cy, &t.name, &TextStyle::sans(12.0, c.text_secondary), room);
         }
     }
     if let Some(a) = card.power {

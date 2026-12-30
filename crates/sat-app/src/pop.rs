@@ -64,14 +64,16 @@ impl App {
     }
 
     /// The clip panel edits `module`, when it is one of the selected clip's
-    /// sources: clicking its card shows its editor.
+    /// sources: a click on its card turns the clip panel to it, a
+    /// double-click (`open`) opens that panel. A click leaves the track's
+    /// panel and the mixer where they are.
     pub fn edit_module(&mut self, module: ModuleId, open: bool) {
         let Some(clip) = self.arrange.selected_clip else { return };
         if !sat_modules::editing_sources(self.history.doc(), clip).iter().any(|(m, _)| *m == module) {
             return;
         }
         self.show_source(module);
-        if open || self.shell.is_some_and(|sl| sl.panel_open()) {
+        if open {
             self.panel = PanelView::Clip;
             self.dock.open_panel();
         }
@@ -213,5 +215,45 @@ mod tests {
         switch_view(&mut view, MainView::Arrange, &mut panel, &mut dock, &mut other);
         assert_eq!((panel, dock.panel_open), (PanelView::Mixer, false));
         assert_eq!(other, (PanelView::Quick, true));
+    }
+
+    /// The panel, the instrument and the fx are the track's: which of its
+    /// clips is picked changes only the notes on screen.
+    #[test]
+    fn the_panel_is_the_tracks_whatever_clip_is_picked() {
+        let d = sat_ui::demo::demo();
+        let project = crate::project::Project::new(None, "panel test".into(), 0);
+        let mut app = App::new(d.doc, project, Some(d.selected), d.sounds);
+        let doc = app.history.doc().clone();
+        let track = doc.tracks.values().find(|t| t.name == "lead").unwrap().id;
+        let clips: Vec<ClipId> = doc.clips_on(track).map(|c| c.id).collect();
+        assert!(clips.len() > 1);
+        app.open_editor();
+        app.panel = PanelView::Quick;
+        for c in clips {
+            app.select_clip(c);
+            assert_eq!((app.panel, app.arrange.selected_track), (PanelView::Quick, Some(track)));
+            let (source, _) = sat_modules::editing_sources(&doc, c)[0];
+            // one click on a source leaves the panel, two open its editor
+            app.edit_module(source, false);
+            assert_eq!(app.panel, PanelView::Quick);
+            app.edit_module(source, true);
+            assert_eq!(app.panel, PanelView::Clip);
+            app.panel = PanelView::Quick;
+        }
+        // an empty launcher slot is its track's too
+        let other = doc.tracks.values().find(|t| t.name == "808").unwrap().id;
+        app.session_hit(sat_ui::session::SessionHit::Stop(other), false, Point::ZERO);
+        assert_eq!(app.arrange.selected_track, Some(other));
+    }
+
+    #[test]
+    fn a_song_without_clips_opens_on_its_first_track() {
+        let mut doc = sat_ui::demo::demo().doc;
+        for c in doc.clips.keys().copied().collect::<Vec<_>>() {
+            sat_doc::apply(&mut doc, Op::RemoveClip { id: c }).unwrap();
+        }
+        let shown = crate::track_shown(&doc, None).expect("a track");
+        assert_eq!(doc.tracks[&shown].kind, TrackKind::Track);
     }
 }
