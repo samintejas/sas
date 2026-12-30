@@ -22,6 +22,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
+use crate::control::{self, is_control};
 use crate::latency::Line;
 use crate::plugged::{Late, Plugged};
 use crate::sampler::{Sample, Sampler};
@@ -209,7 +210,8 @@ pub enum VKind {
     Mixer,
     /// In: audio, cutoff mod. Out: audio. Params: mode, cutoff (Hz), res, mod amount (±1 = ±5 oct), key tracking.
     Filter,
-    /// In: gate. Out: env. Params: a, d, s, r.
+    /// In: gate. Out: env. Params: a, d, s, r, loop (> 0.5: while the gate
+    /// holds, it starts over when it reaches the sustain level).
     Adsr,
     /// In: audio, cv. Out: audio. Params: level (dB).
     Vca,
@@ -232,7 +234,8 @@ pub enum VKind {
     /// cv range (st).
     Quantize,
     /// In: signal (default noise), trigger (default the gate). Out: the
-    /// signal as it was at the last rising edge.
+    /// signal as it was at the last rising edge. Params: track (> 0.5: it
+    /// follows the signal while the trigger is high, and holds after).
     SampleHold,
     /// In: signal. Out: the signal, smoothed. Params: rise (s), fall (s).
     Slew,
@@ -247,10 +250,34 @@ pub enum VKind {
     /// In: a, b (default 0). Out: 1 while a > b + threshold, its inverse.
     /// Params: threshold.
     Compare,
-    /// In: a, b. Out: and, or, xor.
+    /// In: a, b. Out: and, or, xor, not a.
     Logic,
     /// In: clock, reset. Out: high with every `div`th clock pulse. Params: div.
     ClockDiv,
+    /// In: a, b (default the param). Out: what the mode makes of them.
+    /// Params: mode (add, subtract, multiply, divide, min, max, average,
+    /// distance, modulo, power, round to b, size, negate, 1 - a, sine), b.
+    Math,
+    /// In: a, b, pick (high: b; default the param). Out: the one picked.
+    /// Params: pick, fade (s) between them.
+    Switch,
+    /// In: gate, clock. Out: a gate made from it. Params: mode (0 one
+    /// length, 1 later, 2 a run of pulses, 3 waiting for the clock's next
+    /// pulse, or the time's), time (s), repeats, sync (> 0.5: the length in
+    /// place of the time, on the song's grid), length.
+    Pulse,
+    /// In: clock, reset. Out: the step (0-1), its number, high with the
+    /// clock on the last. Params: steps, order (up, down, both, random).
+    Count,
+    /// In: set, reset. Out: on, off. Params: toggle (> 0.5: a set while on
+    /// turns it off).
+    Latch,
+    /// In: gate. Out: the gate when it wins its draw, and when it loses.
+    /// Params: chance.
+    Chance,
+    /// In: audio. Out: its level, 0-1. Params: attack (s), release (s),
+    /// gain (dB).
+    Follower,
     /// In: audio, carrier (audio). Out: audio × carrier, blended. Params: mix.
     Ring,
     /// In: audio, fold mod. Out: folded audio. Params: fold, bias, mod amount.
@@ -297,29 +324,29 @@ impl VModule {
 
 /// Per-voice state of one module.
 #[derive(Debug, Clone, Copy, Default)]
-struct ModState {
-    osc: Osc,
+pub(crate) struct ModState {
+    pub(crate) osc: Osc,
     svf: Svf,
     adsr: Adsr,
-    noise: Noise,
+    pub(crate) noise: Noise,
     color: NoiseColor,
     /// Held or smoothed values.
-    a: f32,
-    b: f32,
+    pub(crate) a: f32,
+    pub(crate) b: f32,
     /// A counter (clock div pulses, trigger samples left, started flag).
-    n: u32,
+    pub(crate) n: u32,
     /// The last input was high (for rising edges).
-    hi: bool,
-    hi2: bool,
+    pub(crate) hi: bool,
+    pub(crate) hi2: bool,
 }
 
 /// Is a control signal high?
-fn high(x: f32) -> bool {
+pub(crate) fn high(x: f32) -> bool {
     x > 0.0
 }
 
 /// One-pole smoothing coefficient that gets about 99% of the way in `secs`.
-fn smooth_coef(secs: f32, sr: f32) -> f32 {
+pub(crate) fn smooth_coef(secs: f32, sr: f32) -> f32 {
     (-4.6 / (secs.max(1e-5) * sr)).exp()
 }
 
@@ -1925,7 +1952,7 @@ fn vco(st: &mut ModState, shape: Shape, inc: f32, pm: f32, pw: f32, sync: Option
 /// One sample of an lfo; `now` is the song and `k` the sample in it, `note`
 /// the voice's note.
 #[allow(clippy::too_many_arguments)]
-fn lfo(
+pub(crate) fn lfo(
     st: &mut ModState,
     p: &[f32; MAX_PARAMS],
     rate: f32,
@@ -1967,7 +1994,14 @@ fn lfo(
 }
 
 /// One sample of a random module (see [`lfo`]).
-fn random(st: &mut ModState, p: &[f32; MAX_PARAMS], now: &SongAt, k: usize, note: u64, sr: f32) -> (f32, f32, f32) {
+pub(crate) fn random(
+    st: &mut ModState,
+    p: &[f32; MAX_PARAMS],
+    now: &SongAt,
+    k: usize,
+    note: u64,
+    sr: f32,
+) -> (f32, f32, f32) {
     let sync = p[2].round() as i32;
     if sync == 2 {
         let (n, at) = now.cycle(p[3], k);
@@ -2128,6 +2162,7 @@ fn run_patch(
             };
             let st = &mut v.st[i];
             let ins = |j: usize, d: f32| reg(&v.regs, m.ins[j], d);
+            let mut fourth = 0.0;
             let (o0, o1, o2) = match m.kind {
                 VKind::NoteIn => (pitch, g, v.vel),
                 VKind::CvIn => {
@@ -2157,7 +2192,7 @@ fn run_patch(
                     (st.svf.process_g(ins(0, 0.0), Svf::g(hz, sr), p[2], Mode::from_index(p[0])), 0.0, 0.0)
                 }
                 VKind::Adsr => {
-                    let ap = AdsrParams { a: p[0], d: p[1], s: p[2], r: p[3] };
+                    let ap = AdsrParams { a: p[0], d: p[1], s: p[2], r: p[3], looped: p[4] > 0.5 };
                     let e = st.adsr.next(ins(0, g) > 0.5, &ap, sr);
                     alive |= !st.adsr.done();
                     (e, 0.0, 0.0)
@@ -2195,7 +2230,7 @@ fn run_patch(
                 VKind::SampleHold => {
                     let x = if m.ins[0] == NONE { st.noise.sample() } else { ins(0, 0.0) };
                     let t = high(ins(1, g));
-                    if t && !st.hi {
+                    if t && (!st.hi || p[0] > 0.5) {
                         st.a = x;
                     }
                     st.hi = t;
@@ -2255,6 +2290,19 @@ fn run_patch(
                     let at = place(vi, nv);
                     (ins(0, 0.0) + p[0] * at, at, 0.0)
                 }
+                VKind::Math
+                | VKind::Switch
+                | VKind::Pulse
+                | VKind::Count
+                | VKind::Latch
+                | VKind::Chance
+                | VKind::Follower => {
+                    let aux = &mut aux[plan.aux[i] as usize..];
+                    let aux = &mut aux[..aux_of(m.kind)];
+                    let y = control::step(m.kind, st, aux, p, ins, |j| m.ins[j] != NONE, now, k, sr);
+                    fourth = y[3];
+                    (y[0], y[1], y[2])
+                }
                 VKind::CvToNotes => (0.0, 0.0, 0.0),
                 VKind::BackIn => {
                     let b = |j: usize| back.get(p[j] as usize).copied().filter(|_| p[j] >= 0.0).unwrap_or(0.0);
@@ -2268,6 +2316,8 @@ fn run_patch(
                     (c[2], c[3])
                 }
                 VKind::Clock => (clock(p, now, k)[3], 0.0),
+                VKind::Logic => (if high(reg(&v.regs, m.ins[0], 0.0)) { 0.0 } else { 1.0 }, 0.0),
+                _ if is_control(m.kind) => (fourth, 0.0),
                 _ => (0.0, 0.0),
             };
             let (o5, o6) = if m.kind == VKind::NoteIn { (t[1], t[2]) } else { (0.0, 0.0) };
@@ -2331,6 +2381,7 @@ fn aux_of(k: VKind) -> usize {
     match k {
         VKind::Wavetable | VKind::Unison => osc::UNISON_AUX,
         VKind::Pluck => osc::STRING_AUX,
+        VKind::Pulse => control::PULSE_AUX,
         _ => 0,
     }
 }
@@ -3227,7 +3278,7 @@ fn run_module(
             for k in s0..s1 {
                 let p = params(patch, i, m, sc, k);
                 let g = if sc.gate[k] { 1.0 } else { 0.0 };
-                let ap = AdsrParams { a: p[0], d: p[1], s: p[2], r: p[3] };
+                let ap = AdsrParams { a: p[0], d: p[1], s: p[2], r: p[3], looped: p[4] > 0.5 };
                 let e = st.adsr.next(reg_at(sc, m.ins[0], k, g) > 0.5, &ap, sr);
                 sc.alive[k] |= !st.adsr.done();
                 for (j, o) in [e, 0.0, 0.0].into_iter().enumerate() {
@@ -3260,10 +3311,10 @@ fn run_module(
             };
             (q, trig, 0.0)
         }),
-        VKind::SampleHold => each!(|k, _p, ins, g| {
+        VKind::SampleHold => each!(|k, p, ins, g| {
             let x = if m.ins[0] == NONE { st.noise.sample() } else { ins(0, 0.0) };
             let t = high(ins(1, g));
-            if t && !st.hi {
+            if t && (!st.hi || p[0] > 0.5) {
                 st.a = x;
             }
             st.hi = t;
@@ -3294,11 +3345,31 @@ fn run_module(
             let gt = ins(0, 0.0) > ins(1, 0.0) + p[0];
             (if gt { 1.0 } else { 0.0 }, if gt { 0.0 } else { 1.0 }, 0.0)
         }),
-        VKind::Logic => each!(|k, _p, ins, _g| {
-            let (a, b) = (high(ins(0, 0.0)), high(ins(1, 0.0)));
+        VKind::Logic => {
             let f = |x: bool| if x { 1.0 } else { 0.0 };
-            (f(a && b), f(a || b), f(a ^ b))
-        }),
+            for k in s0..s1 {
+                let (a, b) = (high(reg_at(sc, m.ins[0], k, 0.0)), high(reg_at(sc, m.ins[1], k, 0.0)));
+                for (j, o) in [f(a && b), f(a || b), f(a ^ b), f(!a)].into_iter().enumerate() {
+                    if m.outs[j] != NONE {
+                        sc.regs[m.outs[j] as usize][k] = o;
+                    }
+                }
+            }
+        }
+        VKind::Math | VKind::Switch | VKind::Pulse | VKind::Count | VKind::Latch | VKind::Chance | VKind::Follower => {
+            let aux = &mut aux[plan.aux[i] as usize..];
+            let aux = &mut aux[..aux_of(m.kind)];
+            for k in s0..s1 {
+                let p = params(patch, i, m, sc, k);
+                let ins = |j: usize, d: f32| reg_at(sc, m.ins[j], k, d);
+                let y = control::step(m.kind, st, aux, &p, ins, |j| m.ins[j] != NONE, &sc.song, k, sr);
+                for (j, o) in y.into_iter().enumerate() {
+                    if m.outs[j] != NONE {
+                        sc.regs[m.outs[j] as usize][k] = o;
+                    }
+                }
+            }
+        }
         VKind::ClockDiv => each!(|k, p, ins, _g| {
             let reset = high(ins(1, 0.0));
             if reset && !st.hi2 {
@@ -3484,6 +3555,42 @@ mod tests {
             let (a, b) = both_ways(p, chord(130, 6_000), 40_000);
             assert!(a.iter().any(|x| *x != 0.0));
             assert_eq!(a, b, "{sync} {len}");
+        }
+    }
+
+    #[test]
+    fn control_modules_run_the_same_both_ways() {
+        for mode in 0..4 {
+            let mut p = simple_patch();
+            let m = |kind, ins: &[u8], outs: &[u8], params: &[f32]| {
+                let mut m = VModule::new(kind);
+                m.ins[..ins.len()].copy_from_slice(ins);
+                m.outs[..outs.len()].copy_from_slice(outs);
+                m.params[..params.len()].copy_from_slice(params);
+                m
+            };
+            let song = (mode % 2) as f32;
+            let len = sat_dsp::sync::length("1/32");
+            let new = [
+                m(VKind::Lfo, &[], &[6, 7], &[23.0, 3.0, 1.0]),
+                m(VKind::Pulse, &[7], &[8], &[mode as f32, 0.012, 3.0, song, len]),
+                m(VKind::Count, &[8], &[9, 10, 11], &[5.0, mode as f32]),
+                m(VKind::Latch, &[8, 11], &[12, 13], &[song]),
+                m(VKind::Chance, &[8], &[14, 15], &[0.5]),
+                m(VKind::Logic, &[14, 12], &[16, 17, 18, 19], &[]),
+                m(VKind::SampleHold, &[6, 19], &[20], &[song]),
+                m(VKind::Math, &[9, 20], &[21], &[mode as f32]),
+                m(VKind::Switch, &[21, 15, 13], &[22], &[0.0, 0.003]),
+                m(VKind::Follower, &[22], &[23], &[0.002, 0.03, 3.0]),
+            ];
+            p.mods[1].ins[1] = 23;
+            p.mods[1].params[3] = 0.5;
+            let env = p.mods.iter_mut().find(|m| m.kind == VKind::Adsr).unwrap();
+            env.params[4] = song;
+            p.mods.splice(1..1, new);
+            let (a, b) = both_ways(p, chord(130, 6_000), 40_000);
+            assert!(a.iter().any(|x| *x != 0.0));
+            assert_eq!(a, b, "{mode}");
         }
     }
 

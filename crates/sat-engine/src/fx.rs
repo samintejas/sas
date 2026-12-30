@@ -2,16 +2,17 @@
 //! over stereo registers, processing the track's audio in place before the
 //! mixer strip. Everything is allocated in [`Fx::new`].
 
-use sat_dsp::db_gain;
 use sat_dsp::fx::{
     Chorus, Comp, Crush, Delay, Drive, Eq, Filter, FilterDelay, Flanger, Gate, Hall, Limiter, Phaser, Reverb, RingMod,
     Tremolo, Utility,
 };
 use sat_dsp::sync::SongAt;
+use sat_dsp::{Noise, db_gain};
 
 use std::sync::Arc;
 
-use crate::instrument::{MAX_ROUTES, MOD_TICK, ModTap, NONE, Returns, Route, Taps};
+use crate::control;
+use crate::instrument::{MAX_ROUTES, MOD_TICK, ModState, ModTap, NONE, Returns, Route, Taps, VKind, lfo, random};
 use crate::latency::Line;
 use crate::schedule::Buf;
 use crate::transport::{PlugEvent, Transport};
@@ -23,6 +24,9 @@ pub const MAX_FX: usize = 24;
 pub const MAX_FX_REGS: usize = 32;
 /// Parameter slots per fx module; the last is the bypass switch.
 pub const FX_PARAMS: usize = 10;
+/// Added to a register's number in [`Route::src`] and [`Route::via`] to read
+/// it rather than a signal of the patch (see [`Fx::with_routes`]).
+pub const OWN_SIGNAL: u8 = 128;
 /// Parameters an [`External`] processor is given.
 const EXTERNAL_PARAMS: usize = 7;
 
@@ -82,6 +86,11 @@ pub enum FxKind {
     BusRecv,
     /// Passes audio through and shows it (see [`Fx::watch`]).
     Watch,
+    /// A modulator: a [`VKind::Lfo`], [`VKind::Random`] or
+    /// [`VKind::Follower`], with its inputs, outputs and parameters (its
+    /// sync is > 0.5 for the song). Its outputs move knobs (see
+    /// [`Fx::with_routes`]) and go wherever audio does.
+    Mod(VKind),
 }
 
 /// Audio processing that lives outside the engine, such as a plugin in a
@@ -146,6 +155,7 @@ enum State {
     RingMod(RingMod),
     External(Ext),
     Watch(Arc<Watch>),
+    Mod(Box<ModState>),
 }
 
 /// A boxed [`External`] that the derives can handle.
@@ -184,6 +194,7 @@ impl State {
             FxKind::Utility => State::Utility(Utility),
             FxKind::RingMod => State::RingMod(RingMod::default()),
             FxKind::Watch => State::Watch(Arc::default()),
+            FxKind::Mod(_) => State::Mod(Box::default()),
             _ => State::None,
         }
     }
@@ -210,6 +221,8 @@ pub struct Fx {
     routes: Vec<Route>,
     /// The modules' own parameter values while routes move them.
     base: Vec<[f32; FX_PARAMS]>,
+    /// What each register held at the last sample run, for its own routes.
+    last: [f32; MAX_FX_REGS],
     /// Live knob positions of the moved knobs, one row per (module, param).
     knobs: Option<Arc<ModTap>>,
     /// Where it sends signals back to the track's patch, and the register
@@ -269,7 +282,17 @@ impl Fx {
             waits: mods.iter().map(|_| Default::default()).collect(),
             held: [buf(), buf()],
             dry: mods.iter().map(|_| Line::default()).collect(),
-            states: mods.iter().map(|m| State::new(m.kind, sr)).collect(),
+            states: mods
+                .iter()
+                .map(|m| {
+                    let mut s = State::new(m.kind, sr);
+                    if let State::Mod(st) = &mut s {
+                        // two randoms draw their own numbers
+                        st.noise = Noise::new((m.key as u32) ^ (m.key >> 32) as u32);
+                    }
+                    s
+                })
+                .collect(),
             regs: (0..nregs).map(|_| buf()).collect(),
             base: vec![[0.0; FX_PARAMS]; mods.len()],
             mods,
@@ -279,6 +302,7 @@ impl Fx {
             taps: None,
             imports: Vec::new(),
             routes: Vec::new(),
+            last: [0.0; MAX_FX_REGS],
             knobs: None,
             returns: None,
             sends: Vec::new(),
@@ -417,18 +441,26 @@ impl Fx {
     /// `imports` fill registers (signal, register; a register past the
     /// modules' own is added), `routes` move knobs (their `src` and `via`
     /// are signal indices, `module` a slot).
-    pub fn with_taps(mut self, taps: Arc<Taps>, imports: Vec<(u8, u8)>, mut routes: Vec<Route>) -> Fx {
+    pub fn with_taps(mut self, taps: Arc<Taps>, imports: Vec<(u8, u8)>, routes: Vec<Route>) -> Fx {
         let max_block = self.input.l.len();
         let need = imports.iter().map(|(_, r)| *r as usize + 1).max().unwrap_or(0).min(MAX_FX_REGS);
         while self.regs.len() < need {
             self.regs.push(Buf { l: vec![0.0; max_block], r: vec![0.0; max_block] });
         }
         self.imports = imports.into_iter().filter(|(_, r)| (*r as usize) < self.regs.len()).collect();
+        self.taps = Some(taps);
+        self.with_routes(routes)
+    }
+
+    /// The same node with `routes` moving its knobs: from the patch's
+    /// signals (see [`Fx::with_taps`]), and from its own registers, with
+    /// [`OWN_SIGNAL`] added to the register in `src` and `via`. Those are
+    /// read as the last samples run left them.
+    pub fn with_routes(mut self, mut routes: Vec<Route>) -> Fx {
         routes.retain(|r| (r.module as usize) < self.mods.len() && (r.param as usize) < FX_PARAMS - 1);
         routes.sort_by_key(|r| (r.module, r.param));
         self.knobs = (!routes.is_empty()).then(|| Arc::new(ModTap::default()));
         self.routes = routes;
-        self.taps = Some(taps);
         self
     }
 
@@ -484,6 +516,9 @@ impl Fx {
     /// and kind). Swaps buffers rather than copying them; allocation-free.
     pub fn adopt(&mut self, old: &mut Fx) {
         self.song = old.song;
+        if self.mods.iter().map(|m| (m.key, m.outs)).eq(old.mods.iter().map(|m| (m.key, m.outs))) {
+            self.last = old.last;
+        }
         for i in 0..self.mods.len() {
             let (key, kind) = (self.mods[i].key, self.mods[i].kind);
             if let Some(j) = old.mods.iter().position(|m| m.key == key && m.kind == kind)
@@ -609,6 +644,9 @@ impl Fx {
             self.modulate(a);
             self.run(out, a, n, &song.moved((a - off) as f64, self.sr as f64));
             a += n;
+            for (x, b) in self.last.iter_mut().zip(&self.regs) {
+                *x = (b.l[a - 1] + b.r[a - 1]) * 0.5;
+            }
         }
         for (m, b) in self.mods.iter_mut().zip(&self.base) {
             m.params = *b;
@@ -617,7 +655,12 @@ impl Fx {
 
     /// Sets the routed knobs from their bases and the signals at sample `k`.
     fn modulate(&mut self, k: usize) {
-        let Some(taps) = &self.taps else { return };
+        let taps = self.taps.as_deref();
+        let last = &self.last;
+        let signal = |src: u8| match src.checked_sub(OWN_SIGNAL) {
+            Some(reg) => last.get(reg as usize).copied().unwrap_or(0.0),
+            None => taps.map_or(0.0, |t| t.get(src as usize, k)),
+        };
         let mut j = 0;
         let mut row = 0;
         while j < self.routes.len() {
@@ -626,8 +669,8 @@ impl Fx {
             let mut pos = first.curve.pos(self.base[m][p]);
             while j < self.routes.len() && self.routes[j].module as usize == m && self.routes[j].param as usize == p {
                 let q = &self.routes[j];
-                let x = taps.get(q.src as usize, k) * q.scale + q.offset;
-                let via = if q.via == NONE { 1.0 } else { taps.get(q.via as usize, k) };
+                let x = signal(q.src) * q.scale + q.offset;
+                let via = if q.via == NONE { 1.0 } else { signal(q.via) };
                 pos += q.depth * x * via;
                 j += 1;
             }
@@ -652,6 +695,12 @@ impl Fx {
             FxKind::Chorus | FxKind::Flanger => 5,
             FxKind::Phaser => 6,
             FxKind::FilterDelay => 7,
+            // the voices' modules can restart with a note too: there is none
+            FxKind::Mod(k) => {
+                let at = if k == VKind::Lfo { 3 } else { 2 };
+                p[at] = if k != VKind::Follower && p[at] > 0.5 { 2.0 } else { p[at] };
+                return p;
+            }
             _ => return p,
         };
         if p[at] < 0.5 || len == 0 {
@@ -750,6 +799,32 @@ impl Fx {
                         }
                     }
                 }
+                FxKind::Mod(kind) => {
+                    let State::Mod(st) = &mut self.states[i] else { continue };
+                    let (a, b) = (input(0), input(1));
+                    for k in r.clone() {
+                        let ins = |j: usize| {
+                            let b = if j == 0 { a } else { b };
+                            (b.l[k] + b.r[k]) * 0.5
+                        };
+                        let y = match kind {
+                            _ if bypass => (0.0, 0.0, 0.0),
+                            VKind::Lfo => lfo(st, p, ins(0), ins(1), &self.now, k, 0, sr),
+                            VKind::Random => random(st, p, &self.now, k, 0, sr),
+                            _ => {
+                                // the louder side
+                                let x = if a.l[k].abs() > a.r[k].abs() { a.l[k] } else { a.r[k] };
+                                let y = control::step(kind, st, &mut [], p, |_, _| x, |_| true, &self.now, k, sr);
+                                (y[0], y[1], y[2])
+                            }
+                        };
+                        for (o, y) in o.iter_mut().zip([y.0, y.1]) {
+                            if !o.l.is_empty() {
+                                (o.l[k], o.r[k]) = (y, y);
+                            }
+                        }
+                    }
+                }
                 FxKind::Merge => {
                     if !o[0].l.is_empty() {
                         let (a, b) = (input(0), input(1));
@@ -816,7 +891,7 @@ impl Fx {
                             }
                             State::External(e) => e.0.process(l, rr, &p[..EXTERNAL_PARAMS], &[], song),
                             State::Watch(w) => w.write(l, rr),
-                            State::None => {}
+                            State::Mod(_) | State::None => {}
                         }
                     }
                 }
@@ -1063,5 +1138,36 @@ mod tests {
             assert!((a[10_240 + k] - b[k]).abs() < 0.02 || k < 2_000, "{k}");
         }
         assert!(a[18_000] < 0.05 && a[6_000] > 0.95);
+    }
+
+    #[test]
+    fn modulators_among_the_effects_move_their_knobs() {
+        let l = vec![0.5f32; 48_000];
+        // an lfo at 2 Hz, then a follower on the input, on the out's level
+        for kind in [VKind::Lfo, VKind::Follower] {
+            let mut m = FxModule::new(FxKind::Mod(kind), 3);
+            match kind {
+                VKind::Lfo => m.params[..3].copy_from_slice(&[2.0, 3.0, 1.0]),
+                _ => {
+                    m.ins[0] = 0;
+                    m.params[..3].copy_from_slice(&[0.001, 0.1, 0.0]);
+                }
+            }
+            m.outs = [5, 6];
+            let mut mods = chain(None);
+            let to = mods.len();
+            mods.insert(to - 1, m);
+            let curve = crate::ModCurve { min: -60.0, max: 6.0, log: false, whole: false };
+            let route = Route::new(to as u8, 0, 5 + OWN_SIGNAL, -0.5, curve);
+            let flat = run(&mut Fx::new(mods.clone(), 48_000.0, 64), &l, &l);
+            assert!((flat.l[40_000] - 0.5).abs() < 1e-3);
+            let moved = run(&mut Fx::new(mods, 48_000.0, 64).with_routes(vec![route]), &l, &l);
+            let (first, second) = (moved.l[6_000], moved.l[18_000]);
+            match kind {
+                // up its half, down the other
+                VKind::Lfo => assert!(first < 0.1 && second > 0.4, "{first} {second}"),
+                _ => assert!(first < 0.2 && second < 0.2, "{first} {second}"),
+            }
+        }
     }
 }

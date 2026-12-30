@@ -19,6 +19,7 @@
 
 mod automation;
 mod bus;
+mod control;
 mod fx;
 mod instrument;
 mod latency;
@@ -44,7 +45,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 pub use automation::{AutoCurve, AutoPoint, Automation};
 pub use bus::{BUS_DELAY, BUSES, Buses, MAX_BUS_SENDS};
-pub use fx::{External, FX_PARAMS, Fx, FxKind, FxModule, MAX_FX, MAX_FX_REGS};
+pub use fx::{External, FX_PARAMS, Fx, FxKind, FxModule, MAX_FX, MAX_FX_REGS, OWN_SIGNAL};
 pub use instrument::{
     ANY_FEED, BACK_DELAY, CV_FEED, FEEDBACK_DELAY, Instrument, Keys, LiveKnob, MAX_BACK, MAX_BUS_READS, MAX_EXPORTS,
     MAX_FEEDBACK, MAX_LANES, MAX_LAYERS, MAX_MODS, MAX_OUTS, MAX_PARAMS, MAX_REGS, MAX_ROUTES, MAX_VOICES, MOD_TICK,

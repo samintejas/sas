@@ -1545,3 +1545,37 @@ fn signals_can_be_looked_at_without_changing_the_sound() {
     s.h.undo();
     assert!(s.h.doc().modules.contains_key(&pin));
 }
+
+#[test]
+fn an_lfo_among_the_effects_moves_an_effects_knob() {
+    use sat_modules::fx;
+    let mut s = song();
+    let grid = s.h.doc().tracks[&s.bass].fx_zones[0];
+    let (eq, ops) = fx::insert(s.h.doc(), grid, fx::EQ);
+    s.h.apply("eq", ops).unwrap();
+    let before = render(s.h.doc(), 24_000);
+    let (lfo, ops) = fx::insert(s.h.doc(), grid, fx::FX_LFO);
+    s.h.apply("lfo", ops).unwrap();
+    let (follow, ops) = fx::insert(s.h.doc(), grid, fx::FX_FOLLOWER);
+    s.h.apply("follower", ops).unwrap();
+    assert_eq!(render(s.h.doc(), 24_000), before, "beside the chain they change nothing");
+    for (from, port) in [(lfo, "out"), (follow, "env")] {
+        let id = ModRouteId::new();
+        let route = ModRoute::new(id, grid, PortRef::new(from, port), eq, "low", 0.8);
+        s.h.apply("route", [Op::SetModRoute { id, route: Some(route) }]).unwrap();
+        let after = render(s.h.doc(), 24_000);
+        let diff = after.0.iter().zip(&before.0).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+        assert!(diff > 0.01, "{port}: {diff}");
+        assert_eq!(render(s.h.doc(), 24_000), after, "deterministic");
+        // and the knob shows it
+        let c = compile(s.h.doc(), SR, BLOCK).unwrap();
+        let (mut e, mut h) = engine(c.schedule.clone(), 0);
+        h.send(Command::Play).unwrap();
+        let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+        for _ in 0..12_000 / BLOCK {
+            e.process(&mut l, &mut r);
+        }
+        assert_eq!(c.live_mod(eq, "low").len(), 1);
+        s.h.apply("off", [Op::SetModRoute { id, route: None }]).unwrap();
+    }
+}

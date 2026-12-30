@@ -38,9 +38,9 @@ use sat_engine::{
     AudioClipSegs, AudioPlayer, AudioSeg, AutoClips, AutoCurve, AutoPoint, AutoSpan, Automation, Buses, ClipAuto,
     ClipEnvelope, Command, FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel, Instrument, Keys, LaunchAt, MAX_BACK,
     MAX_BUS_READS, MAX_EXPORTS, MAX_FX, MAX_FX_REGS, MAX_LANES, MAX_MODS, MAX_OUTS, MAX_PARAMS, MAX_REGS, Meter,
-    ModCurve, ModTap, Monitor, MonitorMode, NONE, NodeId, NodeKind, NoteEvent, Param, ParamAuto, ParamMod, Patch,
-    Returns, Route, Sample, Schedule, ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, Taps, VKind, VModule,
-    WarpMap, Watch, Wave, db_to_gain,
+    ModCurve, ModTap, Monitor, MonitorMode, NONE, NodeId, NodeKind, NoteEvent, OWN_SIGNAL, Param, ParamAuto, ParamMod,
+    Patch, Returns, Route, Sample, Schedule, ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, Taps, VKind,
+    VModule, WarpMap, Watch, Wave, db_to_gain,
 };
 use sat_modules::instrument as ins;
 use sat_modules::{bus, rack};
@@ -759,6 +759,13 @@ fn vkind(kind: &str) -> Option<VKind> {
         ins::LOGIC => VKind::Logic,
         ins::CLOCK => VKind::Clock,
         ins::CLOCK_DIV => VKind::ClockDiv,
+        ins::MATH => VKind::Math,
+        ins::SWITCH => VKind::Switch,
+        ins::PULSE => VKind::Pulse,
+        ins::COUNT => VKind::Count,
+        ins::LATCH => VKind::Latch,
+        ins::CHANCE_GATE => VKind::Chance,
+        ins::FOLLOWER => VKind::Follower,
         ins::RING => VKind::Ring,
         ins::FOLD => VKind::Fold,
         ins::SPREAD => VKind::Spread,
@@ -774,7 +781,7 @@ fn param_values(doc: &Document, m: &Module) -> [f32; MAX_PARAMS] {
     for (i, s) in sat_modules::params_of(&m.kind).iter().take(MAX_PARAMS).enumerate() {
         v[i] = s.clamp(m.params.get(s.key).copied().unwrap_or(s.default));
     }
-    if m.kind == ins::RANDOM {
+    if m.kind == ins::RANDOM || m.kind == sat_modules::fx::FX_RANDOM {
         // what its values on the song's grid are drawn from
         v[4] = (m.id.0.as_u128() as u32 >> 8) as f32;
     }
@@ -1259,6 +1266,9 @@ fn fx_kind(kind: &str) -> Option<FxKind> {
         f::RING_MOD => FxKind::RingMod,
         f::PLUGIN => FxKind::External,
         f::FX_SEND => FxKind::BusSend,
+        f::FX_LFO => FxKind::Mod(VKind::Lfo),
+        f::FX_RANDOM => FxKind::Mod(VKind::Random),
+        f::FX_FOLLOWER => FxKind::Mod(VKind::Follower),
         f::FX_RECEIVE => FxKind::BusRecv,
         k if f::shows_audio(k) => FxKind::Watch,
         _ => return None,
@@ -1359,14 +1369,23 @@ fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild>
     }
     // knobs the patch's signals move
     let mut routes = Vec::new();
+    // a signal of the patch, or an output here
+    let signal = |p: &PortRef| {
+        link.index(p).or_else(|| {
+            let i = slots.iter().position(|m| *m == p.module)?;
+            let outs = sat_modules::ports(&doc.modules[&p.module].kind).iter().filter(|q| !q.input);
+            let reg = out[i].outs[outs.map(|q| q.key).position(|k| k == p.port).filter(|k| *k < 2)?];
+            (reg != NONE).then(|| reg + OWN_SIGNAL)
+        })
+    };
     for r in doc.routes_on(grid) {
-        let (Some(src), Some(to)) = (link.index(&r.from), slots.iter().position(|m| *m == r.module)) else { continue };
+        let (Some(src), Some(to)) = (signal(&r.from), slots.iter().position(|m| *m == r.module)) else { continue };
         let specs = sat_modules::params_of(&doc.modules[&r.module].kind);
         let Some(param) = specs.iter().take(FX_PARAMS - 1).position(|s| s.key == r.param) else { continue };
         let spec = &specs[param];
         let curve = ModCurve { min: spec.min, max: spec.max, log: spec.log(), whole: spec.whole() };
         let (scale, offset) = polarity(doc, r);
-        let via = r.via.as_ref().and_then(|v| link.index(v)).unwrap_or(NONE);
+        let via = r.via.as_ref().and_then(signal).unwrap_or(NONE);
         routes.push(Route { module: to as u8, param: param as u8, src, depth: r.depth, curve, scale, offset, via });
     }
     // outputs sent back to the patch
@@ -2332,10 +2351,11 @@ fn compile_inner(
                     params.insert(target, (id, param, Conv::Same));
                 }
                 let mut fx = Fx::new(chain, sample_rate, max_block);
-                if let Some(t) = &link.taps
-                    && (!imports.is_empty() || !routes.is_empty())
-                {
-                    fx = fx.with_taps(t.clone(), imports, routes);
+                if !imports.is_empty() || !routes.is_empty() {
+                    fx = match &link.taps {
+                        Some(t) => fx.with_taps(t.clone(), imports, routes),
+                        None => fx.with_routes(routes),
+                    };
                     if let Some(tap) = fx.knobs() {
                         let mut keys: Vec<(u8, u8)> = fx.route_keys().collect();
                         keys.dedup();

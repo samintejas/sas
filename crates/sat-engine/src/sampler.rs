@@ -234,7 +234,7 @@ impl Sampler {
         let mode = PlayMode::from_index(p[4]);
         let level = db_gain(p[0]);
         let sens = p[7].clamp(0.0, 1.0);
-        let ap = AdsrParams { a: p[5].max(0.0005), d: 0.001, s: 1.0, r: p[6].max(0.002) };
+        let ap = AdsrParams { a: p[5].max(0.0005), d: 0.001, s: 1.0, r: p[6].max(0.002), looped: false };
         let ls = (p[8].clamp(0.0, 1.0) as f64 * n).floor().min(n - 1.0);
         let xf = XFADE.min(((n - ls) / 4.0).floor()).max(0.0);
         let (mut l, mut r) = (0.0, 0.0);
