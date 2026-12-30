@@ -309,6 +309,7 @@ mod tests {
             plugin_knobs: Default::default(),
             slices: Default::default(),
             text: String::new(),
+            watch: None,
         }
     }
 

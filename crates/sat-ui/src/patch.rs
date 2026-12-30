@@ -10,10 +10,11 @@ use std::collections::HashMap;
 use sat_doc::*;
 use sat_modules::{PortKind, PortSpec};
 use sat_theme::{Rgba, Theme};
-use vello::kurbo::{Point, Rect, Vec2};
+use vello::kurbo::{BezPath, ParamCurveNearest, Point, Rect, Vec2};
 
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Painter, TextStyle};
+use crate::signals::{self, Hover, Tile};
 
 /// Width of a module card.
 pub const CARD_W: f64 = 172.0;
@@ -29,6 +30,8 @@ pub const PORT_H: f64 = 22.0;
 pub const PARAM_H: f64 = 20.0;
 /// How close (px) a click must be to a port.
 pub const PORT_GRAB: f64 = 9.0;
+/// How close (px) the pointer must be to a cable to see its signal.
+pub const CABLE_GRAB: f64 = 6.0;
 /// Canvas margin before module position (0, 0).
 pub const MARGIN: f64 = 24.0;
 /// What the grid view shows besides the document.
@@ -66,6 +69,11 @@ impl PatchView {
     pub fn zoom(&self) -> f64 {
         if self.zoom <= 0.0 { 1.0 } else { self.zoom.clamp(ZOOM_MIN, ZOOM_MAX) }
     }
+}
+
+/// The modules of `zone` the patch shows (not the scopes pinned to the panel).
+fn modules_on(doc: &Document, zone: ZoneId) -> impl Iterator<Item = &Module> {
+    doc.modules_on(zone).filter(|m| m.kind != sat_modules::fx::SIGNAL)
 }
 
 /// The zoom and scroll that fit every module of `track` into a canvas of
@@ -109,7 +117,7 @@ pub fn tidy(doc: &Document, track: TrackId) -> Vec<Op> {
                 _ => None,
             })
             .collect();
-        let mut mods: Vec<&Module> = doc.modules_on(zone).collect();
+        let mut mods: Vec<&Module> = modules_on(doc, zone).collect();
         let modulates = |m: ModuleId| links.iter().filter(|l| l.0 == m).all(|l| l.2);
         // the longest way to each; loops are out, so this settles
         let mut col: HashMap<ModuleId, usize> = links.iter().flat_map(|l| [(l.0, 0), (l.1, 0)]).collect();
@@ -165,7 +173,7 @@ pub fn part(doc: &Document, track: TrackId) -> Vec<Op> {
         return ops;
     }
     for (_, zone) in grid_kinds(doc, track) {
-        let mut mods: Vec<&Module> = doc.modules_on(zone).collect();
+        let mut mods: Vec<&Module> = modules_on(doc, zone).collect();
         let rect = |m: &Module, pos: (f32, f32)| {
             Rect::from_origin_size((pos.0 as f64, pos.1 as f64), (card_w(m), card_h(doc, m)))
         };
@@ -269,7 +277,7 @@ fn clear(doc: &Document, track: TrackId, new: &[ModuleId]) -> Vec<Op> {
     let mut placed: Vec<Rect> = Vec::new();
     let mut late = Vec::new();
     for s in spans(doc, track) {
-        for m in doc.modules_on(s.zone) {
+        for m in modules_on(doc, s.zone) {
             let at = (s.x + m.pos.0 as f64, s.y + m.pos.1 as f64);
             let r = Rect::from_origin_size(at, (card_w(m), card_h(doc, m)));
             if new.contains(&m.id) { late.push((m, r)) } else { placed.push(r) }
@@ -364,8 +372,8 @@ pub fn spans(doc: &Document, track: TrackId) -> Vec<Span> {
     grid_kinds(doc, track)
         .into_iter()
         .map(|(kind, zone)| {
-            let right = doc.modules_on(zone).map(|m| m.pos.0 as f64 + card_w(m)).fold(0.0, f64::max);
-            let low = doc.modules_on(zone).map(|m| m.pos.1 as f64 + card_h(doc, m)).fold(0.0, f64::max);
+            let right = modules_on(doc, zone).map(|m| m.pos.0 as f64 + card_w(m)).fold(0.0, f64::max);
+            let low = modules_on(doc, zone).map(|m| m.pos.1 as f64 + card_h(doc, m)).fold(0.0, f64::max);
             let (w, h) = ((right + 2.0 * MARGIN).max(REGION_MIN_W), low + 2.0 * MARGIN);
             let (at_x, at_y) = if kind == ZoneKind::Fx { (0.0, below) } else { (x, 0.0) };
             if kind != ZoneKind::Fx {
@@ -374,8 +382,8 @@ pub fn spans(doc: &Document, track: TrackId) -> Vec<Span> {
             }
             let fixed = doc.zones[&zone].at;
             let (at_x, at_y) = fixed.map_or((at_x, at_y), |(x, y)| (x as f64, y as f64));
-            let left = doc.modules_on(zone).map(|m| m.pos.0 as f64).fold(0.0, f64::min);
-            let top = doc.modules_on(zone).map(|m| m.pos.1 as f64).fold(0.0, f64::min);
+            let left = modules_on(doc, zone).map(|m| m.pos.0 as f64).fold(0.0, f64::min);
+            let top = modules_on(doc, zone).map(|m| m.pos.1 as f64).fold(0.0, f64::min);
             let area = Rect::new(at_x + left, at_y + top, at_x + w, at_y + h);
             Span { kind, zone, x: at_x, y: at_y, w, h, area }
         })
@@ -441,6 +449,10 @@ pub struct LiveMods {
     pub watches: std::collections::HashMap<ModuleId, std::sync::Arc<sat_engine::Watch>>,
     /// The rate that sound is at, in Hz (0: unknown).
     pub rate: f64,
+    /// The signals looked at (see [`crate::signals`]).
+    pub probes: Option<std::sync::Arc<sat_engine::Probes>>,
+    /// The clip each track plays, and how far in it is.
+    pub playing: HashMap<TrackId, (ClipId, sat_doc::sat_time::Ticks)>,
 }
 
 impl LiveMods {
@@ -456,8 +468,17 @@ impl LiveMods {
 
     /// What `module` hears, and at what rate.
     pub fn heard(&self, module: ModuleId) -> (Option<&sat_engine::Watch>, f64) {
-        let rate = if self.rate > 0.0 { self.rate } else { 48_000.0 };
-        (self.watches.get(&module).map(|w| &**w), rate)
+        (self.watches.get(&module).map(|w| &**w), self.heard_rate())
+    }
+
+    /// The rate the sound is at, in Hz.
+    pub fn heard_rate(&self) -> f64 {
+        if self.rate > 0.0 { self.rate } else { 48_000.0 }
+    }
+
+    /// The signal of an output, while it is looked at.
+    pub fn signal(&self, port: &PortRef) -> Option<&sat_engine::Probe> {
+        self.probes.as_ref()?.get(sat_modules::signals::port_key(port))
     }
 
     /// Something on screen shows sound going past.
@@ -660,6 +681,11 @@ pub enum PatchHit {
     Group(GroupId),
     /// An opened group's close button.
     GroupClose(GroupId),
+    /// A scope's button that pins it to the panel (which of
+    /// [`PatchLayout::tiles`]).
+    Pin(usize),
+    /// Elsewhere on a scope.
+    Scope(usize),
     /// Empty canvas.
     Canvas,
     /// Nothing.
@@ -703,6 +729,10 @@ pub struct PatchLayout {
     pub thru: Vec<(Point, Point)>,
     /// Opened groups' frames.
     pub frames: Vec<GroupFrame>,
+    /// The scopes of the selected module.
+    pub tiles: Vec<Tile>,
+    /// The scope over the cable under the pointer (once drawn).
+    pub hover: Option<Hover>,
 }
 
 fn is_sampler(kind: &str) -> bool {
@@ -880,10 +910,10 @@ const PAD_HEAD_H: f64 = 14.0;
 /// of their way). Elsewhere: along the top, right of the rightmost card.
 pub fn free_pos(doc: &Document, grid: ZoneId) -> (f32, f32) {
     if doc.zones.get(&grid).is_some_and(|g| g.kind != ZoneKind::Source) {
-        let x = doc.modules_on(grid).map(|m| m.pos.0 + card_w(m) as f32 + 24.0).fold(0.0f32, f32::max);
+        let x = modules_on(doc, grid).map(|m| m.pos.0 + card_w(m) as f32 + 24.0).fold(0.0f32, f32::max);
         return (x, 0.0);
     }
-    let y = doc.modules_on(grid).map(|m| m.pos.1 + card_h(doc, m) as f32 + 24.0).fold(0.0f32, f32::max);
+    let y = modules_on(doc, grid).map(|m| m.pos.1 + card_h(doc, m) as f32 + 24.0).fold(0.0f32, f32::max);
     (0.0, y)
 }
 
@@ -1110,7 +1140,7 @@ fn draw_mod_list(p: &mut Painter<'_>, th: &Theme, doc: &Document, view: &PatchVi
 pub fn mod_sources(doc: &Document, zone: ZoneId, target: Option<ModuleId>) -> Vec<PortRef> {
     source_zones(doc, zone)
         .into_iter()
-        .flat_map(|z| doc.modules_on(z))
+        .flat_map(|z| modules_on(doc, z))
         .filter(|m| Some(m.id) != target && can_map(doc, m) && reaches(doc, m, zone))
         .flat_map(|m| {
             sat_modules::ports(&m.kind)
@@ -1359,7 +1389,7 @@ pub fn layout(
     let mut cards: Vec<Card> = Vec::new();
     for s in &spans {
         let at = world + Vec2::new(s.x, s.y);
-        for m in doc.modules_on(s.zone) {
+        for m in modules_on(doc, s.zone) {
             let mut c = card(doc, m, at, view.scroll, compact);
             c.kind = s.kind;
             if s.kind != ZoneKind::Source && compact.is_none() {
@@ -1432,6 +1462,11 @@ pub fn layout(
     // what is held lies over the rest
     let held = |c: &Card| view.selected == Some(c.module) || view.picked.contains(&c.module);
     cards.sort_by_key(held);
+    let on_screen = |r: Rect| {
+        let at = |p: Point| canvas.origin() + (p - canvas.origin()) * zoom;
+        Rect::from_points(at(r.origin()), at(Point::new(r.x1, r.y1)))
+    };
+    let tiles = signals::tiles(doc, view, &cards, canvas, on_screen);
     Some(PatchLayout {
         track,
         grid,
@@ -1452,6 +1487,8 @@ pub fn layout(
         wires,
         thru,
         frames,
+        tiles,
+        hover: None,
     })
 }
 
@@ -1658,6 +1695,9 @@ impl PatchLayout {
         if !self.canvas.contains(pt) {
             return PatchHit::Nothing;
         }
+        if let Some(i) = self.tiles.iter().position(|t| t.rect.contains(pt)) {
+            return if self.tiles[i].pin.contains(pt) { PatchHit::Pin(i) } else { PatchHit::Scope(i) };
+        }
         // the rest is in canvas space; ports keep their grab size on screen
         let pt = self.to_world(pt);
         let grab = PORT_GRAB / self.zoom.min(1.0);
@@ -1796,6 +1836,79 @@ impl PatchLayout {
         o + (pt - o) * self.zoom
     }
 
+    /// The cable under screen point `pt`, or the sound running on into the
+    /// effects: what it carries, and the cable.
+    pub fn cable_at(&self, doc: &Document, pt: Point) -> Option<(PortRef, Option<CableId>)> {
+        if self.hit(pt) != PatchHit::Canvas {
+            return None;
+        }
+        let at = self.to_world(pt);
+        let reach = CABLE_GRAB / self.zoom;
+        let back = back_cables(doc, &self.wires);
+        let far = |path: &BezPath| {
+            path.segments().map(|s| s.nearest(at, 0.5).distance_sq).fold(f64::MAX, f64::min).sqrt()
+        };
+        let wires = self.wires.iter().map(|w| (far(&self.path_of(doc, w, &back)), Some(w.cable)));
+        let thru = self.thru.iter().map(|(a, b)| (far(&self.around(*a, *b)), None));
+        let (d, cable) = wires.chain(thru).min_by(|a, b| a.0.total_cmp(&b.0))?;
+        if d > reach {
+            return None;
+        }
+        let port = match cable {
+            Some(k) => doc.cables.get(&k)?.from.clone(),
+            None => {
+                let fx = doc.tracks.get(&self.track)?.fx_zones.front()?;
+                let into = modules_on(doc, *fx).find(|m| m.kind == sat_modules::fx::FX_IN)?;
+                PortRef::new(into.id, "out")
+            }
+        };
+        Some((port, cable))
+    }
+
+    /// The way a cable runs, in canvas space (`back`: see [`back_cables`]).
+    fn path_of(&self, doc: &Document, w: &Wire, back: &[CableId]) -> BezPath {
+        if back.contains(&w.cable) {
+            let (c1, c2) = self.loop_round(w);
+            let mut p = BezPath::new();
+            p.move_to(w.from);
+            p.curve_to(c1, c2, w.to);
+            return p;
+        }
+        match crosses(doc, w) {
+            true => self.around(w.from, w.to),
+            false => crate::paint::cable_path(w.from, w.to),
+        }
+    }
+
+    /// The control points of a cable that feeds back, under every card
+    /// between its ends.
+    fn loop_round(&self, w: &Wire) -> (Point, Point) {
+        let (x0, x1) = (w.to.x.min(w.from.x) - 20.0, w.to.x.max(w.from.x) + 20.0);
+        let floor = self
+            .cards
+            .iter()
+            .filter(|c| c.rect.x1 > x0 && c.rect.x0 < x1)
+            .map(|c| c.rect.y1)
+            .fold(w.from.y.max(w.to.y), f64::max);
+        feedback_controls(w.from, w.to, floor + 24.0)
+    }
+
+    /// The way sound runs on to the effects: back down to them it goes
+    /// round the cards, between the rows.
+    fn around(&self, a: Point, b: Point) -> BezPath {
+        // just over the card it goes to
+        let to = self.cards.iter().find(|c| (c.rect.x0 - b.x).abs() < 1.0 && c.rect.y0 <= b.y && b.y <= c.rect.y1);
+        let Some(y) = to.map(|c| c.rect.y0 - MARGIN).filter(|y| b.x < a.x && *y > a.y) else {
+            return crate::paint::cable_path(a, b);
+        };
+        let mut p = BezPath::new();
+        p.move_to(a);
+        for (x, y) in [(a.x + 11.0, a.y), (a.x + 11.0, y), (b.x - 18.0, y), (b.x - 18.0, b.y), (b.x, b.y)] {
+            p.line_to((x, y));
+        }
+        p
+    }
+
     /// The zone of the card at `pt`, else the one whose region holds it.
     pub fn zone_at(&self, doc: &Document, pt: Point) -> Option<(ZoneKind, ZoneId)> {
         let at = self.to_world(pt);
@@ -1864,7 +1977,7 @@ fn port_dot(p: &mut Painter<'_>, th: &Theme, at: Point, col: Rgba, filled: bool)
 
 /// The clip a card previews: the selected clip if the module plays in it,
 /// otherwise the first clip of its track it plays in.
-fn preview_clip(doc: &Document, m: ModuleId, selected: Option<ClipId>) -> Option<ClipId> {
+pub(crate) fn preview_clip(doc: &Document, m: ModuleId, selected: Option<ClipId>) -> Option<ClipId> {
     let track = doc.modules.get(&m).and_then(|md| doc.zones.get(&md.zone)).map(|z| z.track)?;
     if let Some(s) = selected.filter(|s| clip_chain(doc, *s).contains(&m)) {
         return Some(s);
@@ -2035,7 +2148,12 @@ pub fn draw(
     pointer: Point,
     r: Rect,
 ) -> Option<PatchLayout> {
-    let l = layout(doc, grid, r, view, selected_clip)?;
+    let mut l = layout(doc, grid, r, view, selected_clip)?;
+    if view.wire.is_none()
+        && let Some((port, cable)) = l.cable_at(doc, pointer)
+    {
+        l.hover = Some(signals::hover(port, cable, pointer, l.canvas));
+    }
     let c = &th.c;
     // the selected clip, if this grid is its track's, and what makes its notes
     let focus = focus(doc, &l, selected_clip).and_then(|id| doc.clips.get(&id));
@@ -2064,20 +2182,8 @@ pub fn draw(
         }
         y += step;
     }
-    // cables back to an earlier module (or into their own module) feed back
-    // a sample late: they loop round below, marked at their lowest point
-    let mut zones: Vec<ZoneId> = Vec::new();
-    for w in &l.wires {
-        let z = doc.cables[&w.cable].zone;
-        if !zones.contains(&z) {
-            zones.push(z);
-        }
-    }
-    // and so do cables back from the track's fx, a block late
-    let back: Vec<CableId> = zones
-        .into_iter()
-        .flat_map(|z| sat_modules::feedback_cables(doc, z).into_iter().chain(sat_modules::backward_cables(doc, z)))
-        .collect();
+    // those that feed back are marked at their lowest point
+    let back = back_cables(doc, &l.wires);
     // cables under the cards
     zoomed(p, &l, |p| {
         // opened groups: a frame round their modules, the name on a tab
@@ -2095,15 +2201,7 @@ pub fn draw(
         }
         for w in l.wires.iter().filter(|w| back.contains(&w.cable)) {
             let col = port_color(th, w.kind);
-            // under every card between its ends
-            let (x0, x1) = (w.to.x.min(w.from.x) - 20.0, w.to.x.max(w.from.x) + 20.0);
-            let floor = l
-                .cards
-                .iter()
-                .filter(|c| c.rect.x1 > x0 && c.rect.x0 < x1)
-                .map(|c| c.rect.y1)
-                .fold(w.from.y.max(w.to.y), f64::max);
-            let (c1, c2) = feedback_controls(w.from, w.to, floor + 24.0);
+            let (c1, c2) = l.loop_round(w);
             p.cable_via(w.from, c1, c2, w.to, 2.0, col, w.kind == PortKind::Mod);
             let mid = Point::new(
                 (w.from.x + 3.0 * c1.x + 3.0 * c2.x + w.to.x) / 8.0,
@@ -2113,29 +2211,8 @@ pub fn draw(
             p.circle_stroke(mid, 8.0, 1.5, col);
             p.text(mid.x, mid.y, "fb", &TextStyle::mono(8.5, col).medium(), Align::Center);
         }
-        // sound on its way back down to the effects goes round the cards
-        let round = |p: &mut Painter<'_>, a: Point, b: Point, w: f64, col: Rgba| {
-            // the way between the rows: just over the card it goes to
-            let to = l.cards.iter().find(|c| (c.rect.x0 - b.x).abs() < 1.0 && c.rect.y0 <= b.y && b.y <= c.rect.y1);
-            let y = to.map(|c| c.rect.y0 - MARGIN).filter(|y| b.x < a.x && *y > a.y);
-            match y {
-                Some(y) => p.polyline(
-                    &[
-                        a,
-                        Point::new(a.x + 11.0, a.y),
-                        Point::new(a.x + 11.0, y),
-                        Point::new(b.x - 18.0, y),
-                        Point::new(b.x - 18.0, b.y),
-                        b,
-                    ],
-                    w,
-                    col,
-                ),
-                None => p.cable(a, b, w, col, false),
-            }
-        };
         for (a, b) in &l.thru {
-            round(p, *a, *b, 2.0, port_color(th, PortKind::Audio));
+            p.stroke_path(&l.around(*a, *b), 2.0, port_color(th, PortKind::Audio));
         }
         for w in l.wires.iter().filter(|w| !back.contains(&w.cable)) {
             let col = port_color(th, w.kind);
@@ -2156,11 +2233,18 @@ pub fn draw(
                         p.cable(w.from, w.to, 2.0, col.alpha(0.35), w.kind == PortKind::Mod);
                     }
                 }
-                _ if w.kind == PortKind::Audio && doc.modules.get(&k.from.module).is_some_and(|m| m.zone != k.zone) => {
-                    round(p, w.from, w.to, 2.0, col)
-                }
+                _ if crosses(doc, w) => p.stroke_path(&l.around(w.from, w.to), 2.0, col),
                 _ => p.cable(w.from, w.to, 2.0, col, w.kind == PortKind::Mod),
             }
+        }
+        // the one whose signal shows, lit up
+        if let Some(h) = &l.hover {
+            let col = port_color(th, port_kind(doc, h.port.module, &h.port.port));
+            let paths: Vec<BezPath> = match h.cable {
+                Some(k) => l.wires.iter().filter(|w| w.cable == k).map(|w| l.path_of(doc, w, &back)).collect(),
+                None => l.thru.iter().map(|(a, b)| l.around(*a, *b)).collect(),
+            };
+            paths.iter().for_each(|path| p.stroke_path(path, 4.0, col));
         }
         if let Some((a, b, k)) = view.wire {
             p.cable(a, b, 2.0, port_color(th, k).alpha(0.8), true);
@@ -2456,6 +2540,12 @@ pub fn draw(
             }
         }
     });
+    p.clip(l.canvas, |p| {
+        signals::draw_tiles(p, th, doc, &l.tiles, selected_clip, live, pointer);
+        if let Some(h) = &l.hover {
+            signals::draw_hover(p, th, doc, h, selected_clip, live);
+        }
+    });
     if let Some(m) = &l.minimap {
         draw_minimap(p, th, m, l.kind);
     }
@@ -2539,6 +2629,29 @@ pub fn module_zone(kind: &str) -> ZoneKind {
     } else {
         ZoneKind::Instrument
     }
+}
+
+/// Cables back to an earlier module (or into their own module) feed back a
+/// sample late, and so do cables back from the track's fx, a block late:
+/// they loop round below the cards.
+fn back_cables(doc: &Document, wires: &[Wire]) -> Vec<CableId> {
+    let mut zones: Vec<ZoneId> = Vec::new();
+    for w in wires {
+        let z = doc.cables[&w.cable].zone;
+        if !zones.contains(&z) {
+            zones.push(z);
+        }
+    }
+    zones
+        .into_iter()
+        .flat_map(|z| sat_modules::feedback_cables(doc, z).into_iter().chain(sat_modules::backward_cables(doc, z)))
+        .collect()
+}
+
+/// Whether a cable takes sound on into another zone.
+fn crosses(doc: &Document, w: &Wire) -> bool {
+    let k = &doc.cables[&w.cable];
+    w.kind == PortKind::Audio && doc.modules.get(&k.from.module).is_some_and(|m| m.zone != k.zone)
 }
 
 /// The control points of a feedback cable from `a` (an output) back to

@@ -118,6 +118,8 @@ pub enum Icon {
     Alike,
     /// Two arrows meeting (close all folders).
     FoldAll,
+    /// A pin (keep a scope in the panel).
+    Pin,
 }
 
 /// Draws `icon` centred in `r`.
@@ -163,6 +165,11 @@ pub fn draw(p: &mut Painter<'_>, icon: Icon, r: Rect, c: Rgba) {
             p.circle(pt(-0.65, 0.0), 0.2 * s, c);
             p.line(pt(-0.3, 0.0), pt(0.7, 0.0), w, c);
             p.polyline(&[pt(0.3, -0.42), pt(0.72, 0.0), pt(0.3, 0.42)], w, c);
+        }
+        Icon::Pin => {
+            p.polyline(&[pt(-0.45, -0.7), pt(0.45, -0.7)], w, c);
+            p.polyline(&[pt(-0.25, -0.7), pt(-0.25, -0.1), pt(-0.55, 0.2), pt(0.55, 0.2), pt(0.25, -0.1), pt(0.25, -0.7)], w, c);
+            p.line(pt(0.0, 0.2), pt(0.0, 0.85), w, c);
         }
         Icon::Plus => {
             p.line(pt(-0.5, 0.0), pt(0.5, 0.0), w, c);

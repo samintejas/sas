@@ -125,6 +125,11 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
             }
         }
     }
+    for g in &grids {
+        for (m, port) in doc.modules_on(*g).filter_map(|m| Some((m.id, m.watch.as_ref()?))) {
+            ops.push(Op::SetModuleWatch { module: ids.modules[&m], port: ids.port(port) });
+        }
+    }
     if !tr.panel.is_empty() {
         let order = tr.panel.iter().filter(|m| m.is_none_or(|m| ids.modules.contains_key(&m)));
         ops.push(Op::SetPanel { track: id, order: order.map(|m| m.map(|m| ids.modules[&m])).collect() });

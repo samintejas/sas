@@ -5,7 +5,7 @@ use im::Vector;
 use sat_compile::{compile, placement_notes};
 use sat_doc::sat_time::Ticks;
 use sat_doc::*;
-use sat_engine::{Command, engine};
+use sat_engine::{Command, Probes, engine};
 
 #[test]
 fn looping_placement_with_offset() {
@@ -1472,4 +1472,76 @@ fn audio_and_control_go_into_each_other() {
     let smp = add(&mut s.h, inst, ins::SAMPLER);
     assert!(patch(s.h.doc(), &PortRef::new(smp, "out"), &PortRef::new(filter, "in"), None).is_none());
     assert!(patch(s.h.doc(), &PortRef::new(smp, "out"), &PortRef::new(fx_ring, "carrier"), None).is_some());
+}
+
+/// Plays `c` for `frames`, looking at `keys`, and returns what came out.
+fn play_looking(c: &mut sat_compile::Compiled, keys: &[u64], workers: usize) -> (Vec<f32>, std::sync::Arc<Probes>) {
+    let probes = std::sync::Arc::new(Probes::default());
+    c.schedule.set_probes(&probes);
+    probes.show(keys);
+    let (e, mut h) = engine(c.schedule.clone(), 0);
+    let mut e = e.with_workers(workers, || true);
+    h.send(Command::Play).unwrap();
+    let mut out = Vec::new();
+    let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+    for _ in 0..24_000 / BLOCK {
+        e.process(&mut l, &mut r);
+        out.extend_from_slice(&l);
+    }
+    (out, probes)
+}
+
+#[test]
+fn signals_can_be_looked_at_without_changing_the_sound() {
+    use sat_modules::{fx, instrument as ins, signals::port_key};
+    let mut s = song();
+    let grid = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    let fxz = s.h.doc().tracks[&s.bass].fx_zones[0];
+    let (ops, ids) = ins::default_patch_ops(grid, &[]);
+    s.h.apply("patch", ops).unwrap();
+    let (drive, ops) = fx::insert(s.h.doc(), fxz, fx::DRIVE);
+    s.h.apply("drive", ops).unwrap();
+    // an lfo cabled to nothing: only a pinned scope keeps its output
+    let (lfo, op) = sat_modules::add_module(s.h.doc(), grid, ins::LFO, (0.0, 400.0));
+    s.h.apply("lfo", [op]).unwrap();
+    let lfo_out = PortRef::new(lfo, "out");
+    let env = s.h.doc().modules_on(grid).find(|m| m.kind == ins::ADSR).unwrap().id;
+    let ports = [PortRef::new(env, "env"), PortRef::new(ids[2], "out"), PortRef::new(drive, "out"), lfo_out.clone()];
+    let keys = ports.each_ref().map(port_key);
+    let mut c = compile(s.h.doc(), SR, BLOCK).unwrap();
+    let (plain, probes) = play_looking(&mut c, &[], 0);
+    assert!(keys.iter().all(|k| probes.get(*k).is_none()));
+    for workers in [0, 2] {
+        let mut c = compile(s.h.doc(), SR, BLOCK).unwrap();
+        let (seen, probes) = play_looking(&mut c, &keys, workers);
+        assert_eq!(seen, plain, "looking changes nothing");
+        let of = |i: usize| probes.get(keys[i]).unwrap();
+        let env = of(0).spans(60);
+        assert!(env.iter().any(|v| v.1 > 0.5) && env.iter().all(|v| v.0.is_nan() || (0.0..=1.001).contains(&v.0)));
+        for i in [1, 2] {
+            assert!(of(i).written() >= 24_000 - BLOCK as u64);
+            assert!(of(i).spans(60).iter().any(|v| v.1 - v.0 > 0.01), "sound swings");
+        }
+        assert_eq!(of(3).written(), 0, "a loose output is not made");
+    }
+    // pinned to the panel, it is
+    let pin = ModuleId::new();
+    let add = Op::AddModule {
+        id: pin,
+        grid: fxz,
+        kind: fx::SIGNAL.into(),
+        name: "lfo".into(),
+        params: Default::default(),
+        pos: (0.0, 0.0),
+    };
+    s.h.apply("pin", [add, Op::SetModuleWatch { module: pin, port: Some(lfo_out) }]).unwrap();
+    let mut c = compile(s.h.doc(), SR, BLOCK).unwrap();
+    let (seen, probes) = play_looking(&mut c, &keys, 0);
+    assert_eq!(seen, plain, "a pinned scope changes nothing");
+    assert!(probes.get(keys[3]).unwrap().spans(60).iter().any(|v| v.1 > 0.01));
+    // and goes with its module
+    s.h.apply("rm", [Op::RemoveModule { id: lfo }]).unwrap();
+    assert!(!s.h.doc().modules.contains_key(&pin));
+    s.h.undo();
+    assert!(s.h.doc().modules.contains_key(&pin));
 }

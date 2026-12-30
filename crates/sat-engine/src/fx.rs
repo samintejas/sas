@@ -221,6 +221,9 @@ pub struct Fx {
     /// register each out fills: (out, register).
     outs: Option<Arc<Taps>>,
     out_imports: Vec<(u8, u8)>,
+    /// The ports it can show, and the pictures it shows them in.
+    ports: Vec<crate::ProbePort>,
+    probes: Option<Arc<crate::Probes>>,
     /// How late the node's output is, in samples.
     latency: usize,
     /// Per module, what holds each input back until the other (or, for an
@@ -276,6 +279,8 @@ impl Fx {
             lanes: Vec::new(),
             outs: None,
             out_imports: Vec::new(),
+            ports: Vec::new(),
+            probes: None,
         };
         fx.align();
         fx
@@ -355,6 +360,18 @@ impl Fx {
         self.out_imports = imports.into_iter().filter(|(_, r)| (*r as usize) < self.regs.len()).collect();
         self.outs = Some(taps);
         self
+    }
+
+    /// The same node with the ports it can show.
+    pub fn with_ports(mut self, mut ports: Vec<crate::ProbePort>) -> Fx {
+        ports.retain(|(_, r)| (*r as usize) < self.regs.len());
+        self.ports = ports;
+        self
+    }
+
+    /// Shows its ports in `probes`.
+    pub(crate) fn set_probes(&mut self, probes: &Arc<crate::Probes>) {
+        self.probes = Some(probes.clone());
     }
 
     /// Where it reads the layer outs.
@@ -492,6 +509,17 @@ impl Fx {
     /// Processes `out[off..off + len]` in place.
     pub(crate) fn process(&mut self, out: &mut Buf, off: usize, len: usize, song: &Transport) {
         self.process_in(out, off, len, song);
+        if let Some(probes) = &self.probes
+            && let Some(wanted) = probes.wanted(&self.ports)
+        {
+            for (i, reg) in wanted.iter() {
+                let b = &self.regs[reg as usize];
+                for k in 0..len {
+                    probes.put(i, k, (b.l[off + k] + b.r[off + k]) * 0.5);
+                }
+                probes.advance(i, len);
+            }
+        }
         if let Some(buses) = &self.buses {
             let at = buses.at();
             for &(slot, lane) in &self.lanes {

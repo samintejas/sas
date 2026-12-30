@@ -480,6 +480,11 @@ pub struct Patch {
     pub tables: Vec<(u8, Arc<Wavetable>)>,
     /// The curves its notes follow (kept by [`Instrument::with_curves`]).
     pub curves: Arc<[TouchCurves]>,
+    /// The ports it can show, and the pictures it shows them in (set by
+    /// [`crate::Schedule::set_probes`]).
+    pub ports: Vec<crate::ProbePort>,
+    /// See `ports`.
+    pub probes: Option<Arc<crate::Probes>>,
 }
 
 impl Patch {
@@ -497,6 +502,12 @@ impl Patch {
 
     fn table(&self, module: usize) -> Option<&Wavetable> {
         self.tables.iter().find(|(m, _)| *m as usize == module).map(|(_, t)| &**t)
+    }
+
+    /// The pictures of its ports somebody is looking at.
+    fn wanted(&self) -> Option<(&crate::Probes, crate::probe::Wanted)> {
+        let p = self.probes.as_deref()?;
+        Some((p, p.wanted(&self.ports)?))
     }
 
     fn has_env(&self) -> bool {
@@ -729,6 +740,14 @@ impl Control {
             let n = (len - k0).min(POLY_BLOCK);
             self.voice.remaining = crate::LIVE_HOLD;
             run_voice(&self.patch, &self.plan, &mut self.voice, 0, &mut self.sc, &mut self.aux, sr, n);
+            if let Some((probes, wanted)) = self.patch.wanted() {
+                for (i, reg) in wanted.iter() {
+                    for (k, v) in self.sc.regs[reg as usize][..n].iter().enumerate() {
+                        probes.put(i, k, *v);
+                    }
+                    probes.advance(i, n);
+                }
+            }
             self.voice.active = true;
             self.last = n - 1;
             for k in 0..n {
@@ -1643,6 +1662,16 @@ impl Instrument {
         finish(engine, out, off, len, song);
     }
 
+    /// Shows its ports in `probes`.
+    pub(crate) fn set_probes(&mut self, probes: &Arc<crate::Probes>) {
+        if let Engine::Patch(voices) = &self.engine {
+            write(&voices.0.program).patch.probes = Some(probes.clone());
+        }
+        if let Some(c) = &mut self.ctl {
+            c.patch.probes = Some(probes.clone());
+        }
+    }
+
     /// Hands the control lanes to the patch.
     fn publish(&self) {
         set_cv(&self.engine, &self.lanes.now);
@@ -2382,6 +2411,9 @@ pub(crate) struct Bank {
     /// The same for the buses (see [`crate::Buses`]).
     bus_origin: AtomicU64,
     bus_at: AtomicU64,
+    /// The voice whose signals are shown in the open stretch
+    /// ([`MAX_VOICES`]: none).
+    shown: AtomicUsize,
 }
 
 /// An instrument's handle on its voices; a clone copies them.
@@ -2466,6 +2498,7 @@ impl Bank {
             at: AtomicU64::new(0),
             bus_origin: AtomicU64::new(0),
             bus_at: AtomicU64::new(0),
+            shown: AtomicUsize::new(MAX_VOICES),
         };
         // locked once here: on some platforms (macOS) a lock allocates on
         // first use, which must not happen on the audio thread
@@ -2562,6 +2595,7 @@ impl Bank {
         sc.cv = self.cv();
         let at = self.at.load(Ordering::Relaxed);
         let bat = self.bus_at.load(Ordering::Relaxed);
+        let shown = self.shown.load(Ordering::Relaxed);
         let mut done = 0;
         while done < n {
             let k = (n - done).min(POLY_BLOCK);
@@ -2586,7 +2620,16 @@ impl Bank {
             }
             for (j, v) in voices.iter_mut().enumerate().filter(|(_, v)| v.active) {
                 let aux = &mut aux[j * share..(j + 1) * share];
-                run_voice(&program.patch, &program.plan, v, g + GROUPS * j, sc, aux, sr, k);
+                let ran = run_voice(&program.patch, &program.plan, v, g + GROUPS * j, sc, aux, sr, k);
+                if g + GROUPS * j == shown
+                    && let Some((probes, wanted)) = program.patch.wanted()
+                {
+                    for (i, reg) in wanted.iter() {
+                        for (s, x) in sc.regs[reg as usize][..ran].iter().enumerate() {
+                            probes.put(i, done + s, *x);
+                        }
+                    }
+                }
             }
             l[done..done + k].copy_from_slice(&sc.l[..k]);
             r[done..done + k].copy_from_slice(&sc.r[..k]);
@@ -2594,6 +2637,31 @@ impl Bank {
                 to[done..done + k].copy_from_slice(&from[..k]);
             }
             done += k;
+        }
+    }
+
+    /// Picks the voice whose signals are shown in the stretch about to open,
+    /// the newest one held (else the newest), if any are looked at. The
+    /// pictures start out empty, for when it ends or there is none.
+    fn look(&self, n: usize) {
+        self.shown.store(MAX_VOICES, Ordering::Relaxed);
+        let program = read(&self.program);
+        let Some((probes, wanted)) = program.patch.wanted() else { return };
+        for (i, _) in wanted.iter() {
+            (0..n).for_each(|k| probes.put(i, k, f32::NAN));
+        }
+        let all = self.all();
+        let newest = (0..MAX_VOICES).filter(|vi| all.get(*vi).active).max_by_key(|vi| {
+            let v = all.get(*vi);
+            (v.remaining >= 0, v.age)
+        });
+        self.shown.store(newest.unwrap_or(MAX_VOICES), Ordering::Relaxed);
+    }
+
+    /// Ends the stretch in the pictures.
+    fn looked(&self, n: usize) {
+        if let Some((probes, wanted)) = read(&self.program).patch.wanted() {
+            wanted.iter().for_each(|(i, _)| probes.advance(i, n));
         }
     }
 
@@ -2608,6 +2676,7 @@ impl Bank {
             self.bus_at.store(self.bus_t(off + done), Ordering::Relaxed);
             self.sr.store(sr.to_bits(), Ordering::Relaxed);
             self.left.store(GROUPS, Ordering::Relaxed);
+            self.look(n);
             // a claim reads the counter, so it sees everything stored before it
             self.next.store(0, Ordering::Release);
             self.open.store(true, Ordering::Release);
@@ -2616,6 +2685,7 @@ impl Bank {
                 std::hint::spin_loop();
             }
             self.open.store(false, Ordering::Relaxed);
+            self.looked(n);
             let o = off + done;
             let all = self.all();
             for g in &all.0 {
@@ -2653,7 +2723,8 @@ impl Bank {
 
 /// Runs `n` samples of one voice, adding what it plays to the scratch sum.
 /// With modulation the block is cut after every modulation tick, where the
-/// routes read their sources.
+/// routes read their sources. Returns how many samples it played before it
+/// ended.
 #[allow(clippy::too_many_arguments)]
 fn run_voice(
     patch: &Patch,
@@ -2664,7 +2735,7 @@ fn run_voice(
     aux: &mut [f32],
     sr: f32,
     n: usize,
-) {
+) -> usize {
     let env = patch.has_env();
     for k in 0..n {
         let gate = v.remaining >= 0;
@@ -2802,10 +2873,11 @@ fn run_voice(
             if let Some(t) = &patch.tap {
                 t.clear(vi);
             }
-            return;
+            return upto;
         }
         s0 = s1;
     }
+    n
 }
 
 fn reg_at(sc: &Scratch, i: u8, k: usize, default: f32) -> f32 {
