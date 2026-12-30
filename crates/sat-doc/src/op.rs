@@ -832,7 +832,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             match &to {
                 Endpoint::Port(p) => {
                     let g2 = d.modules.get(&p.module).ok_or_else(|| nf("module", p.module))?.zone;
-                    if !d.forward(grid, g2) && !d.backward(grid, g2) {
+                    if !d.route_reaches(grid, g2) && !d.backward(grid, g2) {
                         return Err(OpError::NotAllowed(
                             "a cable runs within a zone, forward to the track's fx or back from it",
                         ));

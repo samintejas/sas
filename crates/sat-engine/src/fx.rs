@@ -781,7 +781,7 @@ impl Fx {
                         };
                         let y = match kind {
                             _ if bypass => (0.0, 0.0, 0.0),
-                            VKind::Lfo => lfo(st, p, ins(0), ins(1), &self.now, k, 0, sr),
+                            VKind::Lfo => lfo(st, p, ins(0), ins(1), None, &self.now, k, 0, sr),
                             VKind::Random => random(st, p, &self.now, k, 0, sr),
                             _ => {
                                 // the louder side

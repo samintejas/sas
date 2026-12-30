@@ -16,7 +16,7 @@ const EDGES: usize = 30;
 /// Is `kind` run by [`step`]?
 pub(crate) fn is_control(kind: VKind) -> bool {
     use VKind::*;
-    matches!(kind, Math | Switch | Pulse | Count | Latch | Chance | Follower)
+    matches!(kind, Math | Steps | Phase | Switch | Pulse | Count | Latch | Chance | Follower)
 }
 
 fn bit(x: bool) -> f32 {
@@ -48,6 +48,34 @@ pub(crate) fn math(mode: f32, a: f32, b: f32) -> f32 {
     if y.is_finite() { y.clamp(-1e6, 1e6) } else { 0.0 }
 }
 
+/// What a phase module makes of the phase `x`; `a` is how much, 0–1.
+fn phase(mode: f32, x: f32, a: f32, st: &mut ModState) -> f32 {
+    let x = x.rem_euclid(1.0);
+    // `a` as a whole number, 1–16
+    let n = 1.0 + (a * 15.0).round();
+    let y = match mode.round() as i32 {
+        0 => x + a,
+        1 => x * n,
+        // slower: which of its rounds this is, counted
+        2 => {
+            st.n = (st.n + (x < st.a - 0.5) as u32) % n as u32;
+            st.a = x;
+            return (st.n as f32 + x) / n;
+        }
+        3 => return 1.0 - x,
+        // the middle of the round comes sooner or later
+        4 => {
+            let m = a.clamp(0.01, 0.99);
+            return if x < m { 0.5 * x / m } else { 0.5 + 0.5 * (x - m) / (1.0 - m) };
+        }
+        // there and back
+        5 => return 1.0 - (2.0 * x - 1.0).abs(),
+        // in steps
+        _ => return (x * n).floor() / n,
+    };
+    y.rem_euclid(1.0)
+}
+
 /// The next sample of a control module: `ins(j, d)` reads input `j` (`d`
 /// with nothing cabled), `cabled` says which are, `aux` is the module's own
 /// memory and `k` the sample in `now`.
@@ -65,6 +93,30 @@ pub(crate) fn step(
 ) -> [f32; 4] {
     match kind {
         VKind::Math => [math(p[0], ins(0, 0.0), ins(1, p[1])), 0.0, 0.0, 0.0],
+        VKind::Steps => {
+            // params: four steps, how many play, the other four, the length
+            let count = p[4].round().clamp(1.0, 8.0) as u32;
+            let clk = high(ins(0, 0.0));
+            let reset = high(ins(1, 0.0));
+            if reset && !st.hi2 {
+                st.n = 0;
+            }
+            // `n` pulses so far: the first plays the first step
+            st.n = st.n.wrapping_add((clk && !st.hi) as u32);
+            (st.hi, st.hi2) = (clk, reset);
+            let (i, up) = if cabled(2) {
+                let at = ins(2, 0.0).rem_euclid(1.0) * count as f32;
+                ((at as u32).min(count - 1), at.fract() < 0.5)
+            } else if cabled(0) {
+                (st.n.saturating_sub(1) % count, clk)
+            } else {
+                let (step, at) = now.cycle(p[9], k);
+                (step.rem_euclid(count as i64) as u32, at < 0.5)
+            };
+            let started = !cabled(0) || cabled(2) || st.n > 0;
+            [p[(i + (i >= 4) as u32) as usize], bit(up && started), bit(up && started && i == count - 1), 0.0]
+        }
+        VKind::Phase => [phase(p[0], ins(0, 0.0), (p[1] + ins(1, 0.0)).clamp(0.0, 1.0), st), 0.0, 0.0, 0.0],
         VKind::Switch => {
             let to = bit(if cabled(2) { high(ins(2, 0.0)) } else { p[0] >= 0.5 });
             if st.n == 0 {
@@ -351,6 +403,49 @@ mod tests {
         let out = run(VKind::Count, &[4.0], [Some(&clk), None, None], 90);
         assert_eq!(ups(&out, 2), [(30, 35), (70, 75)]);
         assert_eq!(out[32][0], 1.0);
+    }
+
+    #[test]
+    fn steps_follow_a_clock_a_phase_or_the_song() {
+        let p = [0.1, 0.2, 0.3, 0.4, 3.0, 0.5, 0.6, 0.7, 0.8, sat_dsp::sync::length("1/8")];
+        let clk = gates(&(0..5).map(|k| (100 + k * 100, 120 + k * 100)).collect::<Vec<_>>());
+        let at = |o: &[[f32; 4]], ks: &[usize]| ks.iter().map(|k| o[*k][0]).collect::<Vec<_>>();
+        let out = run(VKind::Steps, &p, [Some(&clk), None, None], 600);
+        assert_eq!(at(&out, &[50, 150, 250, 350, 450]), [0.1, 0.1, 0.2, 0.3, 0.1]);
+        assert_eq!(ups(&out, 1).len(), 5);
+        assert_eq!(ups(&out, 2), [(300, 320)]);
+        let out = run(VKind::Steps, &p, [Some(&clk), Some(&gates(&[(200, 201)])), None], 600);
+        assert_eq!(at(&out, &[150, 250, 350]), [0.1, 0.1, 0.2]);
+        let ramp: Vec<f32> = (0..600).map(|k| k as f32 / 300.0).collect();
+        let out = run(VKind::Steps, &p, [None, None, Some(&ramp)], 600);
+        assert_eq!(at(&out, &[50, 150, 250, 350, 550]), [0.1, 0.2, 0.3, 0.1, 0.3]);
+        let all: [f32; 10] = std::array::from_fn(|j| if j == 4 { 8.0 } else { p[j] });
+        let out = run(VKind::Steps, &all, [None, None, Some(&ramp)], 300);
+        assert_eq!(at(&out, &[100, 160, 290]), [0.3, 0.5, 0.8]);
+        // an eighth is 250 samples
+        let out = run(VKind::Steps, &p, [None, None, None], 1000);
+        assert_eq!(at(&out, &[50, 300, 550, 800]), [0.1, 0.2, 0.3, 0.1]);
+    }
+
+    #[test]
+    fn a_phase_is_shifted_scaled_bent_and_stepped() {
+        let ramp: Vec<f32> = (0..400).map(|k| (k as f32 / 100.0) % 1.0).collect();
+        let at = |mode: f32, a: f32, k: usize| run(VKind::Phase, &[mode, a], [Some(&ramp), None, None], 400)[k][0];
+        let near = |x: f32, y: f32| assert!((x - y).abs() < 1e-3, "{x} {y}");
+        near(at(0.0, 0.25, 10), 0.35);
+        near(at(1.0, 1.0 / 15.0, 60), 0.2);
+        near(at(2.0, 1.0 / 15.0, 150), 0.75);
+        near(at(2.0, 1.0 / 15.0, 250), 0.25);
+        near(at(3.0, 0.0, 30), 0.7);
+        near(at(4.0, 0.2, 20), 0.5);
+        near(at(5.0, 0.0, 75), 0.5);
+        near(at(6.0, 3.0 / 15.0, 60), 0.5);
+        for mode in 0..7 {
+            for a in [0.0, 0.5, 1.0] {
+                let out = run(VKind::Phase, &[mode as f32, a], [Some(&ramp), None, None], 400);
+                assert!(out.iter().all(|o| (0.0..=1.0).contains(&o[0])), "{mode} {a}");
+            }
+        }
     }
 
     #[test]
