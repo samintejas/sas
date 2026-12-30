@@ -7070,7 +7070,7 @@ impl App {
                 let to = Endpoint::Port(PortRef::new(id, key));
                 if let Some(k) = doc.cables.values().find(|k| k.to == to).cloned() {
                     let start = l.wires.iter().find(|w| w.cable == k.id).map_or(pt, |w| w.from);
-                    let kind = patch::port_kind(doc, id, key);
+                    let kind = patch::port_kind(doc, k.from.module, &k.from.port);
                     self.grid.wire = Some((start, pt, kind));
                     self.grid_drag = Some(PatchDrag::Wire {
                         from: k.from,
@@ -7566,7 +7566,11 @@ impl App {
                         match sat_modules::patch_in(doc, &from, &PortRef::new(m, key), detach, clip) {
                             Some(ops) => ops,
                             // no fit: everything stays as it was
-                            None => return self.say("that cable would run in a circle".into()),
+                            None => {
+                                return self.say(
+                                    "that cable can't go there: nothing would hear it, or it runs in a circle".into(),
+                                );
+                            }
                         }
                     }
                     None if near(None).is_some() => {

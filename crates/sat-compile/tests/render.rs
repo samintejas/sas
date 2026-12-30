@@ -1419,3 +1419,57 @@ fn notes_follow_their_curves_through_a_tempo_change() {
     assert!(bent.1 > flat.1 * 7 / 4, "{bent:?} against {flat:?}");
     assert!(bent.0 < flat.0 * 5 / 3, "half way at the second beat: {bent:?} against {flat:?}");
 }
+
+#[test]
+fn audio_and_control_go_into_each_other() {
+    use sat_modules::{fx, instrument as ins, patch, route_zone};
+    let mut s = song();
+    let tr = s.h.doc().tracks[&s.bass].clone();
+    let (inst, fxz) = (tr.instrument_zone.unwrap(), tr.fx_zones[0]);
+    let (ops, ids) = ins::default_patch_ops(inst, &[]);
+    s.h.apply("patch", ops).unwrap();
+    let [note, vco, filter, _vca, _out, _adsr] = ids[..] else { panic!() };
+    let add = |h: &mut sat_doc::History, zone, kind| {
+        let (m, op) = sat_modules::add_module(h.doc(), zone, kind, (90.0, 500.0));
+        h.apply("add", [op]).unwrap();
+        m
+    };
+    let cable = |h: &mut sat_doc::History, a: ModuleId, pa: &str, b: ModuleId, pb: &str| {
+        let ops = patch(h.doc(), &PortRef::new(a, pa), &PortRef::new(b, pb), None).expect(pb);
+        h.apply("cable", ops).unwrap();
+    };
+    let mut last = render(s.h.doc(), 24_000);
+    let mut changed = |doc: &Document, what: &str| {
+        let now = render(doc, 24_000);
+        assert!(now.0.iter().all(|x| x.is_finite()), "{what}");
+        assert_ne!(now, last, "{what}");
+        last = now;
+    };
+    // one fm op into another's fm, cabled by hand
+    let (op1, op2) = (add(&mut s.h, inst, ins::FM_OP), add(&mut s.h, inst, ins::FM_OP));
+    cable(&mut s.h, op2, "out", filter, "in");
+    changed(s.h.doc(), "an fm op plays");
+    cable(&mut s.h, op1, "out", op2, "fm");
+    changed(s.h.doc(), "audio into fm");
+    // an lfo as a ring mod's carrier
+    let (ring, lfo) = (add(&mut s.h, inst, ins::RING), add(&mut s.h, inst, ins::LFO));
+    cable(&mut s.h, op2, "out", ring, "in");
+    cable(&mut s.h, ring, "out", filter, "in");
+    cable(&mut s.h, lfo, "out", ring, "carrier");
+    changed(s.h.doc(), "control into audio");
+    // audio on a knob, and control into an fx input
+    let zone = route_zone(s.h.doc(), &PortRef::new(vco, "out"), filter).unwrap();
+    let id = ModRouteId::new();
+    let route = ModRoute::new(id, zone, PortRef::new(vco, "out"), filter, "cutoff", 0.3);
+    s.h.apply("route", [Op::SetModRoute { id, route: Some(route) }]).unwrap();
+    changed(s.h.doc(), "audio on a knob");
+    let (fx_ring, ops) = fx::insert(s.h.doc(), fxz, fx::RING_MOD);
+    s.h.apply("fx", ops).unwrap();
+    changed(s.h.doc(), "a ring mod in the fx");
+    cable(&mut s.h, note, "vel", fx_ring, "carrier");
+    changed(s.h.doc(), "velocity as the carrier");
+    // a sampler runs beside the patch: its sound only goes to the fx
+    let smp = add(&mut s.h, inst, ins::SAMPLER);
+    assert!(patch(s.h.doc(), &PortRef::new(smp, "out"), &PortRef::new(filter, "in"), None).is_none());
+    assert!(patch(s.h.doc(), &PortRef::new(smp, "out"), &PortRef::new(fx_ring, "carrier"), None).is_some());
+}
