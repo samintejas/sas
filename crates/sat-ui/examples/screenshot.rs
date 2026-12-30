@@ -32,7 +32,7 @@
 //! `SAT_LIVE=1` plays the selected clip from a new euclid whose pulses an lfo moves (a live source).
 //! `SAT_OWN=1` gives the selected clip a euclid and an arp of its own in place of its note modules.
 //! `SAT_LAYERS=1` gives the selected clip's sampler two more samplers of the same sound, and a note split
-//! sending each its own range of the track's source (`SAT_LAYERS=out`: the third plays into a reverb on its own out).
+//! sending each its own range of the track's source (`SAT_LAYERS=out`: the third plays into a reverb on its own out; `16`: a split with 16 outputs).
 //! `SAT_PRESET=name|menu` picks the selected clip's track's instrument modules for a preset and shows the name box
 //! (`name`), or lists three saved presets in the browser (`menu`, with `SAT_DOCK=browser`).
 //! `SAT_DOCK=<words>` sets the docked areas: `noleft`, `browser`, `collapsed`, `max` (panel maximized), `focus`
@@ -955,6 +955,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for (i, (lo, hi)) in ranges.iter().enumerate() {
             ops.push(set(split, &format!("lo{}", i + 1), *lo));
             ops.push(set(split, &format!("hi{}", i + 1), *hi));
+        }
+        // `SAT_LAYERS=<n>`, over 1: a split with that many outputs
+        if let Some(n) = std::env::var("SAT_LAYERS").ok().and_then(|v| v.parse::<f32>().ok()).filter(|n| *n > 1.0) {
+            ops.push(set(split, ins::OUTPUTS, n));
         }
         h.apply("ranges", ops).unwrap();
         // the split takes over the sampler's own cable

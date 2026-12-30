@@ -518,7 +518,7 @@ fn height_of(kind: &str, n: usize) -> f64 {
 
 /// Lays `m`'s face out between `x0` and `x1`, from `y`.
 pub fn layout(m: &Module, x0: f64, x1: f64, y: f64) -> Vec<Control> {
-    let mut out = layout_of(&m.kind, m.plugin_knobs.len(), x0, x1, y);
+    let mut out = layout_of(&m.kind, count(m), x0, x1, y);
     if sat_modules::synced(m) {
         let timed = sat_modules::timed(&m.kind);
         for c in out.iter_mut().filter(|c| Some(c.key) == timed) {
@@ -1062,5 +1062,23 @@ mod tests {
         assert!(has("filter", Ctl::Seg(Glyphs::Filter)));
         assert!(has("vco", Ctl::Seg(Glyphs::Wave)));
         assert!(has(sat_modules::EUCLID, Ctl::Graph(Graph::Dial)));
+    }
+
+    #[test]
+    fn a_note_split_shows_the_ranges_of_its_outputs() {
+        use sat_modules::instrument as ins;
+        let mut h = sat_doc::History::new(sat_doc::Document::new(1), 4);
+        let (track, op) = sat_doc::Op::add_track("t", None, 0);
+        h.apply("track", [op]).unwrap();
+        let zone = h.doc().tracks[&track].instrument_zone.unwrap();
+        let (split, op) = sat_modules::add_module(h.doc(), zone, ins::NOTE_SPLIT, (0.0, 0.0));
+        h.apply("split", [op]).unwrap();
+        let mut m = h.doc().modules[&split].clone();
+        for n in [1, 4, 16] {
+            m.params.insert(ins::OUTPUTS.into(), n as f32);
+            let face = layout(&m, 0.0, width(&m), 0.0);
+            assert_eq!(face.len(), 2 * n + 1, "{n} outputs");
+            assert!(face.iter().all(|c| c.rect.y1 <= height(&m) + 0.5));
+        }
     }
 }
