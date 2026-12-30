@@ -157,11 +157,11 @@ pub fn capture(doc: &Document, ids: &[ModuleId], name: &str) -> Preset {
 
 /// Every module of `track`'s zones that `clip` plays through: the track's
 /// own and that clip's.
-pub fn track_modules(doc: &Document, track: TrackId, clip: Option<ClipId>) -> Vec<ModuleId> {
+pub fn track_modules(doc: &Document, track: TrackId, clip: Option<sat_doc::ClipId>) -> Vec<ModuleId> {
     let Some(t) = doc.tracks.get(&track) else { return Vec::new() };
     let zones: Vec<ZoneId> =
         t.source_zone.into_iter().chain(t.instrument_zone).chain(t.fx_zones.iter().copied()).collect();
-    let ours = |m: &&Module| zones.contains(&m.zone) && (m.clip.is_none() || m.clip == clip);
+    let ours = |m: &&sat_doc::Module| zones.contains(&m.zone) && (m.clip.is_none() || m.clip == clip);
     doc.modules.values().filter(ours).map(|m| m.id).collect()
 }
 
