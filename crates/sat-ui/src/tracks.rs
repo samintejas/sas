@@ -101,28 +101,7 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
         for m in doc.modules_on(*g) {
             let n = ModuleId::new();
             ids.modules.insert(m.id, n);
-            ops.push(Op::AddModule {
-                id: n,
-                grid: ids.grids[g],
-                kind: m.kind.clone(),
-                name: m.name.clone(),
-                params: m.params.clone(),
-                pos: m.pos,
-            });
-            if m.audio.is_some() {
-                ops.push(Op::SetModuleAudio { module: n, audio: m.audio });
-            }
-            if !m.slices.is_empty() {
-                ops.push(Op::SetModuleSlices { module: n, slices: m.slices.clone() });
-            }
-            if m.plugin.is_some() {
-                ops.push(Op::SetModulePlugin { module: n, plugin: m.plugin.clone() });
-                ops.push(Op::SetPluginState { module: n, state: m.plugin_state.clone() });
-                ops.push(Op::SetPluginKnobs { module: n, knobs: m.plugin_knobs.clone() });
-            }
-            if !m.text.is_empty() {
-                ops.push(Op::SetModuleText { module: n, text: m.text.clone() });
-            }
+            ops.extend(sat_modules::own::add_again(m, n, ids.grids[g]));
         }
     }
     for g in &grids {
@@ -161,6 +140,9 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
         if let Some(target) = c.auto.as_ref().and_then(|x| ids.target(x)) {
             ops.push(Op::SetClipAuto { clip: n, target: Some(target) });
         }
+    }
+    for (m, c) in ids.modules.iter().filter_map(|(m, n)| Some((*n, doc.modules[m].clip?))) {
+        ops.push(Op::SetModuleClip { module: m, clip: Some(*ids.clips.get(&c)?) });
     }
     for g in &grids {
         for k in doc.cables_on(*g) {

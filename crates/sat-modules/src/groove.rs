@@ -176,6 +176,7 @@ pub fn module_of(groove: &Groove) -> Module {
         slices: Default::default(),
         text: String::new(),
         watch: None,
+        clip: None,
     }
 }
 

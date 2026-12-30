@@ -22,6 +22,7 @@ pub mod library;
 pub mod live;
 pub mod macros;
 pub mod notefx;
+pub mod own;
 pub mod preset;
 pub mod rack;
 pub mod shared;
@@ -231,8 +232,21 @@ pub fn label_of(kind: &str) -> &str {
 /// An op that adds a source module of `kind` to `grid` at `pos`, named after
 /// its kind and numbered when the grid already has one ("euclid 2").
 pub fn add_module(doc: &Document, grid: ZoneId, kind: &str, pos: (f32, f32)) -> (ModuleId, Op) {
+    add_module_in(doc, grid, kind, pos, None)
+}
+
+/// [`add_module`], numbered among those of `clip` (and of no clip) only
+/// when one is given.
+pub fn add_module_in(
+    doc: &Document,
+    grid: ZoneId,
+    kind: &str,
+    pos: (f32, f32),
+    clip: Option<ClipId>,
+) -> (ModuleId, Op) {
     let label = label_of(kind);
-    let taken: Vec<&str> = doc.modules_on(grid).map(|m| m.name.as_str()).collect();
+    let seen = |m: &&Module| clip.is_none_or(|c| m.clip.is_none_or(|x| x == c));
+    let taken: Vec<&str> = doc.modules_on(grid).filter(seen).map(|m| m.name.as_str()).collect();
     let name = if !taken.contains(&label) {
         label.to_string()
     } else {
@@ -262,25 +276,36 @@ pub fn note_entry(doc: &Document, track: TrackId) -> Option<ModuleId> {
 }
 
 /// The source modules that feed `track`'s instrument: cabled into a `notes`
-/// input of its instrument zone. With nothing cabled there (a plugin
-/// instrument, or a patch not wired yet), every module on the source zone
-/// that puts out notes.
+/// input of its instrument zone. Where it has no such input (a plugin
+/// instrument), every module on the source zone whose notes go nowhere
+/// else. (Modules no clip owns all play while nothing is cabled in.)
 pub fn feeds(doc: &Document, track: TrackId) -> Vec<ModuleId> {
-    let wired = doc.note_feeds(track);
-    if !wired.is_empty() {
-        return wired;
+    let mut out = doc.note_feeds(track);
+    let Some(src) = doc.tracks.get(&track).and_then(|t| t.source_zone) else { return out };
+    let (none, no_entry) = (out.is_empty(), note_entry(doc, track).is_none());
+    if !none && !no_entry {
+        return out;
     }
-    let Some(src) = doc.tracks.get(&track).and_then(|t| t.source_zone) else { return Vec::new() };
-    let mut v: Vec<&Module> = doc.modules_on(src).filter(|m| gives_notes(&m.kind)).collect();
+    let loose = |m: &&Module| match m.clip {
+        Some(_) => no_entry && !doc.cables_on(src).any(|k| k.from.module == m.id && k.from.port == NOTES_OUT.key),
+        None => none,
+    };
+    let mut v: Vec<&Module> = doc.modules_on(src).filter(|m| gives_notes(&m.kind) && !out.contains(&m.id)).collect();
+    v.retain(loose);
     v.sort_by(|a, b| a.pos.0.total_cmp(&b.pos.0).then(a.pos.1.total_cmp(&b.pos.1)).then(a.id.cmp(&b.id)));
-    v.into_iter().map(|m| m.id).collect()
+    out.extend(v.into_iter().map(|m| m.id));
+    out
 }
 
-/// The sources a clip plays: those feeding its track's instrument that are
-/// on in the clip.
+/// The sources a clip plays: its own modules that feed its track's
+/// instrument, and those of nobody that are on in it.
 pub fn clip_sources(doc: &Document, clip: ClipId) -> Vec<ModuleId> {
     let Some(c) = doc.clips.get(&clip) else { return Vec::new() };
-    feeds(doc, c.track).into_iter().filter(|m| c.sources.contains(m)).collect()
+    let plays = |m: &ModuleId| match doc.modules.get(m).and_then(|m| m.clip) {
+        Some(owner) => owner == clip,
+        None => c.sources.contains(m),
+    };
+    feeds(doc, c.track).into_iter().filter(plays).collect()
 }
 
 /// Every note a clip plays (one pass), its sources merged in time order.
@@ -302,11 +327,26 @@ pub fn feed_ops(doc: &Document, track: TrackId, module: ModuleId) -> Vec<Op> {
 }
 
 /// Ops that make `module` play in `clip` (of `track`): its notes cabled into
-/// the instrument and it on in the clip. Both may be added in the same batch.
+/// the instrument, and it the clip's own. Both may be added in the same
+/// batch.
 pub fn play_ops(doc: &Document, track: TrackId, module: ModuleId, clip: ClipId) -> Vec<Op> {
-    let mut ops = feed_ops(doc, track, module);
-    ops.push(Op::SetClipSource { clip, module, on: true });
+    let mut ops = Vec::new();
+    if doc.modules.get(&module).is_none_or(|m| m.clip != Some(clip)) {
+        ops.push(Op::SetModuleClip { module, clip: Some(clip) });
+    }
+    ops.extend(feed_ops(doc, track, module));
     ops
+}
+
+/// Ops that take `module`'s notes off its track's instrument.
+pub fn unplug_ops(doc: &Document, module: ModuleId) -> Vec<Op> {
+    let into = |m: &ModuleId| {
+        doc.modules.get(m).and_then(|m| doc.zones.get(&m.zone)).is_some_and(|z| z.kind == ZoneKind::Instrument)
+    };
+    let feed = |k: &&Cable| {
+        k.from.module == module && matches!(&k.to, Endpoint::Port(p) if p.port == "notes" && into(&p.module))
+    };
+    doc.cables.values().filter(feed).map(|k| Op::Disconnect { id: k.id }).collect()
 }
 
 /// Ops that make `module` the only source `clip` plays.
@@ -316,6 +356,7 @@ pub fn wire(doc: &Document, module: ModuleId, clip: ClipId) -> Vec<Op> {
     for m in c.sources.iter().filter(|m| **m != module) {
         ops.push(Op::SetClipSource { clip, module: *m, on: false });
     }
+    ops.extend(clip_sources(doc, clip).into_iter().filter(|m| *m != module).flat_map(|m| unplug_ops(doc, m)));
     ops
 }
 
@@ -370,7 +411,10 @@ pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableI
     }
     // a notes input merges every cable into it; others take one
     if inp.kind != PortKind::Notes {
-        for k in cables.iter().filter(|k| k.to == dest) {
+        // (each clip has one of its own there, from its note modules)
+        let clip = |m: ModuleId| doc.modules.get(&m).and_then(|m| m.clip);
+        let others = |k: &Cable| clip(k.from.module).is_some_and(|c| a.clip.is_some_and(|x| x != c));
+        for k in cables.iter().filter(|k| k.to == dest && !others(k)) {
             ops.push(Op::Disconnect { id: k.id });
         }
     }
@@ -390,9 +434,9 @@ fn plays_into(doc: &Document, a: &Module, b: &Module, inp: &PortSpec) -> bool {
     a.kind != RECORDER && (!instrument::native(&a.kind) || fx)
 }
 
-/// [`patch`], and a source that now feeds the instrument (straight or
-/// through a note split) switched on: in `clip` if it plays notes on the
-/// source's track, else in every clip there that does.
+/// [`patch`], and a source nobody owns that now feeds the instrument
+/// (straight or through a note split) given to `clip` if it plays notes on
+/// the source's track, else switched on in every clip there that does.
 pub fn patch_in(
     doc: &Document,
     from: &PortRef,
@@ -404,14 +448,18 @@ pub fn patch_in(
     let zone = doc.modules.get(&from.module).and_then(|m| doc.zones.get(&m.zone))?;
     let into = doc.modules.get(&to.module).is_some_and(|m| doc.zones[&m.zone].kind == ZoneKind::Instrument);
     let fed = doc.note_feeds(zone.track).contains(&from.module);
-    if zone.kind == ZoneKind::Source && into && to.port == "notes" && !fed {
+    let owned = doc.modules.get(&from.module).is_some_and(|m| m.clip.is_some());
+    if zone.kind == ZoneKind::Source && into && to.port == "notes" && !fed && !owned {
         let notes = |c: &&Clip| c.audio.is_none() && !c.is_auto();
         let picked = clip.and_then(|c| doc.clips.get(&c)).filter(|c| c.track == zone.track).filter(notes);
-        let clips: Vec<ClipId> = match picked {
-            Some(c) => vec![c.id],
-            None => doc.clips_on(zone.track).filter(notes).map(|c| c.id).collect(),
-        };
-        ops.extend(clips.into_iter().map(|clip| Op::SetClipSource { clip, module: from.module, on: true }));
+        let module = from.module;
+        match picked {
+            Some(c) => ops.push(Op::SetModuleClip { module, clip: Some(c.id) }),
+            None => {
+                let clips = doc.clips_on(zone.track).filter(notes);
+                ops.extend(clips.map(|c| Op::SetClipSource { clip: c.id, module, on: true }));
+            }
+        }
     }
     Some(ops)
 }
@@ -616,8 +664,10 @@ pub fn editing_sources(doc: &Document, clip: ClipId) -> Vec<(ModuleId, bool)> {
     }
     let grid = doc.clips.get(&clip).and_then(|c| doc.tracks.get(&c.track)).and_then(|t| t.source_zone);
     if let Some(g) = grid {
-        let mut rest: Vec<&Module> =
-            doc.modules_on(g).filter(|m| edits_notes(&m.kind) && !out.iter().any(|(id, _)| *id == m.id)).collect();
+        let mut rest: Vec<&Module> = doc
+            .modules_on(g)
+            .filter(|m| edits_notes(&m.kind) && doc.in_clip(m.id, clip) && !out.iter().any(|(id, _)| *id == m.id))
+            .collect();
         rest.sort_by(|a, b| a.pos.0.total_cmp(&b.pos.0).then(a.pos.1.total_cmp(&b.pos.1)).then(a.id.cmp(&b.id)));
         out.extend(rest.into_iter().map(|m| (m.id, false)));
     }
@@ -653,7 +703,8 @@ pub fn chain(doc: &Document, module: ModuleId) -> Vec<ModuleId> {
 /// as far as the clip can say.
 pub fn processes(doc: &Document, m: ModuleId, clip: ClipId) -> bool {
     let Some(c) = doc.clips.get(&clip) else { return false };
-    !c.thru.contains(&m) && (c.sources.contains(&m) || !feeds(doc, c.track).contains(&m))
+    let own = doc.modules.get(&m).is_some_and(|m| m.clip == Some(clip));
+    !c.thru.contains(&m) && (own || c.sources.contains(&m) || !feeds(doc, c.track).contains(&m))
 }
 
 /// Does changing `target` change notes, a bus or a wavetable (so the schedule must be
@@ -724,7 +775,7 @@ fn sort(v: &mut [Note]) {
 /// reseeds each time round.
 pub fn seed_for(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64) -> u64 {
     let c = doc.clips.get(&clip).map_or(0, |c| c.seed);
-    let ids = (clip.0.as_u128() as u64) ^ ((module.0.as_u128() >> 64) as u64).rotate_left(17);
+    let ids = (doc.dice_of(clip).0.as_u128() as u64) ^ ((module.0.as_u128() >> 64) as u64).rotate_left(17);
     turing::mix(doc.seed ^ turing::mix(c ^ ids) ^ turing::mix(cycle.wrapping_add(0x5eed)))
 }
 

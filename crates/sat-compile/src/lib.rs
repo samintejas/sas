@@ -21,12 +21,14 @@
 #![warn(missing_docs)]
 
 mod progress;
+mod share;
 mod stretches;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 pub use progress::Progress;
+use share::{Shares, lanes_of};
 use stretches::Passage;
 pub use stretches::Stretches;
 
@@ -37,10 +39,10 @@ use sat_dsp::stretch::Kind;
 use sat_engine::{
     AudioClipSegs, AudioPlayer, AudioSeg, AutoClips, AutoCurve, AutoPoint, AutoSpan, Automation, Buses, ClipAuto,
     ClipEnvelope, ClockIn, Clocked, Command, FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel, Instrument, Keys,
-    LaunchAt, MAX_BACK, MAX_BUS_READS, MAX_CLOCKS, MAX_EXPORTS, MAX_FX, MAX_FX_REGS, MAX_LANES, MAX_MODS, MAX_OUTS,
-    MAX_PARAMS, MAX_REGS, Meter, ModCurve, ModTap, Monitor, MonitorMode, NONE, NodeId, NodeKind, NoteEvent, OWN_SIGNAL,
-    Param, ParamAuto, ParamMod, Patch, Pulse, Returns, Route, Sample, Schedule, ScheduleBuilder, SessionClip, Strip,
-    Synth, SynthParam, Taps, VKind, VModule, WarpMap, Watch, Wave, db_to_gain,
+    LaunchAt, MAX_BACK, MAX_BUS_READS, MAX_EXPORTS, MAX_FX, MAX_FX_REGS, MAX_MODS, MAX_OUTS, MAX_PARAMS, MAX_REGS,
+    Meter, ModCurve, ModTap, Monitor, MonitorMode, NONE, NodeId, NodeKind, NoteEvent, OWN_SIGNAL, Param, ParamAuto,
+    ParamMod, Patch, Pulse, Returns, Route, Sample, Schedule, ScheduleBuilder, SessionClip, Strip, Synth, SynthParam,
+    Taps, VKind, VModule, WarpMap, Watch, Wave, db_to_gain,
 };
 use sat_modules::clocked::{CLOCK, RESET};
 use sat_modules::instrument as ins;
@@ -433,7 +435,7 @@ pub fn placement_notes(doc: &Document, p: &Placement) -> Vec<TimelineNote> {
 pub fn placement_notes_of(doc: &Document, p: &Placement, module: ModuleId) -> Vec<TimelineNote> {
     let Some(clip) = doc.clips.get(&p.clip) else { return Vec::new() };
     let reseeds = sat_modules::reseeds(doc, module);
-    let space = sat_modules::live::space(doc, clip.track);
+    let space = sat_modules::live::space(doc, clip.id);
     let live = space.plays_live(doc, module);
     let notes_at = |cycle: u64| -> Vec<(Note, u64)> {
         if live {
@@ -446,7 +448,7 @@ pub fn placement_notes_of(doc: &Document, p: &Placement, module: ModuleId) -> Ve
     let len = clip.length.0;
     let win_end = p.offset.0 + p.length.0;
     let cycles = if clip.looped { ((win_end + len - 1) / len).max(1) } else { 1 };
-    let clip_salt = (clip.id.0.as_u128() as u64) ^ clip.seed ^ doc.seed;
+    let clip_salt = (doc.dice_of(clip.id).0.as_u128() as u64) ^ clip.seed ^ doc.seed;
     let mut out = Vec::new();
     for k in 0..cycles {
         if reseeds && k > 0 {
@@ -506,12 +508,6 @@ fn live_notes(
     }
     out.sort_by(|a, b| a.0.start.cmp(&b.0.start).then(a.0.pitch.cmp(&b.0.pitch)));
     out
-}
-
-/// The feed index ([`NoteEvent::feed`]) of notes from `source`, given the
-/// track's `feeds` (see [`sat_modules::feeds`]).
-fn feed_of(feeds: &[ModuleId], source: ModuleId) -> u8 {
-    feeds.iter().position(|m| *m == source).map_or(0, |i| i.min(sat_engine::CV_FEED as usize - 1) as u8)
 }
 
 fn lane_automation(doc: &Document, target: &ParamTarget, tempo: &TempoMap, sr: f64) -> Option<Automation> {
@@ -932,8 +928,11 @@ struct Link {
     exports: Vec<PortRef>,
     taps: Option<Arc<Taps>>,
     /// Source modules whose notes the patch reads as CV, by lane (lane
-    /// `i + 1` in the note events).
+    /// `i + 1` in the note events): of clips wired alike, one stands for
+    /// all.
     lanes: Vec<ModuleId>,
+    /// All the modules of each lane, at most one of them in a clip.
+    members: Vec<Vec<ModuleId>>,
     /// The fx outputs that cables into the patch read, a block late (at
     /// most [`MAX_BACK`], in a stable order), and where they go.
     backs: Vec<PortRef>,
@@ -983,9 +982,10 @@ impl BusPlan {
 
 impl Link {
     fn of(doc: &Document, tr: &Track, max_block: usize) -> Link {
-        let lanes = Link::lanes(doc, tr);
+        let members = lanes_of(doc, tr);
+        let lanes: Vec<ModuleId> = members.iter().map(|v| v[0]).collect();
         let (Some(ig), Some(fg)) = (tr.instrument_zone, tr.fx_zones.front().copied()) else {
-            return Link { lanes, ..Link::default() };
+            return Link { lanes, members, ..Link::default() };
         };
         let mut backs: Vec<PortRef> = doc
             .cables_on(ig)
@@ -1020,32 +1020,17 @@ impl Link {
         exports.dedup();
         exports.truncate(MAX_EXPORTS / 2);
         let taps = (!exports.is_empty()).then(|| Arc::new(Taps::new(exports.len(), max_block)));
-        Link { exports, taps, lanes, backs, returns, bus: None, outs, out_taps }
+        Link { exports, taps, lanes, members, backs, returns, bus: None, outs, out_taps }
     }
 
-    /// The source modules whose CV the instrument zone's cables and routes
-    /// read (at most [`MAX_LANES`], in a stable order).
-    fn lanes(doc: &Document, tr: &Track) -> Vec<ModuleId> {
-        let (Some(sg), Some(ig)) = (tr.source_zone, tr.instrument_zone) else { return Vec::new() };
-        let src = |p: &PortRef| doc.modules.get(&p.module).is_some_and(|m| m.zone == sg);
-        let mut lanes: Vec<ModuleId> = doc
-            .cables_on(ig)
-            .filter(|k| !matches!(&k.to, Endpoint::Port(p) if p.port == "notes"))
-            .map(|k| &k.from)
-            .chain(doc.routes_on(ig).flat_map(|r| std::iter::once(&r.from).chain(r.via.as_ref())))
-            // and what one source clocks another with
-            .chain(
-                doc.cables_on(sg)
-                    .filter(|k| matches!(&k.to, Endpoint::Port(p) if [CLOCK, RESET].contains(&p.port.as_str())))
-                    .map(|k| &k.from),
-            )
-            .filter(|p| src(p))
-            .map(|p| p.module)
-            .collect();
-        lanes.sort();
-        lanes.dedup();
-        lanes.truncate(MAX_LANES);
-        lanes
+    /// The lane `module` is in.
+    fn lane(&self, module: ModuleId) -> Option<usize> {
+        self.members.iter().position(|v| v.contains(&module))
+    }
+
+    /// The module that is lane `i` in `clip`.
+    fn lane_in(&self, doc: &Document, i: usize, clip: ClipId) -> Option<ModuleId> {
+        self.members.get(i)?.iter().copied().find(|m| doc.in_clip(*m, clip))
     }
 
     fn index(&self, p: &PortRef) -> Option<u8> {
@@ -1101,7 +1086,11 @@ fn build_patch_ending(doc: &Document, grid: ZoneId, link: &Link, end: Option<&st
     };
     let mut extra = link.exports.clone();
     extra.extend(sent.iter().map(|(p, _)| p.clone()));
-    extra.extend(pinned(doc));
+    // (a lane is read at the module that stands for it)
+    extra.extend(pinned(doc).map(|p| match link.lane(p.module) {
+        Some(l) => PortRef { module: link.lanes[l], ..p },
+        None => p,
+    }));
     let keep = |k: &str| vkind(k).is_some() || k == ins::BUS_RECEIVE;
     let nodes = graph(doc, grid, keep, MAX_MODS, MAX_REGS, &extra, &foreign, Some(&mut feedback));
     let mut backs = false;
@@ -1162,7 +1151,9 @@ fn build_patch_ending(doc: &Document, grid: ZoneId, link: &Link, end: Option<&st
         };
         // the fx shows its own ports
         if !back {
-            ports.extend(shown_ports(doc, m.id, &vm.outs));
+            for id in lane.map_or(&[m.id][..], |l| &link.members[l]) {
+                ports.extend(shown_ports(doc, *id, &vm.outs));
+            }
         }
         out.push(vm);
         slots.push(m.id);
@@ -1464,7 +1455,7 @@ fn build_instrument(
     link: &Link,
     plugins: &dyn Plugins,
     max_block: usize,
-    clocks: &Clocks,
+    shares: &Shares,
 ) -> Option<(NodeKind, Vec<(ParamTarget, Param)>)> {
     let g = track.instrument_zone?;
     if let Some((mut patch, slots)) = build_patch_linked(doc, g, link) {
@@ -1479,13 +1470,13 @@ fn build_instrument(
                 taps.insert((id, key.to_string()), (tap.clone(), row));
             }
         }
-        let i = control(doc, track.id, g, link, sounds, Instrument::patch(events, patch), clocks);
+        let i = control(doc, g, link, sounds, Instrument::patch(events, patch), shares);
         return Some((NodeKind::Instrument(Box::new(i)), targets));
     }
     if let Some(m) = doc.modules_on(g).find(|m| m.kind == ins::DRUM_RACK) {
         let v = param_values(doc, m);
         let i = Instrument::drums(events, v[0], v[1], v[2]).with_pads(&rack::engine_map(doc, m));
-        let i = control(doc, track.id, g, link, sounds, i, clocks);
+        let i = control(doc, g, link, sounds, i, shares);
         let mut targets = module_targets(doc, &[m.id]);
         // every pad's parts play live, mapped or not
         for note in 0..128u8 {
@@ -1502,7 +1493,6 @@ fn build_instrument(
     natives.sort_by(|a, b| a.pos.0.total_cmp(&b.pos.0).then(a.pos.1.total_cmp(&b.pos.1)).then(a.id.cmp(&b.id)));
     natives.truncate(sat_engine::MAX_LAYERS);
     if !natives.is_empty() {
-        let feeds = sat_modules::feeds(doc, track.id);
         let layers = natives
             .iter()
             .map(|m| {
@@ -1515,7 +1505,7 @@ fn build_instrument(
                 } else {
                     Instrument::bass_808(Vec::new(), param_values(doc, m))
                 };
-                (i, keys(doc, m, &feeds))
+                (i, keys(doc, m, shares))
             })
             .collect();
         let mut i = Instrument::layered(events, layers);
@@ -1527,7 +1517,7 @@ fn build_instrument(
                 .collect();
             i = i.with_outs(t.clone(), &outs);
         }
-        let i = control(doc, track.id, g, link, sounds, i.with_plugins(max_block), clocks);
+        let i = control(doc, g, link, sounds, i.with_plugins(max_block), shares);
         let ids: Vec<ModuleId> = natives.iter().map(|m| m.id).collect();
         let targets = module_targets(doc, &ids);
         return Some((NodeKind::Instrument(Box::new(i)), targets));
@@ -1553,41 +1543,34 @@ fn build_instrument(
 }
 
 /// The notes a sampler or 808 plays, by feed (see [`ins::heard`]).
-fn keys(doc: &Document, m: &Module, feeds: &[ModuleId]) -> Keys {
+fn keys(doc: &Document, m: &Module, shares: &Shares) -> Keys {
     let mut keys = Keys::NONE;
     for (from, pitches) in ins::heard(doc, m) {
         match from.and_then(|f| doc.modules.get(&f)) {
             None => keys.by_feed.iter_mut().for_each(|k| *k |= pitches),
             Some(f) if f.kind == ins::CV_TO_NOTES => keys.by_feed[sat_engine::CV_FEED as usize] |= pitches,
-            Some(f) if feeds.contains(&f.id) => keys.by_feed[feed_of(feeds, f.id) as usize] |= pitches,
-            Some(_) => {}
+            Some(f) => {
+                if let Some(i) = shares.feed(f.id) {
+                    keys.by_feed[i as usize] |= pitches;
+                }
+            }
         }
     }
     keys
 }
 
 /// `i`, also played by the CV to Notes module of `grid`'s patch modules
-/// (if there is one), and with the track's live knobs moved by them (see
+/// (if there is one), and with its clips' live knobs moved by them (see
 /// [`sat_modules::live`]).
 ///
-/// What clocks the track's sources comes from them too (`parts`: see
-/// [`Clocks`]).
-#[allow(clippy::too_many_arguments)]
-fn control(
-    doc: &Document,
-    track: TrackId,
-    grid: ZoneId,
-    link: &Link,
-    sounds: &Sounds,
-    i: Instrument,
-    clocks: &Clocks,
-) -> Instrument {
+/// What clocks the track's sources comes from them too (see [`Shares`]).
+fn control(doc: &Document, grid: ZoneId, link: &Link, sounds: &Sounds, i: Instrument, shares: &Shares) -> Instrument {
     let wires: Vec<[Option<PortRef>; 2]> =
-        clocks.0.iter().map(|m| [CLOCK, RESET].map(|port| sat_modules::clocked::pulses(doc, *m, port))).collect();
+        shares.clocks.iter().map(|m| [CLOCK, RESET].map(|port| sat_modules::clocked::pulses(doc, *m, port))).collect();
     // a source's notes are heard as they start, the rest in a register
-    let lane = |p: &PortRef| link.lanes.iter().position(|m| *m == p.module).map(|l| Pulse::Lane(l as u8));
+    let lane = |p: &PortRef| link.lane(p.module).map(|l| Pulse::Lane(l as u8));
     let is_source = |p: &PortRef| doc.modules.get(&p.module).is_none_or(|m| m.zone != grid);
-    let space = sat_modules::live::space(doc, track);
+    let knobs = || shares.spaces.iter().flat_map(|s| &s.knobs);
     let on_reg: Vec<PortRef> = wires.iter().flatten().flatten().filter(|p| !is_source(p)).cloned().collect();
     let heard = |patch: Option<(&Patch, &[ModuleId])>| -> Vec<ClockIn> {
         let of = |p: &Option<PortRef>| match (p, patch) {
@@ -1600,14 +1583,15 @@ fn control(
         };
         wires.iter().map(|[clock, reset]| ClockIn { clock: of(clock), reset: of(reset) }).collect()
     };
-    let end = (!space.is_live() && on_reg.is_empty()).then_some(ins::CV_TO_NOTES);
+    let end = (knobs().next().is_none() && on_reg.is_empty()).then_some(ins::CV_TO_NOTES);
     // the outputs moving live knobs need registers, as exports do
     let mut exports = link.exports.clone();
     exports.extend(on_reg);
-    exports.extend(space.knobs.iter().filter_map(|k| doc.mod_routes.get(&k.route)).map(|r| r.from.clone()));
-    let own = Link { exports, taps: None, lanes: link.lanes.clone(), ..Link::default() };
+    exports.extend(knobs().filter_map(|k| doc.mod_routes.get(&k.route)).map(|r| r.from.clone()));
+    let (lanes, members) = (link.lanes.clone(), link.members.clone());
+    let own = Link { exports, taps: None, lanes, members, ..Link::default() };
     let Some((mut patch, slots)) = build_patch_ending(doc, grid, &own, end) else {
-        return i.with_clocks(heard(None), clocks.1.clone());
+        return i.with_clocks(heard(None), shares.parts.clone());
     };
     patch.tables = tables(doc, &slots, sounds);
     // nothing reads a control patch's live knob values
@@ -1618,10 +1602,9 @@ fn control(
     if doc.modules_on(grid).any(|m| m.kind == ins::VOICE_OUT) {
         patch.ports.clear();
     }
-    let knobs = space
-        .knobs
-        .iter()
-        .map(|k| sat_engine::LiveKnob {
+    let sets = shares.spaces.iter().enumerate().flat_map(|(i, s)| s.knobs.iter().map(move |k| (i, k)));
+    let knobs = sets
+        .map(|(set, k)| sat_engine::LiveKnob {
             reg: doc.mod_routes.get(&k.route).map_or(NONE, |r| out_reg(doc, &patch, &slots, &r.from)),
             base: k.base,
             depth: k.depth,
@@ -1629,32 +1612,11 @@ fn control(
             offset: k.offset,
             edges: k.edges.clone(),
             stride: k.stride as u8,
+            set: set as u16,
         })
         .collect();
     let hears = heard(Some((&patch, &slots)));
-    i.with_knobs(knobs).with_clocks(hears, clocks.1.clone()).with_control(patch)
-}
-
-/// A track's clocked modules (by clock), what they play in the arrangement,
-/// and the sources whose notes they play.
-struct Clocks(Vec<ModuleId>, Vec<Clocked>, Vec<ModuleId>);
-
-impl Clocks {
-    fn of(doc: &Document, feeds: &[ModuleId], lanes: &[ModuleId]) -> Clocks {
-        let mut v: Vec<ModuleId> =
-            feeds.iter().chain(lanes).filter_map(|m| sat_modules::clocked::clocked_by(doc, *m)).collect();
-        v.sort();
-        v.dedup();
-        v.truncate(MAX_CLOCKS);
-        let by = |m: &&ModuleId| sat_modules::clocked::clocked_by(doc, **m).is_some_and(|c| v.contains(&c));
-        let played = feeds.iter().chain(lanes).filter(by).copied().collect();
-        Clocks(v, Vec::new(), played)
-    }
-
-    /// Does a clock play the notes of `source`?
-    fn play(&self, source: ModuleId) -> bool {
-        self.2.contains(&source)
-    }
+    i.with_knobs(knobs).with_clocks(hears, shares.parts.clone()).with_control(patch)
 }
 
 /// What the clocks play in placement `p`: a part for each clocked source,
@@ -1662,21 +1624,21 @@ impl Clocks {
 fn clocked_parts(
     doc: &Document,
     p: &Placement,
-    clocks: &Clocks,
-    feeds: &[ModuleId],
-    lanes: &[ModuleId],
+    shares: &Shares,
+    link: &Link,
     at: &impl Fn(Ticks) -> i64,
     book: &mut CurveBook,
 ) -> Vec<Clocked> {
     let mut out = Vec::new();
-    let Some(clip) = doc.clips.get(&p.clip).filter(|_| !clocks.0.is_empty()) else { return out };
+    let Some(clip) = doc.clips.get(&p.clip).filter(|_| !shares.clocks.is_empty()) else { return out };
     let sources = sat_modules::clip_sources(doc, p.clip).into_iter().map(|m| (m, 0));
     let len = clip.length.0.max(1);
-    for (source, lane) in sources.chain(lanes.iter().enumerate().map(|(i, m)| (*m, i as u8 + 1))) {
+    let lanes = (0..link.lanes.len()).filter_map(|i| Some((link.lane_in(doc, i, p.clip)?, i as u8 + 1)));
+    for (source, lane) in sources.chain(lanes) {
         let Some(m) = sat_modules::clocked::clocked_by(doc, source) else { continue };
-        let Some(clock) = clocks.0.iter().position(|c| *c == m) else { continue };
+        let Some(clock) = shares.clock(m) else { continue };
         let step = sat_modules::clocked::step_len(doc, m).0;
-        let feed = feed_of(feeds, source);
+        let (feed, set) = (shares.feed(source).unwrap_or(0), shares.set(p.clip));
         // a part from `from` to `until` on the timeline, its notes from 0
         let mut part = |from: i64, until: i64, restart: bool, count: i64, notes: Vec<TimelineNote>| {
             let base = at(Ticks(from));
@@ -1694,6 +1656,7 @@ fn clocked_parts(
                     lane,
                     feed,
                     live: n.live,
+                    set,
                     curves,
                     into,
                 };
@@ -1702,7 +1665,7 @@ fn clocked_parts(
             out.push(Clocked {
                 from: base,
                 until: at(Ticks(until)),
-                clock: clock as u8,
+                clock,
                 restart,
                 count: count.max(1) as u32,
                 step: samples(step) as f32,
@@ -1735,7 +1698,8 @@ fn clocked_parts(
                 if from >= until {
                     continue;
                 }
-                let salt = mix(clip.id.0.as_u128() as u64 ^ clip.seed ^ doc.seed) ^ mix((k as u64) << 32 | i as u64);
+                let salt = mix(doc.dice_of(clip.id).0.as_u128() as u64 ^ clip.seed ^ doc.seed)
+                    ^ mix((k as u64) << 32 | i as u64);
                 let plays = |(j, n): (usize, &Note)| {
                     let roll = (mix(salt ^ (j as u64).wrapping_mul(0x1000_0001)) >> 40) as f32 / (1u64 << 24) as f32;
                     (roll < n.chance).then_some(TimelineNote {
@@ -1767,18 +1731,22 @@ fn out_reg(doc: &Document, patch: &Patch, slots: &[ModuleId], p: &sat_doc::PortR
         .unwrap_or(NONE)
 }
 
+/// The notes of each control lane in placement `p`.
+fn lane_notes(doc: &Document, p: &Placement, link: &Link) -> impl Iterator<Item = Vec<TimelineNote>> {
+    (0..link.lanes.len()).map(|i| link.lane_in(doc, i, p.clip).map_or(Vec::new(), |m| placement_notes_of(doc, p, m)))
+}
+
 /// A track's clips as session clips: one cycle of each, from its start.
 fn session_clips(
     doc: &Document,
     track: TrackId,
     tempo: &TempoMap,
     sample_rate: f64,
-    lanes: &[ModuleId],
-    clocks: &Clocks,
+    link: &Link,
+    shares: &Shares,
     book: &mut CurveBook,
 ) -> Vec<SessionClip> {
     let at = |t: Ticks| tempo.tick_to_sample(t, sample_rate).round() as i64;
-    let feeds = &sat_modules::feeds(doc, track);
     doc.clips_on(track)
         .map(|c| {
             let p = Placement {
@@ -1788,10 +1756,10 @@ fn session_clips(
                 offset: Ticks::ZERO,
                 length: c.length,
             };
-            let lane_notes = lanes.iter().map(|m| placement_notes_of(doc, &p, *m));
+            let lane_notes = lane_notes(doc, &p, link);
             let mut events = Vec::new();
             for (lane, notes) in std::iter::once(placement_notes(doc, &p)).chain(lane_notes).enumerate() {
-                for n in notes.into_iter().filter(|n| !clocks.play(n.source)) {
+                for n in notes.into_iter().filter(|n| !shares.steps(doc, n.source)) {
                     let (curves, into) = book.of(&n.expr, n.start);
                     events.push(NoteEvent {
                         at: at(n.start),
@@ -1800,14 +1768,15 @@ fn session_clips(
                         velocity: n.velocity,
                         expr: note_expr(&n.expr),
                         lane: lane as u8,
-                        feed: feed_of(feeds, n.source),
+                        feed: shares.feed(n.source).unwrap_or(0),
                         live: n.live,
+                        set: shares.set(c.id),
                         curves,
                         into,
                     });
                 }
             }
-            let clocked = clocked_parts(doc, &p, clocks, feeds, lanes, &at, book);
+            let clocked = clocked_parts(doc, &p, shares, link, &at, book);
             SessionClip { key: clip_key(c.id), events, len: at(c.length).max(1), looped: c.looped, clocked }
         })
         .collect()
@@ -2425,16 +2394,15 @@ fn compile_inner(
                 Some(id)
             }
             TrackKind::Track => {
-                let feeds = sat_modules::feeds(doc, t);
                 let mut book = CurveBook::new(doc, &tempo, sample_rate);
                 let mut events = Vec::new();
-                let mut clocks = Clocks::of(doc, &feeds, &link.lanes);
+                let mut shares = Shares::of(doc, tr, &link);
                 for p in doc.placements.values().filter(|p| doc.clips.get(&p.clip).is_some_and(|c| c.track == t)) {
-                    let parts = clocked_parts(doc, p, &clocks, &feeds, &link.lanes, &tick_to_sample, &mut book);
-                    clocks.1.extend(parts);
-                    let lanes = link.lanes.iter().map(|m| placement_notes_of(doc, p, *m));
+                    let parts = clocked_parts(doc, p, &shares, &link, &tick_to_sample, &mut book);
+                    shares.parts.extend(parts);
+                    let lanes = lane_notes(doc, p, &link);
                     for (lane, notes) in std::iter::once(placement_notes(doc, p)).chain(lanes).enumerate() {
-                        for n in notes.into_iter().filter(|n| !clocks.play(n.source)) {
+                        for n in notes.into_iter().filter(|n| !shares.steps(doc, n.source)) {
                             let at = tick_to_sample(n.start);
                             let len = (tick_to_sample(n.end) - at).max(1);
                             let (curves, into) = book.of(&n.expr, n.start);
@@ -2445,21 +2413,22 @@ fn compile_inner(
                                 velocity: n.velocity,
                                 expr: note_expr(&n.expr),
                                 lane: lane as u8,
-                                feed: feed_of(&feeds, n.source),
+                                feed: shares.feed(n.source).unwrap_or(0),
                                 live: n.live,
+                                set: shares.set(p.clip),
                                 curves,
                                 into,
                             });
                         }
                     }
                 }
-                let inst = build_instrument(doc, tr, events, sounds, &mut taps, &link, plugins, max_block, &clocks)
+                let inst = build_instrument(doc, tr, events, sounds, &mut taps, &link, plugins, max_block, &shares)
                     .map(|(kind, targets)| {
                         let id = nid(t, SALT_SYNTH);
                         for (target, param) in targets {
                             params.insert(target, (id, param, Conv::Same));
                         }
-                        let clips = session_clips(doc, t, &tempo, sample_rate, &link.lanes, &clocks, &mut book);
+                        let clips = session_clips(doc, t, &tempo, sample_rate, &link, &shares, &mut book);
                         let kind = match kind {
                             NodeKind::Instrument(i) => {
                                 NodeKind::Instrument(Box::new(i.with_clips(clips).with_curves(book.out.into())))

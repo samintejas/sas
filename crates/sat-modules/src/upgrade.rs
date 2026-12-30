@@ -22,6 +22,9 @@
 //!
 //! Clips no longer have inlets: a cable into a clip becomes its source
 //! cabled into the track's instrument and on in that clip.
+//!
+//! Clips no longer share note modules: each gets its own of the ones it
+//! used (see [`crate::own`]).
 
 use im::Vector;
 use sat_doc::sat_time::Ticks;
@@ -66,7 +69,8 @@ pub fn upgrade(doc: &mut Document) -> usize {
             }
         }
     }
-    n + clip_inlets(doc)
+    n += clip_inlets(doc);
+    n + usize::from(crate::own::settle_in(doc))
 }
 
 /// How much taller a vco's card got when it was given a sync input and a
@@ -318,6 +322,7 @@ mod tests {
             slices: Default::default(),
             text: String::new(),
             watch: None,
+            clip: None,
         };
         assert_eq!(crate::shared::uses(&Document::new(1), &m), Some(crate::shared::Uses::Custom));
         assert_eq!(crate::turing::Params::of(&m).pitches(), [50, 53, 55, 57, 60, 62]);
@@ -395,7 +400,8 @@ mod tests {
         ];
         apply(&mut d, Op::WritePattern { module: m, clip: c, notes: Vector::from(notes) }).unwrap();
         let before = effective_notes(&d, m, c);
-        assert_eq!(upgrade(&mut d), 2, "the drum seq, and its clip cable");
+        assert_eq!(upgrade(&mut d), 3, "the drum seq, its clip cable, and whose it is");
+        assert_eq!(d.modules[&m].clip, Some(c));
         assert_eq!(crate::clip_sources(&d, c), vec![m]);
         let em = &d.modules[&m];
         assert_eq!(em.kind, EUCLID);

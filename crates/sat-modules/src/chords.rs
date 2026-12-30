@@ -739,18 +739,19 @@ pub fn to_piano_roll(
     let m = doc.modules.get(&module)?;
     doc.clips.get(&clip)?;
     // behind a processor, what it plays is what comes out of the last one
-    let sources = &doc.clips[&clip].sources;
+    let sources = crate::clip_sources(doc, clip);
     let heard = sources.iter().copied().find(|s| crate::chain(doc, *s).contains(&module)).unwrap_or(module);
     let notes = crate::effective_notes(doc, heard, clip);
     let free = doc
         .modules_on(m.zone)
-        .find(|r| r.kind == crate::PIANO_ROLL && doc.pattern(r.id, clip).is_none_or(|p| p.notes.is_empty()))
+        .filter(|r| r.kind == crate::PIANO_ROLL && doc.in_clip(r.id, clip))
+        .find(|r| doc.pattern(r.id, clip).is_none_or(|p| p.notes.is_empty()))
         .map(|r| r.id);
     let mut ops = Vec::new();
     let roll = match free {
         Some(r) => r,
         None => {
-            let (id, op) = crate::add_module(doc, m.zone, crate::PIANO_ROLL, (m.pos.0, m.pos.1 + 220.0));
+            let (id, op) = crate::add_module_in(doc, m.zone, crate::PIANO_ROLL, (m.pos.0, m.pos.1 + 220.0), Some(clip));
             ops.push(op);
             id
         }
@@ -760,7 +761,10 @@ pub fn to_piano_roll(
     let track = doc.clips.get(&clip)?.track;
     ops.extend(crate::play_ops(doc, track, roll, clip));
     if sources.contains(&heard) {
-        ops.push(sat_doc::Op::SetClipSource { clip, module: heard, on: false });
+        match doc.modules[&heard].clip {
+            Some(_) => ops.extend(crate::unplug_ops(doc, heard)),
+            None => ops.push(sat_doc::Op::SetClipSource { clip, module: heard, on: false }),
+        }
     }
     Some((roll, ops))
 }
@@ -945,8 +949,10 @@ mod tests {
         let mut h = History::new(Document::new(1), 50);
         let (track, op) = Op::add_track("t", None, 0);
         let Op::AddTrack { grids, .. } = &op else { unreachable!() };
-        let grid = grids.source.unwrap();
+        let (grid, instrument) = (grids.source.unwrap(), grids.instrument.unwrap());
         h.apply("t", [op]).unwrap();
+        let (_, op) = crate::add_module(h.doc(), instrument, crate::instrument::NOTE_IN, (0.0, 0.0));
+        h.apply("in", [op]).unwrap();
         let (cb, op) = crate::add_module(h.doc(), grid, CHORD_BUILDER, (0.0, 0.0));
         let clip = ClipId::new();
         h.apply(

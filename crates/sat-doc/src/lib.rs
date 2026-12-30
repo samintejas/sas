@@ -24,12 +24,16 @@ mod history;
 mod id;
 mod model;
 mod op;
+mod own;
+mod shelf;
 
 pub use doc::{DEFAULT_BPM, Document};
 pub use history::{History, Transaction};
 pub use id::*;
 pub use model::*;
 pub use op::{Change, ClipProps, NewZones, Op, OpError, TrackFlag, apply};
+pub use own::{ClipNotes, copy_of};
+pub use shelf::Shelf;
 
 /// Re-exported so users of this crate name time the same way.
 pub use sat_time;

@@ -679,8 +679,9 @@ pub struct Instrument {
     knobs: Box<[LiveKnob]>,
     /// What the clock inputs of the track's sources hear.
     clocks: Box<[ClockIn]>,
-    /// Their setting, as last read: a live note plays if its bit is set.
-    setting: u8,
+    /// The setting of each set of them (see [`LiveKnob::set`]), as last
+    /// read: a live note plays if its bit is set.
+    settings: Box<[u8]>,
     /// Where the song is, running on while it is stopped.
     song: Transport,
 }
@@ -708,6 +709,9 @@ pub struct LiveKnob {
     pub edges: Vec<f32>,
     /// Setting = Σ level × stride.
     pub stride: u8,
+    /// The knobs that make one setting together: those of the clips that
+    /// have the same ones. A note names its clip's ([`NoteEvent::set`]).
+    pub set: u16,
 }
 
 impl LiveKnob {
@@ -718,16 +722,22 @@ impl LiveKnob {
     }
 }
 
-/// The setting of `knobs` with control registers read from `ctl`.
-fn setting(knobs: &[LiveKnob], ctl: Option<&Control>) -> u8 {
-    let Some(c) = ctl else { return 0 };
-    let s: usize = knobs.iter().map(|k| k.level(reg_at(&c.sc, k.reg, c.last, 0.0)) * k.stride as usize).sum();
-    s.min(63) as u8
+/// The setting of each set of `knobs`, with control registers read from
+/// `ctl`, into `out`.
+fn read_settings(knobs: &[LiveKnob], ctl: Option<&Control>, out: &mut [u8]) {
+    out.fill(0);
+    let Some(c) = ctl else { return };
+    for k in knobs {
+        if let Some(s) = out.get_mut(k.set as usize) {
+            let level = k.level(reg_at(&c.sc, k.reg, c.last, 0.0)) * k.stride as usize;
+            *s = (*s as usize + level).min(63) as u8;
+        }
+    }
 }
 
-/// Does a live note play at `setting`?
-fn plays(e: &NoteEvent, setting: u8) -> bool {
-    e.live == 0 || (e.live >> setting) & 1 == 1
+/// Does a live note play at these settings?
+fn plays(e: &NoteEvent, settings: &[u8]) -> bool {
+    e.live == 0 || (e.live >> settings.get(e.set as usize).copied().unwrap_or(0)) & 1 == 1
 }
 
 /// What a source's clock (or reset) input hears.
@@ -1009,7 +1019,7 @@ impl Instrument {
             ctl: None,
             knobs: Box::default(),
             clocks: Box::default(),
-            setting: 0,
+            settings: Box::default(),
             song: Transport::default(),
         }
     }
@@ -1073,6 +1083,8 @@ impl Instrument {
     /// The same instrument with live knobs, moved by the control patch
     /// given after (see [`Instrument::with_control`]).
     pub fn with_knobs(mut self, knobs: Vec<LiveKnob>) -> Instrument {
+        let sets = knobs.iter().map(|k| k.set as usize + 1).max().unwrap_or(0);
+        self.settings = vec![0; sets].into();
         self.knobs = knobs.into_boxed_slice();
         self
     }
@@ -1317,7 +1329,9 @@ impl Instrument {
 
     pub(crate) fn adopt(&mut self, old: &mut Instrument) {
         self.clock = old.clock;
-        self.setting = old.setting;
+        for (s, was) in self.settings.iter_mut().zip(&old.settings) {
+            *s = *was;
+        }
         self.song = old.song;
         self.seq.adopt(&old.seq);
         if let (Some(c), Some(o)) = (self.ctl.as_deref_mut(), old.ctl.as_deref()) {
@@ -1707,12 +1721,12 @@ impl Instrument {
         // a patch runs a block at a time between the notes that start in
         // it (and the control lane notes that end in it)
         // live knobs are read where the last block left them
-        self.setting = setting(&self.knobs, self.ctl.as_deref());
+        read_settings(&self.knobs, self.ctl.as_deref(), &mut self.settings);
         if let Engine::Patch(voices) = &self.engine
             && voices.0.blockwise()
         {
-            let Instrument { seq, clock, engine, lanes, ctl, setting, clocks, .. } = self;
-            let setting = *setting;
+            let Instrument { seq, clock, engine, lanes, ctl, settings, clocks, .. } = self;
+            let settings = &**settings;
             if let (Some(c), Some(_)) = (ctl.as_deref_mut(), pos) {
                 c.run(sr, len, &lanes.now, &now);
             }
@@ -1745,7 +1759,7 @@ impl Instrument {
                             bank.set_cv(&lanes.now);
                             touched = true;
                         }
-                        Cue::Start(ev) if !plays(ev, setting) => {}
+                        Cue::Start(ev) if !plays(ev, settings) => {}
                         Cue::Start(ev) if ev.lane > 0 => {
                             heard |= 1 << (ev.lane - 1).min(7);
                             lanes.start(ev, t);
@@ -1769,9 +1783,9 @@ impl Instrument {
         // the drum rack, the sampler, the 808 and a patch with feedback run
         // a stretch at a time too, between the notes that start in it (and
         // those its control patch plays)
-        let Instrument { seq, clock, engine, curves, lanes, ctl, setting, clocks, .. } = self;
+        let Instrument { seq, clock, engine, curves, lanes, ctl, settings, clocks, .. } = self;
         let curves = &**curves;
-        let setting = *setting;
+        let settings = &**settings;
         if let (Some(c), Some(_)) = (ctl.as_deref_mut(), pos) {
             c.run(sr, len, &lanes.now, &now);
         }
@@ -1814,7 +1828,7 @@ impl Instrument {
                         set_cv(engine, &lanes.now);
                         touched = true;
                     }
-                    Cue::Start(e) if !plays(e, setting) => {}
+                    Cue::Start(e) if !plays(e, settings) => {}
                     Cue::Start(e) if e.lane > 0 => {
                         heard |= 1 << (e.lane - 1).min(7);
                         lanes.start(e, t);
@@ -3648,6 +3662,7 @@ mod tests {
                 lane: 0,
                 feed: 0,
                 live: 0,
+                set: 0,
                 curves: 0,
                 into: 0,
             })
@@ -4085,6 +4100,7 @@ mod tests {
             lane: 0,
             feed: 0,
             live: 0,
+            set: 0,
             curves: 0,
             into: 0,
         }];
@@ -4114,6 +4130,7 @@ mod tests {
                 lane: 0,
                 feed: 0,
                 live: 0,
+                set: 0,
                 curves: 0,
                 into: 0,
             })
@@ -4143,6 +4160,7 @@ mod tests {
                 lane: 0,
                 feed: 0,
                 live: 0,
+                set: 0,
                 curves: 0,
                 into: 0,
             }]
@@ -4199,6 +4217,7 @@ mod tests {
             lane: 0,
             feed: 0,
             live: 0,
+            set: 0,
             curves: 0,
             into: 0,
         }];
@@ -4353,6 +4372,7 @@ mod tests {
                 lane: 0,
                 feed: 0,
                 live: 0,
+                set: 0,
                 curves: 0,
                 into: 0,
             },
@@ -4365,6 +4385,7 @@ mod tests {
                 lane: 0,
                 feed: 0,
                 live: 0,
+                set: 0,
                 curves: 0,
                 into: 0,
             },
@@ -4377,6 +4398,7 @@ mod tests {
                 lane: 0,
                 feed: 0,
                 live: 0,
+                set: 0,
                 curves: 0,
                 into: 0,
             },
@@ -4422,14 +4444,19 @@ mod tests {
 
     #[test]
     fn live_notes_play_at_their_settings_only() {
-        let k =
-            LiveKnob { reg: NONE, base: 0.0, depth: 1.0, scale: 1.0, offset: 0.0, edges: vec![0.25, 0.75], stride: 1 };
+        let edges = vec![0.25, 0.75];
+        let k = LiveKnob { reg: NONE, base: 0.0, depth: 1.0, scale: 1.0, offset: 0.0, edges, stride: 1, set: 1 };
         assert_eq!((k.level(0.0), k.level(0.5), k.level(0.9)), (0, 1, 2));
         let e = |live| NoteEvent { live, ..NoteEvent::new(0, 10, 60, 1.0) };
-        assert!(plays(&e(0), 5), "an ordinary note always plays");
-        assert!(plays(&e(0b010), 1) && !plays(&e(0b010), 0) && !plays(&e(0b010), 2));
+        assert!(plays(&e(0), &[5]), "an ordinary note always plays");
+        assert!(plays(&e(0b010), &[1]) && !plays(&e(0b010), &[0]) && !plays(&e(0b010), &[2]));
+        // each clip's knobs have a setting of their own
+        let of = |set| NoteEvent { set, ..e(0b010) };
+        assert!(!plays(&of(0), &[0, 1]) && plays(&of(1), &[0, 1]));
         // no control patch: the knobs sit at their own setting
-        assert_eq!(setting(&[k], None), 0);
+        let mut set = [7, 7];
+        read_settings(&[k], None, &mut set);
+        assert_eq!(set, [0, 0]);
     }
 
     #[test]
@@ -4444,6 +4471,7 @@ mod tests {
             lane: 0,
             feed,
             live: 0,
+            set: 0,
             curves: 0,
             into: 0,
         };
@@ -4481,6 +4509,7 @@ mod tests {
                 lane: 0,
                 feed: 0,
                 live: 0,
+                set: 0,
                 curves: 0,
                 into: 0,
             }]
@@ -4517,6 +4546,7 @@ mod tests {
                 lane: 0,
                 feed: 0,
                 live: 0,
+                set: 0,
                 curves: 0,
                 into: 0,
             })
@@ -4538,6 +4568,7 @@ mod tests {
                 lane: 0,
                 feed: 0,
                 live: 0,
+                set: 0,
                 curves: 0,
                 into: 0,
             })
@@ -4555,6 +4586,7 @@ mod tests {
                 lane: 0,
                 feed: 0,
                 live: 0,
+                set: 0,
                 curves: 0,
                 into: 0,
             }],

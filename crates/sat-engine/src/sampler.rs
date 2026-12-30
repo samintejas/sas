@@ -334,6 +334,7 @@ mod tests {
             lane: 0,
             feed: 0,
             live: 0,
+            set: 0,
             curves: 0,
             into: 0,
         }];
@@ -355,6 +356,7 @@ mod tests {
             lane: 0,
             feed: 0,
             live: 0,
+            set: 0,
             curves: 0,
             into: 0,
         }];
@@ -375,6 +377,7 @@ mod tests {
             lane: 0,
             feed: 0,
             live: 0,
+            set: 0,
             curves: 0,
             into: 0,
         }];
@@ -397,6 +400,7 @@ mod tests {
             lane: 0,
             feed: 0,
             live: 0,
+            set: 0,
             curves: 0,
             into: 0,
         }];
@@ -421,6 +425,7 @@ mod tests {
                 lane: 0,
                 feed: 0,
                 live: 0,
+                set: 0,
                 curves: 0,
                 into: 0,
             }],
@@ -444,6 +449,7 @@ mod tests {
             lane: 0,
             feed: 0,
             live: 0,
+            set: 0,
             curves: 0,
             into: 0,
         };

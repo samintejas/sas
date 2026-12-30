@@ -282,3 +282,90 @@ fn a_cut_piece_of_audio_in_the_launcher_sounds_the_same() {
         assert!(d < 0.02, "{d}");
     }
 }
+
+/// Two clips of a track with a euclid each, the first one selected.
+fn euclids() -> (App, TrackId, ClipId, ClipId) {
+    let mut doc = Document::new(1);
+    let (t, op) = Op::add_track("t", None, 0);
+    sat_doc::apply(&mut doc, op).unwrap();
+    let z = doc.tracks[&t].instrument_zone.unwrap();
+    for op in sat_modules::instrument::default_patch_ops(z, &[]).0 {
+        sat_doc::apply(&mut doc, op).unwrap();
+    }
+    let mut app = app(doc, sat_disk::Pool::default());
+    app.arrange.selected_track = Some(t);
+    app.draw_clip(t, Ticks::ZERO);
+    let a = app.arrange.selected_clip.unwrap();
+    // the roll it came with makes way for a euclid, which plays at once
+    let roll = sat_modules::clip_sources(app.history.doc(), a)[0];
+    app.edit("remove", vec![Op::RemoveModule { id: roll }]);
+    let src = app.history.doc().tracks[&t].source_zone.unwrap();
+    let (e, op) = sat_modules::add_module(app.history.doc(), src, sat_modules::EUCLID, (0.0, 0.0));
+    app.edit("add module", vec![op]);
+    assert_eq!(sat_modules::clip_sources(app.history.doc(), a), [e]);
+    app.draw_clip(t, Ticks(BAR * 4));
+    let b = app.arrange.selected_clip.unwrap();
+    assert_ne!(a, b);
+    app.select_clip(a);
+    (app, t, a, b)
+}
+
+fn turn(app: &mut App, module: ModuleId, param: &str, value: f32) {
+    app.edit("knob", vec![Op::SetValue { target: ParamTarget::Module { module, param: param.into() }, value }]);
+}
+
+#[test]
+fn a_euclid_is_its_clips_own() {
+    let (mut app, _, a, b) = euclids();
+    let of = |app: &App, c| sat_modules::clip_sources(app.history.doc(), c)[0];
+    let hits = |app: &App, c| app.history.doc().modules[&of(app, c)].params["hits"];
+    let (ea, eb) = (of(&app, a), of(&app, b));
+    assert_ne!(ea, eb, "a new clip has a euclid like the last one's");
+    let was = hits(&app, b);
+    turn(&mut app, ea, "hits", 7.0);
+    assert_eq!((hits(&app, a), hits(&app, b)), (7.0, was));
+    // with both selected, one turn sets both
+    app.arrange.selection = app.history.doc().placements.keys().copied().collect();
+    turn(&mut app, ea, "hits", 5.0);
+    assert_eq!((hits(&app, a), hits(&app, b)), (5.0, 5.0));
+    // the other clip's stands in for the one that was picked
+    app.grid.selected = Some(ea);
+    app.arrange.panel_source = Some(ea);
+    app.select_clip(b);
+    assert_eq!((app.grid.selected, app.arrange.panel_source), (Some(eb), Some(eb)));
+}
+
+#[test]
+fn a_module_added_in_the_patch_goes_to_the_selected_clip() {
+    let (mut app, t, a, b) = euclids();
+    app.select_clip(b);
+    let src = app.history.doc().tracks[&t].source_zone.unwrap();
+    let (m, op) = sat_modules::add_module(app.history.doc(), src, sat_modules::PIANO_ROLL, (0.0, 200.0));
+    app.edit("add module", vec![op]);
+    let doc = app.history.doc();
+    assert_eq!(doc.modules[&m].clip, Some(b));
+    assert!(!sat_modules::clip_sources(doc, b).contains(&m), "the euclid plays on alone");
+    assert_eq!(doc.notes_of(a).count(), 1);
+}
+
+#[test]
+fn another_instrument_plays_every_clip() {
+    let (mut app, t, a, b) = euclids();
+    let doc = app.history.doc();
+    let played = [a, b].map(|c| sat_modules::clip_sources(doc, c));
+    let z = doc.tracks[&t].instrument_zone.unwrap();
+    // in one go, and after a while with none
+    for apart in [false, true] {
+        let doc = app.history.doc();
+        let mut ops: Vec<Op> = doc.modules_on(z).map(|m| Op::RemoveModule { id: m.id }).collect();
+        if apart {
+            app.edit("remove", std::mem::take(&mut ops));
+        }
+        let (s, op) = sat_modules::add_module(app.history.doc(), z, sat_modules::instrument::SAMPLER, (0.0, 0.0));
+        ops.push(op);
+        app.edit("instrument", ops);
+        let doc = app.history.doc();
+        assert_eq!([a, b].map(|c| sat_modules::clip_sources(doc, c)), played);
+        assert_eq!(doc.note_feeds(t).len(), 2, "both cabled into {s}");
+    }
+}

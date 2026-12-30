@@ -309,6 +309,7 @@ mod tests {
             slices: Default::default(),
             text: String::new(),
             watch: None,
+            clip: None,
         }
     }
 

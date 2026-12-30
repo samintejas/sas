@@ -625,3 +625,52 @@ fn note_curves_are_checked_sorted_and_dropped_on_load_when_unused() {
     assert_eq!(expr.from(Ticks(480)).skip, Ticks(480));
     assert_eq!(Expr::NONE.from(Ticks(480)), Expr::NONE);
 }
+
+#[test]
+fn a_clips_note_modules_are_its_own() {
+    let Fx { mut h, src, seq, clip, cable, .. } = fixture();
+    h.apply("unplug", [Op::Disconnect { id: cable }, Op::SetModuleClip { module: seq, clip: Some(clip) }]).unwrap();
+    // a copy gets modules of its own, notes and all
+    let id = ClipId::new();
+    h.apply("copy", [Op::DuplicateClip { src: clip, id, cable: None }]).unwrap();
+    let own = copy_of(seq, id);
+    let d = h.doc();
+    assert_eq!(d.notes_of(id).map(|m| m.id).collect::<Vec<_>>(), [own]);
+    assert_eq!(d.pattern(own, id), d.pattern(seq, clip));
+    // a knob of one is not the other's
+    let target = ParamTarget::Module { module: own, param: "steps".into() };
+    h.apply("knob", [Op::SetValue { target, value: 5.0 }]).unwrap();
+    assert!(h.doc().modules[&seq].params.is_empty());
+    // no notes, cables or sources across clips
+    let across = Op::Connect {
+        id: CableId::new(),
+        from: PortRef::new(seq, "notes"),
+        to: Endpoint::Port(PortRef::new(own, "notes")),
+    };
+    for op in [
+        Op::WritePattern { module: seq, clip: id, notes: Vector::new() },
+        Op::SetClipSource { clip: id, module: seq, on: true },
+        across,
+    ] {
+        assert!(h.apply("no", [op]).is_err());
+    }
+    // blank ones for a clip that starts empty
+    let (new, blank) = (ClipId::new(), h.doc().clips[&clip].clone());
+    let add = Op::AddClip {
+        id: new,
+        track: blank.track,
+        name: "new".into(),
+        color: blank.color,
+        length: blank.length,
+        looped: true,
+        seed: 2,
+    };
+    h.apply("new", [add, Op::CopyNotes { from: clip, to: new, patterns: false }]).unwrap();
+    assert_eq!(h.doc().notes_of(new).count(), 1);
+    assert!(h.doc().pattern(copy_of(seq, new), new).is_none_or(|p| p.notes.is_empty()));
+    // they go with their clip
+    let was = h.doc().modules_on(src).count();
+    h.apply("remove", [Op::RemoveClip { id }]).unwrap();
+    assert_eq!(h.doc().modules_on(src).count(), was - 1);
+    assert!(h.doc().modules.contains_key(&seq));
+}

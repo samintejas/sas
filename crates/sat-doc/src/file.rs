@@ -18,7 +18,7 @@ use serde_json::Value;
 use crate::doc::Document;
 
 /// The schema version this build writes.
-pub const SCHEMA: u32 = 3;
+pub const SCHEMA: u32 = 4;
 const FORMAT: &str = "sat-project";
 const ZSTD_LEVEL: i32 = 3;
 
@@ -109,6 +109,10 @@ fn migrate(from: u32, mut doc: Value) -> Result<Value, String> {
             }
             Ok(doc)
         }
+        // 3 -> 4: each clip owns its note modules, which clips shared.
+        // `sat_modules::own` knows which one plays what, so it hands them
+        // out.
+        3 => Ok(doc),
         _ => Err(format!("no migration from schema {from}")),
     }
 }
