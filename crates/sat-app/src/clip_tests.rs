@@ -369,3 +369,68 @@ fn another_instrument_plays_every_clip() {
         assert_eq!(doc.note_feeds(t).len(), 2, "both cabled into {s}");
     }
 }
+
+/// Patches `from` into the notes input of `to`, as a dragged cable does.
+fn cable(app: &mut App, from: (ModuleId, &str), to: ModuleId) {
+    let (from, to) = (PortRef::new(from.0, from.1), PortRef::new(to, "notes"));
+    let ops = sat_modules::patch_in(app.history.doc(), &from, &to, None, app.shown_clip()).unwrap();
+    app.edit("patch", ops);
+}
+
+/// A sound that comes with sat, as one of the project.
+fn built(app: &mut App, name: &str) -> sat_doc::AudioFile {
+    let i = sat_ui::demo_sounds::SAMPLES.iter().position(|s| s.0 == name).unwrap();
+    app.project_file(name, &sat_ui::demo_sounds::sample(i))
+}
+
+fn peak(app: &App) -> f32 {
+    heard(app, app.history.doc()).iter().fold(0.0, |m, x| m.max(x.abs()))
+}
+
+#[test]
+fn one_euclid_plays_a_sampler_for_each_ring() {
+    use sat_modules::instrument as ins;
+    let (mut app, t, a, _) = euclids();
+    let e = sat_modules::clip_sources(app.history.doc(), a)[0];
+    let z = app.history.doc().tracks[&t].instrument_zone.unwrap();
+    let gone = app.history.doc().modules_on(z).map(|m| Op::RemoveModule { id: m.id }).collect();
+    app.edit("remove", gone);
+    let add = |app: &mut App, kind| {
+        let (id, op) = sat_modules::add_module(app.history.doc(), z, kind, (0.0, 0.0));
+        app.edit("add module", vec![op]);
+        id
+    };
+    let split = add(&mut app, ins::NOTE_SPLIT);
+    let (hat, kick) = (add(&mut app, ins::SAMPLER), add(&mut app, ins::SAMPLER));
+    let loose = app.history.doc().cables_on(z).map(|k| Op::Disconnect { id: k.id }).collect();
+    app.edit("unplug", loose);
+    // a ring on c3 and one on c#3, an output for each
+    let ops = sat_modules::euclid::add_lane(app.history.doc(), e, 49, 16).unwrap();
+    app.edit("add lane", ops);
+    for (key, note) in [("lo1", 49.0), ("hi1", 49.0), ("lo2", 48.0), ("hi2", 48.0)] {
+        turn(&mut app, split, key, note);
+    }
+    cable(&mut app, (e, "notes"), split);
+    // the hat's sampler played slices of a longer sound before: they go with it
+    let slices = [0u64, 9_000, 20_000].into_iter().collect();
+    app.edit("slices", vec![Op::SetModuleSlices { module: hat, slices }]);
+    for (m, out, name) in [(hat, "1", "closed hat"), (kick, "2", "kick")] {
+        let file = built(&mut app, name);
+        app.load_file(Some(m), z, file);
+        cable(&mut app, (split, out), m);
+    }
+    assert!(app.history.doc().modules[&hat].slices.is_empty());
+    let both = peak(&app);
+    let level = |app: &mut App, m, db| turn(app, m, "level", db);
+    level(&mut app, kick, -60.0);
+    let hats = peak(&app);
+    level(&mut app, hat, -60.0);
+    level(&mut app, kick, -6.0);
+    let kicks = peak(&app);
+    assert!(hats > 0.05 && kicks > 0.05 && both > 0.05, "{hats} {kicks} {both}");
+    // the hat's ring off its output: only the kick is left
+    level(&mut app, hat, -6.0);
+    turn(&mut app, e, "l1.note", 60.0);
+    level(&mut app, kick, -60.0);
+    assert!(peak(&app) < 0.01);
+}

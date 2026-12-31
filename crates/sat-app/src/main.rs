@@ -1878,6 +1878,10 @@ impl App {
             }
         };
         ops.push(Op::SetModuleAudio { module, audio: Some(file.id) });
+        // the slices were the last sound's: the new one plays whole
+        if doc.modules.get(&module).is_some_and(|m| !m.slices.is_empty()) {
+            ops.push(Op::SetModuleSlices { module, slices: Default::default() });
+        }
         // a wavetable oscillator reads its own sound from now on
         if doc.modules.get(&module).is_some_and(|m| m.kind == sat_modules::instrument::WAVETABLE) {
             ops.push(Op::SetValue {
