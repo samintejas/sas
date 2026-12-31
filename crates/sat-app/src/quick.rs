@@ -22,7 +22,7 @@ pub(super) enum QuickDrag {
 }
 
 /// What the + adds, in the order of its menu.
-const ADDS: [&str; 4] = [fx::SCOPE, fx::SPECTRUM, fx::HISTORY, fx::NOTES];
+const ADDS: [&str; 6] = [fx::SCOPE, fx::SPECTRUM, fx::HISTORY, fx::STEREO, fx::TUNER, fx::NOTES];
 
 impl App {
     pub(super) fn press_quick(&mut self, pt: Point, double: bool) {
@@ -51,6 +51,11 @@ impl App {
             QuickHit::Large(id) => {
                 let now = (t, id);
                 self.quick.large = (self.quick.large != Some(now)).then_some(now);
+            }
+            QuickHit::Look(m, part) => {
+                let bars = self.quick_layout.iter().flat_map(|l| &l.cards).filter(|c| c.id == Some(m));
+                let at = bars.flat_map(|c| &c.look).flat_map(|b| &b.parts).find(|(p, _)| *p == part).map(|(_, r)| *r);
+                self.press_look(Some(m), part, at.unwrap_or_default());
             }
             QuickHit::Unpin(m) => self.take_out(m),
             QuickHit::Power(m) => self.toggle_bypass(m),
@@ -410,6 +415,24 @@ mod tests {
         app.grid.selected = None;
         app.lay_out(1400.0, 900.0);
         assert!(app.playback.probes.get(key).is_some());
+        // its settings are its own, and undone like any edit
+        use sat_ui::signals::Part;
+        let part = |app: &App, part: Part| {
+            let mut all = app.quick_layout.iter().flat_map(|l| &l.cards).flat_map(|c| &c.look).flat_map(|b| &b.parts);
+            all.find(|(p, _)| *p == part).unwrap().1.center()
+        };
+        let look = |app: &App| {
+            let pin = sat_modules::signals::pinned(app.history.doc(), &port).unwrap();
+            Look::of(&app.history.doc().modules[&pin])
+        };
+        app.press_quick(part(&app, Part::View), false);
+        let Some((_, target)) = app.context.take() else { panic!("a list opens") };
+        app.run_act(ctx::Act::Pick(1), target);
+        assert_eq!((look(&app).view, app.grid.look.view), (1, 0));
+        // frozen, its picture stays; it lets go when it is out of sight
+        app.press_quick(part(&app, Part::Freeze), false);
+        app.lay_out(1400.0, 900.0);
+        assert_eq!(app.frozen, [key]);
         // its card's pin takes it off again, and the engine stops looking
         let l = app.quick_layout.clone().unwrap();
         let at = l.cards.iter().find_map(|c| c.unpin).unwrap().center();
@@ -417,6 +440,6 @@ mod tests {
         app.cursor = Point::new(0.0, 0.0);
         app.lay_out(1400.0, 900.0);
         assert!(sat_modules::signals::pinned(app.history.doc(), &port).is_none());
-        assert!(app.playback.probes.get(key).is_none());
+        assert!(app.playback.probes.get(key).is_none() && app.frozen.is_empty());
     }
 }

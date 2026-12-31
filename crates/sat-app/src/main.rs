@@ -83,6 +83,7 @@ use sat_doc::{
 };
 use sat_engine::{Command, EngineHandle};
 use sat_modules::shared::{Place, Uses};
+use sat_modules::signals::Look;
 use sat_modules::{Editor, PortKind};
 use sat_ui::area::Slot;
 use sat_ui::arrange::{
@@ -899,6 +900,8 @@ enum Target {
     QuickCard(TrackId, sat_ui::quick::CardId),
     /// What goes through a cable or a port.
     Signal(PortRef),
+    /// A setting of the patch's scopes, or of a pinned one.
+    Look(Option<ModuleId>, signals::Part),
     /// The tracks and clips a patch can switch to.
     Places(Vec<pop::Place>),
     /// A knob in the patch.
@@ -1176,6 +1179,10 @@ struct App {
     palette: Option<PaletteView>,
     palette_layout: Option<PaletteLayout>,
     grid: PatchView,
+    /// The signals whose pictures are held still.
+    frozen: Vec<u64>,
+    /// What pictures of sound were a moment ago.
+    pictures: sat_ui::visual::Kept,
     grid_layout: Option<PatchLayout>,
     /// Space held over the patch: a drag pans (true once one has), a
     /// release without one plays as usual.
@@ -1375,7 +1382,9 @@ impl App {
             view: MainView::Arrange,
             palette: None,
             palette_layout: None,
-            grid: PatchView::default(),
+            grid: PatchView { look: prefs.scopes, ..PatchView::default() },
+            frozen: Vec::new(),
+            pictures: Default::default(),
             grid_layout: None,
             session: SessionView { dice: now_nanos(), ..SessionView::default() },
             held: None,
@@ -2141,6 +2150,8 @@ impl App {
             }
         }
         out.probes = Some(self.playback.probes.clone());
+        out.frozen = self.frozen.clone();
+        out.memory = self.pictures.clone();
         if self.playback.playing {
             let at = self.playback.playhead();
             out.playing =
@@ -2324,7 +2335,9 @@ impl App {
         self.settings_layout = drawn.settings;
         // the engine keeps pictures of what is on screen, and of nothing else
         let looked = signals::looked_at(self.history.doc(), self.grid_layout.as_ref(), self.quick_layout.as_ref());
-        self.playback.probes.show(&looked);
+        // a frozen scope lets go once it is out of sight
+        self.frozen.retain(|k| looked.contains(k));
+        self.playback.probes.show(&looked, &self.frozen);
         scene
     }
 
@@ -4392,6 +4405,7 @@ impl App {
                 let port = sat_modules::signals::into(self.history.doc(), *module, key).unwrap_or(out);
                 return self.toggle_pin(&port);
             }
+            (Act::Pick(i), Target::Look(of, part)) => return self.set_look(*of, *part, i as u8),
             (Act::Pick(i), Target::Places(v)) => {
                 if let Some(p) = v.get(i as usize).copied() {
                     self.go_to_place(p);
@@ -6140,7 +6154,7 @@ impl App {
             self.grid.knob = knob;
             // the scope over a cable comes, follows the pointer and goes
             if let Some(l) = &self.grid_layout {
-                let on_pin = |pt: Point| matches!(l.hit(pt), PatchHit::Pin(_));
+                let on_pin = |pt: Point| matches!(l.hit(pt), PatchHit::Pin(_) | PatchHit::Look(_));
                 redraw |= l.hover.is_some() || on_pin(self.cursor) || l.cable_at(doc, self.cursor).is_some();
             }
         }
@@ -7166,7 +7180,7 @@ impl App {
         }
         // a click in another zone's region puts that zone in focus, where it is
         if l.canvas.contains(pt)
-            && !matches!(hit, PatchHit::Pin(_) | PatchHit::Scope(_))
+            && !matches!(hit, PatchHit::Pin(_) | PatchHit::Scope(_) | PatchHit::Look(_))
             && let Some((_, z)) = l.zone_at(self.history.doc(), pt).filter(|(k, _)| *k != l.kind)
         {
             self.view = MainView::Grid(z);
@@ -7438,7 +7452,11 @@ impl App {
                     self.toggle_pin(&t.port);
                 }
             }
-            PatchHit::Minimap | PatchHit::Scope(_) => {}
+            PatchHit::Look(Some(part)) => {
+                let at = l.look.iter().flat_map(|b| &b.parts).find(|(p, _)| *p == part).map(|(_, r)| *r);
+                self.press_look(None, part, at.unwrap_or_default());
+            }
+            PatchHit::Minimap | PatchHit::Scope(_) | PatchHit::Look(None) => {}
             PatchHit::Canvas => {
                 self.grid.selected = None;
                 self.grid.picked.clear();
@@ -7889,7 +7907,7 @@ impl App {
     fn toggle_pin(&mut self, port: &PortRef) {
         let doc = self.history.doc();
         let on = sat_modules::signals::pinned(doc, port).is_none();
-        let ops = sat_modules::signals::toggle_pin(doc, port);
+        let ops = sat_modules::signals::toggle_pin(doc, port, self.grid.look);
         self.edit(if on { "pin scope" } else { "unpin scope" }, ops);
         if on {
             self.panel = PanelView::Quick;
@@ -7898,6 +7916,54 @@ impl App {
             // it stands last: scroll it into view
             self.quick.scroll = f64::MAX;
         }
+    }
+
+    /// A click on `part` of the settings of the patch's scopes, or of the
+    /// pinned one `of`, which stands at `r`.
+    fn press_look(&mut self, of: Option<ModuleId>, part: signals::Part, r: Rect) {
+        let doc = self.history.doc();
+        if part == signals::Part::Freeze {
+            let ports: Vec<PortRef> = match of {
+                Some(m) => doc.modules.get(&m).and_then(|m| m.watch.clone()).into_iter().collect(),
+                None => self.grid_layout.iter().flat_map(|l| l.tiles.iter().map(|t| t.port.clone())).collect(),
+            };
+            let keys: Vec<u64> = ports.iter().map(sat_modules::signals::port_key).collect();
+            if keys.iter().any(|k| self.frozen.contains(k)) {
+                self.frozen.retain(|k| !keys.contains(k));
+            } else {
+                self.frozen.extend(keys);
+            }
+            return;
+        }
+        match part.choices(self.look_of(of)) {
+            Some((names, now)) => {
+                let rows = names.iter().enumerate().map(|(i, n)| {
+                    let label = if i == now { format!("{n}  ✓") } else { n.to_string() };
+                    ctx::item(label, "", Act::Pick(i as u16))
+                });
+                self.open_list(rows.collect(), Point::new(r.x0, r.y1), Target::Look(of, part));
+            }
+            None => self.set_look(of, part, 0),
+        }
+    }
+
+    fn look_of(&self, of: Option<ModuleId>) -> Look {
+        match of {
+            Some(m) => self.history.doc().modules.get(&m).map(Look::of).unwrap_or_default(),
+            None => self.grid.look,
+        }
+    }
+
+    /// Sets `part` of how scopes show their signals to its choice `i`.
+    fn set_look(&mut self, of: Option<ModuleId>, part: signals::Part, i: u8) {
+        let look = part.set(self.look_of(of), i);
+        let Some(module) = of else {
+            self.grid.look = look;
+            return;
+        };
+        let target = |param: &str| sat_doc::ParamTarget::Module { module, param: param.into() };
+        let ops = look.params().into_iter().map(|(k, value)| Op::SetValue { target: target(k), value }).collect();
+        self.edit("scope settings", ops);
     }
 
     /// Opens the selected track's patch, or goes back to the song.
@@ -8020,6 +8086,7 @@ impl App {
             count_in: self.count_in,
             rec_quantize: self.rec_quantize,
             overdub: self.overdub,
+            scopes: self.grid.look,
             folders: self.browse.folders.clone(),
             saved: self.browser.saved.clone(),
             dock,

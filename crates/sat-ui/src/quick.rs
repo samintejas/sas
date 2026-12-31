@@ -6,6 +6,7 @@
 
 use sat_doc::*;
 use sat_modules::fx;
+use sat_modules::signals::Look;
 use sat_theme::{Rgba, Theme};
 use vello::kurbo::{Point, Rect};
 
@@ -141,6 +142,8 @@ pub struct Card {
     pub power: Option<Rect>,
     /// Takes a pinned scope off the panel.
     pub unpin: Option<Rect>,
+    /// How a pinned scope shows its signal.
+    pub look: Option<signals::Bar>,
     /// Under the title (empty while folded).
     pub body: Rect,
     /// The macros' knobs.
@@ -167,6 +170,8 @@ pub enum QuickHit {
     Bar,
     /// The large view's arrow.
     Large(CardId),
+    /// A setting of a pinned scope.
+    Look(ModuleId, signals::Part),
     /// The pin that takes a pinned scope off.
     Unpin(ModuleId),
     /// A module's power switch.
@@ -358,6 +363,11 @@ impl QuickLayout {
         {
             return QuickHit::Power(m);
         }
+        if let (Some(b), Some(m)) = (&c.look, c.id)
+            && let Some(part) = b.hit(pt)
+        {
+            return QuickHit::Look(m, part);
+        }
         if c.title.contains(pt) {
             return QuickHit::Title(c.id);
         }
@@ -403,6 +413,7 @@ fn card(doc: &Document, id: CardId, mapped: &[MacroRef], rect: Rect, folded: boo
         large: None,
         power: None,
         unpin: None,
+        look: None,
         body: Rect::ZERO,
         knobs: Vec::new(),
         learn: None,
@@ -429,6 +440,11 @@ fn card(doc: &Document, id: CardId, mapped: &[MacroRef], rect: Rect, folded: boo
     out.large = Some(button());
     out.fold = (!large).then(&mut button);
     out.learn = module.is_none().then(&mut button);
+    if let Some((m, port)) = module.and_then(|m| Some((m, m.watch.as_ref()?))) {
+        // its settings, as far as they leave the name some room
+        let at = Rect::new(rect.x0 + 90.0, cy - 9.0, x, cy + 9.0);
+        out.look = signals::Bar::new(&[crate::patch::port_kind(doc, port.module, &port.port)], Look::of(m), at);
+    }
     out.body = Rect::new(rect.x0, rect.y0 + TITLE_H, rect.x1 - 1.0, rect.y1);
     let b = out.body;
     if let Some(m) = module {
@@ -578,6 +594,7 @@ fn draw_card(
         .into_iter()
         .flatten()
         .map(|a| a.x0)
+        .chain(card.look.iter().flat_map(|b| b.parts.iter().map(|(_, r)| r.x0)))
         .fold(r.x1, f64::min);
     let x = r.x0 + 26.0;
     if learn && card.id.is_none() {
@@ -610,6 +627,10 @@ fn draw_card(
             icons::draw(p, icon, Rect::from_center_size(a.center(), (10.0, 10.0)), ink);
         }
     }
+    let look = module.map(Look::of).unwrap_or_default();
+    if let (Some(bar), Some(port)) = (&card.look, pinned) {
+        bar.draw(p, th, look, live.is_frozen(port), Point::new(-1.0, -1.0));
+    }
     if let Some(a) = card.power {
         if off {
             p.circle_stroke(a.center(), 3.5, 1.2, c.text_secondary);
@@ -622,10 +643,19 @@ fn draw_card(
             let typing = view.typing.as_ref().filter(|x| x.module == m.id);
             draw_notes(p, th, m, typing, card.body);
         }
-        Some(Module { watch: Some(port), .. }) => signals::draw(p, th, doc, port, clip, live, card.body),
+        Some(Module { watch: Some(port), .. }) => signals::draw(p, th, doc, port, look, clip, live, card.body),
         Some(m) => {
             let (heard, rate) = live.heard(m.id);
-            crate::visual::draw(p, th, &m.kind, heard.filter(|_| !off), rate, card.body);
+            crate::visual::draw(
+                p,
+                th,
+                &m.kind,
+                heard.filter(|_| !off),
+                rate,
+                &live.memory,
+                crate::visual::key(m.id),
+                card.body,
+            );
         }
         None => draw_macros(p, th, doc, learn, card),
     });

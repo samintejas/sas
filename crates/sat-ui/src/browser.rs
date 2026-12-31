@@ -128,7 +128,7 @@ pub const MODULES: [(&str, &[&str]); 8] = {
             ],
         ),
         ("mix and routing", &[fx::UTILITY, fx::SPLIT, fx::BAND_SPLIT, fx::MERGE, fx::FX_SEND, fx::FX_RECEIVE]),
-        ("for the panel", &[fx::SCOPE, fx::SPECTRUM, fx::HISTORY, fx::NOTES]),
+        ("for the panel", &[fx::SCOPE, fx::SPECTRUM, fx::HISTORY, fx::STEREO, fx::TUNER, fx::NOTES]),
     ]
 };
 

@@ -84,6 +84,11 @@ pub const SCOPE: &str = "scope";
 pub const SPECTRUM: &str = "spectrum";
 /// Shows its level over the last seconds.
 pub const HISTORY: &str = "level_history";
+/// Shows how wide the audio is, where in the field it sits and whether its
+/// sides agree.
+pub const STEREO: &str = "stereo_image";
+/// Shows the note the audio is at, and how far off it is.
+pub const TUNER: &str = "tuner";
 /// Text to remember things by; no audio goes through it.
 pub const NOTES: &str = "notes";
 
@@ -100,7 +105,7 @@ pub fn for_panel(kind: &str) -> bool {
 
 /// Does it show the audio passing through?
 pub fn shows_audio(kind: &str) -> bool {
-    [SCOPE, SPECTRUM, HISTORY].contains(&kind)
+    [SCOPE, SPECTRUM, HISTORY, STEREO, TUNER].contains(&kind)
 }
 
 /// The parameter key of the bypass switch.
@@ -109,7 +114,7 @@ pub const BYPASS: &str = "bypass";
 pub const BYPASS_INDEX: u8 = 9;
 
 /// Fx modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 33] = [
+pub const MODULES: [(&str, &str); 35] = [
     (FX_IN, "in"),
     (EQ, "eq"),
     (COMP, "comp"),
@@ -140,6 +145,8 @@ pub const MODULES: [(&str, &str); 33] = [
     (SCOPE, "scope"),
     (SPECTRUM, "spectrum"),
     (HISTORY, "level history"),
+    (STEREO, "stereo image"),
+    (TUNER, "tuner"),
     (NOTES, "notes"),
     (PLUGIN, "plugin"),
     (FX_OUT, "out"),
@@ -173,7 +180,9 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         FX_IN => &IN_PORTS,
         FX_OUT => &OUT_PORTS,
         EQ | DELAY | REVERB | HALL | FILTER_DELAY | DRIVE | LIMITER | FX_FILTER | CHORUS | FLANGER | PHASER
-        | TREMOLO | CRUSH | PITCH | UTILITY | PLUGIN | FX_SEND | SCOPE | SPECTRUM | HISTORY => &THROUGH,
+        | TREMOLO | CRUSH | PITCH | UTILITY | PLUGIN | FX_SEND | SCOPE | SPECTRUM | HISTORY | STEREO | TUNER => {
+            &THROUGH
+        }
         FX_RECEIVE => &IN_PORTS,
         COMP | GATE => &COMP_PORTS,
         RING_MOD => &RING_PORTS,

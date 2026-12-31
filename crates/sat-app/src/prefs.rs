@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use sat_doc::sat_time::Ticks;
+use sat_modules::signals::{Look, SPANS, STARTS, VIEWS};
 use sat_ui::dock::Dock;
 
 /// The settings.
@@ -41,6 +42,8 @@ pub struct Prefs {
     pub rec_quantize: Option<Ticks>,
     /// MIDI recording adds to the clips there instead of replacing them.
     pub overdub: bool,
+    /// How the patch's scopes show their signals.
+    pub scopes: Look,
     /// MIDI inputs switched on or off, by name (unlisted ones keep their default).
     pub midi_inputs: BTreeMap<String, bool>,
     /// The folders of samples in the browser.
@@ -73,6 +76,7 @@ impl Prefs {
             count_in: 1,
             rec_quantize: None,
             overdub: false,
+            scopes: Look::default(),
             midi_inputs: BTreeMap::new(),
             folders: Vec::new(),
             saved: BTreeSet::new(),
@@ -127,6 +131,16 @@ impl Prefs {
                         if v == "off" { None } else { v.parse().ok().filter(|t| *t > 0).map(Ticks).or(p.rec_quantize) }
                 }
                 "overdub" => p.overdub = flag.unwrap_or(p.overdub),
+                // "1 bar, in song, spectrum"
+                "scopes" => {
+                    let words: Vec<&str> = v.split(',').map(str::trim).collect();
+                    let find = |names: &[&str]| names.iter().position(|n| words.contains(n)).map(|i| i as u8);
+                    p.scopes = Look {
+                        span: find(&SPANS).unwrap_or(p.scopes.span),
+                        per_note: find(&STARTS).map_or(p.scopes.per_note, |i| i > 0),
+                        view: find(&VIEWS).unwrap_or(p.scopes.view),
+                    }
+                }
                 // "on name | off name | …" (names may hold anything but '|')
                 "midi_inputs" => {
                     p.midi_inputs = v
@@ -170,7 +184,7 @@ impl Prefs {
             "# sat settings\ntheme = {}\nui_scale = {:.2}\nsnap = {}\nlauncher = {}\ntimeline = {}\nnote_len = {}\nstop_returns = {}\naudio_buffer = {}\nengine_threads = {}\n\
              left_open = {}\nleft_w = {:.0}\n\
              panel_open = {}\nroll_h = {:.0}\nmidi_inputs = {}\n\
-             metronome = {}\nclick_db = {}\ncount_in = {}\nrec_quantize = {}\noverdub = {}\n{lists}",
+             metronome = {}\nclick_db = {}\ncount_in = {}\nrec_quantize = {}\noverdub = {}\nscopes = {}, {}, {}\n{lists}",
             self.look.label(),
             self.ui_scale,
             self.snap.map_or("off".to_string(), |t| t.0.to_string()),
@@ -195,6 +209,9 @@ impl Prefs {
             self.count_in,
             self.rec_quantize.map_or("off".to_string(), |t| t.0.to_string()),
             self.overdub,
+            SPANS[self.scopes.span as usize],
+            STARTS[self.scopes.per_note as usize],
+            VIEWS[self.scopes.view as usize],
         )
     }
 
@@ -228,6 +245,7 @@ mod tests {
             count_in: 1,
             rec_quantize: None,
             overdub: false,
+            scopes: Look::default(),
             midi_inputs: BTreeMap::new(),
             folders: Vec::new(),
             saved: BTreeSet::new(),
@@ -253,6 +271,7 @@ mod tests {
         p.count_in = 2;
         p.rec_quantize = Some(Ticks(240));
         p.overdub = true;
+        p.scopes = Look { span: 2, per_note: true, view: 1 };
         p.midi_inputs.insert("nanoKEY2:nanoKEY2 MIDI 1".into(), true);
         p.midi_inputs.insert("Midi Through:Midi Through Port-0".into(), false);
         let back = Prefs::parse(&p.to_text(), defaults());

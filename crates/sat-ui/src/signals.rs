@@ -3,12 +3,18 @@
 //! and the scopes pinned to the panel. An output is shown wherever it is
 //! looked at, so an input shows the output cabled into it.
 //!
-//! Sound shows as a standing wave, control signals as their last few
-//! seconds, and notes as the clip's notes with where it is playing. In an
-//! instrument every note has signals of its own: the newest note's show.
+//! A control signal is drawn over a length of the song, always in the same
+//! place: what comes round with the song stands still while a line passes
+//! over it. Or each new note starts the picture over. Sound shows as its
+//! spectrum, its level or a standing wave, and notes as the clip's notes with
+//! where it is playing. In an instrument every note has signals of its own:
+//! the newest note's show. [`Look`] says which of these, and a frozen scope
+//! stays as it is.
 
 use sat_doc::*;
-use sat_engine::{PROBE_STEP, Probe};
+use sat_dsp::sync::SongAt;
+use sat_engine::Probe;
+use sat_modules::signals::{Look, SPANS, STARTS, VIEWS};
 use sat_modules::{PortKind, instrument as ins, signals};
 use sat_theme::{Rgba, Theme};
 use vello::kurbo::{Point, Rect};
@@ -17,19 +23,117 @@ use crate::icons::{self, Icon};
 use crate::paint::{Align, Painter, TextStyle};
 use crate::patch::{self, Card, LiveMods, PatchView};
 use crate::quick::QuickLayout;
+use crate::visual::{self, Seen};
 
 /// Height of a scope in the patch, its title included.
-pub const TILE_H: f64 = 56.0;
+pub const TILE_H: f64 = 64.0;
 /// Height of its title.
 const HEAD_H: f64 = 17.0;
 /// The least and most a module's scopes take across.
-const TILES_W: (f64, f64) = (240.0, 380.0);
+const TILES_W: (f64, f64) = (280.0, 380.0);
 /// Size of the scope over a cable.
-const HOVER: (f64, f64) = (200.0, 72.0);
-/// Seconds of a control signal shown.
-const SECS: f64 = 3.0;
+const HOVER: (f64, f64) = (240.0, 92.0);
+/// Columns left empty ahead of where a picture is being drawn.
+const GAP: usize = 6;
+/// Seconds of sound a level is taken over.
+const LEVEL: f64 = 0.02;
 /// Most scopes under a module, a side (more than any module has).
 const SIDE: usize = 6;
+
+/// What a click changes about a scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    /// What it shows of a sound.
+    View,
+    /// How much of the song it shows.
+    Span,
+    /// Where its picture starts.
+    Start,
+    /// Stops the picture, or lets it go on.
+    Freeze,
+}
+
+/// The settings of a scope or of a few.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Bar {
+    /// All of it, on screen.
+    pub rect: Rect,
+    /// Each setting's place.
+    pub parts: Vec<(Part, Rect)>,
+}
+
+impl Bar {
+    /// The settings scopes of `kinds` have when they look like `look`, from
+    /// the right end of `rect` as far as there is room.
+    pub fn new(kinds: &[PortKind], look: Look, rect: Rect) -> Option<Bar> {
+        let (sound, control) = (kinds.contains(&PortKind::Audio), kinds.contains(&PortKind::Mod));
+        let timed = control || (sound && look.view == 1);
+        let list = [(Part::Freeze, sound || control), (Part::Start, timed), (Part::Span, timed), (Part::View, sound)];
+        let mut x = rect.x1;
+        let mut parts = Vec::new();
+        for (part, _) in list.into_iter().filter(|(_, has)| *has) {
+            let w = if part == Part::Freeze { 20.0 } else { part.says(look).len() as f64 * 5.8 + 12.0 };
+            if x - w < rect.x0 {
+                break;
+            }
+            parts.push((part, Rect::new(x - w, rect.y0, x, rect.y1)));
+            x -= w;
+        }
+        (!parts.is_empty()).then_some(Bar { rect, parts })
+    }
+
+    /// The setting at `pt`.
+    pub fn hit(&self, pt: Point) -> Option<Part> {
+        self.parts.iter().find(|(_, r)| r.contains(pt)).map(|(part, _)| *part)
+    }
+
+    /// Draws it.
+    pub fn draw(&self, p: &mut Painter<'_>, th: &Theme, look: Look, frozen: bool, pointer: Point) {
+        let c = &th.c;
+        for (part, r) in &self.parts {
+            let over = r.contains(pointer);
+            let ink = if over { c.text_max } else { c.text_secondary };
+            if *part == Part::Freeze {
+                let ink = if frozen { c.accent_primary } else { ink };
+                icons::draw(p, Icon::Pause, Rect::from_center_size(r.center(), (10.0, 10.0)), ink);
+            } else {
+                p.text(r.center().x, r.center().y, part.says(look), &TextStyle::mono(9.5, ink), Align::Center);
+            }
+        }
+    }
+}
+
+impl Part {
+    /// What it is set to.
+    fn says(self, look: Look) -> &'static str {
+        match self {
+            Part::View => VIEWS[look.view as usize],
+            Part::Span => SPANS[look.span as usize],
+            Part::Start => STARTS[look.per_note as usize],
+            Part::Freeze => "",
+        }
+    }
+
+    /// Its choices, and which one is set (none: a click turns it over).
+    pub fn choices(self, look: Look) -> Option<(&'static [&'static str], usize)> {
+        match self {
+            Part::View => Some((&VIEWS, look.view as usize)),
+            Part::Span => Some((&SPANS, look.span as usize)),
+            Part::Start | Part::Freeze => None,
+        }
+    }
+
+    /// `look` with choice `i` of this (or turned over).
+    pub fn set(self, mut look: Look, i: u8) -> Look {
+        match self {
+            Part::View => look.view = i.min(VIEWS.len() as u8 - 1),
+            Part::Span => look.span = i.min(SPANS.len() as u8 - 1),
+            Part::Start => look.per_note = !look.per_note,
+            Part::Freeze => {}
+        }
+        look
+    }
+}
 
 /// A scope under the selected module.
 #[derive(Debug, Clone, PartialEq)]
@@ -86,18 +190,19 @@ fn overlap(a: Rect, b: Rect) -> f64 {
 
 /// The scopes of the module selected in `view`: inputs on the left, outputs
 /// on the right, under its card (over it where more is free there).
-/// `on_screen` turns the cards' space into the screen's.
+/// `on_screen` turns the cards' space into the screen's. Their settings
+/// stand along the foot.
 pub fn tiles(
     doc: &Document,
     view: &PatchView,
     cards: &[Card],
     canvas: Rect,
     on_screen: impl Fn(Rect) -> Rect,
-) -> Vec<Tile> {
+) -> (Vec<Tile>, Option<Bar>) {
     let Some(m) = view.selected.filter(|_| view.picked.len() < 2).and_then(|m| doc.modules.get(&m)) else {
-        return Vec::new();
+        return Default::default();
     };
-    let Some(card) = cards.iter().find(|c| c.module == m.id && c.group.is_none()) else { return Vec::new() };
+    let Some(card) = cards.iter().find(|c| c.module == m.id && c.group.is_none()) else { return Default::default() };
     let ports = sat_modules::ports_shown(m);
     let ins: Vec<_> = ports
         .iter()
@@ -114,11 +219,15 @@ pub fn tiles(
         .collect();
     let rows = ins.len().max(outs.len());
     if rows == 0 {
-        return Vec::new();
+        return Default::default();
     }
     let on = on_screen(card.rect);
     let w = on.width().clamp(TILES_W.0, TILES_W.1).min(canvas.width());
-    let h = rows as f64 * TILE_H;
+    let kinds: Vec<PortKind> = ins.iter().chain(&outs).map(|(p, _)| patch::port_kind(doc, p.module, &p.port)).collect();
+    let set = kinds.iter().any(|k| *k != PortKind::Notes);
+    let foot = if set { HEAD_H } else { 0.0 };
+    let tiles_h = rows as f64 * TILE_H;
+    let h = tiles_h + foot;
     let x = (on.center().x - w / 2.0).clamp(canvas.x0, (canvas.x1 - w).max(canvas.x0));
     let at = |y: f64| {
         let y = y.clamp(canvas.y0, (canvas.y1 - h).max(canvas.y0));
@@ -141,14 +250,15 @@ pub fn tiles(
     };
     let side = |list: Vec<(PortRef, &'static str)>, input: bool, x0: f64, x1: f64| {
         // the side with fewer is as high as the other
-        let h = h / list.len().max(1) as f64;
+        let h = tiles_h / list.len().max(1) as f64;
         list.into_iter().enumerate().map(move |(i, (port, key))| {
             let y = all.y0 + i as f64 * h;
             let rect = Rect::new(x0, y, x1, y + h);
             Tile { port, key, input, rect, pin: Rect::new(x1 - 19.0, y, x1, y + HEAD_H) }
         })
     };
-    side(ins, true, all.x0, mid).chain(side(outs, false, mid, all.x1)).collect()
+    let bar = Bar::new(&kinds, view.look, Rect::new(all.x0, all.y1 - foot, all.x1, all.y1));
+    (side(ins, true, all.x0, mid).chain(side(outs, false, mid, all.x1)).collect(), bar)
 }
 
 /// The scope over a cable carrying `port`, beside the pointer.
@@ -159,19 +269,21 @@ pub fn hover(port: PortRef, cable: Option<CableId>, pointer: Point, canvas: Rect
     Hover { port, cable, rect: Rect::new(x, y, x + w, y + h) }
 }
 
-/// Draws the scopes under a module.
+/// Draws the scopes under a module, and their settings.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_tiles(
     p: &mut Painter<'_>,
     th: &Theme,
     doc: &Document,
-    tiles: &[Tile],
+    (tiles, bar): (&[Tile], Option<&Bar>),
+    look: Look,
     clip: Option<ClipId>,
     live: &LiveMods,
     pointer: Point,
 ) {
     let c = &th.c;
     for t in tiles {
-        frame(p, th, doc, &t.port, t.key, clip, live, t.rect, t.pin.x0);
+        frame(p, th, doc, &t.port, t.key, look, clip, live, t.rect, t.pin.x0);
         let on = signals::pinned(doc, &t.port).is_some();
         let ink = match (on, t.pin.contains(pointer)) {
             (true, _) => c.accent_primary,
@@ -181,14 +293,27 @@ pub fn draw_tiles(
         icons::draw(p, Icon::Pin, Rect::from_center_size(t.pin.center(), (11.0, 11.0)), ink);
     }
     if let (Some(a), Some(b)) = (tiles.first(), tiles.iter().max_by(|a, b| a.rect.x1.total_cmp(&b.rect.x1))) {
-        let foot = tiles.iter().map(|t| t.rect.y1).fold(a.rect.y1, f64::max);
+        let mut foot = tiles.iter().map(|t| t.rect.y1).fold(a.rect.y1, f64::max);
+        if let Some(bar) = bar {
+            p.rect(bar.rect, c.bg_surface);
+            bar.draw(p, th, look, tiles.iter().any(|t| live.is_frozen(&t.port)), pointer);
+            foot = bar.rect.y1;
+        }
         p.rrect_stroke(Rect::new(a.rect.x0, a.rect.y0, b.rect.x1, foot).inset(0.5), 0.0, 1.0, c.border_strong);
     }
 }
 
 /// Draws the scope over a cable.
-pub fn draw_hover(p: &mut Painter<'_>, th: &Theme, doc: &Document, h: &Hover, clip: Option<ClipId>, live: &LiveMods) {
-    frame(p, th, doc, &h.port, &patch::source_name(doc, &h.port), clip, live, h.rect, h.rect.x1 - 6.0);
+pub fn draw_hover(
+    p: &mut Painter<'_>,
+    th: &Theme,
+    doc: &Document,
+    h: &Hover,
+    look: Look,
+    clip: Option<ClipId>,
+    live: &LiveMods,
+) {
+    frame(p, th, doc, &h.port, &patch::source_name(doc, &h.port), look, clip, live, h.rect, h.rect.x1 - 6.0);
     p.rrect_stroke(h.rect.inset(0.5), 0.0, 1.0, th.c.border_strong);
 }
 
@@ -200,6 +325,7 @@ fn frame(
     doc: &Document,
     port: &PortRef,
     name: &str,
+    look: Look,
     clip: Option<ClipId>,
     live: &LiveMods,
     r: Rect,
@@ -212,38 +338,46 @@ fn frame(
     let value = reading(doc, port, live);
     let vw = p.text(right, cy, &value, &TextStyle::mono(9.5, c.text_strong), Align::Right);
     p.text_fit(r.x0 + 16.0, cy, name, &TextStyle::mono(9.5, c.text_secondary), right - vw - r.x0 - 20.0);
-    draw(p, th, doc, port, clip, live, Rect::new(r.x0, r.y0 + HEAD_H, r.x1, r.y1));
+    draw(p, th, doc, port, look, clip, live, Rect::new(r.x0, r.y0 + HEAD_H, r.x1, r.y1));
     p.vline(r.x1 - 1.0, r.y0, r.y1, c.border_subtle);
     p.hline(r.x0, r.x1, r.y1 - 1.0, c.border_subtle);
 }
 
-/// What `port` is at now, in a few letters.
+/// What `port` is at now, in a few letters that change slowly enough to
+/// read.
 pub fn reading(doc: &Document, port: &PortRef, live: &LiveMods) -> String {
     let Some(s) = live.signal(port) else { return String::new() };
+    let seen = seen(port, s, live);
     match patch::port_kind(doc, port.module, &port.port) {
         PortKind::Notes => String::new(),
-        PortKind::Audio => {
+        PortKind::Audio => seen.say(|| {
             // NaN never wins a comparison
-            let peak = s.last(4096).iter().fold(0.0f32, |a, v| a.max(v.abs()));
+            let peak = s.last(8192).iter().fold(0.0f32, |a, v| a.max(v.abs()));
             if peak < 1e-5 { String::new() } else { format!("{} dB", (20.0 * peak.log10()).round() as i32) }
-        }
-        PortKind::Mod => match s.now() {
+        }),
+        PortKind::Mod => seen.say(|| match s.now() {
             Some(v) if port.port == "pitch" => {
                 sat_modules::euclid::note_name(v.round().clamp(0.0, 127.0) as u8).to_string()
             }
             Some(v) => format!("{v:.2}"),
             None => String::new(),
-        },
+        }),
     }
 }
 
-/// Draws the signal of `port` in `r`: `clip` is the one selected, whose
-/// notes show while no other plays.
+fn seen<'a>(port: &PortRef, s: &Probe, live: &'a LiveMods) -> Seen<'a> {
+    Seen { mem: &live.memory, key: signals::port_key(port), at: s.written(), rate: live.heard_rate() }
+}
+
+/// Draws the signal of `port` in `r` as `look` says: `clip` is the one
+/// selected, whose notes show while no other plays.
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     p: &mut Painter<'_>,
     th: &Theme,
     doc: &Document,
     port: &PortRef,
+    look: Look,
     clip: Option<ClipId>,
     live: &LiveMods,
     r: Rect,
@@ -254,10 +388,10 @@ pub fn draw(
     p.clip(r, |p| match (kind, live.signal(port)) {
         (PortKind::Notes, _) => roll(p, th, doc, port, clip, live, col, r),
         (_, None) => quiet(p, th, "", r),
-        (PortKind::Audio, Some(s)) => wave(p, th, s, col, r),
+        (PortKind::Audio, Some(s)) => sound(p, th, s, seen(port, s, live), look, col, r),
         (PortKind::Mod, Some(s)) => {
             let both = doc.modules.get(&port.module).is_some_and(|m| ins::bipolar_out(&m.kind, &port.port));
-            control(p, th, s, both, port.port == "pitch", live.heard_rate(), col, r);
+            control(p, th, s, both, port.port == "pitch", look, col, r);
         }
     });
 }
@@ -273,20 +407,122 @@ fn quiet(p: &mut Painter<'_>, th: &Theme, why: &str, r: Rect) {
 
 const NO_NOTE: &str = "no note sounding";
 
-fn wave(p: &mut Painter<'_>, th: &Theme, s: &Probe, col: Rgba, r: Rect) {
-    // about four pixels' worth of samples each, up to what a scope shows
-    let n = ((r.width() * 6.0) as usize).clamp(512, 2048);
-    let mut x = s.last(n * 2);
+/// Draws a sound: its spectrum, its level over time or its wave.
+fn sound(p: &mut Painter<'_>, th: &Theme, s: &Probe, seen: Seen<'_>, look: Look, col: Rgba, r: Rect) {
+    if look.view == 1 {
+        return level(p, th, s, seen.rate, look, col, r);
+    }
+    let mut x = s.last(8192);
     if x.iter().all(|v| v.is_nan()) {
         return quiet(p, th, NO_NOTE, r);
     }
     x.iter_mut().filter(|v| v.is_nan()).for_each(|v| *v = 0.0);
+    if look.view == 0 {
+        return visual::spectrum(p, th, seen, Some(&x), col, r.height() > 90.0, r);
+    }
     p.hline(r.x0, r.x1, r.center().y.round(), th.c.border_default);
-    // a quiet signal is drawn larger, in steps so that it stands still
-    let peak = x.iter().fold(0.0f32, |a, v| a.max(v.abs()));
-    let full = [0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0].into_iter().find(|f| peak <= *f).unwrap_or(peak);
-    x.iter_mut().for_each(|v| *v /= full);
-    crate::visual::wave(p, &x, n, col, r);
+    visual::wave(p, seen, &x, col, r);
+}
+
+/// Each column's samples, and the one being drawn.
+type Columns = (Vec<Option<(i64, i64)>>, Option<usize>);
+
+/// The stretch of samples each of `cols` columns shows, and the column being
+/// drawn now.
+///
+/// In the song, a column shows the newest pass of the song over its part of
+/// the span, so each stays as it is until the song comes round to it. Per
+/// note, it shows the newest note that has got that far.
+fn columns(at: u64, song: SongAt, notes: &[u64], look: Look, cols: usize) -> Columns {
+    if at == 0 {
+        return (vec![None; cols], None);
+    }
+    let at = at as i64;
+    let len = look.length();
+    let per = song.beats(len) / song.inc / cols as f64;
+    let stretch = |from: f64, i: usize| {
+        let a = (from + i as f64 * per).round() as i64;
+        (a, ((from + (i + 1) as f64 * per).round() as i64).max(a + 1))
+    };
+    if look.per_note && !notes.is_empty() {
+        let out = (0..cols).map(|i| {
+            let mut end = at;
+            notes.iter().find_map(|n| {
+                let (a, b) = stretch(*n as f64, i);
+                let there = (a < end).then_some((a, b.min(end)));
+                end = *n as i64;
+                there
+            })
+        });
+        let head = ((at - notes[0] as i64) as f64 / per) as usize;
+        return (out.collect(), (head < cols).then_some(head));
+    }
+    let phase = song.cycle(len, 0).1 as f64;
+    let start = at as f64 - phase * per * cols as f64;
+    let head = ((phase * cols as f64) as usize).min(cols - 1);
+    let out = (0..cols).map(|i| match i {
+        _ if i <= head => Some(stretch(start, i)),
+        _ if i <= head + GAP => None,
+        _ => Some(stretch(start - per * cols as f64, i)),
+    });
+    (out.collect(), Some(head))
+}
+
+/// The lines behind a picture of a stretch of the song: its quarters, and
+/// where it is being drawn.
+fn rule(p: &mut Painter<'_>, th: &Theme, head: Option<usize>, r: Rect) {
+    for i in 1..4 {
+        p.vline((r.x0 + r.width() * i as f64 / 4.0).round(), r.y0, r.y1, th.c.border_subtle);
+    }
+    if let Some(x) = head {
+        p.vline((r.x0 + x as f64).round() + 1.0, r.y0, r.y1, th.c.text_disabled);
+    }
+}
+
+fn level(p: &mut Painter<'_>, th: &Theme, s: &Probe, rate: f64, look: Look, col: Rgba, r: Rect) {
+    const LOW: f32 = -60.0;
+    let (at, song) = s.song();
+    let (cols, head) = columns(at, song, &s.notes(), look, r.width().max(1.0) as usize);
+    // long enough to hold a low note's whole cycle
+    let least = (LEVEL * rate) as i64;
+    let v: Vec<f32> = cols
+        .into_iter()
+        .map(|c| {
+            let Some((a, b)) = c else { return f32::NAN };
+            let (lo, hi) = s.range(a.min(b - least), b);
+            20.0 * lo.abs().max(hi.abs()).max(1e-6).log10() * if lo.is_nan() { f32::NAN } else { 1.0 }
+        })
+        .collect();
+    if v.iter().all(|v| v.is_nan()) {
+        return quiet(p, th, NO_NOTE, r);
+    }
+    rule(p, th, head, r);
+    let y = |db: f32| r.y0 + 3.0 + (r.height() - 3.0) * ((db - 6.0) / (LOW - 6.0)).clamp(0.0, 1.0) as f64;
+    let numbers = r.height() > 90.0;
+    let marks: &[f32] = if numbers { &[0.0, -12.0, -24.0, -36.0, -48.0] } else { &[0.0, -24.0] };
+    for db in marks {
+        p.hline(r.x0, r.x1, y(*db).round(), th.c.border_subtle);
+        if numbers {
+            p.text(r.x0 + 4.0, y(*db) - 6.0, &format!("{db}"), &TextStyle::mono(9.5, th.c.text_secondary), Align::Left);
+        }
+    }
+    for part in runs(&v, |v| v.is_nan()) {
+        let pts: Vec<Point> = part.map(|i| Point::new(r.x0 + i as f64, y(v[i]))).collect();
+        visual::area(p, &pts, r, col.alpha(0.16));
+        p.polyline(&pts, 1.3, col);
+    }
+}
+
+/// The stretches of `v` without `gap`s in them.
+fn runs<T>(v: &[T], gap: impl Fn(&T) -> bool) -> Vec<std::ops::Range<usize>> {
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    for i in (0..v.len()).filter(|i| !gap(&v[*i])) {
+        match out.last_mut() {
+            Some(r) if r.end == i => r.end += 1,
+            _ => out.push(i..i + 1),
+        }
+    }
+    out
 }
 
 /// The range a control signal is drawn over: its own (0 to 1, or -1 to 1)
@@ -302,49 +538,36 @@ fn range(lo: f32, hi: f32, both: bool, pitch: bool) -> (f32, f32) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn control(p: &mut Painter<'_>, th: &Theme, s: &Probe, both: bool, pitch: bool, rate: f64, col: Rgba, r: Rect) {
-    let cols = r.width().max(1.0) as usize;
-    // whole steps of the signal's own count, so what is drawn scrolls
-    // without shimmering
-    let per = ((SECS * rate / PROBE_STEP as f64) as usize).div_ceil(cols).max(1);
-    let fresh = (s.written() / PROBE_STEP as u64) as usize % per;
-    let mut v = s.spans(cols * per + fresh);
-    v.truncate(v.len() - fresh);
-    let pts: Vec<(f32, f32)> = v
-        .rchunks(per)
-        .rev()
-        .map(|c| c.iter().fold((f32::NAN, f32::NAN), |(a, b), (lo, hi)| (a.min(*lo), b.max(*hi))))
-        .collect();
+fn control(p: &mut Painter<'_>, th: &Theme, s: &Probe, both: bool, pitch: bool, look: Look, col: Rgba, r: Rect) {
+    let (at, song) = s.song();
+    let (cols, head) = columns(at, song, &s.notes(), look, r.width().max(1.0) as usize);
+    let pts: Vec<(f32, f32)> =
+        cols.into_iter().map(|c| c.map_or((f32::NAN, f32::NAN), |(a, b)| s.range(a, b))).collect();
     let (lo, hi) = pts.iter().fold((f32::NAN, f32::NAN), |(a, b), (lo, hi)| (a.min(*lo), b.max(*hi)));
     if lo.is_nan() {
         return quiet(p, th, NO_NOTE, r);
     }
+    rule(p, th, head, r);
     let (a, b) = range(lo, hi, both, pitch);
     let y = |v: f32| r.y1 - 3.0 - (r.height() - 6.0) * ((v - a) / (b - a)).clamp(0.0, 1.0) as f64;
     if a <= 0.0 {
         p.hline(r.x0, r.x1, y(0.0).round(), th.c.border_default);
     }
     // each stretch of the signal, down its tops and back along its feet
-    let x = |i: usize| r.x1 - (pts.len() - i) as f64;
-    let mut i = 0;
-    while i < pts.len() {
-        if pts[i].0.is_nan() {
-            i += 1;
-            continue;
-        }
-        let end = pts[i..].iter().position(|v| v.0.is_nan()).map_or(pts.len(), |n| i + n);
-        let mut line = Vec::with_capacity(2 * (end - i));
-        let mut from = pts[i].0;
-        for (k, (lo, hi)) in pts[i..end].iter().enumerate() {
+    for part in runs(&pts, |v| v.0.is_nan()) {
+        let mut line = Vec::with_capacity(2 * part.len());
+        let mut from = pts[part.start].0;
+        for i in part {
+            let (lo, hi) = pts[i];
             // the nearer end first, so that a smooth signal is one line
             let up = (from - lo).abs() <= (from - hi).abs();
-            let (first, last) = if up { (*lo, *hi) } else { (*hi, *lo) };
-            line.push(Point::new(x(i + k), y(first)));
-            line.push(Point::new(x(i + k) + 0.5, y(last)));
+            let (first, last) = if up { (lo, hi) } else { (hi, lo) };
+            let x = r.x0 + i as f64;
+            line.push(Point::new(x, y(first)));
+            line.push(Point::new(x + 0.5, y(last)));
             from = last;
         }
         p.polyline(&line, 1.3, col);
-        i = end;
     }
 }
 
@@ -417,5 +640,61 @@ mod tests {
         assert!(a < -0.5 && b > 3.0);
         // a held pitch sits in the middle of an octave
         assert_eq!(range(60.0, 60.0, true, true), (54.0, 66.0));
+    }
+
+    /// 120 bpm at 48 kHz: a bar is 96,000 samples.
+    fn song(at: u64) -> SongAt {
+        SongAt { beat: at as f64 / 24_000.0, bar: at as f64 / 96_000.0, ..SongAt::default() }
+    }
+
+    #[test]
+    fn a_column_stays_as_it_is_until_the_song_comes_round_to_it() {
+        let look = Look::default();
+        let at = 5 * 96_000 + 48_010;
+        let (a, head) = columns(at, song(at), &[], look, 100);
+        assert_eq!(head, Some(50));
+        assert_eq!((a[0], a[10]), (Some((480_000, 480_960)), Some((489_600, 490_560))));
+        // past the gap stands the bar before
+        assert!(a[51..=50 + GAP].iter().all(|c| c.is_none()));
+        assert_eq!(a[60], Some((4 * 96_000 + 57_600, 4 * 96_000 + 58_560)));
+        // a while later only what the song passed is new
+        let later = at + 9_600;
+        let (b, head) = columns(later, song(later), &[], look, 100);
+        assert_eq!(head, Some(60));
+        assert_eq!((&a[..50], &a[70..]), (&b[..50], &b[70..]));
+        // what comes round with the bar looks the same every bar
+        let bar = at + 96_000;
+        let (c, _) = columns(bar, song(bar), &[], look, 100);
+        assert!(a.iter().zip(&c).all(|(a, c)| a.map(|(a, _)| a + 96_000) == c.map(|(c, _)| c)));
+    }
+
+    #[test]
+    fn per_note_each_note_starts_the_picture_over() {
+        let look = Look { per_note: true, ..Look::default() };
+        // one note 20 columns long, then one that is at its tenth
+        let (at, notes) = (109_600, [100_000, 80_800]);
+        let (v, head) = columns(at, song(at), &notes, look, 100);
+        assert_eq!(head, Some(10));
+        assert_eq!((v[0], v[9]), (Some((100_000, 100_960)), Some((108_640, 109_600))));
+        // the older one shows from there to where it was cut off
+        assert_eq!((v[10], v[19]), (Some((90_400, 91_360)), Some((99_040, 100_000))));
+        assert!(v[20..].iter().all(|c| c.is_none()));
+        // with no notes about, the song's own time does
+        assert_eq!(columns(at, song(at), &[], look, 100), columns(at, song(at), &[], Look::default(), 100));
+    }
+
+    #[test]
+    fn settings_show_what_a_scope_can_use_and_give_way_when_there_is_no_room() {
+        let look = Look::default();
+        let parts = |kinds: &[PortKind], look, w| {
+            let b = Bar::new(kinds, look, Rect::new(0.0, 0.0, w, 17.0));
+            b.map(|b| b.parts.iter().rev().map(|p| p.0).collect::<Vec<_>>()).unwrap_or_default()
+        };
+        use Part::*;
+        assert_eq!(parts(&[PortKind::Mod], look, 300.0), [Span, Start, Freeze]);
+        assert_eq!(parts(&[PortKind::Audio], look, 300.0), [View, Freeze]);
+        assert_eq!(parts(&[PortKind::Audio], View.set(look, 1), 300.0), [View, Span, Start, Freeze]);
+        assert!(parts(&[PortKind::Notes], look, 300.0).is_empty());
+        assert_eq!(parts(&[PortKind::Mod], look, 30.0), [Freeze]);
     }
 }

@@ -556,12 +556,18 @@ impl Fx {
         if let Some(probes) = &self.probes
             && let Some(wanted) = probes.wanted(&self.ports)
         {
+            let end = self.now.at((off + len) as i64);
             for (i, reg) in wanted.iter() {
                 let b = &self.regs[reg as usize];
-                for k in 0..len {
-                    probes.put(i, k, (b.l[off + k] + b.r[off + k]) * 0.5);
+                let (l, r) = (&b.l[off..off + len], &b.r[off..off + len]);
+                // stopped, what sounded last stays
+                if song.playing == 0 && l.iter().chain(r).all(|x| x.abs() < 1e-5) {
+                    continue;
                 }
-                probes.advance(i, len);
+                for (k, (l, r)) in l.iter().zip(r).enumerate() {
+                    probes.put(i, k, (l + r) * 0.5);
+                }
+                probes.advance(i, len, &end);
             }
         }
         if let Some(buses) = &self.buses {
