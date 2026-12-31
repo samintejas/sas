@@ -2748,7 +2748,8 @@ pub fn module_zone(kind: &str) -> ZoneKind {
 fn back_cables(doc: &Document, wires: &[Wire]) -> Vec<CableId> {
     let mut zones: Vec<ZoneId> = Vec::new();
     for w in wires {
-        let z = doc.cables[&w.cable].zone;
+        // one pulled since the wires were laid out has no zone
+        let Some(z) = doc.cables.get(&w.cable).map(|k| k.zone) else { continue };
         if !zones.contains(&z) {
             zones.push(z);
         }
@@ -2761,7 +2762,7 @@ fn back_cables(doc: &Document, wires: &[Wire]) -> Vec<CableId> {
 
 /// Whether a cable takes sound on into another zone.
 fn crosses(doc: &Document, w: &Wire) -> bool {
-    let k = &doc.cables[&w.cable];
+    let Some(k) = doc.cables.get(&w.cable) else { return false };
     w.kind == PortKind::Audio && doc.modules.get(&k.from.module).is_some_and(|m| m.zone != k.zone)
 }
 

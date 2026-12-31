@@ -571,7 +571,7 @@ pub struct RollGeom {
     pub quantise: Rect,
     /// Whose scale the roll shows, by name.
     pub scale: Rect,
-    /// The fold button (empty without a scale, as is the next).
+    /// The fold button (without a scale, it and the next ask for one).
     pub fold: Rect,
     /// The "in key" button.
     pub in_key: Rect,
@@ -797,10 +797,9 @@ pub fn geometry(
     let ins = Rect::new(roll_right, area.y0, r.x1, r.y1);
     let key = roll_key(doc, module);
     let layout = RollLayout::with(area, clip, &notes, view.lo, view.row_h, view.zoom, view.x0, key, view.fold);
-    // the scale gives way in a narrow panel; folding and drawing in key
-    // need one
+    // the scale gives way in a narrow panel
     let room = bar.x1 - 200.0 - (bar.x0 + 64.0);
-    let lit = key.scale != 0;
+    let lit = module.is_some();
     let scale = at(
         bar.x0 + 64.0,
         if module.is_some() { (room - if lit { 98.0 } else { 0.0 }).clamp(56.0, 158.0) } else { 0.0 },
@@ -1323,9 +1322,15 @@ pub fn draw(
             c.text_primary,
         );
     }
-    if key.scale != 0 {
-        crate::area::button(p, th, geom.fold, "fold", view.fold);
-        crate::area::button(p, th, geom.in_key, "in key", view.in_key);
+    if geom.module.is_some() {
+        for (r, label, on) in [(geom.fold, "fold", view.fold), (geom.in_key, "in key", view.in_key)] {
+            if on && key.scale != 0 {
+                p.rect(r, c.accent_primary);
+                p.text(r.center().x, r.center().y, label, &TextStyle::sans(11.5, c.on_accent_primary), Align::Center);
+            } else {
+                crate::area::button(p, th, r, label, false);
+            }
+        }
     }
     let random = view.side == Some(SidePage::Random);
     crate::area::widget(p, th, geom.dice, random);
@@ -1358,13 +1363,15 @@ pub fn draw(
             let pc = pitch % 12;
             let root = shade && pc == key.root;
             if shade {
-                // key rows are lit, the others dark; the root is tinted
+                // the scale's rows are coloured, its root more, as the keys
+                // on a scale's card; the others are dark, and darker still
+                // when no note can be drawn there
                 if root {
-                    p.rect(row, c.accent_primary.alpha(0.10));
+                    p.rect(row, th.source.alpha(0.40));
                 } else if in_key(pitch, key) {
-                    p.rect(row, th.tint(7));
+                    p.rect(row, th.source.alpha(0.19));
                 } else {
-                    p.rect(row, th.shade(110));
+                    p.rect(row, th.shade(if view.in_key { 235 } else { 120 }));
                 }
             } else if is_black(pitch) {
                 p.rect(row, th.shade(70));
@@ -1383,8 +1390,8 @@ pub fn draw(
             }
             if shade && in_key(pitch, key) {
                 // a mark on the key's notes
-                let col = if root { c.accent_primary } else { c.accent_primary.alpha(0.45) };
-                p.rect(Rect::new(k.x1 - 4.0, y + 1.0, k.x1 - 1.0, y + rh - 1.0), col);
+                let col = if root { th.source } else { th.source.alpha(0.6) };
+                p.rect(Rect::new(k.x1 - 5.0, y + 1.0, k.x1 - 1.0, y + rh - 1.0), col);
             }
             // which sampler plays this key: a stripe each, its name where its
             // range starts; keys no one plays are dimmed
@@ -1475,7 +1482,7 @@ pub fn draw(
                 }
                 let at = rl.note_rect(&Note { pitch: to, ..*n });
                 p.rect(at, th.source.alpha(0.14));
-                p.rrect_stroke(at.inset(-0.5), 1.5, 1.0, th.source.alpha(0.55));
+                p.rrect_stroke(at.inset(-0.5), 1.5, 1.0, th.source.alpha(0.85));
             }
         }
         // notes; ones outside the key get a warning edge when the key is shaded

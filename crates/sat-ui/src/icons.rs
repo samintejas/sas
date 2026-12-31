@@ -120,6 +120,10 @@ pub enum Icon {
     Pin,
     /// Stands still.
     Pause,
+    /// Notes climbing step by step (the song's scale).
+    Scale,
+    /// Two swaying lines (the song's groove).
+    Groove,
 }
 
 /// Draws `icon` centred in `r`.
@@ -418,6 +422,21 @@ pub fn draw(p: &mut Painter<'_>, icon: Icon, r: Rect, c: Rgba) {
             } else {
                 p.polyline(&wave(-0.35, 0.28), w, c);
                 p.polyline(&wave(0.35, 0.28), w, c);
+            }
+        }
+        Icon::Scale => {
+            for i in 0..4 {
+                let (x, y) = (-0.85 + 0.45 * i as f64, 0.62 - 0.41 * i as f64);
+                p.line(pt(x, y), pt(x + 0.4, y), 1.6, c);
+            }
+        }
+        Icon::Groove => {
+            for mid in [-0.3, 0.3] {
+                let at = |k: usize| {
+                    let t = k as f64 / 28.0;
+                    pt(-0.85 + 1.7 * t, mid - 0.24 * (1.5 * std::f64::consts::TAU * t).sin())
+                };
+                p.polyline(&(0..=28).map(at).collect::<Vec<_>>(), w, c);
             }
         }
         Icon::Notes => {
