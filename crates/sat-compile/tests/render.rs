@@ -7,6 +7,15 @@ use sat_doc::sat_time::Ticks;
 use sat_doc::*;
 use sat_engine::{Command, Probes, engine};
 
+/// Adds an instrument cabled into its track's effects, as the app does.
+fn plugged(h: &mut History, zone: ZoneId, kind: &str, pos: (f32, f32)) -> ModuleId {
+    let (id, op) = sat_modules::add_module(h.doc(), zone, kind, pos);
+    let mut ops = vec![op];
+    sat_modules::instrument::plug_in(h.doc(), &mut ops);
+    h.apply("add", ops).unwrap();
+    id
+}
+
 #[test]
 fn looping_placement_with_offset() {
     let s = song();
@@ -227,6 +236,7 @@ fn instrument_grids_play_patches_and_drums() {
         params: sat_modules::default_params(ins::DRUM_RACK),
         pos: (0.0, 0.0),
     });
+    ins::plug_in(s.h.doc(), &mut ops);
     s.h.apply("patch", ops).unwrap();
     let c = sat_compile::compile(s.h.doc(), 48_000.0, 512).unwrap();
     let (patch, slots) = sat_compile::build_patch(s.h.doc(), grid).unwrap();
@@ -408,7 +418,9 @@ fn samplers_play_pool_sounds_and_go_silent_without_one() {
     let audio = AudioId::new();
     let file =
         AudioFile { id: audio, name: "saw".into(), file: "saw.wav".into(), rate: 44_100, channels: 1, frames: 44_100 };
-    s.h.apply("sampler", [op, Op::AddAudio { file }]).unwrap();
+    let mut ops = vec![op, Op::AddAudio { file }];
+    ins::plug_in(s.h.doc(), &mut ops);
+    s.h.apply("sampler", ops).unwrap();
     // removing the test synth leaves the sampler as the bass's instrument
     let synth = s.bass_synth;
     s.h.apply("rm synth", [Op::RemoveModule { id: synth }]).unwrap();
@@ -1061,8 +1073,7 @@ fn cv_to_notes_plays_the_drum_rack() {
     use sat_modules::instrument as ins;
     let mut s = song();
     let dgrid = s.h.doc().tracks[&s.drums].instrument_zone.unwrap();
-    let (rack, op) = sat_modules::add_module(s.h.doc(), dgrid, ins::DRUM_RACK, (0.0, 0.0));
-    s.h.apply("rack", [op]).unwrap();
+    let rack = plugged(&mut s.h, dgrid, ins::DRUM_RACK, (0.0, 0.0));
     let plain = render(s.h.doc(), 48_000);
     // a 4 hz square gate turned into notes
     let (lfo, op) = sat_modules::add_module(s.h.doc(), dgrid, ins::LFO, (0.0, 0.0));
@@ -1091,8 +1102,7 @@ fn a_note_split_sends_each_range_to_its_own_808() {
     let mut s = song();
     let g = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
     let src = sat_modules::feeds(s.h.doc(), s.bass)[0];
-    let (a, op) = sat_modules::add_module(s.h.doc(), g, ins::BASS_808, (0.0, 0.0));
-    s.h.apply("808", [op]).unwrap();
+    let a = plugged(&mut s.h, g, ins::BASS_808, (0.0, 0.0));
     let one = render(s.h.doc(), 48_000);
     assert!(rms(&one.0) > 0.01);
     let (split, op) = sat_modules::add_module(s.h.doc(), g, ins::NOTE_SPLIT, (0.0, 300.0));
@@ -1108,8 +1118,7 @@ fn a_note_split_sends_each_range_to_its_own_808() {
     cable(&mut s.h, split, "4", a);
     assert_eq!(render(s.h.doc(), 48_000), one);
     // a second 808 on out 1, set to a key nothing plays: silent
-    let (b, op) = sat_modules::add_module(s.h.doc(), g, ins::BASS_808, (300.0, 0.0));
-    s.h.apply("808 b", [op]).unwrap();
+    let b = plugged(&mut s.h, g, ins::BASS_808, (300.0, 0.0));
     cable(&mut s.h, split, "1", b);
     s.h.apply("range", [set(split, "lo1", 127.0), set(split, "hi1", 127.0)]).unwrap();
     assert_eq!(render(s.h.doc(), 48_000), one, "nothing in its range");
@@ -1133,8 +1142,7 @@ fn an_lfo_on_euclid_pulses_plays_the_clip_live() {
     let doc = s.h.doc();
     let (g, src) = (doc.tracks[&s.bass].instrument_zone.unwrap(), doc.tracks[&s.bass].source_zone.unwrap());
     let roll = sat_modules::feeds(doc, s.bass)[0];
-    let (bass, op) = sat_modules::add_module(doc, g, ins::BASS_808, (0.0, 0.0));
-    s.h.apply("808", [op]).unwrap();
+    let bass = plugged(&mut s.h, g, ins::BASS_808, (0.0, 0.0));
     let (euclid, op) = sat_modules::add_module(s.h.doc(), src, sat_modules::EUCLID, (0.0, 200.0));
     s.h.apply("euclid", [op]).unwrap();
     let mut ops = sat_modules::play_ops(s.h.doc(), s.bass, euclid, s.bass_clip);
@@ -1208,8 +1216,10 @@ fn a_note_split_grows_to_sixteen_outputs() {
     let g = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
     let src = sat_modules::feeds(s.h.doc(), s.bass)[0];
     let (a, op) = sat_modules::add_module(s.h.doc(), g, ins::BASS_808, (0.0, 0.0));
+    let mut op = vec![op];
+    ins::plug_in(s.h.doc(), &mut op);
     let (split, more) = sat_modules::add_module(s.h.doc(), g, ins::NOTE_SPLIT, (0.0, 300.0));
-    s.h.apply("add", [op]).unwrap();
+    s.h.apply("add", op).unwrap();
     let one = render(s.h.doc(), 48_000);
     s.h.apply("add", [more]).unwrap();
     let shown = |h: &History| sat_modules::ports_shown(&h.doc().modules[&split]).len();
@@ -1349,8 +1359,7 @@ fn a_sampler_or_808_can_play_into_the_fx_on_its_own() {
     let mut s = song();
     let g = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
     let fxz = s.h.doc().tracks[&s.bass].fx_zones[0];
-    let (a, op) = sat_modules::add_module(s.h.doc(), g, ins::BASS_808, (0.0, 0.0));
-    s.h.apply("808", [op]).unwrap();
+    let a = plugged(&mut s.h, g, ins::BASS_808, (0.0, 0.0));
     let bass = s.bass;
     let track = |doc: &Document| sat_compile::render_track(doc, &Default::default(), SR, bass).unwrap();
     let one = track(s.h.doc());
@@ -1377,8 +1386,7 @@ fn a_sampler_or_808_can_play_into_the_fx_on_its_own() {
     let odd = compile(s.h.doc(), SR, 1000).unwrap();
     assert!(sat_engine::render(odd.schedule, 0, 48_000, 1000) == own, "block size changes nothing");
     // a second 808 without an out of its own still goes through the fx
-    let (b, op) = sat_modules::add_module(s.h.doc(), g, ins::BASS_808, (300.0, 0.0));
-    s.h.apply("808 b", [op]).unwrap();
+    let b = plugged(&mut s.h, g, ins::BASS_808, (300.0, 0.0));
     let level = ParamTarget::Module { module: b, param: "level".into() };
     s.h.apply("loud", [Op::SetValue { target: level, value: 6.0 }]).unwrap();
     let two = track(s.h.doc());
@@ -1529,9 +1537,9 @@ fn audio_and_control_go_into_each_other() {
     changed(s.h.doc(), "a ring mod in the fx");
     cable(&mut s.h, note, "vel", fx_ring, "carrier");
     changed(s.h.doc(), "velocity as the carrier");
-    // a sampler runs beside the patch: its sound only goes to the fx
+    // a sampler's sound goes anywhere, a plugin's only to the fx
     let smp = add(&mut s.h, inst, ins::SAMPLER);
-    assert!(patch(s.h.doc(), &PortRef::new(smp, "out"), &PortRef::new(filter, "in"), None).is_none());
+    assert!(patch(s.h.doc(), &PortRef::new(smp, "out"), &PortRef::new(filter, "in"), None).is_some());
     assert!(patch(s.h.doc(), &PortRef::new(smp, "out"), &PortRef::new(fx_ring, "carrier"), None).is_some());
 }
 
@@ -1952,4 +1960,159 @@ fn an_input_reads_the_cable_of_the_clip_that_plays() {
 
 fn doc_placements(doc: &Document, track: TrackId) -> Vec<PlacementId> {
     doc.placements.values().filter(|p| doc.clips[&p.clip].track == track).map(|p| p.id).collect()
+}
+
+/// The song with its bass played by a sampler of `sound` (its audio id
+/// `audio`), and the bass alone rendered.
+fn sampled(channels: usize, data: &[f32]) -> (Song, ModuleId, sat_compile::Sounds) {
+    use sat_modules::instrument as ins;
+    let mut s = song();
+    let g = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    let synth = s.bass_synth;
+    s.h.apply("rm synth", [Op::RemoveModule { id: synth }]).unwrap();
+    let fxz = s.h.doc().tracks[&s.bass].fx_zones[0];
+    s.h.apply("fx", sat_modules::fx::chain(fxz, &[])).unwrap();
+    let smp = plugged(&mut s.h, g, ins::SAMPLER, (0.0, 0.0));
+    let audio = AudioId::new();
+    let frames = (data.len() / channels) as u64;
+    let file = AudioFile {
+        id: audio,
+        name: "s".into(),
+        file: "s.wav".into(),
+        rate: 48_000,
+        channels: channels as u16,
+        frames,
+    };
+    s.h.apply("sound", [Op::AddAudio { file }, Op::SetModuleAudio { module: smp, audio: Some(audio) }]).unwrap();
+    let mut sounds = sat_compile::Sounds::new();
+    sounds.insert(audio, std::sync::Arc::new(sat_engine::Sample::from_interleaved(48_000.0, channels, data)));
+    (s, smp, sounds)
+}
+
+fn cabled(h: &mut History, a: ModuleId, pa: &str, b: ModuleId, pb: &str) {
+    let ops = sat_modules::patch(h.doc(), &PortRef::new(a, pa), &PortRef::new(b, pb), None);
+    h.apply("cable", ops.unwrap_or_else(|| panic!("{pa} fits {pb}"))).unwrap();
+}
+
+fn unplug(h: &mut History, m: ModuleId) {
+    let ops: Vec<Op> =
+        h.doc().cables.values().filter(|k| k.from.module == m).map(|k| Op::Disconnect { id: k.id }).collect();
+    assert!(!ops.is_empty());
+    h.apply("unplug", ops).unwrap();
+}
+
+#[test]
+fn a_samplers_sound_goes_through_any_module_and_stops_when_unplugged() {
+    use sat_modules::{fx, instrument as ins};
+    let saw: Vec<f32> = (0..24_000).map(|i| (i % 100) as f32 / 50.0 - 1.0).collect();
+    let (mut s, smp, sounds) = sampled(1, &saw);
+    let (bass, g) = (s.bass, s.h.doc().tracks[&s.bass].instrument_zone.unwrap());
+    let fin = s.h.doc().modules_on(s.h.doc().tracks[&bass].fx_zones[0]).find(|m| m.kind == fx::FX_IN).unwrap().id;
+    let play = |h: &History| match sat_compile::render_track(h.doc(), &sounds, SR, bass) {
+        Err(sat_compile::CompileError::Silent) => (vec![0.0], vec![0.0]),
+        x => x.unwrap(),
+    };
+    let max = |a: &[f32], b: &[f32]| a.iter().zip(b).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+    for mode in [0.0, 1.0] {
+        let target = ParamTarget::Module { module: smp, param: "mode".into() };
+        s.h.apply("mode", [Op::SetValue { target, value: mode }]).unwrap();
+        let straight = play(&s.h);
+        assert!(rms(&straight.0) > 0.01);
+        // nothing cabled, nothing heard
+        unplug(&mut s.h, smp);
+        assert_eq!(rms(&play(&s.h).0), 0.0, "unplugged is silent");
+        // through a vca wide open into the effects: as it was, but for the
+        // way in and out of the patch's fade
+        let (vca, op) = sat_modules::add_module(s.h.doc(), g, ins::VCA, (300.0, 0.0));
+        s.h.apply("vca", [op]).unwrap();
+        cabled(&mut s.h, smp, "out", vca, "in");
+        assert_eq!(rms(&play(&s.h).0), 0.0, "the vca goes nowhere yet");
+        cabled(&mut s.h, vca, "out", fin, "in");
+        let through = play(&s.h);
+        assert!(rms(&through.0) > 0.9 * rms(&straight.0), "{} {}", rms(&through.0), rms(&straight.0));
+        assert!((rms(&through.0) / rms(&straight.0) - 1.0).abs() < 0.05);
+        // a voice out does the same as the cable into the effects
+        s.h.undo();
+        let (out, op) = sat_modules::add_module(s.h.doc(), g, ins::VOICE_OUT, (600.0, 0.0));
+        s.h.apply("voice out", [op]).unwrap();
+        cabled(&mut s.h, vca, "out", out, "in");
+        let level = ParamTarget::Module { module: out, param: "level".into() };
+        s.h.apply("level", [Op::SetValue { target: level, value: 0.0 }]).unwrap();
+        assert!(max(&play(&s.h).0, &through.0) < 1e-6);
+        // a filter closes on it
+        let (filter, op) = sat_modules::add_module(s.h.doc(), g, ins::FILTER, (450.0, 0.0));
+        s.h.apply("filter", [op]).unwrap();
+        cabled(&mut s.h, vca, "out", filter, "in");
+        cabled(&mut s.h, filter, "out", out, "in");
+        let cutoff = ParamTarget::Module { module: filter, param: "cutoff".into() };
+        s.h.apply("cutoff", [Op::SetValue { target: cutoff, value: 60.0 }]).unwrap();
+        let dark = play(&s.h);
+        assert!(rms(&dark.0) > 0.0 && rms(&dark.0) < 0.6 * rms(&through.0));
+        assert_eq!(dark, play(&s.h), "deterministic");
+        // copies, block sizes and live knobs hold
+        let c = sat_compile::compile_with(s.h.doc(), SR, BLOCK, &sounds).unwrap();
+        let one = sat_engine::render(c.schedule.clone(), 0, 48_000, BLOCK);
+        assert!(sat_engine::render(c.schedule.clone(), 0, 48_000, BLOCK) == one);
+        let odd = sat_compile::compile_with(s.h.doc(), SR, 1000, &sounds).unwrap();
+        assert!(sat_engine::render(odd.schedule, 0, 48_000, 1000) == one, "block size changes nothing");
+        assert!(c.param_command(&ParamTarget::Module { module: smp, param: "tune".into() }, 7.0).is_some());
+        // back to the start
+        for m in [vca, filter, out] {
+            s.h.apply("rm", [Op::RemoveModule { id: m }]).unwrap();
+        }
+        cabled(&mut s.h, smp, "out", fin, "in");
+        assert_eq!(play(&s.h), straight);
+    }
+}
+
+#[test]
+fn instruments_in_the_patch_and_beside_it_play_together() {
+    use sat_modules::{fx, instrument as ins};
+    let mut s = song();
+    let (bass, g) = (s.bass, s.h.doc().tracks[&s.bass].instrument_zone.unwrap());
+    let fxz = s.h.doc().tracks[&bass].fx_zones[0];
+    s.h.apply("fx", fx::chain(fxz, &[])).unwrap();
+    let fin = s.h.doc().modules_on(fxz).find(|m| m.kind == fx::FX_IN).unwrap().id;
+    let play = |h: &History| sat_compile::render_track(h.doc(), &Default::default(), SR, bass).unwrap();
+    let (ops, ids) = ins::default_patch_ops(g, &[]);
+    s.h.apply("patch", ops).unwrap();
+    let synth = play(&s.h);
+    // an 808 and a drum rack beside the voices
+    let rack = plugged(&mut s.h, g, ins::DRUM_RACK, (0.0, 900.0));
+    let both = play(&s.h);
+    let a = plugged(&mut s.h, g, ins::BASS_808, (0.0, 600.0));
+    let three = play(&s.h);
+    assert!(both.0 != synth.0 && three.0 != both.0);
+    let pad = ParamTarget::Module { module: rack, param: sat_modules::rack::key(36, sat_modules::rack::Part::Tune) };
+    let live = |h: &History| compile(h.doc(), SR, BLOCK).unwrap().param_command(&pad, 3.0).is_some();
+    assert!(live(&s.h));
+    // unplugged, the synth is left as it was
+    for m in [rack, a] {
+        unplug(&mut s.h, m);
+    }
+    assert_eq!(play(&s.h), synth);
+    // each through the synth's own filter, in its voices
+    for m in [rack, a] {
+        cabled(&mut s.h, m, "out", ids[2], "in");
+        let y = play(&s.h);
+        assert!(rms(&y.0) > 0.001 && y != synth);
+        assert!(y.0.iter().all(|x| x.is_finite()));
+        assert_eq!(live(&s.h), m == rack);
+        unplug(&mut s.h, m);
+        cabled(&mut s.h, ids[1], "out", ids[2], "in");
+        assert_eq!(play(&s.h), synth);
+    }
+    // the 808 alone in the patch slides and rings as it does outside
+    for id in &ids {
+        s.h.apply("rm", [Op::RemoveModule { id: *id }]).unwrap();
+    }
+    cabled(&mut s.h, a, "out", fin, "in");
+    let straight = play(&s.h);
+    unplug(&mut s.h, a);
+    let (vca, op) = sat_modules::add_module(s.h.doc(), g, ins::VCA, (300.0, 0.0));
+    s.h.apply("vca", [op]).unwrap();
+    cabled(&mut s.h, a, "out", vca, "in");
+    cabled(&mut s.h, vca, "out", fin, "in");
+    let through = play(&s.h);
+    assert!((rms(&through.0) / rms(&straight.0) - 1.0).abs() < 0.05, "{} {}", rms(&through.0), rms(&straight.0));
 }

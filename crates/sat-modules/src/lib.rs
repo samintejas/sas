@@ -420,8 +420,9 @@ pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableI
     if cables.iter().any(|k| k.from == *from && k.to == dest) && moving.is_none() {
         return Some(Vec::new());
     }
-    // a notes input merges every cable into it; others take one
-    if inp.kind != PortKind::Notes {
+    // a notes input merges every cable into it, and so does the way into the
+    // effects; others take one
+    if inp.kind != PortKind::Notes && b.kind != fx::FX_IN {
         // (each clip has one of its own there, from its note modules)
         let clip = |m: ModuleId| doc.modules.get(&m).and_then(|m| m.clip);
         let others = |k: &Cable| clip(k.from.module).is_some_and(|c| a.clip.is_some_and(|x| x != c));
@@ -434,15 +435,19 @@ pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableI
 }
 
 /// Is there a signal in the outputs of `a` that `b`'s input `inp` can hear?
-/// An instrument that plays notes itself (a sampler, an 808) runs beside
-/// the voice patch, so its sound only goes to the fx zone; a recorder's
-/// goes to its clips.
+/// A plugin instrument runs beside the voice patch, so its sound only goes
+/// to the fx zone; a recorder's goes to its clips. The way into the effects
+/// hears instruments, not the effects themselves.
 fn plays_into(doc: &Document, a: &Module, b: &Module, inp: &PortSpec) -> bool {
     if inp.kind == PortKind::Notes {
         return true;
     }
     let fx = doc.zones.get(&b.zone).is_some_and(|z| z.kind == ZoneKind::Fx);
-    a.kind != RECORDER && (!instrument::native(&a.kind) || fx)
+    if b.kind == fx::FX_IN && a.zone == b.zone {
+        return false;
+    }
+    let inside = instrument::plays_inside(&a.kind) && a.zone == b.zone;
+    a.kind != RECORDER && (!instrument::native(&a.kind) || fx || inside)
 }
 
 /// [`patch`], and a source nobody owns that now feeds the instrument

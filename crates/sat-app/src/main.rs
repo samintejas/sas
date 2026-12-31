@@ -898,8 +898,8 @@ enum Target {
     QuickMacro(sat_ui::quick::MacroRef),
     /// A card of a track's panel.
     QuickCard(TrackId, sat_ui::quick::CardId),
-    /// What goes through a cable or a port.
-    Signal(PortRef),
+    /// What goes through a cable or a port, and the cables there.
+    Signal(PortRef, Vec<CableId>),
     /// A setting of the patch's scopes, or of a pinned one.
     Look(Option<ModuleId>, signals::Part),
     /// The tracks and clips a patch can switch to.
@@ -1874,6 +1874,7 @@ impl App {
                 let pos = patch::free_pos(doc, grid, None);
                 let (id, op) = sat_modules::add_module(doc, grid, sat_modules::instrument::SAMPLER, pos);
                 ops.push(op);
+                sat_modules::instrument::plug_in(doc, &mut ops);
                 id
             }
         };
@@ -4004,7 +4005,21 @@ impl App {
                 return;
             }
             if let Some((row, port)) = pin {
-                return self.open_menu(vec![row], Target::Signal(port), pt);
+                // take a cable out: each one that ends here, or runs here
+                let cables = match l.hit(pt) {
+                    PatchHit::In(m, key) => {
+                        let to = Endpoint::Port(PortRef::new(m, key));
+                        doc.cables.values().filter(|k| k.to == to).map(|k| k.id).collect()
+                    }
+                    _ => l.cables_at(doc, pt),
+                };
+                let mut rows = vec![row];
+                rows.extend(cables.iter().enumerate().map(|(i, k)| {
+                    let from = doc.cables.get(k).and_then(|k| doc.modules.get(&k.from.module));
+                    let name = from.map_or("cable", |m| m.name.as_str());
+                    ctx::item(format!("unplug {name}"), "", Act::Unplug(i as u32))
+                }));
+                return self.open_menu(rows, Target::Signal(port, cables), pt);
             }
         }
         // a knob in the patch: what modulates it, and a macro for it, or none
@@ -4417,7 +4432,13 @@ impl App {
             (act, Target::QuickAdd(_) | Target::QuickMacro(_) | Target::QuickCard(..)) => {
                 return self.quick_act(act, &target);
             }
-            (Act::PinScope, Target::Signal(p)) => return self.toggle_pin(p),
+            (Act::PinScope, Target::Signal(p, _)) => return self.toggle_pin(p),
+            (Act::Unplug(i), Target::Signal(_, cables)) => {
+                if let Some(id) = cables.get(i as usize).copied() {
+                    self.edit("unplug", vec![Op::Disconnect { id }]);
+                }
+                return;
+            }
             (Act::PinScope, Target::GroupItem { module, key, .. }) => {
                 let out = PortRef::new(*module, *key);
                 let port = sat_modules::signals::into(self.history.doc(), *module, key).unwrap_or(out);
@@ -7763,9 +7784,15 @@ impl App {
                             Some(ops) => ops,
                             // no fit: everything stays as it was
                             None => {
-                                return self.say(
-                                    "that cable can't go there: nothing would hear it, or it runs in a circle".into(),
-                                );
+                                let plugin = doc
+                                    .modules
+                                    .get(&from.module)
+                                    .is_some_and(|f| f.kind == sat_modules::instrument::PLUGIN_SYNTH);
+                                return self.say(if plugin {
+                                    "a plugin's sound can only go to the effects".into()
+                                } else {
+                                    "that cable can't go there: nothing would hear it, or it runs in a circle".into()
+                                });
                             }
                         }
                     }

@@ -56,7 +56,19 @@ pub const MODULES: [(&str, &[&str]); 8] = {
         ),
         (
             "instruments",
-            &[i::WAVETABLE, i::VCO, i::UNISON, i::FM_OP, i::STRING, i::NOISE, i::SAMPLER, i::BASS_808, i::DRUM_RACK],
+            &[
+                i::WAVETABLE,
+                i::VCO,
+                i::UNISON,
+                i::FM_OP,
+                i::STRING,
+                i::NOISE,
+                i::SAMPLER,
+                i::BASS_808,
+                i::DRUM_RACK,
+                i::NOTE_IN,
+                i::VOICE_OUT,
+            ],
         ),
         (
             "filter and modulation",
@@ -1292,8 +1304,8 @@ mod tests {
         for z in [ZoneKind::Source, ZoneKind::Instrument, ZoneKind::Fx] {
             for (k, _) in sat_modules::catalogue(z) {
                 use sat_modules::{fx, instrument as i};
-                // a patch's ends come with every track
-                let end = [i::NOTE_IN, i::VOICE_OUT, fx::FX_IN, fx::FX_OUT].contains(k);
+                // the effects' ends come with every track
+                let end = [fx::FX_IN, fx::FX_OUT].contains(k);
                 // and plugins are listed one by one
                 let listed = !end && !i::hosts_plugin(k);
                 assert_eq!(all_kinds().filter(|x| x == k).count(), usize::from(listed), "{k}");

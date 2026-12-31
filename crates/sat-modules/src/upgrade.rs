@@ -62,6 +62,7 @@ pub fn upgrade(doc: &mut Document) -> usize {
     }
     own_scales(doc);
     n += old_sharing(doc);
+    n += old_outs(doc);
     let mut old: Vec<sat_doc::Module> = doc.modules.values().cloned().collect();
     old.sort_by_key(|m| m.zone);
     for zone in old.chunk_by_mut(|a, b| a.zone == b.zone) {
@@ -173,6 +174,47 @@ fn old_sharing(doc: &mut Document) -> usize {
         }
         doc.modules.insert(m.id, m);
         n += 1;
+    }
+    n
+}
+
+/// Plugs in the instruments of a project from before their sound needed a
+/// cable to be heard, and takes out the cables that carried nothing then, so
+/// it sounds as it did; returns how many tracks changed.
+fn old_outs(doc: &mut Document) -> usize {
+    use crate::{fx, instrument as ins};
+    use sat_doc::{Cable, CableId, Endpoint, Module, PortRef};
+    if !std::mem::take(&mut doc.old_outs) {
+        return 0;
+    }
+    let mut n = 0;
+    let zones: Vec<_> = doc.tracks.values().filter_map(|t| Some((t.instrument_zone?, *t.fx_zones.front()?))).collect();
+    for (zone, fx_zone) in zones {
+        let voice = doc.modules_on(zone).any(|m| m.kind == ins::VOICE_OUT);
+        // a voice patch played alone, then a drum rack did
+        let rack = doc.modules_on(zone).find(|m| m.kind == ins::DRUM_RACK).map(|m| m.id);
+        let heard = |m: &Module| !voice && ins::plays(&m.kind) && rack.is_none_or(|r| r == m.id);
+        let dead: Vec<CableId> = doc
+            .cables_on(fx_zone)
+            .filter(|k| {
+                let from = doc.modules.get(&k.from.module).filter(|m| m.zone == zone);
+                from.is_some_and(|m| !heard(m) && (ins::native(&m.kind) || !voice))
+            })
+            .map(|k| k.id)
+            .collect();
+        let entry = doc.modules_on(fx_zone).find(|m| m.kind == fx::FX_IN).map(|m| m.id);
+        let loose = |m: &&Module| heard(m) && !doc.cables.values().any(|k| k.from.module == m.id);
+        let from: Vec<_> = doc.modules_on(zone).filter(loose).map(|m| m.id).collect();
+        n += usize::from(!dead.is_empty() || !from.is_empty());
+        for id in dead {
+            doc.cables.remove(&id);
+        }
+        for m in from {
+            let Some(entry) = entry else { continue };
+            let to = Endpoint::Port(PortRef::new(entry, "in"));
+            let k = Cable { id: CableId::new(), zone: fx_zone, from: PortRef::new(m, "out"), to };
+            doc.cables.insert(k.id, k);
+        }
     }
     n
 }
@@ -367,6 +409,56 @@ mod tests {
             assert_eq!(y, [0.0, 265.0, 530.0, 230.0]);
         }
         assert_eq!(mods[0].1["pw"], 0.5);
+    }
+
+    #[test]
+    fn instruments_heard_without_a_cable_get_one() {
+        use crate::{fx, instrument as ins};
+        let mut d = Document::new(1);
+        let (_, op) = Op::add_track("keys", None, 0);
+        let Op::AddTrack { grids, .. } = &op else { unreachable!() };
+        let (zone, fxz) = (grids.instrument.unwrap(), grids.fx);
+        apply(&mut d, op).unwrap();
+        for op in fx::chain(fxz, &[]) {
+            apply(&mut d, op).unwrap();
+        }
+        let entry = d.modules_on(fxz).find(|m| m.kind == fx::FX_IN).unwrap().id;
+        let add = |d: &mut Document, kind: &str| {
+            let (id, op) = crate::add_module(d, zone, kind, (0.0, 0.0));
+            apply(d, op).unwrap();
+            id
+        };
+        let cable = |d: &mut Document, from: ModuleId| {
+            let to = Endpoint::Port(PortRef::new(entry, "in"));
+            let k = sat_doc::Cable { id: CableId::new(), zone: fxz, from: PortRef::new(from, "out"), to };
+            d.cables.insert(k.id, k);
+        };
+        // what goes into the effects of this project once it is loaded
+        let after = |d: &Document, old: bool| {
+            let mut d = d.clone();
+            d.old_outs = old;
+            upgrade(&mut d);
+            assert!(!d.old_outs);
+            let into = |k: &&sat_doc::Cable| matches!(&k.to, Endpoint::Port(p) if p.module == entry);
+            let mut v: Vec<ModuleId> = d.cables.values().filter(into).map(|k| k.from.module).collect();
+            v.sort();
+            v
+        };
+        let (a, b) = (add(&mut d, ins::SAMPLER), add(&mut d, ins::BASS_808));
+        let mut both = vec![a, b];
+        both.sort();
+        assert_eq!(after(&d, true), both);
+        assert_eq!(after(&d, false), [], "unplugged on purpose stays so");
+        // a rack played alone
+        let mut racked = d.clone();
+        let rack = add(&mut racked, ins::DRUM_RACK);
+        cable(&mut racked, a);
+        assert_eq!(after(&racked, true), [rack]);
+        // and so did a synth patch: what sat silent beside it stays silent
+        add(&mut d, ins::VOICE_OUT);
+        cable(&mut d, a);
+        assert_eq!(after(&d, true), []);
+        assert_eq!(after(&d, false), [a]);
     }
 
     #[test]

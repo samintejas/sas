@@ -67,6 +67,7 @@ pub fn note_track_ops(
         }
     }
     ops.extend(sat_modules::fx::chain(fx, &[]));
+    sat_modules::instrument::plug_in(doc, &mut ops);
     let clip = ClipId::new();
     ops.push(Op::AddClip {
         id: clip,

@@ -71,6 +71,8 @@ fn a_schema_1_project_with_grids_loads_as_zones() {
     let mut back = file::from_bytes(&bytes).unwrap();
     // left for sat-modules, which knows who shared the scale and groove
     assert!(std::mem::take(&mut back.old_sharing));
+    // and which instruments used to be heard without a cable
+    assert!(std::mem::take(&mut back.old_outs));
     assert_eq!(back, doc);
 }
 

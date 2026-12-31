@@ -1600,8 +1600,8 @@ pub fn layout(
     })
 }
 
-/// Where the instrument's sound leaves for the effects, and where it
-/// arrives (see [`PatchLayout::thru`]).
+/// Where each voice out's sound leaves for the effects, and where it
+/// arrives: not a cable, as it has nowhere else to go (see [`PatchLayout::thru`]).
 fn thru_links(doc: &Document, cards: &[Card]) -> Vec<(Point, Point)> {
     use sat_modules::instrument as ins;
     let kind = |c: &Card| doc.modules[&c.module].kind.as_str();
@@ -1614,15 +1614,10 @@ fn thru_links(doc: &Document, cards: &[Card]) -> Vec<(Point, Point)> {
     else {
         return Vec::new();
     };
-    // a sampler cabled somewhere of its own doesn't join the rest
-    let own = |c: &Card| doc.cables.values().any(|k| k.from.module == c.module && k.from.port == "out");
     cards
         .iter()
         .filter(|c| c.kind == ZoneKind::Instrument && c.group.is_none())
-        .filter(|c| {
-            kind(c) == ins::VOICE_OUT || sat_modules::rack::is_rack(&doc.modules[&c.module]) || ins::ranged(kind(c))
-        })
-        .filter(|c| !own(c))
+        .filter(|c| kind(c) == ins::VOICE_OUT)
         .map(|c| (end(c, true), end(to, false)))
         .collect()
 }
@@ -1954,11 +1949,9 @@ impl PatchLayout {
         if self.hit(pt) != PatchHit::Canvas {
             return None;
         }
-        let at = self.to_world(pt);
         let reach = CABLE_GRAB / self.zoom;
         let back = back_cables(doc, &self.wires);
-        let far =
-            |path: &BezPath| path.segments().map(|s| s.nearest(at, 0.5).distance_sq).fold(f64::MAX, f64::min).sqrt();
+        let far = |path: &BezPath| self.far_from(path, pt);
         let wires = self.wires.iter().map(|w| (far(&self.path_of(doc, w, &back)), Some(w.cable)));
         let thru = self.thru.iter().map(|(a, b)| (far(&self.around(*a, *b)), None));
         let (d, cable) = wires.chain(thru).min_by(|a, b| a.0.total_cmp(&b.0))?;
@@ -1974,6 +1967,22 @@ impl PatchLayout {
             }
         };
         Some((port, cable))
+    }
+
+    /// Every cable under screen point `pt`: several can run on top of each other.
+    pub fn cables_at(&self, doc: &Document, pt: Point) -> Vec<CableId> {
+        if self.hit(pt) != PatchHit::Canvas {
+            return Vec::new();
+        }
+        let back = back_cables(doc, &self.wires);
+        let near = |w: &&Wire| self.far_from(&self.path_of(doc, w, &back), pt) <= CABLE_GRAB / self.zoom;
+        self.wires.iter().filter(near).map(|w| w.cable).collect()
+    }
+
+    /// How far screen point `pt` is from `path`, in canvas space.
+    fn far_from(&self, path: &BezPath, pt: Point) -> f64 {
+        let at = self.to_world(pt);
+        path.segments().map(|s| s.nearest(at, 0.5).distance_sq).fold(f64::MAX, f64::min).sqrt()
     }
 
     /// The way a cable runs, in canvas space (`back`: see [`back_cables`]).

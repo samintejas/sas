@@ -249,6 +249,7 @@ pub fn place(
         route.polarity = r.polarity;
         ops.push(Op::SetModRoute { id, route: Some(route) });
     }
+    crate::instrument::plug_in(doc, &mut ops);
     let made: Vec<ModuleId> = ids.iter().flatten().map(|(m, _)| *m).collect();
     // several modules land as one card, opened with a double-click
     if made.len() > 1 {

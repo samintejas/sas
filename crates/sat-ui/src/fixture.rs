@@ -602,6 +602,7 @@ pub fn fixture() -> Demo {
             .into_iter()
             .collect(),
     });
+    sat_modules::instrument::plug_in(&doc, &mut b.ops);
     for op in b.ops {
         apply(&mut doc, op).expect("demo ops are valid");
     }

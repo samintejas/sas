@@ -90,6 +90,7 @@ fn instrument_patches_drums_and_samplers_do_not_allocate() {
         params: sat_modules::default_params(ins::DRUM_RACK),
         pos: (0.0, 0.0),
     });
+    ins::plug_in(s.h.doc(), &mut ops);
     s.h.apply("patch", ops).unwrap();
     // every oscillator into the bass's filter and voice out
     let mut osc = Vec::new();
@@ -132,7 +133,21 @@ fn instrument_patches_drums_and_samplers_do_not_allocate() {
     let (smp, op) = sat_modules::add_module(s.h.doc(), lgrid, ins::SAMPLER, (0.0, 0.0));
     let audio = AudioId::new();
     let file = AudioFile { id: audio, name: "s".into(), file: "s.wav".into(), rate: 44_100, channels: 1, frames: 4410 };
-    s.h.apply("sampler", [op, Op::AddAudio { file }, Op::SetModuleAudio { module: smp, audio: Some(audio) }]).unwrap();
+    let mut ops = vec![op, Op::AddAudio { file }, Op::SetModuleAudio { module: smp, audio: Some(audio) }];
+    ins::plug_in(s.h.doc(), &mut ops);
+    s.h.apply("sampler", ops).unwrap();
+    // an 808 beside the bass's voices, and another and a drum rack in them
+    let mut ops = Vec::new();
+    for (kind, port) in [(ins::BASS_808, None), (ins::BASS_808, Some("carrier")), (ins::DRUM_RACK, Some("in"))] {
+        let (m, op) = sat_modules::add_module(s.h.doc(), grid, kind, (0.0, 1500.0));
+        ops.push(op);
+        if let Some(port) = port {
+            let ring = ring_of(&mut ops, s.h.doc(), grid);
+            ops.push(cable(m, "out", ring, port));
+        }
+    }
+    ins::plug_in(s.h.doc(), &mut ops);
+    s.h.apply("players", ops).unwrap();
     s.h.apply("loop", [Op::SetValue { target: ParamTarget::Module { module: smp, param: "mode".into() }, value: 2.0 }])
         .unwrap();
     let tone: Vec<f32> = (0..4410).map(|i| (i as f32 * 0.05).sin()).collect();
@@ -220,4 +235,17 @@ fn instrument_patches_drums_and_samplers_do_not_allocate() {
         }
     });
     assert_eq!(h.collect_garbage(), 1);
+}
+
+/// The ring modulator `ops` add to `grid`, added now if they don't yet.
+fn ring_of(ops: &mut Vec<Op>, doc: &Document, grid: ZoneId) -> ModuleId {
+    let found = ops.iter().find_map(|o| match o {
+        Op::AddModule { id, kind, .. } if kind == "ring" => Some(*id),
+        _ => None,
+    });
+    found.unwrap_or_else(|| {
+        let (id, op) = sat_modules::add_module(doc, grid, "ring", (300.0, 1500.0));
+        ops.push(op);
+        id
+    })
 }

@@ -749,6 +749,7 @@ impl App {
                 ops.push(Op::AddAudio { file: file.clone() });
             }
             ops.push(Op::SetModuleAudio { module: id, audio: Some(file.id) });
+            sat_modules::instrument::plug_in(doc, &mut ops);
             ops
         });
     }
@@ -1059,6 +1060,7 @@ fn module_ops(
     if let Some(s) = setting {
         ops.extend(SETTINGS[s].load_ops(id));
     }
+    sat_modules::instrument::plug_in(doc, &mut ops);
     Some((id, ops))
 }
 
