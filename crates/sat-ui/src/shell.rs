@@ -3,7 +3,7 @@
 
 use sat_doc::sat_time::{PPQ, Ticks};
 use sat_doc::{Document, ZoneId};
-use sat_modules::shared::Sort;
+use sat_modules::shared::{Place, Sort};
 use sat_theme::{Rgba, Theme};
 use vello::Scene;
 use vello::kurbo::{Point, Rect};
@@ -116,17 +116,35 @@ pub fn transport(topbar: Rect) -> Transport {
     }
 }
 
-/// The song's scale and groove by name, right of the transport. They make
-/// way for the buttons at the end in a narrow window.
-pub fn song_settings(topbar: Rect) -> Vec<(Sort, Rect)> {
+/// The song's scale and groove, right of the transport: an icon and a name
+/// each, as wide as the name. They make way for the buttons at the end in a
+/// narrow window.
+pub fn song_settings(topbar: Rect, doc: &Document) -> Vec<(Sort, Rect)> {
     let cy = topbar.center().y;
-    let from = transport(topbar).buttons[4].1.x1 + 14.0;
+    let mut x = transport(topbar).buttons[4].1.x1 + 10.0;
     let end = top_buttons(topbar)[2].1.x0 - 8.0;
-    [(Sort::Scale, from, 150.0), (Sort::Groove, from + 152.0, 160.0)]
-        .into_iter()
-        .filter(|(_, x, w)| x + w <= end)
-        .map(|(s, x, w)| (s, ctrl(cy, x, x + w)))
-        .collect()
+    let mut out = Vec::new();
+    for sort in [Sort::Scale, Sort::Groove] {
+        // the font is as wide for every letter
+        let w = SETTING_TEXT + setting_name(doc, sort).chars().count().min(16) as f64 * 7.2 + 8.0;
+        if x + w > end {
+            break;
+        }
+        out.push((sort, ctrl(cy, x, x + w)));
+        x += w + 2.0;
+    }
+    out
+}
+
+/// Where the name starts in one of [`song_settings`], after its icon.
+const SETTING_TEXT: f64 = 27.0;
+
+/// What the top bar calls the song's scale or groove.
+fn setting_name(doc: &Document, sort: Sort) -> String {
+    match sort {
+        Sort::Scale => sat_modules::shared::key_label(doc.key),
+        Sort::Groove => sat_modules::groove::of_song(doc).name,
+    }
 }
 
 /// A clip dragged out of a launcher slot or the arrangement: the clip, the pointer, and where it
@@ -432,17 +450,22 @@ fn topbar(p: &mut Painter<'_>, th: &Theme, f: &Frame<'_>, r: Rect) {
         p.rrect(l.metre, 3.0, c.bg_hover);
     }
     p.text(l.metre.center().x, cy, &format!("{}/{}", sig.num, sig.den), &st, Align::Center);
-    for (sort, br) in song_settings(r) {
-        if hover(br) {
+    for (sort, br) in song_settings(r, f.doc) {
+        let open = matches!(f.pop, Some(crate::pop::PopView { what: crate::pop::Pop::Setting(Place::Shared(s, _)), .. }) if s == sort);
+        if hover(br) || open {
             p.rrect(br, 3.0, c.bg_hover);
         }
-        let (what, name) = match sort {
-            Sort::Scale => ("scale", sat_modules::shared::key_label(f.doc.key)),
-            Sort::Groove => ("groove", sat_modules::groove::of_song(f.doc).name),
+        let name = setting_name(f.doc, sort);
+        // a scale of every note and a straight groove do nothing: dim, as a
+        // switch that is off
+        let (icon, idle) = match sort {
+            Sort::Scale => (Icon::Scale, f.doc.key.scale == 0),
+            Sort::Groove => (Icon::Groove, name == "straight"),
         };
-        let w = p.text(br.x0 + 8.0, cy, what, &TextStyle::mono(11.0, c.text_secondary), Align::Left);
-        let x = br.x0 + 16.0 + w;
-        p.text_fit(x, cy, &name, &TextStyle::mono(12.0, c.text_strong), br.x1 - 6.0 - x);
+        let ink = if idle { c.text_disabled } else { c.text_strong };
+        icons::draw(p, icon, Rect::from_center_size(Point::new(br.x0 + 14.0, cy), (15.0, 15.0)), ink);
+        let ink = if idle { c.text_secondary } else { c.text_strong };
+        p.text_fit(br.x0 + SETTING_TEXT, cy, &name, &TextStyle::mono(12.0, ink), br.width() - SETTING_TEXT - 4.0);
     }
 }
 
