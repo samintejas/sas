@@ -957,7 +957,7 @@ impl Control {
                     for (k, v) in self.sc.regs[reg as usize][..n].iter().enumerate() {
                         probes.put(i, k, *v);
                     }
-                    probes.advance(i, n);
+                    probes.advance(i, n, &now.at((k0 + n) as i64));
                 }
             }
             self.voice.active = true;
@@ -2921,6 +2921,8 @@ pub(crate) struct Bank {
     /// The voice whose signals are shown in the open stretch
     /// ([`usize::MAX`]: none).
     shown: AtomicUsize,
+    /// The open stretch goes into the pictures.
+    looking: AtomicBool,
 }
 
 /// An instrument's handle on its voices; a clone copies them.
@@ -3018,6 +3020,7 @@ impl Bank {
             bus_origin: AtomicU64::new(0),
             bus_at: AtomicU64::new(0),
             shown: AtomicUsize::new(usize::MAX),
+            looking: AtomicBool::new(false),
         };
         // locked once here: on some platforms (macOS) a lock allocates on
         // first use, which must not happen on the audio thread
@@ -3182,21 +3185,33 @@ impl Bank {
         self.shown.store(usize::MAX, Ordering::Relaxed);
         let program = read(&self.program);
         let Some((probes, wanted)) = program.patch.wanted() else { return };
-        for (i, _) in wanted.iter() {
-            (0..n).for_each(|k| probes.put(i, k, f32::NAN));
-        }
+        let playing = lock(&self.groups[0]).song.playing;
         let all = self.all();
         let newest = (0..all.len()).filter(|vi| all.get(*vi).active).max_by_key(|vi| {
             let v = all.get(*vi);
             (v.remaining >= 0, v.age)
         });
+        // stopped, the last note's stay until there is another
+        if newest.is_none() && !playing {
+            return;
+        }
+        for (i, _) in wanted.iter() {
+            (0..n).for_each(|k| probes.put(i, k, f32::NAN));
+            if let Some(vi) = newest {
+                probes.note(i, all.get(vi).age);
+            }
+        }
+        self.looking.store(true, Ordering::Relaxed);
         self.shown.store(newest.unwrap_or(usize::MAX), Ordering::Relaxed);
     }
 
-    /// Ends the stretch in the pictures.
-    fn looked(&self, n: usize) {
-        if let Some((probes, wanted)) = read(&self.program).patch.wanted() {
-            wanted.iter().for_each(|(i, _)| probes.advance(i, n));
+    /// Ends the stretch in the pictures, at offset `end` of the block.
+    fn looked(&self, n: usize, end: usize) {
+        if self.looking.swap(false, Ordering::Relaxed)
+            && let Some((probes, wanted)) = read(&self.program).patch.wanted()
+        {
+            let song = lock(&self.groups[0]).song.at(end as i64);
+            wanted.iter().for_each(|(i, _)| probes.advance(i, n, &song));
         }
     }
 
@@ -3221,7 +3236,7 @@ impl Bank {
                 std::hint::spin_loop();
             }
             self.open.store(false, Ordering::Relaxed);
-            self.looked(n);
+            self.looked(n, off + done + n);
             let o = off + done;
             let all = self.all();
             for g in &all.0 {

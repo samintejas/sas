@@ -13,6 +13,7 @@ pub mod fft;
 pub mod fx;
 pub mod loudness;
 pub mod osc;
+pub mod pitch;
 pub mod scale;
 pub mod stretch;
 pub mod sync;

@@ -1329,12 +1329,21 @@ fn look_at_a_patch() {
         assert_eq!(l.hit(t.pin.center()), PatchHit::Pin(i));
         assert_eq!(l.hit(t.rect.center()), PatchHit::Scope(i));
     }
+    // their settings stand under them
+    use sat_ui::signals::Part;
+    let bar = l.look.clone().unwrap();
+    assert!(room.contains_rect(bar.rect) && l.tiles.iter().all(|t| t.rect.intersect(bar.rect).height() <= 0.0));
+    for (part, r) in &bar.parts {
+        assert_eq!(l.hit(r.center()), PatchHit::Look(Some(*part)));
+    }
+    let look = Part::Start.set(Part::Span.set(view.look, 2), 0);
     // pinned, it is a card of the panel and no module of the patch
     let port = l.tiles[2].port.clone();
-    let ops = signals::toggle_pin(h.doc(), &port);
+    let ops = signals::toggle_pin(h.doc(), &port, look);
     h.apply("pin", ops).unwrap();
     let pin = signals::pinned(h.doc(), &port).unwrap();
     assert!(sat_ui::quick::order(h.doc(), track).contains(&Some(pin)));
+    assert_eq!(signals::Look::of(&h.doc().modules[&pin]), look, "it keeps the look it had");
     assert!(lay(h.doc(), &view).card(pin).is_none());
     assert_eq!(patch::fit(h.doc(), track, None, room.size()), (zoom, scroll));
     // a copy of the track watches its own filter
@@ -1343,7 +1352,7 @@ fn look_at_a_patch() {
     let doc = h.doc();
     let watch = doc.modules_on(doc.tracks[&copy].fx_zones[0]).find_map(|m| m.watch.clone()).unwrap();
     assert_eq!(doc.zones[&doc.modules[&watch.module].zone].track, copy);
-    let ops = signals::toggle_pin(h.doc(), &port);
+    let ops = signals::toggle_pin(h.doc(), &port, look);
     h.apply("unpin", ops).unwrap();
     assert!(signals::pinned(h.doc(), &port).is_none());
     // cables pulled since it was laid out are gone, and it doesn't mind

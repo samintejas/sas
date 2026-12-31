@@ -1535,11 +1535,17 @@ fn audio_and_control_go_into_each_other() {
     assert!(patch(s.h.doc(), &PortRef::new(smp, "out"), &PortRef::new(fx_ring, "carrier"), None).is_some());
 }
 
+/// The lowest and highest of each 256 samples of the last few.
+fn spans(p: &sat_engine::Probe) -> Vec<(f32, f32)> {
+    let at = p.written() as i64;
+    (1..60).map(|i| p.range(at - i * 256, at - (i - 1) * 256)).collect()
+}
+
 /// Plays `c` for `frames`, looking at `keys`, and returns what came out.
 fn play_looking(c: &mut sat_compile::Compiled, keys: &[u64], workers: usize) -> (Vec<f32>, std::sync::Arc<Probes>) {
     let probes = std::sync::Arc::new(Probes::default());
     c.schedule.set_probes(&probes);
-    probes.show(keys);
+    probes.show(keys, &[]);
     let (e, mut h) = engine(c.schedule.clone(), 0);
     let mut e = e.with_workers(workers, || true);
     h.send(Command::Play).unwrap();
@@ -1577,11 +1583,11 @@ fn signals_can_be_looked_at_without_changing_the_sound() {
         let (seen, probes) = play_looking(&mut c, &keys, workers);
         assert_eq!(seen, plain, "looking changes nothing");
         let of = |i: usize| probes.get(keys[i]).unwrap();
-        let env = of(0).spans(60);
+        let env = spans(of(0));
         assert!(env.iter().any(|v| v.1 > 0.5) && env.iter().all(|v| v.0.is_nan() || (0.0..=1.001).contains(&v.0)));
         for i in [1, 2] {
             assert!(of(i).written() >= 24_000 - BLOCK as u64);
-            assert!(of(i).spans(60).iter().any(|v| v.1 - v.0 > 0.01), "sound swings");
+            assert!(spans(of(i)).iter().any(|v| v.1 - v.0 > 0.01), "sound swings");
         }
         assert_eq!(of(3).written(), 0, "a loose output is not made");
     }
@@ -1599,7 +1605,7 @@ fn signals_can_be_looked_at_without_changing_the_sound() {
     let mut c = compile(s.h.doc(), SR, BLOCK).unwrap();
     let (seen, probes) = play_looking(&mut c, &keys, 0);
     assert_eq!(seen, plain, "a pinned scope changes nothing");
-    assert!(probes.get(keys[3]).unwrap().spans(60).iter().any(|v| v.1 > 0.01));
+    assert!(spans(probes.get(keys[3]).unwrap()).iter().any(|v| v.1 > 0.01));
     // and goes with its module
     s.h.apply("rm", [Op::RemoveModule { id: lfo }]).unwrap();
     assert!(!s.h.doc().modules.contains_key(&pin));

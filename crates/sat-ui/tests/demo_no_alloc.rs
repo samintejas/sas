@@ -20,7 +20,7 @@ fn the_demo_set_plays_without_allocating() {
     // with as many signals looked at as there is room for
     let probes = std::sync::Arc::new(sat_engine::Probes::default());
     let used = d.doc.cables.values().map(|k| sat_modules::signals::port_key(&k.from));
-    probes.show(&used.collect::<Vec<_>>());
+    probes.show(&used.collect::<Vec<_>>(), &[]);
     c.schedule.set_probes(&probes);
     let mut next = Box::new(sat_compile::compile_with(&d.doc, SR, 1024, d.sounds.sounds()).unwrap().schedule);
     next.set_probes(&probes);

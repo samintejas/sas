@@ -118,6 +118,8 @@ pub enum Icon {
     FoldAll,
     /// A pin (keep a scope in the panel).
     Pin,
+    /// Stands still.
+    Pause,
     /// Notes climbing step by step (the song's scale).
     Scale,
     /// Two swaying lines (the song's groove).
@@ -176,6 +178,11 @@ pub fn draw(p: &mut Painter<'_>, icon: Icon, r: Rect, c: Rgba) {
                 c,
             );
             p.line(pt(0.0, 0.2), pt(0.0, 0.85), w, c);
+        }
+        Icon::Pause => {
+            for x in [-0.32, 0.32] {
+                p.line(pt(x, -0.55), pt(x, 0.55), 1.6 * w, c);
+            }
         }
         Icon::Plus => {
             p.line(pt(-0.5, 0.0), pt(0.5, 0.0), w, c);

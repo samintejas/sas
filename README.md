@@ -48,8 +48,8 @@ crush, filter, chorus, flanger, phaser, tremolo/auto-pan, ring mod, delay,
 reverb, utility, limiter, split and mix) runs between its sound and its strip, buses and the
 master included. Every grid has 16 macros: each drives one or more of its
 grid's parameters over a range. The bottom panel's quick-tweak row shows the
-selected track's macros next to its scopes, spectrums, level histories and
-notes, which are fx modules that let the sound through as it is. Knobs,
+selected track's macros next to its scopes, spectrums, level histories,
+stereo images, tuners and notes, which are fx modules that let the sound through as it is. Knobs,
 macros and bypass switches change the sound live while it plays. The demo song is made with
 built-in modules only, down to its guitars and the leads that sing its tune;
 this is the phase 4 gate. Sounds live in the bundle's `audio/` folder; an
@@ -381,9 +381,10 @@ the budget the demo set takes, per callback size:
 | sampler: click its waveform | load a WAV (white line: where notes start; amber: where the loop starts) |
 | panel: drag a macro, map, right-click a macro | play it; map the next touched knob in the patch to a free macro; clear it |
 | right-click a knob in the patch | map it to a macro, or take it off its macro |
-| panel: + , drag a card's title, double-click it, its arrow, its dot | add a scope, spectrum, level history or notes to the track; move the card; fold it; show it as wide as the panel (large macros show what each one moves: drag a range's ends); switch it off |
-| patch: click a module | live scopes appear at its cabled inputs and outputs; click elsewhere and they go |
-| patch: point at a cable | see what goes through it: sound as a wave, control signals as their last three seconds, notes as the clip plays them |
+| panel: + , drag a card's title, double-click it, its arrow, its dot | add a scope, spectrum, level history, stereo image, tuner or notes to the track; move the card; fold it; show it as wide as the panel (large macros show what each one moves: drag a range's ends); switch it off |
+| patch: click a module | live scopes appear at its cabled inputs and outputs, drawn in time with the song so that they stay in place; click elsewhere and they go |
+| patch: a word under the scopes, or in a pinned scope's title | how much of the song it shows (1/16 to 4 bars); in the song's time or starting over at each note; a sound's spectrum, level or wave; the pause sign freezes it |
+| patch: point at a cable | see what goes through it: sound as its spectrum, control signals over a bar of the song, notes as the clip plays them |
 | patch: a scope's pin, or right-click a cable or port | keep that scope in the panel, or take it off (its pin in the panel does too) |
 | panel: click the notes | write in them; Esc or a click outside ends it |
 | mixer: a group's arrow | fold its tracks away, in the mixer and the track list alike |

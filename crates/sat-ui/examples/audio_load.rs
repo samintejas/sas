@@ -28,7 +28,7 @@ fn main() {
     compiled.schedule.set_probes(&probes);
     if std::env::var_os("SAT_LOAD_SCOPES").is_some() {
         let ports = d.doc.cables.values().map(|k| sat_modules::signals::port_key(&k.from));
-        probes.show(&ports.collect::<Vec<_>>());
+        probes.show(&ports.collect::<Vec<_>>(), &[]);
     }
     let tasks = compiled.schedule.tasks();
     let (e, mut h) = engine(compiled.schedule, 16);

@@ -1181,7 +1181,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let track = demo.doc.clips[&demo.selected].track;
         let zone = demo.doc.tracks[&track].fx_zones[0];
         let mut h = sat_doc::History::new(demo.doc.clone(), 4);
-        for kind in [fx::HISTORY, fx::NOTES].into_iter().filter(|_| quick_has("cards")) {
+        for (kind, word) in [(fx::STEREO, "image"), (fx::TUNER, "image"), (fx::HISTORY, "cards"), (fx::NOTES, "cards")]
+        {
+            if !quick_has(word) {
+                continue;
+            }
             let (id, ops) = fx::insert(h.doc(), zone, kind);
             h.apply(kind, ops).unwrap();
             if kind == fx::NOTES {
@@ -1201,7 +1205,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let beat = (t * 2.0) % 1.0;
             lp += (a + b - 1.0 - lp) * (0.03 + 0.25 * (-beat * 4.0).exp());
             let x = lp * (0.2 + 0.6 * (-beat * 2.0).exp());
-            heard.write(&[x], &[x * 0.9]);
+            // each side leans on one of the two
+            heard.write(&[x + (a - 0.5) * 0.12], &[x * 0.9 + (b - 0.5) * 0.12]);
         }
         let mut sizes = None;
         for m in demo.doc.modules_on(zone) {
@@ -1213,7 +1218,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let t = h.doc().tracks[&track].clone();
                 sizes = Some(t.panel_sizes.update(Some(m.id), size));
             }
-            if m.kind == fx::SPECTRUM && quick_has("wide") {
+            if m.kind == fx::SPECTRUM && quick_has("wide") || m.kind == fx::STEREO && quick_has("wide image") {
                 quick.large = Some((track, Some(m.id)));
             }
         }
@@ -1259,10 +1264,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let out = sat_modules::ports(&doc.modules[&m].kind).iter().find(|p| !p.input).expect("an output");
             sat_doc::PortRef::new(m, out.key)
         };
+        // look=span/start/view, each the number of a choice
+        let mut look = signals::Look::default();
+        if let Some(w) = words.split(',').find_map(|w| w.strip_prefix("look=")) {
+            let n: Vec<u8> = w.split('/').map(|n| n.parse().unwrap()).collect();
+            look = signals::Look { span: n[0], per_note: n[1] > 0, view: n[2] };
+        }
+        patch_view.look = look;
         let mut hist = sat_doc::History::new(demo.doc.clone(), 4);
         for kind in words.split(',').filter_map(|w| w.strip_prefix("pin=")) {
             if let Some(m) = of(hist.doc(), kind) {
-                let ops = signals::toggle_pin(hist.doc(), &first_out(hist.doc(), m));
+                let ops = signals::toggle_pin(hist.doc(), &first_out(hist.doc(), m), look);
                 hist.apply("pin", ops).unwrap();
             }
         }
@@ -1301,7 +1313,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             keys = sat_ui::signals::looked_at(&demo.doc, Some(&l), None);
         }
         keys.extend(demo.doc.modules.values().filter_map(|m| m.watch.as_ref()).map(signals::port_key));
-        probes.show(&keys);
+        probes.show(&keys, &[]);
         let end = (c.tempo.tick_to_secs(playhead.0 as f64) * 48_000.0) as i64;
         let (mut e, mut handle) = sat_engine::engine(c.schedule, 64);
         handle.send(sat_engine::Command::Locate((end - 144_000).max(0))).unwrap();

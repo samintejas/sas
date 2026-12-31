@@ -57,6 +57,8 @@ pub struct PatchView {
     pub naming: Option<String>,
     /// How many clips besides the one shown its note modules' knobs turn in.
     pub together: usize,
+    /// How the scopes in the patch show their signals.
+    pub look: sat_modules::signals::Look,
 }
 
 /// The canvas zoom range.
@@ -518,6 +520,10 @@ pub struct LiveMods {
     pub rate: f64,
     /// The signals looked at (see [`crate::signals`]).
     pub probes: Option<std::sync::Arc<sat_engine::Probes>>,
+    /// The signals whose pictures stand still.
+    pub frozen: Vec<u64>,
+    /// What the pictures were a moment ago.
+    pub memory: crate::visual::Kept,
     /// The clip each track plays, and how far in it is.
     pub playing: HashMap<TrackId, (ClipId, sat_doc::sat_time::Ticks)>,
 }
@@ -546,6 +552,11 @@ impl LiveMods {
     /// The signal of an output, while it is looked at.
     pub fn signal(&self, port: &PortRef) -> Option<&sat_engine::Probe> {
         self.probes.as_ref()?.get(sat_modules::signals::port_key(port))
+    }
+
+    /// The picture of an output stands still.
+    pub fn is_frozen(&self, port: &PortRef) -> bool {
+        self.frozen.contains(&sat_modules::signals::port_key(port))
     }
 
     /// Something on screen shows sound going past.
@@ -688,6 +699,8 @@ pub struct Wire {
 /// What is under a point in the grid view.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PatchHit {
+    /// A setting of the scopes (none: between them).
+    Look(Option<signals::Part>),
     /// The minimap: click or drag to move the view there.
     Minimap,
     /// The track and clip in the corner: a list of the others.
@@ -798,6 +811,8 @@ pub struct PatchLayout {
     pub frames: Vec<GroupFrame>,
     /// The scopes of the selected module.
     pub tiles: Vec<Tile>,
+    /// Their settings.
+    pub look: Option<signals::Bar>,
     /// The scope over the cable under the pointer (once drawn).
     pub hover: Option<Hover>,
 }
@@ -1558,7 +1573,7 @@ pub fn layout(
         let at = |p: Point| canvas.origin() + (p - canvas.origin()) * zoom;
         Rect::from_points(at(r.origin()), at(Point::new(r.x1, r.y1)))
     };
-    let tiles = signals::tiles(doc, view, &cards, canvas, on_screen);
+    let (tiles, look) = signals::tiles(doc, view, &cards, canvas, on_screen);
     Some(PatchLayout {
         track,
         grid,
@@ -1580,6 +1595,7 @@ pub fn layout(
         thru,
         frames,
         tiles,
+        look,
         hover: None,
     })
 }
@@ -1786,6 +1802,9 @@ impl PatchLayout {
         }
         if !self.canvas.contains(pt) {
             return PatchHit::Nothing;
+        }
+        if let Some(b) = self.look.as_ref().filter(|b| b.rect.contains(pt)) {
+            return PatchHit::Look(b.hit(pt));
         }
         if let Some(i) = self.tiles.iter().position(|t| t.rect.contains(pt)) {
             return if self.tiles[i].pin.contains(pt) { PatchHit::Pin(i) } else { PatchHit::Scope(i) };
@@ -2467,7 +2486,16 @@ pub fn draw(
                 p.clip(pv, |p| crate::quick::draw_notes(p, th, m, None, pv));
             } else if let Some(pv) = card.preview.filter(|_| sat_modules::fx::shows_audio(&m.kind)) {
                 let (heard, rate) = live.heard(m.id);
-                crate::visual::draw(p, th, &m.kind, heard.filter(|_| !off), rate, pv);
+                crate::visual::draw(
+                    p,
+                    th,
+                    &m.kind,
+                    heard.filter(|_| !off),
+                    rate,
+                    &live.memory,
+                    crate::visual::key(m.id),
+                    pv,
+                );
             }
             // a plugin's name and state
             if let Some(pv) = card.preview.filter(|_| is_plugin(&m.kind)) {
@@ -2622,10 +2650,10 @@ pub fn draw(
         }
     });
     p.clip(l.canvas, |p| {
-        signals::draw_tiles(p, th, doc, &l.tiles, selected_clip, live, pointer);
+        signals::draw_tiles(p, th, doc, (&l.tiles, l.look.as_ref()), view.look, selected_clip, live, pointer);
         // what the selected module's scopes show already needs no second one
         if let Some(h) = l.hover.as_ref().filter(|h| l.tiles.iter().all(|t| t.port != h.port)) {
-            signals::draw_hover(p, th, doc, h, selected_clip, live);
+            signals::draw_hover(p, th, doc, h, view.look, selected_clip, live);
         }
     });
     if let Some(m) = &l.minimap {
