@@ -1506,6 +1506,17 @@ impl App {
         patch::shown_clip(doc, track, selected)
     }
 
+    /// Gives the roll a scale to fold to or draw in when it has none: the
+    /// song's, or the list to pick one from while the song has none either.
+    fn want_scale(&mut self, g: &RollGeom) {
+        let Some(module) = g.module.filter(|_| self.clip_key().scale == 0) else { return };
+        if self.history.doc().key.scale != 0 {
+            let target = ParamTarget::Module { module, param: "key".into() };
+            return self.edit("use song", vec![Op::SetValue { target, value: Uses::Song.value() }]);
+        }
+        self.open_pop(Pop::Setting(Place::Module(module)), Point::new(g.scale.x0, g.scale.y1 + 2.0));
+    }
+
     /// The scale the piano roll on screen draws in; chromatic when it is off.
     fn clip_key(&self) -> sat_doc::Key {
         let roll = self.roll_target().map(|(_, m, _, _)| m);
@@ -3195,12 +3206,13 @@ impl App {
                 }
             }
             RollHit::Fold => {
-                self.roll.fold = !self.roll.fold;
-                if self.roll.fold && key.scale == 0 {
-                    self.roll.fold = false;
-                }
+                self.roll.fold = key.scale == 0 || !self.roll.fold;
+                self.want_scale(&g);
             }
-            RollHit::InKey => self.roll.in_key = !self.roll.in_key,
+            RollHit::InKey => {
+                self.roll.in_key = key.scale == 0 || !self.roll.in_key;
+                self.want_scale(&g);
+            }
             RollHit::Tool(t) => self.roll.tool = t,
             RollHit::Lane(k) => self.roll.lane = k,
             RollHit::Envelope { index, tick, pos } => {
@@ -3693,7 +3705,9 @@ impl App {
                 }
                 return;
             }
-            if let Some((sort, r)) = shell::song_settings(sl.topbar).into_iter().find(|(_, r)| r.contains(pt)) {
+            if let Some((sort, r)) =
+                shell::song_settings(sl.topbar, self.history.doc()).into_iter().find(|(_, r)| r.contains(pt))
+            {
                 return self.open_pop(Pop::Setting(Place::Shared(sort, Uses::Song)), Point::new(r.x0, sl.topbar.y1));
             }
             if bar.metre.contains(pt) {

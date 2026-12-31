@@ -495,9 +495,9 @@ mod roll {
         let open = RollView::default();
         let g = geometry(&d.doc, Some(d.selected), None, panel(), &open).unwrap();
         let (roll, notes) = clip_notes(&d.doc, d.selected, None);
-        // no scale to start with: only the button that picks one
+        // no scale to start with: the buttons are there, and ask for one
         assert_eq!(g.hit(&notes, g.scale.center()), RollHit::Scale);
-        assert_eq!((g.fold.width(), g.in_key.width()), (0.0, 0.0));
+        assert_eq!(g.hit(&notes, g.in_key.center()), RollHit::InKey);
         d.doc.key = sat_doc::Key { root: 9, scale: 2 };
         d.doc.modules.get_mut(&roll.unwrap()).unwrap().params.insert("key".into(), 0.0);
         let g = geometry(&d.doc, Some(d.selected), None, panel(), &open).unwrap();
@@ -1346,4 +1346,36 @@ fn look_at_a_patch() {
     let ops = signals::toggle_pin(h.doc(), &port);
     h.apply("unpin", ops).unwrap();
     assert!(signals::pinned(h.doc(), &port).is_none());
+    // cables pulled since it was laid out are gone, and it doesn't mind
+    let mut after = h.doc().clone();
+    after.cables.clear();
+    let any = l.wires.iter().map(|w| l.to_view(w.from.midpoint(w.to))).filter_map(|p| l.cable_at(&after, p));
+    assert!(any.into_iter().all(|(_, cable)| cable.is_none()));
+}
+
+mod topbar {
+    use sat_ui::fixture::fixture;
+    use sat_ui::shell::{TopButton, song_settings, top_buttons, transport};
+    use vello::kurbo::Rect;
+
+    #[test]
+    fn the_songs_scale_and_groove_are_as_wide_as_their_names_and_overlap_nothing() {
+        let mut doc = fixture().doc;
+        let bar = |w: f64| Rect::new(0.0, 0.0, w, 30.0);
+        doc.key = sat_doc::Key { root: 9, scale: 2 };
+        let short = song_settings(bar(1440.0), &doc);
+        doc.key = sat_doc::Key { root: 1, scale: 6 };
+        let long = song_settings(bar(1440.0), &doc);
+        assert_eq!((short.len(), long.len()), (2, 2));
+        assert!(long[0].1.width() > short[0].1.width());
+        let find = |b: Rect| top_buttons(b).into_iter().find(|(t, _)| *t == TopButton::Find).unwrap().1;
+        for w in (600..1600).step_by(20) {
+            let b = bar(w as f64);
+            let mut x = transport(b).buttons[4].1.x1;
+            for (_, r) in song_settings(b, &doc) {
+                assert!(r.x0 >= x && r.x1 <= find(b).x0, "{w}");
+                x = r.x1;
+            }
+        }
+    }
 }

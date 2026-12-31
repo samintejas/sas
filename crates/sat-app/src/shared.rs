@@ -176,9 +176,9 @@ impl App {
     /// press there only closes it.
     pub fn on_setting_button(&self, place: Place, pt: Point) -> bool {
         match place {
-            Place::Shared(sort, _) => self
-                .shell
-                .is_some_and(|sl| shell::song_settings(sl.topbar).iter().any(|(s, r)| *s == sort && r.contains(pt))),
+            Place::Shared(sort, _) => self.shell.is_some_and(|sl| {
+                shell::song_settings(sl.topbar, self.history.doc()).iter().any(|(s, r)| *s == sort && r.contains(pt))
+            }),
             Place::Module(id) => self.roll_geom.as_ref().is_some_and(|g| g.module == Some(id) && g.scale.contains(pt)),
         }
     }
@@ -324,5 +324,41 @@ mod tests {
         assert_eq!(shared::uses(doc, &doc.modules[&roll]), Some(Uses::Custom));
         assert_eq!(app.clip_key().root, 4);
         assert_eq!(app.roll_target().unwrap().2, notes, "written notes stay");
+    }
+
+    #[test]
+    fn in_key_draws_on_the_scale_and_turns_one_on_when_there_is_none() {
+        let d = sat_ui::demo::demo();
+        let project = crate::project::Project::new(None, "in key test".into(), 0);
+        let mut app = App::new(d.doc, project, Some(d.selected), d.sounds);
+        app.edit("song scale", vec![Op::SetKey { key: Key { root: 9, scale: 2 } }]);
+        app.open_editor();
+        app.lay_out(1600.0, 1000.0);
+        let press = |app: &mut App, pt: Point| {
+            app.cursor = pt;
+            app.last_click = None;
+            app.press();
+            app.released();
+            app.lay_out(1600.0, 1000.0);
+        };
+        let button = app.roll_geom.as_ref().unwrap().in_key.center();
+        press(&mut app, button);
+        assert!(app.roll.in_key);
+        assert_eq!(app.clip_key(), Key { root: 9, scale: 2 }, "with no scale it takes the song's");
+        // every note drawn is in the scale, whatever row is clicked
+        let l = app.roll_geom.as_ref().unwrap().layout.clone();
+        let before = app.roll_target().unwrap().2;
+        for p in l.lo..l.lo + 12 {
+            let mut now = app.roll_target().unwrap().2;
+            let free = (0..400).map(|i| Point::new(l.grid.x0 + 3.0 + i as f64 * 3.0, l.y_of(p) + l.row_h() / 2.0));
+            let g = app.roll_geom.clone().unwrap();
+            let hits = |pt: &Point| matches!(g.hit(&now, *pt), sat_ui::piano_roll::RollHit::Grid { .. });
+            let pt = free.into_iter().find(hits).expect("an empty place");
+            press(&mut app, pt);
+            now = app.roll_target().unwrap().2;
+            let new: Vec<_> = now.iter().filter(|n| !before.contains(n)).collect();
+            assert!(!new.is_empty());
+            assert!(new.iter().all(|n| sat_ui::piano_roll::in_key(n.pitch, app.clip_key())), "{p}");
+        }
     }
 }
