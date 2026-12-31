@@ -130,6 +130,8 @@ pub enum Act {
     ToggleOnGroup,
     /// Pins a scope of a signal to the panel, or takes it off.
     PinScope,
+    /// Takes out one of the cables under the pointer.
+    Unplug(u32),
 }
 
 /// One row: a label, a shortcut hint, and what it does (`None` greys it out).

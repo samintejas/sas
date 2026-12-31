@@ -73,6 +73,10 @@ pub struct Document {
     /// old way; converting the project as it loads clears it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub old_sharing: bool,
+    /// Set while loading a project from before instruments were heard
+    /// through their cables only, until `sat_modules::upgrade` plugs them in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub old_outs: bool,
     /// Song sections, sorted by start and never overlapping.
     #[serde(default, skip_serializing_if = "Vector::is_empty")]
     pub sections: Vector<Section>,
@@ -155,6 +159,7 @@ impl Document {
             scales: OrdMap::new(),
             grooves: OrdMap::new(),
             old_sharing: false,
+            old_outs: false,
             sections: Vector::new(),
             launch_quant: LaunchQuant::Bar,
             auto_slots: OrdMap::new(),

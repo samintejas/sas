@@ -7,9 +7,11 @@
 //! state carries over when a recompiled schedule replaces the running one.
 //!
 //! A track's instrument is the voice patch on its instrument grid (see
-//! [`build_patch`]), else its drum rack, else its sampler (playing a sound
-//! from the [`Sounds`] the app has loaded), else the old built-in test synth
-//! (a module of kind [`TEST_SYNTH`]). A clip plays the pattern
+//! [`build_patch`]) and, beside it, the samplers (playing sounds from the
+//! [`Sounds`] the app has loaded), drum racks, 808s and plugins cabled into
+//! its fx; one of those cabled into the patch plays in each of its voices
+//! instead. With neither, it is the old built-in test synth (a module of
+//! kind [`TEST_SYNTH`]). A clip plays the pattern
 //! of the source module wired straight into its dock inlet (a generator's
 //! output plus the clip's hand edits; see `sat_modules`). Every track's fx
 //! grid (see [`build_fx`]) runs between its sound and its strip; pre-fader
@@ -37,11 +39,12 @@ use sat_doc::*;
 use sat_dsp::osc::Wavetable;
 use sat_dsp::stretch::Kind;
 use sat_engine::{
-    AudioClipSegs, AudioPlayer, AudioSeg, AutoClips, AutoCurve, AutoPoint, AutoSpan, Automation, Buses, ClipAuto,
-    ClipEnvelope, ClockIn, Clocked, Command, FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel, Instrument, Keys,
-    LaunchAt, Live, MAX_OUTS, MAX_PARAMS, Meter, ModCurve, ModTap, Monitor, MonitorMode, NONE, NodeId, NodeKind,
-    NoteEvent, OWN_SIGNAL, Param, ParamAuto, ParamMod, Patch, Pick, Pulse, Reg, Returns, Route, Sample, Schedule,
-    ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, Taps, VKind, VModule, WarpMap, Watch, Wave, db_to_gain,
+    AudioClipSegs, AudioPlayer, AudioSeg, AutoClips, AutoCurve, AutoPoint, AutoSpan, Automation, BESIDE, Buses,
+    ClipAuto, ClipEnvelope, ClockIn, Clocked, Command, FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel,
+    Instrument, Keys, LaunchAt, Live, MAX_OUTS, MAX_PARAMS, Meter, ModCurve, ModTap, Monitor, MonitorMode, NONE,
+    NodeId, NodeKind, NoteEvent, OWN_SIGNAL, Param, ParamAuto, ParamMod, Patch, Pick, Player, Pulse, Reg, Returns,
+    Route, Sample, Schedule, ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, Taps, VKind, VModule, WarpMap,
+    Watch, Wave, db_to_gain, pad_slot,
 };
 use sat_modules::clocked::{CLOCK, RESET};
 use sat_modules::instrument as ins;
@@ -777,6 +780,7 @@ fn vkind(kind: &str) -> Option<VKind> {
         ins::FOLD => VKind::Fold,
         ins::SPREAD => VKind::Spread,
         ins::CV_TO_NOTES => VKind::CvToNotes,
+        ins::SAMPLER | ins::BASS_808 | ins::DRUM_RACK => VKind::Player,
         _ => return None,
     })
 }
@@ -809,18 +813,15 @@ fn param_values(doc: &Document, m: &Module) -> [f32; MAX_PARAMS] {
 fn graph<'d>(
     doc: &'d Document,
     grid: ZoneId,
-    keep: impl Fn(&str) -> bool,
+    keep: impl Fn(&Module) -> bool,
     extra: &[PortRef],
     foreign: &[ModuleId],
     back: Option<&mut Vec<(Reg, Reg)>>,
     many: &mut Vec<(Reg, Vec<(ModuleId, &'d str)>)>,
 ) -> Vec<(&'d Module, Vec<Reg>, Vec<Reg>)> {
     // modules of other zones that feed this one come first
-    let mods: Vec<&Module> = foreign
-        .iter()
-        .filter_map(|m| doc.modules.get(m))
-        .chain(doc.modules_on(grid).filter(|m| keep(&m.kind)))
-        .collect();
+    let mods: Vec<&Module> =
+        foreign.iter().filter_map(|m| doc.modules.get(m)).chain(doc.modules_on(grid).filter(|m| keep(m))).collect();
     let idx = |id: ModuleId| mods.iter().position(|m| m.id == id);
     let edges = edges_of(doc, grid, &idx);
     let x: Vec<f32> = mods.iter().map(|m| m.pos.0).collect();
@@ -947,9 +948,9 @@ struct Link {
     returns: Option<Arc<Returns>>,
     /// The project's buses, if it has sends.
     bus: Option<Arc<BusPlan>>,
-    /// Samplers and 808s playing into the fx zone on their own (their
-    /// `out` cabled there; in a stable order), and where they go: out `i`
-    /// is channels `2i` and `2i + 1`.
+    /// Instruments playing beside the patch whose `out` is cabled into the
+    /// fx zone (in a stable order), and where they go: out `i` is channels
+    /// `2i` and `2i + 1`.
     outs: Vec<PortRef>,
     out_taps: Option<Arc<Taps>>,
 }
@@ -1000,7 +1001,7 @@ impl Link {
         backs.dedup();
         let returns = (!backs.is_empty()).then(|| Arc::new(Returns::new(backs.len())));
         let ins = |p: &PortRef| doc.modules.get(&p.module).is_some_and(|m| m.zone == ig);
-        let own = |p: &PortRef| doc.modules.get(&p.module).is_some_and(|m| ins::ranged(&m.kind));
+        let own = |p: &PortRef| doc.modules.get(&p.module).is_some_and(|m| ins::plays(&m.kind) && !ins::inside(doc, m));
         // a layer's own out only goes somewhere when the fx zone runs
         let runs = |k: &str| doc.modules_on(fg).any(|m| m.kind == k);
         let mut outs: Vec<PortRef> = if runs(sat_modules::fx::FX_IN) && runs(sat_modules::fx::FX_OUT) {
@@ -1013,6 +1014,7 @@ impl Link {
         let out_taps = (!outs.is_empty()).then(|| Arc::new(Taps::new(2 * outs.len(), max_block)));
         let mut exports: Vec<PortRef> = doc
             .cables_on(fg)
+            .filter(|k| !ins::joins(doc, k))
             .map(|k| k.from.clone())
             .chain(doc.routes_on(fg).flat_map(|r| std::iter::once(r.from.clone()).chain(r.via.clone())))
             .filter(|p| ins(p) && !own(p))
@@ -1056,8 +1058,12 @@ fn polarity(doc: &Document, r: &sat_doc::ModRoute) -> (f32, f32) {
 
 /// Voices to make room for in the patch of `grid`: what its voices knob is
 /// at, or as many as it goes to where something can turn it up mid-song.
+/// With no note in, the most its samplers and drum racks ask for.
 fn voice_room(doc: &Document, grid: ZoneId) -> usize {
-    doc.modules_on(grid).find(|m| m.kind == ins::NOTE_IN).map_or(0, |m| module_voices(doc, m))
+    match doc.modules_on(grid).find(|m| m.kind == ins::NOTE_IN) {
+        Some(m) => module_voices(doc, m),
+        None => doc.modules_on(grid).filter(|m| ins::inside(doc, m)).map(|m| module_voices(doc, m)).max().unwrap_or(0),
+    }
 }
 
 /// The same for the instrument `m`.
@@ -1080,13 +1086,29 @@ fn module_voices(doc: &Document, m: &Module) -> usize {
 }
 
 fn build_patch_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<(Patch, Vec<ModuleId>)> {
-    build_patch_ending(doc, grid, link, Some(ins::VOICE_OUT))
+    voiced(doc, grid).then(|| build_patch_ending(doc, grid, link, None, true)).flatten()
+}
+
+/// Whether the modules of `grid` play as a voice patch: they have a way out
+/// (a voice out, or a cable into the effects), or an instrument plays inside.
+fn voiced(doc: &Document, grid: ZoneId) -> bool {
+    let fx = doc.zones.get(&grid).and_then(|z| doc.tracks.get(&z.track)).and_then(|t| t.fx_zones.front().copied());
+    let here = |id: ModuleId| doc.modules.get(&id).is_some_and(|m| m.zone == grid && !ins::native(&m.kind));
+    doc.modules_on(grid).any(|m| m.kind == ins::VOICE_OUT || ins::inside(doc, m))
+        || fx.is_some_and(|fx| doc.cables_on(fx).any(|k| here(k.from.module)))
 }
 
 /// The patch modules of `grid` as one patch, if `grid` has an `end` module
 /// (a voice out for a voice patch, a CV to Notes for a control patch), or
-/// any case with no `end`.
-fn build_patch_ending(doc: &Document, grid: ZoneId, link: &Link, end: Option<&str>) -> Option<(Patch, Vec<ModuleId>)> {
+/// any case with no `end`. The instruments cabled into it play in it if
+/// `players` (they have to be given to [`Patch::players`]).
+fn build_patch_ending(
+    doc: &Document,
+    grid: ZoneId,
+    link: &Link,
+    end: Option<&str>,
+    players: bool,
+) -> Option<(Patch, Vec<ModuleId>)> {
     if end.is_some_and(|end| !doc.modules_on(grid).any(|m| m.kind == end)) {
         return None;
     }
@@ -1109,14 +1131,28 @@ fn build_patch_ending(doc: &Document, grid: ZoneId, link: &Link, end: Option<&st
             .collect(),
         None => Vec::new(),
     };
+    // what is cabled into the way into the effects leaves as a voice out's does
+    let fx = doc.zones.get(&grid).and_then(|z| doc.tracks.get(&z.track)).and_then(|t| t.fx_zones.front().copied());
+    let leaving: Vec<PortRef> = match fx.filter(|_| players) {
+        Some(fx) => {
+            let mut v: Vec<_> = doc.cables_on(fx).filter(|k| ins::joins(doc, k)).map(|k| k.from.clone()).collect();
+            v.sort();
+            v
+        }
+        None => Vec::new(),
+    };
     let mut extra = link.exports.clone();
+    extra.extend(leaving.iter().cloned());
     extra.extend(sent.iter().map(|(p, _)| p.clone()));
     // (a lane is read at the module that stands for it)
     extra.extend(pinned(doc).map(|p| match link.lane(p.module) {
         Some(l) => PortRef { module: link.lanes[l], ..p },
         None => p,
     }));
-    let keep = |k: &str| vkind(k).is_some() || k == ins::BUS_RECEIVE;
+    let keep = |m: &Module| match ins::plays(&m.kind) {
+        true => players && ins::inside(doc, m),
+        false => vkind(&m.kind).is_some() || m.kind == ins::BUS_RECEIVE,
+    };
     let mut many = Vec::new();
     let nodes = graph(doc, grid, keep, &extra, &foreign, Some(&mut feedback), &mut many);
     let mut backs = false;
@@ -1240,6 +1276,12 @@ fn build_patch_ending(doc: &Document, grid: ZoneId, link: &Link, end: Option<&st
         });
         sends.push((e as u16, *lane));
     }
+    let leaving: Vec<Reg> = leaving.iter().map(&reg).filter(|r| *r != NONE).collect();
+    for r in leaving {
+        let mut vm = VModule::new(VKind::VoiceOut);
+        vm.ins[0] = r;
+        out.push(vm);
+    }
     let returns = if backs { link.returns.clone() } else { None };
     let buses =
         (!sends.is_empty() || !bus_reads.is_empty()).then(|| link.bus.as_ref().map(|b| b.buses.clone())).flatten();
@@ -1274,6 +1316,8 @@ fn build_patch_ending(doc: &Document, grid: ZoneId, link: &Link, end: Option<&st
         curves: Arc::from([]),
         ports,
         probes: None,
+        players: Vec::new(),
+        keys: None,
     };
     Some((patch, slots))
 }
@@ -1352,7 +1396,7 @@ fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild>
     let mut slots = Vec::new();
     let mut extra = link.backs.clone();
     extra.extend(pinned(doc));
-    for (m, i, o) in graph(doc, grid, |k| fx_kind(k).is_some(), &extra, &[], None, &mut Vec::new()) {
+    for (m, i, o) in graph(doc, grid, |m| fx_kind(&m.kind).is_some(), &extra, &[], None, &mut Vec::new()) {
         let mut fm = FxModule::new(fx_kind(&m.kind)?, m.id.0.as_u128() as u64);
         for (j, r) in i.iter().take(2).enumerate() {
             fm.ins[j] = *r;
@@ -1372,7 +1416,7 @@ fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild>
     let mut imports: Vec<(u16, Reg)> = Vec::new();
     for k in doc.cables_on(grid) {
         let (Some(e), Endpoint::Port(p)) = (link.index(&k.from), &k.to) else { continue };
-        let Some(slot) = slots.iter().position(|m| *m == p.module) else { continue };
+        let Some(slot) = slots.iter().position(|m| *m == p.module).filter(|_| !ins::joins(doc, k)) else { continue };
         let ins: Vec<&str> =
             sat_modules::ports(&doc.modules[&p.module].kind).iter().filter(|q| q.input).map(|q| q.key).collect();
         let Some(j) = ins.iter().position(|q| *q == p.port).filter(|j| *j < 2) else { continue };
@@ -1403,7 +1447,10 @@ fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild>
                 next - 1
             }
         };
-        out[slot].ins[j] = reg;
+        // (what joins the track's own sound is there already)
+        if !ins::joins(doc, k) {
+            out[slot].ins[j] = reg;
+        }
     }
     // knobs the patch's signals move
     let mut routes = Vec::new();
@@ -1489,9 +1536,53 @@ fn build_instrument(
     shares: &Shares,
 ) -> Option<(NodeKind, Vec<(ParamTarget, Param)>)> {
     let g = track.instrument_zone?;
+    // the instruments heard beside the patch: samplers, drum racks, 808s and
+    // plugins side by side, each on its key range and the sources cabled
+    // into it
+    let fx = track.fx_zones.front().copied();
+    let entry = fx.is_some_and(|fx| doc.modules_on(fx).any(|m| m.kind == sat_modules::fx::FX_IN));
+    let heard = |m: &Module| {
+        // with no way into the effects to cable, an instrument is just heard
+        let loose = !entry && !doc.modules_on(g).any(|m| m.kind == ins::VOICE_OUT);
+        loose || fx.is_some_and(|fx| doc.cables_on(fx).any(|k| k.from.module == m.id))
+    };
+    let mut beside: Vec<&Module> =
+        doc.modules_on(g).filter(|m| ins::plays(&m.kind) && !ins::inside(doc, m) && heard(m)).collect();
+    beside.sort_by(|a, b| a.pos.0.total_cmp(&b.pos.0).then(a.pos.1.total_cmp(&b.pos.1)).then(a.id.cmp(&b.id)));
+    let layers = || beside.iter().map(|m| (player(doc, m, sounds, plugins), keys(doc, m, shares))).collect::<Vec<_>>();
+    let wired = |i: Instrument| {
+        let i = match &link.out_taps {
+            Some(t) => {
+                let outs = beside.iter().enumerate().filter_map(|(l, m)| {
+                    let out = link.outs.iter().position(|p| p.module == m.id)? as u16;
+                    let main = doc.cables.values().any(|k| k.from.module == m.id && ins::joins(doc, k));
+                    Some((l, out, main))
+                });
+                i.with_outs(t.clone(), &outs.collect::<Vec<_>>())
+            }
+            None => i,
+        };
+        i.with_plugins(max_block)
+    };
+    let beside_ids: Vec<ModuleId> = beside.iter().map(|m| m.id).collect();
     if let Some((mut patch, slots)) = build_patch_linked(doc, g, link) {
         patch.tables = tables(doc, &slots, sounds);
-        let targets = module_targets(doc, &slots);
+        let mut targets = module_targets(doc, &slots);
+        targets.extend(pad_targets(doc, &slots, 0));
+        for (i, id) in slots.iter().enumerate() {
+            if let Some(m) = doc.modules.get(id).filter(|m| m.zone == g && ins::plays(&m.kind)) {
+                patch.players.push(Player::new(i as u16, player(doc, m, sounds, plugins), keys(doc, m, shares)));
+            }
+        }
+        if !(patch.players.is_empty() && beside.is_empty()) {
+            // notes for the instruments are not all for the voices' note in
+            let entry = doc.modules_on(g).find(|m| m.kind == ins::NOTE_IN);
+            patch.keys = match entry {
+                Some(m) => Some(keys(doc, m, shares)),
+                None if patch.players.is_empty() => None,
+                None => Some(Keys::NONE),
+            };
+        }
         if let Some(tap) = &patch.tap {
             let mut keys: Vec<(u16, u8)> = patch.routes.iter().map(|r| (r.module, r.param)).collect();
             keys.dedup();
@@ -1501,60 +1592,24 @@ fn build_instrument(
                 taps.insert((id, key.to_string()), (tap.clone(), row));
             }
         }
-        let i = control(doc, g, link, sounds, Instrument::patch(events, patch), shares, max_block);
-        return Some((NodeKind::Instrument(Box::new(i)), targets));
-    }
-    if let Some(m) = doc.modules_on(g).find(|m| m.kind == ins::DRUM_RACK) {
-        let v = param_values(doc, m);
-        let i = Instrument::drums(events, v[0], v[1], v[2])
-            .with_voices(v[3] as usize, module_voices(doc, m))
-            .with_pads(&rack::engine_map(doc, m));
+        let mut i = Instrument::patch(events, patch);
+        if !beside.is_empty() {
+            i = wired(i.with_beside(layers()));
+            let at = |(t, p)| match p {
+                Param::Module { slot, index } => (t, Param::Module { slot: slot | BESIDE, index }),
+                p => (t, p),
+            };
+            targets.extend(module_targets(doc, &beside_ids).into_iter().map(at));
+            targets.extend(pad_targets(doc, &beside_ids, BESIDE));
+        }
         let i = control(doc, g, link, sounds, i, shares, max_block);
-        let mut targets = module_targets(doc, &[m.id]);
-        // every pad's parts play live, mapped or not
-        for note in 0..128u8 {
-            for part in [rack::Part::Sound, rack::Part::Level, rack::Part::Tune, rack::Part::Decay, rack::Part::Pan] {
-                let target = ParamTarget::Module { module: m.id, param: rack::key(note, part) };
-                targets.push((target, Param::Module { slot: note as u16 + 1, index: part.index() }));
-            }
-        }
         return Some((NodeKind::Instrument(Box::new(i)), targets));
     }
-    // samplers, 808s and plugins side by side, each on its key range and the
-    // sources cabled into it
-    let mut natives: Vec<&Module> = doc.modules_on(g).filter(|m| ins::ranged(&m.kind)).collect();
-    natives.sort_by(|a, b| a.pos.0.total_cmp(&b.pos.0).then(a.pos.1.total_cmp(&b.pos.1)).then(a.id.cmp(&b.id)));
-    if !natives.is_empty() {
-        let layers = natives
-            .iter()
-            .map(|m| {
-                let i = if m.kind == ins::SAMPLER {
-                    let sound = m.audio.and_then(|a| sounds.get(&a)).cloned();
-                    let slices: Arc<[u64]> = m.slices.iter().copied().collect();
-                    let v = param_values(doc, m);
-                    Instrument::sampler(Vec::new(), sound, v)
-                        .with_voices(v[9] as usize, module_voices(doc, m))
-                        .with_slices(slices)
-                } else if m.kind == ins::PLUGIN_SYNTH {
-                    Instrument::plugged(m.id.0.as_u128() as u64, plugins.processor(m.id), param_values(doc, m))
-                } else {
-                    Instrument::bass_808(Vec::new(), param_values(doc, m))
-                };
-                (i, keys(doc, m, shares))
-            })
-            .collect();
-        let mut i = Instrument::layered(events, layers);
-        if let Some(t) = &link.out_taps {
-            let outs: Vec<(usize, u16)> = natives
-                .iter()
-                .enumerate()
-                .filter_map(|(l, m)| Some((l, link.outs.iter().position(|p| p.module == m.id)? as u16)))
-                .collect();
-            i = i.with_outs(t.clone(), &outs);
-        }
-        let i = control(doc, g, link, sounds, i.with_plugins(max_block), shares, max_block);
-        let ids: Vec<ModuleId> = natives.iter().map(|m| m.id).collect();
-        let targets = module_targets(doc, &ids);
+    if !beside.is_empty() {
+        let i = wired(Instrument::layered(events, layers()));
+        let i = control(doc, g, link, sounds, i, shares, max_block);
+        let mut targets = module_targets(doc, &beside_ids);
+        targets.extend(pad_targets(doc, &beside_ids, 0));
         return Some((NodeKind::Instrument(Box::new(i)), targets));
     }
     let m = doc.modules_on(g).find(|m| m.kind == TEST_SYNTH)?;
@@ -1577,7 +1632,42 @@ fn build_instrument(
     Some((NodeKind::Synth(Box::new(s)), targets))
 }
 
-/// The notes a sampler or 808 plays, by feed (see [`ins::heard`]).
+/// The sampler, drum rack, 808 or plugin instrument `m`.
+fn player(doc: &Document, m: &Module, sounds: &Sounds, plugins: &dyn Plugins) -> Instrument {
+    let v = param_values(doc, m);
+    match m.kind.as_str() {
+        ins::SAMPLER => {
+            let sound = m.audio.and_then(|a| sounds.get(&a)).cloned();
+            let slices: Arc<[u64]> = m.slices.iter().copied().collect();
+            Instrument::sampler(Vec::new(), sound, v)
+                .with_voices(v[9] as usize, module_voices(doc, m))
+                .with_slices(slices)
+        }
+        ins::DRUM_RACK => Instrument::drums(Vec::new(), v[0], v[1], v[2])
+            .with_voices(v[3] as usize, module_voices(doc, m))
+            .with_pads(&rack::engine_map(doc, m)),
+        ins::PLUGIN_SYNTH => Instrument::plugged(m.id.0.as_u128() as u64, plugins.processor(m.id), v),
+        _ => Instrument::bass_808(Vec::new(), v),
+    }
+}
+
+/// Live parameter targets of the pads of the drum racks in `slots`, mapped
+/// or not; `from` is added to each slot.
+fn pad_targets(doc: &Document, slots: &[ModuleId], from: u16) -> Vec<(ParamTarget, Param)> {
+    let mut targets = Vec::new();
+    for (slot, id) in slots.iter().enumerate().filter(|(_, id)| doc.modules[*id].kind == ins::DRUM_RACK) {
+        for note in 0..128u8 {
+            let Some(slot) = pad_slot(slot as u16 | from, note) else { continue };
+            for part in [rack::Part::Sound, rack::Part::Level, rack::Part::Tune, rack::Part::Decay, rack::Part::Pan] {
+                let target = ParamTarget::Module { module: *id, param: rack::key(note, part) };
+                targets.push((target, Param::Module { slot, index: part.index() }));
+            }
+        }
+    }
+    targets
+}
+
+/// The notes a module that takes notes plays, by feed (see [`ins::heard`]).
 fn keys(doc: &Document, m: &Module, shares: &Shares) -> Keys {
     let mut keys = Keys::NONE;
     for (from, pitches) in ins::heard(doc, m) {
@@ -1633,7 +1723,7 @@ fn control(
     exports.extend(knobs().filter_map(|k| doc.mod_routes.get(&k.route)).map(|r| r.from.clone()));
     let (lanes, members) = (link.lanes.clone(), link.members.clone());
     let own = Link { exports, taps: None, lanes, members, ..Link::default() };
-    let Some((mut patch, slots)) = build_patch_ending(doc, grid, &own, end) else {
+    let Some((mut patch, slots)) = build_patch_ending(doc, grid, &own, end, false) else {
         return i.with_clocks(heard(None), shares.parts.clone());
     };
     patch.tables = tables(doc, &slots, sounds);
@@ -1642,7 +1732,7 @@ fn control(
     patch.exports.clear();
     patch.taps = None;
     // beside a voice patch, the voices show the same ports
-    if doc.modules_on(grid).any(|m| m.kind == ins::VOICE_OUT) {
+    if voiced(doc, grid) {
         patch.ports.clear();
     }
     let sets = shares.spaces.iter().enumerate().flat_map(|(i, s)| s.knobs.iter().map(move |k| (i, k)));
@@ -2715,7 +2805,7 @@ mod tests {
     fn every_module_fits_its_engine() {
         for (k, _) in ins::MODULES {
             // sends become exports and receives signals in, not modules
-            if k == ins::DRUM_RACK || ins::ranged(k) || k == ins::NOTE_SPLIT {
+            if ins::native(k) {
                 continue;
             }
             if bus::is_send(k) || bus::is_receive(k) {

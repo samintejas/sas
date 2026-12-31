@@ -434,3 +434,76 @@ fn one_euclid_plays_a_sampler_for_each_ring() {
     level(&mut app, kick, -60.0);
     assert!(peak(&app) < 0.01);
 }
+
+#[test]
+fn a_samplers_cable_is_pulled_out_and_put_in_with_the_mouse() {
+    use sat_modules::{fx, instrument as ins};
+    let (mut app, t, ..) = euclids();
+    let (z, fxz) = (app.history.doc().tracks[&t].instrument_zone.unwrap(), app.history.doc().tracks[&t].fx_zones[0]);
+    let gone = app.history.doc().modules_on(z).map(|m| Op::RemoveModule { id: m.id }).collect();
+    app.edit("remove", gone);
+    if !app.history.doc().modules_on(fxz).any(|m| m.kind == fx::FX_IN) {
+        app.edit("fx", fx::chain(fxz, &[]));
+    }
+    let entry = app.history.doc().modules_on(fxz).find(|m| m.kind == fx::FX_IN).unwrap().id;
+    let mut ids = Vec::new();
+    for (kind, y) in [(ins::SAMPLER, 0.0), (ins::SAMPLER, 250.0), (ins::FILTER, 500.0)] {
+        let (id, op) = sat_modules::add_module(app.history.doc(), z, kind, (0.0, y));
+        let mut ops = vec![op];
+        ins::plug_in(app.history.doc(), &mut ops);
+        ops.push(Op::MoveModule { id: entry, pos: (700.0, 0.0) });
+        app.edit("add module", ops);
+        ids.push(id);
+    }
+    let [a, b, filter] = ids[..] else { unreachable!() };
+    let from = |app: &App, m| {
+        let d = app.history.doc();
+        let mut v: Vec<_> = d.cables.values().filter(|k| k.from.module == m).map(|k| k.to.clone()).collect();
+        assert!(v.len() < 2);
+        v.pop()
+    };
+    let port = |m, k: &str| Some(Endpoint::Port(PortRef::new(m, k)));
+    assert_eq!((from(&app, a), from(&app, b)), (port(entry, "in"), port(entry, "in")));
+    app.view = MainView::Grid(z);
+    app.dock.panel_open = false;
+    app.grid_fit = true;
+    app.lay_out(1800.0, 1100.0);
+    app.lay_out(1800.0, 1100.0);
+    let at = |app: &App, m, k: &str| {
+        let l = app.grid_layout.as_ref().unwrap();
+        let c = l.card(m).unwrap();
+        l.to_view(c.outs.iter().chain(&c.ins).find(|(x, _)| *x == k).unwrap().1)
+    };
+    // the right-click menu of a cable takes out that one
+    let l = app.grid_layout.clone().unwrap();
+    let k = app.history.doc().cables.values().find(|k| k.from.module == b).unwrap().id;
+    let bounds = l.canvas;
+    let on = (0..200)
+        .flat_map(|x| (0..200).map(move |y| (x, y)))
+        .map(|(x, y)| {
+            Point::new(bounds.x0 + bounds.width() * x as f64 / 200.0, bounds.y0 + bounds.height() * y as f64 / 200.0)
+        })
+        .find(|p| l.cables_at(app.history.doc(), *p).contains(&k))
+        .expect("the cable shows");
+    app.cursor = on;
+    app.right_press();
+    let (menu, target) = app.context.take().unwrap();
+    let Target::Signal(_, cables) = &target else { panic!("a cable's menu") };
+    let i = cables.iter().position(|c| *c == k).unwrap() as u32;
+    let offered = |r: &ctx::Row| matches!(r, ctx::Row::Item(x) if matches!(x.act, Some(Act::Unplug(n)) if n == i));
+    assert!(menu.rows.iter().any(|(r, _)| offered(r)));
+    app.run_act(Act::Unplug(i), target);
+    assert_eq!((from(&app, a), from(&app, b)), (port(entry, "in"), None));
+    app.lay_out(1800.0, 1100.0);
+    // pulled off the input onto nothing
+    let (p, nothing) = (at(&app, entry, "in"), Point::new(bounds.x1 - 30.0, bounds.y0 + 200.0));
+    drag(&mut app, p, nothing);
+    assert_eq!(from(&app, a), None);
+    // from the sampler into the filter, and from there into the effects
+    let (p, q) = (at(&app, a, "out"), at(&app, filter, "in"));
+    drag(&mut app, p, q);
+    assert_eq!(from(&app, a), port(filter, "in"));
+    let (p, q) = (at(&app, filter, "out"), at(&app, entry, "in"));
+    drag(&mut app, p, q);
+    assert_eq!(from(&app, filter), port(entry, "in"));
+}

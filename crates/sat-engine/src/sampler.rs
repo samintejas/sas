@@ -130,6 +130,11 @@ impl Sampler {
         Sampler { sample, params, voices, slices: Arc::from([]) }
     }
 
+    /// Whether a voice sounds.
+    pub(crate) fn sounding(&self) -> bool {
+        self.voices.iter().any(|v| v.active)
+    }
+
     /// Room for `n` voices, where the knob can go up mid-song.
     pub(crate) fn make_room(&mut self, n: usize) {
         if n > self.voices.len() {

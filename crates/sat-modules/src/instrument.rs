@@ -163,6 +163,78 @@ pub fn native(kind: &str) -> bool {
     ranged(kind) || kind == DRUM_RACK || kind == NOTE_SPLIT
 }
 
+/// Is `kind` an instrument with an audio output of its own (rather than a
+/// module of the voice patch or a note router)?
+pub fn plays(kind: &str) -> bool {
+    ranged(kind) || kind == DRUM_RACK
+}
+
+/// Can the instrument `kind` play inside the voice patch, a voice to each
+/// note, so its sound goes into any module there? (A plugin plays all its
+/// notes at once, so its sound only goes to the effects.)
+pub fn plays_inside(kind: &str) -> bool {
+    plays(kind) && kind != PLUGIN_SYNTH
+}
+
+/// Does instrument `m` play inside its zone's voice patch: is its sound
+/// cabled into a module there?
+pub fn inside(doc: &sat_doc::Document, m: &sat_doc::Module) -> bool {
+    plays_inside(&m.kind)
+        && doc.cables_on(m.zone).any(|k| k.from.module == m.id && matches!(k.to, sat_doc::Endpoint::Port(_)))
+}
+
+/// Does cable `k` run into the input of an fx `in`, where it joins what the
+/// track itself plays?
+pub fn joins(doc: &sat_doc::Document, k: &sat_doc::Cable) -> bool {
+    matches!(&k.to, sat_doc::Endpoint::Port(p) if doc.modules.get(&p.module).is_some_and(|m| m.kind == crate::fx::FX_IN))
+}
+
+/// Cables the instruments that `ops` add into their track's fx `in`, unless
+/// `ops` cable them somewhere already; and where `ops` add that `in`, the
+/// instruments the track already has.
+pub fn plug_in(doc: &sat_doc::Document, ops: &mut Vec<sat_doc::Op>) {
+    use crate::fx::FX_IN;
+    use sat_doc::{CableId, Endpoint, ModuleId, Op, PortRef, ZoneId};
+    let gone = |id: ModuleId| ops.iter().any(|o| matches!(o, Op::RemoveModule { id: x } if *x == id));
+    let made = |zone: ZoneId, ok: &dyn Fn(&str) -> bool| -> Vec<ModuleId> {
+        let of = |o: &Op| match o {
+            Op::AddModule { id, grid, kind, .. } if *grid == zone && ok(kind) => Some(*id),
+            _ => None,
+        };
+        ops.iter().filter_map(of).collect()
+    };
+    // each track's instrument zone and fx zone
+    let new = ops.iter().filter_map(|o| match o {
+        Op::AddTrack { grids, .. } => Some((grids.instrument?, grids.fx)),
+        _ => None,
+    });
+    let old = doc.tracks.values().filter_map(|t| Some((t.instrument_zone?, *t.fx_zones.front()?)));
+    let mut cables = Vec::new();
+    for (zone, fx) in new.chain(old) {
+        let mut from = made(zone, &plays);
+        let entry = match made(fx, &|k| k == FX_IN).first() {
+            Some(id) => {
+                let there = || doc.modules_on(zone).filter(|m| !gone(m.id));
+                if !there().any(|m| m.kind == VOICE_OUT) {
+                    let loose = |m: &&sat_doc::Module| !doc.cables.values().any(|k| k.from.module == m.id);
+                    from.extend(there().filter(|m| plays(&m.kind)).filter(loose).map(|m| m.id));
+                }
+                Some(*id)
+            }
+            None => doc.modules_on(fx).find(|m| m.kind == FX_IN && !gone(m.id)).map(|m| m.id),
+        };
+        let Some(entry) = entry else { continue };
+        for m in from {
+            if ops.iter().any(|o| matches!(o, Op::Connect { from, .. } if from.module == m)) {
+                continue;
+            }
+            let (from, to) = (PortRef::new(m, "out"), Endpoint::Port(PortRef::new(entry, "in")));
+            cables.push(Op::Connect { id: CableId::new(), from, to });
+        }
+    }
+    ops.extend(cables);
+}
+
 /// Bits `lo..=hi` (pitches).
 pub fn pitch_mask(lo: u8, hi: u8) -> u128 {
     let (lo, hi) = (lo.min(127), hi.min(127));
@@ -346,8 +418,6 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         input("notes", Notes),
     ];
     // instruments that play the track's notes themselves
-    const NOTES_ONLY: [PortSpec; 1] = [input("notes", Notes)];
-    // a sampler or 808 can also play into the fx zone on its own
     const OWN_OUT: [PortSpec; 2] = [input("notes", Notes), output("out", Audio)];
     const VCO_PORTS: [PortSpec; 4] =
         [input("pitch", Mod), input("fm", Mod), input("sync", Audio), output("out", Audio)];
@@ -480,8 +550,7 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         SPREAD => &SPREAD_PORTS,
         CV_TO_NOTES => &CV_NOTES_PORTS,
         NOTE_SPLIT => &SPLIT_PORTS,
-        DRUM_RACK => &NOTES_ONLY,
-        BASS_808 | SAMPLER | PLUGIN_SYNTH => &OWN_OUT,
+        DRUM_RACK | BASS_808 | SAMPLER | PLUGIN_SYNTH => &OWN_OUT,
         BUS_SEND => &SEND_PORTS,
         BUS_RECEIVE => &RECEIVE_PORTS,
         _ => &[],

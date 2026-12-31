@@ -32,7 +32,8 @@
 //! `SAT_LIVE=1` plays the selected clip from a new euclid whose pulses an lfo moves (a live source).
 //! `SAT_OWN=1` gives the selected clip a euclid and an arp of its own in place of its note modules.
 //! `SAT_LAYERS=1` gives the selected clip's sampler two more samplers of the same sound, and a note split
-//! sending each its own range of the track's source (`SAT_LAYERS=out`: the third plays into a reverb on its own out; `16`: a split with 16 outputs).
+//! sending each its own range of the track's source (`SAT_LAYERS=out`: the third plays into a reverb on its own out;
+//! `filter`: the second plays through a filter into the effects, the third is unplugged; `16`: a split with 16 outputs).
 //! `SAT_PRESET=name|menu` picks the selected clip's track's instrument modules for a preset and shows the name box
 //! (`name`), or lists three saved presets in the browser (`menu`, with `SAT_DOCK=browser`).
 //! `SAT_DOCK=<words>` sets the docked areas: `noleft`, `browser`, `collapsed`, `max` (panel maximized), `focus`
@@ -978,6 +979,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let out = (i + 1).to_string();
             if let Some(ops) = sat_modules::patch(h.doc(), &PortRef::new(split, &out), &PortRef::new(m, "notes"), None)
             {
+                h.apply("cable", ops).unwrap();
+            }
+        }
+        // `SAT_LAYERS=filter`: the low sampler goes through a filter, the high one nowhere
+        if std::env::var("SAT_LAYERS").is_ok_and(|v| v == "filter") {
+            let fxz = h.doc().tracks[&track].fx_zones[0];
+            let entry = h.doc().modules_on(fxz).find(|m| m.kind == sat_modules::fx::FX_IN).map(|m| m.id).unwrap();
+            let (x, y) = h.doc().modules[&all[1]].pos;
+            let (filter, op) = sat_modules::add_module(h.doc(), zone, ins::FILTER, (x + 520.0, y));
+            h.apply("filter", [op]).unwrap();
+            for (a, b) in [(all[1], filter), (filter, entry)] {
+                let ops = sat_modules::patch(h.doc(), &PortRef::new(a, "out"), &PortRef::new(b, "in"), None).unwrap();
                 h.apply("cable", ops).unwrap();
             }
         }

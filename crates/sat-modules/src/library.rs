@@ -375,6 +375,7 @@ impl Sound {
             let to = Endpoint::Port(PortRef::new(entry, "notes"));
             ops.push(Op::Connect { id: CableId::new(), from, to });
         }
+        ins::plug_in(doc, &mut ops);
         ops
     }
 
@@ -752,10 +753,11 @@ pub fn insert_after(doc: &Document, after: &Module, new: ModuleId, kind: &str) -
     for k in doc.cables.values().filter(|k| k.from == out) {
         let Endpoint::Port(to) = &k.to else { continue };
         let Some(m) = doc.modules.get(&to.module) else { continue };
-        // audio on its way to another zone keeps its own cable; notes go on to
-        // the instrument through the new module
+        // audio on its way to an effect of its own keeps its cable; on its way
+        // into the effects it goes through the new module, as notes on their
+        // way to the instrument do
         let kind_to = crate::ports(&m.kind).iter().find(|p| p.key == to.port).map(|p| p.kind);
-        if kind_to == Some(sort) && (m.zone == after.zone || zone.kind == ZoneKind::Source) {
+        if kind_to == Some(sort) && (m.zone == after.zone || zone.kind == ZoneKind::Source || m.kind == fx::FX_IN) {
             ops.push(Op::Disconnect { id: k.id });
             ops.push(Op::Connect { id: CableId::new(), from: new_out.clone(), to: k.to.clone() });
         }

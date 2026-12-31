@@ -162,7 +162,9 @@ const fn output(key: &'static str) -> PortSpec {
 
 /// Ports of an fx module kind.
 pub fn ports(kind: &str) -> &'static [PortSpec] {
-    const IN_PORTS: [PortSpec; 1] = [output("out")];
+    // the instruments and patches cabled in join the track's own sound
+    const IN_PORTS: [PortSpec; 2] = [input("in"), output("out")];
+    const OUT_ONLY: [PortSpec; 1] = [output("out")];
     const OUT_PORTS: [PortSpec; 1] = [input("in")];
     const THROUGH: [PortSpec; 2] = [input("in"), output("out")];
     const LFO_PORTS: [PortSpec; 4] = {
@@ -183,7 +185,7 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         | TREMOLO | CRUSH | PITCH | UTILITY | PLUGIN | FX_SEND | SCOPE | SPECTRUM | HISTORY | STEREO | TUNER => {
             &THROUGH
         }
-        FX_RECEIVE => &IN_PORTS,
+        FX_RECEIVE => &OUT_ONLY,
         COMP | GATE => &COMP_PORTS,
         RING_MOD => &RING_PORTS,
         SPLIT => &SPLIT_PORTS,
@@ -423,6 +425,7 @@ pub fn insert(doc: &Document, grid: ZoneId, kind: &str) -> (ModuleId, Vec<Op>) {
         // was removed: just add it
         let x = doc.modules_on(grid).map(|m| m.pos.0 + STEP).fold(0.0f32, f32::max);
         let id = add(&mut ops, kind, (x, 0.0));
+        crate::instrument::plug_in(doc, &mut ops);
         return (id, ops);
     }
     let (fin, fin_new) = match fin {
@@ -471,6 +474,7 @@ pub fn insert(doc: &Document, grid: ZoneId, kind: &str) -> (ModuleId, Vec<Op>) {
         last = PortRef::new(m, "out");
     }
     ops.push(Op::Connect { id: CableId::new(), from: last, to: into_out });
+    crate::instrument::plug_in(doc, &mut ops);
     (id, ops)
 }
 

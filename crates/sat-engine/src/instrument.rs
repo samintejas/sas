@@ -343,6 +343,9 @@ pub enum VKind {
     /// [`Patch::returns`] (negative: none); a signal [`BUS_SIGNAL`]` + i` is
     /// bus [`Patch::bus_reads`]`[i]`, heard [`crate::BUS_DELAY`] samples late.
     BackIn,
+    /// A sampler, an 808 or a drum rack playing in the voice (see
+    /// [`Player`]). Out: both sides summed.
+    Player,
 }
 
 /// One module of a patch.
@@ -419,6 +422,10 @@ struct PVoice {
     md: Box<[f32]>,
     /// What each feedback cable carried on the sample before.
     fb: Box<[f32]>,
+    /// Its own copy of each of [`Patch::players`].
+    play: Box<[Engine]>,
+    /// The note is one the patch's note in hears.
+    heard: bool,
 }
 
 /// How late a feedback cable delivers, in samples: the modules in a loop run
@@ -445,7 +452,14 @@ impl PVoice {
             mv: zeros(patch.routes.len()),
             md: zeros(patch.routes.len()),
             fb: zeros(patch.feedback.len()),
+            play: patch.players.iter().map(Player::copy).collect(),
+            heard: true,
         }
+    }
+
+    /// Whether one of its players still sounds.
+    fn sounds(&self) -> bool {
+        self.play.iter().any(sounding)
     }
 
     /// Carries on from `old`, a voice of a patch with the same modules
@@ -453,6 +467,11 @@ impl PVoice {
     /// size is swapped, the rest copied as far as both go).
     fn adopt(&mut self, old: &mut PVoice) {
         std::mem::swap(self, old);
+        // the players keep the sounds and settings of the new patch
+        std::mem::swap(&mut self.play, &mut old.play);
+        for (a, b) in self.play.iter_mut().zip(old.play.iter_mut()) {
+            adopt(a, b);
+        }
         for (a, b) in [
             (&mut self.regs, &mut old.regs),
             (&mut self.mv, &mut old.mv),
@@ -595,12 +614,136 @@ pub struct Patch {
     pub ports: Vec<crate::ProbePort>,
     /// See `ports`.
     pub probes: Option<Arc<crate::Probes>>,
+    /// The samplers, 808s and drum racks its voices play, one for each
+    /// [`VKind::Player`], in module order.
+    pub players: Vec<Player>,
+    /// The notes its note in hears; `None` for every note there is. A note
+    /// heard by neither it nor a player starts no voice.
+    pub keys: Option<Keys>,
+}
+
+/// An instrument that plays inside a patch: each voice has one of its own,
+/// playing the voice's note, whose sound is a signal like any other there.
+#[derive(Debug, Clone)]
+pub struct Player {
+    module: u16,
+    keys: Keys,
+    /// The parameter that says how many notes it plays at once, if one does.
+    voices: Option<u8>,
+    /// What each voice starts out with a copy of (never locked while
+    /// playing).
+    engine: Arc<Mutex<Engine>>,
+}
+
+impl PartialEq for Player {
+    fn eq(&self, other: &Self) -> bool {
+        self.module == other.module && self.keys == other.keys
+    }
+}
+
+impl Player {
+    /// Module `module` of the patch playing the notes of `keys` as `i`, a
+    /// sampler, an 808 or a drum rack, does.
+    pub fn new(module: u16, i: Instrument, keys: Keys) -> Player {
+        let mut engine = i.engine;
+        // one note to a voice
+        match &mut engine {
+            Engine::Sampler(s) => s.voices = vec![Default::default()].into(),
+            Engine::Drums { voices, on, ages, lr, count, .. } => {
+                *voices = vec![drums::Voice::default()].into();
+                *on = vec![false].into();
+                *ages = vec![0].into();
+                *lr = vec![(1.0, 1.0)].into();
+                *count = 1;
+            }
+            _ => {}
+        }
+        let voices = match &engine {
+            Engine::Sampler(_) => Some(9),
+            Engine::Drums { .. } => Some(3),
+            _ => None,
+        };
+        Player { module, keys, voices, engine: Arc::new(Mutex::new(engine)) }
+    }
+
+    /// Notes it plays at once on its own, with its knobs at `p`.
+    fn voices(&self, p: &[f32; MAX_PARAMS]) -> usize {
+        self.voices.map_or(1, |v| voices_set(p[v as usize]))
+    }
+
+    /// A copy for one voice.
+    fn copy(&self) -> Engine {
+        self.engine.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+}
+
+/// Sets what a player's knobs are at.
+fn tune(engine: &mut Engine, p: &[f32; MAX_PARAMS], sr: f32) {
+    match engine {
+        Engine::Sampler(s) => {
+            s.params = *p;
+            s.refresh(sr);
+        }
+        Engine::Drums { kit, level, .. } => {
+            *level = db_gain(p[0]);
+            (kit.tune, kit.decay) = (p[1], p[2]);
+        }
+        Engine::Bass { params, .. } => *params = *p,
+        _ => {}
+    }
+}
+
+/// The next sample of a player.
+fn sound(engine: &mut Engine, curves: &[TouchCurves], sr: f32) -> (f32, f32) {
+    match engine {
+        Engine::Sampler(s) => s.next(curves, sr),
+        Engine::Drums { kit, level, voices, on, lr, .. } if on[0] => {
+            let y = voices[0].next(kit, sr) * *level;
+            on[0] = !voices[0].done(kit, sr);
+            (y * lr[0].0, y * lr[0].1)
+        }
+        Engine::Bass { voice, params, lr, touch } => {
+            voice.bend = touch.next(curves)[0];
+            let y = voice.next(&bass_params(params), sr) * db_gain(params[0]);
+            (y * lr.0, y * lr.1)
+        }
+        _ => (0.0, 0.0),
+    }
+}
+
+/// Whether a player still sounds.
+fn sounding(engine: &Engine) -> bool {
+    match engine {
+        Engine::Sampler(s) => s.sounding(),
+        Engine::Drums { on, .. } => on.contains(&true),
+        Engine::Bass { voice, .. } => voice.sounding(),
+        _ => false,
+    }
+}
+
+/// Stops a player at once.
+fn silence(engine: &mut Engine) {
+    match engine {
+        Engine::Sampler(s) => s.voices.fill(Default::default()),
+        Engine::Drums { on, .. } => on.fill(false),
+        Engine::Bass { voice, .. } => *voice = Bass808::default(),
+        _ => {}
+    }
+}
+
+fn bass_params(p: &[f32; MAX_PARAMS]) -> bass808::Params {
+    bass808::Params { tune: p[1], decay: p[2], glide: p[3], punch: p[4], drive: p[5], tone: p[6] }
 }
 
 impl Patch {
     /// The voices its knob asks for.
     fn wants(&self) -> usize {
-        self.mods.iter().find(|m| m.kind == VKind::NoteIn).map_or(8, |m| m.params[0].round() as usize)
+        if let Some(m) = self.mods.iter().find(|m| m.kind == VKind::NoteIn) {
+            return m.params[0].round() as usize;
+        }
+        // with no note in, as many as its players would play
+        let of = |p: &Player| Some(p.voices(&self.mods.get(p.module as usize)?.params));
+        self.players.iter().filter_map(of).max().unwrap_or(8)
     }
 
     fn voices(&self) -> usize {
@@ -675,6 +818,8 @@ struct Layer {
 struct LayerOut {
     taps: Arc<Taps>,
     index: u16,
+    /// It plays into the instrument's output too.
+    main: bool,
     buf: crate::Buf,
 }
 
@@ -756,6 +901,10 @@ pub struct Instrument {
     settings: Box<[u8]>,
     /// Where the song is, running on while it is stopped.
     song: Transport,
+    /// Layers playing next to a patch (see [`Instrument::with_beside`]).
+    beside: Option<Box<Engine>>,
+    /// The patch, held back to line up with the latest plugin beside it.
+    hold: Option<Box<Late>>,
 }
 
 /// A knob of the track's note generators moved by a cable from its
@@ -1129,6 +1278,8 @@ impl Instrument {
             clocks: Box::default(),
             settings: Box::default(),
             song: Transport::default(),
+            beside: None,
+            hold: None,
         }
         .with_lanes()
     }
@@ -1340,6 +1491,24 @@ impl Instrument {
         Instrument::with(events, Engine::Layers(layers))
     }
 
+    /// This patch with the instruments of `layers` next to it, which play
+    /// the same notes, each those its [`Keys`] let through. The layers'
+    /// parameters are at the slots of [`Instrument::layered`] from
+    /// [`BESIDE`] on.
+    pub fn with_beside(mut self, layers: Vec<(Instrument, Keys)>) -> Instrument {
+        self.beside = Some(Box::new(Instrument::layered(Vec::new(), layers).engine));
+        self
+    }
+
+    /// Its layers: what it is, or what plays next to its patch.
+    fn layers_mut(&mut self) -> Option<&mut Engine> {
+        let e = match self.beside.as_deref_mut() {
+            Some(e) => e,
+            None => &mut self.engine,
+        };
+        matches!(e, Engine::Layers(_)).then_some(e)
+    }
+
     /// A hosted plugin (`key` names it across schedules), to play as one
     /// layer of [`Instrument::layered`]; without a processor it is silent.
     /// Parameters: level (dB), then the plugin's knobs.
@@ -1352,7 +1521,10 @@ impl Instrument {
     /// latest plugin.
     pub fn with_plugins(mut self, max_block: usize) -> Instrument {
         let latest = self.latency();
-        if let Engine::Layers(layers) = &mut self.engine
+        if self.beside.is_some() && latest > 0 {
+            self.hold = Some(Box::new(Late { buf: crate::Buf::new(max_block), line: Line::new(latest), at: 0 }));
+        }
+        if let Some(Engine::Layers(layers)) = self.layers_mut()
             && layers.iter().any(|l| matches!(l.engine, Engine::Plugged(_)))
         {
             for l in layers.iter_mut() {
@@ -1367,7 +1539,7 @@ impl Instrument {
 
     /// How late its output is, in samples: as late as its latest plugin.
     pub fn latency(&self) -> usize {
-        match &self.engine {
+        match self.beside.as_deref().unwrap_or(&self.engine) {
             Engine::Layers(layers) => layers.iter().map(|l| own_latency(&l.engine)).max().unwrap_or(0),
             _ => 0,
         }
@@ -1376,14 +1548,15 @@ impl Instrument {
     /// These layers playing into outs of their own instead of the
     /// instrument's output: each (layer, out) sends out `i` as channels
     /// `2i` and `2i + 1` of `taps` (sized for the schedule's largest block).
-    pub fn with_outs(mut self, taps: Arc<Taps>, outs: &[(usize, u16)]) -> Instrument {
-        if let Engine::Layers(layers) = &mut self.engine {
+    /// With `main` set, a layer plays into the instrument's output as well.
+    pub fn with_outs(mut self, taps: Arc<Taps>, outs: &[(usize, u16, bool)]) -> Instrument {
+        if let Some(Engine::Layers(layers)) = self.layers_mut() {
             let n = taps.len;
-            for &(layer, index) in outs {
+            for &(layer, index, main) in outs {
                 if let Some(l) = layers.get_mut(layer)
                     && (2 * index as usize + 1) < taps.signals()
                 {
-                    l.out = Some(LayerOut { taps: taps.clone(), index, buf: crate::Buf::new(n) });
+                    l.out = Some(LayerOut { taps: taps.clone(), index, main, buf: crate::Buf::new(n) });
                 }
             }
         }
@@ -1392,7 +1565,7 @@ impl Instrument {
 
     /// Where its layers' own outs go.
     pub(crate) fn outs(&self) -> Option<Arc<Taps>> {
-        match &self.engine {
+        match self.beside.as_deref().unwrap_or(&self.engine) {
             Engine::Layers(layers) => layers.iter().find_map(|l| l.out.as_ref().map(|o| o.taps.clone())),
             _ => None,
         }
@@ -1400,7 +1573,7 @@ impl Instrument {
 
     /// Sends its layers' own outs to `taps` instead (for a copied schedule).
     pub(crate) fn set_outs(&mut self, taps: Arc<Taps>) {
-        if let Engine::Layers(layers) = &mut self.engine {
+        if let Some(Engine::Layers(layers)) = self.layers_mut() {
             for o in layers.iter_mut().filter_map(|l| l.out.as_mut()) {
                 o.taps = taps.clone();
             }
@@ -1432,8 +1605,15 @@ impl Instrument {
     /// decay, and the pad of note `n` is slot `n + 1`, its parameters sound
     /// (an index into [`drums::Kind::ALL`], below 0 for unmapped), level dB,
     /// tune, decay and pan). Returns false if there is no such parameter.
+    ///
+    /// Of a rack that is a layer or plays in a patch, the pad of note `n` is
+    /// slot [`pad_slot`].
     pub fn set_param(&mut self, slot: u16, index: u8, v: f32) -> bool {
-        set_param(&mut self.engine, slot, index, v)
+        match (slot & BESIDE, self.beside.as_deref_mut()) {
+            (0, _) => set_param(&mut self.engine, slot, index, v),
+            (_, Some(e)) => set_param(e, slot & !BESIDE, index, v),
+            _ => false,
+        }
     }
 
     pub(crate) fn adopt(&mut self, old: &mut Instrument) {
@@ -1448,10 +1628,21 @@ impl Instrument {
         }
         adopt(&mut self.engine, &mut old.engine);
         remap(&mut self.engine, &old.curves, &self.curves);
+        // layers carry on whether or not a patch plays next to them now
+        let curves = self.curves.clone();
+        let moved = self.beside.is_some() || old.beside.is_some();
+        if moved && let (Some(a), Some(b)) = (self.layers_mut(), old.layers_mut()) {
+            adopt(a, b);
+            remap(a, &old.curves, &curves);
+        }
+        if let (Some(a), Some(b)) = (&mut self.hold, &mut old.hold) {
+            a.line.adopt(&mut b.line);
+        }
     }
 
     pub(crate) fn release_all(&mut self) {
         release(&mut self.engine);
+        self.beside.iter_mut().for_each(|b| release(b));
         self.lanes.cut();
         self.publish();
         self.seq.invalidate();
@@ -1459,14 +1650,33 @@ impl Instrument {
 
     /// Starts (`on`) or releases a note played live, held until released.
     pub(crate) fn live(&mut self, pitch: u8, velocity: f32, on: bool, sr: f64) {
-        play_live(&mut self.engine, &mut self.clock, pitch, velocity, on, sr as f32, ANY_FEED);
+        let beside = self.beside.as_deref_mut();
+        play_live(&mut self.engine, beside, &mut self.clock, pitch, velocity, on, sr as f32, ANY_FEED);
     }
 
     /// Moves dimension `dim` (bend, pressure, slide) of the live note at `pitch`.
     pub(crate) fn touch(&mut self, pitch: u8, dim: usize, v: f32) {
         let e = NoteEvent { feed: ANY_FEED, ..NoteEvent::new(0, 0, pitch, 0.0) };
         touch_live(&mut self.engine, &e, dim, v);
+        self.beside.iter_mut().for_each(|b| touch_live(b, &e, dim, v));
     }
+}
+
+/// Added to the slot of a layer that plays next to a patch.
+pub const BESIDE: u16 = 1 << 15;
+/// Marks the slot of a drum rack's pad.
+const PADS: u16 = 1 << 14;
+
+/// The slot of the pad of `note` of the drum rack at slot `rack` (a layer,
+/// or a patch's module), if it has one: the first 128 slots do.
+pub fn pad_slot(rack: u16, note: u8) -> Option<u16> {
+    let (beside, rack) = (rack & BESIDE, rack & !BESIDE);
+    (rack < 128 && note < 128).then_some(beside | PADS | rack << 7 | note as u16)
+}
+
+/// The rack and the slot in it that a [`pad_slot`] names.
+fn pad_of(slot: u16) -> Option<(usize, u16)> {
+    (slot & PADS != 0).then_some(((slot >> 7 & 127) as usize, (slot & 127) + 1))
 }
 
 fn own_latency(engine: &Engine) -> usize {
@@ -1479,6 +1689,16 @@ fn own_latency(engine: &Engine) -> usize {
 /// [`Instrument::set_param`] on an engine.
 fn set_param(engine: &mut Engine, slot: u16, index: u8, v: f32) -> bool {
     match engine {
+        Engine::Patch(voices) if slot & PADS != 0 => {
+            let Some((module, pad)) = pad_of(slot) else { return false };
+            let program = read(&voices.0.program);
+            let Some(i) = program.patch.players.iter().position(|p| p.module as usize == module) else { return false };
+            let mut ok = true;
+            for voice in voices.0.all().each() {
+                ok &= set_param(&mut voice.play[i], pad, index, v);
+            }
+            ok
+        }
         Engine::Patch(voices) => match write(&voices.0.program).patch.mods.get_mut(slot as usize) {
             Some(m) if (index as usize) < MAX_PARAMS => {
                 m.params[index as usize] = v;
@@ -1541,10 +1761,10 @@ fn set_param(engine: &mut Engine, slot: u16, index: u8, v: f32) -> bool {
             }
             _ => false,
         },
-        Engine::Layers(layers) => match layers.get_mut(slot as usize) {
-            Some(l) => set_param(&mut l.engine, 0, index, v),
-            None => false,
-        },
+        Engine::Layers(layers) => {
+            let (layer, slot) = pad_of(slot).unwrap_or((slot as usize, 0));
+            layers.get_mut(layer).is_some_and(|l| set_param(&mut l.engine, slot, index, v))
+        }
     }
 }
 
@@ -1630,13 +1850,28 @@ fn adopt(engine: &mut Engine, old: &mut Engine) {
 }
 
 /// Starts (`on`) or releases a note held until released.
-fn play_live(engine: &mut Engine, clock: &mut u64, pitch: u8, velocity: f32, on: bool, sr: f32, feed: u16) {
+#[allow(clippy::too_many_arguments)]
+fn play_live(
+    engine: &mut Engine,
+    beside: Option<&mut Engine>,
+    clock: &mut u64,
+    pitch: u8,
+    velocity: f32,
+    on: bool,
+    sr: f32,
+    feed: u16,
+) {
     let e = NoteEvent { feed, ..NoteEvent::new(0, crate::LIVE_HOLD, pitch, velocity) };
     if on {
-        start(engine, clock, &e, sr);
-        return;
+        *clock += 1;
     }
-    stop_live(engine, &e);
+    for engine in std::iter::once(engine).chain(beside) {
+        if on {
+            start_at(engine, *clock, &e, sr);
+        } else {
+            stop_live(engine, &e);
+        }
+    }
 }
 
 /// Releases the live note `e` started.
@@ -1650,6 +1885,7 @@ fn stop_live(engine: &mut Engine, e: &NoteEvent) {
                 for v in all.each() {
                     if v.active && v.pitch == p && v.remaining > crate::LIVE_HOLD / 2 {
                         v.remaining = -1;
+                        v.play.iter_mut().for_each(|p| stop_live(p, e));
                     }
                 }
             }
@@ -1675,6 +1911,7 @@ fn touch_live(engine: &mut Engine, e: &NoteEvent, dim: usize, x: f32) {
             for v in all.each() {
                 if v.active && v.pitch == p && v.remaining > crate::LIVE_HOLD / 2 {
                     v.touch.set(dim, x);
+                    v.play.iter_mut().for_each(|p| touch_live(p, e, dim, x));
                 }
             }
         }
@@ -1702,7 +1939,10 @@ fn remap(engine: &mut Engine, old: &[TouchCurves], new: &[TouchCurves]) {
     }
     match engine {
         Engine::Patch(voices) => {
-            voices.0.all().each().for_each(|v| v.touch.remap(old, new));
+            voices.0.all().each().for_each(|v| {
+                v.touch.remap(old, new);
+                v.play.iter_mut().for_each(|p| remap(p, old, new));
+            });
         }
         Engine::Sampler(s) => s.remap(old, new),
         Engine::Plugged(p) => p.remap(old, new),
@@ -1732,19 +1972,40 @@ fn release(engine: &mut Engine) {
 fn release_voices(voices: &mut Locked) {
     for v in voices.each().filter(|v| v.active && v.remaining >= 0) {
         v.remaining = -1;
+        v.play.iter_mut().for_each(release);
     }
 }
 
 /// Starts a note on a patch's free (or oldest) voice; `clock` is this
 /// start's count.
-fn start_voice(patch: &Patch, voices: &mut Locked, clock: u64, e: &NoteEvent) {
+fn start_voice(patch: &Patch, voices: &mut Locked, clock: u64, e: &NoteEvent, sr: f32) {
+    let heard = patch.keys.as_ref().is_none_or(|k| k.plays(e));
+    if !heard && !patch.players.iter().any(|p| p.keys.plays(e)) {
+        return;
+    }
     let rolled = e.expr.roll(e.velocity, clock, e.pitch);
     let n = patch.voices();
     let slot = (0..n)
         .find(|&i| !voices.get(i).active)
         .unwrap_or_else(|| (0..n).min_by_key(|&i| voices.get(i).age).unwrap_or(0));
+    for (i, _) in patch.players.iter().enumerate().filter(|(_, p)| p.keys.plays(e)) {
+        hand_over(voices, i, slot, e);
+    }
     let (v, aux) = voices.split(slot);
     let fresh = !v.active;
+    v.heard = heard;
+    for (p, play) in patch.players.iter().zip(v.play.iter_mut()) {
+        if p.keys.plays(e) {
+            // the way out of the patch pans and scales the note
+            let plain = crate::Rolled { pan: 0.0, gain: 1.0, ..rolled };
+            if let Some(m) = patch.mods.get(p.module as usize) {
+                tune(play, &m.params, sr);
+            }
+            start_rolled(play, clock, e, plain, sr);
+        } else {
+            silence(play);
+        }
+    }
     v.active = true;
     v.remaining = e.len.max(1);
     v.pitch = e.pitch as f32 + patch.transpose();
@@ -1768,6 +2029,28 @@ fn start_voice(patch: &Patch, voices: &mut Locked, clock: u64, e: &NoteEvent) {
     }
 }
 
+/// Before voice `to` plays `e` on player `i`: an 808 is one voice, so the
+/// note it is on moves there, to slide from; a closed hat chokes the open
+/// ones.
+fn hand_over(voices: &mut Locked, i: usize, to: usize, e: &NoteEvent) {
+    let mut carried = None;
+    for vi in (0..voices.len()).filter(|vi| *vi != to) {
+        match &mut voices.split(vi).0.play[i] {
+            Engine::Bass { voice, .. } if voice.sounding() => carried = Some(std::mem::take(voice)),
+            Engine::Drums { pads, voices, on, .. } => {
+                let pad = &pads[(e.pitch as usize).min(127)];
+                if pad.on && pad.kind == drums::Kind::ClosedHat && voices[0].kind == drums::Kind::OpenHat {
+                    on[0] = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let (Some(from), Engine::Bass { voice, .. }) = (carried, &mut voices.split(to).0.play[i]) {
+        *voice = from;
+    }
+}
+
 /// Starts a note on a free (or the oldest) voice.
 fn start(engine: &mut Engine, clock: &mut u64, e: &NoteEvent, sr: f32) {
     *clock += 1;
@@ -1776,9 +2059,13 @@ fn start(engine: &mut Engine, clock: &mut u64, e: &NoteEvent, sr: f32) {
 
 /// [`start`] at a clock already counted.
 fn start_at(engine: &mut Engine, clock: u64, e: &NoteEvent, sr: f32) {
-    let rolled = e.expr.roll(e.velocity, clock, e.pitch);
+    start_rolled(engine, clock, e, e.expr.roll(e.velocity, clock, e.pitch), sr);
+}
+
+/// [`start_at`] with the note's velocity, pan and gain for this play.
+fn start_rolled(engine: &mut Engine, clock: u64, e: &NoteEvent, rolled: crate::Rolled, sr: f32) {
     match engine {
-        Engine::Patch(voices) => start_voice(&read(&voices.0.program).patch, &mut voices.0.all(), clock, e),
+        Engine::Patch(voices) => start_voice(&read(&voices.0.program).patch, &mut voices.0.all(), clock, e, sr),
         Engine::Drums { pads, voices, on, ages, lr, count, .. } => {
             let pad = pads[(e.pitch as usize).min(127)];
             if !pad.on {
@@ -1841,6 +2128,7 @@ impl Instrument {
         let now = self.song.follow(song, len, sr);
         let sr = sr as f32;
         refresh(&mut self.engine, sr);
+        self.beside.iter_mut().for_each(|b| refresh(b, sr));
         if let Engine::Patch(voices) = &self.engine {
             voices.0.set_origin(off, &now);
         }
@@ -1851,21 +2139,50 @@ impl Instrument {
         if let Engine::Patch(voices) = &self.engine
             && voices.0.blockwise()
         {
-            let Instrument { seq, clock, engine, lanes, ctl, settings, clocks, .. } = self;
+            let Instrument { seq, clock, engine, curves, lanes, ctl, settings, clocks, beside, hold, .. } = self;
+            let curves = &**curves;
             let settings = &**settings;
             if let (Some(c), Some(_)) = (ctl.as_deref_mut(), pos) {
                 c.run(sr, len, &lanes.now, &now);
             }
             let Engine::Patch(voices) = engine else { unreachable!() };
-            let bank = &*voices.0;
+            let bank = voices.0.clone();
+            // only a patch that says what it hears is played by CV to Notes
+            let played = read(&bank.program).patch.keys.is_some();
+            let mut run = |beside: &mut Option<Box<Engine>>, from: usize, to: usize| {
+                let into = match hold.as_deref_mut() {
+                    Some(h) => {
+                        h.buf.l[off + from..off + to].fill(0.0);
+                        h.buf.r[off + from..off + to].fill(0.0);
+                        &mut h.buf
+                    }
+                    None => &mut *out,
+                };
+                bank.run(into, off + from, to - from, sr);
+                if let Some(b) = beside {
+                    run_native(b, curves, sr, out, off + from, to - from);
+                }
+            };
+            let mut next = 0;
             let mut from = 0;
             let mut pulse = 0;
             let mut ends = lanes.next_end();
             for k in 0..len {
                 let Some(t0) = pos else { break };
                 let t = t0 + k as i64;
+                if let Some(c) = ctl.as_deref().filter(|_| played) {
+                    while next < c.n && c.events[next].0 as usize == k {
+                        if from < k {
+                            run(beside, from, k);
+                            from = k;
+                        }
+                        let (_, pitch, on) = c.events[next];
+                        play_live(engine, beside.as_deref_mut(), clock, pitch, c.vel, on, sr, CV_FEED);
+                        next += 1;
+                    }
+                }
                 if ends.is_some_and(|e| e <= t) {
-                    bank.run(out, off + from, k - from, sr);
+                    run(beside, from, k);
                     from = k;
                     lanes.update(t);
                     bank.set_cv(&lanes.now);
@@ -1875,12 +2192,13 @@ impl Instrument {
                 clock_ticks(seq, ctl.as_deref(), &mut pulse, k);
                 seq.step(t, |c| {
                     if from < k {
-                        bank.run(out, off + from, k - from, sr);
+                        run(beside, from, k);
                         from = k;
                     }
                     match c {
                         Cue::Cut => {
                             release_voices(&mut bank.all());
+                            beside.iter_mut().for_each(|b| release(b));
                             lanes.cut();
                             bank.set_cv(&lanes.now);
                             touched = true;
@@ -1893,7 +2211,10 @@ impl Instrument {
                         }
                         Cue::Start(ev) => {
                             *clock += 1;
-                            start_voice(&read(&bank.program).patch, &mut bank.all(), *clock, ev);
+                            start_voice(&read(&bank.program).patch, &mut bank.all(), *clock, ev, sr);
+                            if let Some(b) = beside {
+                                start_at(b, *clock, ev, sr);
+                            }
                         }
                     }
                 });
@@ -1902,7 +2223,17 @@ impl Instrument {
                     lane_ticks(seq, clocks, &mut lanes.heard);
                 }
             }
-            bank.run(out, off + from, len - from, sr);
+            run(beside, from, len);
+            if let Some(b) = beside {
+                finish(b, out, off, len, song);
+            }
+            if let Some(h) = hold {
+                for k in 0..len {
+                    let (l, r) = h.line.step(h.buf.l[off + k], h.buf.r[off + k]);
+                    out.l[off + k] += l;
+                    out.r[off + k] += r;
+                }
+            }
             return;
         }
         // the drum rack, the sampler, the 808 and a patch with feedback run
@@ -1928,7 +2259,7 @@ impl Instrument {
                         from = k;
                     }
                     let (_, pitch, on) = c.events[next];
-                    play_live(engine, clock, pitch, c.vel, on, sr, CV_FEED);
+                    play_live(engine, None, clock, pitch, c.vel, on, sr, CV_FEED);
                     next += 1;
                 }
             }
@@ -1999,15 +2330,13 @@ fn finish(engine: &mut Engine, out: &mut crate::Buf, off: usize, len: usize, son
         }
         for k in 0..len {
             let (l, r) = line.step(buf.l[k], buf.r[k]);
-            match own {
-                Some(o) => {
-                    o.taps.set(2 * o.index as usize, off + k, l);
-                    o.taps.set(2 * o.index as usize + 1, off + k, r);
-                }
-                None => {
-                    out.l[off + k] += l;
-                    out.r[off + k] += r;
-                }
+            if let Some(o) = own {
+                o.taps.set(2 * o.index as usize, off + k, l);
+                o.taps.set(2 * o.index as usize + 1, off + k, r);
+            }
+            if own.as_ref().is_none_or(|o| o.main) {
+                out.l[off + k] += l;
+                out.r[off + k] += r;
             }
         }
     }
@@ -2088,14 +2417,7 @@ fn run_native(engine: &mut Engine, curves: &[TouchCurves], sr: f32, out: &mut cr
             }
         }
         Engine::Bass { voice, params, lr, touch } => {
-            let p = bass808::Params {
-                tune: params[1],
-                decay: params[2],
-                glide: params[3],
-                punch: params[4],
-                drive: params[5],
-                tone: params[6],
-            };
+            let p = bass_params(params);
             let g = db_gain(params[0]);
             for (a, b) in ol.iter_mut().zip(or.iter_mut()) {
                 voice.bend = touch.next(curves)[0];
@@ -2132,6 +2454,10 @@ fn run_native(engine: &mut Engine, curves: &[TouchCurves], sr: f32, out: &mut cr
                 for k in r {
                     o.taps.set(i, k, o.buf.l[k]);
                     o.taps.set(i + 1, k, o.buf.r[k]);
+                    if o.main {
+                        out.l[k] += o.buf.l[k];
+                        out.r[k] += o.buf.r[k];
+                    }
                 }
             }
         }
@@ -2394,10 +2720,8 @@ fn run_patch(patch: &Patch, plan: &Plan, voices: &mut Locked, sr: f32, now: &Son
         let gate = v.remaining >= 0;
         if gate {
             v.remaining -= 1;
-            v.fade = (v.fade + 1.0 / (0.002 * sr)).min(1.0);
-        } else if !env {
-            v.fade -= 1.0 / (0.01 * sr);
         }
+        v.fade = faded(v.fade, gate, env || v.sounds(), sr);
         let g = if gate { 1.0 } else { 0.0 };
         let t = v.touch.next(&patch.curves);
         let pitch = v.pitch + t[0];
@@ -2427,7 +2751,16 @@ fn run_patch(patch: &Patch, plan: &Plan, voices: &mut Locked, sr: f32, now: &Son
             let ins = |j: usize, d: f32| reg(&v.regs, m.ins[j], d);
             let mut fourth = 0.0;
             let (o0, o1, o2) = match m.kind {
-                VKind::NoteIn => (pitch, g, v.vel),
+                VKind::NoteIn => (pitch, if v.heard { g } else { 0.0 }, v.vel),
+                VKind::Player => match patch.players.iter().position(|q| q.module as usize == i) {
+                    Some(j) => {
+                        tune(&mut v.play[j], p, sr);
+                        let (l, r) = sound(&mut v.play[j], &patch.curves, sr);
+                        alive |= sounding(&v.play[j]);
+                        ((l + r) * 0.5, 0.0, 0.0)
+                    }
+                    None => (0.0, 0.0, 0.0),
+                },
                 VKind::CvIn => {
                     let c = lane_at(cv, p);
                     (0.0, c[0], c[1])
@@ -3288,13 +3621,15 @@ fn run_voice(
     n: usize,
 ) -> usize {
     let env = patch.has_env();
+    // players sound on once the note is over; the fade out waits for them
+    let waits = !env && !patch.players.is_empty();
     for k in 0..n {
         let gate = v.remaining >= 0;
         if gate {
             v.remaining -= 1;
-            v.fade = (v.fade + 1.0 / (0.002 * sr)).min(1.0);
-        } else if !env {
-            v.fade -= 1.0 / (0.01 * sr);
+        }
+        if !waits {
+            v.fade = faded(v.fade, gate, env, sr);
         }
         sc.gate[k] = gate;
         sc.fade[k] = v.fade;
@@ -3378,6 +3713,12 @@ fn run_voice(
             }
             v.tick = v.tick.wrapping_add((s1 - s0) as u32);
         }
+        if waits {
+            for k in s0..s1 {
+                v.fade = faded(v.fade, sc.gate[k], sc.alive[k], sr);
+                sc.fade[k] = v.fade;
+            }
+        }
         // the voice ends on the first sample with its gate off and its
         // envelopes (or declick) done; that sample still sounds
         let end = (s0..s1).find(|&k| !sc.gate[k] && if env { !sc.alive[k] } else { sc.fade[k] <= 0.0 });
@@ -3431,6 +3772,16 @@ fn run_voice(
     n
 }
 
+/// The declick fade a sample on: up with the gate, down without it unless
+/// something else ends the voice (`rings`).
+fn faded(fade: f32, gate: bool, rings: bool, sr: f32) -> f32 {
+    match gate {
+        true => (fade + 1.0 / (0.002 * sr)).min(1.0),
+        false if rings => fade,
+        false => fade - 1.0 / (0.01 * sr),
+    }
+}
+
 fn reg_at(sc: &Scratch, i: Reg, k: usize, default: f32) -> f32 {
     if i == NONE { default } else { sc.regs[i as usize][k] }
 }
@@ -3467,7 +3818,7 @@ fn run_module(
     cst: &mut Bits,
 ) {
     let st = &mut v.st[i];
-    let (vel, pan, gain, note) = (v.vel, v.pan, v.gain, v.age);
+    let (vel, pan, gain, note, heard) = (v.vel, v.pan, v.gain, v.age, v.heard);
     // the voice's pitch at the stretch's start, and whether it holds
     let (pitch, still) = (sc.pitch[s0], !sc.moving);
     let knobs = plan.knobs(i);
@@ -3521,7 +3872,7 @@ fn run_module(
             }
             if m.outs[1] != NONE {
                 for k in s0..s1 {
-                    sc.regs[m.outs[1] as usize][k] = if sc.gate[k] { 1.0 } else { 0.0 };
+                    sc.regs[m.outs[1] as usize][k] = if heard && sc.gate[k] { 1.0 } else { 0.0 };
                 }
             }
             return;
@@ -3627,6 +3978,20 @@ fn run_module(
     }
     match m.kind {
         VKind::NoteIn | VKind::CvIn | VKind::CvToNotes => {}
+        VKind::Player => {
+            let Some(j) = patch.players.iter().position(|q| q.module as usize == i) else { return };
+            let play = &mut v.play[j];
+            for k in s0..s1 {
+                if k == s0 || !fixed {
+                    tune(play, &params(knobs, m, sc, k), sr);
+                }
+                let (l, r) = sound(play, &patch.curves, sr);
+                sc.alive[k] |= sounding(play);
+                if m.outs[0] != NONE {
+                    sc.regs[m.outs[0] as usize][k] = (l + r) * 0.5;
+                }
+            }
+        }
         VKind::BackIn => {
             for (&o, &sig) in m.outs.iter().zip(p.iter()) {
                 if o != NONE {
