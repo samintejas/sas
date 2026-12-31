@@ -20,6 +20,9 @@
 //! chord builder set to the project followed a scale module on its track:
 //! they get the knobs, and the scale, as their own.
 //!
+//! A sampler given another sound kept the slices of the one before, and was
+//! silent on most keys: slices past the end of its sound go.
+//!
 //! Clips no longer have inlets: a cable into a clip becomes its source
 //! cabled into the track's instrument and on in that clip.
 //!
@@ -69,8 +72,23 @@ pub fn upgrade(doc: &mut Document) -> usize {
             }
         }
     }
+    n += stale_slices(doc);
     n += clip_inlets(doc);
     n + usize::from(crate::own::settle_in(doc))
+}
+
+/// Takes the slices off samplers whose sound ends before the last of them:
+/// they were made for another sound.
+fn stale_slices(doc: &mut Document) -> usize {
+    let ends = |m: &sat_doc::Module| m.audio.and_then(|a| doc.audio.get(&a)).map(|f| f.frames);
+    let stale = |m: &&sat_doc::Module| m.slices.last().zip(ends(m)).is_some_and(|(s, end)| *s >= end);
+    let ids: Vec<ModuleId> = doc.modules.values().filter(stale).map(|m| m.id).collect();
+    for id in &ids {
+        if let Some(m) = doc.modules.get_mut(id) {
+            m.slices = Vector::new();
+        }
+    }
+    ids.len()
 }
 
 /// How much taller a vco's card got when it was given a sync input and a
@@ -412,5 +430,28 @@ mod tests {
         assert_eq!(p.overrides.added.len(), 1);
         assert_eq!(p.steps.iter().find(|s| s.step == 1).unwrap().velocity, Some(0.45));
         assert_eq!(upgrade(&mut d), 0, "nothing left to convert");
+    }
+    #[test]
+    fn slices_past_the_end_of_a_sound_go() {
+        use crate::instrument::SAMPLER;
+        let mut d = Document::new(1);
+        let (t, op) = Op::add_track("t", None, 0);
+        apply(&mut d, op).unwrap();
+        let zone = d.tracks[&t].instrument_zone.unwrap();
+        let id = AudioId::new();
+        let file =
+            AudioFile { id, name: "hat".into(), file: "hat.wav".into(), rate: 48_000, channels: 1, frames: 6_000 };
+        apply(&mut d, Op::AddAudio { file }).unwrap();
+        let mut sampler = |slices: &[u64]| {
+            let (module, op) = crate::add_module(&d, zone, SAMPLER, (0.0, 0.0));
+            let slices = slices.iter().copied().collect();
+            for op in [op, Op::SetModuleAudio { module, audio: Some(id) }, Op::SetModuleSlices { module, slices }] {
+                apply(&mut d, op).unwrap();
+            }
+            module
+        };
+        let (own, last) = (sampler(&[0, 3_000]), sampler(&[0, 9_000]));
+        assert_eq!(upgrade(&mut d), 1);
+        assert_eq!((d.modules[&own].slices.len(), d.modules[&last].slices.len()), (2, 0));
     }
 }
