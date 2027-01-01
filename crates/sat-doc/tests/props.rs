@@ -17,7 +17,7 @@ enum Act {
     AddModule(u8),
     RemoveModule(u8),
     Connect(u8, u8),
-    ConnectInlet(u8, u8),
+    ClipSource(u8, u8, bool),
     Disconnect(u8),
     AddClip(u8, u8),
     RemoveClip(u8),
@@ -45,7 +45,7 @@ fn act() -> impl Strategy<Value = Act> {
         3 => any::<u8>().prop_map(Act::AddModule),
         1 => any::<u8>().prop_map(Act::RemoveModule),
         2 => (any::<u8>(), any::<u8>()).prop_map(|(a, b)| Act::Connect(a, b)),
-        2 => (any::<u8>(), any::<u8>()).prop_map(|(a, b)| Act::ConnectInlet(a, b)),
+        2 => (any::<u8>(), any::<u8>(), any::<bool>()).prop_map(|(a, b, on)| Act::ClipSource(a, b, on)),
         1 => any::<u8>().prop_map(Act::Disconnect),
         3 => (any::<u8>(), any::<u8>()).prop_map(|(a, b)| Act::AddClip(a, b)),
         1 => any::<u8>().prop_map(Act::RemoveClip),
@@ -107,14 +107,14 @@ fn concretise(d: &Document, a: &Act) -> Option<Op> {
             Op::Connect {
                 id: CableId::new(),
                 from: PortRef::new(from, "out"),
-                to: Endpoint::Port(PortRef::new(pick(&peers, *b)?, "in")),
+                to: PortRef::new(pick(&peers, *b)?, "in"),
             }
         }
-        Act::ConnectInlet(a, b) => {
+        Act::ClipSource(a, b, on) => {
             let clip = pick(&clips, *b)?;
             let src = d.tracks[&d.clips[&clip].track].source_zone?;
-            let on: Vec<ModuleId> = d.modules_on(src).map(|m| m.id).collect();
-            Op::Connect { id: CableId::new(), from: PortRef::new(pick(&on, *a)?, "notes"), to: Endpoint::Inlet(clip) }
+            let all: Vec<ModuleId> = d.modules_on(src).map(|m| m.id).collect();
+            Op::SetClipSource { clip, module: pick(&all, *a)?, on: *on }
         }
         Act::Disconnect(i) => Op::Disconnect { id: pick(&cables, *i)? },
         Act::AddClip(t, l) => Op::AddClip {
@@ -127,9 +127,7 @@ fn concretise(d: &Document, a: &Act) -> Option<Op> {
             seed: *l as u64,
         },
         Act::RemoveClip(i) => Op::RemoveClip { id: pick(&clips, *i)? },
-        Act::DuplicateClip(i) => {
-            Op::DuplicateClip { src: pick(&clips, *i)?, id: ClipId::new(), cable: Some(CableId::new()) }
-        }
+        Act::DuplicateClip(i) => Op::DuplicateClip { src: pick(&clips, *i)?, id: ClipId::new() },
         Act::WritePattern(m, c, notes) => Op::WritePattern {
             clip: pick(&clips, *c)?,
             module: {
@@ -197,11 +195,7 @@ fn check_invariants(d: &Document) {
         assert!(d.zones.contains_key(&m.zone));
     }
     for c in d.cables.values() {
-        assert!(d.modules.contains_key(&c.from.module));
-        match &c.to {
-            Endpoint::Port(p) => assert!(d.modules.contains_key(&p.module)),
-            Endpoint::Inlet(k) => assert!(d.clips.contains_key(k)),
-        }
+        assert!(d.modules.contains_key(&c.from.module) && d.modules.contains_key(&c.to.module));
     }
     for ((m, c), _) in d.patterns.iter() {
         assert!(d.modules.contains_key(m) && d.clips.contains_key(c));
@@ -214,6 +208,7 @@ fn check_invariants(d: &Document) {
     }
     for c in d.clips.values() {
         assert!(d.tracks.contains_key(&c.track));
+        assert!(c.sources.iter().all(|m| d.modules.contains_key(m)));
     }
     for t in d.tracks.values() {
         for s in t.sends.iter() {
@@ -223,13 +218,6 @@ fn check_invariants(d: &Document) {
     for l in d.lanes.values() {
         assert!(d.base_value(&l.target).is_some(), "dangling lane {:?}", l.target);
     }
-    // inlets take one cable
-    let mut inlets: Vec<ClipId> =
-        d.cables.values().filter_map(|c| if let Endpoint::Inlet(k) = c.to { Some(k) } else { None }).collect();
-    let n = inlets.len();
-    inlets.sort();
-    inlets.dedup();
-    assert_eq!(n, inlets.len());
     d.tempo_map().unwrap();
 }
 

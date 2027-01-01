@@ -356,13 +356,13 @@ pub(super) fn room_ops(doc: &Document, zone: sat_doc::ZoneId, new: ModuleId, all
     }
     let mut heard: Vec<&PortRef> = Vec::new();
     for c in doc.cables.values() {
-        let Endpoint::Port(to) = &c.to else { continue };
+        let to = &c.to;
         if to.port != NOTES || !there.iter().any(|m| m.id == to.module) || there.iter().any(|m| m.id == c.from.module) {
             continue;
         }
         if !heard.contains(&&c.from) {
             heard.push(&c.from);
-            let to = Endpoint::Port(PortRef::new(new, NOTES));
+            let to = PortRef::new(new, NOTES);
             ops.push(Op::Connect { id: CableId::new(), from: c.from.clone(), to });
         }
     }
@@ -437,12 +437,12 @@ mod tests {
             .modules
             .values()
             .filter(|m| m.kind == sat_modules::instrument::NOTE_IN)
-            .find(|m| doc.cables.values().any(|c| matches!(&c.to, Endpoint::Port(p) if p.module == m.id)))
+            .find(|m| doc.cables.values().any(|c| c.to.module == m.id))
             .map(|m| (m.zone, m))
             .expect("a cabled synth patch");
         let new = ModuleId::new();
         let ops = room_ops(&doc, zone, new, false, true);
-        assert!(ops.iter().any(|o| matches!(o, Op::Connect { to: Endpoint::Port(p), .. } if p.module == new)));
+        assert!(ops.iter().any(|o| matches!(o, Op::Connect { to: p, .. } if p.module == new)));
         assert!(ops.iter().any(|o| matches!(o, Op::MoveModule { id, pos } if *id == new && *pos == note_in.pos)));
         assert!(!room_ops(&doc, zone, new, false, false).iter().any(|o| matches!(o, Op::MoveModule { .. })));
     }

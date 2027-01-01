@@ -131,7 +131,7 @@ impl B {
             self.ops.push(Op::Connect {
                 id: CableId::new(),
                 from: PortRef::new(ids[*a], *pa),
-                to: Endpoint::Port(PortRef::new(ids[*b], *pb)),
+                to: PortRef::new(ids[*b], *pb),
             });
         }
         ids
@@ -194,11 +194,7 @@ impl B {
     }
 
     fn cable(&mut self, from: ModuleId, out: &str, to: ModuleId, port: &str) {
-        self.ops.push(Op::Connect {
-            id: CableId::new(),
-            from: PortRef::new(from, out),
-            to: Endpoint::Port(PortRef::new(to, port)),
-        });
+        self.ops.push(Op::Connect { id: CableId::new(), from: PortRef::new(from, out), to: PortRef::new(to, port) });
     }
 
     /// The first module of `kind` added to `grid`, with its parameters.

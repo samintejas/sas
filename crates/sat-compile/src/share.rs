@@ -52,10 +52,8 @@ pub(crate) fn lanes_of(doc: &Document, tr: &Track) -> Vec<Vec<ModuleId>> {
         }
     };
     for k in doc.cables_on(ig) {
-        if let Endpoint::Port(p) = &k.to
-            && p.port != "notes"
-        {
-            add(&k.from, format!("{} {}", p.module, p.port));
+        if k.to.port != "notes" {
+            add(&k.from, format!("{} {}", k.to.module, k.to.port));
         }
     }
     for r in doc.routes_on(ig) {
@@ -67,7 +65,7 @@ pub(crate) fn lanes_of(doc: &Document, tr: &Track) -> Vec<Vec<ModuleId>> {
     }
     // and what one source clocks another with
     for k in doc.cables_on(sg) {
-        if matches!(&k.to, Endpoint::Port(p) if [CLOCK, RESET].contains(&p.port.as_str())) {
+        if [CLOCK, RESET].contains(&k.to.port.as_str()) {
             add(&k.from, "clock".into());
         }
     }
@@ -108,13 +106,8 @@ impl Shares {
         let mut feed_of = HashMap::new();
         for m in &feeds {
             let cables = tr.instrument_zone.into_iter().flat_map(|z| doc.cables_on(z));
-            let mut to: Vec<&PortRef> = cables
-                .filter(|k| k.from.module == *m)
-                .filter_map(|k| match &k.to {
-                    Endpoint::Port(p) if p.port == "notes" => Some(p),
-                    _ => None,
-                })
-                .collect();
+            let mut to: Vec<&PortRef> =
+                cables.filter(|k| k.from.module == *m && k.to.port == "notes").map(|k| &k.to).collect();
             to.sort();
             let i = inputs.iter().position(|x| *x == to).unwrap_or_else(|| {
                 inputs.push(to);

@@ -10,9 +10,7 @@
 use std::collections::HashMap;
 
 use im::OrdMap;
-use sat_doc::{
-    AudioId, CableId, Document, Endpoint, ModRoute, ModRouteId, ModuleId, Op, Polarity, PortRef, TrackId, ZoneId,
-};
+use sat_doc::{AudioId, CableId, Document, ModRoute, ModRouteId, ModuleId, Op, Polarity, PortRef, TrackId, ZoneId};
 use serde::{Deserialize, Serialize};
 
 /// A saved group of modules.
@@ -121,7 +119,7 @@ pub fn capture(doc: &Document, ids: &[ModuleId], name: &str) -> Preset {
         .cables
         .values()
         .filter_map(|k| {
-            let Endpoint::Port(to) = &k.to else { return None };
+            let to = &k.to;
             let ((a, pa), (b, pb)) = (at(&k.from)?, at(to)?);
             Some((a, pa, b, pb))
         })
@@ -224,7 +222,7 @@ pub fn place(
     for (a, pa, b, pb) in &preset.cables {
         let (Some((from, fz)), Some((to, tz))) = (port(*a, pa), port(*b, pb)) else { continue };
         if fz == tz || doc.route_reaches(fz, tz) || doc.backward(fz, tz) {
-            ops.push(Op::Connect { id: CableId::new(), from, to: Endpoint::Port(to) });
+            ops.push(Op::Connect { id: CableId::new(), from, to });
         }
     }
     for r in &preset.routes {
