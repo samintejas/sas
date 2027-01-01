@@ -3,9 +3,7 @@
 How Signals is built, tested and rendered. If you only want to make music with it,
 start with the [readme](../README.md) and the [shortcuts](shortcuts.md).
 
-Signals was called sat until January 2027. The crates and the repository keep
-that name. To open a project from then, rename its `name.sat` folder to
-`name.signals` and the `project.sat` inside it to `project.signals`.
+Signals is a code name; the crates are named `sat-*`.
 
 The design lives in two documents: the architecture doc (*sat — architecture
 (Rust)*) and the clickable prototype canvas (*DAW – first design*). This

@@ -364,7 +364,7 @@ fn bundle_round_trip() {
 
 #[test]
 fn rejects_newer_schema_and_foreign_files() {
-    let newer = serde_json::json!({"format": "sat-project", "schema": 999, "doc": {}});
+    let newer = serde_json::json!({"format": "signals-project", "schema": 999, "doc": {}});
     let bytes = zstd_bytes(&newer);
     assert!(matches!(file::from_bytes(&bytes), Err(file::FileError::TooNew(999))));
     let other = serde_json::json!({"format": "nope", "schema": 1, "doc": {}});

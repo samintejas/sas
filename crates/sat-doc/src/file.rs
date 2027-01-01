@@ -19,8 +19,7 @@ use crate::doc::Document;
 
 /// The schema version this build writes.
 pub const SCHEMA: u32 = 6;
-// from when the app was called sat; nobody sees it
-const FORMAT: &str = "sat-project";
+const FORMAT: &str = "signals-project";
 const ZSTD_LEVEL: i32 = 3;
 
 /// Subfolders of a project bundle.
