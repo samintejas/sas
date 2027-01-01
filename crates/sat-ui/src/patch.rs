@@ -1965,7 +1965,7 @@ impl PatchLayout {
         let back = back_cables(doc, &self.wires);
         let far = |path: &BezPath| self.far_from(path, pt);
         let wires = self.wires.iter().map(|w| (far(&self.path_of(doc, w, &back)), Some(w.cable)));
-        let thru = self.thru.iter().map(|(a, b)| (far(&self.around(*a, *b, (0, 1))), None));
+        let thru = self.thru.iter().map(|(a, b)| (far(&self.around(*a, *b, (0, 1, a.y))), None));
         let (d, cable) = wires.chain(thru).min_by(|a, b| a.0.total_cmp(&b.0))?;
         if d > reach {
             return None;
@@ -2013,17 +2013,19 @@ impl PatchLayout {
     }
 
     /// Which of the cables that go round to the same card `w` is, by where
-    /// it goes in, and how many there are: each keeps to a lane of its own.
-    fn lane(&self, doc: &Document, w: &Wire) -> (usize, usize) {
+    /// it goes in, how many there are, and how far down the lowest of them
+    /// starts: each keeps to a lane of its own.
+    fn lane(&self, doc: &Document, w: &Wire) -> (usize, usize, f64) {
         let card = |w: &Wire| self.cards.iter().position(|c| is_end(c, w.to));
         let to = card(w);
         let mates = self.wires.iter().filter(|o| card(o) == to && crosses(doc, o));
-        let (mut at, mut n) = (0, 0);
+        let (mut at, mut n, mut low) = (0, 0, w.from.y);
         for o in mates {
+            low = low.max(o.from.y);
             n += 1;
             at += usize::from((o.to.y, o.from.y, o.cable) < (w.to.y, w.from.y, w.cable));
         }
-        (at, n.max(1))
+        (at, n.max(1), low)
     }
 
     /// The control points of a cable that feeds back, under every card
@@ -2039,24 +2041,62 @@ impl PatchLayout {
         feedback_controls(w.from, w.to, floor + 24.0)
     }
 
-    /// The way sound runs on to the effects: back down to them it goes
-    /// round the cards, between the rows, in lane `i` of `n` (nested, so that
-    /// none crosses another).
-    fn around(&self, a: Point, b: Point, (i, n): (usize, usize)) -> BezPath {
+    /// The way sound runs on to the effects: back down to them it swings
+    /// round the cards and through the gap between the rows, in lane `i` of
+    /// `n` (nested, so that none crosses another; the lowest starts at `low`).
+    fn around(&self, a: Point, b: Point, (i, n, low): (usize, usize, f64)) -> BezPath {
         // just over the card it goes to
         let to = self.cards.iter().find(|c| is_end(c, b));
         let Some(y) = to.map(|c| c.rect.y0 - MARGIN).filter(|y| b.x < a.x && *y > a.y) else {
             return crate::paint::cable_path(a, b);
         };
-        let mut p = BezPath::new();
-        p.move_to(a);
         let step = (12.0 / (n.max(2) - 1) as f64).min(5.0);
         let (up, side) = (i as f64 * step, n.saturating_sub(i + 1) as f64 * step);
-        let (x0, x1, y) = (b.x - 18.0 + side, a.x + 11.0 + side, y - up);
-        for (x, y) in [(x1, a.y), (x1, y), (x0, y), (x0, b.y), (b.x, b.y)] {
-            p.line_to((x, y));
-        }
+        // it sinks a little on its way through the gap
+        let (y0, y1) = (y - up - 5.0, y - up + 5.0);
+        // past the widest card under the one it leaves, short of the next column
+        let beside = || self.cards.iter().map(|c| c.rect).filter(|r| r.y1 > a.y && r.y0 < y0);
+        let edge = beside().filter(|r| r.x0 < a.x).map(|r| r.x1).fold(a.x, f64::max);
+        let room = beside().map(|r| r.x0 - edge).filter(|d| *d > 0.0).fold(f64::MAX, f64::min);
+        // all of them turn from the same height on, side by side
+        let turn = ((y0 - low.min(y0)) * 0.6).min(260.0);
+        // (the patch ends two margins past its last card)
+        let x = edge + (room - 18.0).clamp(10.0, 2.0 * MARGIN - 14.0) + side;
+        let top = Point::new(x, y0 - turn);
+        let back = 24.0 - side;
+        // the widest sweeps at either end that stay clear of the cards
+        let bend = |from: Point, c1: Point, c2: Point, to: Point| vello::kurbo::CubicBez::new(from, c1, c2, to);
+        let leave = |l: f64| {
+            let (c1, c2) = (Point::new(x, y0 - turn * 0.4), Point::new(x - (x - edge + l) * 0.4, y0));
+            bend(top, c1, c2, Point::new(edge - l, y0))
+        };
+        let arrive = |l: f64| bend(Point::new(b.x + l, y1), Point::new(b.x - back, y1), Point::new(b.x - back, b.y), b);
+        let most = (edge - b.x) / 2.0;
+        let widest = |f: &dyn Fn(f64) -> vello::kurbo::CubicBez| {
+            let tries = [240.0, 160.0, 100.0, 60.0, 30.0, 15.0].into_iter().filter(|l| *l <= most);
+            tries.map(f).find(|c| self.clear(c)).unwrap_or_else(|| f(0.0))
+        };
+        // out of the card it leaves, faster where a wider one is under it
+        let fall = |f: f64| bend(a, Point::new(x, a.y), Point::new(x, top.y - (top.y - a.y) * f), top);
+        let fall = [0.3, 0.6].map(fall).into_iter().find(|c| self.clear(c)).unwrap_or_else(|| fall(1.0));
+        let (first, last) = (widest(&leave), widest(&arrive));
+        let mid = first.p3.x.midpoint(last.p0.x);
+        let mut p = BezPath::new();
+        p.move_to(a);
+        p.curve_to(fall.p1, fall.p2, fall.p3);
+        p.curve_to(first.p1, first.p2, first.p3);
+        p.curve_to(Point::new(mid, y0), Point::new(mid, y1), last.p0);
+        p.curve_to(last.p1, last.p2, b);
         p
+    }
+
+    /// Whether `c` runs over no card between its ends, nor close over or
+    /// under one.
+    fn clear(&self, c: &vello::kurbo::CubicBez) -> bool {
+        use vello::kurbo::ParamCurve;
+        (1..32)
+            .map(|t| c.eval(t as f64 / 32.0))
+            .all(|q| !self.cards.iter().any(|k| k.rect.inflate(0.0, 4.0).contains(q)))
     }
 
     /// The zone of the card at `pt`, else the one whose region holds it.
@@ -2371,7 +2411,7 @@ pub fn draw(
             p.text(mid.x, mid.y, "fb", &TextStyle::mono(8.5, col).medium(), Align::Center);
         }
         for (a, b) in &l.thru {
-            p.stroke_path(&l.around(*a, *b, (0, 1)), 2.0, port_color(th, PortKind::Audio));
+            p.stroke_path(&l.around(*a, *b, (0, 1, a.y)), 2.0, port_color(th, PortKind::Audio));
         }
         for w in l.wires.iter().filter(|w| !back.contains(&w.cable)) {
             let col = port_color(th, w.kind);
@@ -2399,7 +2439,7 @@ pub fn draw(
             let col = port_color(th, port_kind(doc, h.port.module, &h.port.port));
             let paths: Vec<BezPath> = match h.cable {
                 Some(k) => l.wires.iter().filter(|w| w.cable == k).map(|w| l.path_of(doc, w, &back)).collect(),
-                None => l.thru.iter().map(|(a, b)| l.around(*a, *b, (0, 1))).collect(),
+                None => l.thru.iter().map(|(a, b)| l.around(*a, *b, (0, 1, a.y))).collect(),
             };
             paths.iter().for_each(|path| p.stroke_path(path, 4.0, col));
         }
@@ -2904,6 +2944,45 @@ fn draw_plugin(p: &mut Painter<'_>, th: &Theme, m: &Module, view: Option<&Plugin
         let at = Point::new(r.x1 - 12.0, r.center().y);
         let ink = if open { c.accent_primary } else { c.text_secondary };
         icons::draw(p, Icon::Expand, Rect::from_center_size(at, (12.0, 12.0)), ink);
+    }
+}
+
+#[cfg(test)]
+mod cable_tests {
+    use super::*;
+    use vello::kurbo::{ParamCurve, PathSeg};
+
+    /// Every cable into the effects of a tidied patch curves all the way,
+    /// with no corner, and runs over no card.
+    #[test]
+    fn sound_curves_into_the_effects_clear_of_the_cards() {
+        let mut doc = crate::demo::demo().doc;
+        let tracks: Vec<TrackId> = doc.tracks.keys().copied().collect();
+        let mut back_left = 0;
+        for track in tracks {
+            for op in tidy(&doc, track) {
+                sat_doc::apply(&mut doc, op).unwrap();
+            }
+            let Some((_, zone)) = grid_kinds(&doc, track).into_iter().next() else { continue };
+            let room = Rect::new(0.0, 0.0, 1200.0, 600.0);
+            let l = layout(&doc, zone, room, &PatchView::default(), None).unwrap();
+            let cabled = l.wires.iter().filter(|w| crosses(&doc, w)).map(|w| (w.from, w.to, l.lane(&doc, w)));
+            for (a, b, lane) in cabled.chain(l.thru.iter().map(|(a, b)| (*a, *b, (0, 1, a.y)))) {
+                back_left += usize::from(b.x < a.x);
+                let segs: Vec<PathSeg> = l.around(a, b, lane).segments().collect();
+                let mut way: Option<Vec2> = None;
+                for s in &segs {
+                    let PathSeg::Cubic(c) = s else { panic!("a straight piece") };
+                    let (from, to) = ((c.p1 - c.p0).normalize(), (c.p3 - c.p2).normalize());
+                    assert!(way.is_none_or(|w| w.dot(from) > 0.999), "a corner at {:?}", c.p0);
+                    way = Some(to);
+                    for q in (1..50).map(|t| c.eval(t as f64 / 50.0)) {
+                        assert!(!l.cards.iter().any(|k| k.rect.contains(q)), "over a card at {q:?}");
+                    }
+                }
+            }
+        }
+        assert!(back_left > 0, "the demo has effects under its instruments");
     }
 }
 
