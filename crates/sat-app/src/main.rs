@@ -2231,9 +2231,11 @@ impl App {
             && let Some(z) = self.history.doc().zones.get(&z)
         {
             let canvas = ShellLayout::new(w, h, &self.dock).arrange;
-            let (zoom, scroll) = patch::fit(self.history.doc(), z.track, canvas.size());
-            // f goes to full size, at the zone it was opened for
-            self.grid_back = (zoom < 1.0).then_some((1.0, self.grid.scroll));
+            let all = patch::fit(self.history.doc(), z.track, canvas.size()).0;
+            let (zoom, scroll) = patch::open(self.history.doc(), z.track, canvas.size());
+            // f goes to full size, at the zone it was opened for, or first
+            // shows what there was no room for
+            self.grid_back = (zoom < 1.0 && zoom == all).then_some((1.0, self.grid.scroll));
             self.grid.zoom = zoom;
             self.grid.scroll = scroll;
         }
@@ -6841,7 +6843,7 @@ impl App {
     }
 
     /// Shows the patch with zone `g` in focus: a patch that was not on
-    /// screen opens with all of it in view, one that was scrolls to the zone.
+    /// screen opens from its start (see [`patch::open`]), one that was scrolls to the zone.
     fn show_grid(&mut self, g: sat_doc::ZoneId) {
         let doc = self.history.doc();
         let Some(track) = doc.zones.get(&g).map(|z| z.track) else { return };
@@ -6853,7 +6855,7 @@ impl App {
             self.grid = PatchView::default();
             self.grid_fit = true;
         }
-        self.grid.scroll = patch::jump(&patch::spans(doc, track), g);
+        self.grid.scroll = patch::jump(doc, g);
         self.go(MainView::Grid(g));
     }
 
@@ -7211,7 +7213,7 @@ impl App {
         {
             return self.zoom_in_at(pt);
         }
-        // a click in another zone's region puts that zone in focus, where it is
+        // a click on another zone's card puts that zone in focus
         if l.canvas.contains(pt)
             && !matches!(hit, PatchHit::Pin(_) | PatchHit::Scope(_) | PatchHit::Look(_))
             && let Some((_, z)) = l.zone_at(self.history.doc(), pt).filter(|(k, _)| *k != l.kind)
@@ -7671,9 +7673,8 @@ impl App {
         let pt = self.grid_layout.as_ref().map_or(self.cursor, |l| l.to_world(self.cursor));
         match d {
             PatchDrag::Cards { from, start } => {
-                let Some(track) = self.grid_layout.as_ref().map(|l| l.track) else { return };
                 // `from` is on the canvas itself, so scrolling on the way counts
-                let ops = patch::drag_ops(self.history.doc(), track, &start, pt + self.grid.scroll - from);
+                let ops = patch::drag_ops(self.history.doc(), &start, pt + self.grid.scroll - from);
                 if !ops.is_empty() {
                     self.edit("move module", ops);
                 }

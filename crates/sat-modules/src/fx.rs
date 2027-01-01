@@ -439,7 +439,8 @@ pub fn insert(doc: &Document, grid: ZoneId, kind: &str) -> (ModuleId, Vec<Op>) {
         // no part of the chain: under it, a follower hearing what comes in
         let row = doc.modules_on(grid).filter(|m| modulates(&m.kind)).map(|m| m.pos);
         let last = row.reduce(|a, b| if b.0 > a.0 { b } else { a });
-        let pos = last.map_or((0.0, 270.0), |(x, y)| (x + 1.6 * STEP, y));
+        let under = fin.map_or((0.0, 270.0), |(_, (x, y))| (x, y + 270.0));
+        let pos = last.map_or(under, |(x, y)| (x + 1.6 * STEP, y));
         let id = add(&mut ops, kind, pos);
         if let Some((fin, _)) = fin.filter(|_| kind == FX_FOLLOWER) {
             let to = PortRef::new(id, "in");

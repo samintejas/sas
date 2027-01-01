@@ -79,7 +79,7 @@ pub(crate) fn play(doc: &mut Document, plays: Vec<(ClipId, ModuleId)>) {
             done(doc, ops);
         }
     }
-    crate::patch::part_all(doc);
+    crate::patch::tidy_all(doc);
 }
 
 /// What plays a demo track.
