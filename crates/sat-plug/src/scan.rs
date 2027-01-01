@@ -114,7 +114,7 @@ pub fn library(path: &str) -> String {
     if !p.is_dir() {
         return path.to_string();
     }
-    let dir = p.join("Contents/MacOS");
+    let dir = p.join("Contents").join("MacOS");
     let named = dir.join(p.file_stem().unwrap_or_default());
     // one that was renamed is the only one there
     let any = || std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()).find(|f| f.is_file());
@@ -243,7 +243,7 @@ mod tests {
     #[test]
     fn the_library_in_a_plugin_folder_is_found_by_name_or_by_being_there() {
         let dir = std::env::temp_dir().join(format!("sat-scan-{}", std::process::id()));
-        let inner = dir.join("My 1.2.clap/Contents/MacOS");
+        let inner = dir.join("My 1.2.clap").join("Contents").join("MacOS");
         std::fs::create_dir_all(&inner).unwrap();
         let path = dir.join("My 1.2.clap").to_string_lossy().into_owned();
         assert_eq!(library(&path), path, "there is none");
