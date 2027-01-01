@@ -81,7 +81,7 @@ the budget the demo set takes, per callback size:
 | Crate | What it does | State |
 |---|---|---|
 | `sat-time` | ticks (960 PPQ), tempo map with step and linear ramps, meter map, quantisation | done |
-| `sat-doc` | entities, `Op` reducer, transactions, undo with gestures, project bundle with migrations | done |
+| `sat-doc` | entities, `Op` reducer, transactions, undo with gestures, project bundle | done |
 | `sat-dsp` | oscillators (polyBLEP), state-variable filter, ADSR, noise, drum voices, gain and pan laws, biquads, eq, compressor, delay, reverb, saturation, limiter, time stretching and pitch shifting, notes from audio | in progress |
 | `sat-engine` | flat schedule, mixer strips, test synth, patchable voice instrument, drum synth, sampler, audio clip playback with fades and crossfades, session clip launching, fx chains, automation, loop, lock-free commands, schedule swap with state carry-over, offline render | done (single-threaded) |
 | `sat-compile` | document → schedule: track tree, solo, sends, placements and looping clips, audio clip comps, instrument patches, samplers and fx chains from their grids, live parameter mapping, offline render with tail, stems | done |
@@ -89,8 +89,8 @@ the budget the demo set takes, per callback size:
 | `sat-modules` | built-in modules and their parameter specs: source modules (which editor each opens, the euclid generator, the drum kit, the hand-edit layer), instrument and fx modules, the default voice patch, fx chains and insertion, patching rules | in progress |
 | `sat-theme` | Dots design tokens (`assets/dots/tokens.json`) generated into a Rust `Palette`, the app's themes (`Look`), plus spacing, radius and type scales | done |
 | `sat-ui` | vello + parley painter, top bar, arrange view, source grid, piano roll, step editors, mixer, shared controls (faders, knobs, meters), hit-testing, headless GPU rendering | in progress |
-| `sat-plug` | CLAP and VST3 hosting: host processes, the shared-memory block exchange with a time budget, notes and song position, plugin windows, crash and hang detection, finding installed plugins, the test plugins | in progress |
-| `sat-testplug` | the test plugins as a `.clap` and `.vst3` library | done |
+| `sat-plug` | CLAP hosting: host processes, the shared-memory block exchange with a time budget, notes and song position, plugin windows, crash and hang detection, finding installed plugins, the test plugins | in progress |
+| `sat-testplug` | the test plugins as a `.clap` library | done |
 | `sat-app` | the `signals` binary: winit window, vello surface, cpal output running the engine, mixing gestures with undo, open / save / autosave, WAV and stem export (also headless), MIDI file import and export | in progress |
 
 ## How each part works
@@ -99,7 +99,7 @@ Phase 1 (headless core) is done; its gate passes single-threaded (see below).
 Phase 2 (shell + arrange) is done: the app opens, plays, mixes and saves a
 project file end to end. Phase 3 (source grid) is done: notes are edited
 in the piano roll or the euclid sequencer (any number of lanes, with hand
-edits over them; it replaced the drum sequencer) and heard while the set plays, and each track's source grid shows its
+edits over them) and heard while the set plays, and each track's source grid shows its
 modules. Every clip owns its note modules: a new clip or a copy gets its own to
 change, while the instrument and the effects belong to the track.
 Note processors (transpose, scale, chord, arp, chance, velocity, merge) chain
@@ -202,11 +202,11 @@ output clocks, so it no longer crackles when their buffer sizes differ, and
 audio clips fade out over 5 ms when the transport stops in them. Phase 6 is
 done.
 
-Phase 7 (plugins): CLAP and VST3 instruments and effects. The browser's plugins
+Phase 7 (plugins): CLAP instruments and effects. The browser's plugins
 folder lists the installed ones (found in the usual folders and in
 `CLAP_PATH`, in the background and remembered between runs), by instruments
 and effects; "add a plugin file…", or dropping one on the window, takes one from
-anywhere else. One installed in both formats is listed once, as CLAP. A plugin is a
+anywhere else. A plugin is a
 module in the patch like any other. An instrument plays the track's notes
 with their bends, pressure and slide, takes the place of a synth patch, and
 sits beside samplers; effects go anywhere in the fx. "window" on the card
@@ -223,8 +223,8 @@ and the set carries on. A plugin that crashes or hangs leaves its module
 silent and says so on its card, while the rest of the set keeps playing;
 click it to start it again as it was. The `sat-testplug` crate builds test
 plugins (a gain that panics, aborts, hangs or leaks on request, and a small
-synth with a window) as a real `.clap` library, which is a small VST3 synth
-too; the CLAP ones are also built into the host as `builtin:crash-test` and `builtin:synth-test`.
+synth with a window) as a real `.clap` library;
+they are also built into the host as `builtin:crash-test` and `builtin:synth-test`.
 A plugin's state is a file named after its contents, and the document holds
 the name; projects keep the states they use in the bundle's `plugins/`
 folder. Export and freeze render through hosts of their own, started for the
@@ -341,11 +341,11 @@ Each phase ends with a gate you can run.
 1. **Core model + engine** (headless): `sat-doc`, `sat-time`, `sat-engine`, golden-render tests.
    Gate: 64 test tracks inside budget, zero allocations.
 2. **Shell + arrange**: app shell, timeline, mixer, groups, loop, autosave. Gate: open, play and mix a project file end to end.
-3. **Source grid**: modules, clip dock, patterns, piano roll, drum seq, euclid. Gate: edit a clip in the bottom panel and hear it change.
+3. **Source grid**: modules, clip dock, patterns, piano roll, euclid. Gate: edit a clip in the bottom panel and hear it change.
 4. **Instrument + fx grids**: built-in synth, sampler and fx modules, macros. Gate: a full song made with built-in modules only.
 5. **Session + recording**: scenes, recorder module, takes, comps, fades, crossfades. Gate: record, comp and crossfade a vocal.
 6. **Generative + export**: seeded generators, hand-edit layer, freeze, offline render. Gate: export matches the last playback sample for sample.
-7. **Plugin hosting** (CLAP and VST3). Gate: a plugin crash leaves the set playing.
+7. **Plugin hosting** (CLAP). Gate: a plugin crash leaves the set playing.
 
 ## The document in one paragraph
 

@@ -1,7 +1,7 @@
 //! A small project shaped like the design prototype's arrange view (the
 //! first demo song): a fixed fixture the tests are written against, so the
 //! demo song can change without moving them. It has one of most things: a
-//! drum sequencer on a drum rack, a voice-patch bass with macros, a euclid
+//! step sequencer on a drum rack, a voice-patch bass with macros, a euclid
 //! with hand edits, a turing generator, pads, a chord builder, a sampler,
 //! comped vocal takes, sends, returns, lanes and sections.
 
@@ -27,6 +27,53 @@ struct B {
     /// Counts the fixed ids handed out, so clips and sources keep their ids
     /// (and generators their seeds) from one run to the next.
     ids: u128,
+    /// The source each clip plays.
+    plays: Vec<(ClipId, ModuleId)>,
+}
+
+/// Gives every clip its own copy of the source it `plays`, cabled into its
+/// track's instrument. A euclid with notes written on it becomes a step
+/// sequencer with a row for each pad of the track's drum rack (or of the
+/// usual kit), then one for each other note.
+pub(crate) fn play(doc: &mut Document, plays: Vec<(ClipId, ModuleId)>) {
+    use sat_modules::{EUCLID, euclid, rack};
+    fn done(doc: &mut Document, ops: Vec<Op>) {
+        for op in ops {
+            apply(doc, op).expect("demo ops are valid");
+        }
+    }
+    // the euclids with notes, and every note on each
+    let mut steps: std::collections::BTreeMap<ModuleId, Vec<u8>> = Default::default();
+    for ((m, _), p) in doc.patterns.iter().filter(|((m, _), _)| doc.modules[m].kind == EUCLID) {
+        if !p.notes.is_empty() {
+            steps.entry(*m).or_default().extend(p.notes.iter().map(|n| n.pitch));
+        }
+    }
+    for (module, mut more) in steps {
+        let track = doc.zones[&doc.modules[&module].zone].track;
+        let mut rows: Vec<u8> = match rack::of_track(doc, track) {
+            Some(r) => rack::pads(r).iter().map(|p| p.note).collect(),
+            None => rack::KIT.iter().map(|k| k.0).collect(),
+        };
+        more.retain(|p| !rows.contains(p));
+        more.sort_unstable_by(|a, b| b.cmp(a));
+        more.dedup();
+        rows.extend(more);
+        done(doc, euclid::step_rows(module, &rows));
+        for (clip, _) in plays.iter().filter(|p| p.1 == module) {
+            let notes: Vec<Note> = doc.patterns[&(module, *clip)].notes.iter().copied().collect();
+            let mut ops = vec![Op::WritePattern { module, clip: *clip, notes: Vector::new() }];
+            ops.extend(euclid::write_notes(doc, module, *clip, &notes));
+            done(doc, ops);
+        }
+    }
+    for (clip, module) in plays {
+        let mut ops = sat_modules::feed_ops(doc, doc.clips[&clip].track, module);
+        ops.push(Op::SetClipSource { clip, module, on: true });
+        done(doc, ops);
+    }
+    sat_modules::own::settle_in(doc);
+    crate::patch::part_all(doc);
 }
 
 /// What plays a demo track.
@@ -201,19 +248,17 @@ impl B {
         play_bars: i64,
     ) -> ClipId {
         let id = ClipId::from_u128(self.fixed_id());
-        self.ops.extend([
-            Op::AddClip {
-                id,
-                track,
-                name: name.into(),
-                color: Color(color),
-                length: bars(len_bars),
-                looped: true,
-                seed: 1,
-            },
-            Op::Connect { id: CableId::new(), from: PortRef::new(seq, "notes"), to: Endpoint::Inlet(id) },
-            Op::WritePattern { module: seq, clip: id, notes: Vector::from(notes) },
-        ]);
+        self.ops.push(Op::AddClip {
+            id,
+            track,
+            name: name.into(),
+            color: Color(color),
+            length: bars(len_bars),
+            looped: true,
+            seed: 1,
+        });
+        self.ops.push(Op::WritePattern { module: seq, clip: id, notes: Vector::from(notes) });
+        self.plays.push((id, seq));
         // no bars to play: a clip for the session only
         if play_bars > 0 {
             self.ops.push(Op::AddPlacement {
@@ -321,9 +366,9 @@ const PADS: &[(&str, &str, f32)] = &[
 /// Builds the fixture project.
 pub fn fixture() -> Demo {
     let mut doc = Document::new(42);
-    let mut b = B { ops: Vec::new(), ids: 0 };
+    let mut b = B { ops: Vec::new(), ids: 0, plays: Vec::new() };
     let rhythm = b.group("rhythm", 0, 0);
-    let (drums, dseq) = b.track_with("drums", 0, Some(rhythm), Ins::Drums, sat_modules::DRUM_SEQ, "drum seq");
+    let (drums, dseq) = b.track_with("drums", 0, Some(rhythm), Ins::Drums, sat_modules::EUCLID, "euclid");
     let kick = |bars: i64| -> Vec<Note> {
         (0..bars * 4)
             .flat_map(|q| {
@@ -391,14 +436,8 @@ pub fn fixture() -> Demo {
     }
     let eclip = b.clip(perc, eseq, "euclid", 2, 1, Vec::new(), 4, 8);
     // hand edits over the generator: one hit taken out, one added
-    b.ops.push(Op::SetOverrides {
-        module: eseq,
-        clip: eclip,
-        overrides: Overrides {
-            added: Vector::unit(Note { len: Ticks(72), ..n(3, 1, 72, 0.55) }),
-            removed: [(Ticks::sixteenths(9), 72u8)].into_iter().collect(),
-        },
-    });
+    let steps = [Step { force: 1, ..Step::at(0, 3) }, Step { force: -1, ..Step::at(0, 9) }];
+    b.ops.push(Op::SetSteps { module: eseq, clip: eclip, steps: steps.into_iter().collect() });
 
     let tops = b.group("tops", 6, 1);
     let (keys, kseq) = b.track("keys", 6, Some(tops), Ins::Patch(PADS));
@@ -626,8 +665,6 @@ pub fn fixture() -> Demo {
             apply(&mut doc, op).expect("demo ops are valid");
         }
     }
-    // built with the old drum sequencer: converted like an old project
-    sat_modules::upgrade::upgrade(&mut doc);
-    crate::patch::part_all(&mut doc);
+    play(&mut doc, b.plays);
     Demo { doc, selected, sounds }
 }

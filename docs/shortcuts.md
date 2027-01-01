@@ -78,7 +78,7 @@ where this says Ctrl. Back to the [readme](../README.md).
 | right-click a clip | its settings, duplicate (into the next empty slot), duplicate linked, make unique, rename, colour, loop, remove from the slot, delete |
 | drag a clip to another slot of its track (Alt: a copy of its own) | a linked copy there |
 | drag a clip or a piece of one between the arrangement and the launcher | onto a slot: it plays there too, and the arrangement stays as it is (a whole clip is the same clip in both, a piece becomes a clip of its own); onto the timeline: placed there |
-| a clip with no copy left in the launcher or the arrangement | is gone from the song; undo or paste brings it back. Projects from before with unused clips open with them in empty launcher slots |
+| a clip with no copy left in the launcher or the arrangement | is gone from the song; undo or paste brings it back |
 | drag a scene's name onto the timeline | the scene goes into the song as a section with its name: every clip of it plays for eight bars (or as long as its longest clip takes to come around past them). It lands between two sections, at a bar line, or at the song's end; what was there moves later |
 
 ## Arrangement

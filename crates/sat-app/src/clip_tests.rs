@@ -162,22 +162,6 @@ fn an_empty_slot_takes_a_new_clip_and_delete_removes_it() {
     assert!(!app.history.doc().clips.contains_key(&made));
 }
 
-#[test]
-fn projects_with_unused_clips_open_with_them_in_the_launcher() {
-    let d = sat_ui::demo::demo();
-    let mut doc = d.doc;
-    let id = doc.placements.values().next().unwrap().clip;
-    let gone: Vec<PlacementId> = doc.placements.values().filter(|p| p.clip == id).map(|p| p.id).collect();
-    gone.iter().for_each(|p| {
-        doc.placements.remove(p);
-    });
-    doc.slots = doc.slots.into_iter().filter(|(_, c)| *c != id).collect();
-    let app = app(doc.clone(), d.sounds);
-    assert_eq!(app.history.doc().clips, doc.clips);
-    assert_eq!(app.history.doc().slots.values().filter(|c| **c == id).count(), 1);
-    assert!(app.notice.as_ref().unwrap().0.starts_with("1 unused clip moved"));
-}
-
 /// Two recordings on one track, cut and moved: the second warped, faded and
 /// louder.
 fn audio() -> (App, TrackId, Vec<PlacementId>) {

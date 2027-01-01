@@ -58,6 +58,8 @@ struct B {
     /// Counts the fixed ids handed out, so clips and sources keep their ids
     /// (and generators their seeds) from one run to the next.
     ids: u128,
+    /// The source each clip plays.
+    plays: Vec<(ClipId, ModuleId)>,
 }
 
 impl B {
@@ -244,19 +246,17 @@ impl B {
         at: &[(i64, i64)],
     ) -> ClipId {
         let id = ClipId::from_u128(self.fixed_id());
-        self.ops.extend([
-            Op::AddClip {
-                id,
-                track,
-                name: name.into(),
-                color: Color(color),
-                length: bars(len_bars),
-                looped: true,
-                seed: 1,
-            },
-            Op::Connect { id: CableId::new(), from: PortRef::new(seq, "notes"), to: Endpoint::Inlet(id) },
-            Op::WritePattern { module: seq, clip: id, notes: Vector::from(notes) },
-        ]);
+        self.ops.push(Op::AddClip {
+            id,
+            track,
+            name: name.into(),
+            color: Color(color),
+            length: bars(len_bars),
+            looped: true,
+            seed: 1,
+        });
+        self.ops.push(Op::WritePattern { module: seq, clip: id, notes: Vector::from(notes) });
+        self.plays.push((id, seq));
         self.place(id, at);
         id
     }
@@ -709,7 +709,7 @@ pub fn bar_secs() -> f32 {
 /// Builds the demo project.
 pub fn demo() -> Demo {
     let mut doc = Document::new(42);
-    let mut b = B { ops: Vec::new(), ids: 0 };
+    let mut b = B { ops: Vec::new(), ids: 0, plays: Vec::new() };
     let mut sounds = sat_disk::Pool::new();
     let snd = demo_sounds::sounds(bar_secs());
     let mut pool = |b: &mut B, id: u128, name: &str, s: &sat_disk::Sample| -> AudioId {
@@ -722,7 +722,7 @@ pub fn demo() -> Demo {
 
     // ---- drums: a big rock kit in half time, a chopped breakbeat at full speed
     let drums = b.group("drums", 0, None);
-    let (kit, kseq, kins) = b.track("kit", 0, Some(drums), Some((sat_modules::DRUM_SEQ, "drum seq")));
+    let (kit, kseq, kins) = b.track("kit", 0, Some(drums), Some((sat_modules::EUCLID, "euclid")));
     let kit_snd = pool(&mut b, 0xa0, "rock kit", &snd.rock);
     let sampler = b.module(
         kins,
@@ -776,7 +776,7 @@ pub fn demo() -> Demo {
     let k_build = b.clip(kit, kseq, "kit build", 0, 4, build, &[(32, 4), (68, 4)]);
     let k_end = b.clip(kit, kseq, "kit end", 0, 1, vec![n(0, 1, crash, 1.0), n(0, 1, kick, 1.0)], &[(88, 1)]);
 
-    let (brk, xseq, xins) = b.track("breakbeat", 2, Some(drums), Some((sat_modules::DRUM_SEQ, "drum seq")));
+    let (brk, xseq, xins) = b.track("breakbeat", 2, Some(drums), Some((sat_modules::EUCLID, "euclid")));
     let break_snd = pool(&mut b, 0xa1, "break kit", &snd.kit);
     let breaker = b.module(
         xins,
@@ -1603,9 +1603,7 @@ pub fn demo() -> Demo {
     for op in b.ops {
         apply(&mut doc, op).expect("demo ops are valid");
     }
-    // built with the old drum sequencer: converted like an old project
-    sat_modules::upgrade::upgrade(&mut doc);
-    crate::patch::part_all(&mut doc);
+    crate::fixture::play(&mut doc, b.plays);
     Demo { doc, selected, sounds }
 }
 
