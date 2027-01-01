@@ -454,12 +454,14 @@ struct Passes {
     first: u64,
     /// There are more.
     looped: bool,
+    /// They are a launched clip's: each lies where the first does.
+    session: bool,
 }
 
 impl Passes {
     fn placed(doc: &Document, p: &Placement) -> Passes {
         let looped = doc.clips.get(&p.clip).is_some_and(|c| c.looped);
-        Passes { first: sat_modules::dice::first_pass(doc, p), looped }
+        Passes { first: sat_modules::dice::first_pass(doc, p), looped, session: false }
     }
 }
 
@@ -1920,7 +1922,7 @@ fn live_notes(
     passes: &Passes,
     line: &Line,
     shares: &Shares,
-    step: Option<i64>,
+    step: Option<live::Steps>,
     book: &mut CurveBook,
 ) -> Option<Running> {
     let (knobs, first) = shares.live(p.clip, line.source)?;
@@ -2011,7 +2013,8 @@ fn clocked_parts(
         let Some(m) = sat_modules::clocked::clocked_by(doc, source) else { continue };
         let Some(clock) = shares.clock(m) else { continue };
         let step = sat_modules::clocked::step_len(doc, m).0;
-        if let Some(live) = live_notes(doc, p, passes, line, shares, Some(step), book) {
+        let steps = live::Steps { len: step, round: passes.session.then_some(len) };
+        if let Some(live) = live_notes(doc, p, passes, line, shares, Some(steps), book) {
             let (from, until) = (at(p.start), at(p.start + p.length));
             let long = at(p.start + Ticks(step)) - from;
             let live = Some(live);
@@ -2116,7 +2119,7 @@ fn session_clips(
                 offset: Ticks::ZERO,
                 length: Ticks(c.length.0 * passes as i64),
             };
-            let all = Passes { first: 0, looped: true };
+            let all = Passes { first: 0, looped: true, session: true };
             let lines = link.wiring.lines(doc, c.id);
             let events = placed_notes(doc, &p, &all, shares, &lines, &at, &home, book);
             let clocked = clocked_parts(doc, &p, &all, shares, &lines, &at, &home, book);

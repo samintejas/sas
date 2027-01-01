@@ -2381,7 +2381,8 @@ pub fn draw(
             match (fcol, chain.is_empty() || !in_source) {
                 (Some(fc), false) => {
                     // a source's notes into the instrument count when it plays
-                    let into = chain.contains(&k.to.module) || doc.modules.get(&k.to.module).is_some_and(|m| m.zone == k.zone);
+                    let into =
+                        chain.contains(&k.to.module) || doc.modules.get(&k.to.module).is_some_and(|m| m.zone == k.zone);
                     if into && chain.contains(&k.from.module) {
                         p.cable(w.from, w.to, 3.5, fc.alpha(0.35), false);
                         p.cable(w.from, w.to, 2.0, col, w.kind == PortKind::Mod);

@@ -83,25 +83,24 @@ pub(crate) struct Register {
     bits: u32,
 }
 
+/// What a phrase drifts by the `cycle`th time round: its dice, and the
+/// rounds it has drifted. After so many (the way there is walked each time)
+/// it starts from the phrase again, and drifts another way.
+pub(crate) fn drift(dice: u64, cycle: u64) -> (u64, u64) {
+    const ROUNDS: u64 = 256;
+    let far = match cycle / ROUNDS {
+        0 => 0,
+        far => mix(far),
+    };
+    (dice ^ far, cycle % ROUNDS)
+}
+
 /// splitmix64: the generator's random numbers.
 pub(crate) fn mix(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
-}
-
-/// What the flips of a phrase the `cycle`th time round are drawn from, on
-/// top of its seed, and the rounds behind it. After so many rounds (the way
-/// there is walked each time) it starts from the phrase again, and drifts
-/// another way.
-pub(crate) fn rounds(cycle: u64) -> (u64, u64) {
-    const ROUNDS: u64 = 256;
-    let dice = match cycle / ROUNDS {
-        0 => 0,
-        far => mix(far),
-    };
-    (dice, cycle % ROUNDS)
 }
 
 impl Params {
@@ -163,8 +162,7 @@ impl Params {
     /// back to its first place each time round, so what did not flip stays
     /// where it was.
     pub fn drifted(&self, n: usize, seed: u64, dice: u64, rounds: u64) -> Vec<Step> {
-        let mut reg = self.register(seed, dice);
-        (0..rounds).for_each(|_| self.round(&mut reg, n));
+        let mut reg = self.round(n, seed, dice, rounds);
         (0..n)
             .map(|_| {
                 let s = self.read(&reg);
@@ -174,21 +172,30 @@ impl Params {
             .collect()
     }
 
-    /// The register `seed` starts with, its flips drawn from `dice`.
-    pub(crate) fn register(&self, seed: u64, dice: u64) -> Register {
-        Register { rng: mix(dice), bits: mix(seed) as u32 & self.mask() }
-    }
-
-    /// Plays a round of `n` steps and goes back to where it began.
-    pub(crate) fn round(&self, r: &mut Register, n: usize) {
+    /// The register at the start of a round of `n` steps, `rounds` after the
+    /// phrase began (see [`Params::drifted`]).
+    pub(crate) fn round(&self, n: usize, seed: u64, dice: u64, rounds: u64) -> Register {
+        let mut reg = Register { rng: mix(dice), bits: mix(seed) as u32 };
         if self.change > 0.0 {
-            (0..n).for_each(|_| self.turn(r));
-            let len = self.steps.clamp(2, 32);
-            let by = n % len;
-            r.bits = ((r.bits >> by) | r.bits.checked_shl((len - by) as u32).unwrap_or(0)) & self.mask();
+            for _ in 0..rounds {
+                (0..n).for_each(|_| self.turn(&mut reg));
+                self.home(n, &mut reg);
+            }
         }
+        reg
     }
 
+    /// Turns the register back to where a round of `n` steps began.
+    pub(crate) fn home(&self, n: usize, r: &mut Register) {
+        let len = self.steps.clamp(2, 32);
+        let by = n % len;
+        let low = r.bits & self.mask();
+        let back = (low >> by) | low.checked_shl((len - by) as u32).unwrap_or(0);
+        r.bits = (r.bits & !self.mask()) | (back & self.mask());
+    }
+
+    /// The bits that go round: those above stay as they are, for when there
+    /// are more steps.
     fn mask(&self) -> u32 {
         let len = self.steps.clamp(2, 32);
         if len == 32 { u32::MAX } else { (1u32 << len) - 1 }
@@ -212,7 +219,8 @@ impl Params {
         let top = (r.bits >> (self.steps.clamp(2, 32) - 1)) & 1;
         r.rng = mix(r.rng);
         let flip = ((r.rng >> 40) as f32 / (1u64 << 24) as f32) < self.change;
-        r.bits = ((r.bits << 1) | (top ^ flip as u32)) & self.mask();
+        let low = ((r.bits << 1) | (top ^ flip as u32)) & self.mask();
+        r.bits = (r.bits & !self.mask()) | low;
     }
 
     /// The notes for a clip of length `len` from `seed`.

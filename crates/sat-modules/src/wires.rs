@@ -357,10 +357,8 @@ pub fn starters(doc: &Document, zone: ZoneId) -> (Vec<PortRef>, bool) {
     let opened = |ok: &dyn Fn(&Module, &str) -> bool| {
         let (mut out, mut any) = (Vec::new(), false);
         let mut seen: Vec<ModuleId> = Vec::new();
-        let mut look: Vec<&Cable> = doc
-            .cables_on(zone)
-            .filter(|k| doc.modules.get(&k.to.module).is_some_and(|m| ok(m, &k.to.port)))
-            .collect();
+        let mut look: Vec<&Cable> =
+            doc.cables_on(zone).filter(|k| doc.modules.get(&k.to.module).is_some_and(|m| ok(m, &k.to.port))).collect();
         while let Some(k) = look.pop() {
             let Some(from) = doc.modules.get(&k.from.module) else { continue };
             if gives_notes(&from.kind) {
@@ -428,7 +426,9 @@ impl Heard {
     pub fn notes_at(&self, doc: &Document, clip: ClipId, cycle: u64) -> Vec<Note> {
         let mut notes = crate::ring_notes_at(doc, self.module, self.ring, clip, cycle);
         if let Some(m) = self.pitch {
-            tie(&mut notes, &crate::effective_notes_at(doc, m, clip, cycle), |n, o| n.pitch = o.map_or(60, |o| o.pitch));
+            tie(&mut notes, &crate::effective_notes_at(doc, m, clip, cycle), |n, o| {
+                n.pitch = o.map_or(60, |o| o.pitch)
+            });
         }
         if let Some(m) = self.vel {
             let other = crate::effective_notes_at(doc, m, clip, cycle);

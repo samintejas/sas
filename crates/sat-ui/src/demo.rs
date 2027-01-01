@@ -18,8 +18,7 @@ use sat_modules::fx::{
     TREMOLO, UTILITY,
 };
 use sat_modules::instrument::{
-    ADSR, ATTEN, BASS_808, CV_MIX, FILTER, FM_OP, FOLD, LFO, MIXER, SAMPLER, SLEW, STRING, UNISON, VCA, VCO,
-    VOICE_OUT,
+    ADSR, ATTEN, BASS_808, CV_MIX, FILTER, FM_OP, FOLD, LFO, MIXER, SAMPLER, SLEW, STRING, UNISON, VCA, VCO, VOICE_OUT,
 };
 
 use crate::demo_sounds::{self, pad};

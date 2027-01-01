@@ -57,7 +57,7 @@ pub struct SessionClip {
     /// What a clock plays while the clip does, counted from its start,
     /// through all the passes.
     pub clocked: Vec<Clocked>,
-    /// What is worked out as it plays, from its start.
+    /// What is worked out as it plays, each time round from its start.
     pub live: Vec<LivePart>,
 }
 
@@ -74,10 +74,9 @@ impl SessionClip {
         (0..self.len).contains(&rel).then(|| first.rem_euclid(all) + rel)
     }
 
-    /// Which pass through it sample `t` is in, launched as `p`.
-    fn pass(&self, t: i64, p: Playing) -> u64 {
-        let round = if self.looped { (t - p.start).div_euclid(self.len) } else { 0 };
-        (p.pass as i64 + round).max(0) as u64
+    /// Which time round it is at sample `t`, launched as `p`.
+    fn round(&self, t: i64, p: Playing) -> i64 {
+        p.pass as i64 + (t - p.start).div_euclid(self.len)
     }
 }
 
@@ -479,13 +478,12 @@ impl Sequencer {
             }
             (true, Some(p)) => {
                 let c = &mut self.clips[p.clip];
-                let rel = if c.looped { (t - p.start).rem_euclid(c.len) } else { t - p.start };
-                let cycle = c.pass(t, p);
-                if (0..c.len).contains(&rel) {
+                if let Some(at) = c.at(t, p) {
+                    let (rel, cycle) = (at % c.len, c.round(t, p).max(0) as u64);
                     to = to.min(t + c.len - rel);
-                    for p in &mut c.live {
+                    for l in &mut c.live {
                         let mut out = |e: NoteEvent| wait(waiting, due, t + e.at - rel, e);
-                        p.notes.0.play(knob, cycle, rel, rel + to - t, fresh || rel == 0, &mut out);
+                        l.notes.0.play(knob, cycle, rel, rel + to - t, fresh || rel == 0, &mut out);
                     }
                 }
             }
@@ -502,8 +500,8 @@ impl Sequencer {
             (true, Some(p)) => {
                 let c = &mut self.clips[p.clip];
                 let Some(at) = c.at(t, p) else { return self.quiet() };
-                // (the passes of whole rounds are behind `at`)
-                let cycle = c.pass(t, p) - (at / c.len) as u64;
+                // (the place counts the passes worked out ahead already)
+                let cycle = (c.round(t, p) - at / c.len).max(0) as u64;
                 (&mut c.clocked, at, c.len * (p.pass % c.passes) as i64, cycle)
             }
             (true, None) => return self.quiet(),
@@ -864,7 +862,13 @@ mod tests {
             notes: (0..6).map(|k| (k, ev(0, 60 + k as u8))).collect(),
             ..steps(0, 60, 0, true)
         };
-        next.set_clips(vec![SessionClip { key: 3, events: vec![], clocked: vec![steps], ..clip(3, true) }]);
+        next.set_clips(vec![SessionClip {
+            key: 3,
+            events: vec![],
+            clocked: vec![steps],
+            live: vec![],
+            ..clip(3, true)
+        }]);
         next.launch(Some(3), LaunchAt { at: 200, start: 200, pass: 1 });
         let got: Vec<u8> = pulsed(&mut next, 200, 230, &[200, 210, 220], &[]).iter().map(|x| x.1).collect();
         assert_eq!(got, [62, 63, 64]);

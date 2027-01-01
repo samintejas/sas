@@ -764,15 +764,20 @@ fn sort(v: &mut [Note]) {
 /// reseeds each time round. Another take rolls others (see
 /// [`sat_doc::Performance`]).
 pub fn seed_for(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64) -> u64 {
-    turing::mix(dice_for(doc, module, clip) ^ turing::mix(cycle.wrapping_add(0x5eed))) ^ dice::salt(doc)
+    phrase_seed(doc, module, clip, cycle) ^ dice::salt(doc)
 }
 
-/// [`seed_for`] the first time round, the same in every take.
-fn phrase_seed(doc: &Document, module: ModuleId, clip: ClipId) -> u64 {
-    turing::mix(dice_for(doc, module, clip) ^ turing::mix(0x5eed))
+/// [`seed_for`], the same in every take.
+fn phrase_seed(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64) -> u64 {
+    roll(dice_for(doc, module, clip), cycle)
 }
 
-/// [`seed_for`] before the loop count and the take are rolled in.
+/// The dice of one time round.
+pub(crate) fn roll(dice: u64, cycle: u64) -> u64 {
+    turing::mix(dice ^ turing::mix(cycle.wrapping_add(0x5eed)))
+}
+
+/// [`phrase_seed`] before the loop count is rolled in.
 pub(crate) fn dice_for(doc: &Document, module: ModuleId, clip: ClipId) -> u64 {
     let c = doc.clips.get(&clip).map_or(0, |c| c.seed);
     let ids = (doc.dice_of(clip).0.as_u128() as u64) ^ ((module.0.as_u128() >> 64) as u64).rotate_left(17);
@@ -819,9 +824,9 @@ fn turing_steps(doc: &Document, m: &Module, clip: ClipId, cycle: u64, n: usize) 
     if p.reseed {
         return p.sequence(n, seed_for(doc, m.id, clip, cycle));
     }
-    let seed = phrase_seed(doc, m.id, clip);
-    let (dice, rounds) = turing::rounds(cycle);
-    p.drifted(n, seed, seed ^ dice::salt(doc) ^ dice, rounds)
+    let seed = phrase_seed(doc, m.id, clip, 0);
+    let (dice, rounds) = turing::drift(seed ^ dice::salt(doc), cycle);
+    p.drifted(n, seed, dice, rounds)
 }
 
 /// The notes a module produces for a clip before hand edits: its generator's

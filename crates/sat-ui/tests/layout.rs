@@ -1282,11 +1282,8 @@ fn what_splits_notes_has_the_colour_of_the_note_modules() {
     let mut d = sat_ui::demo::demo();
     let track = d.doc.clips[&d.selected].track;
     let zone = d.doc.tracks[&track].instrument_zone.unwrap();
-    let kinds = [
-        (ins::NOTE_SPLIT, ZoneKind::Source),
-        (ins::SAMPLER, ZoneKind::Instrument),
-        (ins::LFO, ZoneKind::Instrument),
-    ];
+    let kinds =
+        [(ins::NOTE_SPLIT, ZoneKind::Source), (ins::SAMPLER, ZoneKind::Instrument), (ins::LFO, ZoneKind::Instrument)];
     let ids = kinds.map(|(kind, _)| {
         let (id, op) = sat_modules::add_module(&d.doc, zone, kind, (0.0, 0.0));
         sat_doc::apply(&mut d.doc, op).unwrap();

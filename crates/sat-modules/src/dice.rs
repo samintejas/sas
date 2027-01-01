@@ -9,7 +9,7 @@
 use sat_doc::sat_time::{PPQ, Ticks};
 use sat_doc::{Clip, ClipId, Document, Module, Note, Placement};
 
-use crate::{TURING, live, notefx, turing};
+use crate::{TURING, notefx, turing};
 
 /// Most times round a launched clip's notes are worked out ahead.
 const MAX_PASSES: usize = 64;
@@ -56,12 +56,11 @@ pub fn passes(doc: &Document, clip: ClipId) -> u32 {
     ((AHEAD / c.length.0.max(1)) as usize).clamp(MIN_PASSES, MAX_PASSES) as u32
 }
 
-/// Does a note source of `clip` that is worked out ahead play something else
-/// each time round?
+/// Does a note source of `clip` play something else each time round?
 fn varies(doc: &Document, clip: &Clip) -> bool {
     let Some(zone) = doc.tracks.get(&clip.track).and_then(|t| t.source_zone) else { return false };
     doc.modules_on(zone)
-        .filter(|m| doc.in_clip(m.id, clip.id) && live::knobs(doc, clip.id, m.id).is_empty())
+        .filter(|m| doc.in_clip(m.id, clip.id))
         .any(|m| crate::reseeds(doc, m.id) || crate::effective_notes(doc, m.id, clip.id).iter().any(|n| n.chance < 1.0))
 }
 

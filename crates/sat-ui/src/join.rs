@@ -16,8 +16,8 @@ use sat_doc::sat_time::{PPQ, Ticks};
 use sat_doc::*;
 use sat_modules::PIANO_ROLL;
 use sat_modules::clocked::{CLOCK, RESET};
-use sat_modules::wires::{self, Heard, Sig};
 use sat_modules::notefx::{CHORD, GROOVE, SCALE, TRANSPOSE, VELOCITY};
+use sat_modules::wires::{self, Heard, Sig};
 
 use crate::arrange_edit::{Batch, crop, cut_points, level_at, with_room};
 use crate::session::ColKey;

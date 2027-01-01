@@ -60,22 +60,27 @@ enum Kind {
     Thru,
 }
 
-/// The phrase a turing is on: the seed it starts from, what its flips are
-/// drawn from, and the rounds behind it, of so many steps each.
+/// Where a turing is.
+#[derive(Debug, Clone, Default)]
+struct Turning {
+    now: Option<Round>,
+}
+
+/// A turing's register at step `at` of a round, and as the round began.
+#[derive(Debug, Clone, Copy)]
+struct Round {
+    what: Drift,
+    start: turing::Register,
+    at: usize,
+    reg: turing::Register,
+}
+
+/// Which round: of what phrase, with what dice, and how many came before.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Phrase {
+struct Drift {
     seed: u64,
     dice: u64,
     rounds: u64,
-    steps: usize,
-}
-
-/// The register of a turing at a step of a phrase.
-#[derive(Debug, Clone, Default)]
-struct Turning {
-    now: Option<(Phrase, usize, turing::Register)>,
-    /// Where the phrase began.
-    began: Option<(Phrase, turing::Register)>,
 }
 
 /// The steps an arp has just played: when, and the how manieth since notes
@@ -320,7 +325,8 @@ impl Runner {
 
     /// Forgets what it has played: the song is somewhere else now.
     pub fn restart(&mut self) {
-        self.from = 0;
+        // (the count starts with the first step to come)
+        self.from = u32::MAX;
         for n in &mut self.nodes {
             if let Kind::Arp(trail) = &mut n.kind {
                 trail.clear();
@@ -414,7 +420,7 @@ impl Runner {
     fn ask(&mut self, i: usize, a: i64, b: i64, ask: &Ask, out: &mut Vec<Note>) {
         let base = out.len();
         // what feeds an arp a clock steps through is heard where the clip is
-        let seed = turing::mix(self.nodes[i].dice ^ turing::mix(ask.cycle.wrapping_add(0x5eed))) ^ self.salt;
+        let seed = crate::roll(self.nodes[i].dice, ask.cycle) ^ self.salt;
         let inputs = self.nodes[i].inputs.len();
         match &self.nodes[i].kind {
             Kind::Thru | Kind::Each => {
@@ -580,8 +586,10 @@ impl Node {
                 let was = p.steps;
                 *p = turing::Params::of(module);
                 // (a new chance of change changes what comes, not what was)
-                if was != p.steps {
-                    *now = Turning::default();
+                if was != p.steps
+                    && let Some(r) = &mut now.now
+                {
+                    (r.at, r.reg) = (0, r.start);
                 }
             }
             Kind::Chords(p, slots, voices) => {
@@ -651,21 +659,21 @@ impl Node {
             }
             Kind::Turing(p, now) => {
                 let (rate, long) = (p.rate.0, p.note_len().0);
-                let steps = ((len + rate - 1) / rate).max(0) as usize;
-                let phrase = if p.reseed {
-                    Phrase { seed, dice: seed, rounds: 0, steps }
+                let what = if p.reseed {
+                    Drift { seed, dice: seed, rounds: 0 }
                 } else {
-                    let seed = turing::mix(self.dice ^ turing::mix(0x5eed));
-                    let (dice, rounds) = turing::rounds(ask.cycle);
-                    Phrase { seed, dice: seed ^ salt ^ dice, rounds, steps }
+                    let seed = crate::roll(self.dice, 0);
+                    let (dice, rounds) = turing::drift(seed ^ salt, ask.cycle);
+                    Drift { seed, dice, rounds }
                 };
+                let n = ((len + rate - 1) / rate) as usize;
                 let first = ((a - long).div_euclid(rate) + 1).max(0) as usize;
                 for k in first.. {
                     let start = k as i64 * rate;
                     if start >= b.min(len) {
                         break;
                     }
-                    let s = p.read(&now.to(p, phrase, k));
+                    let s = p.read(&now.to(p, what, n, k));
                     let n = Note {
                         start: Ticks(start),
                         len: Ticks(long.min(len - start).max(1)),
@@ -688,31 +696,29 @@ impl Node {
 }
 
 impl Turning {
-    /// The register at step `k` of phrase `f`.
-    fn to(&mut self, p: &turing::Params, f: Phrase, k: usize) -> turing::Register {
-        let same = self.now.filter(|(was, at, _)| *was == f && *at <= k);
-        let (_, mut at, mut r) = same.unwrap_or_else(|| (f, 0, self.begin(p, f)));
+    /// The register at step `k` of round `what`, of `n` steps.
+    fn to(&mut self, p: &turing::Params, what: Drift, n: usize, k: usize) -> turing::Register {
+        let begin = |start| Round { what, start, at: 0, reg: start };
+        let mut r = match self.now {
+            Some(r) if r.what == what && r.at <= k => r,
+            Some(r) if r.what == what => begin(r.start),
+            // the next round goes on from the last
+            Some(r) if (Drift { rounds: r.what.rounds + 1, ..r.what }) == what => {
+                let (at, mut reg) = if r.at <= n { (r.at, r.reg) } else { (0, r.start) };
+                (at..n).for_each(|_| p.turn(&mut reg));
+                p.home(n, &mut reg);
+                begin(reg)
+            }
+            _ => begin(p.round(n, what.seed, what.dice, what.rounds)),
+        };
         // (two bars of steps behind, as what comes after asks for them again)
         let keep = k.saturating_sub(32);
-        while at < keep {
-            p.turn(&mut r);
-            at += 1;
-        }
-        self.now = Some((f, at, r));
-        for _ in at..k {
-            p.turn(&mut r);
-        }
-        r
-    }
-
-    /// Where phrase `f` starts: a round on from the last, or walked to.
-    fn begin(&mut self, p: &turing::Params, f: Phrase) -> turing::Register {
-        // (flips may come later)
-        let behind = self.began.filter(|(was, _)| Phrase { rounds: f.rounds, ..*was } == f && was.rounds <= f.rounds);
-        let (was, mut r) = behind.unwrap_or_else(|| (Phrase { rounds: 0, ..f }, p.register(f.seed, f.dice)));
-        (was.rounds..f.rounds).for_each(|_| p.round(&mut r, f.steps));
-        self.began = Some((f, r));
-        r
+        (r.at..keep).for_each(|_| p.turn(&mut r.reg));
+        r.at = r.at.max(keep);
+        self.now = Some(r);
+        let mut reg = r.reg;
+        (r.at..k).for_each(|_| p.turn(&mut reg));
+        reg
     }
 }
 
@@ -868,7 +874,7 @@ mod tests {
             (crate::PIANO_ROLL, &[]),
             (EUCLID, &[("steps", 7.0), ("hits", 5.0), ("rot", 2.0), ("acc", 2.0), ("swing", 0.8), ("gate", 1.0)]),
             (TURING, &[("change", 0.5), ("gate", 0.9), ("reseed", 1.0)]),
-            (TURING, &[("change", 0.3), ("gate", 0.9), ("steps", 7.0)]),
+            (TURING, &[("change", 0.3), ("steps", 7.0)]),
             (chords::CHORD_BUILDER, &[("rhythm", 6.0), ("strum", 2.0), ("swing", 0.4), ("bass", 1.0)]),
             (chords::CHORD_BUILDER, &[("rhythm", 9.0), ("gate", 1.0), ("swing", 0.6)]),
             (chords::CHORD_BUILDER, &[("rhythm", 0.0)]),
@@ -906,6 +912,7 @@ mod tests {
                     _ => {}
                 }
                 let source = *ids.last().unwrap();
+                h.set_take(sat_doc::Performance { play: 5, lap: 0 });
                 let mut r = Runner::new(h.doc(), clip, source, None, &[]).unwrap();
                 for cycle in [0, 1, 4, 300] {
                     let want: Vec<(i64, i64, u8, f32)> = crate::effective_notes_at(h.doc(), source, clip, cycle)
