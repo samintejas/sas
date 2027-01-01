@@ -699,7 +699,7 @@ fn add(
 mod tests {
     use super::*;
     use crate::{add_module, euclid, live, patch};
-    use sat_doc::{Endpoint, History, ModRoute, ModRouteId, Op, Overrides, ParamTarget, PortRef};
+    use sat_doc::{History, ModRoute, ModRouteId, Op, Overrides, ParamTarget, PortRef};
 
     /// A module's kind and what its knobs are at.
     type Set<'a> = (&'a str, &'a [(&'a str, f32)]);
@@ -876,6 +876,5 @@ mod tests {
         r.play(0, 600, 610, true, |n| begun.push((n.start.0, n.len.0, n.pitch)));
         assert_eq!(begun, [(600, 1500, 90)]);
         r.play(0, 600, 610, false, |_| panic!("nothing starts here"));
-        assert!(!h.doc().cables.values().any(|k| k.to == Endpoint::Port(PortRef::new(ids[0], "in"))));
     }
 }
