@@ -2255,6 +2255,50 @@ fn a_signal_moves_any_knob_of_any_note_module() {
     }
 }
 
+/// A signal sent from one track steps a note module of another through a bus.
+#[test]
+fn a_bus_clocks_a_note_module_on_another_track() {
+    use sat_modules::{EUCLID, bus, instrument as ins};
+    let mut s = song();
+    let set = |m, k: &str, v| Op::SetValue { target: ParamTarget::Module { module: m, param: k.into() }, value: v };
+    let cable = |h: &mut History, a: ModuleId, pa: &str, b: ModuleId, pb: &str| {
+        let ops = sat_modules::patch(h.doc(), &PortRef::new(a, pa), &PortRef::new(b, pb), None).unwrap();
+        h.apply("cable", ops).unwrap();
+    };
+    let doc = s.h.doc();
+    let (lead, bass) = (doc.tracks[&s.lead].instrument_zone.unwrap(), doc.tracks[&s.bass].instrument_zone.unwrap());
+    let src = doc.tracks[&s.bass].source_zone.unwrap();
+    let roll = sat_modules::clip_sources(doc, s.bass_clip)[0];
+    // the lead's envelope goes out on a bus
+    let (ops, lead_ids) = synth(s.h.doc(), lead, &[]);
+    s.h.apply("lead patch", ops).unwrap();
+    let (send, op) = sat_modules::add_module(s.h.doc(), lead, ins::BUS_SEND, (300.0, 400.0));
+    s.h.apply("send", [op, set(send, bus::BUS, 4.0)]).unwrap();
+    cable(&mut s.h, lead_ids[4], "env", send, "in");
+    // the bass plays a note each time the bus it hears goes up
+    let (ops, _) = synth(s.h.doc(), bass, &[]);
+    s.h.apply("bass patch", ops).unwrap();
+    s.h.apply("unplug", sat_modules::unplug_ops(s.h.doc(), roll)).unwrap();
+    let (eu, op) = sat_modules::add_module(s.h.doc(), src, EUCLID, (0.0, 200.0));
+    s.h.apply("euclid", [op, set(eu, "steps", 4.0), set(eu, "hits", 4.0)]).unwrap();
+    s.h.apply("play", sat_modules::play_ops(s.h.doc(), s.bass, eu, s.bass_clip)).unwrap();
+    let (recv, op) = sat_modules::add_module(s.h.doc(), bass, ins::BUS_RECEIVE, (0.0, 400.0));
+    s.h.apply("receive", [op, set(recv, bus::BUS, 5.0)]).unwrap();
+    cable(&mut s.h, recv, "out", eu, "clock");
+    let alone = render(s.h.doc(), 96_000);
+    s.h.apply("same bus", [set(recv, bus::BUS, 4.0)]).unwrap();
+    let heard = render(s.h.doc(), 96_000);
+    // the lead comes in half way
+    assert!(heard.0[..48_000] == alone.0[..48_000]);
+    assert!(heard.0[48_000..] != alone.0[48_000..], "the lead's envelope plays the bass");
+    // a copied schedule has its own buses; other block sizes play the same
+    let c = compile(s.h.doc(), SR, BLOCK).unwrap();
+    assert!(sat_engine::render(c.schedule.clone(), 0, 96_000, BLOCK) == heard);
+    assert!(sat_engine::render(c.schedule, 0, 96_000, BLOCK) == heard);
+    let odd = compile(s.h.doc(), SR, 1000).unwrap();
+    assert!(sat_engine::render(odd.schedule, 0, 96_000, 1000) == heard, "block size changes nothing");
+}
+
 /// Two note modules a signal moves alike, each playing an instrument of its
 /// own, both follow it.
 #[test]

@@ -1932,7 +1932,7 @@ fn control(
     exports.extend(on_reg);
     let pulls = || knobs().flat_map(|k| &k.pulls);
     exports.extend(pulls().flat_map(|p| std::iter::once(&p.from).chain(&p.via)).cloned());
-    let own = Link { exports, taps: None, wiring: link.wiring.clone(), ..Link::default() };
+    let own = Link { exports, taps: None, wiring: link.wiring.clone(), bus: link.bus.clone(), ..Link::default() };
     let Some(mut built) = build_patch_of(doc, grid, &own, false) else {
         return (i.with_clocks(heard(None), shares.parts.clone()), Places::new());
     };
@@ -1960,6 +1960,11 @@ fn control(
     patch.tap = None;
     patch.exports.clear();
     patch.taps = None;
+    // it hears the buses; what is sent there, the voices send
+    patch.sends.clear();
+    if patch.bus_reads.is_empty() {
+        patch.buses = None;
+    }
     // beside a voice patch, the voices show the same ports
     if voiced(doc, grid) {
         patch.ports.clear();

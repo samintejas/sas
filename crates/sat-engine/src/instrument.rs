@@ -1191,11 +1191,19 @@ impl Control {
     fn run(&mut self, sr: f32, len: usize, cv: &[Cv], now: &SongAt) {
         self.np = 0;
         fit(&mut self.sc.cv, cv);
+        let heard = self.patch.buses.as_ref().map_or(0, |b| b.at());
         let mut k0 = 0;
         while k0 < len {
             let n = (len - k0).min(POLY_BLOCK);
             self.voice.remaining = crate::LIVE_HOLD;
             self.sc.song = now.at(k0 as i64);
+            if let Some(buses) = &self.patch.buses {
+                for (b, &bus) in self.sc.back[self.plan.backs..].iter_mut().zip(&self.patch.bus_reads) {
+                    for (k, x) in b[..n].iter_mut().enumerate() {
+                        *x = buses.mono(bus as usize, heard + (k0 + k) as u64);
+                    }
+                }
+            }
             run_voice(&self.patch, &self.plan, &mut self.voice, 0, &mut self.sc, &mut self.aux, sr, n);
             if let Some((probes, wanted)) = self.patch.wanted() {
                 for (i, reg) in wanted.iter() {
@@ -1509,14 +1517,18 @@ impl Instrument {
 
     /// The buses the patch sends to or hears.
     pub(crate) fn buses(&self) -> Option<Arc<crate::Buses>> {
-        match &self.engine {
+        let own = match &self.engine {
             Engine::Patch(v) => read(&v.0.program).patch.buses.clone(),
             _ => None,
-        }
+        };
+        own.or_else(|| self.ctl.as_ref()?.patch.buses.clone())
     }
 
     /// Uses `buses` instead (for a copied schedule).
     pub(crate) fn set_buses(&mut self, buses: Arc<crate::Buses>) {
+        if let Some(b) = self.ctl.as_mut().and_then(|c| c.patch.buses.as_mut()) {
+            *b = buses.clone();
+        }
         if let Engine::Patch(v) = &mut self.engine {
             write(&v.0.program).patch.buses = Some(buses);
         }
