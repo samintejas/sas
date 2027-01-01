@@ -490,7 +490,7 @@ mod tests {
         assert_eq!(v[999], 1.0, "the arrangement until the launch");
         assert_eq!((v[1_500], v[2_500], v[3_500], v[4_500]), (0.5, 0.0, 0.5, 0.0), "then the clip, looping");
         // legato: another comes in 600 samples along, and plays once
-        p.launch(Some(2), LaunchAt { at: 6_400, start: 5_800 });
+        p.launch(Some(2), LaunchAt { at: 6_400, start: 5_800, pass: 0 });
         let v = render(&mut p, 6_400, 640);
         assert_eq!((v[300], v[500]), (0.25, 0.0));
         // a transport loop leaves the launched clip where it was

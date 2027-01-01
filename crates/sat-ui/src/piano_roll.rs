@@ -1271,13 +1271,24 @@ pub fn clip_bar<'d>(
     Some(clip)
 }
 
-/// Where the playhead is inside `clip`, if it is inside a placement of it.
+/// Where the playhead is inside `clip`: launched, or in a placement of it.
 pub fn clip_playhead(doc: &Document, clip: &Clip, tr: &TransportView) -> Option<Ticks> {
+    clip_place(doc, clip, tr).map(|x| x.0)
+}
+
+/// [`clip_playhead`], and which pass through the clip that is: generators
+/// with dice play something else in each.
+pub fn clip_place(doc: &Document, clip: &Clip, tr: &TransportView) -> Option<(Ticks, u64)> {
+    if let Some((_, at, pass)) = tr.heard.filter(|h| h.0 == clip.id) {
+        return Some((at, pass));
+    }
     let pl = doc
         .placements
         .values()
         .find(|pl| pl.clip == clip.id && tr.playhead >= pl.start && tr.playhead < pl.start + pl.length)?;
-    Some(Ticks((tr.playhead.0 - pl.start.0 + pl.offset.0).rem_euclid(clip.length.0)))
+    let rel = tr.playhead.0 - pl.start.0 + pl.offset.0;
+    let first = sat_modules::dice::first_pass(doc, pl);
+    Some((Ticks(rel.rem_euclid(clip.length.0)), first + rel.div_euclid(clip.length.0).max(0) as u64))
 }
 
 /// Draws the bottom panel for the selected clip and returns its geometry.

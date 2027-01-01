@@ -4,7 +4,7 @@
 use sat_compile::SourcePart;
 use sat_doc::sat_time::Ticks;
 use sat_doc::*;
-use sat_engine::Command;
+use sat_engine::{Command, LaunchAt};
 use sat_ui::arrange::Rename;
 use sat_ui::context::{self as ctx, Act};
 use sat_ui::launch_inspector::{self, LaunchHit};
@@ -36,7 +36,9 @@ impl App {
         if laps > 0 {
             let l = doc.loop_range;
             self.session.wrapped(Ticks((l.end - l.start).0 * laps as i64));
+            self.new_lap(laps);
         }
+        let doc = self.history.doc();
         let mut send: Vec<(ColKey, Option<Due>)> = Vec::new();
         for (from, to) in std::mem::take(&mut self.playback.jumps) {
             let moved = self.session.located(doc, from, to);
@@ -82,7 +84,7 @@ impl App {
     pub fn send_launch(&mut self, k: &ColKey, d: Due) -> bool {
         let doc = self.history.doc();
         let c = &self.playback.compiled;
-        let at = c.launch_at(d.at, d.phase);
+        let at = LaunchAt { pass: self.session.pass_at(doc, k, d), ..c.launch_at(d.at, d.phase) };
         let cmds: Vec<Command> = match k {
             ColKey::Track(t) => {
                 let mut cmds = c.launches(*t, d.clip, at);
@@ -373,6 +375,7 @@ impl App {
             }
         }
         if !was_playing && starts {
+            self.new_take();
             self.playback.toggle();
         }
     }

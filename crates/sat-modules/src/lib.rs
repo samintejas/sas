@@ -13,6 +13,7 @@
 pub mod bus;
 pub mod chords;
 pub mod clocked;
+pub mod dice;
 pub mod euclid;
 pub mod fx;
 pub mod groove;
@@ -806,8 +807,14 @@ fn sort(v: &mut [Note]) {
 
 /// The seed a generator uses for a clip: from the project seed and the
 /// clip (its id and own seed), and the module, plus the loop count when it
-/// reseeds each time round.
+/// reseeds each time round. Another take rolls others (see
+/// [`sat_doc::Performance`]).
 pub fn seed_for(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64) -> u64 {
+    phrase_seed(doc, module, clip, cycle) ^ dice::salt(doc)
+}
+
+/// [`seed_for`], the same in every take.
+fn phrase_seed(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64) -> u64 {
     let c = doc.clips.get(&clip).map_or(0, |c| c.seed);
     let ids = (doc.dice_of(clip).0.as_u128() as u64) ^ ((module.0.as_u128() >> 64) as u64).rotate_left(17);
     turing::mix(doc.seed ^ turing::mix(c ^ ids) ^ turing::mix(cycle.wrapping_add(0x5eed)))
@@ -815,13 +822,15 @@ pub fn seed_for(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64) -> u
 
 /// Does `module` play a new phrase each time round a looping clip? A note
 /// processor does when anything feeding it does, or when it rolls dice of its
-/// own (a random arp, random velocity).
+/// own (a random arp, random velocity), and a turing unless it is locked. A
+/// cable on the knob that decides counts: it may turn it up.
 pub fn reseeds(doc: &Document, module: ModuleId) -> bool {
     reseeds_in(doc, module, 0)
 }
 
 fn reseeds_in(doc: &Document, module: ModuleId, depth: usize) -> bool {
     let Some(m) = doc.modules.get(&module) else { return false };
+    let moved = |param: &str| doc.mod_routes.values().any(|r| r.module == module && r.param == param);
     if notefx::is_processor(&m.kind) {
         if depth >= MAX_CHAIN {
             return false;
@@ -829,8 +838,8 @@ fn reseeds_in(doc: &Document, module: ModuleId, depth: usize) -> bool {
         let r = macros::resolved(doc, m);
         let r = &r.params;
         let dice = match m.kind.as_str() {
-            notefx::ARP => r.get("mode").is_some_and(|v| v.round() == 3.0),
-            notefx::VELOCITY | notefx::GROOVE => r.get("random").is_some_and(|v| *v > 0.0),
+            notefx::ARP => r.get("mode").is_some_and(|v| v.round() == 3.0) || moved("mode"),
+            notefx::VELOCITY | notefx::GROOVE => r.get("random").is_some_and(|v| *v > 0.0) || moved("random"),
             _ => false,
         };
         return dice
@@ -838,7 +847,28 @@ fn reseeds_in(doc: &Document, module: ModuleId, depth: usize) -> bool {
                 .filter_map(|p| upstream(doc, module, p.key))
                 .any(|u| reseeds_in(doc, u, depth + 1));
     }
-    generating(m) && m.kind == TURING && turing::Params::in_doc(doc, m).reseed
+    if !generating(m) || m.kind != TURING {
+        return false;
+    }
+    let p = turing::Params::in_doc(doc, m);
+    p.reseed || p.change > 0.0 || moved("change") || moved("reseed")
+}
+
+/// The `n` steps a turing plays the `cycle`th time round.
+fn turing_steps(doc: &Document, m: &Module, clip: ClipId, cycle: u64, n: usize) -> Vec<turing::Step> {
+    let p = turing::Params::in_doc(doc, m);
+    if p.reseed {
+        return p.sequence(n, seed_for(doc, m.id, clip, cycle));
+    }
+    // after so many rounds (the way there is walked each time) it starts
+    // from the phrase again, and drifts another way
+    const ROUNDS: u64 = 256;
+    let dice = match cycle / ROUNDS {
+        0 => 0,
+        far => turing::mix(far),
+    };
+    let seed = phrase_seed(doc, m.id, clip, 0);
+    p.drifted(n, seed, seed ^ dice::salt(doc) ^ dice, cycle % ROUNDS)
 }
 
 /// The notes a module produces for a clip before hand edits: its generator's
@@ -887,7 +917,7 @@ fn base_in(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64, depth: us
             }
             TURING => {
                 let p = turing::Params::in_doc(doc, m);
-                p.generate(c.length, seed_for(doc, module, clip, if p.reseed { cycle } else { 0 }))
+                p.notes(c.length, |n| turing_steps(doc, m, clip, cycle, n))
             }
             chords::CHORD_BUILDER => {
                 chords::generate(&chords::Params::in_doc(doc, m), &chords::progression(doc, module, clip), c.length)
@@ -914,6 +944,11 @@ pub struct GenSteps {
 
 /// The steps of a generator module for a clip (its first time round).
 pub fn gen_steps(doc: &Document, module: ModuleId, clip: ClipId) -> Option<GenSteps> {
+    gen_steps_at(doc, module, clip, 0)
+}
+
+/// [`gen_steps`] for the `cycle`th time round a looping clip.
+pub fn gen_steps_at(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64) -> Option<GenSteps> {
     let (m, c) = (doc.modules.get(&module)?, doc.clips.get(&clip)?);
     let resolved = macros::resolved(doc, m);
     let count = |rate: Ticks| ((c.length.0 + rate.0 - 1) / rate.0.max(1)).max(1) as usize;
@@ -929,7 +964,7 @@ pub fn gen_steps(doc: &Document, module: ModuleId, clip: ClipId) -> Option<GenSt
         }
         TURING => {
             let p = turing::Params::in_doc(doc, m);
-            let seq = p.sequence(count(p.rate), seed_for(doc, module, clip, 0));
+            let seq = turing_steps(doc, m, clip, cycle, count(p.rate));
             Some(GenSteps {
                 rate: p.rate,
                 pitches: seq.iter().map(|s| s.pitch).collect(),
@@ -1028,6 +1063,12 @@ pub fn edit_counts(doc: &Document, module: ModuleId, clip: ClipId) -> (usize, us
 /// generated note is removed (or restored), anything else is added (or
 /// taken back). For other modules the stored pattern is edited directly.
 pub fn toggle_step(doc: &Document, module: ModuleId, clip: ClipId, note: Note) -> Vec<Op> {
+    toggle_step_at(doc, module, clip, 0, note)
+}
+
+/// [`toggle_step`] on what a generator plays the `cycle`th time round. The
+/// edit holds every time round.
+pub fn toggle_step_at(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64, note: Note) -> Vec<Op> {
     let Some(m) = doc.modules.get(&module) else { return Vec::new() };
     let pat = doc.pattern(module, clip);
     let slot = |n: &Note| n.start == note.start && n.pitch == note.pitch;
@@ -1039,7 +1080,7 @@ pub fn toggle_step(doc: &Document, module: ModuleId, clip: ClipId, note: Note) -
         let mut o = pat.map(|p| p.overrides.clone()).unwrap_or_default();
         if let Some(i) = o.added.iter().position(slot) {
             o.added.remove(i);
-        } else if base_notes(doc, module, clip).iter().any(slot) {
+        } else if base_notes_at(doc, module, clip, cycle).iter().any(slot) {
             if o.removed.remove(&(note.start, note.pitch)).is_none() {
                 o.removed.insert((note.start, note.pitch));
             }
@@ -1070,7 +1111,12 @@ pub fn clear_edits(doc: &Document, module: ModuleId, clip: ClipId) -> Vec<Op> {
 
 /// Ops that bake a generator and its hand edits into a fixed pattern.
 pub fn bake(doc: &Document, module: ModuleId, clip: ClipId) -> Vec<Op> {
-    let notes = Vector::from(effective_notes(doc, module, clip));
+    bake_at(doc, module, clip, 0)
+}
+
+/// [`bake`], keeping what it plays the `cycle`th time round.
+pub fn bake_at(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64) -> Vec<Op> {
+    let notes = Vector::from(effective_notes_at(doc, module, clip, cycle));
     vec![
         Op::WritePattern { module, clip, notes },
         Op::SetOverrides { module, clip, overrides: Overrides::default() },
