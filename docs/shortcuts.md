@@ -10,6 +10,7 @@ where this says Ctrl. Back to the [readme](../README.md).
 |---|---|
 | Space, Shift+Space, Home, `l` | play, or stop and go back to where play started (clicking the ruler while playing moves that point); pause where it is; back to the start; loop on / off. Settings › editing swaps Space and Shift+Space |
 | top bar: play, stop, record, loop, metronome | play / pause, stop (again: back to the start), record onto the armed tracks (arming the selected track if none is; starts the transport; again: stop recording, keep playing), loop on / off, clicks on / off; right-click record or the metronome for count-in, record quantize and overdub |
+| record while regions play from the launcher | every launch and stop is laid onto the timeline as you play them, in place of what those tracks had there; with nothing armed, only that is recorded |
 | top bar: drag the tempo, double-click it | change the tempo at the playhead (Shift: hundredths); type one (a bare number in the palette is a tempo) |
 | the top bar's 4/4 | a menu of metres: the one picked holds from the last change before the playhead. Bars, beats, the ruler and the "1 bar" snap follow it |
 | an armed track's in / auto / off | monitor its input always, while stopped or recording, or never |
@@ -103,7 +104,8 @@ where this says Ctrl. Back to the [readme](../README.md).
 | Delete, Left / Right, Up / Down, Ctrl+L, Esc | take the selection out of the arrangement or clear the time selection, nudge by the snap, move to the track above or below, loop over the selection, deselect |
 | right-click a region, empty timeline, a track header or a section | a menu of what can be done there: split, duplicate, consolidate, copy, cut, paste, delete, rename, colour, loop on or off; paste, new region, insert / delete / duplicate time, add a section; rename, colour, duplicate (patch, regions, automation, sends and session slots) or delete a track, add a track, group or return below it, move it up or down, show its automation, freeze it; rename, colour, duplicate, delete or loop a section |
 | double-click an empty lane | a new looping region there |
-| the length button in a note editor's header, or right-click a region: region settings | a card with the region's length, loop and launch settings, and capture to piano roll: write down what a generator plays as notes to edit, and switch it off in this region; write the groove into the notes does the same with a groove |
+| the length button in a note editor's header, or right-click a region: region settings | a card with the region's length, loop and launch settings, and write the groove into the notes: the notes move to where the groove plays them, and it is off in this region |
+| the dice at the right of a region (in the song or the launcher) | shows on regions that play something else every time (a turing, notes with a chance); click to hold what you heard last, so it plays the same every time; click again to let it roll |
 
 ## Song sections and time
 
@@ -146,11 +148,11 @@ and loop with it.
 
 | Do this | What happens |
 |---|---|
-| a track header's automation button, a lane's + and ×, "automate a parameter…" in a header's menu | start a gain lane (or show / hide the track's lanes); pick anything on the track to automate (gain, pan, its macros, or any knob of its instrument and fx modules, each module opening its parameters); remove the lane. A module or macro lane plays wherever no region's cc lane for it is playing |
-| click an automation lane, drag a point, double-click a point | add a breakpoint (snapped to sixteenths; Alt places it freely), move it (its value shows while dragging), delete it; a return's or master's row is its gain lane |
+| a track header's automation button, a lane's + and ×, "automate a parameter…" in a header's menu | start a gain lane (or show / hide the track's lanes); pick anything on the track to automate (gain, pan, its macros, or any knob of its instrument and fx modules, each module opening its parameters); remove the lane. Gain, pan and sends run along the whole song; the lane of a module's knob or a macro belongs to the regions, so what you draw moves, loops, splits and copies with them |
+| click a knob in the patch | open that knob's lane under the track; click it again to close the lane if nothing is drawn in it |
+| click an automation lane (a knob's: inside a region), drag a point, double-click a point | add a breakpoint (snapped to sixteenths; Alt places it freely), move it (its value shows while dragging), delete it; a return's or master's row is its gain lane |
 | shift-click points or shift-drag a box on a lane, then drag or Delete | select several points, move them together (they stay between the points around them), delete them; Esc clears the selection |
 | alt-drag a segment of a lane, right-click a point or segment | bend the curve (up bows it up); a menu to make the segment linear, hold then jump, bent up or down, delete points, select all points, clear or remove the lane |
-| right-click a time selection, a track header or an empty launcher slot: automation to a launcher region | the track's arrangement automation over the range (or the loop) becomes a looping region in the launcher, edited in the piano roll's lane |
 
 ## Piano roll
 
@@ -162,8 +164,9 @@ and loop with it.
 | select tool, shift-click, the grid button | box-select, add to the selection, change the grid (Alt drags off it) |
 | the quantise button, Q, the quantize page | quantize the selection (all notes when none is selected) to 1/32–1/4 or 1/16 and 1/8 triplets, by a strength, with swing on the off-beats, starts and/or ends, and an optional humanize that loosens timing and velocity afterwards |
 | the lane chooser (vel, pan, gain, and the region's gain and pan envelopes), alt-drag a note stem | edit each note's velocity, pan or gain; alt-drag sets the range around it that a value is picked from every time the note plays (the engine rolls it per play, so loops never repeat exactly) |
+| pale notes behind yours | what the track's other note modules play in the region; a name at the edge says which play higher or lower than what you see |
 | the dice button (opens the randomize page) | every play: set the selected notes' (or all notes') velocity, pan and gain ranges and chance with sliders; now: scatter velocity, chance, timing (up to a grid step), length, pitch (up to an octave, or seven degrees in key), pan and gain once, in one undo step; double-click a slider to turn it off |
-| the lane chooser's cc row, a cc lane | pick a macro or knob of the track's instrument or fx (the picker lists them by module); its lane belongs to the region and plays wherever the region plays, placed in the arrangement or launched, held flat before its first point and after its last; click to add points, drag them, double-click to delete |
+| the lane chooser's cc row, a cc lane | pick a macro or knob of the track's note modules, instrument or fx (the picker lists them by module); its lane belongs to the region and plays wherever the region plays, placed in the arrangement or launched, held flat before its first point and after its last; click to add points, drag them, double-click to delete |
 
 ## Patch
 
@@ -200,7 +203,7 @@ and loop with it.
 | euclid: click a ring, a step on it, drag it | pick that sound; put a hit there or take it away; turn the ring (its hand edits come along). The row under the circle drags hits, steps and turn; the names over the steps pick, mute, add and remove sounds; the knobs on the right set note, rate, velocity, gate, accents and swing. A sound with 0 hits is a plain step row |
 | euclid: click a step, drag it up or down, Shift-click, Alt-click, the bar buttons | force it on or off, set its velocity, flam it, ratchet it (2, 3, 4 hits), show another bar |
 | euclid: the row under the steps, wheel over the circle | set the selected step's velocity, chance, ratchet, nudge, flam (double-click resets); change the picked ring's hits (Shift: turn) |
-| euclid: clear, bake, generative / fixed | drop the hand edits, fix generator and edits into plain steps, switch between them |
+| euclid, turing, chord builder: edit, notes, copy to piano roll; clear | their own editor, or the notes they make in the piano roll (only to look at); copy writes what the generator plays in this region into the piano roll, which plays there from then on while the generator plays on in the other regions; clear drops the hand edits |
 | turing: drag a knob, pick from a list, click a step | change steps, change, low, range, density, gate, velocity, key, rate or reseed; add or remove that step's note as a hand edit. Each step stands as high as its pitch |
 
 ## Scale and groove

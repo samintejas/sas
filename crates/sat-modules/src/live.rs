@@ -3,9 +3,10 @@
 //! A clip's notes are worked out ahead, from the knobs of its note modules.
 //! When a signal (an lfo, a random, another source's pitch) moves one of
 //! those knobs, the modules run with the song instead (see [`crate::run`]),
-//! with the knobs where the signals have them as each note starts.
+//! with the knobs where the signals have them as each note starts. So they do
+//! for a knob the clip automates.
 
-use sat_doc::{ClipId, Document, ModRoute, ModuleId, Polarity, PortRef, ZoneKind};
+use sat_doc::{Breakpoint, ClipId, Curve, Document, ModRoute, ModuleId, ParamTarget, Polarity, PortRef, ZoneKind};
 
 /// A signal moving a live knob.
 #[derive(Debug, Clone, PartialEq)]
@@ -22,7 +23,8 @@ pub struct Pull {
     pub offset: f32,
 }
 
-/// One live knob: a knob of a note module that signals move.
+/// One live knob: a knob of a note module that signals or the clip's
+/// automation move.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveKnob {
     /// The module.
@@ -33,6 +35,28 @@ pub struct LiveKnob {
     pub pulls: Vec<Pull>,
     /// The knob's own position, before modulation.
     pub base: f32,
+    /// The clip's automation of it, as knob positions, in place of `base`
+    /// (none: it has none).
+    pub auto: Vec<Breakpoint>,
+}
+
+/// The level of `points` at clip tick `t`: held before the first and after
+/// the last. Zero for none.
+pub fn level_at(points: &[Breakpoint], t: i64) -> f32 {
+    let i = points.partition_point(|p| p.tick.0 <= t);
+    match (i.checked_sub(1).and_then(|k| points.get(k)), points.get(i)) {
+        (Some(a), Some(b)) => {
+            let x = (t - a.tick.0) as f64 / (b.tick.0 - a.tick.0).max(1) as f64;
+            let x = match a.curve {
+                Curve::Hold => 0.0,
+                Curve::Linear => x,
+                Curve::Bend(k) => x.powf(2f64.powf(3.0 * k as f64)),
+            };
+            a.value + (b.value - a.value) * x as f32
+        }
+        (Some(p), None) | (None, Some(p)) => p.value,
+        (None, None) => 0.0,
+    }
 }
 
 /// Is `kind`'s knob `param` one a signal can move as the clip plays? All
@@ -40,7 +64,7 @@ pub struct LiveKnob {
 /// uses.
 pub fn takes_live(kind: &str, param: &str) -> bool {
     crate::makes_notes(kind)
-        && ![crate::FIXED, crate::euclid::LANES].contains(&param)
+        && param != crate::euclid::LANES
         && crate::shared::uses_key(kind) != Some(param)
         && crate::spec(kind, param).is_some()
 }
@@ -58,28 +82,22 @@ pub fn polarity(doc: &Document, r: &ModRoute) -> (f32, f32) {
 /// The live knobs behind what `source` plays in `clip`: its own, and those
 /// of the modules that feed it.
 pub fn knobs(doc: &Document, clip: ClipId, source: ModuleId) -> Vec<LiveKnob> {
-    if doc.mod_routes.is_empty() {
+    let envelopes = doc.clips.get(&clip).map(|c| &c.envelopes).filter(|e| !e.is_empty());
+    if doc.mod_routes.is_empty() && envelopes.is_none() {
         return Vec::new();
     }
     let live = |m: &ModuleId| {
-        crate::blocks::enabled(doc, *m, clip)
-            && doc.modules.get(m).is_some_and(|x| match crate::is_generator(&x.kind) {
-                true => crate::generating(x),
-                false => crate::notefx::is_processor(&x.kind),
-            })
+        crate::blocks::enabled(doc, *m, clip) && doc.modules.get(m).is_some_and(|x| crate::makes_notes(&x.kind))
     };
     let chain: Vec<ModuleId> = crate::chain(doc, source).into_iter().filter(live).collect();
-    let mut routes: Vec<&ModRoute> = doc
-        .mod_routes
-        .values()
-        .filter(|r| chain.contains(&r.module))
-        .filter(|r| takes_live(&doc.modules[&r.module].kind, &r.param))
+    let moves = |m: ModuleId, param: &str| {
         // a clock sets the pace of what it steps through
-        .filter(|r| {
-            let rate = r.param == "rate" || r.param.ends_with(".rate");
-            !(rate && crate::clocked::pulses(doc, r.module, crate::clocked::CLOCK).is_some())
-        })
-        .collect();
+        let rate = param == "rate" || param.ends_with(".rate");
+        chain.contains(&m)
+            && takes_live(&doc.modules[&m].kind, param)
+            && !(rate && crate::clocked::pulses(doc, m, crate::clocked::CLOCK).is_some())
+    };
+    let mut routes: Vec<&ModRoute> = doc.mod_routes.values().filter(|r| moves(r.module, &r.param)).collect();
     routes.sort_by_key(|r| r.id);
     let mut out: Vec<LiveKnob> = Vec::new();
     for r in routes {
@@ -89,11 +107,44 @@ pub fn knobs(doc: &Document, clip: ClipId, source: ModuleId) -> Vec<LiveKnob> {
             k.pulls.push(pull);
             continue;
         }
-        let Some(spec) = crate::spec(&doc.modules[&r.module].kind, &r.param) else { continue };
-        let v = crate::macros::value(doc, r.module, &r.param).unwrap_or(spec.default);
-        out.push(LiveKnob { module: r.module, param: r.param.clone(), pulls: vec![pull], base: spec.pos(v) as f32 });
+        out.extend(knob(doc, r.module, &r.param, vec![pull]));
+    }
+    // what the clip automates: knobs, and those its macros turn
+    for (target, points) in envelopes.into_iter().flatten() {
+        let mut auto = |m: ModuleId, param: &str, pos: &dyn Fn(f32) -> f32| {
+            if !moves(m, param) {
+                return;
+            }
+            let i = out.iter().position(|k| k.module == m && k.param == param).or_else(|| {
+                out.push(knob(doc, m, param, Vec::new())?);
+                Some(out.len() - 1)
+            });
+            if let Some(i) = i {
+                out[i].auto = points.iter().map(|p| Breakpoint { value: pos(p.value), ..*p }).collect();
+            }
+        };
+        match target {
+            ParamTarget::Module { module, param } if crate::macros::bound(doc, *module, param).is_none() => {
+                let Some(spec) = doc.modules.get(module).and_then(|m| crate::spec(&m.kind, param)) else { continue };
+                auto(*module, param, &|v| spec.pos(v) as f32);
+            }
+            ParamTarget::Macro { zone, index } => {
+                let slot = doc.zones.get(zone).and_then(|z| z.slots.get(index));
+                for b in slot.into_iter().flat_map(|s| &s.binds) {
+                    auto(b.module, &b.param, &|v| b.lo + (b.hi - b.lo) * v);
+                }
+            }
+            _ => {}
+        }
     }
     out
+}
+
+/// Knob `param` of `module`, moved by `pulls`.
+fn knob(doc: &Document, module: ModuleId, param: &str, pulls: Vec<Pull>) -> Option<LiveKnob> {
+    let spec = crate::spec(&doc.modules.get(&module)?.kind, param)?;
+    let v = crate::macros::value(doc, module, param).unwrap_or(spec.default);
+    Some(LiveKnob { module, param: param.into(), pulls, base: spec.pos(v) as f32, auto: Vec::new() })
 }
 
 /// Does output `p` swing both ways (−1–1)?
@@ -110,7 +161,7 @@ fn two_way(doc: &Document, r: &ModRoute) -> bool {
     }
 }
 
-/// Does `clip` play live (signals move what a source of it plays, or a clock
+/// Does `clip` play live (signals or automation move what a source of it plays, or a clock
 /// steps through it)?
 pub fn clip_is_live(doc: &Document, clip: ClipId) -> bool {
     crate::clip_sources(doc, clip)

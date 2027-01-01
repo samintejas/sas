@@ -416,84 +416,33 @@ fn macros_bind_parameters_on_their_own_grid() {
 }
 
 #[test]
-fn automation_clips_drive_one_parameter_and_sit_in_its_lane_slots() {
-    let mut f = fixture();
-    let gain = ParamTarget::Gain(f.track);
-    let scene = SceneId::new();
-    let auto = ClipId::new();
-    f.h.apply(
-        "auto",
-        [
-            Op::AddScene { id: scene, name: "a".into(), index: 0 },
-            Op::AddClip {
-                id: auto,
-                track: f.track,
-                name: "riser".into(),
-                color: Color(1),
-                length: Ticks::quarters(16),
-                looped: true,
-                seed: 1,
-            },
-            Op::SetClipAuto { clip: auto, target: Some(gain.clone()) },
-            Op::SetAutoSlot { scene, target: gain.clone(), clip: Some(auto) },
-        ],
-    )
-    .unwrap();
-    let d = f.h.doc();
-    assert!(d.clips[&auto].is_auto());
-    assert!(!d.clips_on(f.track).any(|c| c.id == auto), "not one of the track's note clips");
-    assert_eq!(d.all_clips_on(f.track).count(), 2);
-    assert_eq!(d.auto_slots.get(&(scene, gain.clone())), Some(&auto));
-    // a clip that plays notes cannot drive automation, nor another track's parameter,
-    // and a slot holds only its own parameter's clips
-    let refuse = |h: &mut History, op: Op| assert!(h.apply("x", [op]).is_err());
-    refuse(&mut f.h, Op::SetClipAuto { clip: f.clip, target: Some(gain.clone()) });
-    refuse(&mut f.h, Op::SetClipAuto { clip: auto, target: Some(ParamTarget::Tempo) });
-    refuse(&mut f.h, Op::SetAutoSlot { scene, target: ParamTarget::Pan(f.track), clip: Some(auto) });
-    refuse(&mut f.h, Op::SetBlocks { clip: auto, module: f.seq, blocks: Vector::new() });
-    // saved and loaded, it is the same
-    let json = serde_json::to_string(f.h.doc()).unwrap();
-    let back: Document = serde_json::from_str(&json).unwrap();
-    assert_eq!(&back, f.h.doc());
-    // a plain clip again empties its slots; removing the scene or clip does too
-    let mut h2 = History::new(f.h.doc().clone(), 10);
-    h2.apply("plain", [Op::SetClipAuto { clip: auto, target: None }]).unwrap();
-    assert!(h2.doc().auto_slots.is_empty());
-    let mut h3 = History::new(f.h.doc().clone(), 10);
-    h3.apply("rm", [Op::RemoveScene { id: scene }]).unwrap();
-    assert!(h3.doc().auto_slots.is_empty());
-    f.h.apply("rm", [Op::RemoveClip { id: auto }]).unwrap();
-    assert!(f.h.doc().auto_slots.is_empty());
-}
-
-#[test]
-fn removing_a_module_removes_the_automation_clips_driving_it() {
+fn the_regions_of_a_track_hold_the_automation_of_its_knobs() {
     let mut f = fixture();
     let ins = f.h.doc().tracks[&f.track].instrument_zone.unwrap();
-    let m = ModuleId::new();
+    let (m, lane, gain) = (ModuleId::new(), LaneId::new(), LaneId::new());
     let target = ParamTarget::Module { module: m, param: "cutoff".into() };
-    let auto = ClipId::new();
     let mut params = OrdMap::new();
     params.insert("cutoff".to_string(), 0.5);
+    let pts = Vector::unit(Breakpoint { tick: Ticks::ZERO, value: 0.2, curve: Curve::Linear });
     f.h.apply(
-        "auto",
+        "row",
         [
             Op::AddModule { id: m, grid: ins, kind: "filter".into(), name: "f".into(), params, pos: (0.0, 0.0) },
-            Op::AddClip {
-                id: auto,
-                track: f.track,
-                name: "sweep".into(),
-                color: Color(1),
-                length: Ticks::quarters(4),
-                looped: true,
-                seed: 1,
-            },
-            Op::SetClipAuto { clip: auto, target: Some(target) },
+            Op::AddLane { id: lane, target: target.clone() },
+            Op::AddLane { id: gain, target: ParamTarget::Gain(f.track) },
+            Op::SetClipEnvelope { clip: f.clip, target: target.clone(), points: pts.clone() },
         ],
     )
     .unwrap();
-    f.h.apply("rm", [Op::RemoveModule { id: m }]).unwrap();
-    assert!(!f.h.doc().clips.contains_key(&auto));
+    // the row itself holds no points; the track's volume does
+    assert!(f.h.apply("no", [Op::SetLanePoints { id: lane, points: pts.clone() }]).is_err());
+    f.h.apply("yes", [Op::SetLanePoints { id: gain, points: pts }]).unwrap();
+    // without its row a knob has no automation, nor without its module
+    for op in [Op::RemoveLane { id: lane }, Op::RemoveModule { id: m }] {
+        let mut h = History::new(f.h.doc().clone(), 10);
+        h.apply("rm", [op]).unwrap();
+        assert!(h.doc().clips[&f.clip].envelopes.is_empty() && !h.doc().lanes.contains_key(&lane));
+    }
 }
 
 #[test]

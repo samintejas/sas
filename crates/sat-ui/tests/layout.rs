@@ -146,7 +146,7 @@ fn the_toolbar_shows_the_launcher_the_timeline_or_both() {
 }
 
 #[test]
-fn arrows_back_to_the_arrangement_for_the_song_a_group_a_track_and_a_lane() {
+fn arrows_back_to_the_arrangement_for_the_song_a_group_and_a_track() {
     let (d, l) = layout();
     assert_eq!(l.hit(l.back_all.center()), Hit::Back(None));
     assert_eq!(l.hit(l.add_track.center()), Hit::AddTrack);
@@ -155,7 +155,6 @@ fn arrows_back_to_the_arrangement_for_the_song_a_group_a_track_and_a_lane() {
         let hit = l.hit(Point::new(x, row.y + row.h / 2.0));
         match row.kind {
             RowKind::Track | RowKind::Group => assert_eq!(hit, Hit::Back(Some(row.track))),
-            RowKind::Lane(id) => assert_eq!(hit, Hit::BackLane(id)),
             _ => assert_eq!(hit, Hit::Nothing),
         }
     }
@@ -166,7 +165,7 @@ fn arrows_back_to_the_arrangement_for_the_song_a_group_a_track_and_a_lane() {
     assert!(!s.away(&d.doc, group));
     s.following.insert(kid);
     assert!(s.away(&d.doc, group) && s.away(&d.doc, kid) && s.any_launcher());
-    s.forget(&sat_ui::session::ColKey::Track(kid));
+    s.forget(kid);
     assert!(!s.away(&d.doc, group) && !s.any_launcher());
 }
 
@@ -684,9 +683,7 @@ mod steps {
         assert_eq!(g.tabs.len(), 1);
         assert!(g.pages.is_empty());
         assert_eq!(g.steps_at.len(), 16);
-        assert_eq!(g.hit(g.bake.unwrap().center()), StepHit::Bake);
         assert_eq!(g.hit(g.clear.unwrap().center()), StepHit::Clear);
-        assert_eq!(g.hit(g.mode.unwrap().center()), StepHit::Mode);
         assert_eq!(g.hit(g.steps_at[9].1.center()), StepHit::LaneCell { lane: 0, step: 9 });
         // the fixture's hand edits: step 3 on, step 9 off
         let on: Vec<i64> = sat_modules::effective_notes(&d.doc, g.module, eu).iter().map(|n| n.start.0 / 240).collect();

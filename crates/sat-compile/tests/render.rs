@@ -377,7 +377,7 @@ fn macros_drive_their_parameters() {
     assert_eq!(live, after, "moving the macro live sounds like compiling it at that value");
     s.h.apply("own", [Op::SetValue { target: own, value: 15_000.0 }]).unwrap();
     assert_eq!(render(s.h.doc(), 24_000), after, "the macro decides");
-    // an automation lane on the macro moves it, and so its parameters
+    // automation of the macro in the track's region moves it, and so its parameters
     s.h.apply("macro up", [Op::SetValue { target: target.clone(), value: 0.9 }]).unwrap();
     assert_ne!(render(s.h.doc(), 24_000), after);
     let lane = LaneId::new();
@@ -386,11 +386,11 @@ fn macros_drive_their_parameters() {
         "lane",
         [
             Op::AddLane { id: lane, target: target.clone() },
-            Op::SetLanePoints { id: lane, points: Vector::from(vec![flat(0), flat(64)]) },
+            Op::SetClipEnvelope { clip: s.bass_clip, target: target.clone(), points: Vector::unit(flat(0)) },
         ],
     )
     .unwrap();
-    assert_eq!(render(s.h.doc(), 24_000), after, "a flat lane at 0.1 plays the macro at 0.1");
+    assert_eq!(render(s.h.doc(), 24_000), after, "a flat curve at 0.1 plays the macro at 0.1");
     s.h.apply("no lane", [Op::RemoveLane { id: lane }]).unwrap();
     // a macro on a generator reshapes the notes
     let src = s.h.doc().tracks[&s.bass].source_zone.unwrap();
@@ -722,110 +722,30 @@ fn the_click_grid_follows_the_metre() {
 }
 
 #[test]
-fn automation_clips_drive_their_parameter_launched_or_placed() {
+fn a_region_automates_the_knobs_of_its_generators() {
     let mut s = song();
-    s.h.apply("solo", [Op::SetTrackFlag { id: s.lead, flag: TrackFlag::Solo, on: true }]).unwrap();
-    let pan = ParamTarget::Pan(s.lead);
-    let id = ClipId::new();
-    let bar = Ticks::quarters(4);
-    let left = |tick| Breakpoint { tick, value: -1.0, curve: Curve::Linear };
-    s.h.apply(
-        "auto clip",
-        [
-            Op::AddClip { id, track: s.lead, name: "pan".into(), color: Color(1), length: bar, looped: true, seed: 1 },
-            Op::SetClipAuto { clip: id, target: Some(pan.clone()) },
-            Op::SetClipEnvelope { clip: id, target: pan.clone(), points: im::Vector::from(vec![left(Ticks::ZERO)]) },
-        ],
-    )
-    .unwrap();
-    let play = |d: &Document, cmds: &dyn Fn(&sat_compile::Compiled) -> Vec<Command>| {
-        let c = compile(d, SR, BLOCK).unwrap();
-        let cmds = cmds(&c);
-        let (mut e, mut h) = engine(c.schedule, 16);
-        for cmd in cmds {
-            h.send(cmd).unwrap();
-        }
-        h.send(Command::Play).unwrap();
-        let (mut l, mut r) = (vec![0.0f32; 96_000], vec![0.0f32; 96_000]);
-        for (l, r) in l.chunks_mut(BLOCK).zip(r.chunks_mut(BLOCK)) {
-            e.process(l, r);
-        }
-        (rms(&l[48_000..]), rms(&r[48_000..]))
+    let ins = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    s.h.apply("bare", [Op::RemoveModule { id: s.bass_synth }]).unwrap();
+    let (ops, _) = synth(s.h.doc(), ins, &[]);
+    s.h.apply("synth", ops).unwrap();
+    let src = s.h.doc().tracks[&s.bass].source_zone.unwrap();
+    let (eu, op) = sat_modules::add_module(s.h.doc(), src, sat_modules::EUCLID, (0.0, 0.0));
+    s.h.apply("eu", [op]).unwrap();
+    s.h.apply("wire", sat_modules::wire(s.h.doc(), eu, s.bass_clip)).unwrap();
+    let target = ParamTarget::Module { module: eu, param: "hits".into() };
+    let set = |h: &History, value| {
+        let mut h = h.clone();
+        h.apply("hits", [Op::SetValue { target: target.clone(), value }]).unwrap();
+        h
     };
-    let d = s.h.doc().clone();
-    // not launched or placed, it does nothing: the lead plays centred
-    let (l, r) = play(&d, &|_| vec![]);
-    assert!(l > 0.001 && (l - r).abs() < l * 0.05, "{l} {r}");
-    // launched in its lane, it pans the track left, over the arrangement
-    let lead = s.lead;
-    let (l, r) = play(&d, &|c| vec![c.launch_lane(&pan, lead, Some(id), 0).unwrap()]);
-    assert!(l > 0.001 && r < l * 0.02, "{l} {r}");
-    // stopped, the track's own pan comes back
-    let (l, r) = play(&d, &|c| {
-        vec![c.launch_lane(&pan, lead, Some(id), 0).unwrap(), c.launch_lane(&pan, lead, None, 24_000).unwrap()]
-    });
-    assert!(l > 0.001 && (l - r).abs() < l * 0.05, "{l} {r}");
-    // placed in the arrangement, it plays there
-    let mut h = History::new(d.clone(), 10);
-    h.apply(
-        "place",
-        [Op::AddPlacement {
-            id: PlacementId::new(),
-            clip: id,
-            start: Ticks::ZERO,
-            offset: Ticks::ZERO,
-            length: Ticks(bar.0 * 8),
-        }],
-    )
-    .unwrap();
-    let (l, r) = play(h.doc(), &|_| vec![]);
-    assert!(l > 0.001 && r < l * 0.02, "{l} {r}");
-    // it never plays as a note clip
-    assert!(c_notes_none(&d, id));
-}
-
-fn c_notes_none(d: &Document, clip: ClipId) -> bool {
-    !d.clips_on(d.clips[&clip].track).any(|c| c.id == clip) && sat_modules::clip_sources(d, clip).is_empty()
-}
-
-#[test]
-fn an_automation_clip_drives_a_module_parameter_from_its_lane() {
-    let mut s = song();
-    let d = s.h.doc();
-    // any module parameter on the lead's grids
-    let (module, param) = d
-        .modules
-        .values()
-        .filter(|m| d.zones.get(&m.zone).is_some_and(|g| g.track == s.lead))
-        .find_map(|m| m.params.keys().next().map(|k| (m.id, k.clone())))
-        .expect("the lead has a module with a parameter");
-    let target = ParamTarget::Module { module, param };
-    let id = ClipId::new();
-    let v = d.base_value(&target).unwrap();
-    s.h.apply(
-        "auto clip",
-        [
-            Op::AddClip {
-                id,
-                track: s.lead,
-                name: "p".into(),
-                color: Color(1),
-                length: Ticks::quarters(4),
-                looped: true,
-                seed: 1,
-            },
-            Op::SetClipAuto { clip: id, target: Some(target.clone()) },
-            Op::SetClipEnvelope {
-                clip: id,
-                target: target.clone(),
-                points: im::Vector::from(vec![Breakpoint { tick: Ticks::ZERO, value: v, curve: Curve::Linear }]),
-            },
-        ],
-    )
-    .unwrap();
-    let c = compile(s.h.doc(), SR, BLOCK).unwrap();
-    assert!(c.launch_lane(&target, s.lead, Some(id), 0).is_some());
-    assert_ne!(sat_compile::lane_key(&target), sat_compile::lane_key(&ParamTarget::Pan(s.lead)));
+    let (few, many) = (set(&s.h, 2.0), set(&s.h, 11.0));
+    let mut auto = few.clone();
+    let flat = Vector::unit(Breakpoint { tick: Ticks::ZERO, value: 11.0, curve: Curve::Linear });
+    auto.apply("auto", [Op::SetClipEnvelope { clip: s.bass_clip, target: target.clone(), points: flat }]).unwrap();
+    let [few, many, auto] = [&few, &many, &auto].map(|h| render(h.doc(), 96_000));
+    assert_ne!(few, many);
+    let off = many.0.iter().zip(&auto.0).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(off < 1e-4, "automated to 11 hits it plays as set there: {off}");
 }
 
 #[test]

@@ -285,7 +285,7 @@ pub fn audio_clip_ops(doc: &Document, file: &AudioFile, near: Option<TrackId>, a
     let plain = |t: &TrackId| {
         let tr = &doc.tracks[t];
         let patched = tr.instrument_zone.is_some_and(|z| doc.modules_on(z).next().is_some());
-        let mut clips = doc.clips_on(*t).filter(|c| !c.is_auto()).peekable();
+        let mut clips = doc.clips_on(*t).peekable();
         tr.kind == TrackKind::Track && if clips.peek().is_some() { clips.all(|c| c.audio.is_some()) } else { !patched }
     };
     // a sound that is in the project already is used again

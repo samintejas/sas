@@ -60,6 +60,8 @@ struct B {
     ids: u128,
     /// The source each clip plays.
     plays: Vec<(ClipId, ModuleId)>,
+    /// Automation along the song, for when its regions are placed.
+    lanes: Vec<(ParamTarget, Vec<Breakpoint>)>,
 }
 
 impl B {
@@ -290,11 +292,9 @@ impl B {
         id
     }
 
-    /// An automation lane on `target` through (bar, value, curve) points.
+    /// Automation of `target` along the song through (bar, value, curve) points.
     fn lane(&mut self, target: ParamTarget, points: &[(f64, f32, Curve)]) {
-        let id = LaneId::new();
-        self.ops.push(Op::AddLane { id, target });
-        self.ops.push(Op::SetLanePoints { id, points: points.iter().map(|(b, v, c)| bp(*b, *v, *c)).collect() });
+        self.lanes.push((target, points.iter().map(|(b, v, c)| bp(*b, *v, *c)).collect()));
     }
 
     /// A clip CC lane: `module`'s `param` through (bar in the clip, value) points.
@@ -705,7 +705,7 @@ pub fn bar_secs() -> f32 {
 /// Builds the demo project.
 pub fn demo() -> Demo {
     let mut doc = Document::new(42);
-    let mut b = B { ops: Vec::new(), ids: 0, plays: Vec::new() };
+    let mut b = B { ops: Vec::new(), ids: 0, plays: Vec::new(), lanes: Vec::new() };
     let mut sounds = sat_disk::Pool::new();
     let snd = demo_sounds::sounds(bar_secs());
     let mut pool = |b: &mut B, id: u128, name: &str, s: &sat_disk::Sample| -> AudioId {
@@ -1601,6 +1601,20 @@ pub fn demo() -> Demo {
         apply(&mut doc, op).expect("demo ops are valid");
     }
     crate::fixture::play(&mut doc, b.plays);
+    let has = |d: &Document, t: &ParamTarget| crate::automation::lane_of(d, t).is_some();
+    for (target, points) in b.lanes {
+        for op in crate::automation::along_song(&doc, &target, &points) {
+            apply(&mut doc, op).expect("demo ops are valid");
+        }
+    }
+    // the knobs that move in a region alone have their row too
+    let knobs: std::collections::BTreeSet<ParamTarget> =
+        doc.clips.values().flat_map(|c| c.envelopes.keys().cloned()).collect();
+    for target in knobs.into_iter().filter(|t| crate::automation::in_regions(&doc, t)).collect::<Vec<_>>() {
+        if !has(&doc, &target) {
+            apply(&mut doc, Op::AddLane { id: LaneId::new(), target }).expect("demo ops are valid");
+        }
+    }
     Demo { doc, selected, sounds }
 }
 

@@ -6,12 +6,12 @@ use std::collections::BTreeSet;
 
 use sat_doc::*;
 
-use crate::session::ColKey;
+use crate::session::slot_of;
 
 /// The clips that sit in a slot or play in the arrangement.
 pub fn housed(doc: &Document) -> BTreeSet<ClipId> {
     let placed = doc.placements.values().map(|p| p.clip);
-    placed.chain(doc.slots.values().copied()).chain(doc.auto_slots.values().copied()).collect()
+    placed.chain(doc.slots.values().copied()).collect()
 }
 
 /// Whether `op` can leave a clip without a home.
@@ -20,12 +20,9 @@ fn moves_out(op: &Op) -> bool {
         op,
         Op::AddClip { .. }
             | Op::DuplicateClip { .. }
-            | Op::SetClipAuto { .. }
             | Op::RemovePlacement { .. }
             | Op::RemoveScene { .. }
             | Op::SetSlot { .. }
-            | Op::SetAutoSlot { .. }
-            | Op::RemoveLane { .. }
     )
 }
 
@@ -52,8 +49,8 @@ pub fn settle(doc: &Document, ops: &[Op]) -> Vec<Op> {
 
 /// The first scene with room in column `k`; a new one, and the op that adds
 /// it, when there is none.
-pub fn free_scene(doc: &Document, k: &ColKey) -> (SceneId, Option<Op>) {
-    match doc.scenes.iter().find(|s| k.slot(doc, s.id).is_none()) {
+pub fn free_scene(doc: &Document, k: TrackId) -> (SceneId, Option<Op>) {
+    match doc.scenes.iter().find(|s| slot_of(doc, k, s.id).is_none()) {
         Some(s) => (s.id, None),
         None => {
             let (id, n) = (SceneId::new(), doc.scenes.len());
@@ -69,15 +66,11 @@ fn house(doc: &Document, clips: Vec<ClipId>) -> Vec<Op> {
     let mut d = doc.clone();
     let mut out = Vec::new();
     for c in clips {
-        let k = ColKey::of(c);
+        let k = c.track;
         let mut ops = Vec::new();
-        // an automation clip's slots are its lane's
-        if let Some(x) = c.auto.as_ref().filter(|x| crate::automation::lane_of(&d, x).is_none()) {
-            ops.push(Op::AddLane { id: LaneId::new(), target: x.clone() });
-        }
-        let (scene, add) = free_scene(&d, &k);
+        let (scene, add) = free_scene(&d, k);
         ops.extend(add);
-        ops.push(k.set_slot(scene, Some(c.id)));
+        ops.push(Op::SetSlot { scene, track: k, clip: Some(c.id) });
         for op in ops {
             if apply(&mut d, op.clone()).is_ok() {
                 out.push(op);
@@ -103,10 +96,14 @@ mod tests {
     fn a_clip_goes_with_its_last_copy() {
         let demo = crate::demo::demo();
         let (doc, clip) = (demo.doc, demo.selected);
-        let k = ColKey::of(&doc.clips[&clip]);
+        let k = doc.clips[&clip].track;
         let mut out: Vec<Op> =
             doc.placements.values().filter(|p| p.clip == clip).map(|p| Op::RemovePlacement { id: p.id }).collect();
-        out.extend(doc.slots.iter().filter(|(_, c)| **c == clip).map(|((s, _), _)| k.set_slot(*s, None)));
+        out.extend(doc.slots.iter().filter(|(_, c)| **c == clip).map(|((s, _), _)| Op::SetSlot {
+            scene: *s,
+            track: k,
+            clip: None,
+        }));
         assert!(out.len() > 1);
         let last = out.pop().unwrap();
         assert!(settle(&doc, &out).is_empty(), "one copy is left");

@@ -302,5 +302,7 @@ fn same_knobs(link: &Link, a: &[LiveKnob], b: &[LiveKnob]) -> bool {
     let from = |p: &PortRef| link.wiring.lane(p).map_or(Heard::Port(p.clone()), |l| Heard::On(l, p.port.clone()));
     let pull = |p: &Pull| (from(&p.from), p.via.as_ref().map(from), [p.depth, p.scale, p.offset].map(f32::to_bits));
     a.len() == b.len()
-        && a.iter().zip(b).all(|(x, y)| x.base == y.base && x.pulls.iter().map(pull).eq(y.pulls.iter().map(pull)))
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| x.base == y.base && x.auto == y.auto && x.pulls.iter().map(pull).eq(y.pulls.iter().map(pull)))
 }

@@ -20,39 +20,37 @@ use sat_modules::notefx::{CHORD, GROOVE, MERGE_NOTES, SCALE, TRANSPOSE, VELOCITY
 use sat_modules::wires::{self, Heard, Sig};
 
 use crate::arrange_edit::{Batch, crop, cut_points, level_at, with_room};
-use crate::session::ColKey;
 
-/// A stretch of one row of the arrangement: a track's clips, or the
-/// automation clips of one of its lanes.
+/// A stretch of a track in the arrangement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stretch {
-    /// The row.
-    pub row: ColKey,
+    /// The track.
+    pub track: TrackId,
     /// Where it starts.
     pub start: Ticks,
     /// Where it ends.
     pub end: Ticks,
 }
 
-/// The stretches the clips `ids` span, one for each row they are on.
+/// The stretches the clips `ids` span, one for each track they are on.
 pub fn spanned<'a>(doc: &Document, ids: impl IntoIterator<Item = &'a PlacementId>) -> Vec<Stretch> {
-    let mut out: BTreeMap<ColKey, (Ticks, Ticks)> = BTreeMap::new();
+    let mut out: BTreeMap<TrackId, (Ticks, Ticks)> = BTreeMap::new();
     for p in ids.into_iter().filter_map(|p| doc.placements.get(p)) {
         let Some(c) = doc.clips.get(&p.clip) else { continue };
-        let e = out.entry(ColKey::of(c)).or_insert((p.start, p.start + p.length));
+        let e = out.entry(c.track).or_insert((p.start, p.start + p.length));
         *e = (e.0.min(p.start), e.1.max(p.start + p.length));
     }
-    out.into_iter().map(|(row, (start, end))| Stretch { row, start, end }).collect()
+    out.into_iter().map(|(track, (start, end))| Stretch { track, start, end }).collect()
 }
 
-/// `start`..`end` of every row of `tracks` with a clip in there.
+/// `start`..`end` of every one of `tracks` with a clip in there.
 pub fn ranged(doc: &Document, tracks: &BTreeSet<TrackId>, start: Ticks, end: Ticks) -> Vec<Stretch> {
-    let rows: BTreeSet<ColKey> = crate::arrange_edit::placements_in(doc, tracks, start, end)
+    let on: BTreeSet<TrackId> = crate::arrange_edit::placements_in(doc, tracks, start, end)
         .iter()
         .filter_map(|p| doc.clips.get(&p.clip))
-        .map(ColKey::of)
+        .map(|c| c.track)
         .collect();
-    rows.into_iter().map(|row| Stretch { row, start, end }).collect()
+    on.into_iter().map(|track| Stretch { track, start, end }).collect()
 }
 
 /// What plays in a stretch, cropped to it, in order.
@@ -61,7 +59,7 @@ fn pieces(doc: &Document, s: &Stretch) -> Vec<Placement> {
         .placements
         .values()
         .filter_map(|p| {
-            let c = doc.clips.get(&p.clip).filter(|c| ColKey::of(c) == s.row)?;
+            let c = doc.clips.get(&p.clip).filter(|c| c.track == s.track)?;
             let x = crop(p, c, s.start, s.end)?;
             Some(Placement { start: x.start, offset: x.offset, length: x.length, ..*p })
         })
@@ -126,16 +124,12 @@ fn new_clip(like: &Clip, len: Ticks) -> (ClipId, Vec<Op>) {
     (id, ops)
 }
 
-/// A new clip that plays what these pieces of notes or automation clips on
-/// one row play from `start` to `end`.
+/// A new clip that plays what these pieces of notes on one
+/// track play from `start` to `end`.
 fn written(doc: &Document, ps: &[Placement], start: Ticks, end: Ticks) -> Option<(ClipId, Vec<Op>)> {
     let first = doc.clips.get(&ps.first()?.clip)?;
     let (id, mut ops) = new_clip(first, end - start);
-    if first.auto.is_some() {
-        ops.push(Op::SetClipAuto { clip: id, target: first.auto.clone() });
-    } else {
-        ops.extend(write_notes(doc, ps, start, id)?);
-    }
+    ops.extend(write_notes(doc, ps, start, id)?);
     ops.extend(join_envelopes(doc, ps, start, end, id));
     ops.extend(join_blocks(doc, ps, start, id));
     Some((id, ops))
@@ -670,8 +664,8 @@ pub fn to_slots(doc: &Document, ids: &[PlacementId], scene: SceneId) -> Option<(
             batch.push(vec![Op::AddScene { id: SceneId::new(), name: format!("scene {}", n + 1), index: n }]);
         }
         let Some((clip, mut ops)) = piece(batch.doc(), p) else { continue };
-        let k = ColKey::of(doc.clips.get(&p.clip)?);
-        ops.push(k.set_slot(batch.doc().scenes[i].id, Some(clip)));
+        let k = doc.clips.get(&p.clip)?.track;
+        ops.push(Op::SetSlot { scene: batch.doc().scenes[i].id, track: k, clip: Some(clip) });
         if batch.push(ops) {
             made.push(clip);
         }
@@ -706,7 +700,7 @@ mod tests {
     }
 
     fn all_of(doc: &Document, track: TrackId) -> Vec<PlacementId> {
-        let of = |p: &&Placement| doc.clips[&p.clip].track == track && !doc.clips[&p.clip].is_auto();
+        let of = |p: &&Placement| doc.clips[&p.clip].track == track;
         doc.placements.values().filter(of).map(|p| p.id).collect()
     }
 
@@ -890,7 +884,7 @@ mod tests {
     }
 
     #[test]
-    fn envelopes_and_automation_clips_join_too() {
+    fn the_automation_in_regions_joins_too() {
         let (doc, track, _, id) = pad();
         let clip = doc.placements[&id].clip;
         let bp = |t: i64, value| Breakpoint { tick: Ticks(t), value, curve: Curve::Linear };
@@ -909,25 +903,6 @@ mod tests {
             assert!((at(bars) - v).abs() < 1e-3, "{bars}: {}", at(bars));
         }
         assert!(level_at(&e, 2.0 * BAR as f64 - 2.0).unwrap().abs() < 1e-2);
-        // automation clips
-        let (a, ops) =
-            crate::arrange_edit::auto_clip_ops(&doc, &target, Ticks(BAR), vec![bp(0, 0.0), bp(BAR, 1.0)], None)
-                .unwrap();
-        let place = |start: i64| Op::AddPlacement {
-            id: PlacementId::new(),
-            clip: a,
-            start: Ticks(start * BAR),
-            offset: Ticks::ZERO,
-            length: Ticks(BAR),
-        };
-        let doc = run(&doc, [ops, vec![place(0), place(1)]].concat());
-        let ids: Vec<PlacementId> = doc.placements.values().filter(|p| p.clip == a).map(|p| p.id).collect();
-        let (d, clip, _) = joined(&doc, &ids);
-        let e: Vec<Breakpoint> = d.clips[&clip].auto_points().unwrap().iter().copied().collect();
-        for bars in [0.5, 1.5] {
-            assert!((level_at(&e, bars * BAR as f64).unwrap() - 0.5).abs() < 1e-3);
-        }
-        assert!(d.placements.contains_key(&id), "the track's own clips stay");
     }
 
     #[test]

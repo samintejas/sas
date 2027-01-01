@@ -469,16 +469,9 @@ pub fn scene_len(doc: &Document, scene: SceneId, at: Ticks) -> Ticks {
     Ticks(bar * round * ((8 + round - 1) / round))
 }
 
-/// The clips of a scene: its tracks', and those of automation lanes the
-/// arrangement has.
+/// The clips of a scene.
 fn scene_clips(doc: &Document, scene: SceneId) -> Vec<&sat_doc::Clip> {
-    let notes = doc.slots.iter().filter(|((s, _), _)| *s == scene).map(|(_, c)| *c);
-    let lanes = doc
-        .auto_slots
-        .iter()
-        .filter(|((s, x), _)| *s == scene && crate::automation::lane_of(doc, x).is_some())
-        .map(|(_, c)| *c);
-    notes.chain(lanes).filter_map(|c| doc.clips.get(&c)).collect()
+    doc.slots.iter().filter(|((s, _), _)| *s == scene).filter_map(|(_, c)| doc.clips.get(c)).collect()
 }
 
 /// Ops that write a scene into the song at `at` (see [`landing`]) as a

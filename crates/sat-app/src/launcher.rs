@@ -8,8 +8,9 @@ use sat_engine::{Command, LaunchAt};
 use sat_ui::arrange::Rename;
 use sat_ui::context::{self as ctx, Act};
 use sat_ui::launch_inspector::{self, LaunchHit};
+use sat_ui::launch_record::LaunchRecord;
 use sat_ui::links;
-use sat_ui::session::{self, ColKey, Due, Press, SessionHit};
+use sat_ui::session::{self, Due, Press, SessionHit, slot_of};
 use vello::kurbo::{Point, Rect};
 
 use crate::{App, Target};
@@ -17,14 +18,14 @@ use crate::{App, Target};
 /// A gate or repeat clip whose launch triangle is held down.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Held {
-    key: ColKey,
+    key: TrackId,
     scene: SceneId,
     clip: ClipId,
     mode: LaunchMode,
 }
 
 /// A clip (or a stop) for a column, and the scene it is launched in.
-type Launch = (ColKey, Option<ClipId>, Option<SceneId>);
+type Launch = (TrackId, Option<ClipId>, Option<SceneId>);
 
 impl App {
     /// Brings the session up to date with the engine: moves it along when
@@ -35,22 +36,37 @@ impl App {
         let laps = self.playback.new_laps();
         if laps > 0 {
             let l = doc.loop_range;
+            if let Some(r) = self.launches_recorded() {
+                (0..laps).for_each(|_| r.jumped(l.end, l.start, true));
+            }
+            let l = self.history.doc().loop_range;
             self.session.wrapped(Ticks((l.end - l.start).0 * laps as i64));
             self.new_lap(laps);
         }
         let doc = self.history.doc();
-        let mut send: Vec<(ColKey, Option<Due>)> = Vec::new();
+        let mut send: Vec<(TrackId, Option<Due>)> = Vec::new();
         for (from, to) in std::mem::take(&mut self.playback.jumps) {
+            if let Some(r) = self.rec.as_mut().and_then(|r| r.launches.as_mut()) {
+                r.jumped(from, to, false);
+            }
             let moved = self.session.located(doc, from, to);
             send.extend(moved.into_iter().map(|(k, d)| (k, Some(d))));
         }
         let now = self.playback.playhead();
+        if let Some(r) = self.rec.as_mut().and_then(|r| r.launches.as_mut()) {
+            r.expect(&self.session);
+        }
         self.session.advance(doc, now);
+        if self.playback.counting_in().is_none()
+            && let Some(r) = self.rec.as_mut().and_then(|r| r.launches.as_mut())
+        {
+            r.look(doc, &self.session, now);
+        }
         // a repeat clip held down starts over on every line
         if let Some(h) = self.held.as_ref().filter(|h| h.mode == LaunchMode::Repeat)
             && self.playback.playing
-            && self.session.queued_in(h.key.col()).is_none()
-            && self.session.plays(h.key.col(), Some(h.scene), h.clip)
+            && self.session.queued_in(h.key).is_none()
+            && self.session.plays(h.key, Some(h.scene), h.clip)
         {
             let quant = match self.quant_of(h.clip) {
                 LaunchQuant::None => LaunchQuant::Sixteenth,
@@ -58,19 +74,38 @@ impl App {
             };
             let at = session::launch_line(doc, quant, now, true);
             let due = Due::new(Some(h.clip), at).in_scene(Some(h.scene));
-            self.session.queue(h.key.clone(), due);
-            send.push((h.key.clone(), Some(due)));
+            self.session.queue(h.key, due);
+            send.push((h.key, Some(due)));
         }
         send.extend(self.session.follow(doc, now));
         for (k, due) in send {
             match due {
                 Some(d) => {
-                    self.send_launch(&k, d);
+                    self.send_launch(k, d);
                 }
-                None => self.cancel_launch(&k),
+                None => self.cancel_launch(k),
             }
         }
         now
+    }
+
+    /// Holds the dice of region `clip` as they fell last, so that it plays
+    /// the same every time, or lets them roll again.
+    pub fn toggle_dice(&mut self, clip: ClipId) {
+        let doc = self.history.doc();
+        let Some(c) = doc.clips.get(&clip) else { return };
+        let hold = if c.hold.is_some() { None } else { Some(doc.take) };
+        let text = match hold {
+            Some(_) => format!("{} plays the same every time now", c.name),
+            None => format!("{} rolls new dice every time it plays", c.name),
+        };
+        self.edit(if hold.is_some() { "hold dice" } else { "roll dice" }, vec![Op::SetClipHold { clip, hold }]);
+        self.say(text);
+    }
+
+    /// The launches of the recording under way.
+    fn launches_recorded(&mut self) -> Option<&mut LaunchRecord> {
+        self.rec.as_mut()?.launches.as_mut()
     }
 
     /// The line a clip's launches wait for: its own setting, or the project's.
@@ -81,21 +116,15 @@ impl App {
 
     /// Sends a launch (or stop) to the engine; false if the column has
     /// nothing to launch it on (a frozen track).
-    pub fn send_launch(&mut self, k: &ColKey, d: Due) -> bool {
+    pub fn send_launch(&mut self, k: TrackId, d: Due) -> bool {
         let doc = self.history.doc();
         let c = &self.playback.compiled;
         let at = LaunchAt { pass: self.session.pass_at(doc, k, d), ..c.launch_at(d.at, d.phase) };
-        let cmds: Vec<Command> = match k {
-            ColKey::Track(t) => {
-                let mut cmds = c.launches(*t, d.clip, at);
-                if !cmds.is_empty() {
-                    let takeover = d.clip.is_some_and(|c| session::takes_over(doc, c));
-                    cmds.extend(c.launch_envelopes(*t, d.clip, at, takeover));
-                }
-                cmds
-            }
-            ColKey::Lane(x) => doc.target_track(x).and_then(|t| c.launch_lane(x, t, d.clip, at)).into_iter().collect(),
-        };
+        let mut cmds = c.launches(k, d.clip, at);
+        if !cmds.is_empty() {
+            let takeover = d.clip.is_some_and(|c| session::takes_over(doc, c));
+            cmds.extend(c.launch_envelopes(k, d.clip, at, takeover));
+        }
         if cmds.is_empty() {
             return false;
         }
@@ -104,13 +133,8 @@ impl App {
     }
 
     /// Drops the launch the engine has waiting in a column.
-    fn cancel_launch(&mut self, k: &ColKey) {
-        let c = &self.playback.compiled;
-        let cmds = match k {
-            ColKey::Track(t) => c.cancel(*t, None),
-            ColKey::Lane(x) => self.history.doc().target_track(x).map(|t| c.cancel(t, Some(x))).unwrap_or_default(),
-        };
-        for cmd in cmds {
+    fn cancel_launch(&mut self, k: TrackId) {
+        for cmd in self.playback.compiled.cancel(k) {
             self.playback.send(cmd);
         }
     }
@@ -119,21 +143,8 @@ impl App {
     pub fn session_hit(&mut self, hit: SessionHit, double: bool, pt: Point) {
         self.run_session();
         let doc = self.history.doc();
-        let lane_key = |id: LaneId| doc.lanes.get(&id).map(|l| ColKey::Lane(l.target.clone()));
-        if let (true, SessionHit::LaneStop(id, scene)) = (double, hit) {
-            // double-click an empty automation slot: a new clip to draw in
-            if let Some(l) = doc.lanes.get(&id) {
-                let target = l.target.clone();
-                return self.new_auto_clip(target, scene, Vec::new(), Ticks::quarters(16));
-            }
-        }
         let launches: Vec<Launch> = match hit {
-            SessionHit::Launch(t, scene, c) => return self.press_clip(ColKey::Track(t), scene, c),
-            SessionHit::LaneLaunch(id, scene, c) => match lane_key(id) {
-                Some(k) => return self.press_clip(k, scene, c),
-                None => return,
-            },
-            SessionHit::LaneStop(id, _) => lane_key(id).map(|k| (k, None, None)).into_iter().collect(),
+            SessionHit::Launch(t, scene, c) => return self.press_clip(t, scene, c),
             SessionHit::Group(g, scene) => self.scene_launches(scene, &session::tracks_of(doc, g)),
             SessionHit::Scene(scene) => {
                 let columns: Vec<TrackId> =
@@ -153,16 +164,16 @@ impl App {
                 self.focus_track(t);
                 self.track_focus = true;
                 let doc = self.history.doc();
-                session::tracks_of(doc, t).into_iter().map(|t| (ColKey::Track(t), None, None)).collect()
+                session::tracks_of(doc, t).into_iter().map(|t| (t, None, None)).collect()
             }
             SessionHit::Record(t, scene) => return self.record_slot(t, scene),
             SessionHit::StopAll => {
                 let s = &self.session;
-                let tracks = s.playing.keys().chain(s.queued.keys()).map(|t| ColKey::Track(*t));
-                let lanes = s.lanes.keys().chain(s.lane_queued.keys()).map(|x| ColKey::Lane(x.clone()));
-                let all: std::collections::BTreeSet<ColKey> = tracks.chain(lanes).collect();
+                let tracks = s.playing.keys().chain(s.queued.keys()).copied();
+                let all: std::collections::BTreeSet<TrackId> = tracks.collect();
                 all.into_iter().map(|k| (k, None, None)).collect()
             }
+            SessionHit::Dice(c) => return self.toggle_dice(c),
             SessionHit::Select(scene, c) => {
                 self.select_clip(c);
                 self.slot_focus = doc_key(self.history.doc(), c).map(|k| (k, scene));
@@ -186,10 +197,10 @@ impl App {
         let doc = self.history.doc();
         let bar = sat_ui::song::bar_at(doc, Ticks::ZERO).1;
         let Some((id, mut ops)) = self.new_clip_ops(t, bar) else { return };
-        let k = ColKey::Track(t);
-        let (scene, add) = scene.map_or_else(|| sat_ui::homes::free_scene(doc, &k), |s| (s, None));
+        let k = t;
+        let (scene, add) = scene.map_or_else(|| sat_ui::homes::free_scene(doc, k), |s| (s, None));
         ops.extend(add);
-        ops.push(k.set_slot(scene, Some(id)));
+        ops.push(Op::SetSlot { scene, track: k, clip: Some(id) });
         self.edit("new region", ops);
         self.select_clip(id);
         self.slot_focus = Some((k, scene));
@@ -199,8 +210,8 @@ impl App {
     /// duplicate it (with shift, linked).
     pub fn slot_key(&mut self, key: &winit::keyboard::Key) -> bool {
         use winit::keyboard::{Key, NamedKey};
-        let Some((k, scene)) = self.slot_focus.clone() else { return false };
-        if self.panel_focus || k.slot(self.history.doc(), scene).is_none() {
+        let Some((k, scene)) = self.slot_focus else { return false };
+        if self.panel_focus || slot_of(self.history.doc(), k, scene).is_none() {
             return false;
         }
         let ctrl = self.mods.control_key() || self.mods.super_key();
@@ -291,45 +302,37 @@ impl App {
             self.say(msg);
         }
         if self.session.any_launcher() {
-            self.launch(vec![(ColKey::Track(t), Some(clip), slot)], None);
+            self.launch(vec![(t, Some(clip), slot)], None);
         }
         self.follow_added();
     }
 
     /// What launching `scene` on `tracks` launches: the clip in each slot,
-    /// a stop where it is empty, and every automation lane of those tracks
-    /// with a clip in the scene, or playing one.
+    /// a stop where it is empty.
     fn scene_launches(&self, scene: SceneId, tracks: &[TrackId]) -> Vec<Launch> {
         let doc = self.history.doc();
-        let targets: std::collections::BTreeSet<ParamTarget> =
-            doc.clips.values().filter(|c| tracks.contains(&c.track)).filter_map(|c| c.auto.clone()).collect();
-        let lanes = targets.into_iter().map(ColKey::Lane).filter(|k| {
-            k.slot(doc, scene).is_some()
-                || self.session.playing_in(k.col()).is_some()
-                || self.session.queued_in(k.col()).is_some_and(|d| d.clip.is_some())
-        });
-        let columns = tracks.iter().map(|t| ColKey::Track(*t)).chain(lanes);
-        columns.map(|k| (k.slot(doc, scene), k)).map(|(c, k)| (k, c, c.map(|_| scene))).collect()
+        let clip = |t: TrackId| slot_of(doc, t, scene);
+        tracks.iter().map(|t| (*t, clip(*t), clip(*t).map(|_| scene))).collect()
     }
 
     /// A press on a clip's launch triangle: what it does goes by the clip's
     /// launch mode, and it waits for the clip's own quantization.
-    fn press_clip(&mut self, k: ColKey, scene: SceneId, clip: ClipId) {
+    fn press_clip(&mut self, k: TrackId, scene: SceneId, clip: ClipId) {
         self.select_clip(clip);
         let doc = self.history.doc();
         let quant = Some(self.quant_of(clip));
-        match self.session.press(doc, &k, Some(scene), clip) {
+        match self.session.press(doc, k, Some(scene), clip) {
             Press::Launch => {
                 let mode = doc.clips.get(&clip).map_or(LaunchMode::Trigger, |c| c.launch.mode);
                 if matches!(mode, LaunchMode::Gate | LaunchMode::Repeat) {
-                    self.held = Some(Held { key: k.clone(), scene, clip, mode });
+                    self.held = Some(Held { key: k, scene, clip, mode });
                 }
                 self.launch(vec![(k, Some(clip), Some(scene))], quant);
             }
             Press::Stop => self.launch(vec![(k, None, None)], quant),
             Press::Cancel => {
-                self.session.unqueue(&k);
-                self.cancel_launch(&k);
+                self.session.unqueue(k);
+                self.cancel_launch(k);
             }
         }
     }
@@ -342,12 +345,12 @@ impl App {
         }
         self.run_session();
         let Some(h) = self.held.take() else { return };
-        let col = h.key.col();
+        let col = h.key;
         let waits = self.session.queued_in(col).is_some_and(|d| d.clip == Some(h.clip) && d.scene == Some(h.scene));
         let plays = self.session.plays(col, Some(h.scene), h.clip);
         if waits && (plays || h.mode == LaunchMode::Gate) {
-            self.session.unqueue(&h.key);
-            self.cancel_launch(&h.key);
+            self.session.unqueue(h.key);
+            self.cancel_launch(h.key);
         }
         if plays && h.mode == LaunchMode::Gate {
             let quant = self.quant_of(h.clip);
@@ -368,8 +371,8 @@ impl App {
         let at = session::launch_line(doc, quant.unwrap_or(doc.launch_quant), now, was_playing);
         let mut starts = false;
         for (k, clip, scene) in launches {
-            let due = self.session.due(self.history.doc(), &k, clip, scene, at);
-            if self.send_launch(&k, due) {
+            let due = self.session.due(self.history.doc(), k, clip, scene, at);
+            if self.send_launch(k, due) {
                 starts |= clip.is_some();
                 self.session.queue(k, due);
             }
@@ -381,27 +384,20 @@ impl App {
     }
 
     /// Track `t` (or every track in group `t`) plays the arrangement
-    /// again, at once: what it had launched stops, and its automation and
-    /// automation clips give way to its lanes.
+    /// again, at once: what it had launched stops, and its automation
+    /// gives way to the arrangement's.
     pub fn track_back(&mut self, t: TrackId) {
         self.run_session();
         let doc = self.history.doc();
         if !self.session.away(doc, t) {
             return;
         }
-        let s = &self.session;
         let tracks: Vec<TrackId> = session::tracks_of(doc, t);
-        let lanes = s.lanes.keys().chain(s.lane_queued.keys());
-        let lanes: std::collections::BTreeSet<ParamTarget> =
-            lanes.filter(|x| doc.target_track(x).is_some_and(|x| doc.is_within(x, t))).cloned().collect();
-        for x in lanes {
-            self.lane_back(x);
-        }
         let at = self.playback.compiled.sample(self.playback.playhead());
         for t in tracks {
-            let k = ColKey::Track(t);
-            self.cancel_launch(&k);
-            self.session.forget(&k);
+            let k = t;
+            self.cancel_launch(k);
+            self.session.forget(k);
             let c = &self.playback.compiled;
             // the launched clip's envelopes stop with it
             let mut cmds: Vec<Command> = c.launch_envelopes(t, None, at, false).into_iter().collect();
@@ -416,17 +412,6 @@ impl App {
         }
     }
 
-    /// The automation lane of `target` follows the arrangement again, at once.
-    pub fn lane_back(&mut self, target: ParamTarget) {
-        let k = ColKey::Lane(target);
-        if self.session.playing_in(k.col()).is_none() && self.session.queued_in(k.col()).is_none() {
-            return;
-        }
-        self.cancel_launch(&k);
-        self.send_launch(&k, Due::new(None, self.playback.playhead()));
-        self.session.forget(&k);
-    }
-
     /// Every track plays the arrangement again.
     pub fn back_to_arrangement(&mut self) {
         self.held = None;
@@ -436,8 +421,8 @@ impl App {
 }
 
 /// The launcher column of clip `c`.
-fn doc_key(doc: &Document, c: ClipId) -> Option<ColKey> {
-    doc.clips.get(&c).map(ColKey::of)
+fn doc_key(doc: &Document, c: ClipId) -> Option<TrackId> {
+    doc.clips.get(&c).map(|c| c.track)
 }
 
 /// Which of a clip's launch settings an open list is for.
@@ -472,21 +457,21 @@ pub fn slot_menu(doc: &Document, clip: ClipId) -> Vec<ctx::Row> {
 impl App {
     /// Does what was picked in the menu of the clip in column `k`'s slot in
     /// `scene`.
-    pub fn slot_act(&mut self, act: Act, k: ColKey, scene: SceneId) {
+    pub fn slot_act(&mut self, act: Act, k: TrackId, scene: SceneId) {
         let doc = self.history.doc();
-        let Some(clip) = k.slot(doc, scene).and_then(|c| doc.clips.get(&c)) else { return };
+        let Some(clip) = slot_of(doc, k, scene).and_then(|c| doc.clips.get(&c)) else { return };
         let id = clip.id;
         let update = |props| vec![Op::UpdateClip { id, props }];
         match act {
             Act::Duplicate | Act::DuplicateLinked => {
                 let linked = act == Act::DuplicateLinked;
-                if let Some((made, ops)) = links::duplicate_slot(doc, &k, scene, linked) {
+                if let Some((made, ops)) = links::duplicate_slot(doc, k, scene, linked) {
                     self.edit(if linked { "duplicate linked" } else { "duplicate region" }, ops);
                     self.select_clip(made);
                 }
             }
             Act::MakeUnique => {
-                if let Some((made, ops)) = links::unique_slot(doc, &k, scene) {
+                if let Some((made, ops)) = links::unique_slot(doc, k, scene) {
                     self.edit("make unique", ops);
                     self.select_clip(made);
                 }
@@ -500,7 +485,7 @@ impl App {
                 let looped = Some(!clip.looped);
                 self.edit("loop region", update(ClipProps { looped, ..Default::default() }));
             }
-            Act::ClearSlot => self.edit("delete region", vec![k.set_slot(scene, None)]),
+            Act::ClearSlot => self.edit("delete region", vec![Op::SetSlot { scene, track: k, clip: None }]),
             Act::OpenClip => self.open_editor(),
             Act::ClipSettings => self.open_clip_settings(self.cursor),
             _ => {}

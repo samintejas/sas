@@ -1017,6 +1017,9 @@ pub struct LiveKnob {
     pub pulls: Vec<Pull>,
     /// The knob's own position, 0–1.
     pub base: f32,
+    /// What reads it puts its automation in place of `base`, so what moves
+    /// it may be more than the knob has room for here.
+    pub auto: bool,
 }
 
 impl LiveKnob {
@@ -1024,7 +1027,8 @@ impl LiveKnob {
     /// what to take for none).
     pub fn pos(&self, read: impl Fn(Reg, f32) -> f32) -> f32 {
         let pull = |p: &Pull| p.depth * (read(p.reg, 0.0) * p.scale + p.offset) * read(p.via, 1.0);
-        (self.base + self.pulls.iter().map(pull).sum::<f32>()).clamp(0.0, 1.0)
+        let pos = self.base + self.pulls.iter().map(pull).sum::<f32>();
+        if self.auto { pos } else { pos.clamp(0.0, 1.0) }
     }
 }
 
@@ -5445,7 +5449,7 @@ mod tests {
     #[test]
     fn signals_on_a_live_knob_add_up() {
         let pull = |depth, via| Pull { reg: 0, depth, scale: 1.0, offset: 0.0, via };
-        let knob = |pulls| LiveKnob { pulls, base: 0.0 };
+        let knob = |pulls| LiveKnob { pulls, base: 0.0, auto: false };
         // (the second scales the first)
         let regs = [0.5f32, 0.25];
         let read = |r: Reg, none: f32| regs.get(r as usize).copied().unwrap_or(none);
@@ -5453,7 +5457,7 @@ mod tests {
         assert_eq!(knob(vec![pull(1.0, NONE), pull(0.4, 1)]).pos(read), 0.55);
         assert_eq!(knob(vec![pull(-1.0, NONE)]).pos(read), 0.0);
         // no control patch: a knob sits where it is set
-        assert_eq!(knob_at(&[LiveKnob { pulls: vec![pull(1.0, NONE)], base: 0.3 }], None, 0, 0), 0.3);
+        assert_eq!(knob_at(&[LiveKnob { pulls: vec![pull(1.0, NONE)], base: 0.3, auto: false }], None, 0, 0), 0.3);
     }
 
     #[test]

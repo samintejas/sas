@@ -189,12 +189,8 @@ pub enum StepHit {
     Knob(&'static str),
     /// A choice, by parameter key.
     Drop(&'static str),
-    /// The generative / fixed switch.
-    Mode,
     /// Clear hand edits.
     Clear,
-    /// Bake the generator and edits into fixed steps.
-    Bake,
     /// Nothing editable.
     Nothing,
 }
@@ -238,12 +234,8 @@ pub struct StepGeom {
     pub knobs: Vec<(&'static str, Rect)>,
     /// Generator choices.
     pub drops: Vec<(&'static str, Rect)>,
-    /// Generative / fixed switch.
-    pub mode: Option<Rect>,
     /// Clear button.
     pub clear: Option<Rect>,
-    /// Bake button.
-    pub bake: Option<Rect>,
 }
 
 impl StepGeom {
@@ -297,12 +289,8 @@ impl StepGeom {
         let on = |r: Option<Rect>| r.is_some_and(|r| r.contains(pt));
         if on(self.add_lane) {
             StepHit::AddLane
-        } else if on(self.mode) {
-            StepHit::Mode
         } else if on(self.clear) {
             StepHit::Clear
-        } else if on(self.bake) {
-            StepHit::Bake
         } else {
             StepHit::Nothing
         }
@@ -382,14 +370,10 @@ pub fn geometry(
         lane: view.lane.min(lanes.len().saturating_sub(1)),
         knobs: Vec::new(),
         drops: Vec::new(),
-        mode: None,
         clear: None,
-        bake: None,
     };
-    g.mode = Some(Rect::new(tools.x0, ty - 10.0, tools.x0 + 160.0, ty + 10.0));
     let right = g.pages.first().map_or(tools.x1, |p| p.x0 - 46.0);
-    g.bake = Some(Rect::new(right - 46.0, ty - 10.0, right, ty + 10.0));
-    g.clear = Some(Rect::new(right - 96.0, ty - 10.0, right - 52.0, ty + 10.0));
+    g.clear = Some(Rect::new(right - 44.0, ty - 10.0, right, ty + 10.0));
     match editor {
         Editor::Euclid => lay_out_rings(&mut g, doc, clip, &lanes, body),
         Editor::Turing => {
@@ -545,12 +529,8 @@ pub fn draw(
             Align::Right,
         );
     }
-    // mode switch, edits, clear and bake
-    let generating = sat_modules::generating(m);
-    let mode = g.mode.unwrap();
-    let half = Rect::new(mode.x0, mode.y0, mode.center().x, mode.y1);
-    button(p, th, half, "generative", generating);
-    button(p, th, Rect::new(mode.center().x, mode.y0, mode.x1, mode.y1), "fixed", !generating);
+    crate::piano_roll::draw_maker_tools(p, th, tools, false);
+    // edits and clear
     let edits = if g.editor == Editor::Euclid {
         euclid::edit_count(doc, g.module, g.clip)
     } else {
@@ -571,7 +551,6 @@ pub fn draw(
         p.circle(Point::new(ex - w - 8.0, ty), 3.0, c.accent_warning);
     }
     button(p, th, clear, "clear", false);
-    button(p, th, g.bake.unwrap(), "bake", false);
     match g.editor {
         Editor::Euclid => {
             let lanes = euclid::lanes(&sat_modules::macros::resolved(doc, m));
@@ -608,20 +587,7 @@ fn lane_look(
     lane: usize,
     k: usize,
     edits: &[Step],
-    fixed: Option<&[Note]>,
 ) -> (Look, Option<euclid::StepState>) {
-    if let Some(notes) = fixed {
-        let (a, b) = (k as i64 * l.rate.0, (k as i64 + 1) * l.rate.0);
-        let n: Vec<&Note> = notes.iter().filter(|n| n.pitch == l.note && n.start.0 >= a && n.start.0 < b).collect();
-        let look = Look {
-            on: !n.is_empty(),
-            velocity: n.iter().map(|n| n.velocity).fold(0.0, f32::max),
-            chance: n.first().map_or(1.0, |n| n.chance),
-            ratchet: n.len().max(1) as u8,
-            ..Look::default()
-        };
-        return (look, None);
-    }
     let e = edits.iter().find(|e| e.lane as usize == lane && e.step as usize == k);
     let st = l.state(cycle, lane as u16, k, e);
     let look = Look {
@@ -654,9 +620,7 @@ fn draw_rings(
     let c = &th.c;
     let m = &doc.modules[&g.module];
     let Some(l) = lanes.get(g.lane) else { return };
-    let generating = sat_modules::generating(m);
     let edits = euclid::edits(doc, g.module, g.clip);
-    let fixed: Option<Vec<Note>> = (!generating).then(|| sat_modules::effective_notes(doc, g.module, g.clip));
     let col = th.track(clip.color.0);
     let body = Rect::new(r.x0, r.y0 + TABS_H, r.x1, r.y1);
     let line = c.border_subtle;
@@ -664,7 +628,7 @@ fn draw_rings(
     let Some((dial, _)) = &g.dial else { return };
     let from = g.page as i64 * PAGE_TICKS.0;
     let now = lanes.iter().map(|l| playhead.map(|t| (t.0 / l.rate.0.max(1)) as usize % l.steps.max(1))).collect();
-    let rings = rings(doc, m, Some(g.clip), from, fixed.as_deref());
+    let rings = rings(doc, m, Some(g.clip), from);
     let base = |l: &Lane| (from / l.rate.0.max(1)) as usize / l.steps.max(1) * l.steps.max(1);
     let step = view.step.and_then(|k| k.checked_sub(base(l))).filter(|k| *k < l.steps);
     draw_dial(p, th, dial, &rings, col, Some(&DialView { ring: g.lane, step, now }));
@@ -681,7 +645,7 @@ fn draw_rings(
         let key = euclid::key(g.lane, k);
         sat_modules::macros::value(doc, g.module, &key).unwrap_or_else(|| euclid::spec(k).map_or(0.0, |s| s.default))
     };
-    let lit = if generating { c.text_max } else { c.text_secondary };
+    let lit = c.text_max;
     for (k, f) in &g.fields {
         let Some(spec) = euclid::spec(k) else { continue };
         let v = value(k);
@@ -724,9 +688,9 @@ fn draw_rings(
     let extra: Vec<Note> =
         doc.pattern(g.module, g.clip).map(|p| p.overrides.added.iter().copied().collect()).unwrap_or_default();
     for (k, sr) in &g.steps_at {
-        let (mut look, _) = lane_look(l, &cycle, g.lane, *k, &edits, fixed.as_deref());
+        let (mut look, _) = lane_look(l, &cycle, g.lane, *k, &edits);
         let (a, b) = (*k as i64 * l.rate.0, (*k as i64 + 1) * l.rate.0);
-        look.extra = generating && extra.iter().any(|n| n.pitch == l.note && n.start.0 >= a && n.start.0 < b);
+        look.extra = extra.iter().any(|n| n.pitch == l.note && n.start.0 >= a && n.start.0 < b);
         let cur = playhead.is_some_and(|t| t.0 / l.rate.0.max(1) == *k as i64);
         let beat = a % PPQ == 0;
         let hue = if l.mute { c.text_secondary } else { col };
@@ -737,7 +701,7 @@ fn draw_rings(
         }
     }
     // the picked step's settings, in the same row as the numbers
-    let state = view.step.filter(|_| generating).map(|k| {
+    let state = view.step.map(|k| {
         let e = edits.iter().find(|e| e.lane as usize == g.lane && e.step as usize == k);
         (k, l.state(&cycle, g.lane as u16, k, e))
     });
@@ -752,11 +716,7 @@ fn draw_rings(
             }
         }
         None => {
-            let hint = if generating {
-                "click a step to switch it, drag it up for velocity, drag a ring to turn it"
-            } else {
-                "fixed steps: switch to generative to turn rings and edit steps"
-            };
+            let hint = "click a step to switch it, drag it up for velocity, drag a ring to turn it";
             let right = g.fields.iter().map(|f| f.1.x0).fold(left, f64::max) - KNOBS_W / 2.0;
             p.text_fit(left + 12.0, cy, hint, &TextStyle::mono(10.5, c.text_secondary), right - left - 20.0);
         }
@@ -776,13 +736,7 @@ pub type RingStep = (bool, f32);
 /// The steps of each ring of euclid `m`, one turn of it, as they play in
 /// `clip` with its hand edits: the turn that `from` (in ticks) falls in.
 /// The second of each pair is false on muted rings.
-pub fn rings(
-    doc: &Document,
-    m: &Module,
-    clip: Option<ClipId>,
-    from: i64,
-    fixed: Option<&[Note]>,
-) -> Vec<(Vec<RingStep>, bool)> {
+pub fn rings(doc: &Document, m: &Module, clip: Option<ClipId>, from: i64) -> Vec<(Vec<RingStep>, bool)> {
     let edits = clip.map(|c| euclid::edits(doc, m.id, c)).unwrap_or_default();
     let lanes = euclid::lanes(&sat_modules::macros::resolved(doc, m));
     let ring = |(i, l): (usize, &Lane)| {
@@ -790,7 +744,7 @@ pub fn rings(
         let base = (from / l.rate.0.max(1)) as usize / n * n;
         let cycle = l.cycle();
         let step = |j| {
-            let (look, _) = lane_look(l, &cycle, i, base + j, &edits, fixed);
+            let (look, _) = lane_look(l, &cycle, i, base + j, &edits);
             (look.on, look.velocity)
         };
         ((0..n).map(step).collect(), !l.mute)
@@ -980,8 +934,7 @@ fn draw_turing(
         let spec = sat_modules::spec(&m.kind, k).unwrap();
         (spec, sat_modules::macros::value(doc, m.id, k).unwrap_or(spec.default))
     };
-    // the knobs only shape a pattern that still generates
-    let ink = if sat_modules::generating(m) { c.text_strong } else { c.text_secondary };
+    let ink = c.text_strong;
     for (k, kr) in &g.knobs {
         let (spec, v) = value(k);
         controls::knob_at(p, th, *kr, spec.label, spec.pos(v), &spec.show(v), ink);
