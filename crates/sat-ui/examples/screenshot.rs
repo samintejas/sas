@@ -288,9 +288,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let m = &demo.doc.modules[&roll];
         let (scale, op) = sat_modules::add_module(&demo.doc, m.zone, "scale", (290.0, 200.0));
-        let own = sat_doc::Op::SetModuleClip { module: scale, clip: m.clip };
         sat_doc::apply(&mut demo.doc, op).expect("a scale module");
-        sat_doc::apply(&mut demo.doc, own).expect("a scale module");
         // between the roll and what it plays
         let was: Vec<sat_doc::Cable> = demo.doc.cables.values().filter(|k| k.from.module == roll).cloned().collect();
         let mut ops: Vec<_> = was.iter().map(|k| sat_doc::Op::Disconnect { id: k.id }).collect();
@@ -608,8 +606,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let lfo = match find(h.doc(), "lfo") {
             Some(l) => l,
             None => {
-                let (id, op) =
-                    sat_modules::add_module(h.doc(), zone, "lfo", sat_ui::patch::free_pos(h.doc(), zone, None));
+                let (id, op) = sat_modules::add_module(h.doc(), zone, "lfo", sat_ui::patch::free_pos(h.doc(), zone));
                 h.apply("lfo", [op]).unwrap();
                 id
             }
@@ -666,7 +663,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let eu = match demo.doc.modules_on(src).find(|m| m.kind == sat_modules::EUCLID) {
                 Some(m) => m.id,
                 None => {
-                    let pos = sat_ui::patch::free_pos(h.doc(), src, Some(demo.selected));
+                    let pos = sat_ui::patch::free_pos(h.doc(), src);
                     let (id, op) = sat_modules::add_module(h.doc(), src, sat_modules::EUCLID, pos);
                     h.apply("euclid", [op]).unwrap();
                     id
@@ -688,11 +685,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (arp, op) = sat_modules::add_module(h.doc(), src, sat_modules::notefx::ARP, (0.0, 190.0));
             let mut ops = vec![op];
             ops.extend(sat_modules::euclid::add_lane(h.doc(), eu, 60, 5).unwrap());
-            for m in h.doc().notes_of(demo.selected) {
+            for m in h.doc().modules_on(src).filter(|m| m.id != eu) {
                 ops.push(Op::RemoveModule { id: m.id });
-            }
-            for module in [eu, arp] {
-                ops.push(Op::SetModuleClip { module, clip: Some(demo.selected) });
             }
             for (i, (module, key)) in
                 [(eu, "hits"), (eu, "note"), (eu, "vel"), (eu, "l1.hits"), (arp, "rate"), (arp, "mode"), (arp, "gate")]
@@ -915,15 +909,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let track = demo.doc.clips[&clip].track;
         let src = demo.doc.tracks[&track].source_zone.unwrap();
         let mut h = sat_doc::History::new(demo.doc.clone(), 4);
-        let old: Vec<_> = h.doc().notes_of(clip).map(|m| Op::RemoveModule { id: m.id }).collect();
+        let old: Vec<_> = h.doc().modules_on(src).map(|m| Op::RemoveModule { id: m.id }).collect();
         h.apply("make way", old).unwrap();
-        let (euclid, op) = sat_modules::add_module_in(h.doc(), src, sat_modules::EUCLID, (0.0, 0.0), Some(clip));
+        let (euclid, op) = sat_modules::add_module(h.doc(), src, sat_modules::EUCLID, (0.0, 0.0));
         h.apply("euclid", [op]).unwrap();
         let ops = sat_modules::play_ops(h.doc(), track, euclid, clip);
         h.apply("play", ops).unwrap();
         let from = h.doc().modules[&euclid].clone();
         let at = (sat_ui::patch::card_w(&from) as f32 + 40.0, 0.0);
-        let (arp, op) = sat_modules::add_module_in(h.doc(), src, sat_modules::notefx::ARP, at, Some(clip));
+        let (arp, op) = sat_modules::add_module(h.doc(), src, sat_modules::notefx::ARP, at);
         let mut ops = vec![op];
         ops.extend(sat_modules::library::insert_after(h.doc(), &from, arp, sat_modules::notefx::ARP).unwrap());
         let set =
@@ -1281,7 +1275,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let of = |doc: &sat_doc::Document, kind: &str| {
             let tr = &doc.tracks[&track];
             let mut zones = tr.source_zone.into_iter().chain(tr.instrument_zone).chain(tr.fx_zones.iter().copied());
-            let ours = |m: &&sat_doc::Module| m.kind == kind && sat_ui::patch::seen(m, Some(demo.selected));
+            let ours = |m: &&sat_doc::Module| m.kind == kind;
             zones.find_map(|z| doc.modules_on(z).find(ours).map(|m| m.id))
         };
         let first_out = |doc: &sat_doc::Document, m: sat_doc::ModuleId| {
@@ -1308,8 +1302,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let MainView::Grid(z) = view {
             let room = shell::ShellLayout::new(w, h, &dock).arrange;
-            (patch_view.zoom, patch_view.scroll) =
-                sat_ui::patch::fit(&demo.doc, track, Some(demo.selected), room.size());
+            (patch_view.zoom, patch_view.scroll) = sat_ui::patch::fit(&demo.doc, track, room.size());
             let l = sat_ui::patch::layout(&demo.doc, z, room, &patch_view, Some(demo.selected)).unwrap();
             for kind in words.split(',').filter_map(|w| w.strip_prefix("hover=")) {
                 let m = of(&demo.doc, kind);

@@ -596,7 +596,8 @@ fn notes_from(doc: &Document, port: &PortRef) -> Option<Row> {
         let m = doc.modules.get(&port.module)?;
         if m.kind != ins::NOTE_SPLIT {
             let sig = Sig::of(&port.port).filter(|_| sat_modules::gives_notes(&m.kind))?;
-            let set = m.clip.is_none_or(|c| sat_modules::live::knobs(doc, c, m.id).is_empty());
+            let track = doc.zones.get(&m.zone)?.track;
+            let set = doc.clips_on(track).all(|c| sat_modules::live::knobs(doc, c.id, m.id).is_empty());
             let row = Row { module: m.id, ring: wires::ring_of(&port.port), sig, keys };
             return (set && sat_modules::clocked::clocked_by(doc, m.id).is_none()).then_some(row);
         }
@@ -622,9 +623,7 @@ fn roll(
 ) {
     let (m, keys) = (row.module, row.keys);
     let track = doc.modules.get(&m).and_then(|m| doc.zones.get(&m.zone)).map(|z| z.track);
-    // (a module of another clip than the one that plays shows its own)
-    let own = doc.modules.get(&m).and_then(|m| m.clip);
-    let playing = track.and_then(|t| live.playing.get(&t)).copied().filter(|p| own.is_none_or(|c| c == p.0));
+    let playing = track.and_then(|t| live.playing.get(&t)).copied();
     let shown = match playing {
         Some((c, ..)) => Some(c),
         None => patch::preview_clip(doc, m, clip),

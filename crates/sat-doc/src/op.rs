@@ -1,13 +1,12 @@
 //! Every change to a project is an [`Op`]. [`apply`] is the reducer.
 
-use im::{OrdMap, OrdSet, Vector};
+use im::{OrdMap, Vector};
 use sat_time::{MeterChange, Ticks};
 use serde::{Deserialize, Serialize};
 
 use crate::doc::Document;
 use crate::id::*;
 use crate::model::*;
-use crate::own::{self, ClipNotes};
 
 /// Why an op was refused. A refused op leaves the document untouched.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -174,25 +173,16 @@ pub enum Op {
     RemoveClip { id: ClipId },
     /// Changes a clip's properties.
     UpdateClip { id: ClipId, props: ClipProps },
-    /// Copies a clip, with its own copy of its note modules, their patterns
-    /// and cables. It plays the same phrase (see [`crate::Clip::dice`]).
+    /// Copies a clip, with its notes, automation and blocks. It plays the
+    /// same phrase (see [`crate::Clip::dice`]).
     DuplicateClip { src: ClipId, id: ClipId },
-    /// Turns a source module on or off in a clip (see [`crate::Clip::sources`]).
-    SetClipSource { clip: ClipId, module: ModuleId, on: bool },
-    /// Gives a note module nobody owns to a clip (see [`Module::clip`]), or
-    /// takes it back.
-    SetModuleClip { module: ModuleId, clip: Option<ClipId> },
-    /// Hands the note modules a track's clips share out to the clips: what
-    /// a new clip needs on a track that has only modules yet.
-    OwnNotes { track: TrackId, uses: Vector<ClipNotes> },
-    /// Gives a clip its own copies of another clip's note modules, next to
-    /// those it has; with `patterns`, also what is written on them, and the
-    /// clip plays the same phrase. On another track they are not wired into
-    /// its instrument.
-    CopyNotes { from: ClipId, to: ClipId, patterns: bool },
-    /// Lets a clip's notes through a note processor unchanged, or not (see
-    /// [`crate::Clip::thru`]).
-    SetClipThru { clip: ClipId, module: ModuleId, thru: bool },
+    /// Gives a module a row on the timeline, so that it is enabled only in
+    /// its blocks, or takes the row and its blocks away (see
+    /// [`Module::row`]).
+    SetRow { module: ModuleId, on: bool },
+    /// Replaces the blocks of a module with a row in a clip (sorted and cut
+    /// to the clip by the reducer; they may not overlap).
+    SetBlocks { clip: ClipId, module: ModuleId, blocks: Vector<Block> },
     /// Sets how a clip answers to the clip launcher.
     SetClipLaunch { clip: ClipId, launch: ClipLaunch },
     /// Makes a clip an audio clip (takes and comp), or a notes clip with `None`.
@@ -352,14 +342,6 @@ fn sort_notes(notes: &mut Vector<Note>) {
     notes.sort_by(|a, b| a.start.cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
 }
 
-/// Whether `clip` may have a pattern on `m`.
-fn check_own(m: &Module, clip: ClipId) -> Result<(), OpError> {
-    match m.clip {
-        Some(c) if c != clip => Err(OpError::NotAllowed("the module is another clip's")),
-        _ => Ok(()),
-    }
-}
-
 fn check_note(n: &Note) -> Result<(), OpError> {
     if n.pitch > 127 {
         return Err(OpError::BadValue("pitch above 127"));
@@ -405,10 +387,9 @@ fn drop_module(d: &mut Document, m: ModuleId) {
     let hit = |t: &ParamTarget| matches!(t, ParamTarget::Module { module, .. } if *module == m);
     d.clips.update_where(|c| c.snapshot.keys().any(hit), |c| c.snapshot.retain(|t, _| !hit(t)));
     d.clips.update_where(
-        |c| c.sources.contains(&m) || c.thru.contains(&m),
+        |c| c.blocks.contains_key(&m),
         |c| {
-            c.sources.remove(&m);
-            c.thru.remove(&m);
+            c.blocks.remove(&m);
         },
     );
     drop_auto_clips(d, hit);
@@ -429,14 +410,6 @@ fn drop_module(d: &mut Document, m: ModuleId) {
 
 fn drop_clip(d: &mut Document, c: ClipId) {
     d.patterns.retain(|(_, pc), _| *pc != c);
-    // the notes go with the clip
-    let own: Vec<ModuleId> = d.notes_of(c).map(|m| m.id).collect();
-    for m in own {
-        // (a scope pinned to one may be gone with it)
-        if d.modules.contains_key(&m) {
-            drop_module(d, m);
-        }
-    }
     d.placements.retain(|_, p| p.clip != c);
     d.slots.retain(|_, s| *s != c);
     d.auto_slots.retain(|_, s| *s != c);
@@ -766,7 +739,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     slices: Vector::new(),
                     text: String::new(),
                     watch: None,
-                    clip: None,
+                    row: false,
                 },
             );
             Structure
@@ -883,12 +856,6 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                 return Err(OpError::NotAllowed(
                     "a cable runs within a zone, forward to the track's fx or back from it",
                 ));
-            }
-            let clip = |m: ModuleId| d.modules[&m].clip;
-            if let (Some(a), Some(b)) = (clip(from.module), clip(to.module))
-                && a != b
-            {
-                return Err(OpError::NotAllowed("a clip's note modules are its own"));
             }
             // in a voice patch it can: the cable feeds back a sample late
             let patch = d.zones.get(&grid).is_some_and(|z| z.kind == ZoneKind::Instrument);
@@ -1058,8 +1025,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     audio: None,
                     envelopes: OrdMap::new(),
                     auto: None,
-                    sources: OrdSet::new(),
-                    thru: OrdSet::new(),
+                    blocks: OrdMap::new(),
                     launch: ClipLaunch::default(),
                 },
             );
@@ -1079,6 +1045,17 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                 if l.0 <= 0 {
                     return Err(OpError::BadValue("clip length"));
                 }
+                // a block that reached the end still does
+                let end = c.length;
+                c.blocks.update_where(
+                    |v| v.back().is_some_and(|b| b.end() == end || b.end() > l),
+                    |v| {
+                        v.retain(|b| b.start < l);
+                        if let Some(b) = v.back_mut().filter(|b| b.end() == end || b.end() > l) {
+                            b.len = Ticks(l.0 - b.start.0);
+                        }
+                    },
+                );
                 c.length = l;
             }
             if let Some(n) = props.name {
@@ -1105,14 +1082,10 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             let pats: Vec<(ModuleId, crate::model::Pattern)> =
                 d.patterns.iter().filter(|((_, pc), _)| *pc == src).map(|((m, _), p)| (*m, p.clone())).collect();
             for (m, p) in pats {
-                // (its own modules' go to its copies of them)
-                if d.modules.get(&m).is_none_or(|m| m.clip.is_none()) {
-                    d.patterns.insert((m, id), p);
-                }
+                d.patterns.insert((m, id), p);
             }
             c.dice = Some(d.dice_of(src));
             d.clips.insert(id, c);
-            own::copy_notes(d, src, id, true);
             Structure
         }
         Op::SetClipAudio { clip, audio } => {
@@ -1191,7 +1164,6 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             if d.zones[&m.zone].kind != ZoneKind::Source || d.tracks[&c.track].source_zone != Some(m.zone) {
                 return Err(OpError::NotAllowed("patterns belong to source modules on the clip's track"));
             }
-            check_own(m, clip)?;
             for n in notes.iter() {
                 check_note(n)?;
             }
@@ -1210,7 +1182,6 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             if d.zones[&m.zone].kind != ZoneKind::Source || d.tracks[&c.track].source_zone != Some(m.zone) {
                 return Err(OpError::NotAllowed("patterns belong to source modules on the clip's track"));
             }
-            check_own(m, clip)?;
             for k in chords.iter() {
                 if k.len.0 <= 0
                     || k.start.0 < 0
@@ -1234,7 +1205,6 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             if d.zones[&m.zone].kind != ZoneKind::Source || d.tracks[&c.track].source_zone != Some(m.zone) {
                 return Err(OpError::NotAllowed("patterns belong to source modules on the clip's track"));
             }
-            check_own(m, clip)?;
             if steps.iter().any(|s| !s.valid()) {
                 return Err(OpError::BadValue("step"));
             }
@@ -1328,103 +1298,45 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             // the launcher reads it as it launches: nothing to recompile
             Cosmetic
         }
-        Op::SetClipThru { clip, module, thru } => {
+        Op::SetRow { module, on } => {
+            let m = d.modules.get_mut(&module).ok_or_else(|| nf("module", module))?;
+            m.row = on;
+            if !on {
+                d.clips.update_where(
+                    |c| c.blocks.contains_key(&module),
+                    |c| {
+                        c.blocks.remove(&module);
+                    },
+                );
+            }
+            Structure
+        }
+        Op::SetBlocks { clip, module, blocks } => {
             let c = d.clips.get(&clip).ok_or_else(|| nf("clip", clip))?;
             let m = d.modules.get(&module).ok_or_else(|| nf("module", module))?;
-            if d.tracks.get(&c.track).and_then(|t| t.source_zone) != Some(m.zone) {
-                return Err(OpError::NotAllowed("a clip plays through modules of its own track"));
-            }
-            let c = d.clips.get_mut(&clip).expect("checked");
-            if thru {
-                c.thru.insert(module);
-            } else {
-                c.thru.remove(&module);
-            }
-            Structure
-        }
-        Op::SetModuleClip { module, clip } => {
-            let m = d.modules.get(&module).ok_or_else(|| nf("module", module))?;
-            if let Some(c) = clip {
-                let c = d.clips.get(&c).ok_or_else(|| nf("clip", c))?;
-                if d.tracks.get(&c.track).and_then(|t| t.source_zone) != Some(m.zone) {
-                    return Err(OpError::NotAllowed("a clip owns note modules of its own track"));
-                }
-                if c.is_auto() {
-                    return Err(OpError::NotAllowed("an automation clip plays no notes"));
-                }
-            }
-            d.modules.get_mut(&module).expect("checked").clip = clip;
-            // what the other clips had on it goes
-            d.patterns.retain(|(m, c), _| *m != module || clip.is_none_or(|k| k == *c));
-            d.clips.update_where(
-                |c| c.sources.contains(&module) || (Some(c.id) != clip && c.thru.contains(&module)),
-                |c| {
-                    c.sources.remove(&module);
-                    if Some(c.id) != clip {
-                        c.thru.remove(&module);
-                    }
-                },
-            );
-            Structure
-        }
-        Op::OwnNotes { track: t, uses } => {
-            let zone = track(d, t)?.source_zone.ok_or(OpError::NotAllowed("only tracks hold clips"))?;
-            for u in uses.iter() {
-                let c = d.clips.get(&u.clip).ok_or_else(|| nf("clip", u.clip))?;
-                if c.track != t || c.is_auto() {
-                    return Err(OpError::NotAllowed("a clip owns note modules of its own track"));
-                }
-                for m in u.modules.iter() {
-                    let m = d.modules.get(m).ok_or_else(|| nf("module", *m))?;
-                    if m.zone != zone || m.clip.is_some() {
-                        return Err(OpError::NotAllowed("only note modules nobody owns are handed out"));
-                    }
-                }
-            }
-            own::own_notes(d, zone, &uses.iter().cloned().collect::<Vec<_>>());
-            Structure
-        }
-        Op::CopyNotes { from, to, patterns } => {
-            for c in [from, to] {
-                if d.clips.get(&c).ok_or_else(|| nf("clip", c))?.is_auto() {
-                    return Err(OpError::NotAllowed("an automation clip plays no notes"));
-                }
-            }
-            if from == to || d.notes_of(from).any(|m| d.modules.contains_key(&own::copy_of(m.id, to))) {
-                return Err(OpError::NotAllowed("the clip has them"));
-            }
-            if patterns && d.notes_of(to).next().is_none() {
-                let dice = d.dice_of(from);
-                d.clips.get_mut(&to).expect("checked").dice = Some(dice).filter(|c| *c != to);
-            }
-            own::copy_notes(d, from, to, patterns);
-            Structure
-        }
-        Op::SetClipSource { clip, module, on } => {
-            let c = d.clips.get(&clip).ok_or_else(|| nf("clip", clip))?;
-            let m = d.modules.get(&module).ok_or_else(|| nf("module", module))?;
-            if d.tracks.get(&c.track).and_then(|t| t.source_zone) != Some(m.zone) {
-                return Err(OpError::NotAllowed("a clip plays sources of its own track"));
-            }
-            if m.clip.is_some() {
-                return Err(OpError::NotAllowed("a clip's own modules play by their cables"));
+            if d.zones.get(&m.zone).map(|z| z.track) != Some(c.track) {
+                return Err(OpError::NotAllowed("a region holds blocks for the modules of its own track"));
             }
             if c.is_auto() {
-                return Err(OpError::NotAllowed("an automation clip plays no notes"));
+                return Err(OpError::NotAllowed("an automation clip enables nothing"));
             }
-            if c.sources.contains(&module) == on {
-                return Ok(Cosmetic);
+            if !m.row {
+                return Err(OpError::NotAllowed("a module without a row is always enabled"));
             }
-            d.clips.update_where(
-                |c| c.id == clip,
-                |c| {
-                    if on {
-                        c.sources.insert(module);
-                    } else {
-                        c.sources.remove(&module);
-                    }
-                },
-            );
+            let mut v: Vec<Block> = blocks.iter().copied().filter(|b| b.start < c.length).collect();
+            v.sort_by_key(|b| b.start);
+            if v.iter().any(|b| b.start.0 < 0 || b.len.0 <= 0) || v.windows(2).any(|w| w[0].end() > w[1].start) {
+                return Err(OpError::BadValue("blocks start in the region and do not overlap"));
+            }
+            if let Some(b) = v.last_mut().filter(|b| b.end() > c.length) {
+                b.len = Ticks(c.length.0 - b.start.0);
+            }
+            let c = d.clips.get_mut(&clip).expect("checked");
+            if v.is_empty() {
+                c.blocks.remove(&module);
+            } else {
+                c.blocks.insert(module, v.into());
+            }
             Structure
         }
         Op::SetClipAuto { clip, target } => {
@@ -1435,7 +1347,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                         "an automation clip drives its own track's gain, pan, a send, a macro or a module parameter",
                     ));
                 }
-                if c.audio.is_some() || !c.sources.is_empty() {
+                if c.audio.is_some() || d.patterns.keys().any(|(_, c)| *c == clip) {
                     return Err(OpError::NotAllowed("an automation clip plays no notes or audio"));
                 }
             }

@@ -190,7 +190,7 @@ impl App {
         let (scene, add) = scene.map_or_else(|| sat_ui::homes::free_scene(doc, &k), |s| (s, None));
         ops.extend(add);
         ops.push(k.set_slot(scene, Some(id)));
-        self.edit("new clip", ops);
+        self.edit("new region", ops);
         self.select_clip(id);
         self.slot_focus = Some((k, scene));
     }
@@ -247,7 +247,7 @@ impl App {
                 self.arrange.selected_section = Some(id);
                 self.update_title();
             }
-            None => self.say("this scene has no clips yet".into()),
+            None => self.say("this scene has no regions yet".into()),
         }
     }
 
@@ -287,7 +287,7 @@ impl App {
         let doc = self.history.doc();
         let slot = doc.slots.iter().find(|(_, c)| **c == clip).map(|((s, _), _)| *s);
         if let Some(sc) = doc.scenes.iter().find(|x| Some(x.id) == slot) {
-            let msg = format!("{} has its first clip in {}", doc.tracks[&t].name, sc.name);
+            let msg = format!("{} has its first region in {}", doc.tracks[&t].name, sc.name);
             self.say(msg);
         }
         if self.session.any_launcher() {
@@ -454,7 +454,7 @@ pub fn slot_menu(doc: &Document, clip: ClipId) -> Vec<ctx::Row> {
     let looped = doc.clips.get(&clip).is_some_and(|c| c.looped);
     let shared = links::uses(doc, clip) > 1;
     vec![
-        ctx::item("clip settings", "", Act::ClipSettings),
+        ctx::item("region settings", "", Act::ClipSettings),
         ctx::item("edit in the patch", "double-click", Act::OpenClip),
         ctx::Row::Line,
         ctx::item("duplicate", "ctrl d", Act::Duplicate),
@@ -463,7 +463,7 @@ pub fn slot_menu(doc: &Document, clip: ClipId) -> Vec<ctx::Row> {
         ctx::Row::Line,
         ctx::item("rename", "", Act::RenameClip),
         ctx::item("colour", "", Act::ColorClip),
-        ctx::item(if looped { "loop clip off" } else { "loop clip on" }, "", Act::ToggleClipLoop),
+        ctx::item(if looped { "loop region off" } else { "loop region on" }, "", Act::ToggleClipLoop),
         ctx::Row::Line,
         ctx::item("delete", "del", Act::ClearSlot),
     ]
@@ -481,7 +481,7 @@ impl App {
             Act::Duplicate | Act::DuplicateLinked => {
                 let linked = act == Act::DuplicateLinked;
                 if let Some((made, ops)) = links::duplicate_slot(doc, &k, scene, linked) {
-                    self.edit(if linked { "duplicate linked" } else { "duplicate clip" }, ops);
+                    self.edit(if linked { "duplicate linked" } else { "duplicate region" }, ops);
                     self.select_clip(made);
                 }
             }
@@ -494,13 +494,13 @@ impl App {
             Act::RenameClip => self.start_rename(Rename::Clip(id)),
             Act::ColorClip => {
                 let color = Some(sat_ui::tracks::next_color(clip.color));
-                self.edit("clip colour", update(ClipProps { color, ..Default::default() }));
+                self.edit("region colour", update(ClipProps { color, ..Default::default() }));
             }
             Act::ToggleClipLoop => {
                 let looped = Some(!clip.looped);
-                self.edit("loop clip", update(ClipProps { looped, ..Default::default() }));
+                self.edit("loop region", update(ClipProps { looped, ..Default::default() }));
             }
-            Act::ClearSlot => self.edit("delete clip", vec![k.set_slot(scene, None)]),
+            Act::ClearSlot => self.edit("delete region", vec![k.set_slot(scene, None)]),
             Act::OpenClip => self.open_editor(),
             Act::ClipSettings => self.open_clip_settings(self.cursor),
             _ => {}
@@ -599,7 +599,7 @@ impl App {
         match list {
             LaunchList::Quant => {
                 let quant = n.checked_sub(1).and_then(|i| LaunchQuant::ALL.get(i)).copied();
-                self.set_launch(clip, "clip quantization", |l| l.quant = quant);
+                self.set_launch(clip, "region quantization", |l| l.quant = quant);
             }
             LaunchList::Action(i) => {
                 let Some(a) = launch_inspector::actions(self.history.doc()).get(n).copied() else { return };

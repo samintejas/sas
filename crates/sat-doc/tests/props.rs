@@ -17,7 +17,7 @@ enum Act {
     AddModule(u8),
     RemoveModule(u8),
     Connect(u8, u8),
-    ClipSource(u8, u8, bool),
+    Blocks(u8, u8, bool),
     Disconnect(u8),
     AddClip(u8, u8),
     RemoveClip(u8),
@@ -45,7 +45,7 @@ fn act() -> impl Strategy<Value = Act> {
         3 => any::<u8>().prop_map(Act::AddModule),
         1 => any::<u8>().prop_map(Act::RemoveModule),
         2 => (any::<u8>(), any::<u8>()).prop_map(|(a, b)| Act::Connect(a, b)),
-        2 => (any::<u8>(), any::<u8>(), any::<bool>()).prop_map(|(a, b, on)| Act::ClipSource(a, b, on)),
+        2 => (any::<u8>(), any::<u8>(), any::<bool>()).prop_map(|(a, b, on)| Act::Blocks(a, b, on)),
         1 => any::<u8>().prop_map(Act::Disconnect),
         3 => (any::<u8>(), any::<u8>()).prop_map(|(a, b)| Act::AddClip(a, b)),
         1 => any::<u8>().prop_map(Act::RemoveClip),
@@ -110,11 +110,19 @@ fn concretise(d: &Document, a: &Act) -> Option<Op> {
                 to: PortRef::new(pick(&peers, *b)?, "in"),
             }
         }
-        Act::ClipSource(a, b, on) => {
+        Act::Blocks(a, b, on) => {
             let clip = pick(&clips, *b)?;
             let src = d.tracks[&d.clips[&clip].track].source_zone?;
             let all: Vec<ModuleId> = d.modules_on(src).map(|m| m.id).collect();
-            Op::SetClipSource { clip, module: pick(&all, *a)?, on: *on }
+            let module = pick(&all, *a)?;
+            let len = d.clips[&clip].length;
+            match (d.modules[&module].row, on) {
+                (true, true) => {
+                    let blocks = Vector::unit(Block::over(Ticks(len.0 / 4), len));
+                    Op::SetBlocks { clip, module, blocks }
+                }
+                (on, _) => Op::SetRow { module, on: !on },
+            }
         }
         Act::Disconnect(i) => Op::Disconnect { id: pick(&cables, *i)? },
         Act::AddClip(t, l) => Op::AddClip {
@@ -208,7 +216,8 @@ fn check_invariants(d: &Document) {
     }
     for c in d.clips.values() {
         assert!(d.tracks.contains_key(&c.track));
-        assert!(c.sources.iter().all(|m| d.modules.contains_key(m)));
+        assert!(c.blocks.keys().all(|m| d.modules.get(m).is_some_and(|m| m.row)));
+        assert!(c.blocks.values().flatten().all(|b| b.len.0 > 0 && b.end() <= c.length));
     }
     for t in d.tracks.values() {
         for s in t.sends.iter() {

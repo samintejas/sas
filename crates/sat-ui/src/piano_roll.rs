@@ -1126,9 +1126,9 @@ fn draw_envelope(
     }
     if pts.is_empty() {
         let hint = match target {
-            ParamTarget::Pan(_) => "click to add pan points that play when the clip is launched".to_string(),
-            ParamTarget::Gain(_) => "click to add gain points that play when the clip is launched".to_string(),
-            t => format!("click to add {} points that play with the clip", cc_name(doc, t)),
+            ParamTarget::Pan(_) => "click to add pan points that play when the region is launched".to_string(),
+            ParamTarget::Gain(_) => "click to add gain points that play when the region is launched".to_string(),
+            t => format!("click to add {} points that play with the region", cc_name(doc, t)),
         };
         p.text(r.x0 + 10.0, r.center().y, &hint, &TextStyle::mono(10.0, c.text_secondary), Align::Left);
         return;
@@ -1251,7 +1251,7 @@ pub fn clip_bar<'d>(
     let (bar, x) = panel::draw_bar(p, th, r);
     let cy = tools_rect(r).center().y;
     let Some(clip) = clip.and_then(|id| doc.clips.get(&id)) else {
-        p.text(x, bar.center().y, "no clip selected", &TextStyle::sans(12.0, c.text_secondary), Align::Left);
+        p.text(x, bar.center().y, "no region selected", &TextStyle::sans(12.0, c.text_secondary), Align::Left);
         return None;
     };
     let module = panel::panel_source(doc, clip.id, pick).and_then(|m| doc.modules.get(&m));
@@ -1709,7 +1709,7 @@ fn draw_random(
     let n = if view.selected.is_empty() { notes.len() } else { view.selected.len() };
     let whom = match (view.selected.is_empty(), n) {
         (_, 0) => "no notes".to_string(),
-        (true, 1) => "the clip's note".to_string(),
+        (true, 1) => "the region's note".to_string(),
         (true, n) => format!("all {n} notes"),
         (false, 1) => "the selected note".to_string(),
         (false, n) => format!("{n} selected notes"),
@@ -1768,7 +1768,7 @@ fn draw_cc_menu(p: &mut Painter<'_>, th: &Theme, m: &CcMenu, on: Option<&ParamTa
     let title = if m.entries.is_empty() {
         "this track's instrument and fx have no knobs to put on a cc lane"
     } else {
-        "cc lane: a macro or knob that plays with the clip"
+        "cc lane: a macro or knob that plays with the region"
     };
     p.text(m.rect.x0 + 10.0, m.rect.y0 + 13.0, title, &TextStyle::mono(10.5, c.text_secondary), Align::Left);
     for e in &m.entries {

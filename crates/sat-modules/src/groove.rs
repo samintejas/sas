@@ -176,7 +176,7 @@ pub fn module_of(groove: &Groove) -> Module {
         slices: Default::default(),
         text: String::new(),
         watch: None,
-        clip: None,
+        row: false,
     }
 }
 
@@ -262,11 +262,12 @@ pub fn taken_from(name: &str, notes: &[Note]) -> Option<Groove> {
 /// The groove modules a clip plays through that have written notes right
 /// behind them (a piano roll's), with the module holding the notes.
 fn committable(doc: &Document, clip: ClipId) -> Vec<(ModuleId, ModuleId)> {
-    let Some(c) = doc.clips.get(&clip) else { return Vec::new() };
     let mut out = Vec::new();
     for s in crate::clip_sources(doc, clip) {
         for m in crate::chain(doc, s) {
-            let Some(g) = doc.modules.get(&m).filter(|g| g.kind == GROOVE && !c.thru.contains(&m)) else { continue };
+            let Some(g) = doc.modules.get(&m).filter(|g| g.kind == GROOVE && crate::processes(doc, m, clip)) else {
+                continue;
+            };
             let Some(up) = crate::upstream(doc, g.id, "gate").and_then(|u| doc.modules.get(&u.module)) else {
                 continue;
             };
@@ -294,7 +295,7 @@ pub fn commit(doc: &Document, clip: ClipId) -> Option<Vec<Op>> {
             crate::seed_for(doc, g, clip, 0),
         );
         ops.push(Op::WritePattern { module: notes, clip, notes: played.into_iter().collect() });
-        ops.push(Op::SetClipThru { clip, module: g, thru: true });
+        ops.extend(crate::blocks::switch(doc, g, clip, false));
     }
     (!ops.is_empty()).then_some(ops)
 }

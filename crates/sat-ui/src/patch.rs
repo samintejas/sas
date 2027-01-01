@@ -55,8 +55,6 @@ pub struct PatchView {
     pub picked: Vec<ModuleId>,
     /// The name being typed for a new preset.
     pub naming: Option<String>,
-    /// How many clips besides the one shown its note modules' knobs turn in.
-    pub together: usize,
     /// How the scopes in the patch show their signals.
     pub look: sat_modules::signals::Look,
 }
@@ -83,34 +81,14 @@ fn modules_on(doc: &Document, zone: ZoneId) -> impl Iterator<Item = &Module> {
 /// The clip whose notes `track`'s patch shows: the selected one, or the
 /// track's first when that is on another track or plays no notes.
 pub fn shown_clip(doc: &Document, track: TrackId, selected: Option<ClipId>) -> Option<ClipId> {
-    let here = |c: &ClipId| doc.clips.get(c).is_some_and(|c| c.track == track && sat_modules::own::plays_notes(c));
+    let here = |c: &ClipId| doc.clips.get(c).is_some_and(|c| c.track == track && sat_modules::blocks::plays_notes(c));
     selected.filter(here).or_else(|| doc.clips_on(track).map(|c| c.id).find(here))
 }
 
-/// Is `m` in the patch while it shows `clip`: the track's own modules
-/// always are, a clip's only with that clip.
-pub fn seen(m: &Module, clip: Option<ClipId>) -> bool {
-    m.clip.is_none() || m.clip == clip
-}
-
-/// The clips that own modules of `zone`, or none when no clip does.
-fn owners(doc: &Document, zone: ZoneId) -> Vec<Option<ClipId>> {
-    let mut out: Vec<Option<ClipId>> = Vec::new();
-    for m in modules_on(doc, zone).filter(|m| m.clip.is_some()) {
-        if !out.contains(&m.clip) {
-            out.push(m.clip);
-        }
-    }
-    if out.is_empty() {
-        out.push(None);
-    }
-    out
-}
-
-/// The zoom and scroll that fit what `track`'s patch shows with `clip`
+/// The zoom and scroll that fit `track`'s patch
 /// into a canvas of `size`, at most 1.
-pub fn fit(doc: &Document, track: TrackId, clip: Option<ClipId>, size: vello::kurbo::Size) -> (f64, Vec2) {
-    let sp = spans_seen(doc, track, shown_clip(doc, track, clip));
+pub fn fit(doc: &Document, track: TrackId, size: vello::kurbo::Size) -> (f64, Vec2) {
+    let sp = spans(doc, track);
     let (w, h) = extent(&sp);
     // the corner controls stay clear of the lowest card
     let height = size.height - CORNER_H;
@@ -145,54 +123,44 @@ pub fn tidy(doc: &Document, track: TrackId) -> Vec<Op> {
                 Some((from.id, k.to.module, kind == PortKind::Mod))
             })
             .collect();
-        // every clip's own from the same corner, under what is the track's
-        let mut top = 0.0f64;
-        let clips = owners(doc, zone).into_iter().filter(|c| c.is_some());
-        for clip in std::iter::once(None).chain(clips) {
-            let mut low = top;
-            let mut mods: Vec<&Module> = modules_on(doc, zone).filter(|m| m.clip == clip).collect();
-            let modulates = |m: ModuleId| links.iter().filter(|l| l.0 == m).all(|l| l.2);
-            // the longest way to each; loops are out, so this settles
-            let mut col: HashMap<ModuleId, usize> = links.iter().flat_map(|l| [(l.0, 0), (l.1, 0)]).collect();
-            for _ in 0..mods.len() {
-                for (a, b, _) in &links {
-                    let at = col[a] + 1;
-                    col.entry(*b).and_modify(|c| *c = (*c).max(at));
+        let mut mods: Vec<&Module> = modules_on(doc, zone).collect();
+        let modulates = |m: ModuleId| links.iter().filter(|l| l.0 == m).all(|l| l.2);
+        // the longest way to each; loops are out, so this settles
+        let mut col: HashMap<ModuleId, usize> = links.iter().flat_map(|l| [(l.0, 0), (l.1, 0)]).collect();
+        for _ in 0..mods.len() {
+            for (a, b, _) in &links {
+                let at = col[a] + 1;
+                col.entry(*b).and_modify(|c| *c = (*c).max(at));
+            }
+        }
+        // a modulator moves up to just before the first thing it moves
+        for _ in 0..mods.len() {
+            for m in mods.iter().filter(|m| modulates(m.id)) {
+                if let Some(to) = links.iter().filter(|l| l.0 == m.id).map(|l| col[&l.1]).min() {
+                    col.insert(m.id, to.saturating_sub(1));
                 }
             }
-            // a modulator moves up to just before the first thing it moves
-            for _ in 0..mods.len() {
-                for m in mods.iter().filter(|m| modulates(m.id)) {
-                    if let Some(to) = links.iter().filter(|l| l.0 == m.id).map(|l| col[&l.1]).min() {
-                        col.insert(m.id, to.saturating_sub(1));
-                    }
-                }
+        }
+        let last = col.values().max().map_or(0, |c| c + 1);
+        // in a column: the signal first, then as they stood
+        mods.sort_by(|a, b| {
+            let key = |m: &Module| (col.get(&m.id).copied().unwrap_or(last), modulates(m.id));
+            key(a).cmp(&key(b)).then(a.pos.1.total_cmp(&b.pos.1)).then(a.pos.0.total_cmp(&b.pos.0))
+        });
+        let (mut x, mut y, mut w, mut at) = (0.0, 0.0, 0.0f64, None);
+        for m in mods {
+            let c = col.get(&m.id).copied().unwrap_or(last);
+            if at.is_some_and(|a| a != c) {
+                x += w + GAP_X;
+                (y, w) = (0.0, 0.0);
             }
-            let last = col.values().max().map_or(0, |c| c + 1);
-            // in a column: the signal first, then as they stood
-            mods.sort_by(|a, b| {
-                let key = |m: &Module| (col.get(&m.id).copied().unwrap_or(last), modulates(m.id));
-                key(a).cmp(&key(b)).then(a.pos.1.total_cmp(&b.pos.1)).then(a.pos.0.total_cmp(&b.pos.0))
-            });
-            let (mut x, mut y, mut w, mut at) = (0.0, top, 0.0f64, None);
-            for m in mods {
-                let c = col.get(&m.id).copied().unwrap_or(last);
-                if at.is_some_and(|a| a != c) {
-                    x += w + GAP_X;
-                    (y, w) = (top, 0.0);
-                }
-                at = Some(c);
-                let pos = (x as f32, y as f32);
-                if pos != m.pos {
-                    ops.push(Op::MoveModule { id: m.id, pos });
-                }
-                y += card_h(doc, m) + GAP_Y;
-                low = low.max(y);
-                w = w.max(card_w(m));
+            at = Some(c);
+            let pos = (x as f32, y as f32);
+            if pos != m.pos {
+                ops.push(Op::MoveModule { id: m.id, pos });
             }
-            if clip.is_none() {
-                top = low;
-            }
+            y += card_h(doc, m) + GAP_Y;
+            w = w.max(card_w(m));
         }
     }
     ops
@@ -212,11 +180,11 @@ pub fn part(doc: &Document, track: TrackId) -> Vec<Op> {
     }
     let zones = grid_kinds(doc, track);
     let mut moved = doc.clone();
-    for (zone, clip) in zones.iter().flat_map(|(_, z)| owners(doc, *z).into_iter().map(|c| (*z, c))) {
+    for zone in zones.iter().map(|(_, z)| *z) {
         let before = ops.len();
         let doc = moved.clone();
         let doc = &doc;
-        let mut mods: Vec<&Module> = modules_on(doc, zone).filter(|m| seen(m, clip)).collect();
+        let mut mods: Vec<&Module> = modules_on(doc, zone).collect();
         let rect = |m: &Module, pos: (f32, f32)| {
             Rect::from_origin_size((pos.0 as f64, pos.1 as f64), (card_w(m), card_h(doc, m)))
         };
@@ -320,27 +288,26 @@ pub fn by_hand(doc: &Document, track: TrackId) -> bool {
 /// card of `track`, whatever its zone. The other cards stay put.
 fn clear(doc: &Document, track: TrackId, new: &[ModuleId]) -> Vec<Op> {
     const GAP: f64 = 24.0;
-    // with the clip each shows in
-    let mut placed: Vec<(Option<ClipId>, Rect)> = Vec::new();
+    let mut placed: Vec<Rect> = Vec::new();
     let mut late = Vec::new();
     for s in spans(doc, track) {
         for m in modules_on(doc, s.zone) {
             let at = (s.x + m.pos.0 as f64, s.y + m.pos.1 as f64);
             let r = Rect::from_origin_size(at, (card_w(m), card_h(doc, m)));
-            if new.contains(&m.id) { late.push((m, r)) } else { placed.push((m.clip, r)) }
+            if new.contains(&m.id) { late.push((m, r)) } else { placed.push(r) }
         }
     }
     late.sort_by(|a, b| a.1.x0.total_cmp(&b.1.x0).then(a.1.y0.total_cmp(&b.1.y0)));
     let mut ops = Vec::new();
     for (m, was) in late {
         let mut r = was;
-        while let Some((_, q)) = placed.iter().find(|(clip, q)| {
-            let o = r.intersect(*q);
-            (seen(m, *clip) || clip.is_none()) && o.width() > 0.0 && o.height() > 0.0
+        while let Some(q) = placed.iter().find(|q| {
+            let o = r.intersect(**q);
+            o.width() > 0.0 && o.height() > 0.0
         }) {
             r = r + Vec2::new(0.0, q.y1 + GAP - r.y0);
         }
-        placed.push((m.clip, r));
+        placed.push(r);
         if r != was {
             ops.push(Op::MoveModule { id: m.id, pos: (m.pos.0, m.pos.1 + (r.y0 - was.y0) as f32) });
         }
@@ -435,25 +402,6 @@ pub fn spans(doc: &Document, track: TrackId) -> Vec<Span> {
             Span { kind, zone, x: at_x, y: at_y, w, h, area }
         })
         .collect()
-}
-
-/// The regions of `track`'s patch where [`spans`] puts them, as large as
-/// what shows with `clip` needs. (Where they are doesn't depend on the
-/// clip: the instrument stays put from clip to clip.)
-fn spans_seen(doc: &Document, track: TrackId, clip: Option<ClipId>) -> Vec<Span> {
-    let mut all = spans(doc, track);
-    for s in &mut all {
-        if modules_on(doc, s.zone).all(|m| seen(m, clip)) {
-            continue;
-        }
-        let at = |m: &Module| Rect::from_origin_size((m.pos.0 as f64, m.pos.1 as f64), (card_w(m), card_h(doc, m)));
-        let zero = Rect::ZERO;
-        let r = modules_on(doc, s.zone).filter(|m| seen(m, clip)).fold(zero, |r, m| r.union(at(m)));
-        s.w = (r.x1 + 2.0 * MARGIN).max(REGION_MIN_W);
-        s.h = r.y1 + 2.0 * MARGIN;
-        s.area = Rect::new(s.x + r.x0, s.y + r.y0, s.x + s.w, s.y + s.h);
-    }
-    all
 }
 
 /// The size of the whole patch, in canvas space.
@@ -580,8 +528,8 @@ pub struct Card {
     pub header: Rect,
     /// The bypass switch, on effects.
     pub power: Option<Rect>,
-    /// On sources that feed the instrument: the switch that turns it on or
-    /// off in the selected clip.
+    /// On note modules: the switch that turns it on or off in the selected
+    /// region.
     pub plays: Option<Rect>,
     /// Output ports: key and where the dot is.
     pub outs: Vec<(&'static str, Point)>,
@@ -825,13 +773,9 @@ fn is_wavetable(kind: &str) -> bool {
     kind == sat_modules::instrument::WAVETABLE
 }
 
-/// Stands before the clip's name in the corner of a patch.
-const NOTES_OF: &str = "notes:";
+/// Stands before the region's name in the corner of a patch.
+const NOTES_OF: &str = "region:";
 
-/// The shown clip's name, and how many more its knobs turn in.
-fn clip_label(name: &str, together: usize) -> String {
-    if together == 0 { name.into() } else { format!("{name} + {together} more") }
-}
 /// Size of a scope's picture and its like, and of notes.
 pub const PICTURE_H: f64 = 152.0;
 const PICTURE_W: f64 = 236.0;
@@ -996,13 +940,12 @@ const PAD_HEAD_H: f64 = 14.0;
 /// A free spot for a new module. On a source grid: at the left edge, below
 /// the lowest card (cables run to the dock on the right, so new cards stay out
 /// of their way). Elsewhere: along the top, right of the rightmost card.
-pub fn free_pos(doc: &Document, grid: ZoneId, clip: Option<ClipId>) -> (f32, f32) {
+pub fn free_pos(doc: &Document, grid: ZoneId) -> (f32, f32) {
     if doc.zones.get(&grid).is_some_and(|g| g.kind != ZoneKind::Source) {
         let x = modules_on(doc, grid).map(|m| m.pos.0 + card_w(m) as f32 + 24.0).fold(0.0f32, f32::max);
         return (x, 0.0);
     }
-    let shown = modules_on(doc, grid).filter(|m| seen(m, clip));
-    let y = shown.map(|m| m.pos.1 + card_h(doc, m) as f32 + 24.0).fold(0.0f32, f32::max);
+    let y = modules_on(doc, grid).map(|m| m.pos.1 + card_h(doc, m) as f32 + 24.0).fold(0.0f32, f32::max);
     (0.0, y)
 }
 
@@ -1237,15 +1180,10 @@ fn draw_mod_list(p: &mut Painter<'_>, th: &Theme, doc: &Document, view: &PatchVi
 
 /// The outputs on a zone that can modulate a knob of `target` (every
 /// control output of the zone's other modulation sources).
-pub fn mod_sources(doc: &Document, zone: ZoneId, target: Option<ModuleId>, clip: Option<ClipId>) -> Vec<PortRef> {
-    // a clip's module takes from its own clip only
-    let own = target.and_then(|t| doc.modules.get(&t)?.clip);
-    let track = doc.zones.get(&zone).map(|z| z.track);
-    let clip = own.or(track.and_then(|t| shown_clip(doc, t, clip)));
+pub fn mod_sources(doc: &Document, zone: ZoneId, target: Option<ModuleId>) -> Vec<PortRef> {
     source_zones(doc, zone)
         .into_iter()
         .flat_map(|z| modules_on(doc, z))
-        .filter(|m| seen(m, clip))
         .filter(|m| Some(m.id) != target && can_map(doc, m) && reaches(doc, m, zone))
         .flat_map(|m| {
             sat_modules::ports(&m.kind)
@@ -1488,15 +1426,15 @@ pub fn layout(
     let shown = shown_clip(doc, track, selected_clip);
     let clip = shown.and_then(|c| doc.clips.get(&c));
     // sans at 13 px runs a little under 7 px a letter
-    let letters = doc.tracks[&track].name.chars().count()
-        + clip.map_or(0, |c| clip_label(&c.name, view.together).chars().count() + 1 + NOTES_OF.len());
+    let letters =
+        doc.tracks[&track].name.chars().count() + clip.map_or(0, |c| c.name.chars().count() + 1 + NOTES_OF.len());
     let place = corner(r.x0 + 6.0, r.x0 + 54.0 + letters as f64 * 7.2);
     let percent = corner(r.x1 - 52.0, r.x1 - 6.0);
     let tidy = corner(percent.x0 - 30.0, percent.x0 - 2.0);
     let zoom = view.zoom();
     let world = Rect::new(canvas.x0, canvas.y0, canvas.x0 + canvas.width() / zoom, canvas.y0 + canvas.height() / zoom);
     let compact = (zoom < COMPACT_BELOW).then_some(zoom);
-    let spans = spans_seen(doc, track, shown);
+    let spans = spans(doc, track);
     // where each zone's modules sit (not drawn: the modules' colours tell
     // the zones apart)
     let regions: Vec<Region> = spans
@@ -1510,7 +1448,7 @@ pub fn layout(
     let mut cards: Vec<Card> = Vec::new();
     for s in &spans {
         let at = world + Vec2::new(s.x, s.y);
-        for m in modules_on(doc, s.zone).filter(|m| seen(m, shown)) {
+        for m in modules_on(doc, s.zone) {
             let mut c = card(doc, m, at, view.scroll, compact);
             c.kind = s.kind;
             c.color = color_zone(&m.kind, s.kind);
@@ -1538,13 +1476,17 @@ pub fn layout(
     let (frames, redirect) = groups(doc, &mut cards, compact);
     let minimap = minimap(&spans, &cards, canvas, world, view.scroll);
     let thru = thru_links(doc, &cards);
-    // a note processor switches on and off per clip
-    let processor = |c: &Card| {
-        c.kind == ZoneKind::Source
-            && sat_modules::notefx::is_processor(&doc.modules[&c.module].kind)
-            && c.group.is_none()
+    // a note processor is switched on and off in a region, and so are note
+    // makers where there are several
+    let several = sat_modules::blocks::makers(doc, track).len() > 1;
+    let switched = |c: &Card| {
+        let kind = &doc.modules[&c.module].kind;
+        let maker = several && sat_modules::blocks::is_maker(kind);
+        // (a merge that is off would do the same)
+        let shapes = sat_modules::notefx::is_processor(kind) && kind != sat_modules::notefx::MERGE_NOTES;
+        c.kind == ZoneKind::Source && (maker || shapes) && c.group.is_none()
     };
-    for c in cards.iter_mut().filter(|c| processor(c) && compact.is_none()) {
+    for c in cards.iter_mut().filter(|c| switched(c) && compact.is_none()) {
         let hy = c.header.center().y;
         c.plays = Some(Rect::new(c.rect.x1 - 26.0, hy - 9.0, c.rect.x1 - 8.0, hy + 9.0));
     }
@@ -2198,7 +2140,8 @@ pub fn clip_chain(doc: &Document, clip: ClipId) -> Vec<ModuleId> {
     while i < chain.len() {
         let to = chain[i];
         for k in doc.cables.values() {
-            if k.to.module == to && !chain.contains(&k.from.module) {
+            let on = sat_modules::blocks::enabled(doc, k.from.module, clip);
+            if k.to.module == to && on && !chain.contains(&k.from.module) {
                 chain.push(k.from.module);
             }
         }
@@ -2766,8 +2709,7 @@ pub fn draw(
     if let Some(clip) = focus {
         // the patch is the track's; only its notes are the clip's
         x += 10.0 + p.text(x + 10.0, cy, NOTES_OF, &TextStyle::sans(13.0, c.text_secondary), Align::Left);
-        let name = clip_label(&clip.name, view.together);
-        x += 5.0 + p.text(x + 5.0, cy, &name, &TextStyle::sans(13.0, c.text_primary), Align::Left);
+        x += 5.0 + p.text(x + 5.0, cy, &clip.name, &TextStyle::sans(13.0, c.text_primary), Align::Left);
     }
     icons::draw(p, Icon::ChevronDown, Rect::new(x + 7.0, cy - 5.0, x + 17.0, cy + 5.0), c.text_secondary);
     boxed(p, l.tidy);
@@ -2996,9 +2938,9 @@ mod focus_tests {
         let doc = &demo.doc;
         let clip = |name: &str| doc.clips.values().find(|c| c.name == name).unwrap().id;
         let module = |name: &str| doc.modules.values().find(|m| m.name == name).unwrap().id;
-        assert_eq!(clip_chain(doc, clip("chords")), vec![module("chord builder")]);
+        let chords = clip_chain(doc, clip("chords"));
+        assert!(chords.contains(&module("chord builder")) && !chords.contains(&module("piano roll")), "{chords:?}");
         let pads = clip_chain(doc, clip("pads"));
-        assert_eq!(pads.len(), 1);
-        assert!(!pads.contains(&module("chord builder")));
+        assert!(!pads.is_empty() && !pads.contains(&module("chord builder")));
     }
 }

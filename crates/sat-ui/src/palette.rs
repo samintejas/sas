@@ -123,7 +123,7 @@ pub fn entries(doc: &Document) -> Vec<Entry> {
         action: Action::AddReady(i),
     }));
     out.extend([
-        Entry { label: "clip editor".into(), hint: "1", action: Action::Panel(PanelView::Clip) },
+        Entry { label: "region editor".into(), hint: "1", action: Action::Panel(PanelView::Clip) },
         Entry { label: "panel: macros and scopes".into(), hint: "2", action: Action::Panel(PanelView::Quick) },
         Entry { label: "mixer".into(), hint: "3", action: Action::Panel(PanelView::Mixer) },
         Entry { label: "left sidebar".into(), hint: "ctrl b", action: Action::Dock(crate::dock::DockButton::Left) },

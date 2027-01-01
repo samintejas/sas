@@ -10,6 +10,7 @@
 
 #![warn(missing_docs)]
 
+pub mod blocks;
 pub mod bus;
 pub mod chords;
 pub mod clocked;
@@ -22,7 +23,6 @@ pub mod library;
 pub mod live;
 pub mod macros;
 pub mod notefx;
-pub mod own;
 pub mod preset;
 pub mod rack;
 pub mod run;
@@ -32,6 +32,7 @@ pub mod spec;
 pub mod turing;
 pub mod wires;
 
+pub use blocks::play_ops;
 pub use spec::{ParamSpec, Unit};
 pub use wires::{clip_sources, feed_ops, feeds, takes_notes, unplug_ops};
 
@@ -283,21 +284,8 @@ pub fn label_of(kind: &str) -> &str {
 /// An op that adds a source module of `kind` to `grid` at `pos`, named after
 /// its kind and numbered when the grid already has one ("euclid 2").
 pub fn add_module(doc: &Document, grid: ZoneId, kind: &str, pos: (f32, f32)) -> (ModuleId, Op) {
-    add_module_in(doc, grid, kind, pos, None)
-}
-
-/// [`add_module`], numbered among those of `clip` (and of no clip) only
-/// when one is given.
-pub fn add_module_in(
-    doc: &Document,
-    grid: ZoneId,
-    kind: &str,
-    pos: (f32, f32),
-    clip: Option<ClipId>,
-) -> (ModuleId, Op) {
     let label = label_of(kind);
-    let seen = |m: &&Module| clip.is_none_or(|c| m.clip.is_none_or(|x| x == c));
-    let taken: Vec<&str> = doc.modules_on(grid).filter(seen).map(|m| m.name.as_str()).collect();
+    let taken: Vec<&str> = doc.modules_on(grid).map(|m| m.name.as_str()).collect();
     let name = if !taken.contains(&label) {
         label.to_string()
     } else {
@@ -319,27 +307,25 @@ pub fn clip_notes(doc: &Document, clip: ClipId) -> Vec<Note> {
     v
 }
 
-/// Ops that make `module` play in `clip` (of `track`): its notes cabled into
-/// the instrument, and it the clip's own. Both may be added in the same
-/// batch.
-pub fn play_ops(doc: &Document, track: TrackId, module: ModuleId, clip: ClipId) -> Vec<Op> {
-    let mut ops = Vec::new();
-    if doc.modules.get(&module).is_none_or(|m| m.clip != Some(clip)) {
-        ops.push(Op::SetModuleClip { module, clip: Some(clip) });
-    }
-    ops.extend(feed_ops(doc, track, module));
-    ops
-}
-
 /// Ops that make `module` the only source `clip` plays.
 pub fn wire(doc: &Document, module: ModuleId, clip: ClipId) -> Vec<Op> {
     let Some(c) = doc.clips.get(&clip) else { return Vec::new() };
-    let mut ops = play_ops(doc, c.track, module, clip);
-    for m in c.sources.iter().filter(|m| **m != module) {
-        ops.push(Op::SetClipSource { clip, module: *m, on: false });
+    let mut next = doc.clone();
+    let mut ops = Vec::new();
+    let mut add = |next: &mut Document, more: Vec<Op>| {
+        for op in more {
+            if apply(next, op.clone()).is_ok() {
+                ops.push(op);
+            }
+        }
+    };
+    add(&mut next, play_ops(doc, c.track, module, clip));
+    let own = chain(&next, module);
+    for m in blocks::makers(&next, c.track).into_iter().filter(|m| !own.contains(m)) {
+        let more = blocks::switch(&next, m, clip, false);
+        add(&mut next, more);
     }
-    ops.extend(clip_sources(doc, clip).into_iter().filter(|m| *m != module).flat_map(|m| unplug_ops(doc, m)));
-    wires::once(ops)
+    ops
 }
 
 /// Ops that patch output `from` into input `to` (on the same zone, or from
@@ -391,10 +377,7 @@ pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableI
     // an input takes one cable
     let entry = b.kind == fx::FX_IN;
     if !entry {
-        // (each clip has one of its own there, from its note modules)
-        let clip = |m: ModuleId| doc.modules.get(&m).and_then(|m| m.clip);
-        let others = |k: &Cable| clip(k.from.module).is_some_and(|c| a.clip.is_some_and(|x| x != c));
-        for k in cables.iter().filter(|k| k.to == *to && !others(k)) {
+        for k in cables.iter().filter(|k| k.to == *to) {
             ops.push(Op::Disconnect { id: k.id });
         }
     }
@@ -423,36 +406,6 @@ fn plays_into(doc: &Document, a: &Module, b: &Module, inp: &PortSpec) -> bool {
     }
     let inside = instrument::plays_inside(&a.kind) && a.zone == b.zone;
     a.kind != RECORDER && (!instrument::plays(&a.kind) || fx || inside)
-}
-
-/// [`patch`], and a source nobody owns that now feeds the instrument
-/// (straight or through a note split) given to `clip` if it plays notes on
-/// the source's track, else switched on in every clip there that does.
-pub fn patch_in(
-    doc: &Document,
-    from: &PortRef,
-    to: &PortRef,
-    moving: Option<CableId>,
-    clip: Option<ClipId>,
-) -> Option<Vec<Op>> {
-    let mut ops = patch(doc, from, to, moving)?;
-    let zone = doc.modules.get(&from.module).and_then(|m| doc.zones.get(&m.zone))?;
-    let into = doc.modules.get(&to.module).is_some_and(|m| doc.zones[&m.zone].kind == ZoneKind::Instrument);
-    let fed = doc.note_feeds(zone.track).contains(&from.module);
-    let owned = doc.modules.get(&from.module).is_some_and(|m| m.clip.is_some());
-    if zone.kind == ZoneKind::Source && into && is_gate(&from.port) && !fed && !owned {
-        let notes = |c: &&Clip| c.audio.is_none() && !c.is_auto();
-        let picked = clip.and_then(|c| doc.clips.get(&c)).filter(|c| c.track == zone.track).filter(notes);
-        let module = from.module;
-        match picked {
-            Some(c) => ops.push(Op::SetModuleClip { module, clip: Some(c.id) }),
-            None => {
-                let clips = doc.clips_on(zone.track).filter(notes);
-                ops.extend(clips.map(|c| Op::SetClipSource { clip: c.id, module, on: true }));
-            }
-        }
-    }
-    Some(ops)
 }
 
 /// Modules `0..x.len()` in dependency order along `edges` (from, to),
@@ -557,7 +510,7 @@ pub fn route_zone(doc: &Document, from: &PortRef, module: ModuleId) -> Option<Zo
     // same clip, move note modules live (see [`live`])
     let near = match zone.kind {
         ZoneKind::Instrument => true,
-        ZoneKind::Source => a.clip.is_none() || b.clip.is_none() || a.clip == b.clip,
+        ZoneKind::Source => true,
         ZoneKind::Fx => false,
     };
     let live = near && to.kind == ZoneKind::Source && zone.track == to.track && makes_notes(&b.kind);
@@ -604,19 +557,10 @@ pub fn makes_notes(kind: &str) -> bool {
     is_generator(kind) || notefx::is_processor(kind)
 }
 
-/// The module whose notes a clip's editor edits: the module feeding the clip,
-/// or, when that is a chain of note processors, the module at its head
-/// (following each processor's first input).
+/// The module whose notes a clip's editor edits: the first maker that plays
+/// in the clip, straight or through note processors.
 pub fn editing_source(doc: &Document, clip: ClipId) -> Option<ModuleId> {
-    let mut m = *clip_sources(doc, clip).first()?;
-    for _ in 0..MAX_CHAIN {
-        let kind = &doc.modules.get(&m)?.kind;
-        if !notefx::is_processor(kind) {
-            return Some(m);
-        }
-        m = notefx::note_ins(kind).find_map(|p| upstream(doc, m, p.key))?.module;
-    }
-    None
+    editing_sources(doc, clip).into_iter().find(|(_, on)| *on).map(|(m, _)| m)
 }
 
 /// Is `kind` a note source with its own clip editor (piano roll,
@@ -626,38 +570,22 @@ pub fn edits_notes(kind: &str) -> bool {
 }
 
 /// Every source a clip's editor can switch to, in tab order, each with
-/// whether it is wired to the clip: first the sources that feed the clip
-/// (through note processors, every input in turn, so both sides of a merge
-/// show), then the other note sources on the clip's source grid, which play
-/// nothing for the clip until they are wired in.
+/// whether it plays in the clip: first those that do (through note
+/// processors, every input in turn, so both sides of a merge show), then the
+/// track's other note makers.
 pub fn editing_sources(doc: &Document, clip: ClipId) -> Vec<(ModuleId, bool)> {
-    fn walk(doc: &Document, m: ModuleId, depth: usize, out: &mut Vec<(ModuleId, bool)>) {
-        let Some(kind) = doc.modules.get(&m).map(|m| m.kind.as_str()) else { return };
-        if !notefx::is_processor(kind) {
-            if !out.iter().any(|(id, _)| *id == m) {
-                out.push((m, true));
-            }
-            return;
-        }
-        if depth >= MAX_CHAIN {
-            return;
-        }
-        for port in notefx::note_ins(kind) {
-            if let Some(up) = upstream(doc, m, port.key) {
-                walk(doc, up.module, depth + 1, out);
-            }
+    let mut out: Vec<(ModuleId, bool)> = Vec::new();
+    for m in clip_sources(doc, clip).into_iter().flat_map(|m| chain(doc, m)) {
+        let maker = doc.modules.get(&m).is_some_and(|m| !notefx::is_processor(&m.kind));
+        if maker && !out.iter().any(|(id, _)| *id == m) {
+            out.push((m, true));
         }
     }
-    let mut out = Vec::new();
-    for m in clip_sources(doc, clip) {
-        walk(doc, m, 0, &mut out);
-    }
+    out.retain(|(m, _)| blocks::enabled(doc, *m, clip));
     let grid = doc.clips.get(&clip).and_then(|c| doc.tracks.get(&c.track)).and_then(|t| t.source_zone);
     if let Some(g) = grid {
-        let mut rest: Vec<&Module> = doc
-            .modules_on(g)
-            .filter(|m| edits_notes(&m.kind) && doc.in_clip(m.id, clip) && !out.iter().any(|(id, _)| *id == m.id))
-            .collect();
+        let mut rest: Vec<&Module> =
+            doc.modules_on(g).filter(|m| edits_notes(&m.kind) && !out.iter().any(|(id, _)| *id == m.id)).collect();
         rest.sort_by(|a, b| a.pos.0.total_cmp(&b.pos.0).then(a.pos.1.total_cmp(&b.pos.1)).then(a.id.cmp(&b.id)));
         out.extend(rest.into_iter().map(|m| (m.id, false)));
     }
@@ -689,12 +617,9 @@ pub fn chain(doc: &Document, module: ModuleId) -> Vec<ModuleId> {
     out
 }
 
-/// Whether a clip's notes play through processor `m`: it is on in the clip,
-/// as far as the clip can say.
+/// Does processor `m` shape any notes of `clip`: is it enabled there?
 pub fn processes(doc: &Document, m: ModuleId, clip: ClipId) -> bool {
-    let Some(c) = doc.clips.get(&clip) else { return false };
-    let own = doc.modules.get(&m).is_some_and(|m| m.clip == Some(clip));
-    !c.thru.contains(&m) && (own || c.sources.contains(&m) || !feeds(doc, c.track).contains(&m))
+    doc.clips.contains_key(&clip) && blocks::enabled(doc, m, clip)
 }
 
 /// Does changing `target` change notes, a bus or a wavetable (so the schedule must be
@@ -789,33 +714,22 @@ pub(crate) fn dice_for(doc: &Document, module: ModuleId, clip: ClipId) -> u64 {
 /// own (a random arp, random velocity), and a turing unless it is locked. A
 /// cable on the knob that decides counts: it may turn it up.
 pub fn reseeds(doc: &Document, module: ModuleId) -> bool {
-    reseeds_in(doc, module, 0)
+    chain(doc, module).into_iter().filter_map(|m| doc.modules.get(&m)).any(|m| rolls(doc, m))
 }
 
-fn reseeds_in(doc: &Document, module: ModuleId, depth: usize) -> bool {
-    let Some(m) = doc.modules.get(&module) else { return false };
-    let moved = |param: &str| doc.mod_routes.values().any(|r| r.module == module && r.param == param);
-    if notefx::is_processor(&m.kind) {
-        if depth >= MAX_CHAIN {
-            return false;
+/// Does `m` roll dice of its own each time round (see [`reseeds`])?
+fn rolls(doc: &Document, m: &Module) -> bool {
+    let moved = |param: &str| doc.mod_routes.values().any(|r| r.module == m.id && r.param == param);
+    let knob = |key: &str| macros::resolved(doc, m).params.get(key).copied().unwrap_or(0.0);
+    match m.kind.as_str() {
+        notefx::ARP => knob("mode").round() == 3.0 || moved("mode"),
+        notefx::VELOCITY | notefx::GROOVE => knob("random") > 0.0 || moved("random"),
+        TURING if generating(m) => {
+            let p = turing::Params::in_doc(doc, m);
+            p.reseed || p.change > 0.0 || moved("change") || moved("reseed")
         }
-        let r = macros::resolved(doc, m);
-        let r = &r.params;
-        let dice = match m.kind.as_str() {
-            notefx::ARP => r.get("mode").is_some_and(|v| v.round() == 3.0) || moved("mode"),
-            notefx::VELOCITY | notefx::GROOVE => r.get("random").is_some_and(|v| *v > 0.0) || moved("random"),
-            _ => false,
-        };
-        return dice
-            || notefx::note_ins(&m.kind)
-                .filter_map(|p| upstream(doc, module, p.key))
-                .any(|u| reseeds_in(doc, u.module, depth + 1));
+        _ => false,
     }
-    if !generating(m) || m.kind != TURING {
-        return false;
-    }
-    let p = turing::Params::in_doc(doc, m);
-    p.reseed || p.change > 0.0 || moved("change") || moved("reseed")
 }
 
 /// The `n` steps a turing plays the `cycle`th time round.
@@ -922,11 +836,9 @@ fn base_in(
             return Vec::new();
         }
         let inputs = sides_in(doc, module, clip, cycle, depth, given);
-        if c.thru.contains(&module) {
-            return inputs.into_iter().flatten().collect();
-        }
         let seed = seed_for(doc, module, clip, cycle);
-        return notefx::process(&macros::resolved(doc, m), &inputs, c.length, seed);
+        let blocks = doc.blocks_of(module, clip);
+        return blocks::processed(&macros::resolved(doc, m), &inputs, blocks.as_deref(), c.length, seed);
     }
     if generating(m) {
         return match m.kind.as_str() {
@@ -1033,7 +945,28 @@ pub(crate) fn effective_after(
     effective_in(doc, module, None, clip, cycle, 0, Some(given))
 }
 
+/// What a module plays in a clip: a maker, where it is enabled.
 fn effective_in(
+    doc: &Document,
+    module: ModuleId,
+    ring: Option<usize>,
+    clip: ClipId,
+    cycle: u64,
+    depth: usize,
+    given: Given,
+) -> Vec<Note> {
+    let maker = doc.modules.get(&module).is_some_and(|m| blocks::is_maker(&m.kind));
+    let (Some(blocks), Some(c)) = (doc.blocks_of(module, clip).filter(|_| maker), doc.clips.get(&clip)) else {
+        return made_in(doc, module, ring, clip, cycle, depth, given);
+    };
+    let mut v = blocks::cut(&blocks, c.length, cycle, |k| made_in(doc, module, ring, clip, k, depth, given));
+    sort(&mut v);
+    v
+}
+
+/// What a module makes for a clip, hand edits and all, wherever it is
+/// enabled.
+fn made_in(
     doc: &Document,
     module: ModuleId,
     ring: Option<usize>,
@@ -1262,7 +1195,6 @@ pub(crate) mod tests {
                     looped: true,
                     seed: 0,
                 },
-                Op::SetClipSource { clip, module, on: true },
             ],
         )
         .unwrap();
@@ -1329,7 +1261,7 @@ pub(crate) mod tests {
         // the euclid alone plays the clip
         assert_eq!(clip_sources(h.doc(), c), vec![e]);
         assert_eq!(starts(&effective_notes(h.doc(), e, c)), vec![0, 4, 8, 12]);
-        assert!(!h.doc().clips[&c].sources.contains(&m));
+        assert!(!blocks::enabled(h.doc(), m, c));
     }
 
     #[test]
@@ -1343,7 +1275,8 @@ pub(crate) mod tests {
         // the roll feeds the clip; the others follow in grid order, unwired
         h.apply("wire", wire(h.doc(), roll, c)).unwrap();
         assert_eq!(editing_sources(h.doc(), c), vec![(roll, true), (eu, false), (tu, false)]);
-        // roll and euclid merged into the clip: both wired, a first, then the rest
+        // both in the clip, through a merge: its first side first, then the rest
+        h.apply("on", blocks::switch(h.doc(), eu, c, true)).unwrap();
         let (mg, op) = add_module(h.doc(), grid, notefx::MERGE_NOTES, (0.0, 200.0));
         h.apply("add", [op]).unwrap();
         h.apply("a", wires::chain_ops(h.doc(), eu, mg, " 1").unwrap()).unwrap();
@@ -1461,7 +1394,7 @@ pub(crate) mod tests {
             ((euclid, "pitch"), (split, "pitch")),
         ];
         for ((a, out), (b, to)) in links {
-            let ops = patch_in(&doc, &PortRef::new(a, out), &PortRef::new(b, to), None, Some(clip)).unwrap();
+            let ops = patch(&doc, &PortRef::new(a, out), &PortRef::new(b, to), None).unwrap();
             for op in ops {
                 apply(&mut doc, op).unwrap();
             }
