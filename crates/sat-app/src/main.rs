@@ -1651,7 +1651,7 @@ impl App {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         match ext.as_str() {
             "mid" | "midi" => self.import_midi(path),
-            "clap" | "vst3" => self.add_plugin(path),
+            "clap" => self.add_plugin(path),
             "wav" if matches!(self.view, MainView::Grid(_)) => self.drop_sound(path),
             "wav" => self.import_audio(path),
             _ => self.open_path(path),

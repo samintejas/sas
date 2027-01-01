@@ -26,7 +26,7 @@ arrange it all on a timeline.
   and decide which parts follow them.
 - **Mix.** Faders, groups, sends, automation for almost everything, and
   loudness meters.
-- **Use your plugins.** CLAP and VST3 instruments and effects work inside the
+- **Use your plugins.** CLAP instruments and effects work inside the
   patch. If one crashes, only its own sound stops and the song plays on.
 - **Share it.** Export the song as a WAV, as separate stems, or as MIDI.
 

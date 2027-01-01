@@ -8,8 +8,6 @@
 //! JSON line each, a [`Say`].
 
 mod clap;
-mod com;
-mod vst3;
 mod window;
 
 /// The plugins in the file at `path`.
@@ -18,7 +16,7 @@ mod window;
 /// Runs the library's code.
 pub(crate) unsafe fn scan(path: &str) -> Result<Vec<crate::scan::Found>, String> {
     // SAFETY: per the caller.
-    unsafe { if crate::is_vst3(path) { vst3::scan(path) } else { clap::scan(path) } }
+    unsafe { clap::scan(path) }
 }
 
 /// Loads and activates the plugin `spec` names.
@@ -27,7 +25,7 @@ pub(crate) unsafe fn scan(path: &str) -> Result<Vec<crate::scan::Found>, String>
 /// Runs the plugin's code; on the main thread.
 unsafe fn load(spec: &str, rate: f64, max_block: usize) -> Result<Halves, String> {
     // SAFETY: per the caller.
-    unsafe { if crate::is_vst3(spec) { vst3::load(spec, rate, max_block) } else { clap::load(spec, rate, max_block) } }
+    unsafe { clap::load(spec, rate, max_block) }
 }
 
 use std::collections::HashMap;
