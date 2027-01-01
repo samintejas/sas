@@ -137,15 +137,12 @@ pub fn tidy(doc: &Document, track: TrackId) -> Vec<Op> {
         // from, to, and whether it only modulates
         let links: Vec<(ModuleId, ModuleId, bool)> = doc
             .cables_on(zone)
-            .filter(|k| !back.contains(&k.id))
-            .filter_map(|k| match &k.to {
-                Endpoint::Port(to) if to.module != k.from.module => {
-                    let from = doc.modules.get(&k.from.module)?;
-                    doc.modules.get(&to.module).filter(|m| m.zone == zone)?;
-                    let kind = sat_modules::ports(&from.kind).iter().find(|p| !p.input && p.key == k.from.port)?.kind;
-                    Some((from.id, to.module, kind == PortKind::Mod))
-                }
-                _ => None,
+            .filter(|k| !back.contains(&k.id) && k.to.module != k.from.module)
+            .filter_map(|k| {
+                let from = doc.modules.get(&k.from.module)?;
+                doc.modules.get(&k.to.module).filter(|m| m.zone == zone)?;
+                let kind = sat_modules::ports(&from.kind).iter().find(|p| !p.input && p.key == k.from.port)?.kind;
+                Some((from.id, k.to.module, kind == PortKind::Mod))
             })
             .collect();
         // every clip's own from the same corner, under what is the track's
@@ -1561,15 +1558,12 @@ pub fn layout(
         .flat_map(|s| doc.cables_on(s.zone))
         .filter_map(|k| {
             let (from, kind) = out_at(&k.from)?;
-            let to = match &k.to {
-                Endpoint::Inlet(_) => return None,
-                Endpoint::Port(p) => match redirect.get(&(p.module, p.port.as_str())) {
-                    Some(at) => *at,
-                    None => {
-                        let c = cards.iter().find(|c| c.module == p.module && c.group.is_none())?;
-                        c.ins.iter().find(|(key, _)| *key == p.port)?.1
-                    }
-                },
+            let to = match redirect.get(&(k.to.module, k.to.port.as_str())) {
+                Some(at) => *at,
+                None => {
+                    let c = cards.iter().find(|c| c.module == k.to.module && c.group.is_none())?;
+                    c.ins.iter().find(|(key, _)| *key == k.to.port)?.1
+                }
             };
             Some(Wire { cable: k.id, from, to, kind })
         })
@@ -1678,7 +1672,7 @@ fn groups(
         let in_group = |m: ModuleId| g.members.contains(&m);
         let mut ports: Vec<(ModuleId, &'static str, bool, f64)> = Vec::new();
         for k in doc.cables.values() {
-            let Endpoint::Port(to) = &k.to else { continue };
+            let to = &k.to;
             let ends = [(k.from.module, k.from.port.as_str(), false), (to.module, to.port.as_str(), true)];
             if in_group(k.from.module) == in_group(to.module) {
                 continue;
@@ -2145,7 +2139,7 @@ pub fn clip_chain(doc: &Document, clip: ClipId) -> Vec<ModuleId> {
     while i < chain.len() {
         let to = chain[i];
         for k in doc.cables.values() {
-            if matches!(&k.to, Endpoint::Port(p) if p.module == to) && !chain.contains(&k.from.module) {
+            if k.to.module == to && !chain.contains(&k.from.module) {
                 chain.push(k.from.module);
             }
         }
@@ -2368,10 +2362,7 @@ pub fn draw(
             match (fcol, chain.is_empty() || !in_source) {
                 (Some(fc), false) => {
                     // a source's notes into the instrument count when it plays
-                    let into = match &k.to {
-                        Endpoint::Inlet(_) => false,
-                        Endpoint::Port(pr) => chain.contains(&pr.module) || pr.port == "notes",
-                    };
+                    let into = chain.contains(&k.to.module) || k.to.port == "notes";
                     if into && chain.contains(&k.from.module) {
                         p.cable(w.from, w.to, 3.5, fc.alpha(0.35), false);
                         p.cable(w.from, w.to, 2.0, col, w.kind == PortKind::Mod);
@@ -2902,7 +2893,7 @@ mod focus_tests {
     use super::*;
 
     #[test]
-    fn a_clips_chain_is_what_feeds_its_inlet() {
+    fn a_clips_chain_is_what_plays_in_it() {
         let demo = crate::fixture::fixture();
         let doc = &demo.doc;
         let clip = |name: &str| doc.clips.values().find(|c| c.name == name).unwrap().id;

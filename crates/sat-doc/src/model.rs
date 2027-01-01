@@ -315,16 +315,6 @@ impl PortRef {
     }
 }
 
-/// Where a cable goes.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Endpoint {
-    /// An input port on a module.
-    Port(PortRef),
-    /// A dock inlet; one inlet is one clip.
-    Inlet(ClipId),
-}
-
 /// A cable.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Cable {
@@ -334,8 +324,8 @@ pub struct Cable {
     pub zone: ZoneId,
     /// The output port it leaves.
     pub from: PortRef,
-    /// Where it arrives.
-    pub to: Endpoint,
+    /// The input port it arrives at.
+    pub to: PortRef,
 }
 
 /// Modules drawn together as one card on the patch canvas (a placed preset,

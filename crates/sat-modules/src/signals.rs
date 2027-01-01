@@ -67,7 +67,7 @@ pub fn port_key(port: &PortRef) -> u64 {
 
 /// The output cabled into `module`'s input `port`.
 pub fn into(doc: &Document, module: ModuleId, port: &str) -> Option<PortRef> {
-    let to = Endpoint::Port(PortRef::new(module, port));
+    let to = PortRef::new(module, port);
     doc.cables.values().find(|k| k.to == to).map(|k| k.from.clone())
 }
 

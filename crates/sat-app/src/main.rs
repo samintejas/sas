@@ -26,8 +26,8 @@
 //!   selected lane's pulses (shift: rotation), elsewhere scrolls the lanes.
 //!   Clear drops the edits, bake fixes everything into steps
 //! - source grid (top bar button or "open source grid"): drag module headers to
-//!   move them, drag from a notes out to a clip's inlet to wire it, drag a wire
-//!   off an inlet to rewire or unplug it; + module, + clip; delete removes the
+//!   move them, drag from an output to an input to wire it, drag a wire
+//!   off an input to rewire or unplug it; + module, + clip; delete removes the
 //!   selected module
 //! - m / s: mute / solo the selected track; ctrl+z / ctrl+shift+z: undo / redo
 //! - ctrl+o open (or drop a .signals folder on the window), ctrl+s save, ctrl+shift+s save as,
@@ -80,7 +80,7 @@ use std::time::{Duration, Instant};
 use sat_compile::Compiled;
 use sat_doc::sat_time::Ticks;
 use sat_doc::{
-    Breakpoint, CableId, ClipId, Curve, Document, Endpoint, History, LaneId, ModRoute, ModRouteId, ModuleId, Note, Op,
+    Breakpoint, CableId, ClipId, Curve, Document, History, LaneId, ModRoute, ModRouteId, ModuleId, Note, Op,
     ParamTarget, PlacementId, PortRef, TrackFlag, TrackId, TrackKind, ZoneKind,
 };
 use sat_engine::{Command, EngineHandle};
@@ -681,7 +681,7 @@ enum PatchDrag {
     /// Moving cards: one by its header, those picked, or a group's by its
     /// card or tab. From where on the canvas, and where each was.
     Cards { from: Point, start: Vec<(ModuleId, (f32, f32))> },
-    /// Pulling a cable from an output, at `start` on the canvas; `detach` is the cable picked up off an inlet or input.
+    /// Pulling a cable from an output, at `start` on the canvas; `detach` is the cable picked up off an input.
     Wire { from: PortRef, kind: PortKind, start: Point, detach: Option<CableId> },
     /// Panning the canvas.
     Pan { from: Point, start: Vec2 },
@@ -4021,7 +4021,7 @@ impl App {
                 // take a cable out: each one that ends here, or runs here
                 let cables = match l.hit(pt) {
                     PatchHit::In(m, key) => {
-                        let to = Endpoint::Port(PortRef::new(m, key));
+                        let to = PortRef::new(m, key);
                         doc.cables.values().filter(|k| k.to == to).map(|k| k.id).collect()
                     }
                     _ => l.cables_at(doc, pt),
@@ -7286,7 +7286,7 @@ impl App {
             PatchHit::In(id, key) => {
                 // pick the cable up off the input; dropping it elsewhere repatches or unplugs it
                 let doc = self.history.doc();
-                let to = Endpoint::Port(PortRef::new(id, key));
+                let to = PortRef::new(id, key);
                 if let Some(k) = doc.cables.values().find(|k| k.to == to).cloned() {
                     let start = l.wires.iter().find(|w| w.cable == k.id).map_or(pt, |w| w.from);
                     let kind = patch::port_kind(doc, k.from.module, &k.from.port);

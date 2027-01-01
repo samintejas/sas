@@ -468,10 +468,7 @@ fn paint(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, full: Rect, 
             mid_line(p);
             let ratio = f64::from(sat_dsp::osc::ratio(v("ratio") as f32));
             // the fm knob only does something to what is cabled in: a sine here
-            let cabled = doc
-                .cables
-                .values()
-                .any(|k| matches!(&k.to, sat_doc::Endpoint::Port(q) if q.module == m.id && q.port == "fm"));
+            let cabled = doc.cables.values().any(|k| k.to.module == m.id && k.to.port == "fm");
             let (fm, fb) = (if cabled { v("fm") } else { 0.0 }, v("feedback"));
             let wave = |t: f64| {
                 let (mut a, mut b) = (0.0, 0.0);

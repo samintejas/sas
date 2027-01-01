@@ -347,7 +347,7 @@ pub fn clip_notes(doc: &Document, clip: ClipId) -> Vec<Note> {
 /// they already go there (`module` may be one the same batch adds).
 pub fn feed_ops(doc: &Document, track: TrackId, module: ModuleId) -> Vec<Op> {
     let Some(entry) = note_entry(doc, track) else { return Vec::new() };
-    let to = Endpoint::Port(PortRef::new(entry, "notes"));
+    let to = PortRef::new(entry, "notes");
     if doc.cables.values().any(|k| k.from.module == module && k.to == to) {
         return Vec::new();
     }
@@ -371,9 +371,7 @@ pub fn unplug_ops(doc: &Document, module: ModuleId) -> Vec<Op> {
     let into = |m: &ModuleId| {
         doc.modules.get(m).and_then(|m| doc.zones.get(&m.zone)).is_some_and(|z| z.kind == ZoneKind::Instrument)
     };
-    let feed = |k: &&Cable| {
-        k.from.module == module && matches!(&k.to, Endpoint::Port(p) if p.port == "notes" && into(&p.module))
-    };
+    let feed = |k: &&Cable| k.from.module == module && k.to.port == "notes" && into(&k.to.module);
     doc.cables.values().filter(feed).map(|k| Op::Disconnect { id: k.id }).collect()
 }
 
@@ -426,18 +424,14 @@ pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableI
             return None;
         }
         for k in &cables {
-            if let Endpoint::Port(p) = &k.to
-                && k.from.module == m
-                && !seen.contains(&p.module)
-            {
-                seen.push(p.module);
+            if k.from.module == m && !seen.contains(&k.to.module) {
+                seen.push(k.to.module);
             }
         }
         i += 1;
     }
-    let dest = Endpoint::Port(to.clone());
     let mut ops: Vec<Op> = moving.map(|id| Op::Disconnect { id }).into_iter().collect();
-    if cables.iter().any(|k| k.from == *from && k.to == dest) && moving.is_none() {
+    if cables.iter().any(|k| k.from == *from && k.to == *to) && moving.is_none() {
         return Some(Vec::new());
     }
     // a notes input merges every cable into it; others take one
@@ -446,11 +440,11 @@ pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableI
         // (each clip has one of its own there, from its note modules)
         let clip = |m: ModuleId| doc.modules.get(&m).and_then(|m| m.clip);
         let others = |k: &Cable| clip(k.from.module).is_some_and(|c| a.clip.is_some_and(|x| x != c));
-        for k in cables.iter().filter(|k| k.to == dest && !others(k)) {
+        for k in cables.iter().filter(|k| k.to == *to && !others(k)) {
             ops.push(Op::Disconnect { id: k.id });
         }
     }
-    ops.push(Op::Connect { id: CableId::new(), from: from.clone(), to: dest });
+    ops.push(Op::Connect { id: CableId::new(), from: from.clone(), to: to.clone() });
     if entry {
         instrument::join_up(doc, &mut ops);
     }
@@ -566,9 +560,8 @@ pub fn feedback_cables(doc: &Document, zone: ZoneId) -> Vec<CableId> {
     let mut ids = Vec::new();
     let mut edges = Vec::new();
     for k in doc.cables_on(zone) {
-        if let Endpoint::Port(p) = &k.to
-            && p.port != "notes"
-            && let (Some(a), Some(b)) = (idx(k.from.module), idx(p.module))
+        if k.to.port != "notes"
+            && let (Some(a), Some(b)) = (idx(k.from.module), idx(k.to.module))
         {
             ids.push(k.id);
             edges.push((a, b));
@@ -719,7 +712,7 @@ const MAX_CHAIN: usize = 256;
 
 /// The module patched into `port` of `module`.
 pub(crate) fn upstream(doc: &Document, module: ModuleId, port: &str) -> Option<ModuleId> {
-    let to = Endpoint::Port(PortRef::new(module, port));
+    let to = PortRef::new(module, port);
     doc.cables.values().find(|k| k.to == to).map(|k| k.from.module)
 }
 
@@ -1187,8 +1180,7 @@ mod tests {
         for op in ops {
             apply(&mut doc, op).unwrap();
         }
-        let into_cv: Vec<_> =
-            doc.cables.values().filter(|k| k.to == Endpoint::Port(pr(vca, "cv"))).map(|k| k.from.clone()).collect();
+        let into_cv: Vec<_> = doc.cables.values().filter(|k| k.to == pr(vca, "cv")).map(|k| k.from.clone()).collect();
         assert_eq!(into_cv, vec![pr(note, "vel")]);
     }
 

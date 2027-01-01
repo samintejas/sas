@@ -5,7 +5,7 @@
 //! Parameter order here is the order the engine reads them in; every effect
 //! also has a `bypass` switch, read as engine parameter [`BYPASS_INDEX`].
 
-use sat_doc::{CableId, Document, Endpoint, ModuleId, Op, PortRef, ZoneId};
+use sat_doc::{CableId, Document, ModuleId, Op, PortRef, ZoneId};
 
 use crate::spec::{FX_SYNCS, ParamSpec, Unit, len, p, sync, synced};
 use crate::{PortKind, PortSpec};
@@ -442,7 +442,7 @@ pub fn insert(doc: &Document, grid: ZoneId, kind: &str) -> (ModuleId, Vec<Op>) {
         let pos = last.map_or((0.0, 270.0), |(x, y)| (x + 1.6 * STEP, y));
         let id = add(&mut ops, kind, pos);
         if let Some((fin, _)) = fin.filter(|_| kind == FX_FOLLOWER) {
-            let to = Endpoint::Port(PortRef::new(id, "in"));
+            let to = PortRef::new(id, "in");
             ops.push(Op::Connect { id: CableId::new(), from: PortRef::new(fin, "out"), to });
         }
         return (id, ops);
@@ -478,7 +478,7 @@ pub fn insert(doc: &Document, grid: ZoneId, kind: &str) -> (ModuleId, Vec<Op>) {
         *pos = new_out;
     }
     let first = |input: bool| ports(kind).iter().find(|p| p.input == input).map(|p| p.key).unwrap_or("in");
-    let into_out = Endpoint::Port(PortRef::new(out, "in"));
+    let into_out = PortRef::new(out, "in");
     let feed = if fin_new || fout.is_none() {
         None
     } else {
@@ -491,11 +491,11 @@ pub fn insert(doc: &Document, grid: ZoneId, kind: &str) -> (ModuleId, Vec<Op>) {
         }
         None => PortRef::new(fin, "out"),
     };
-    ops.push(Op::Connect { id: CableId::new(), from, to: Endpoint::Port(PortRef::new(id, first(true))) });
+    ops.push(Op::Connect { id: CableId::new(), from, to: PortRef::new(id, first(true)) });
     let mut last = PortRef::new(id, first(false));
     if let Some(m) = merge {
         for (band, port) in [("low", "1"), ("high", "2")] {
-            let to = Endpoint::Port(PortRef::new(m, port));
+            let to = PortRef::new(m, port);
             ops.push(Op::Connect { id: CableId::new(), from: PortRef::new(id, band), to });
         }
         last = PortRef::new(m, "out");
@@ -512,12 +512,10 @@ pub fn take_out(doc: &Document, id: ModuleId) -> Vec<Op> {
     let Some(m) = doc.modules.get(&id).filter(|m| !modulates(&m.kind)) else { return ops };
     let main = ports(&m.kind).iter().find(|p| p.input).map(|p| p.key);
     let on = || doc.cables.values().filter(|k| k.from.module != id);
-    let feed: Vec<&PortRef> = on()
-        .filter(|k| matches!(&k.to, Endpoint::Port(p) if p.module == id && Some(p.port.as_str()) == main))
-        .map(|k| &k.from)
-        .collect();
+    let feed: Vec<&PortRef> =
+        on().filter(|k| k.to.module == id && Some(k.to.port.as_str()) == main).map(|k| &k.from).collect();
     for k in doc.cables.values().filter(|k| k.from.module == id) {
-        if !matches!(&k.to, Endpoint::Port(p) if p.module == id) {
+        if k.to.module != id {
             let join = |f: &&PortRef| Op::Connect { id: CableId::new(), from: (*f).clone(), to: k.to.clone() };
             ops.extend(feed.iter().map(join));
         }
@@ -544,7 +542,7 @@ pub fn chain(grid: ZoneId, effects: &[(&str, &[(&str, f32)])]) -> Vec<Op> {
             ops.push(Op::Connect {
                 id: CableId::new(),
                 from: PortRef::new(p, from_port),
-                to: Endpoint::Port(PortRef::new(id, to_port)),
+                to: PortRef::new(id, to_port),
             });
         }
         prev = Some(id);
@@ -563,13 +561,7 @@ mod tests {
 
     fn names(doc: &Document, grid: ZoneId) -> Vec<(String, String)> {
         let n = |id: ModuleId| doc.modules[&id].name.clone();
-        let mut v: Vec<_> = doc
-            .cables_on(grid)
-            .filter_map(|k| match &k.to {
-                Endpoint::Port(p) => Some((n(k.from.module), n(p.module))),
-                _ => None,
-            })
-            .collect();
+        let mut v: Vec<_> = doc.cables_on(grid).map(|k| (n(k.from.module), n(k.to.module))).collect();
         v.sort();
         v
     }
@@ -613,7 +605,7 @@ mod tests {
         for op in ops {
             apply(&mut doc, op).unwrap();
         }
-        assert!(doc.cables.values().any(|k| k.to == Endpoint::Port(PortRef::new(c, "in"))));
+        assert!(doc.cables.values().any(|k| k.to == PortRef::new(c, "in")));
         // a band split brings a merge, so nothing is lost on the way
         let (b, ops) = insert(&doc, grid, BAND_SPLIT);
         for op in ops {
@@ -626,7 +618,7 @@ mod tests {
             let has = |p: &PortRef, input| {
                 ports(&doc.modules[&p.module].kind).iter().any(|q| q.key == p.port && q.input == input)
             };
-            let Endpoint::Port(to) = &k.to else { panic!() };
+            let to = &k.to;
             assert!(has(&k.from, false) && has(to, true), "{k:?}");
         }
         for (k, _) in MODULES {

@@ -18,9 +18,8 @@ pub fn uses(doc: &Document, clip: ClipId) -> usize {
 fn copy(doc: &Document, clip: ClipId) -> Option<(ClipId, Vec<Op>)> {
     let name = doc.clips.get(&clip)?.name.clone();
     let id = ClipId::new();
-    let cable = doc.inlet_cable(clip).map(|_| CableId::new());
     let props = ClipProps { name: Some(name), ..Default::default() };
-    Some((id, vec![Op::DuplicateClip { src: clip, id, cable }, Op::UpdateClip { id, props }]))
+    Some((id, vec![Op::DuplicateClip { src: clip, id }, Op::UpdateClip { id, props }]))
 }
 
 /// Ops that add `clip` of `from`, an earlier state of the song, to `doc`

@@ -46,7 +46,7 @@ ids! {
     ZoneId,
     /// A module in a grid.
     ModuleId,
-    /// A cable between two ports, or into a clip's dock inlet.
+    /// A cable between two ports.
     CableId,
     /// A modulation route: a module output driving a knob.
     ModRouteId,
