@@ -12,7 +12,7 @@
 //! its fx; one of those cabled into the patch plays in each of its voices
 //! instead. With neither, it is the old built-in test synth (a module of
 //! kind [`TEST_SYNTH`]). A clip plays the pattern
-//! of the source module wired straight into its dock inlet (a generator's
+//! of its source modules cabled into the instrument (a generator's
 //! output plus the clip's hand edits; see `sat_modules`). Every track's fx
 //! grid (see [`build_fx`]) runs between its sound and its strip; pre-fader
 //! sends tap after it. Every clip of a track is also compiled as a session
@@ -899,12 +899,9 @@ fn edges_of<'d>(
     idx: &impl Fn(ModuleId) -> Option<usize>,
 ) -> Vec<(usize, &'d str, usize, &'d str)> {
     doc.cables_on(grid)
-        .filter_map(|k| match &k.to {
-            // notes reach the instrument as events, not on a cable
-            Endpoint::Port(p) if p.port == "notes" => None,
-            Endpoint::Port(p) => Some((idx(k.from.module)?, k.from.port.as_str(), idx(p.module)?, p.port.as_str())),
-            Endpoint::Inlet(_) => None,
-        })
+        // notes reach the instrument as events, not on a cable
+        .filter(|k| k.to.port != "notes")
+        .filter_map(|k| Some((idx(k.from.module)?, k.from.port.as_str(), idx(k.to.module)?, k.to.port.as_str())))
         .collect()
 }
 
@@ -979,7 +976,7 @@ impl BusPlan {
                 lanes.push(b);
                 continue;
             }
-            let to = Endpoint::Port(PortRef::new(m.id, "in"));
+            let to = PortRef::new(m.id, "in");
             for k in doc.cables.values().filter(|k| k.to == to) {
                 cables.insert(k.id, lanes.len() as u16);
                 lanes.push(b);
@@ -1057,8 +1054,7 @@ impl Link {
 /// pan): into a mix on the way in, or from a voice out into any effect?
 fn aside(doc: &Document, k: &sat_doc::Cable) -> bool {
     use sat_modules::fx::{FX_IN, FX_OUT, MERGE};
-    let Endpoint::Port(p) = &k.to else { return false };
-    let (Some(a), Some(b)) = (doc.modules.get(&k.from.module), doc.modules.get(&p.module)) else { return false };
+    let (Some(a), Some(b)) = (doc.modules.get(&k.from.module), doc.modules.get(&k.to.module)) else { return false };
     let runs = |kind: &str| doc.modules_on(b.zone).any(|m| m.kind == kind);
     let here = a.zone != b.zone && b.kind != FX_IN && runs(FX_IN) && runs(FX_OUT);
     here && (a.kind == ins::VOICE_OUT || (b.kind == MERGE && ins::enters(doc, b)))
@@ -1161,8 +1157,7 @@ fn build_patch_ending(
         Some(fx) => {
             // (where the effects don't run, a mix there is passed by)
             let straight = |k: &&sat_doc::Cable| {
-                let Endpoint::Port(p) = &k.to else { return false };
-                let Some(to) = doc.modules.get(&p.module) else { return false };
+                let Some(to) = doc.modules.get(&k.to.module) else { return false };
                 ins::joins(doc, k) || (!link.sides.contains(&k.from) && !aside(doc, k) && ins::enters(doc, to))
             };
             let from = |k: &sat_doc::Cable| doc.modules.get(&k.from.module).is_some_and(|m| m.zone == grid);
@@ -1500,7 +1495,8 @@ fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild>
             Some(i) => (&mut pairs, Some((link.exports.len() + 2 * i) as u16)),
             None => (&mut imports, link.index(&k.from)),
         };
-        let (Some(e), Endpoint::Port(p)) = (e, &k.to) else { continue };
+        let Some(e) = e else { continue };
+        let p = &k.to;
         let Some(slot) = slots.iter().position(|m| *m == p.module).filter(|_| !ins::joins(doc, k)) else { continue };
         let Some(j) = input_at(doc, p) else { continue };
         let reg = match from.iter().find(|(i, _)| *i == e) {
@@ -1516,7 +1512,8 @@ fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild>
     // cables in from samplers and 808s playing here on their own
     let mut out_imports: Vec<(u16, Reg)> = Vec::new();
     for k in doc.cables_on(grid) {
-        let (Some(e), Endpoint::Port(p)) = (link.outs.iter().position(|o| *o == k.from), &k.to) else { continue };
+        let Some(e) = link.outs.iter().position(|o| *o == k.from) else { continue };
+        let p = &k.to;
         let e = e as u16;
         let Some(slot) = slots.iter().position(|m| *m == p.module) else { continue };
         let Some(j) = input_at(doc, p) else { continue };

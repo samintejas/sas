@@ -841,7 +841,7 @@ mod patch {
         }
         // sound runs left to right
         for k in doc.cables.values() {
-            let sat_doc::Endpoint::Port(to) = &k.to else { continue };
+            let to = &k.to;
             let (Some(a), Some(b)) = (l.card(k.from.module), l.card(to.module)) else { continue };
             if a.kind == b.kind && sat_modules::feedback_cables(doc, doc.modules[&a.module].zone).is_empty() {
                 assert!(

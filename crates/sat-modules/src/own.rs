@@ -25,10 +25,9 @@ fn shared(doc: &Document, track: TrackId) -> Vec<ModuleId> {
 /// Those of `among` heard whether or not their notes play: what they send
 /// out moves the instrument, or clocks another source.
 pub fn signals(doc: &Document, among: &[ModuleId]) -> Vec<ModuleId> {
-    let to_note =
-        |k: &Cable| matches!(&k.to, Endpoint::Port(p) if doc.modules.get(&p.module).is_some_and(|m| owned(doc, m)));
+    let to_note = |k: &Cable| doc.modules.get(&k.to.module).is_some_and(|m| owned(doc, m));
     let cables = doc.cables.values().filter(|k| {
-        let Endpoint::Port(p) = &k.to else { return false };
+        let p = &k.to;
         p.port != "notes" && (!to_note(k) || [CLOCK, RESET].contains(&p.port.as_str()))
     });
     let routes = doc.mod_routes.values().flat_map(|r| std::iter::once(&r.from).chain(r.via.as_ref()));
@@ -139,7 +138,7 @@ pub fn bring_back(from: &Document, clip: ClipId, doc: &Document) -> Vec<Op> {
         return ops;
     }
     for k in from.cables.values().filter(|k| !doc.cables.contains_key(&k.id)) {
-        let Endpoint::Port(to) = &k.to else { continue };
+        let to = &k.to;
         if (mine(&k.from.module) || mine(&to.module)) && there(&k.from.module) && there(&to.module) {
             ops.push(Op::Connect { id: k.id, from: k.from.clone(), to: k.to.clone() });
         }

@@ -1139,9 +1139,8 @@ mod tests {
         let (id, ops) =
             module_ops(&doc, t, sat_modules::fx::CRUSH, None, Some(first), None, None, |_| Vec::new()).unwrap();
         run(&mut doc, ops);
-        let feeds = |doc: &Document, to: ModuleId| {
-            doc.cables.values().any(|k| k.from.module == first && matches!(&k.to, Endpoint::Port(p) if p.module == to))
-        };
+        let feeds =
+            |doc: &Document, to: ModuleId| doc.cables.values().any(|k| k.from.module == first && k.to.module == to);
         assert!(feeds(&doc, id));
         // nothing lies on top of it
         assert!(patch::part(&doc, t).is_empty());

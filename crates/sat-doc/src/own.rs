@@ -76,7 +76,7 @@ struct Wiring {
 impl Wiring {
     fn at(d: &Document, names: &Names) -> Wiring {
         let has = |m: &ModuleId| names.contains_key(m);
-        let cable = |k: &&Cable| has(&k.from.module) || matches!(&k.to, Endpoint::Port(p) if has(&p.module));
+        let cable = |k: &&Cable| has(&k.from.module) || has(&k.to.module);
         let route =
             |r: &&ModRoute| has(&r.from.module) || has(&r.module) || r.via.as_ref().is_some_and(|v| has(&v.module));
         Wiring {
@@ -96,7 +96,7 @@ impl Wiring {
         };
         let port = |d: &Document, p: &PortRef| Some(PortRef { module: end(d, &p.module)?, port: p.port.clone() });
         for k in &self.cables {
-            let Endpoint::Port(to) = &k.to else { continue };
+            let to = &k.to;
             if to.port == "notes" && !names.contains_key(&to.module) && !plays(&k.from.module) {
                 continue;
             }
@@ -110,7 +110,7 @@ impl Wiring {
                 true => CableId::from_u128(derived(k.id.0.as_u128(), clip)),
                 false => k.id,
             };
-            d.cables.insert(id, Cable { id, zone: k.zone, from, to: Endpoint::Port(to) });
+            d.cables.insert(id, Cable { id, zone: k.zone, from, to });
         }
         for r in &self.routes {
             let (Some(from), Some(module)) = (port(d, &r.from), end(d, &r.module)) else { continue };
@@ -209,7 +209,7 @@ pub(crate) fn copy_notes(d: &mut Document, from: ClipId, to: ClipId, patterns: b
     let mut wiring = Wiring::at(d, &names);
     if !same {
         let own = |m: &ModuleId| names.contains_key(m);
-        wiring.cables.retain(|k| own(&k.from.module) && matches!(&k.to, Endpoint::Port(p) if own(&p.module)));
+        wiring.cables.retain(|k| own(&k.from.module) && own(&k.to.module));
         wiring.cables.iter_mut().for_each(|k| k.zone = zone);
         wiring.routes.clear();
     }

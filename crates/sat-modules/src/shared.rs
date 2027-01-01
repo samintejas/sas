@@ -420,10 +420,7 @@ pub fn scale_after(doc: &Document, source: ModuleId, clip: Option<sat_doc::ClipI
             .cables
             .values()
             .filter(|k| k.from.module == seen[i] && k.from.port == crate::NOTES_OUT.key)
-            .filter_map(|k| match &k.to {
-                sat_doc::Endpoint::Port(p) => doc.modules.get(&p.module),
-                _ => None,
-            })
+            .filter_map(|k| doc.modules.get(&k.to.module))
             .filter(|m| crate::notefx::is_processor(&m.kind) && !seen.contains(&m.id))
             .collect();
         next.sort_by(|a, b| a.pos.1.total_cmp(&b.pos.1).then(a.id.cmp(&b.id)));
@@ -596,7 +593,7 @@ mod tests {
         let cable = Op::Connect {
             id: sat_doc::CableId::new(),
             from: sat_doc::PortRef::new(roll, "notes"),
-            to: sat_doc::Endpoint::Port(sat_doc::PortRef::new(fx, "in")),
+            to: sat_doc::PortRef::new(fx, "in"),
         };
         let add = Op::AddClip {
             id: clip,

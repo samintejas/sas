@@ -446,7 +446,7 @@ fn a_samplers_cable_is_pulled_out_and_put_in_with_the_mouse() {
         assert!(v.len() < 2);
         v.pop()
     };
-    let port = |m, k: &str| Some(Endpoint::Port(PortRef::new(m, k)));
+    let port = |m, k: &str| Some(PortRef::new(m, k));
     // the second one brought a mix for both
     let mix = app.history.doc().modules_on(fxz).find(|m| m.kind == fx::MERGE).unwrap().id;
     assert_eq!((from(&app, a), from(&app, b)), (port(mix, "1"), port(mix, "2")));
