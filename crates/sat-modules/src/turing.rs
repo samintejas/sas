@@ -5,9 +5,11 @@
 //! bits pick a pitch from a scale over `range` semitones above `low`, and
 //! (scrambled) decide whether the step plays, `dens` of the time.
 //!
-//! Everything comes from a seed, so a clip sounds the same every time it is
-//! played or exported. With `reseed` on, each time round a looping clip
-//! plays a fresh phrase from (clip seed, loop count).
+//! The phrase a clip starts with comes from its seed. Each time round a
+//! looping clip the register goes on from what it has become, so the phrase
+//! keeps drifting; which bits flip is another roll of the dice every time the
+//! song is played (see [`sat_doc::Performance`]). With `reseed` on, each time
+//! round plays a fresh phrase.
 
 use sat_doc::sat_time::Ticks;
 use sat_doc::{Document, Module, Note};
@@ -130,10 +132,33 @@ impl Params {
 
     /// `n` steps of the phrase that `seed` starts.
     pub fn sequence(&self, n: usize, seed: u64) -> Vec<Step> {
+        self.drifted(n, seed, seed, 0)
+    }
+
+    /// The `n` steps the phrase that `seed` starts plays after coming round
+    /// `rounds` times, with the flips drawn from `dice`. The register goes
+    /// back to its first place each time round, so what did not flip stays
+    /// where it was.
+    pub fn drifted(&self, n: usize, seed: u64, dice: u64, rounds: u64) -> Vec<Step> {
         let len = self.steps.clamp(2, 32);
         let mask = if len == 32 { u32::MAX } else { (1u32 << len) - 1 };
-        let mut rng = mix(seed);
-        let mut reg = (rng as u32) & mask;
+        let mut reg = (mix(seed) as u32) & mask;
+        let mut rng = mix(dice);
+        // turns the register, maybe flipping the bit that comes round
+        let mut turn = |reg: u32| {
+            let top = (reg >> (len - 1)) & 1;
+            rng = mix(rng);
+            let flip = ((rng >> 40) as f32 / (1u64 << 24) as f32) < self.change;
+            ((reg << 1) | (top ^ flip as u32)) & mask
+        };
+        if self.change > 0.0 {
+            for _ in 0..rounds {
+                reg = (0..n).fold(reg, |r, _| turn(r));
+                // back to where the round began
+                let by = n % len;
+                reg = ((reg >> by) | (reg << ((len - by) % len))) & mask;
+            }
+        }
         let pitches = self.pitches();
         let dens = (self.density.clamp(0.0, 1.0) * 256.0).round() as u32;
         (0..n)
@@ -143,11 +168,7 @@ impl Params {
                 let pitch = pitches[(v as usize * pitches.len()) >> 8];
                 // a scrambled copy decides the gate, so it does not follow pitch
                 let on = (v.wrapping_mul(167).wrapping_add(91) & 0xff) < dens;
-                // turn the register, maybe flipping the bit that comes round
-                let top = (reg >> (len - 1)) & 1;
-                rng = mix(rng);
-                let flip = ((rng >> 40) as f32 / (1u64 << 24) as f32) < self.change;
-                reg = ((reg << 1) | (top ^ flip as u32)) & mask;
+                reg = turn(reg);
                 Step { pitch, on }
             })
             .collect()
@@ -155,12 +176,18 @@ impl Params {
 
     /// The notes for a clip of length `len` from `seed`.
     pub fn generate(&self, len: Ticks, seed: u64) -> Vec<Note> {
+        self.notes(len, |n| self.sequence(n, seed))
+    }
+
+    /// The notes of the steps `steps` gives (asked for as many as a clip
+    /// of length `len` has).
+    pub fn notes(&self, len: Ticks, steps: impl FnOnce(usize) -> Vec<Step>) -> Vec<Note> {
         if self.rate.0 <= 0 || len.0 <= 0 {
             return Vec::new();
         }
         let n = ((len.0 + self.rate.0 - 1) / self.rate.0) as usize;
         let nl = self.note_len();
-        self.sequence(n, seed)
+        steps(n)
             .into_iter()
             .enumerate()
             .filter(|(_, s)| s.on)
@@ -225,6 +252,24 @@ mod tests {
         let s = p.sequence(16 * 20, 11);
         let same = (16..s.len()).filter(|&i| s[i] == s[i - 16]).count() as f32 / (s.len() - 16) as f32;
         assert!(same > 0.3 && same < 0.9, "{same}");
+    }
+
+    #[test]
+    fn a_phrase_drifts_on_each_time_round() {
+        // five steps against sixteen: the register must not slip
+        let locked = Params { steps: 5, ..params() };
+        assert_eq!(locked.drifted(16, 3, 9, 7), locked.sequence(16, 3));
+        let p = Params { change: 0.05, steps: 16, ..params() };
+        let rounds: Vec<_> = (0..40).map(|k| p.drifted(16, 3, 9, k)).collect();
+        assert_eq!(rounds[0], p.sequence(16, 3), "starts with the phrase");
+        let moved = rounds.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!((10..39).contains(&moved), "{moved}");
+        // never far from the round before, in the end far from the start
+        let same = |a: &[Step], b: &[Step]| a.iter().zip(b).filter(|(x, y)| x == y).count();
+        let near: usize = rounds.windows(2).map(|w| same(&w[0], &w[1])).sum::<usize>() / 39;
+        assert!(near >= 8 && same(&rounds[0], &rounds[39]) < near, "{near}");
+        // other dice, another way to go
+        assert_ne!(p.drifted(16, 3, 10, 20), rounds[20]);
     }
 
     #[test]

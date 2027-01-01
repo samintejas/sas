@@ -4,7 +4,7 @@
 //! stepping back is swapping in the previous value. There is no history panel,
 //! only undo and redo.
 
-use crate::doc::Document;
+use crate::doc::{Document, Performance};
 use crate::op::{Change, Op, OpError, apply};
 
 /// The result of one applied transaction.
@@ -50,6 +50,11 @@ impl History {
     /// The current document. Clone it freely; clones are cheap.
     pub fn doc(&self) -> &Document {
         &self.current
+    }
+
+    /// Starts another take (see [`Performance`]): no edit, so undo keeps it.
+    pub fn set_take(&mut self, take: Performance) {
+        self.current.take = take;
     }
 
     /// Version number, bumped by every applied transaction, undo and redo.
@@ -139,7 +144,8 @@ impl History {
     /// Steps back one transaction. Returns its label.
     pub fn undo(&mut self) -> Option<String> {
         self.end_gesture();
-        let e = self.undo.pop()?;
+        let mut e = self.undo.pop()?;
+        e.doc.take = self.current.take;
         let cur = std::mem::replace(&mut self.current, e.doc);
         self.redo.push(Entry { doc: cur, label: e.label.clone() });
         self.version += 1;
@@ -149,7 +155,8 @@ impl History {
     /// Reapplies the last undone transaction. Returns its label.
     pub fn redo(&mut self) -> Option<String> {
         self.end_gesture();
-        let e = self.redo.pop()?;
+        let mut e = self.redo.pop()?;
+        e.doc.take = self.current.take;
         let cur = std::mem::replace(&mut self.current, e.doc);
         self.undo.push(Entry { doc: cur, label: e.label.clone() });
         self.version += 1;

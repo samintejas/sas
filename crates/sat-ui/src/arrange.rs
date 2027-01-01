@@ -299,6 +299,9 @@ pub struct TransportView {
     pub overdub: bool,
     /// Beats of count-in still to go, while counting in.
     pub count_in: Option<u32>,
+    /// The clip heard on the selected clip's track, how far in it is, and
+    /// which pass through it that is.
+    pub heard: Option<(ClipId, Ticks, u64)>,
 }
 
 /// What a row in the arrange view shows.
@@ -1952,6 +1955,7 @@ fn draw_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState,
         let feed = sat_modules::clip_sources(doc, clip.id).first().copied();
         let mut notes = sat_modules::clip_notes(doc, clip.id);
         let reseeds = feed.is_some_and(|m| sat_modules::reseeds(doc, m));
+        let first = sat_modules::dice::first_pass(doc, pl);
         if !notes.is_empty() {
             let (mut lo, mut hi) = notes.iter().fold((127u8, 0u8), |(a, b), n| (a.min(n.pitch), b.max(n.pitch)));
             // later passes of a reseeding generator reach anywhere in its range
@@ -1977,8 +1981,8 @@ fn draw_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState,
             let mut k = 0;
             while k * len < pl.offset.0 + pl.length.0 {
                 // a reseeding generator plays a new phrase each time round
-                if reseeds && k > 0 {
-                    notes = sat_modules::effective_notes_at(doc, feed.unwrap(), clip.id, k as u64);
+                if reseeds && first + k as u64 > 0 {
+                    notes = sat_modules::effective_notes_at(doc, feed.unwrap(), clip.id, first + k as u64);
                 }
                 for n in notes.iter() {
                     let ct = k * len + n.start.0;

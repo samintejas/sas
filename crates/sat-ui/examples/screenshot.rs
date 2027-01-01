@@ -1341,7 +1341,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for p in demo.doc.placements.values().filter(on) {
             let clip = &demo.doc.clips[&p.clip];
             let at = (playhead - p.start + p.offset).0.rem_euclid(clip.length.0);
-            live_mods.playing.insert(clip.track, (clip.id, Ticks(at)));
+            live_mods.playing.insert(clip.track, (clip.id, Ticks(at), 0));
         }
     }
     let frame = Frame {

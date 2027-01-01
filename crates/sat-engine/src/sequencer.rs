@@ -20,18 +20,21 @@ pub struct LaunchAt {
     /// The timeline sample the clip counts from: `at` to play from its
     /// start, earlier to come in part way through (legato).
     pub start: i64,
+    /// Which of the clip's passes it starts with (see
+    /// [`SessionClip::passes`]).
+    pub pass: u32,
 }
 
 impl From<i64> for LaunchAt {
     fn from(at: i64) -> LaunchAt {
-        LaunchAt { at, start: at }
+        LaunchAt { at, start: at, pass: 0 }
     }
 }
 
 impl LaunchAt {
     /// Both moved `by` samples earlier.
     pub(crate) fn back(self, by: i64) -> LaunchAt {
-        LaunchAt { at: self.at - by, start: self.start - by }
+        LaunchAt { at: self.at - by, start: self.start - by, ..self }
     }
 }
 
@@ -40,14 +43,44 @@ impl LaunchAt {
 pub struct SessionClip {
     /// Stable key (from the document's clip id), so launches survive recompiles.
     pub key: u64,
-    /// Notes, `at` from 0 to `len`, sorted here.
+    /// Notes, `at` from 0 to `len` times `passes`, sorted here.
     pub events: Vec<NoteEvent>,
     /// Length in samples (at least 1).
     pub len: i64,
     /// Loops until stopped; otherwise plays once.
     pub looped: bool,
-    /// What a clock plays while the clip does, counted from its start.
+    /// How many times round the notes are for, one after the other (at
+    /// least 1): a clip with dice in it plays something else each time,
+    /// until these are used up.
+    pub passes: u32,
+    /// What a clock plays while the clip does, counted from its start,
+    /// through all the passes.
     pub clocked: Vec<Clocked>,
+}
+
+impl SessionClip {
+    /// Where among its notes it is at sample `t`, launched as `p`: `None`
+    /// before a one-shot clip starts and after it ends.
+    fn at(&self, t: i64, p: Playing) -> Option<i64> {
+        let first = self.len * p.pass as i64;
+        let all = self.len * self.passes as i64;
+        let rel = t - p.start;
+        if self.looped {
+            return Some((rel + first).rem_euclid(all));
+        }
+        (0..self.len).contains(&rel).then(|| first.rem_euclid(all) + rel)
+    }
+}
+
+/// The clip a track plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Playing {
+    /// Its place among the clips.
+    clip: usize,
+    /// The sample it counts from, in its pass `pass`.
+    start: i64,
+    /// See `start`.
+    pass: u32,
 }
 
 /// Notes a clock plays rather than the song: a row of steps, one for each
@@ -116,8 +149,7 @@ pub(crate) struct Sequencer {
     clips: Vec<SessionClip>,
     /// The session has taken over from the arrangement.
     session: bool,
-    /// The playing clip (index) and the sample it started at.
-    playing: Option<(usize, i64)>,
+    playing: Option<Playing>,
     /// Next event of the playing clip, and the clip position it is for.
     ccur: usize,
     crel: Option<i64>,
@@ -159,6 +191,7 @@ impl Sequencer {
     pub(crate) fn set_clips(&mut self, mut clips: Vec<SessionClip>) {
         for c in &mut clips {
             c.len = c.len.max(1);
+            c.passes = c.passes.max(1);
             sort(&mut c.events);
             tidy(&mut c.clocked);
         }
@@ -222,9 +255,9 @@ impl Sequencer {
     /// Carries the session state over from the node this one replaces.
     pub(crate) fn adopt(&mut self, old: &Sequencer) {
         self.session = old.session;
-        self.playing = old.playing.and_then(|(i, s)| {
-            let key = old.clips.get(i)?.key;
-            Some((self.clips.iter().position(|c| c.key == key)?, s))
+        self.playing = old.playing.and_then(|p| {
+            let key = old.clips.get(p.clip)?.key;
+            Some(Playing { clip: self.clips.iter().position(|c| c.key == key)?, ..p })
         });
         self.pending = old.pending.filter(|(l, _)| match l {
             Launch::Clip(k) => self.clips.iter().any(|c| c.key == *k),
@@ -264,8 +297,8 @@ impl Sequencer {
     /// The transport looped back `by` samples: what the launcher plays
     /// carries on as if it had not.
     pub(crate) fn wrapped(&mut self, by: i64) {
-        if let Some((_, start)) = &mut self.playing {
-            *start -= by;
+        if let Some(p) = &mut self.playing {
+            p.start -= by;
         }
         if let Some((_, at)) = &mut self.pending {
             *at = at.back(by);
@@ -312,7 +345,7 @@ impl Sequencer {
 
     /// The key of the playing clip, if any.
     pub fn playing(&self) -> Option<u64> {
-        self.playing.and_then(|(i, _)| self.clips.get(i)).map(|c| c.key)
+        self.playing.and_then(|p| self.clips.get(p.clip)).map(|c| c.key)
     }
 
     /// Is the block at `pos` a fresh start (playback starting, or a jump)?
@@ -367,11 +400,12 @@ impl Sequencer {
     /// The steps the clocks with a pulse this sample play.
     fn on_pulse(&mut self, t: i64, cue: &mut impl FnMut(Cue<'_>)) {
         // where the parts are counted from: the song, or the playing clip
-        let (parts, at) = match (self.session, self.playing) {
-            (false, _) => (&self.clocked, t),
-            (true, Some((i, start))) => {
-                let c = &self.clips[i];
-                (&c.clocked, if c.looped { (t - start).rem_euclid(c.len) } else { t - start })
+        let (parts, at, first) = match (self.session, self.playing) {
+            (false, _) => (&self.clocked, t, 0),
+            (true, Some(p)) => {
+                let c = &self.clips[p.clip];
+                let Some(at) = c.at(t, p) else { return self.quiet() };
+                (&c.clocked, at, c.len * (p.pass % c.passes) as i64)
             }
             (true, None) => return self.quiet(),
         };
@@ -394,7 +428,10 @@ impl Sequencer {
                         .map(|q| q.from)
                         .max();
                     if c.from != run {
-                        (c.from, c.n) = (run, 0);
+                        // launched on a later pass, it starts with the
+                        // steps of that one
+                        let into = (first - run.unwrap_or(0)).max(0) as f32 / p.step.max(1.0);
+                        (c.from, c.n) = (run, into.round() as u32);
                     }
                     counted = true;
                 }
@@ -439,16 +476,18 @@ impl Sequencer {
                 (c.n, c.from) = (0, None);
             }
             self.playing = match l {
-                Launch::Clip(k) => self.clips.iter().position(|c| c.key == k).map(|i| (i, at.start)),
+                Launch::Clip(k) => {
+                    let i = self.clips.iter().position(|c| c.key == k);
+                    i.map(|clip| Playing { clip, start: at.start, pass: at.pass })
+                }
                 Launch::Stop => None,
             };
             self.crel = None;
-            if let Some((i, start)) = self.playing {
+            if let Some(p) = self.playing.filter(|p| t > p.start) {
                 // coming in part way through, notes already under way start
                 // now and end where they would have
-                let c = &self.clips[i];
-                let rel = if c.looped { (t - start).rem_euclid(c.len) } else { t - start };
-                if rel > 0 && rel < c.len {
+                let c = &self.clips[p.clip];
+                if let Some(rel) = c.at(t, p).filter(|r| r % c.len > 0) {
                     for e in c.events.iter().take_while(|e| e.at < rel).filter(|e| e.at + e.len > rel) {
                         cue(Cue::Start(&NoteEvent {
                             at: rel,
@@ -472,17 +511,14 @@ impl Sequencer {
             }
             return;
         }
-        let Some((i, s0)) = self.playing else { return };
-        let c = &self.clips[i];
-        let mut rel = t - s0;
-        if c.looped {
-            rel = rel.rem_euclid(c.len);
-        } else if !(0..c.len).contains(&rel) {
-            if rel >= c.len {
+        let Some(p) = self.playing else { return };
+        let c = &self.clips[p.clip];
+        let Some(rel) = c.at(t, p) else {
+            if t >= p.start + c.len {
                 self.playing = None;
             }
             return;
-        }
+        };
         if self.crel != Some(rel) {
             self.ccur = c.events.partition_point(|e| e.at < rel);
         }
@@ -493,7 +529,7 @@ impl Sequencer {
             cue(Cue::Start(e));
             self.ccur += 1;
         }
-        self.crel = Some(if c.looped && rel + 1 == c.len { 0 } else { rel + 1 });
+        self.crel = Some(if c.looped && rel + 1 == c.len * c.passes as i64 { 0 } else { rel + 1 });
         if self.crel == Some(0) {
             self.ccur = 0;
         }
@@ -543,8 +579,15 @@ mod tests {
     fn clips_launch_on_time_loop_and_stop() {
         let mut s = Sequencer::new(vec![ev(5, 60), ev(50, 61), ev(120, 62)]);
         s.set_clips(vec![
-            SessionClip { key: 1, events: vec![ev(0, 70), ev(10, 71)], len: 20, looped: true, clocked: vec![] },
-            SessionClip { key: 2, events: vec![ev(3, 80)], len: 30, looped: false, clocked: vec![] },
+            SessionClip {
+                key: 1,
+                events: vec![ev(0, 70), ev(10, 71)],
+                len: 20,
+                looped: true,
+                passes: 1,
+                clocked: vec![],
+            },
+            SessionClip { key: 2, events: vec![ev(3, 80)], len: 30, looped: false, passes: 1, clocked: vec![] },
         ]);
         assert_eq!(run(&mut s, 0, 40), vec![(5, 60)], "the arrangement plays");
         assert!(s.launch(Some(1), 45));
@@ -565,12 +608,15 @@ mod tests {
     #[test]
     fn launches_survive_recompiles_and_jumps() {
         let mut s = Sequencer::new(vec![]);
-        let clip = SessionClip { key: 7, events: vec![ev(0, 70)], len: 16, looped: true, clocked: vec![] };
+        let clip = SessionClip { key: 7, events: vec![ev(0, 70)], len: 16, looped: true, passes: 1, clocked: vec![] };
         s.set_clips(vec![clip.clone()]);
         s.launch(Some(7), 0);
         run(&mut s, 0, 20);
         let mut next = Sequencer::new(vec![]);
-        next.set_clips(vec![SessionClip { key: 3, events: vec![], len: 4, looped: true, clocked: vec![] }, clip]);
+        next.set_clips(vec![
+            SessionClip { key: 3, events: vec![], len: 4, looped: true, passes: 1, clocked: vec![] },
+            clip,
+        ]);
         next.adopt(&s);
         assert_eq!(next.playing(), Some(7));
         assert_eq!(run(&mut next, 20, 40), vec![(32, 70)], "same phase after the swap");
@@ -581,7 +627,14 @@ mod tests {
     #[test]
     fn a_transport_loop_does_not_disturb_what_is_launched() {
         // the transport loops 0..30, the clip is 20 long
-        let clip = |key, pitch| SessionClip { key, events: vec![ev(0, pitch)], len: 20, looped: true, clocked: vec![] };
+        let clip = |key, pitch| SessionClip {
+            key,
+            events: vec![ev(0, pitch)],
+            len: 20,
+            looped: true,
+            passes: 1,
+            clocked: vec![],
+        };
         let mut s = Sequencer::new(vec![ev(3, 60)]);
         s.set_clips(vec![clip(1, 70), clip(2, 80)]);
         s.launch(Some(1), 0);
@@ -608,12 +661,19 @@ mod tests {
         let mut s = Sequencer::new(vec![]);
         let long = NoteEvent { len: 30, ..ev(0, 71) };
         s.set_clips(vec![
-            SessionClip { key: 1, events: vec![ev(0, 70)], len: 40, looped: true, clocked: vec![] },
-            SessionClip { key: 2, events: vec![long, ev(2, 72), ev(20, 73)], len: 40, looped: true, clocked: vec![] },
+            SessionClip { key: 1, events: vec![ev(0, 70)], len: 40, looped: true, passes: 1, clocked: vec![] },
+            SessionClip {
+                key: 2,
+                events: vec![long, ev(2, 72), ev(20, 73)],
+                len: 40,
+                looped: true,
+                passes: 1,
+                clocked: vec![],
+            },
         ]);
         s.launch(Some(1), 0);
         run(&mut s, 0, 10);
-        s.launch(Some(2), LaunchAt { at: 15, start: 0 });
+        s.launch(Some(2), LaunchAt { at: 15, start: 0, pass: 0 });
         let mut got = Vec::new();
         s.begin(Some(10), 40);
         for t in 10..50 {
@@ -630,6 +690,38 @@ mod tests {
         s.cancel();
         run(&mut s, 50, 70);
         assert_eq!(s.playing(), Some(2));
+    }
+
+    #[test]
+    fn a_clip_plays_its_passes_one_after_the_other_from_the_one_it_is_told() {
+        let events: Vec<NoteEvent> = (0..3).map(|k| ev(k * 20, 70 + k as u8)).collect();
+        let clip =
+            |key, looped| SessionClip { key, events: events.clone(), len: 20, looped, passes: 3, clocked: vec![] };
+        let mut s = Sequencer::new(vec![]);
+        s.set_clips(vec![clip(1, true), clip(2, false)]);
+        s.launch(Some(1), 5);
+        assert_eq!(run(&mut s, 0, 80), vec![(5, 70), (25, 71), (45, 72), (65, 70)]);
+        // it carries on over a recompile, and starts where a launch says
+        let mut next = s.clone();
+        next.adopt(&s);
+        assert_eq!(run(&mut next, 80, 90), vec![(85, 71)]);
+        next.launch(Some(1), LaunchAt { at: 100, start: 100, pass: 2 });
+        assert_eq!(run(&mut next, 90, 130), vec![(100, 72), (120, 70)]);
+        // a one-shot plays the pass it is told, and only that
+        next.launch(Some(2), LaunchAt { at: 130, start: 130, pass: 4 });
+        assert_eq!(run(&mut next, 130, 200), vec![(130, 71)]);
+        assert_eq!(next.playing(), None);
+        // a clock steps through the pass it starts with
+        let steps = Clocked {
+            until: 60,
+            count: 6,
+            notes: (0..6).map(|k| (k, ev(0, 60 + k as u8))).collect(),
+            ..steps(0, 60, 0, true)
+        };
+        next.set_clips(vec![SessionClip { key: 3, events: vec![], clocked: vec![steps], ..clip(3, true) }]);
+        next.launch(Some(3), LaunchAt { at: 200, start: 200, pass: 1 });
+        let got: Vec<u8> = pulsed(&mut next, 200, 230, &[200, 210, 220], &[]).iter().map(|x| x.1).collect();
+        assert_eq!(got, [62, 63, 64]);
     }
 
     /// Four steps of 10 samples, a note on each, the third half way in.
@@ -686,7 +778,14 @@ mod tests {
         // the third step's note was on its way, 15 after its pulse
         assert_eq!(p(pulsed(&mut next, 60, 250, &[90, 210], &[])), [72, 73, 80]);
         // a launched clip counts from its start and wraps on its own steps
-        let clip = SessionClip { key: 1, events: vec![], len: 30, looped: true, clocked: vec![steps(0, 30, 90, true)] };
+        let clip = SessionClip {
+            key: 1,
+            events: vec![],
+            len: 30,
+            looped: true,
+            passes: 1,
+            clocked: vec![steps(0, 30, 90, true)],
+        };
         next.set_clips(vec![clip]);
         next.launch(Some(1), 260);
         assert_eq!(p(pulsed(&mut next, 250, 340, &[261, 271, 295, 305, 325], &[])), [90, 91, 93, 92, 90]);

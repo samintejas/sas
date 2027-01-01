@@ -508,6 +508,16 @@ impl Fx {
         }
     }
 
+    /// The same chain rolling the dice numbered `dice` for its randoms.
+    pub fn with_dice(mut self, dice: u32) -> Fx {
+        for (m, s) in self.mods.iter().zip(&mut self.states) {
+            if let State::Mod(st) = s {
+                st.noise = Noise::new(crate::dice(m.key ^ (dice as u64) << 32, 0));
+            }
+        }
+        self
+    }
+
     /// Takes over tails and envelopes from `old`, module by module (same key
     /// and kind). Swaps buffers rather than copying them; allocation-free.
     pub fn adopt(&mut self, old: &mut Fx) {

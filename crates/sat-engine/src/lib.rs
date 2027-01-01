@@ -68,6 +68,7 @@ pub use schedule::{
 };
 pub use schedule::{AutoClips, AutoSpan, ClipAuto, ClipEnvelope, LaneLaunch, MOD_TERMS, ModCurve, ParamAuto, ParamMod};
 pub use sequencer::{Clocked, LaunchAt, SessionClip};
+pub(crate) use synth::dice;
 pub use synth::{NoteEvent, NoteExpr, Rolled, Synth, SynthParam, Wave};
 pub use touch::{TOUCH_DIMS, TouchCurves};
 pub use transport::{PlugEvent, Transport};

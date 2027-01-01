@@ -27,7 +27,7 @@ mod op;
 mod own;
 mod shelf;
 
-pub use doc::{DEFAULT_BPM, Document};
+pub use doc::{DEFAULT_BPM, Document, Performance};
 pub use history::{History, Transaction};
 pub use id::*;
 pub use model::*;

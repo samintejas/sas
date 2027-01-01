@@ -101,6 +101,30 @@ pub struct Document {
     /// uses any more are dropped when a project is opened.
     #[serde(default, skip_serializing_if = "OrdMap::is_empty")]
     pub curves: OrdMap<CurveId, NoteCurves>,
+    /// Which performance of the song this is (see [`Performance`]); never saved.
+    #[serde(skip)]
+    pub take: Performance,
+}
+
+/// Which performance of the song plays: whatever rolls dice (a turing, a
+/// random arp, notes with a chance) rolls others in every take. The app
+/// starts a new one each time play starts, and a new lap each time the song
+/// loops; in between, all that reads the document sees the same notes.
+///
+/// It is no part of the project: two documents that differ only here are
+/// equal, and it is not saved.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Performance {
+    /// The performance. 0, as projects load, is always the same one.
+    pub play: u64,
+    /// Times the song's loop has come round in it.
+    pub lap: u64,
+}
+
+impl PartialEq for Performance {
+    fn eq(&self, _: &Performance) -> bool {
+        true
+    }
 }
 
 impl Document {
@@ -167,6 +191,7 @@ impl Document {
             mod_routes: OrdMap::new(),
             groups: OrdMap::new(),
             curves: OrdMap::new(),
+            take: Performance::default(),
         }
     }
 

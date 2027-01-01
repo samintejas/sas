@@ -179,10 +179,11 @@ fn heard(doc: &Document, ps: &[Part], start: Ticks) -> Vec<Note> {
         let shift = p.start - start;
         let ends = std::mem::take(&mut open);
         let cycles = if c.looped { (p.offset.0 + p.length.0 - 1).max(0) / c.length.0.max(1) + 1 } else { 1 };
-        let mut notes = sat_modules::effective_notes_at(doc, m, c.id, 0);
+        let first = sat_modules::dice::first_pass(doc, p);
+        let mut notes = sat_modules::effective_notes_at(doc, m, c.id, first);
         for k in 0..cycles {
             if reseeds && k > 0 {
-                notes = sat_modules::effective_notes_at(doc, m, c.id, k as u64);
+                notes = sat_modules::effective_notes_at(doc, m, c.id, first + k as u64);
             }
             for h in notes.iter().filter_map(|n| sat_modules::in_window(n, c.length, k, p.offset, p.length)) {
                 let whole = ends.iter().copied().find(|i| {

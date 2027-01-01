@@ -603,11 +603,11 @@ fn roll(
     let track = doc.modules.get(&m).and_then(|m| doc.zones.get(&m.zone)).map(|z| z.track);
     let playing = track.and_then(|t| live.playing.get(&t)).copied();
     let shown = match playing {
-        Some((c, _)) => Some(c),
+        Some((c, ..)) => Some(c),
         None => patch::preview_clip(doc, m, clip),
     };
     let Some(clip) = shown.and_then(|c| doc.clips.get(&c)) else { return quiet(p, th, "no notes", r) };
-    let mut notes = sat_modules::effective_notes(doc, m, clip.id);
+    let mut notes = sat_modules::effective_notes_at(doc, m, clip.id, playing.map_or(0, |p| p.2));
     notes.retain(|n| (keys.0..=keys.1).contains(&n.pitch));
     if notes.is_empty() {
         return quiet(p, th, "no notes", r);
@@ -615,7 +615,7 @@ fn roll(
     let (lo, hi) = notes.iter().fold((127u8, 0u8), |(a, b), n| (a.min(n.pitch), b.max(n.pitch)));
     let span = (hi - lo).max(4) as f64;
     let x = |t: i64| r.x0 + 3.0 + t as f64 / clip.length.0.max(1) as f64 * (r.width() - 6.0);
-    let now = playing.map(|(_, t)| t.0);
+    let now = playing.map(|(_, t, _)| t.0);
     for n in &notes {
         let (a, b) = (n.start.0, n.start.0 + n.len.0);
         let on = now.is_some_and(|t| (a..b).contains(&t));
