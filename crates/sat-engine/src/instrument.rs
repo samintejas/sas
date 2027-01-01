@@ -215,6 +215,13 @@ pub enum VKind {
     /// velocity, the note's pan (-1–1) and gain expressions, and its
     /// pressure and slide (0–1). Params: voices, transpose.
     NoteIn,
+    /// A note source's signals, with no inputs. Out: those of a
+    /// [`VKind::NoteIn`], but the gate is as high as the note is strong. In
+    /// a voice playing one of its notes they are that note's; in the others
+    /// they are what its control lane reads, if it has one. Params: its
+    /// first feed (see [`NoteEvent::feed`]), the one after its last, and its
+    /// control lane counted from 1 (0: none, and its gate is low there).
+    Source,
     /// In: pitch, fm, sync (audio; restarts on a rise through zero, one
     /// sample late). Out: audio. Params: wave, tune (st), fine (cents), fm
     /// amount, level, pulse width.
@@ -426,6 +433,8 @@ struct PVoice {
     play: Box<[Engine]>,
     /// The note is one the patch's note in hears.
     heard: bool,
+    /// Which source played the note (see [`NoteEvent::feed`]).
+    feed: u16,
 }
 
 /// How late a feedback cable delivers, in samples: the modules in a loop run
@@ -454,6 +463,7 @@ impl PVoice {
             fb: zeros(patch.feedback.len()),
             play: patch.players.iter().map(Player::copy).collect(),
             heard: true,
+            feed: 0,
         }
     }
 
@@ -1994,6 +2004,7 @@ fn start_voice(patch: &Patch, voices: &mut Locked, clock: u64, e: &NoteEvent, sr
     let (v, aux) = voices.split(slot);
     let fresh = !v.active;
     v.heard = heard;
+    v.feed = e.feed;
     for (p, play) in patch.players.iter().zip(v.play.iter_mut()) {
         if p.keys.plays(e) {
             // the way out of the patch pans and scales the note
@@ -2752,6 +2763,11 @@ fn run_patch(patch: &Patch, plan: &Plan, voices: &mut Locked, sr: f32, now: &Son
             let mut fourth = 0.0;
             let (o0, o1, o2) = match m.kind {
                 VKind::NoteIn => (pitch, if v.heard { g } else { 0.0 }, v.vel),
+                VKind::Source if plays_source(p, v.feed) => (pitch, g * strength(v.vel), v.vel),
+                VKind::Source => {
+                    let c = source_lane(cv, p);
+                    (c[1], c[0] * strength(c[2]), c[2])
+                }
                 VKind::Player => match patch.players.iter().position(|q| q.module as usize == i) {
                     Some(j) => {
                         tune(&mut v.play[j], p, sr);
@@ -2789,7 +2805,7 @@ fn run_patch(patch: &Patch, plan: &Plan, voices: &mut Locked, sr: f32, now: &Son
                 }
                 VKind::Adsr => {
                     let ap = AdsrParams { a: p[0], d: p[1], s: p[2], r: p[3], looped: p[4] > 0.5 };
-                    let e = st.adsr.next(ins(0, g) > 0.5, &ap, sr);
+                    let e = st.adsr.next(high(ins(0, g)), &ap, sr);
                     alive |= !st.adsr.done();
                     (e, 0.0, 0.0)
                 }
@@ -2916,6 +2932,8 @@ fn run_patch(patch: &Patch, plan: &Plan, voices: &mut Locked, sr: f32, now: &Son
             };
             let (o3, o4) = match m.kind {
                 VKind::NoteIn => (v.pan, v.gain),
+                VKind::Source if plays_source(p, v.feed) => (v.pan, v.gain),
+                VKind::Source => (0.0, 1.0),
                 VKind::CvIn => {
                     let c = lane_at(cv, p);
                     (c[2], c[3])
@@ -2925,7 +2943,11 @@ fn run_patch(patch: &Patch, plan: &Plan, voices: &mut Locked, sr: f32, now: &Son
                 _ if is_control(m.kind) => (fourth, 0.0),
                 _ => (0.0, 0.0),
             };
-            let (o5, o6) = if m.kind == VKind::NoteIn { (t[1], t[2]) } else { (0.0, 0.0) };
+            let (o5, o6) = match m.kind {
+                VKind::NoteIn => (t[1], t[2]),
+                VKind::Source if plays_source(p, v.feed) => (t[1], t[2]),
+                _ => (0.0, 0.0),
+            };
             for (j, o) in [o0, o1, o2, o3, o4, o5, o6].into_iter().enumerate() {
                 if m.outs[j] != NONE {
                     v.regs[m.outs[j] as usize] = o;
@@ -2994,6 +3016,24 @@ struct Plan {
 /// The control lane a [`VKind::CvIn`] with parameters `p` reads.
 fn lane_at(cv: &[Cv], p: &[f32; MAX_PARAMS]) -> [f32; 4] {
     cv.get(p[0] as usize).copied().unwrap_or_default().v
+}
+
+/// Does a voice playing a note of `feed` play one of the
+/// [`VKind::Source`] with parameters `p`?
+fn plays_source(p: &[f32; MAX_PARAMS], feed: u16) -> bool {
+    (p[0]..p[1]).contains(&(feed as f32)) || feed == ANY_FEED
+}
+
+/// What a [`VKind::Source`] with parameters `p` reads in the other voices.
+fn source_lane(cv: &[Cv], p: &[f32; MAX_PARAMS]) -> [f32; 4] {
+    let lane = (p[2] >= 1.0).then(|| p[2] as usize - 1);
+    lane.and_then(|i| cv.get(i)).copied().unwrap_or_default().v
+}
+
+/// How high the gate of a note of velocity `vel` is: never so low that it
+/// reads as no gate.
+fn strength(vel: f32) -> f32 {
+    vel.clamp(0.001, 1.0)
 }
 
 /// Numbers of its own module kind `k` keeps per voice.
@@ -3072,7 +3112,8 @@ impl Plan {
             (to(i), to(i + 1))
         });
         let lanes = mods.iter().filter(|m| m.kind == VKind::CvIn).map(|m| m.params[0] as usize + 1);
-        let lanes = lanes.chain(patch.picks.iter().flat_map(|p| &p.from).map(|(l, _)| *l as usize + 1));
+        let sources = mods.iter().filter(|m| m.kind == VKind::Source).map(|m| m.params[2] as usize);
+        let lanes = lanes.chain(sources).chain(patch.picks.iter().flat_map(|p| &p.from).map(|(l, _)| *l as usize + 1));
         Plan {
             block,
             regs,
@@ -3818,7 +3859,7 @@ fn run_module(
     cst: &mut Bits,
 ) {
     let st = &mut v.st[i];
-    let (vel, pan, gain, note, heard) = (v.vel, v.pan, v.gain, v.age, v.heard);
+    let (vel, pan, gain, note, heard, feed) = (v.vel, v.pan, v.gain, v.age, v.heard, v.feed);
     // the voice's pitch at the stretch's start, and whether it holds
     let (pitch, still) = (sc.pitch[s0], !sc.moving);
     let knobs = plan.knobs(i);
@@ -3851,7 +3892,18 @@ fn run_module(
             }
             return;
         }
-        VKind::NoteIn => {
+        VKind::Source if !plays_source(p, feed) => {
+            let c = source_lane(&sc.cv, p);
+            mark(cst, &[0, 1, 2, 3, 4, 5, 6]);
+            for (j, x) in [c[1], c[0] * strength(c[2]), c[2], 0.0, 1.0, 0.0, 0.0].into_iter().enumerate() {
+                if m.outs[j] != NONE {
+                    sc.regs[m.outs[j] as usize][s0..s1].fill(x);
+                }
+            }
+            return;
+        }
+        VKind::NoteIn | VKind::Source => {
+            let (heard, high) = if m.kind == VKind::Source { (true, strength(vel)) } else { (heard, 1.0) };
             let gate = sc.gate[s0];
             mark(cst, &[2, 3, 4]);
             if still {
@@ -3872,7 +3924,7 @@ fn run_module(
             }
             if m.outs[1] != NONE {
                 for k in s0..s1 {
-                    sc.regs[m.outs[1] as usize][k] = if heard && sc.gate[k] { 1.0 } else { 0.0 };
+                    sc.regs[m.outs[1] as usize][k] = if heard && sc.gate[k] { high } else { 0.0 };
                 }
             }
             return;
@@ -3977,7 +4029,7 @@ fn run_module(
         };
     }
     match m.kind {
-        VKind::NoteIn | VKind::CvIn | VKind::CvToNotes => {}
+        VKind::NoteIn | VKind::Source | VKind::CvIn | VKind::CvToNotes => {}
         VKind::Player => {
             let Some(j) = patch.players.iter().position(|q| q.module as usize == i) else { return };
             let play = &mut v.play[j];
@@ -4039,7 +4091,7 @@ fn run_module(
                 let p = params(knobs, m, sc, k);
                 let g = if sc.gate[k] { 1.0 } else { 0.0 };
                 let ap = AdsrParams { a: p[0], d: p[1], s: p[2], r: p[3], looped: p[4] > 0.5 };
-                let e = st.adsr.next(reg_at(sc, m.ins[0], k, g) > 0.5, &ap, sr);
+                let e = st.adsr.next(high(reg_at(sc, m.ins[0], k, g)), &ap, sr);
                 sc.alive[k] |= !st.adsr.done();
                 for (j, o) in [e, 0.0, 0.0].into_iter().enumerate() {
                     if m.outs[j] != NONE {
@@ -4219,6 +4271,41 @@ mod tests {
             pos += 256;
         }
         v
+    }
+
+    /// Two sources: what comes out is the first's gate times the second's
+    /// pitch. With `lane` 1 each has a control lane, with 0 neither.
+    fn two_sources(lane: f32) -> Patch {
+        let source = |feed: f32, out: u16| {
+            let mut m = VModule::new(VKind::Source);
+            m.outs = [out, out + 1, out + 2, NONE, NONE, NONE, NONE];
+            m.params[..3].copy_from_slice(&[feed, feed + 1.0, lane * (feed + 1.0)]);
+            m
+        };
+        let mut vca = VModule::new(VKind::Vca);
+        // the first's gate times the second's pitch
+        vca.ins = [1, 3, NONE, NONE];
+        vca.outs[0] = 6;
+        let mut out = VModule::new(VKind::VoiceOut);
+        out.ins[0] = 6;
+        Patch { mods: vec![source(0.0, 0), source(1.0, 3), vca, out], ..Patch::default() }
+    }
+
+    #[test]
+    fn a_sources_gate_is_its_own_and_as_high_as_the_hit() {
+        let note = |feed, lane, velocity, pitch| NoteEvent { feed, lane, ..NoteEvent::new(0, 4_000, pitch, velocity) };
+        let level = |patch: Patch, e: Vec<NoteEvent>| {
+            let (a, b) = both_ways(patch, e, 3_000);
+            assert_eq!(a, b, "a block and a sample at a time");
+            a[3_000]
+        };
+        let hit = |v| level(two_sources(0.0), vec![note(0, 0, v, 60)]);
+        assert!(hit(1.0) > 0.1);
+        assert!((hit(0.5) / hit(1.0) - 0.5).abs() < 1e-3, "half as hard, half as high");
+        assert_eq!(level(two_sources(0.0), vec![note(1, 0, 1.0, 60)]), 0.0, "the other source's gate stays low");
+        // with a lane, the first's voice hears what the second plays
+        let over = vec![note(0, 0, 1.0, 60), note(1, 2, 1.0, 30)];
+        assert!((level(two_sources(1.0), over) / hit(1.0) - 0.5).abs() < 1e-3, "an octave number half as high");
     }
 
     /// Renders the patch twice, a block at a time and a sample at a time,
