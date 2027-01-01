@@ -937,9 +937,10 @@ impl Foot {
     }
 }
 
-/// The colour of a module's square: its zone's.
+/// The colour of a module's square, as on its card.
 fn zone_col(kind: &str) -> Rgba {
-    crate::patch::kind_color(crate::patch::module_zone(kind))
+    use crate::patch::{color_zone, kind_color, module_zone};
+    kind_color(color_zone(kind, module_zone(kind)))
 }
 
 /// Another kind goes by the same name: which one is meant needs saying.
