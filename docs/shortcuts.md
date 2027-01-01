@@ -154,7 +154,7 @@ where this says Ctrl. Back to the [readme](../README.md).
 | the tidy icon and the zoom at the bottom right, F | set the modules out in the order the signal runs; full size, or the whole patch in view (a patch opens with all of it in view) |
 | click a module that makes notes (piano roll, euclid, chords…) | its editor in the bottom panel |
 | drag a module's header, drag a knob, drag the canvas or wheel | move the module, change the value, pan |
-| drag from an out to an in of the same colour, drag a cable off an in | connect them, reconnect or unplug it |
+| drag from an out to an in that takes it, drag a cable off an in | connect them, reconnect or unplug it |
 | Delete, Ctrl+G, Esc | remove the selected module, group the picked ones into one card, deselect |
 | the power icon on an effect | switch it off or on |
 | the dot on a note module | enable it in the picked region or switch it off there: a note effect that is off lets the notes through as they are. Note makers have the dot where a track has several of them, and a second one starts enabled only in the region in view |
@@ -170,7 +170,7 @@ where this says Ctrl. Back to the [readme](../README.md).
 |---|---|
 | click a module | live scopes appear at its cabled inputs and outputs, drawn in time with the song so that they stay in place; click elsewhere and they go |
 | a word under the scopes, or in a pinned scope's title | how much of the song it shows (1/16 to 4 bars); in the song's time or starting over at each note; a sound's spectrum, level or wave; the pause sign freezes it |
-| point at a cable | see what goes through it: sound as its spectrum, control signals over a bar of the song, notes as the region plays them |
+| point at a cable | see what goes through it: sound as its spectrum, control signals over a bar of the song, the pitch and gate of a note module as the region plays them |
 | a scope's pin, or right-click a cable or port | keep that scope in the panel, or take it off (its pin in the panel does too) |
 
 ## Euclid and turing

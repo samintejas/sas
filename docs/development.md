@@ -106,6 +106,14 @@ is enabled only where the region has a block for it (`Clip::blocks`,
 `sat_modules::blocks`), one without a row always. Note makers get rows as soon
 as a track has several. A block says where in what the module makes it starts,
 so moving or cutting it keeps its notes.
+A note module puts out the signals it makes, each on its own output: pitch,
+gate and velocity (a switch adds pan, pressure and slide), and a euclid also a
+gate for each ring. They are ordinary control cables into the instrument: one
+cable carries every note of a chord, a voice for each, and only what is cabled
+is heard. No gate means silence, no pitch leaves a fixed note, and a gate is as
+high as the note is strong, so a drum needs only a gate. A gate into an adsr, a
+string or an instrument starts a voice; a vca's cv does so where nothing else
+is gated. `sat_modules::wires` says what is cabled to what.
 Note processors (transpose, scale, chord, arp, chance, velocity, merge) chain
 between the note makers and the instrument: the region plays the chain's
 output while its editor edits the notes at the head of the chain.
@@ -132,7 +140,7 @@ called by the engine through its `LiveNotes`): every 32 samples they work out
 which notes start, with each knob where its signals have it then, however many
 knobs there are. With the knobs at rest they play what is worked out ahead.
 Phase 4 (instrument + fx grids) is done: each track's instrument grid is a
-patchable voice (note in, vco, noise, mixer, filter, adsr, vca, lfo, voice out,
+patchable voice (vco, noise, mixer, filter, adsr, vca, lfo, voice out,
 ring mod, wavefolder, and control utilities: cv mix, attenuverter, quantizer,
 sample and hold, slew, random, comparator, logic, clock divider)
 that every voice runs, a drum synth that plays drums by pitch, or a sampler
@@ -257,7 +265,7 @@ operator (ratio, feedback, an amp input for its envelope) and a plucked
 string that can also be driven by audio; noise comes in colours. All are band
 limited. A note can move while it sounds: the piano roll's bend, press and
 slide lanes draw a curve across each note (bends show over the notes too),
-which note in sends into the patch as pitch, pressure and slide. The sampler
+which leave it as its pitch, pressure and slide signals. The sampler
 and the 808 follow the bend; pressure and slide need a voice patch, and the
 drum rack ignores all three. MPE controllers play the same three per finger,
 and what they do is recorded into the notes' curves, thinned to a few points.

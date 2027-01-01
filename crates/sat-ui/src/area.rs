@@ -57,7 +57,7 @@ impl EditorType {
             EditorType::SourceGrid => "source zone",
             EditorType::InstrumentGrid => "patch",
             EditorType::FxGrid => "fx zone",
-            EditorType::Clip => "clip",
+            EditorType::Clip => "region",
             EditorType::Quick => "panel",
             EditorType::Mixer => "mixer",
             EditorType::Browser => "browser",

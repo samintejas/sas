@@ -920,9 +920,9 @@ mod patch {
         let all = l.cards.clone();
         let mut l = l;
         l.cards.retain(|c| c.kind == sat_doc::ZoneKind::Instrument);
-        assert_eq!(l.cards.len(), 6, "the default voice patch");
+        assert_eq!(l.cards.len(), 5, "the default voice patch");
         let wires: Vec<_> = l.wires.iter().filter(|w| d.doc.cables[&w.cable].zone == grid).collect();
-        assert_eq!(wires.len(), 8, "the voice patch's 7 and the piano roll's notes into note in");
+        assert_eq!(wires.len(), 8, "the voice patch's 5 and the piano roll's pitch and gate");
         // every cable ends on an input dot and starts on an output dot
         for w in &l.wires {
             assert!(all.iter().any(|c| c.outs.iter().any(|(_, p)| *p == w.from)));
@@ -1352,7 +1352,7 @@ fn look_at_a_patch() {
     view.selected = Some(filter);
     let l = lay(h.doc(), &view);
     let keys: Vec<_> = l.tiles.iter().map(|t| (t.key, t.input)).collect();
-    assert_eq!(keys, [("in", true), ("cutoff", true), ("out", false)]);
+    assert_eq!(keys, [("in", true), ("cutoff", true), ("pitch", true), ("out", false)]);
     assert_eq!(sat_ui::signals::looked_at(h.doc(), Some(&l), None).len(), 3);
     for (i, t) in l.tiles.iter().enumerate() {
         assert!(room.contains_rect(t.rect));
@@ -1368,7 +1368,7 @@ fn look_at_a_patch() {
     }
     let look = Part::Start.set(Part::Span.set(view.look, 2), 0);
     // pinned, it is a card of the panel and no module of the patch
-    let port = l.tiles[2].port.clone();
+    let port = l.tiles[3].port.clone();
     let ops = signals::toggle_pin(h.doc(), &port, look);
     h.apply("pin", ops).unwrap();
     let pin = signals::pinned(h.doc(), &port).unwrap();
