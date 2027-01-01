@@ -1272,6 +1272,32 @@ fn a_card_goes_anywhere_and_no_other_card_moves() {
 }
 
 #[test]
+fn what_works_on_notes_has_the_colour_of_the_note_modules() {
+    use sat_doc::ZoneKind;
+    use sat_modules::instrument as ins;
+    use sat_ui::patch::{PatchView, layout};
+    let mut d = sat_ui::demo::demo();
+    let track = d.doc.clips[&d.selected].track;
+    let zone = d.doc.tracks[&track].instrument_zone.unwrap();
+    let kinds = [
+        (ins::NOTE_SPLIT, ZoneKind::Source),
+        (ins::CV_TO_NOTES, ZoneKind::Source),
+        (ins::SAMPLER, ZoneKind::Instrument),
+        (ins::LFO, ZoneKind::Instrument),
+    ];
+    let ids = kinds.map(|(kind, _)| {
+        let (id, op) = sat_modules::add_module(&d.doc, zone, kind, (0.0, 0.0));
+        sat_doc::apply(&mut d.doc, op).unwrap();
+        id
+    });
+    let l = layout(&d.doc, zone, Rect::new(0.0, 0.0, 9000.0, 3000.0), &PatchView::default(), None).unwrap();
+    for (id, (kind, color)) in ids.iter().zip(kinds) {
+        let card = l.card(*id).unwrap();
+        assert_eq!((card.kind, card.color), (ZoneKind::Instrument, color), "{kind}");
+    }
+}
+
+#[test]
 fn zoomed_out_every_port_can_still_be_picked() {
     use sat_ui::patch::{self, PatchHit, PatchView, layout};
     let mut d = sat_ui::demo::demo();

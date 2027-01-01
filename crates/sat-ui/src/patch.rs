@@ -574,6 +574,8 @@ pub struct Card {
     pub plugin: bool,
     /// Its zone's kind.
     pub kind: ZoneKind,
+    /// The kind whose colour it has (see [`color_zone`]).
+    pub color: ZoneKind,
     /// The whole card.
     pub rect: Rect,
     /// The header (drag to move).
@@ -1331,6 +1333,7 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
             module: m.id,
             plugin: is_plugin(&m.kind),
             kind: ZoneKind::Source,
+            color: ZoneKind::Source,
             rect,
             header,
             power,
@@ -1410,6 +1413,7 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
         module: m.id,
         plugin: is_plugin(&m.kind),
         kind: ZoneKind::Source,
+        color: ZoneKind::Source,
         rect,
         header,
         power,
@@ -1449,8 +1453,10 @@ fn minimap(spans: &[Span], cards: &[Card], canvas: Rect, world: Rect, scroll: Ve
     let rect = Rect::new(x1 - size.x, y1 - size.y, x1, y1);
     let at = |x: f64, y: f64| Point::new(rect.x0 + (x - origin.x) * scale, rect.y0 + (y - origin.y) * scale);
     let regions = spans.iter().map(|s| (s.kind, s.area.scale_from_origin(scale) + rect.origin().to_vec2())).collect();
-    let cards =
-        cards.iter().map(|c| (c.kind, Rect::from_points(at(c.rect.x0, c.rect.y0), at(c.rect.x1, c.rect.y1)))).collect();
+    let cards = cards
+        .iter()
+        .map(|c| (c.color, Rect::from_points(at(c.rect.x0, c.rect.y0), at(c.rect.x1, c.rect.y1))))
+        .collect();
     let view = Rect::from_points(at(world.x0, world.y0), at(world.x1, world.y1)).intersect(rect);
     Some(Minimap { rect, scale, regions, cards, view, view_size, content: vello::kurbo::Size::new(w, h) })
 }
@@ -1500,6 +1506,7 @@ pub fn layout(
         for m in modules_on(doc, s.zone).filter(|m| seen(m, shown)) {
             let mut c = card(doc, m, at, view.scroll, compact);
             c.kind = s.kind;
+            c.color = color_zone(&m.kind, s.kind);
             if s.kind != ZoneKind::Source && compact.is_none() {
                 mod_list(doc, view, &mut c);
             }
@@ -1756,6 +1763,7 @@ fn groups(
         c.rect = rect;
         c.header = header;
         c.group = Some(g.id);
+        c.color = c.kind;
         c.gports = gports;
         c.gknobs = gknobs;
         c.ins.clear();
@@ -2404,8 +2412,8 @@ pub fn draw(
                 // the clip's colour down the header's left edge
                 p.rect(Rect::new(r.x0 + 1.0, r.y0 + 6.0, r.x0 + 4.0, card.header.y1 - 4.0), fc);
             }
-            // the zone's colour: a tinted header with a bar along its top
-            let zc = kind_color(card.kind);
+            // its colour: a tinted header with a bar along its top
+            let zc = kind_color(card.color);
             p.rect(Rect::new(r.x0 + 1.0, r.y0 + 1.0, r.x1 - 1.0, card.header.y1), zc.alpha(0.07));
             p.rect(Rect::new(r.x0, r.y0, r.x1, r.y0 + 2.0), zc.alpha(0.9));
             p.hline(r.x0 + 1.0, r.x1 - 1.0, card.header.y1, c.border_subtle);
@@ -2761,6 +2769,14 @@ pub fn kind_color(kind: ZoneKind) -> Rgba {
         ZoneKind::Instrument => Rgba::hex(0x3b8bd2),
         ZoneKind::Fx => Rgba::hex(0x4fbf86),
     }
+}
+
+/// The zone whose colour a module of `kind` on a zone of kind `zone` has: its
+/// own, but what only works on notes looks like the other note modules
+/// wherever it sits.
+pub fn color_zone(kind: &str, zone: ZoneKind) -> ZoneKind {
+    use sat_modules::instrument::{CV_TO_NOTES, NOTE_SPLIT};
+    if matches!(kind, NOTE_SPLIT | CV_TO_NOTES) { ZoneKind::Source } else { zone }
 }
 
 /// The zone a module kind goes in.

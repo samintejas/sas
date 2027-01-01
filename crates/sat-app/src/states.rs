@@ -174,7 +174,7 @@ mod tests {
 
     #[test]
     fn states_go_with_the_project_and_unused_ones_go() {
-        let bundle = std::env::temp_dir().join(format!("sat-states-test-{}.sat", std::process::id()));
+        let bundle = std::env::temp_dir().join(format!("sat-states-test-{}.signals", std::process::id()));
         let _ = std::fs::remove_dir_all(&bundle);
         let (one, two, three) = (state(b"one"), state(b"two"), state(b"three"));
         assert_eq!(one, state(b"one"), "the same state is one file");

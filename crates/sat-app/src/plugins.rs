@@ -128,13 +128,13 @@ fn short(text: &str) -> String {
 /// A plugin that takes the keyboard on a new state does so within this.
 const GRABS: Duration = Duration::from_millis(1000);
 
-/// The binary a plugin runs in: this one, as `sat --plughost`.
+/// The binary a plugin runs in: this one, as `signals --plughost`.
 pub fn exe() -> PathBuf {
-    let me = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("sat"));
+    let me = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("signals"));
     // unit tests run from somewhere in target/<profile>, where the app is
     #[cfg(test)]
     if let Some(app) =
-        me.ancestors().skip(1).map(|d| d.join(format!("sat{}", std::env::consts::EXE_SUFFIX))).find(|p| p.is_file())
+        me.ancestors().skip(1).map(|d| d.join(format!("signals{}", std::env::consts::EXE_SUFFIX))).find(|p| p.is_file())
     {
         return app;
     }
