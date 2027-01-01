@@ -4086,8 +4086,8 @@ fn run_module(
     sc.song = song;
     if m.on.holds().is_none() {
         for o in outs {
-            for k in s0..s1 {
-                sc.regs[o][k] *= m.on.control(song.from + k as i64, control_step(sr));
+            for (k, x) in (s0..s1).zip(&mut sc.regs[o][s0..s1]) {
+                *x *= m.on.control(song.from + k as i64, control_step(sr));
             }
         }
     }

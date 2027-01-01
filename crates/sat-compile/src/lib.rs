@@ -1711,6 +1711,10 @@ fn module_targets(doc: &Document, slots: &[ModuleId]) -> Vec<(ParamTarget, Param
 /// patch, and its slot.
 type Places = Vec<(ModuleId, bool, u16)>;
 
+/// A track's instrument: its node, where each module parameter lands in it,
+/// and where each module runs.
+type Played = (NodeKind, Vec<(ParamTarget, Param)>, Places);
+
 /// The modules in `slots` and their slots.
 fn places(slots: &[ModuleId], control: bool) -> impl Iterator<Item = (ModuleId, bool, u16)> + '_ {
     slots.iter().enumerate().map(move |(i, m)| (*m, control, i as u16))
@@ -1729,7 +1733,7 @@ fn build_instrument(
     plugins: &dyn Plugins,
     max_block: usize,
     shares: &Shares,
-) -> Option<(NodeKind, Vec<(ParamTarget, Param)>, Places)> {
+) -> Option<Played> {
     let g = track.instrument_zone?;
     // the instruments heard beside the patch: samplers, drum racks, 808s and
     // plugins side by side, each on its key range and the sources cabled
