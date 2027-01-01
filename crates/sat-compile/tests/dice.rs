@@ -27,18 +27,17 @@ fn turing() -> (Song, ModuleId) {
     let mut s = song();
     let doc = s.h.doc();
     let (g, src) = (doc.tracks[&s.bass].instrument_zone.unwrap(), doc.tracks[&s.bass].source_zone.unwrap());
-    let roll = sat_modules::feeds(doc, s.bass)[0];
-    let (ops, ids) = ins::default_patch_ops(g, &[]);
+    let roll = sat_modules::clip_sources(doc, s.bass_clip)[0];
+    let (ops, ids) = synth(s.h.doc(), g, &[]);
     s.h.apply("patch", ops).unwrap();
-    let adsr = ids[5];
+    let adsr = ids[4];
     let short = [set(adsr, "a", 0.001), set(adsr, "d", 0.01), set(adsr, "s", 1.0), set(adsr, "r", 0.002)];
     s.h.apply("short", short).unwrap();
     s.h.apply("solo", [Op::SetTrackFlag { id: s.bass, flag: TrackFlag::Solo, on: true }]).unwrap();
     let (m, op) = sat_modules::add_module(s.h.doc(), src, TURING, (0.0, 200.0));
     s.h.apply("turing", [op]).unwrap();
-    let mut ops = sat_modules::play_ops(s.h.doc(), s.bass, m, s.bass_clip);
-    ops.extend(sat_modules::unplug_ops(s.h.doc(), roll));
-    s.h.apply("play", ops).unwrap();
+    s.h.apply("unplug", sat_modules::unplug_ops(s.h.doc(), roll)).unwrap();
+    s.h.apply("play", sat_modules::play_ops(s.h.doc(), s.bass, m, s.bass_clip)).unwrap();
     (s, m)
 }
 
@@ -89,7 +88,7 @@ fn a_launched_turing_drifts_each_time_round() {
 #[test]
 fn notes_with_a_chance_are_drawn_each_time_a_launched_clip_comes_round() {
     let mut s = song();
-    let roll = sat_modules::feeds(s.h.doc(), s.bass)[0];
+    let roll = sat_modules::clip_sources(s.h.doc(), s.bass_clip)[0];
     let notes = (0..8).map(|k| Note { chance: 0.5, ..note(k * 2, 1, 40, 1.0) }).collect();
     s.h.apply("half", [Op::WritePattern { module: roll, clip: s.bass_clip, notes }]).unwrap();
     s.h.apply("solo", [Op::SetTrackFlag { id: s.bass, flag: TrackFlag::Solo, on: true }]).unwrap();
@@ -144,7 +143,8 @@ fn every_module_with_dice_plays_another_take_and_another_lap() {
         if kind == notefx::GROOVE {
             h.apply("own groove", [set(m, sat_modules::shared::SHARE, 1.0)]).unwrap();
         }
-        cable(&mut h, t, "notes", m, "in");
+        let ops = sat_modules::wires::chain_ops(h.doc(), t, m, "").unwrap();
+        h.apply("chain", ops).unwrap();
         let ops = sat_modules::play_ops(h.doc(), s.bass, m, clip);
         h.apply("play", ops).unwrap();
         check(&mut h, kind);

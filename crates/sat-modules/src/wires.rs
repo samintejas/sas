@@ -179,6 +179,66 @@ pub fn feed_ops(doc: &Document, track: TrackId, module: ModuleId) -> Vec<Op> {
     ops
 }
 
+/// Adds to `ops` the cables that bring notes to the instruments `ops` add:
+/// where a track had nothing for notes to play, those of its clips; else an
+/// instrument gets those of the note modules that play already. Nothing is
+/// added to what `ops` cable themselves.
+pub(crate) fn join_notes(doc: &Document, ops: &mut Vec<Op>) {
+    let added: Vec<(ModuleId, ZoneId)> = ops
+        .iter()
+        .filter_map(|o| match o {
+            Op::AddModule { id, grid, .. } => Some((*id, *grid)),
+            _ => None,
+        })
+        .collect();
+    let mut next = doc.clone();
+    if added.is_empty() || ops.iter().any(|op| apply(&mut next, op.clone()).is_err()) {
+        return;
+    }
+    let tracks: Vec<(TrackId, ZoneId)> = next
+        .tracks
+        .values()
+        .filter_map(|t| Some((t.id, t.instrument_zone?)))
+        .filter(|(_, z)| added.iter().any(|(_, a)| a == z))
+        .collect();
+    for (track, zone) in tracks {
+        let mut add = |next: &mut Document, more: Vec<Op>| {
+            for op in more {
+                if apply(next, op.clone()).is_ok() {
+                    ops.push(op);
+                }
+            }
+        };
+        if !has_entry(doc, track) {
+            let clips: Vec<Clip> = next.clips_on(track).cloned().collect();
+            for c in clips {
+                for m in loose(&next, &c) {
+                    let on = next.modules[&m].clip.is_some() || c.sources.contains(&m);
+                    let more = if on { feed_ops(&next, track, m) } else { Vec::new() };
+                    add(&mut next, more);
+                }
+            }
+            continue;
+        }
+        let from = feeds(&next, track);
+        for (m, _) in added.iter().filter(|(_, z)| *z == zone) {
+            let plays = next.modules.get(m).is_some_and(|m| instrument::plays(&m.kind));
+            if !plays || ["pitch", "gate"].iter().any(|p| !into(&next, *m, p).is_empty()) {
+                continue;
+            }
+            let more = from.iter().flat_map(|f| {
+                [Sig::Pitch, Sig::Gate].map(|s| Op::Connect {
+                    id: CableId::new(),
+                    from: PortRef::new(*f, s.port()),
+                    to: PortRef::new(*m, s.port()),
+                })
+            });
+            let more = more.collect();
+            add(&mut next, more);
+        }
+    }
+}
+
 /// Ops that take `module`'s signals off its track's instrument.
 pub fn unplug_ops(doc: &Document, module: ModuleId) -> Vec<Op> {
     let feed = |k: &&Cable| k.from.module == module && Sig::of(&k.from.port).is_some() && carries(doc, k);
@@ -278,44 +338,53 @@ fn passes(kind: &str) -> bool {
     [CHANCE_GATE, PULSE, LOGIC, SWITCH, MATH, ATTEN, CV_MIX, SLEW, COMPARE, LATCH, NOTE_SPLIT].contains(&kind)
 }
 
-/// The inputs of a voice patch that open it: its envelopes', strings',
-/// curves' and vcas', and the gates of instruments that play inside.
+/// The inputs of a voice patch that open it: the gates of its envelopes,
+/// strings and curves, and of instruments that play inside.
 fn opens(doc: &Document, m: &Module, port: &str) -> bool {
     use instrument::*;
     match (m.kind.as_str(), port) {
-        (ADSR | STRING | CURVE, "gate") | (VCA, "cv") => true,
+        (ADSR | STRING | CURVE, "gate") => true,
         (k, "gate") => plays_inside(k) && route(doc, m).is_none(),
         _ => false,
     }
 }
 
 /// The gates of note modules that start the voices of patch zone `zone`,
-/// and whether anything opens them at all.
+/// and whether anything opens them at all. Where nothing in the patch has a
+/// gate coming in, the ones that open its vcas do; otherwise those only
+/// turn voices up and down.
 pub fn starters(doc: &Document, zone: ZoneId) -> (Vec<PortRef>, bool) {
-    let (mut out, mut any) = (Vec::new(), false);
-    let mut seen: Vec<ModuleId> = Vec::new();
-    let mut look: Vec<&Cable> = doc
-        .cables_on(zone)
-        .filter(|k| doc.modules.get(&k.to.module).is_some_and(|m| opens(doc, m, &k.to.port)))
-        .collect();
-    while let Some(k) = look.pop() {
-        let Some(from) = doc.modules.get(&k.from.module) else { continue };
-        if gives_notes(&from.kind) {
-            any = true;
-            if is_gate(&k.from.port) && !out.contains(&k.from) {
-                out.push(k.from.clone());
+    let opened = |ok: &dyn Fn(&Module, &str) -> bool| {
+        let (mut out, mut any) = (Vec::new(), false);
+        let mut seen: Vec<ModuleId> = Vec::new();
+        let mut look: Vec<&Cable> = doc
+            .cables_on(zone)
+            .filter(|k| doc.modules.get(&k.to.module).is_some_and(|m| ok(m, &k.to.port)))
+            .collect();
+        while let Some(k) = look.pop() {
+            let Some(from) = doc.modules.get(&k.from.module) else { continue };
+            if gives_notes(&from.kind) {
+                any = true;
+                if is_gate(&k.from.port) && !out.contains(&k.from) {
+                    out.push(k.from.clone());
+                }
+                continue;
             }
-            continue;
+            // (a vca's cv may be anything; a gate in the patch opens it)
+            any |= k.to.port == "gate";
+            if passes(&from.kind) && !seen.contains(&from.id) {
+                seen.push(from.id);
+                look.extend(doc.cables_on(zone).filter(|k| k.to.module == from.id));
+            }
         }
-        // (a vca's cv may be anything; a gate in the patch opens it)
-        any |= k.to.port == "gate";
-        if passes(&from.kind) && !seen.contains(&from.id) {
-            seen.push(from.id);
-            look.extend(doc.cables_on(zone).filter(|k| k.to.module == from.id));
-        }
+        out.sort();
+        (out, any)
+    };
+    let (out, any) = opened(&|m, port| opens(doc, m, port));
+    if any {
+        return (out, any);
     }
-    out.sort();
-    (out, any)
+    opened(&|m, port| m.kind == instrument::VCA && port == "cv")
 }
 
 /// The notes of `gate` with what the cables beside it say: each takes the

@@ -253,6 +253,11 @@ impl Wiring {
     /// Every row of notes `clip` gives: those that play, then those on the
     /// control lanes.
     pub fn lines(&self, doc: &Document, clip: ClipId) -> Vec<Line> {
+        if self.groups.is_empty() {
+            // (an instrument with no inputs for notes plays them all)
+            let all = sat_modules::clip_sources(doc, clip).into_iter();
+            return all.map(|source| Line { source, ring: None, lane: 0, feed: 0 }).collect();
+        }
         let here = |g: usize| self.groups[g].members.iter().copied().find(|m| doc.in_clip(*m, clip));
         let mut out = Vec::new();
         for (i, g) in self.groups.iter().enumerate().filter(|(_, g)| g.gated && !g.plays.is_empty()) {

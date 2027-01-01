@@ -1172,6 +1172,13 @@ fn build_patch_of(doc: &Document, grid: ZoneId, link: &Link, voice: bool) -> Opt
         }
         None => Vec::new(),
     };
+    // (with no way into the effects to cable, an instrument is just heard)
+    let mut leaving = leaving;
+    if voice && !fx.is_some_and(|fx| doc.modules_on(fx).any(|m| m.kind == sat_modules::fx::FX_IN)) {
+        let here = || doc.modules_on(grid).filter(|m| ins::inside(doc, m));
+        let loose = |m: &&Module| !doc.cables.values().any(|k| k.from.module == m.id);
+        leaving.extend(here().filter(loose).map(|m| PortRef::new(m.id, "out")));
+    }
     let mut extra = link.exports.clone();
     let sides: &[PortRef] = if voice { &link.sides } else { &[] };
     extra.extend(leaving.iter().chain(sides).cloned());

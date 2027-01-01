@@ -326,7 +326,8 @@ fn joined(doc: &sat_doc::Document, fell: &dyn Fn(&sat_doc::Module) -> bool) -> V
 /// Cables the instruments that `ops` add into their track's fx `in`, unless
 /// `ops` cable them somewhere already; and where `ops` add that `in`, the
 /// instruments the track already has. Where that makes several, they meet
-/// in a mix (see [`join_up`]).
+/// in a mix (see [`join_up`]). And cables the notes of the track's note
+/// modules into them, if nothing else is.
 pub fn plug_in(doc: &sat_doc::Document, ops: &mut Vec<sat_doc::Op>) {
     use crate::fx::FX_IN;
     use sat_doc::{CableId, ModuleId, Op, PortRef, ZoneId};
@@ -369,6 +370,7 @@ pub fn plug_in(doc: &sat_doc::Document, ops: &mut Vec<sat_doc::Op>) {
     }
     ops.extend(cables);
     join_up(doc, ops);
+    crate::wires::join_notes(doc, ops);
 }
 
 /// Bits `lo..=hi` (pitches).

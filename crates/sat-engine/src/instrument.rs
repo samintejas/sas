@@ -3132,6 +3132,12 @@ fn drive(play: &mut Engine, st: &mut ModState, ev: &NoteEvent, age: u64, now: [f
     let gate = high(gate);
     // (a voice taken for another note plays it even if the gate stayed up)
     if gate && (!st.hi || st.n != age as u32) {
+        // (an lfo's edge takes two samples: the note is as strong as where
+        // it ends)
+        if vel > std::mem::replace(&mut st.a, vel) && st.b < 2.0 {
+            st.b += 1.0;
+            return;
+        }
         let pitch = pitch.round().clamp(0.0, 127.0) as u8;
         let e = NoteEvent { pitch, velocity: vel, len: crate::LIVE_HOLD, ..*ev };
         // the way out of the patch pans and scales the note
@@ -3139,7 +3145,7 @@ fn drive(play: &mut Engine, st: &mut ModState, ev: &NoteEvent, age: u64, now: [f
     } else if !gate && st.hi {
         release(play);
     }
-    (st.hi, st.n) = (gate, age as u32);
+    (st.hi, st.n, st.a, st.b) = (gate, age as u32, vel, 0.0);
 }
 
 /// How high the gate of a note of velocity `vel` is: never so low that it
