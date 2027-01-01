@@ -39,8 +39,8 @@ use sat_doc::*;
 use sat_dsp::osc::Wavetable;
 use sat_dsp::stretch::Kind;
 use sat_engine::{
-    AudioClipSegs, AudioPlayer, AudioSeg, AutoClips, AutoCurve, AutoPoint, AutoSpan, Automation, BESIDE, Buses,
-    ClipAuto, ClipEnvelope, ClockIn, Clocked, Command, FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel,
+    ASIDE, AudioClipSegs, AudioPlayer, AudioSeg, AutoClips, AutoCurve, AutoPoint, AutoSpan, Automation, BESIDE, Buses,
+    ClipAuto, ClipEnvelope, ClockIn, Clocked, Command, FX_INS, FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel,
     Instrument, Keys, LaunchAt, Live, MAX_OUTS, MAX_PARAMS, Meter, ModCurve, ModTap, Monitor, MonitorMode, NONE,
     NodeId, NodeKind, NoteEvent, OWN_SIGNAL, Param, ParamAuto, ParamMod, Patch, Pick, Player, Pulse, Reg, Returns,
     Route, Sample, Schedule, ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, Taps, VKind, VModule, WarpMap,
@@ -953,6 +953,10 @@ struct Link {
     /// `2i` and `2i + 1`.
     outs: Vec<PortRef>,
     out_taps: Option<Arc<Taps>>,
+    /// Patch outputs that leave as a voice out's sound does, but into a
+    /// mix before the fx `in` (and what a voice out sends to any effect):
+    /// `i` is signals `exports.len() + 2i` (left) and the next of `taps`.
+    sides: Vec<PortRef>,
 }
 
 /// The project's buses and the lane each send writes: a cable into a
@@ -1012,17 +1016,25 @@ impl Link {
         outs.sort();
         outs.dedup();
         let out_taps = (!outs.is_empty()).then(|| Arc::new(Taps::new(2 * outs.len(), max_block)));
+        let mut sides: Vec<PortRef> = doc
+            .cables_on(fg)
+            .filter(|k| aside(doc, k) && ins(&k.from) && !own(&k.from))
+            .map(|k| k.from.clone())
+            .collect();
+        sides.sort();
+        sides.dedup();
         let mut exports: Vec<PortRef> = doc
             .cables_on(fg)
-            .filter(|k| !ins::joins(doc, k))
+            .filter(|k| !ins::joins(doc, k) && !aside(doc, k))
             .map(|k| k.from.clone())
             .chain(doc.routes_on(fg).flat_map(|r| std::iter::once(r.from.clone()).chain(r.via.clone())))
             .filter(|p| ins(p) && !own(p))
             .collect();
         exports.sort();
         exports.dedup();
-        let taps = (!exports.is_empty()).then(|| Arc::new(Taps::new(exports.len(), max_block)));
-        Link { exports, taps, lanes, members, backs, returns, bus: None, outs, out_taps }
+        let signals = exports.len() + 2 * sides.len();
+        let taps = (signals > 0).then(|| Arc::new(Taps::new(signals, max_block)));
+        Link { exports, taps, lanes, members, backs, returns, bus: None, outs, out_taps, sides }
     }
 
     /// The lane `module` is in.
@@ -1038,6 +1050,18 @@ impl Link {
     fn index(&self, p: &PortRef) -> Option<u16> {
         self.exports.iter().position(|e| e == p).map(|i| i as u16)
     }
+}
+
+/// Does cable `k`, into an fx zone that runs, carry a patch output as its
+/// voices would play it into the track (in stereo, with the notes' gain and
+/// pan): into a mix on the way in, or from a voice out into any effect?
+fn aside(doc: &Document, k: &sat_doc::Cable) -> bool {
+    use sat_modules::fx::{FX_IN, FX_OUT, MERGE};
+    let Endpoint::Port(p) = &k.to else { return false };
+    let (Some(a), Some(b)) = (doc.modules.get(&k.from.module), doc.modules.get(&p.module)) else { return false };
+    let runs = |kind: &str| doc.modules_on(b.zone).any(|m| m.kind == kind);
+    let here = a.zone != b.zone && b.kind != FX_IN && runs(FX_IN) && runs(FX_OUT);
+    here && (a.kind == ins::VOICE_OUT || (b.kind == MERGE && ins::enters(doc, b)))
 }
 
 /// How a route reads its source: `source × scale + offset`, by the
@@ -1135,14 +1159,23 @@ fn build_patch_ending(
     let fx = doc.zones.get(&grid).and_then(|z| doc.tracks.get(&z.track)).and_then(|t| t.fx_zones.front().copied());
     let leaving: Vec<PortRef> = match fx.filter(|_| players) {
         Some(fx) => {
-            let mut v: Vec<_> = doc.cables_on(fx).filter(|k| ins::joins(doc, k)).map(|k| k.from.clone()).collect();
+            // (where the effects don't run, a mix there is passed by)
+            let straight = |k: &&sat_doc::Cable| {
+                let Endpoint::Port(p) = &k.to else { return false };
+                let Some(to) = doc.modules.get(&p.module) else { return false };
+                ins::joins(doc, k) || (!link.sides.contains(&k.from) && !aside(doc, k) && ins::enters(doc, to))
+            };
+            let from = |k: &sat_doc::Cable| doc.modules.get(&k.from.module).is_some_and(|m| m.zone == grid);
+            let mut v: Vec<_> =
+                doc.cables_on(fx).filter(|k| from(k)).filter(straight).map(|k| k.from.clone()).collect();
             v.sort();
             v
         }
         None => Vec::new(),
     };
     let mut extra = link.exports.clone();
-    extra.extend(leaving.iter().cloned());
+    let sides: &[PortRef] = if players { &link.sides } else { &[] };
+    extra.extend(leaving.iter().chain(sides).cloned());
     extra.extend(sent.iter().map(|(p, _)| p.clone()));
     // (a lane is read at the module that stands for it)
     extra.extend(pinned(doc).map(|p| match link.lane(p.module) {
@@ -1207,6 +1240,11 @@ fn build_patch_ending(
             }
             None => param_values(doc, m),
         };
+        if kind == VKind::VoiceOut {
+            // cabled, its sound goes there alone
+            let straight = ins::falls_in(doc, m) || leaving.iter().any(|p| p.module == m.id);
+            vm.params[ASIDE] = if straight { 0.0 } else { 1.0 };
+        }
         // the fx shows its own ports
         if !back {
             for id in lane.map_or(&[m.id][..], |l| &link.members[l]) {
@@ -1256,6 +1294,40 @@ fn build_patch_ending(
             .unwrap_or(NONE)
     };
     let mut exports: Vec<Reg> = link.exports.iter().map(reg).collect();
+    let sent: Vec<(Reg, u16)> = sent.iter().map(|(p, lane)| (reg(p), *lane)).filter(|(r, _)| *r != NONE).collect();
+    // (a voice out's own sound is there already)
+    let voice = |p: &PortRef| doc.modules.get(&p.module).is_some_and(|m| m.kind == ins::VOICE_OUT);
+    let leaving: Vec<Reg> = leaving.iter().filter(|p| !voice(p)).map(reg).filter(|r| *r != NONE).collect();
+    let place = |p: &PortRef| slots.iter().position(|m| *m == p.module).filter(|_| voice(p));
+    let sides: Vec<(Reg, Option<usize>)> = sides.iter().map(|p| (reg(p), place(p))).collect();
+    for r in leaving {
+        let mut vm = VModule::new(VKind::VoiceOut);
+        vm.ins[0] = r;
+        out.push(vm);
+    }
+    // what goes into a mix before the effects: left and right registers of
+    // its own, written as a voice out plays
+    let mut next =
+        out.iter().flat_map(|m| m.ins.iter().chain(&m.outs)).filter(|r| **r != NONE).max().map_or(0, |r| r + 1);
+    for (r, slot) in sides {
+        let pair = match (r, slot) {
+            (NONE, _) => [NONE; 2],
+            (left, Some(i)) => {
+                out[i].outs[1] = next;
+                [left, next]
+            }
+            (r, None) => {
+                let mut vm = VModule::new(VKind::VoiceOut);
+                vm.ins[0] = r;
+                vm.params[ASIDE] = 1.0;
+                (vm.outs[0], vm.outs[1]) = (next, next + 1);
+                out.push(vm);
+                [next, next + 1]
+            }
+        };
+        next += 2;
+        exports.extend(pair);
+    }
     let taps = if exports.iter().any(|r| *r != NONE) {
         // an export that found no register reads as silence
         link.taps.clone()
@@ -1265,22 +1337,12 @@ fn build_patch_ending(
     };
     // then what the sends send
     let mut sends = Vec::new();
-    for (p, lane) in &sent {
-        let r = reg(p);
-        if r == NONE {
-            continue;
-        }
+    for (r, lane) in sent {
         let e = exports.iter().position(|x| *x == r).unwrap_or_else(|| {
             exports.push(r);
             exports.len() - 1
         });
-        sends.push((e as u16, *lane));
-    }
-    let leaving: Vec<Reg> = leaving.iter().map(&reg).filter(|r| *r != NONE).collect();
-    for r in leaving {
-        let mut vm = VModule::new(VKind::VoiceOut);
-        vm.ins[0] = r;
-        out.push(vm);
+        sends.push((e as u16, lane));
     }
     let returns = if backs { link.returns.clone() } else { None };
     let buses =
@@ -1359,11 +1421,24 @@ fn fx_kind(kind: &str) -> Option<FxKind> {
     })
 }
 
+/// Which input of its fx module `p` is, if it is heard.
+fn input_at(doc: &Document, p: &PortRef) -> Option<usize> {
+    let m = doc.modules.get(&p.module)?;
+    let mut ins = sat_modules::ports(&m.kind).iter().filter(|q| q.input);
+    ins.position(|q| q.key == p.port).filter(|j| *j < inputs(m))
+}
+
 /// Builds the fx chain of `grid`, in dependency order, with each module's
 /// slot. `None` (audio passes through) unless the grid has both an `in` and
 /// an `out`.
 pub fn build_fx(doc: &Document, grid: ZoneId) -> Option<(Vec<FxModule>, Vec<ModuleId>)> {
     build_fx_linked(doc, grid, &Link::default()).map(|f| (f.mods, f.slots))
+}
+
+/// The inputs of fx module `m` that are heard: a mix's only as far as it
+/// shows them.
+fn inputs(m: &Module) -> usize {
+    sat_modules::counted(m).unwrap_or(FX_INS).min(FX_INS)
 }
 
 /// An fx zone compiled, with what it reads from the track's patch.
@@ -1372,6 +1447,8 @@ struct FxBuild {
     slots: Vec<ModuleId>,
     /// (patch signal, register).
     imports: Vec<(u16, Reg)>,
+    /// The same for those in stereo: (left signal, register).
+    pairs: Vec<(u16, Reg)>,
     /// Knobs the patch signals move.
     routes: Vec<Route>,
     /// The register of each signal sent back to the patch.
@@ -1398,7 +1475,7 @@ fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild>
     extra.extend(pinned(doc));
     for (m, i, o) in graph(doc, grid, |m| fx_kind(&m.kind).is_some(), &extra, &[], None, &mut Vec::new()) {
         let mut fm = FxModule::new(fx_kind(&m.kind)?, m.id.0.as_u128() as u64);
-        for (j, r) in i.iter().take(2).enumerate() {
+        for (j, r) in i.iter().take(inputs(m)).enumerate() {
             fm.ins[j] = *r;
         }
         for (j, r) in o.iter().take(2).enumerate() {
@@ -1414,16 +1491,20 @@ fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild>
     let mut next =
         out.iter().flat_map(|m| m.ins.iter().chain(&m.outs)).filter(|r| **r != NONE).map(|r| r + 1).max().unwrap_or(0);
     let mut imports: Vec<(u16, Reg)> = Vec::new();
+    let mut pairs: Vec<(u16, Reg)> = Vec::new();
     for k in doc.cables_on(grid) {
-        let (Some(e), Endpoint::Port(p)) = (link.index(&k.from), &k.to) else { continue };
+        let side = link.sides.iter().position(|s| *s == k.from).filter(|_| aside(doc, k));
+        let (from, e) = match side {
+            Some(i) => (&mut pairs, Some((link.exports.len() + 2 * i) as u16)),
+            None => (&mut imports, link.index(&k.from)),
+        };
+        let (Some(e), Endpoint::Port(p)) = (e, &k.to) else { continue };
         let Some(slot) = slots.iter().position(|m| *m == p.module).filter(|_| !ins::joins(doc, k)) else { continue };
-        let ins: Vec<&str> =
-            sat_modules::ports(&doc.modules[&p.module].kind).iter().filter(|q| q.input).map(|q| q.key).collect();
-        let Some(j) = ins.iter().position(|q| *q == p.port).filter(|j| *j < 2) else { continue };
-        let reg = match imports.iter().find(|(i, _)| *i == e) {
+        let Some(j) = input_at(doc, p) else { continue };
+        let reg = match from.iter().find(|(i, _)| *i == e) {
             Some((_, r)) => *r,
             None => {
-                imports.push((e, next));
+                from.push((e, next));
                 next += 1;
                 next - 1
             }
@@ -1436,9 +1517,7 @@ fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild>
         let (Some(e), Endpoint::Port(p)) = (link.outs.iter().position(|o| *o == k.from), &k.to) else { continue };
         let e = e as u16;
         let Some(slot) = slots.iter().position(|m| *m == p.module) else { continue };
-        let ins: Vec<&str> =
-            sat_modules::ports(&doc.modules[&p.module].kind).iter().filter(|q| q.input).map(|q| q.key).collect();
-        let Some(j) = ins.iter().position(|q| *q == p.port).filter(|j| *j < 2) else { continue };
+        let Some(j) = input_at(doc, p) else { continue };
         let reg = match out_imports.iter().find(|(i, _)| *i == e) {
             Some((_, r)) => *r,
             None => {
@@ -1495,7 +1574,7 @@ fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild>
     let bused = out.iter().any(|m| matches!(m.kind, FxKind::BusSend | FxKind::BusRecv));
     let mut ports: Vec<(u64, Reg)> = slots.iter().zip(&out).flat_map(|(m, f)| shown_ports(doc, *m, &f.outs)).collect();
     ports.extend(out_imports.iter().map(|(i, r)| (sat_modules::signals::port_key(&link.outs[*i as usize]), *r)));
-    Some(FxBuild { mods: out, slots, imports, routes, sends, lanes, bused, out_imports, ports })
+    Some(FxBuild { mods: out, slots, imports, pairs, routes, sends, lanes, bused, out_imports, ports })
 }
 
 /// Live parameter targets of the modules in `slots`: every spec parameter,
@@ -2621,16 +2700,16 @@ fn compile_inner(
         let pre = match (pre, fx) {
             (
                 Some(src),
-                Some(FxBuild { mods: chain, slots, imports, routes, sends, lanes, bused, out_imports, ports }),
+                Some(FxBuild { mods: chain, slots, imports, pairs, routes, sends, lanes, bused, out_imports, ports }),
             ) => {
                 let id = nid(t, SALT_FX);
                 for (target, param) in module_targets(doc, &slots) {
                     params.insert(target, (id, param, Conv::Same));
                 }
                 let mut fx = Fx::new(chain, sample_rate, max_block);
-                if !imports.is_empty() || !routes.is_empty() {
+                if !imports.is_empty() || !pairs.is_empty() || !routes.is_empty() {
                     fx = match &link.taps {
-                        Some(t) => fx.with_taps(t.clone(), imports, routes),
+                        Some(t) => fx.with_taps(t.clone(), imports, routes).with_pairs(pairs),
                         None => fx.with_routes(routes),
                     };
                     if let Some(tap) = fx.knobs() {
@@ -2821,8 +2900,9 @@ mod tests {
         for (k, _) in sat_modules::fx::MODULES.into_iter().filter(|(k, _)| *k != sat_modules::fx::NOTES) {
             assert!(fx_kind(k).is_some(), "{k} has no fx module");
             let ports = sat_modules::ports(k);
-            assert!(ports.iter().filter(|p| p.input).count() <= 2, "{k} inputs");
+            assert!(ports.iter().filter(|p| p.input).count() <= FX_INS, "{k} inputs");
             assert!(ports.iter().filter(|p| !p.input).count() <= 2, "{k} outputs");
+            assert!(sat_modules::params_of(k).len() < FX_PARAMS, "{k} params");
         }
     }
 }

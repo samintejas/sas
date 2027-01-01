@@ -804,8 +804,8 @@ pub struct PatchLayout {
     pub cards: Vec<Card>,
     /// Cables.
     pub wires: Vec<Wire>,
-    /// The instrument's sound running on into the effects, which takes no
-    /// cable: from its last modules to the effects' input.
+    /// Voice outs without a cable running on into the effects: from each to
+    /// the effects' input.
     pub thru: Vec<(Point, Point)>,
     /// Opened groups' frames.
     pub frames: Vec<GroupFrame>,
@@ -1600,8 +1600,8 @@ pub fn layout(
     })
 }
 
-/// Where each voice out's sound leaves for the effects, and where it
-/// arrives: not a cable, as it has nowhere else to go (see [`PatchLayout::thru`]).
+/// Where the sound of each voice out without a cable leaves for the
+/// effects, and where it arrives (see [`PatchLayout::thru`]).
 fn thru_links(doc: &Document, cards: &[Card]) -> Vec<(Point, Point)> {
     use sat_modules::instrument as ins;
     let kind = |c: &Card| doc.modules[&c.module].kind.as_str();
@@ -1617,7 +1617,7 @@ fn thru_links(doc: &Document, cards: &[Card]) -> Vec<(Point, Point)> {
     cards
         .iter()
         .filter(|c| c.kind == ZoneKind::Instrument && c.group.is_none())
-        .filter(|c| kind(c) == ins::VOICE_OUT)
+        .filter(|c| ins::falls_in(doc, &doc.modules[&c.module]))
         .map(|c| (end(c, true), end(to, false)))
         .collect()
 }
@@ -1953,7 +1953,7 @@ impl PatchLayout {
         let back = back_cables(doc, &self.wires);
         let far = |path: &BezPath| self.far_from(path, pt);
         let wires = self.wires.iter().map(|w| (far(&self.path_of(doc, w, &back)), Some(w.cable)));
-        let thru = self.thru.iter().map(|(a, b)| (far(&self.around(*a, *b)), None));
+        let thru = self.thru.iter().map(|(a, b)| (far(&self.around(*a, *b, (0, 1))), None));
         let (d, cable) = wires.chain(thru).min_by(|a, b| a.0.total_cmp(&b.0))?;
         if d > reach {
             return None;
@@ -1995,9 +1995,23 @@ impl PatchLayout {
             return p;
         }
         match crosses(doc, w) {
-            true => self.around(w.from, w.to),
+            true => self.around(w.from, w.to, self.lane(doc, w)),
             false => crate::paint::cable_path(w.from, w.to),
         }
+    }
+
+    /// Which of the cables that go round to the same card `w` is, by where
+    /// it goes in, and how many there are: each keeps to a lane of its own.
+    fn lane(&self, doc: &Document, w: &Wire) -> (usize, usize) {
+        let card = |w: &Wire| self.cards.iter().position(|c| is_end(c, w.to));
+        let to = card(w);
+        let mates = self.wires.iter().filter(|o| card(o) == to && crosses(doc, o));
+        let (mut at, mut n) = (0, 0);
+        for o in mates {
+            n += 1;
+            at += usize::from((o.to.y, o.from.y, o.cable) < (w.to.y, w.from.y, w.cable));
+        }
+        (at, n.max(1))
     }
 
     /// The control points of a cable that feeds back, under every card
@@ -2014,16 +2028,20 @@ impl PatchLayout {
     }
 
     /// The way sound runs on to the effects: back down to them it goes
-    /// round the cards, between the rows.
-    fn around(&self, a: Point, b: Point) -> BezPath {
+    /// round the cards, between the rows, in lane `i` of `n` (nested, so that
+    /// none crosses another).
+    fn around(&self, a: Point, b: Point, (i, n): (usize, usize)) -> BezPath {
         // just over the card it goes to
-        let to = self.cards.iter().find(|c| (c.rect.x0 - b.x).abs() < 1.0 && c.rect.y0 <= b.y && b.y <= c.rect.y1);
+        let to = self.cards.iter().find(|c| is_end(c, b));
         let Some(y) = to.map(|c| c.rect.y0 - MARGIN).filter(|y| b.x < a.x && *y > a.y) else {
             return crate::paint::cable_path(a, b);
         };
         let mut p = BezPath::new();
         p.move_to(a);
-        for (x, y) in [(a.x + 11.0, a.y), (a.x + 11.0, y), (b.x - 18.0, y), (b.x - 18.0, b.y), (b.x, b.y)] {
+        let step = (12.0 / (n.max(2) - 1) as f64).min(5.0);
+        let (up, side) = (i as f64 * step, n.saturating_sub(i + 1) as f64 * step);
+        let (x0, x1, y) = (b.x - 18.0 + side, a.x + 11.0 + side, y - up);
+        for (x, y) in [(x1, a.y), (x1, y), (x0, y), (x0, b.y), (b.x, b.y)] {
             p.line_to((x, y));
         }
         p
@@ -2071,6 +2089,11 @@ impl PatchLayout {
             .min_by(|a, b| a.2.total_cmp(&b.2))
             .map(|(m, k, _)| (m, k))
     }
+}
+
+/// Does a cable that ends at `p` go into the left side of card `c`?
+fn is_end(c: &Card, p: Point) -> bool {
+    (c.rect.x0 - p.x).abs() < 1.0 && c.rect.y0 <= p.y && p.y <= c.rect.y1
 }
 
 /// What a module's port carries.
@@ -2326,7 +2349,7 @@ pub fn draw(
             p.text(mid.x, mid.y, "fb", &TextStyle::mono(8.5, col).medium(), Align::Center);
         }
         for (a, b) in &l.thru {
-            p.stroke_path(&l.around(*a, *b), 2.0, port_color(th, PortKind::Audio));
+            p.stroke_path(&l.around(*a, *b, (0, 1)), 2.0, port_color(th, PortKind::Audio));
         }
         for w in l.wires.iter().filter(|w| !back.contains(&w.cable)) {
             let col = port_color(th, w.kind);
@@ -2347,7 +2370,7 @@ pub fn draw(
                         p.cable(w.from, w.to, 2.0, col.alpha(0.35), w.kind == PortKind::Mod);
                     }
                 }
-                _ if crosses(doc, w) => p.stroke_path(&l.around(w.from, w.to), 2.0, col),
+                _ if crosses(doc, w) => p.stroke_path(&l.around(w.from, w.to, l.lane(doc, w)), 2.0, col),
                 _ => p.cable(w.from, w.to, 2.0, col, w.kind == PortKind::Mod),
             }
         }
@@ -2356,7 +2379,7 @@ pub fn draw(
             let col = port_color(th, port_kind(doc, h.port.module, &h.port.port));
             let paths: Vec<BezPath> = match h.cable {
                 Some(k) => l.wires.iter().filter(|w| w.cable == k).map(|w| l.path_of(doc, w, &back)).collect(),
-                None => l.thru.iter().map(|(a, b)| l.around(*a, *b)).collect(),
+                None => l.thru.iter().map(|(a, b)| l.around(*a, *b, (0, 1))).collect(),
             };
             paths.iter().for_each(|path| p.stroke_path(path, 4.0, col));
         }

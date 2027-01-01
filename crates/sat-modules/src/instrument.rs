@@ -183,15 +183,165 @@ pub fn inside(doc: &sat_doc::Document, m: &sat_doc::Module) -> bool {
         && doc.cables_on(m.zone).any(|k| k.from.module == m.id && matches!(k.to, sat_doc::Endpoint::Port(_)))
 }
 
-/// Does cable `k` run into the input of an fx `in`, where it joins what the
-/// track itself plays?
+/// Does cable `k` run from a track's instrument straight into the fx `in`,
+/// where it is what the track itself plays?
 pub fn joins(doc: &sat_doc::Document, k: &sat_doc::Cable) -> bool {
-    matches!(&k.to, sat_doc::Endpoint::Port(p) if doc.modules.get(&p.module).is_some_and(|m| m.kind == crate::fx::FX_IN))
+    let sat_doc::Endpoint::Port(p) = &k.to else { return false };
+    let Some(to) = doc.modules.get(&p.module).filter(|m| m.kind == crate::fx::FX_IN) else { return false };
+    doc.modules.get(&k.from.module).is_some_and(|m| m.zone != to.zone)
+}
+
+/// Is `m` on the way into the effects: an fx `in`, or a mix that leads
+/// there, straight or through others?
+pub fn enters(doc: &sat_doc::Document, m: &sat_doc::Module) -> bool {
+    use crate::fx::{FX_IN, MERGE};
+    let mut seen = vec![m.id];
+    let mut i = 0;
+    while let Some(m) = seen.get(i).and_then(|m| doc.modules.get(m)) {
+        i += 1;
+        match m.kind.as_str() {
+            FX_IN => return true,
+            MERGE => {}
+            _ => continue,
+        }
+        for k in doc.cables_on(m.zone).filter(|k| k.from.module == m.id) {
+            if let sat_doc::Endpoint::Port(p) = &k.to
+                && !seen.contains(&p.module)
+            {
+                seen.push(p.module);
+            }
+        }
+    }
+    false
+}
+
+/// Does the voice out `m` play into the effects without a cable? It does
+/// until its `out` is cabled, or something else is cabled into the way in.
+pub fn falls_in(doc: &sat_doc::Document, m: &sat_doc::Module) -> bool {
+    if m.kind != VOICE_OUT || doc.cables.values().any(|k| k.from.module == m.id) {
+        return false;
+    }
+    let fx = doc.zones.get(&m.zone).and_then(|z| doc.tracks.get(&z.track)).and_then(|t| t.fx_zones.front());
+    fx.is_none_or(|fx| {
+        doc.modules_on(*fx).filter(|m| m.kind == crate::fx::FX_IN).all(|m| ways_in(doc, m.id).is_empty())
+    })
+}
+
+/// The cables into the fx `in` module `entry`.
+fn ways_in(doc: &sat_doc::Document, entry: sat_doc::ModuleId) -> Vec<&sat_doc::Cable> {
+    let to = sat_doc::Endpoint::Port(sat_doc::PortRef::new(entry, "in"));
+    doc.cables.values().filter(|k| k.to == to).collect()
+}
+
+/// Puts a mix where `ops` leave several sounds going into an fx `in`, or
+/// the rest into the mix that is already there, each at 0 dB. A voice out
+/// heard without a cable (see [`falls_in`]), or a new one, is one of them.
+pub fn join_up(doc: &sat_doc::Document, ops: &mut Vec<sat_doc::Op>) {
+    let mut after = doc.clone();
+    for op in ops.iter() {
+        // (they fail as a whole when they are applied)
+        if sat_doc::apply(&mut after, op.clone()).is_err() {
+            return;
+        }
+    }
+    let fell = |m: &sat_doc::Module| doc.modules.get(&m.id).is_none_or(|m| falls_in(doc, m));
+    for op in joined(&after, &fell) {
+        ops.push(op);
+    }
+}
+
+/// The ops that leave one sound going into each track's fx `in`; `fell`
+/// says which voice outs without a cable are heard.
+fn joined(doc: &sat_doc::Document, fell: &dyn Fn(&sat_doc::Module) -> bool) -> Vec<sat_doc::Op> {
+    use crate::fx::{FX_IN, INPUTS, MERGE, MIX_INS, mix_ins};
+    use sat_doc::{CableId, Endpoint, Module, ModuleId, Op, ParamTarget, PortRef};
+    /// Room for a mix's card in front of the way in.
+    const ROOM: f32 = 250.0;
+    let mut out = Vec::new();
+    for t in doc.tracks.values() {
+        let Some(fx) = t.fx_zones.front().copied() else { continue };
+        // (with two ways in, each hears what goes into either)
+        let mut ends = doc.modules_on(fx).filter(|m| m.kind == FX_IN);
+        let (Some(entry), None) = (ends.next(), ends.next()) else { continue };
+        let ways = ways_in(doc, entry.id);
+        if ways.is_empty() {
+            continue;
+        }
+        let uncabled = |m: &&Module| m.kind == VOICE_OUT && !doc.cables.values().any(|k| k.from.module == m.id);
+        let voices = t.instrument_zone.into_iter().flat_map(|z| doc.modules_on(z)).filter(uncabled);
+        let mut lines: Vec<(PortRef, Option<CableId>)> =
+            voices.filter(|m| fell(m)).map(|m| (PortRef::new(m.id, "out"), None)).collect();
+        lines.extend(ways.iter().map(|k| (k.from.clone(), Some(k.id))));
+        if lines.len() < 2 {
+            continue;
+        }
+        // as they stand on the canvas, top to bottom
+        let pos = |p: &PortRef| doc.modules.get(&p.module).map_or((0.0, 0.0), |m| m.pos);
+        lines.sort_by(|(a, _), (b, _)| {
+            let (p, q) = (pos(a), pos(b));
+            p.1.total_cmp(&q.1).then(p.0.total_cmp(&q.0)).then(a.cmp(b))
+        });
+        let set = |module: ModuleId, n: usize| Op::SetValue {
+            target: ParamTarget::Module { module, param: INPUTS.into() },
+            value: n as f32,
+        };
+        let cable = |from: &PortRef, module: ModuleId, i: usize| Op::Connect {
+            id: CableId::new(),
+            from: from.clone(),
+            to: Endpoint::Port(PortRef::new(module, (i + 1).to_string())),
+        };
+        // a mix that leads in already takes what it has room for
+        let mix = |p: &PortRef| doc.modules.get(&p.module).filter(|m| m.kind == MERGE && m.zone == fx);
+        if let Some(i) = lines.iter().position(|(p, _)| mix(p).is_some()) {
+            let m = mix(&lines[i].0).expect("it is one");
+            let taken = |i: &usize| {
+                let to = Endpoint::Port(PortRef::new(m.id, (i + 1).to_string()));
+                doc.cables.values().any(|k| k.to == to)
+            };
+            let free: Vec<usize> = (0..MIX_INS).filter(|i| !taken(i)).collect();
+            let mut rest = lines.clone();
+            let kept = rest.remove(i);
+            let n = free.len().min(rest.len());
+            if let Some(last) = free[..n].last().filter(|i| **i >= mix_ins(m)) {
+                out.push(set(m.id, last + 1));
+            }
+            for ((from, id), i) in rest.drain(..n).zip(free) {
+                out.extend(id.map(|id| Op::Disconnect { id }));
+                out.push(cable(&from, m.id, i));
+            }
+            lines = rest;
+            lines.insert(0, kept);
+        }
+        // what is left meets in new ones, one after another
+        let mut x = entry.pos.0;
+        while lines.len() > 1 {
+            let n = lines.len().min(MIX_INS);
+            let (id, op) = crate::add_module(doc, fx, MERGE, (x, entry.pos.1));
+            x += ROOM;
+            out.push(op);
+            out.push(set(id, n));
+            for (i, (from, old)) in lines.drain(..n).enumerate() {
+                out.extend(old.map(|id| Op::Disconnect { id }));
+                out.push(cable(&from, id, i));
+            }
+            lines.insert(0, (PortRef::new(id, "out"), None));
+            if lines.len() == 1 {
+                let to = Endpoint::Port(PortRef::new(entry.id, "in"));
+                out.push(Op::Connect { id: CableId::new(), from: lines[0].0.clone(), to });
+            }
+        }
+        // the way in and what comes after make room
+        let wide = x - entry.pos.0;
+        let right = doc.modules_on(fx).filter(|m| wide > 0.0 && m.pos.0 >= entry.pos.0);
+        out.extend(right.map(|m| Op::MoveModule { id: m.id, pos: (m.pos.0 + wide, m.pos.1) }));
+    }
+    out
 }
 
 /// Cables the instruments that `ops` add into their track's fx `in`, unless
 /// `ops` cable them somewhere already; and where `ops` add that `in`, the
-/// instruments the track already has.
+/// instruments the track already has. Where that makes several, they meet
+/// in a mix (see [`join_up`]).
 pub fn plug_in(doc: &sat_doc::Document, ops: &mut Vec<sat_doc::Op>) {
     use crate::fx::FX_IN;
     use sat_doc::{CableId, Endpoint, ModuleId, Op, PortRef, ZoneId};
@@ -233,6 +383,7 @@ pub fn plug_in(doc: &sat_doc::Document, ops: &mut Vec<sat_doc::Op>) {
         }
     }
     ops.extend(cables);
+    join_up(doc, ops);
 }
 
 /// Bits `lo..=hi` (pitches).
@@ -456,7 +607,7 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         output("end", Mod),
     ];
     const PHASE_PORTS: [PortSpec; 3] = [input("phase", Mod), input("amount", Mod), output("out", Mod)];
-    const VOICE_OUT_PORTS: [PortSpec; 2] = [input("in", Audio), input("right", Audio)];
+    const VOICE_OUT_PORTS: [PortSpec; 3] = [input("in", Audio), input("right", Audio), output("out", Audio)];
     const CV_MIX_PORTS: [PortSpec; 4] = [input("1", Mod), input("2", Mod), input("3", Mod), output("out", Mod)];
     const ATTEN_PORTS: [PortSpec; 3] = [input("in", Mod), input("cv", Mod), output("out", Mod)];
     const QUANT_PORTS: [PortSpec; 4] = [input("pitch", Mod), input("cv", Mod), output("out", Mod), output("trig", Mod)];
@@ -1019,5 +1170,100 @@ mod tests {
             assert!(ports(mods[a].0).iter().any(|p| p.key == pa && !p.input));
             assert!(ports(mods[b].0).iter().any(|p| p.key == pb && p.input));
         }
+    }
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+    use crate::fx::{self, FX_IN, MERGE};
+    use sat_doc::*;
+
+    fn all(d: &mut Document, ops: Vec<Op>) {
+        for op in ops {
+            apply(d, op).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_way_into_the_effects_takes_one_cable_and_mixes_take_the_rest() {
+        let mut d = Document::new(1);
+        let (t, op) = Op::add_track("t", None, 0);
+        apply(&mut d, op).unwrap();
+        let (zone, fxz) = (d.tracks[&t].instrument_zone.unwrap(), d.tracks[&t].fx_zones[0]);
+        all(&mut d, fx::chain(fxz, &[]));
+        let entry = d.modules_on(fxz).find(|m| m.kind == FX_IN).unwrap().id;
+        let into = |d: &Document, m: ModuleId| {
+            d.cables.values().filter(|k| matches!(&k.to, Endpoint::Port(p) if p.module == m)).count()
+        };
+        let mixes = |d: &Document| d.modules_on(fxz).filter(|m| m.kind == MERGE).cloned().collect::<Vec<_>>();
+        let plug = |d: &mut Document, n: usize| {
+            let mut ops = Vec::new();
+            for i in 0..n {
+                ops.push(crate::add_module(d, zone, SAMPLER, (0.0, i as f32 * 300.0)).1);
+            }
+            plug_in(d, &mut ops);
+            all(d, ops);
+        };
+        plug(&mut d, 1);
+        assert!(mixes(&d).is_empty(), "one sound needs none");
+        plug(&mut d, 1);
+        plug(&mut d, 2);
+        let [mix] = &mixes(&d)[..] else { panic!("one mix") };
+        assert_eq!((fx::mix_ins(mix), into(&d, mix.id), into(&d, entry)), (4, 4, 1));
+        assert_eq!((crate::ports_shown(mix).len(), crate::params_shown(mix).count()), (5, 5));
+        // more than it has room for go on into another
+        plug(&mut d, 6);
+        let two = mixes(&d);
+        assert_eq!((two.len(), into(&d, entry)), (2, 1));
+        assert_eq!(two.iter().map(|m| into(&d, m.id)).sum::<usize>(), 11, "ten samplers and the first mix");
+        assert!(two.iter().all(|m| enters(&d, m)));
+        let mut at: Vec<(f32, f32)> = d.modules_on(fxz).map(|m| m.pos).collect();
+        at.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert!(at.windows(2).all(|w| w[1].0 - w[0].0 > 100.0), "no card on another: {at:?}");
+        // a cable pulled out stays out when something else is added
+        let k = d.cables.values().find(|k| k.to == Endpoint::Port(PortRef::new(entry, "in"))).unwrap().id;
+        apply(&mut d, Op::Disconnect { id: k }).unwrap();
+        plug(&mut d, 1);
+        assert_eq!((mixes(&d).len(), into(&d, entry)), (2, 1));
+        // no circle through the way in
+        let mix = two[0].id;
+        assert!(crate::patch(&d, &PortRef::new(entry, "out"), &PortRef::new(mix, "1"), None).is_some());
+        let eq = crate::add_module(&d, fxz, fx::EQ, (0.0, 500.0));
+        apply(&mut d, eq.1).unwrap();
+        let ops = crate::patch(&d, &PortRef::new(entry, "out"), &PortRef::new(eq.0, "in"), None).unwrap();
+        all(&mut d, ops);
+        assert!(crate::patch(&d, &PortRef::new(eq.0, "out"), &PortRef::new(entry, "in"), None).is_none());
+    }
+
+    #[test]
+    fn a_voice_out_falls_in_until_something_is_cabled() {
+        let mut d = Document::new(1);
+        let (t, op) = Op::add_track("t", None, 0);
+        apply(&mut d, op).unwrap();
+        let (zone, fxz) = (d.tracks[&t].instrument_zone.unwrap(), d.tracks[&t].fx_zones[0]);
+        all(&mut d, fx::chain(fxz, &[]));
+        all(&mut d, default_patch_ops(zone, &[]).0);
+        let voice = d.modules_on(zone).find(|m| m.kind == VOICE_OUT).unwrap().clone();
+        assert!(falls_in(&d, &voice));
+        let (_, op) = crate::add_module(&d, zone, SAMPLER, (0.0, 900.0));
+        let mut ops = vec![op];
+        plug_in(&d, &mut ops);
+        all(&mut d, ops);
+        assert!(!falls_in(&d, &voice));
+        let k = d.cables.values().find(|k| k.from.module == voice.id).expect("cabled into the mix").clone();
+        // pulled out of the mix it is silent, and stays so
+        apply(&mut d, Op::Disconnect { id: k.id }).unwrap();
+        assert!(!falls_in(&d, &voice));
+        let (_, op) = crate::add_module(&d, zone, SAMPLER, (0.0, 1200.0));
+        let mut ops = vec![op];
+        plug_in(&d, &mut ops);
+        all(&mut d, ops);
+        assert!(!d.cables.values().any(|k| k.from.module == voice.id));
+        // it only goes to effects, and moves no knob
+        let out = PortRef::new(voice.id, "out");
+        let vca = d.modules_on(zone).find(|m| m.kind == VCA).unwrap().id;
+        assert!(crate::patch(&d, &out, &PortRef::new(vca, "in"), None).is_none());
+        assert!(crate::route_zone(&d, &out, vca).is_none());
     }
 }

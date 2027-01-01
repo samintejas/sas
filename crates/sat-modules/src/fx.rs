@@ -50,8 +50,24 @@ pub const UTILITY: &str = "utility";
 pub const RING_MOD: &str = "ring_mod";
 /// One input to two outputs.
 pub const SPLIT: &str = "split";
-/// Two inputs to one output.
+/// Up to [`MIX_INS`] inputs to one output, each with a level. One that leads
+/// into the way in is part of it (see [`crate::instrument::enters`]).
 pub const MERGE: &str = "merge";
+/// Most inputs of a mix.
+pub const MIX_INS: usize = 8;
+/// The parameter that says how many of them a mix shows.
+pub const INPUTS: &str = "ins";
+
+/// How many inputs the mix `m` has.
+pub fn mix_ins(m: &sat_doc::Module) -> usize {
+    m.params.get(INPUTS).map_or(2, |v| v.round().clamp(1.0, MIX_INS as f32) as usize)
+}
+
+/// The input of a mix that knob `key` is the level of (0-based).
+pub fn mix_knob(key: &str) -> Option<usize> {
+    key.strip_prefix('g')?.parse::<usize>().ok()?.checked_sub(1)
+}
+
 /// Passes audio through and sends it to a bus every track can hear.
 pub const FX_SEND: &str = "fx_send";
 /// Hears a bus, a block late.
@@ -162,7 +178,7 @@ const fn output(key: &'static str) -> PortSpec {
 
 /// Ports of an fx module kind.
 pub fn ports(kind: &str) -> &'static [PortSpec] {
-    // the instruments and patches cabled in join the track's own sound
+    // it takes one cable: several are joined in a mix before it
     const IN_PORTS: [PortSpec; 2] = [input("in"), output("out")];
     const OUT_ONLY: [PortSpec; 1] = [output("out")];
     const OUT_PORTS: [PortSpec; 1] = [input("in")];
@@ -177,7 +193,8 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
     const RING_PORTS: [PortSpec; 3] = [input("in"), input("carrier"), output("out")];
     const BAND_PORTS: [PortSpec; 3] = [input("in"), output("low"), output("high")];
     const SPLIT_PORTS: [PortSpec; 3] = [input("in"), output("a"), output("b")];
-    const MERGE_PORTS: [PortSpec; 3] = [input("1"), input("2"), output("out")];
+    const MERGE_PORTS: [PortSpec; MIX_INS + 1] =
+        [output("out"), input("1"), input("2"), input("3"), input("4"), input("5"), input("6"), input("7"), input("8")];
     match kind {
         FX_IN => &IN_PORTS,
         FX_OUT => &OUT_PORTS,
@@ -329,7 +346,17 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("mix", "mix", 0.0, 1.0, 1.0, Unit::Percent),
     ];
     const SPLIT_P: [ParamSpec; 1] = [p("balance", "a · b", 0.0, 1.0, 0.5, Unit::Percent)];
-    const MERGE_P: [ParamSpec; 2] = [p("g1", "1", -60.0, 6.0, 0.0, Unit::Db), p("g2", "2", -60.0, 6.0, 0.0, Unit::Db)];
+    const MERGE_P: [ParamSpec; MIX_INS + 1] = [
+        p("g1", "1", -60.0, 6.0, 0.0, Unit::Db),
+        p("g2", "2", -60.0, 6.0, 0.0, Unit::Db),
+        p("g3", "3", -60.0, 6.0, 0.0, Unit::Db),
+        p("g4", "4", -60.0, 6.0, 0.0, Unit::Db),
+        p("g5", "5", -60.0, 6.0, 0.0, Unit::Db),
+        p("g6", "6", -60.0, 6.0, 0.0, Unit::Db),
+        p("g7", "7", -60.0, 6.0, 0.0, Unit::Db),
+        p("g8", "8", -60.0, 6.0, 0.0, Unit::Db),
+        p(INPUTS, "inputs", 1.0, MIX_INS as f32, 2.0, Unit::Int),
+    ];
     use crate::instrument::PLUGIN_P;
     const LFO_P: [ParamSpec; 5] = [
         p("rate", "rate", 0.05, 30.0, 1.0, Unit::Hz),
