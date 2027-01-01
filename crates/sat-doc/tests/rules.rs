@@ -350,7 +350,7 @@ fn removing_a_module_cleans_up() {
 fn bundle_round_trip() {
     let f = fixture();
     let dir = tempfile::tempdir().unwrap();
-    let bundle = dir.path().join("song.sat");
+    let bundle = dir.path().join("song.signals");
     file::save_bundle(&bundle, f.h.doc()).unwrap();
     for sub in file::BUNDLE_DIRS {
         assert!(bundle.join(sub).is_dir());

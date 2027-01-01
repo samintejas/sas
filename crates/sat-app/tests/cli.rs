@@ -2,8 +2,8 @@
 
 use std::process::Command;
 
-fn sat() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_sat"))
+fn signals() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_signals"))
 }
 
 #[test]
@@ -11,7 +11,7 @@ fn exports_the_demo_loop_to_a_wav_file() {
     let dir = std::env::temp_dir().join(format!("sat-cli-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let out = dir.join("loop.wav");
-    let run = sat()
+    let run = signals()
         .args(["--export".as_ref(), out.as_os_str(), "--loop".as_ref(), "--rate".as_ref(), "8000".as_ref()])
         .output()
         .unwrap();
@@ -32,7 +32,7 @@ fn writes_stems_that_line_up() {
     let project = demo_bundle(&dir, None);
     let files = |tracks: bool| {
         let out = dir.join(if tracks { "tracks" } else { "stems" });
-        let mut c = sat();
+        let mut c = signals();
         c.arg("--stems").arg(&out).args(["--loop", "--rate", "8000"]);
         if tracks {
             c.arg("--tracks");
@@ -54,7 +54,7 @@ fn writes_stems_that_line_up() {
 
 #[test]
 fn rejects_unknown_options() {
-    let run = sat().arg("--nope").output().unwrap();
+    let run = signals().arg("--nope").output().unwrap();
     assert_eq!(run.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&run.stderr).contains("unknown option --nope"));
 }
@@ -76,7 +76,7 @@ fn demo_bundle(dir: &std::path::Path, gain_db: Option<f32>) -> std::path::PathBu
             apply(&mut d.doc, op).unwrap();
         }
     }
-    let path = dir.join(format!("{}.sat", gain_db.map_or("dry".into(), |g| format!("plug{g}"))));
+    let path = dir.join(format!("{}.signals", gain_db.map_or("dry".into(), |g| format!("plug{g}"))));
     sat_doc::file::save_bundle(&path, &d.doc).unwrap();
     sat_disk::write_sounds(&path, &d.doc, d.sounds.sounds()).unwrap();
     path
@@ -84,7 +84,7 @@ fn demo_bundle(dir: &std::path::Path, gain_db: Option<f32>) -> std::path::PathBu
 
 fn export_loop(project: &std::path::Path) -> sat_disk::Sample {
     let out = project.with_extension("wav");
-    let run = sat()
+    let run = signals()
         .args(["--export".as_ref(), out.as_os_str(), "--loop".as_ref(), "--rate".as_ref(), "8000".as_ref()])
         .arg(project)
         .output()
