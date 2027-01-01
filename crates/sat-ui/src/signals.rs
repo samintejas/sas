@@ -622,7 +622,9 @@ fn roll(
 ) {
     let (m, keys) = (row.module, row.keys);
     let track = doc.modules.get(&m).and_then(|m| doc.zones.get(&m.zone)).map(|z| z.track);
-    let playing = track.and_then(|t| live.playing.get(&t)).copied();
+    // (a module of another clip than the one that plays shows its own)
+    let own = doc.modules.get(&m).and_then(|m| m.clip);
+    let playing = track.and_then(|t| live.playing.get(&t)).copied().filter(|p| own.is_none_or(|c| c == p.0));
     let shown = match playing {
         Some((c, ..)) => Some(c),
         None => patch::preview_clip(doc, m, clip),
