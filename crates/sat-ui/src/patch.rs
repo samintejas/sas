@@ -1175,6 +1175,13 @@ fn draw_mod_list(p: &mut Painter<'_>, th: &Theme, doc: &Document, view: &PatchVi
         for k in card.face.iter().filter(|k| k.ctl == crate::face::Ctl::Knob) {
             p.circle_stroke(k.center(), crate::face::KNOB_R + 5.0, 1.5, col.alpha(0.85));
         }
+        // a note module's choices move too
+        let choices = doc.modules.get(&card.module).filter(|m| sat_modules::makes_notes(&m.kind)).map(mod_knobs);
+        for k in card.face.iter().filter(|k| matches!(k.ctl, crate::face::Ctl::Seg(_) | crate::face::Ctl::Drop)) {
+            if choices.as_ref().is_some_and(|c| c.contains(&k.key)) {
+                p.rrect_stroke(k.toggles().inflate(2.0, 2.0), 0.0, 1.5, col.alpha(0.85));
+            }
+        }
     }
     let Some(chip) = card.mod_chip else { return };
     let n = doc.routes_to_module(card.module).count();
@@ -1250,31 +1257,33 @@ pub fn mod_sources(doc: &Document, zone: ZoneId, target: Option<ModuleId>, clip:
 }
 
 /// The zones whose modulation outputs can reach knobs on `zone`: itself,
-/// and for a track's first fx zone, the track's instrument zone too.
+/// for a track's first fx zone the track's instrument zone too, and for its
+/// note modules the instrument zone.
 pub fn source_zones(doc: &Document, zone: ZoneId) -> Vec<ZoneId> {
     let Some(t) = doc.zones.get(&zone).and_then(|z| doc.tracks.get(&z.track)) else { return vec![zone] };
     let mut out: Vec<ZoneId> = [t.source_zone, t.instrument_zone]
         .into_iter()
         .flatten()
-        .filter(|z| *z != zone && doc.forward(*z, zone))
+        .filter(|z| *z != zone && doc.route_reaches(*z, zone))
         .collect();
     out.push(zone);
-    // a source's knobs aren't moved yet (they run ahead of time)
-    if doc.zones.get(&zone).is_some_and(|z| z.kind == ZoneKind::Source) {
-        out.clear();
-    }
     out
 }
 
-/// A source's outputs only reach knobs on the instrument zone.
+/// A source's outputs reach knobs of its own zone and the instrument zone.
 fn reaches(doc: &Document, from: &Module, zone: ZoneId) -> bool {
     from.zone == zone
         || doc.zones.get(&from.zone).is_none_or(|z| z.kind != ZoneKind::Source)
         || doc.forward(from.zone, zone)
 }
 
-/// The knobs of a module a route can move (continuous parameters).
+/// The knobs of a module a route can move: continuous parameters, and of a
+/// note module its choices too (an arp's rate).
 pub fn mod_knobs(m: &Module) -> Vec<&'static str> {
+    if sat_modules::makes_notes(&m.kind) {
+        let all = sat_modules::params_of(&m.kind).iter().map(|s| s.key);
+        return all.filter(|k| sat_modules::live::takes_live(&m.kind, k)).collect();
+    }
     // of a length and the rate or time it stands in for, the one in use
     let idle = match sat_modules::timed(&m.kind) {
         Some(k) if sat_modules::synced(m) => k,
@@ -2045,6 +2054,18 @@ impl PatchLayout {
             (c.module == module && c.group.is_none() && crate::face::is_knob(&c.face, key))
                 || c.gknobs.iter().any(|(m, k)| *m == module && k.key == key)
         })
+    }
+
+    /// The control at `pt` a signal can move: a knob, or a choice of a
+    /// module whose choices signals move (see [`mod_knobs`]).
+    pub fn moves_at(&self, doc: &Document, pt: Point) -> Option<(ModuleId, &'static str)> {
+        match self.hit(pt) {
+            PatchHit::Param(m, k) => Some((m, k)),
+            PatchHit::Choice(m, k) | PatchHit::Dropdown(m, k) => {
+                doc.modules.get(&m).is_some_and(|x| mod_knobs(x).contains(&k)).then_some((m, k))
+            }
+            _ => None,
+        }
     }
 
     /// The card of `module`.

@@ -7,11 +7,12 @@
 //! more.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use sat_doc::*;
-use sat_engine::Clocked;
+use sat_engine::{Clocked, ModTap};
 use sat_modules::clocked::{CLOCK, RESET, clocked_by, pulses};
-use sat_modules::live::{self, Space};
+use sat_modules::live::{self, Pull, Space};
 
 use crate::Link;
 
@@ -65,6 +66,12 @@ pub(crate) fn lanes_of(doc: &Document, tr: &Track) -> Vec<Vec<ModuleId>> {
             add(v, format!("via {by} {}", r.from.port));
         }
     }
+    // what one source moves the knobs of another with
+    for r in doc.routes_on(sg) {
+        for p in std::iter::once(&r.from).chain(r.via.as_ref()) {
+            add(p, "knob".into());
+        }
+    }
     // and what one source clocks another with
     for k in doc.cables_on(sg) {
         if matches!(&k.to, Endpoint::Port(p) if [CLOCK, RESET].contains(&p.port.as_str())) {
@@ -84,6 +91,7 @@ pub(crate) fn lanes_of(doc: &Document, tr: &Track) -> Vec<Vec<ModuleId>> {
 enum Heard {
     Nothing,
     Lane(usize),
+    On(usize, String),
     Port(PortRef),
 }
 
@@ -95,9 +103,11 @@ pub(crate) struct Shares {
     clock_of: HashMap<ModuleId, u16>,
     /// What the clocks play in the arrangement.
     pub parts: Vec<Clocked>,
-    /// The clips' live knobs, those that are alike once.
+    /// The live knobs behind each source, those that are alike once.
     pub spaces: Vec<Space>,
-    set_of: HashMap<ClipId, u16>,
+    /// Where those knobs are, one after the other.
+    pub tap: Arc<ModTap>,
+    set_of: BTreeMap<(ClipId, ModuleId), u16>,
 }
 
 impl Shares {
@@ -133,26 +143,32 @@ impl Shares {
         };
         let clocks = alike(doc, clocked.into_iter().map(|m| (m, [CLOCK, RESET].map(|p| heard(m, p)))));
         let clock_of = clocks.iter().enumerate().flat_map(|(i, v)| v.iter().map(move |m| (*m, i as u16))).collect();
-        // the live knobs, one set for the clips that have the same
+        // the live knobs, one set for the sources that have the same
         let mut spaces: Vec<Space> = Vec::new();
-        let mut set_of = HashMap::new();
+        let mut set_of = BTreeMap::new();
         for c in doc.clips_on(tr.id) {
-            let s = live::space(doc, c.id);
-            if !s.is_live() {
-                continue;
+            let mut sources = sat_modules::clip_sources(doc, c.id);
+            sources.extend((0..link.lanes.len()).filter_map(|i| link.lane_in(doc, i, c.id)));
+            for m in sources {
+                let s = live::space(doc, c.id, m);
+                if !s.is_live() {
+                    continue;
+                }
+                let i = spaces.iter().position(|x| same_knobs(link, x, &s)).unwrap_or_else(|| {
+                    spaces.push(s);
+                    spaces.len() - 1
+                });
+                set_of.insert((c.id, m), i as u16);
             }
-            let i = spaces.iter().position(|x| same_knobs(doc, x, &s)).unwrap_or_else(|| {
-                spaces.push(s);
-                spaces.len() - 1
-            });
-            set_of.insert(c.id, i as u16);
         }
+        let tap = Arc::new(ModTap::new(spaces.iter().map(|s| s.knobs.len()).sum(), 1));
         Shares {
             feeds: feed_of,
             clocks: clocks.iter().map(|v| v[0]).collect(),
             clock_of,
             parts: Vec::new(),
             spaces,
+            tap,
             set_of,
         }
     }
@@ -173,19 +189,25 @@ impl Shares {
         !self.clock_of.is_empty() && clocked_by(doc, source).is_some_and(|m| self.clock_of.contains_key(&m))
     }
 
-    /// The set of live knobs `clip`'s notes play by.
-    pub fn set(&self, clip: ClipId) -> u16 {
-        self.set_of.get(&clip).copied().unwrap_or(0)
+    /// The set of live knobs the notes of `source` in `clip` play by.
+    pub fn set(&self, clip: ClipId, source: ModuleId) -> u16 {
+        self.set_of.get(&(clip, source)).copied().unwrap_or(0)
+    }
+
+    /// Every source with live knobs: its clip, it, and their set.
+    pub fn sets(&self) -> impl Iterator<Item = (ClipId, ModuleId, usize)> {
+        self.set_of.iter().map(|((c, m), i)| (*c, *m, *i as usize))
     }
 }
 
 /// Do these knobs sit and move alike?
-fn same_knobs(doc: &Document, a: &Space, b: &Space) -> bool {
-    let from = |k: &live::LiveKnob| doc.mod_routes.get(&k.route).map(|r| &r.from);
+fn same_knobs(link: &Link, a: &Space, b: &Space) -> bool {
+    let from = |p: &PortRef| link.lane(p.module).map_or(Heard::Port(p.clone()), |l| Heard::On(l, p.port.clone()));
+    let pull = |p: &Pull| (from(&p.from), p.via.as_ref().map(from), [p.depth, p.scale, p.offset].map(f32::to_bits));
     a.knobs.len() == b.knobs.len()
         && a.knobs.iter().zip(&b.knobs).all(|(x, y)| {
-            from(x) == from(y)
-                && (x.base, x.depth, x.scale, x.offset, x.stride) == (y.base, y.depth, y.scale, y.offset, y.stride)
+            (x.base, x.stride) == (y.base, y.stride)
                 && x.edges == y.edges
+                && x.pulls.iter().map(pull).eq(y.pulls.iter().map(pull))
         })
 }

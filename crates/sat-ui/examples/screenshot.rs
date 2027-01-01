@@ -18,7 +18,8 @@
 //! mod list, `map` puts the lfo in mapping mode, `more` adds an lfo route to the amp level with
 //! the envelope as its via and one route read unipolar, `fx` adds an fx filter the lfo moves and a
 //! ring mod fed by the oscillator (cables across zones), `cv` a euclid in the source zone whose gate moves the
-//! cutoff and whose cv drives the lfo's rate
+//! cutoff and whose cv drives the lfo's rate, `notes` a euclid of two rings and an arp on the
+//! clip with the lfo on their knobs and choices
 //! `SAT_CVNOTES=1` adds an lfo and a random into a CV to Notes that plays the selected clip's drum rack (or other
 //! note-taking instrument).
 //! `SAT_FEEDBACK=1` cables the selected clip's patch vca back into its mixer (a feedback cable).
@@ -681,6 +682,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             demo.doc = h.doc().clone();
             mod_src = Some(eu);
+        }
+        if words.contains("notes") {
+            let src = demo.doc.tracks[&track].source_zone.unwrap();
+            let (eu, op) = sat_modules::add_module(h.doc(), src, sat_modules::EUCLID, (0.0, 0.0));
+            h.apply("euclid", [op]).unwrap();
+            let (arp, op) = sat_modules::add_module(h.doc(), src, sat_modules::notefx::ARP, (0.0, 190.0));
+            let mut ops = vec![op];
+            ops.extend(sat_modules::euclid::add_lane(h.doc(), eu, 60, 5).unwrap());
+            for m in h.doc().notes_of(demo.selected) {
+                ops.push(Op::RemoveModule { id: m.id });
+            }
+            for module in [eu, arp] {
+                ops.push(Op::SetModuleClip { module, clip: Some(demo.selected) });
+            }
+            for (i, (module, key)) in
+                [(eu, "hits"), (eu, "note"), (eu, "vel"), (eu, "l1.hits"), (arp, "rate"), (arp, "mode"), (arp, "gate")]
+                    .into_iter()
+                    .enumerate()
+            {
+                let id = ModRouteId::new();
+                let route = ModRoute::new(id, src, PortRef::new(lfo, "out"), module, key, 0.3);
+                ops.push(Op::SetModRoute { id, route: Some(route) });
+                live_mods.knobs.insert((module, key.to_string()), vec![0.3 + 0.1 * i as f32]);
+            }
+            h.apply("notes", ops).unwrap();
+            let ops = sat_modules::patch(h.doc(), &PortRef::new(eu, "notes"), &PortRef::new(arp, "in"), None);
+            h.apply("cable", ops.unwrap()).unwrap();
+            demo.doc = h.doc().clone();
+            mod_knob = Some((eu, "hits"));
+            state.panel_source = Some(eu);
         }
         if words.contains("list") {
             mod_open.push(filter);

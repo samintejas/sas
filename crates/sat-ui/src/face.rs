@@ -629,13 +629,48 @@ pub struct Ctx<'a> {
     pub macro_color: Rgba,
 }
 
+/// Marks control `key` of `m`, in `r`, as moved by a signal (if one does):
+/// a dot in its first source's colour. Of a knob in the middle of `r` also
+/// where it is now, and of choices the one it is at.
+pub fn mod_mark(p: &mut Painter<'_>, th: &Theme, doc: &Document, live: &LiveMods, m: &Module, key: &str, r: Rect) {
+    let Some(first) = doc.routes_to(m.id, key).next() else { return };
+    let col = owner_color(th, first.from.module);
+    let now = live.get(&(m.id, key.to_string())).and_then(|v| v.first()).map(|v| *v as f64);
+    let Some(spec) = sat_modules::spec(&m.kind, key) else { return };
+    match spec.unit {
+        Unit::Choice(names) => {
+            p.circle(Point::new(r.x1 - 1.0, r.y0 + 1.0), 2.0, col);
+            if let Some(v) = now {
+                // a line under the choice it is at, or along a dropdown
+                let n = names.len().max(1) as f64;
+                let (a, w) = (spec.at(v) as f64 / n, r.width() / n);
+                let x = r.x0 + r.width() * a;
+                p.rect(Rect::new(x, r.y1 - 1.5, x + w.max(3.0), r.y1), col);
+            }
+        }
+        _ => {
+            let c = r.center();
+            p.circle(Point::new(c.x + 15.0, c.y - 11.0), 2.0, col);
+            if let Some(v) = now {
+                p.circle(on_arc(c, ring_r(0), v), 2.2, col);
+            }
+        }
+    }
+}
+
 /// Draws a module's face.
 pub fn draw(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, controls: &[Control]) {
     for c in controls {
         match c.ctl {
             Ctl::Knob => draw_knob(p, th, cx, m, c),
-            Ctl::Seg(g) => draw_seg(p, th, cx.doc, m, c, g),
-            Ctl::Drop => draw_drop(p, th, cx.doc, m, c),
+            Ctl::Seg(g) => {
+                draw_seg(p, th, cx.doc, m, c, g);
+                mod_mark(p, th, cx.doc, cx.live, m, c.key, c.toggles());
+            }
+            Ctl::Drop => {
+                draw_drop(p, th, cx.doc, m, c);
+                mod_mark(p, th, cx.doc, cx.live, m, c.key, c.rect);
+            }
             Ctl::Uses => draw_uses(p, th, cx.doc, m, c.rect),
             Ctl::Graph(Graph::Keys) => draw_keys(p, th, cx.doc, m, c.rect),
             Ctl::Graph(Graph::Steps) => draw_steps(p, th, cx.doc, m, c.rect),

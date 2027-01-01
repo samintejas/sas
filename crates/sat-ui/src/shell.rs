@@ -533,10 +533,11 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
                             .and_then(|c| crate::audio_edit::draw(p, th, f.doc, c, f.sounds, f.stretching, sl.panel))
                     }
                     Some(sat_modules::Editor::Euclid | sat_modules::Editor::Turing) => {
-                        sg = steps::draw(p, th, f.doc, clip, pick, f.steps, &f.transport, sl.panel)
+                        sg = steps::draw(p, th, f.doc, clip, pick, f.steps, &f.transport, f.live_mods, sl.panel)
                     }
                     Some(sat_modules::Editor::Chords) => {
-                        cg = crate::chords::draw(p, th, f.doc, clip, pick, f.chords, &f.transport, sl.panel)
+                        cg =
+                            crate::chords::draw(p, th, f.doc, clip, pick, f.chords, &f.transport, f.live_mods, sl.panel)
                     }
                     _ => rl = piano_roll::draw(p, th, f.doc, clip, pick, f.roll, &f.transport, sl.panel),
                 }

@@ -894,6 +894,8 @@ pub struct Instrument {
     ctl: Option<Box<Control>>,
     /// The track's live knobs (see [`LiveKnob`]).
     knobs: Box<[LiveKnob]>,
+    /// Where they are, for the UI: a row for each.
+    knob_tap: Option<Arc<ModTap>>,
     /// What the clock inputs of the track's sources hear.
     clocks: Box<[ClockIn]>,
     /// The setting of each set of them (see [`LiveKnob::set`]), as last
@@ -907,50 +909,69 @@ pub struct Instrument {
     hold: Option<Box<Late>>,
 }
 
-/// A knob of the track's note generators moved by a cable from its
-/// control patch (a live source). The compiler works out each note the
-/// generator could play, at each setting the knob can reach, and marks the
-/// note with the settings that play it ([`NoteEvent::live`]); the
-/// instrument reads the knob when a note starts and plays the note only at
-/// a setting that plays it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LiveKnob {
-    /// The control patch's register moving it.
+/// A signal on a [`LiveKnob`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pull {
+    /// The control patch's register it comes from.
     pub reg: Reg,
-    /// The knob's own position, 0–1.
-    pub base: f32,
     /// Knob positions per unit of source.
     pub depth: f32,
     /// The source is read as `source × scale + offset`.
     pub scale: f32,
     /// See `scale`.
     pub offset: f32,
+    /// The register that scales it, or [`NONE`].
+    pub via: Reg,
+}
+
+/// A knob of the track's note modules moved by signals of its control
+/// patch. The compiler works out each note the
+/// modules could play, at each setting the knob can reach, and marks the
+/// note with the settings that play it ([`NoteEvent::live`]); the
+/// instrument reads the knob when a note starts and plays the note only at
+/// a setting that plays it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveKnob {
+    /// What moves it, added together.
+    pub pulls: Vec<Pull>,
+    /// The knob's own position, 0–1.
+    pub base: f32,
     /// Knob positions between its levels, rising: the level is how many
     /// are at or below the position.
     pub edges: Vec<f32>,
     /// Setting = Σ level × stride.
-    pub stride: u8,
-    /// The knobs that make one setting together: those of the clips that
-    /// have the same ones. A note names its clip's ([`NoteEvent::set`]).
+    pub stride: u16,
+    /// The knobs that make one setting together: those behind one source
+    /// (and its like in other clips). A note names its own ([`NoteEvent::set`]).
     pub set: u16,
 }
 
 impl LiveKnob {
-    /// The knob's level for source value `v`.
-    pub fn level(&self, v: f32) -> usize {
-        let pos = (self.base + self.depth * (v * self.scale + self.offset)).clamp(0.0, 1.0);
+    /// The knob's position, its signals read with `read` (a register, and
+    /// what to take for none).
+    pub fn pos(&self, read: impl Fn(Reg, f32) -> f32) -> f32 {
+        let pull = |p: &Pull| p.depth * (read(p.reg, 0.0) * p.scale + p.offset) * read(p.via, 1.0);
+        (self.base + self.pulls.iter().map(pull).sum::<f32>()).clamp(0.0, 1.0)
+    }
+
+    /// Its level at position `pos`.
+    pub fn level(&self, pos: f32) -> usize {
         self.edges.iter().take_while(|e| pos >= **e).count()
     }
 }
 
 /// The setting of each set of `knobs`, with control registers read from
-/// `ctl`, into `out`.
-fn read_settings(knobs: &[LiveKnob], ctl: Option<&Control>, out: &mut [u8]) {
+/// `ctl`, into `out`; `tap` shows where the knobs are.
+fn read_settings(knobs: &[LiveKnob], ctl: Option<&Control>, tap: Option<&ModTap>, out: &mut [u8]) {
     out.fill(0);
     let Some(c) = ctl else { return };
-    for k in knobs {
+    for (i, k) in knobs.iter().enumerate() {
+        let pos = k.pos(|r, none| reg_at(&c.sc, r, c.last, none));
+        if let Some(t) = tap {
+            t.set(i, 0, pos);
+        }
         if let Some(s) = out.get_mut(k.set as usize) {
-            let level = k.level(reg_at(&c.sc, k.reg, c.last, 0.0)) * k.stride as usize;
+            let level = k.level(pos) * k.stride as usize;
             *s = (*s as usize + level).min(crate::Live::SETTINGS - 1) as u8;
         }
     }
@@ -1275,6 +1296,7 @@ impl Instrument {
             lanes: Lanes::default(),
             ctl: None,
             knobs: Box::default(),
+            knob_tap: None,
             clocks: Box::default(),
             settings: Box::default(),
             song: Transport::default(),
@@ -1344,8 +1366,10 @@ impl Instrument {
     }
 
     /// The same instrument with live knobs, moved by the control patch
-    /// given after (see [`Instrument::with_control`]).
-    pub fn with_knobs(mut self, knobs: Vec<LiveKnob>) -> Instrument {
+    /// given after (see [`Instrument::with_control`]), which show where they
+    /// are in `tap`.
+    pub fn with_knobs(mut self, knobs: Vec<LiveKnob>, tap: Arc<ModTap>) -> Instrument {
+        self.knob_tap = (!knobs.is_empty()).then_some(tap);
         let sets = knobs.iter().map(|k| k.set as usize + 1).max().unwrap_or(0);
         self.settings = vec![0; sets].into();
         self.knobs = knobs.into_boxed_slice();
@@ -2135,7 +2159,7 @@ impl Instrument {
         // a patch runs a block at a time between the notes that start in
         // it (and the control lane notes that end in it)
         // live knobs are read where the last block left them
-        read_settings(&self.knobs, self.ctl.as_deref(), &mut self.settings);
+        read_settings(&self.knobs, self.ctl.as_deref(), self.knob_tap.as_deref(), &mut self.settings);
         if let Engine::Patch(voices) = &self.engine
             && voices.0.blockwise()
         {
@@ -5047,8 +5071,16 @@ mod tests {
     #[test]
     fn live_notes_play_at_their_settings_only() {
         let edges = vec![0.25, 0.75];
-        let k = LiveKnob { reg: NONE, base: 0.0, depth: 1.0, scale: 1.0, offset: 0.0, edges, stride: 1, set: 1 };
+        let pull = |depth, via| Pull { reg: 0, depth, scale: 1.0, offset: 0.0, via };
+        let knob = |pulls| LiveKnob { pulls, base: 0.0, edges: edges.clone(), stride: 1, set: 1 };
+        let k = knob(vec![pull(1.0, NONE)]);
         assert_eq!((k.level(0.0), k.level(0.5), k.level(0.9)), (0, 1, 2));
+        // two signals add up, one of them scaled by a third
+        let regs = [0.5f32, 0.25];
+        let read = |r: Reg, none: f32| regs.get(r as usize).copied().unwrap_or(none);
+        assert_eq!(k.pos(read), 0.5);
+        assert_eq!(knob(vec![pull(1.0, NONE), pull(0.4, 1)]).pos(read), 0.55);
+        assert_eq!(knob(vec![pull(-1.0, NONE)]).pos(read), 0.0);
         let e = |at: &[usize]| {
             let mut live = crate::Live::default();
             at.iter().for_each(|i| live.add(*i));
@@ -5062,7 +5094,7 @@ mod tests {
         assert!(!plays(&of(0), &[0, 1]) && plays(&of(1), &[0, 1]));
         // no control patch: the knobs sit at their own setting
         let mut set = [7, 7];
-        read_settings(&[k], None, &mut set);
+        read_settings(&[k], None, None, &mut set);
         assert_eq!(set, [0, 0]);
     }
 

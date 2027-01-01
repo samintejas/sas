@@ -567,7 +567,8 @@ pub fn backward_cables(doc: &Document, zone: ZoneId) -> Vec<CableId> {
 
 /// The zone a route from output `from` to a knob of `module` belongs to:
 /// the knob's zone, when `from` is an output (control or audio) of a patch module
-/// in that zone or the track's instrument zone feeding its fx zone.
+/// in that zone or the track's instrument zone feeding its fx zone, or one
+/// that reaches a note module of the track.
 pub fn route_zone(doc: &Document, from: &PortRef, module: ModuleId) -> Option<ZoneId> {
     let (a, b) = (doc.modules.get(&from.module)?, doc.modules.get(&module)?);
     let zone = doc.zones.get(&a.zone)?;
@@ -580,12 +581,14 @@ pub fn route_zone(doc: &Document, from: &PortRef, module: ModuleId) -> Option<Zo
         ZoneKind::Source => to.kind == ZoneKind::Instrument,
         ZoneKind::Fx => a.zone == b.zone && fx::modulates(&a.kind),
     };
-    // an instrument zone's modulation moves its track's note generators
-    // live (see [`live`])
-    let live = zone.kind == ZoneKind::Instrument
-        && to.kind == ZoneKind::Source
-        && zone.track == to.track
-        && is_generator(&b.kind);
+    // the instrument zone's signals, and those of the note modules of the
+    // same clip, move note modules live (see [`live`])
+    let near = match zone.kind {
+        ZoneKind::Instrument => true,
+        ZoneKind::Source => a.clip.is_none() || b.clip.is_none() || a.clip == b.clip,
+        ZoneKind::Fx => false,
+    };
+    let live = near && to.kind == ZoneKind::Source && zone.track == to.track && makes_notes(&b.kind);
     let moves = out.kind != PortKind::Notes && a.kind != RECORDER && !instrument::native(&a.kind);
     (moves && a.id != b.id && ((reaches && doc.forward(a.zone, b.zone)) || live)).then_some(b.zone)
 }
