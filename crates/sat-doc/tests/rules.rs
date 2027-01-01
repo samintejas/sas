@@ -52,7 +52,6 @@ fn fixture() -> Fx {
                 looped: true,
                 seed: 1,
             },
-            Op::SetClipSource { clip, module: seq, on: true },
             Op::WritePattern { module: seq, clip, notes: Vector::from(vec![note(4, 40), note(0, 36)]) },
         ],
     )
@@ -113,8 +112,6 @@ fn a_copy_plays_the_same_source() {
     assert_eq!(d.modules.len(), modules_before);
     // the pattern is
     assert_eq!(d.pattern(f.seq, copy), d.pattern(f.seq, f.clip));
-    // and it plays the same source
-    assert_eq!(d.clips[&copy].sources, d.clips[&f.clip].sources);
     // editing the copy does not touch the original
     let mut f2 = f;
     f2.h.apply("edit copy", [Op::WritePattern { module: f2.seq, clip: copy, notes: Vector::new() }]).unwrap();
@@ -213,7 +210,7 @@ fn value_changes_are_not_structural() {
     let tx = f.h.apply("knob", [Op::SetValue { target: ParamTarget::Gain(f.track), value: -4.5 }]).unwrap();
     assert_eq!(tx.changes, vec![Change::Value { target: ParamTarget::Gain(f.track), value: -4.5 }]);
     assert!(!tx.is_structural());
-    let tx = f.h.apply("off", [Op::SetClipSource { clip: f.clip, module: f.seq, on: false }]).unwrap();
+    let tx = f.h.apply("row", [Op::SetRow { module: f.seq, on: true }]).unwrap();
     assert!(tx.is_structural());
 }
 
@@ -349,7 +346,7 @@ fn removing_a_module_cleans_up() {
     f.h.apply("rm", [Op::RemoveModule { id: f.seq }]).unwrap();
     let d = f.h.doc();
     assert!(d.cables.is_empty() && d.patterns.is_empty() && !d.lanes.contains_key(&lane));
-    assert!(d.clips[&f.clip].snapshot.is_empty() && d.clips[&f.clip].sources.is_empty());
+    assert!(d.clips[&f.clip].snapshot.is_empty() && d.clips[&f.clip].blocks.is_empty());
 }
 
 #[test]
@@ -453,7 +450,7 @@ fn automation_clips_drive_one_parameter_and_sit_in_its_lane_slots() {
     refuse(&mut f.h, Op::SetClipAuto { clip: f.clip, target: Some(gain.clone()) });
     refuse(&mut f.h, Op::SetClipAuto { clip: auto, target: Some(ParamTarget::Tempo) });
     refuse(&mut f.h, Op::SetAutoSlot { scene, target: ParamTarget::Pan(f.track), clip: Some(auto) });
-    refuse(&mut f.h, Op::SetClipSource { clip: auto, module: f.seq, on: true });
+    refuse(&mut f.h, Op::SetBlocks { clip: auto, module: f.seq, blocks: Vector::new() });
     // saved and loaded, it is the same
     let json = serde_json::to_string(f.h.doc()).unwrap();
     let back: Document = serde_json::from_str(&json).unwrap();
@@ -618,46 +615,34 @@ fn note_curves_are_checked_sorted_and_dropped_on_load_when_unused() {
 }
 
 #[test]
-fn a_clips_note_modules_are_its_own() {
-    let Fx { mut h, src, seq, clip, .. } = fixture();
-    h.apply("own", [Op::SetModuleClip { module: seq, clip: Some(clip) }]).unwrap();
-    // a copy gets modules of its own, notes and all
-    let id = ClipId::new();
-    h.apply("copy", [Op::DuplicateClip { src: clip, id }]).unwrap();
-    let own = copy_of(seq, id);
-    let d = h.doc();
-    assert_eq!(d.notes_of(id).map(|m| m.id).collect::<Vec<_>>(), [own]);
-    assert_eq!(d.pattern(own, id), d.pattern(seq, clip));
-    // a knob of one is not the other's
-    let target = ParamTarget::Module { module: own, param: "steps".into() };
-    h.apply("knob", [Op::SetValue { target, value: 5.0 }]).unwrap();
-    assert!(h.doc().modules[&seq].params.is_empty());
-    // no notes, cables or sources across clips
-    let across = Op::Connect { id: CableId::new(), from: PortRef::new(seq, "notes"), to: PortRef::new(own, "notes") };
-    for op in [
-        Op::WritePattern { module: seq, clip: id, notes: Vector::new() },
-        Op::SetClipSource { clip: id, module: seq, on: true },
-        across,
-    ] {
-        assert!(h.apply("no", [op]).is_err());
-    }
-    // blank ones for a clip that starts empty
-    let (new, blank) = (ClipId::new(), h.doc().clips[&clip].clone());
-    let add = Op::AddClip {
-        id: new,
-        track: blank.track,
-        name: "new".into(),
-        color: blank.color,
-        length: blank.length,
-        looped: true,
-        seed: 2,
+fn blocks_say_where_a_module_with_a_row_is_enabled() {
+    let Fx { mut h, seq, clip, .. } = fixture();
+    let at = |a: i64, b: i64| Block::over(Ticks::quarters(a), Ticks::quarters(b));
+    let set = |blocks: &[Block]| Op::SetBlocks { clip, module: seq, blocks: blocks.iter().copied().collect() };
+    assert_eq!(h.doc().blocks_of(seq, clip), None, "no row: always");
+    assert!(h.apply("no row", [set(&[at(0, 1)])]).is_err());
+    h.apply("row", [Op::SetRow { module: seq, on: true }]).unwrap();
+    assert_eq!(h.doc().blocks_of(seq, clip), Some(vec![]), "a row: only in its blocks");
+    assert!(h.apply("overlap", [set(&[at(0, 2), at(1, 3)])]).is_err());
+    // sorted, and cut to the region
+    h.apply("blocks", [set(&[at(3, 9), at(0, 1), at(20, 21)])]).unwrap();
+    assert_eq!(h.doc().blocks_of(seq, clip), Some(vec![at(0, 1), at(3, 4)]));
+    // one that reaches the end goes on reaching it
+    let long = |n: i64| Op::UpdateClip {
+        id: clip,
+        props: ClipProps { length: Some(Ticks::quarters(n)), ..ClipProps::default() },
     };
-    h.apply("new", [add, Op::CopyNotes { from: clip, to: new, patterns: false }]).unwrap();
-    assert_eq!(h.doc().notes_of(new).count(), 1);
-    assert!(h.doc().pattern(copy_of(seq, new), new).is_none_or(|p| p.notes.is_empty()));
-    // they go with their clip
-    let was = h.doc().modules_on(src).count();
-    h.apply("remove", [Op::RemoveClip { id }]).unwrap();
-    assert_eq!(h.doc().modules_on(src).count(), was - 1);
-    assert!(h.doc().modules.contains_key(&seq));
+    h.apply("longer", [long(8)]).unwrap();
+    assert_eq!(h.doc().blocks_of(seq, clip), Some(vec![at(0, 1), at(3, 8)]));
+    h.apply("shorter", [long(2)]).unwrap();
+    assert_eq!(h.doc().blocks_of(seq, clip), Some(vec![at(0, 1)]));
+    // a copy has its own
+    let id = ClipId::new();
+    h.apply("copy", [Op::DuplicateClip { src: clip, id }, set(&[])]).unwrap();
+    assert_eq!(h.doc().blocks_of(seq, id), Some(vec![at(0, 1)]));
+    assert_eq!(h.doc().blocks_of(seq, clip), Some(vec![]));
+    let back = file::from_bytes(&file::to_bytes(h.doc()).unwrap()).unwrap();
+    assert_eq!(&back, h.doc());
+    h.apply("no row", [Op::SetRow { module: seq, on: false }]).unwrap();
+    assert!(h.doc().clips[&id].blocks.is_empty());
 }

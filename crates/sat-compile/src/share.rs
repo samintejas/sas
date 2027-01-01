@@ -1,56 +1,26 @@
-//! What a track's clips share in its one instrument.
-//!
-//! Every clip has its own note modules, but only one clip plays at a time:
-//! what the engine keeps running (note feeds, control lanes, clocks, live
-//! knobs) is there for the clips wired differently, not for every clip. A
-//! copy of a clip is wired like the one it is a copy of, so it takes no
-//! more.
+//! What a track's patch keeps running for its regions: note feeds, control
+//! lanes, clocks and live knobs, one for each of its note modules that has
+//! any.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use sat_doc::*;
 use sat_engine::{Clocked, LivePart, ModTap, Node};
-use sat_modules::clocked::{CLOCK, RESET, clocked_by, pulses};
+use sat_modules::clocked::{CLOCK, RESET, clocked_by};
 use sat_modules::instrument as ins;
 use sat_modules::live::{self, LiveKnob, Pull};
 
 use crate::Link;
 
-/// A place in what a clip has: whose it is, how it is wired, and the how
-/// manieth of the clip's that are wired so.
-type Place<K> = (Option<ModuleId>, K, usize);
-
-/// Groups `items` (a module and how it is wired) so that no two of one clip
-/// are together. A module nobody owns is on its own.
-fn alike<K: Ord + Clone>(doc: &Document, items: impl IntoIterator<Item = (ModuleId, K)>) -> Vec<Vec<ModuleId>> {
-    let mut seen: BTreeMap<(ClipId, K), usize> = BTreeMap::new();
-    let mut out: BTreeMap<Place<K>, Vec<ModuleId>> = BTreeMap::new();
-    for (m, k) in items {
-        let place = match doc.modules.get(&m).and_then(|m| m.clip) {
-            None => (Some(m), k, 0),
-            Some(c) => {
-                let n = seen.entry((c, k.clone())).or_default();
-                *n += 1;
-                (None, k, *n)
-            }
-        };
-        out.entry(place).or_default().push(m);
-    }
-    let mut out: Vec<Vec<ModuleId>> = out.into_values().collect();
-    out.sort();
-    out
-}
-
-/// One of the note outputs of a group of source modules: which group, and
+/// One of the note outputs of a source module: which of them, and
 /// which ring for a euclid's ring gates (none for what all its notes give).
 pub(crate) type Out = (usize, Option<usize>);
 
-/// Source modules wired alike, at most one of them in a clip.
+/// A source module the instrument reads.
 #[derive(Debug, Clone)]
-pub(crate) struct Group {
-    /// The first stands for them all.
-    pub members: Vec<ModuleId>,
+pub(crate) struct Source {
+    pub module: ModuleId,
     /// The feeds of its notes ([`NoteEvent::feed`](sat_engine::NoteEvent)),
     /// and the one after: one, or one for each ring where those are read
     /// one by one.
@@ -63,7 +33,7 @@ pub(crate) struct Group {
     with: bool,
 }
 
-impl Group {
+impl Source {
     fn split(&self) -> bool {
         self.feeds.1 - self.feeds.0 > 1
     }
@@ -83,7 +53,7 @@ pub(crate) struct Line {
 /// How a track's source modules are cabled into its patch.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Wiring {
-    pub groups: Vec<Group>,
+    pub sources: Vec<Source>,
     /// What is read while other notes play, or by no voice: a control lane
     /// each.
     pub lanes: Vec<Out>,
@@ -102,56 +72,29 @@ fn rings(doc: &Document, m: &Module) -> usize {
 impl Wiring {
     pub fn of(doc: &Document, tr: &Track) -> Wiring {
         let (Some(sg), Some(ig)) = (tr.source_zone, tr.instrument_zone) else { return Wiring::default() };
-        let source = |p: &PortRef| doc.modules.get(&p.module).is_some_and(|m| m.zone == sg);
-        // how each module is wired, and what is read of it
-        let mut wired: BTreeMap<ModuleId, Vec<String>> = BTreeMap::new();
+        // the modules something is read of, and what
+        let mut wired: BTreeSet<ModuleId> = BTreeSet::new();
         let mut read: Vec<PortRef> = Vec::new();
         let mut always: Vec<PortRef> = Vec::new();
-        let mut add = |p: &PortRef, to: String| {
-            if source(p) {
-                wired.entry(p.module).or_default().push(format!("{} {to}", p.port));
-            }
-        };
         let straight = |m: ModuleId| {
             doc.modules.get(&m).filter(|m| ins::plays(&m.kind)).and_then(|m| sat_modules::wires::route(doc, m))
         };
         for k in doc.cables_on(ig) {
-            add(&k.from, format!("{} {}", k.to.module, k.to.port));
+            wired.insert(k.from.module);
             if straight(k.to.module).is_none() {
                 read.push(k.from.clone());
             }
         }
-        for r in doc.routes_on(ig) {
-            let by = format!("{} {} {} {:?}", r.module, r.param, r.depth, r.polarity);
-            add(&r.from, format!("{by} {:?}", r.via.as_ref().map(|v| &v.port)));
-            read.push(r.from.clone());
-            if let Some(v) = &r.via {
-                add(v, format!("via {by} {}", r.from.port));
-                read.push(v.clone());
-            }
-        }
-        // what one source moves the knobs of another with
-        for r in doc.routes_on(sg) {
-            for p in std::iter::once(&r.from).chain(r.via.as_ref()) {
-                add(p, "knob".into());
-                always.push(p.clone());
-            }
-        }
-        // and what one source clocks another with
-        for k in doc.cables_on(sg) {
-            if [CLOCK, RESET].contains(&k.to.port.as_str()) {
-                add(&k.from, "clock".into());
-                always.push(k.from.clone());
-            }
-        }
-        let items = wired.into_iter().map(|(m, mut v)| {
-            v.sort();
-            v.dedup();
-            (m, v)
-        });
-        let groups = alike(doc, items);
+        read.extend(doc.routes_on(ig).flat_map(|r| std::iter::once(&r.from).chain(&r.via)).cloned());
+        // what one source moves the knobs of another with, or clocks it with
+        always.extend(doc.routes_on(sg).flat_map(|r| std::iter::once(&r.from).chain(&r.via)).cloned());
+        let clocks = |k: &&Cable| [CLOCK, RESET].contains(&k.to.port.as_str());
+        always.extend(doc.cables_on(sg).filter(clocks).map(|k| k.from.clone()));
+        wired.extend(read.iter().chain(&always).map(|p| p.module));
+        wired.retain(|m| doc.modules.get(m).is_some_and(|m| m.zone == sg));
+        let modules: Vec<ModuleId> = wired.into_iter().collect();
         let out = |p: &PortRef| -> Option<Out> {
-            Some((groups.iter().position(|g| g.contains(&p.module))?, sat_modules::wires::ring_of(&p.port)))
+            Some((modules.iter().position(|m| *m == p.module)?, sat_modules::wires::ring_of(&p.port)))
         };
         let (gates, any) = sat_modules::wires::starters(doc, ig);
         let set = |ports: &mut dyn Iterator<Item = &PortRef>| -> Vec<Out> {
@@ -170,31 +113,24 @@ impl Wiring {
             doc.cables_on(sg).any(|k| [CLOCK, RESET].contains(&k.to.port.as_str()))
         };
         let split = |g: usize| plays.iter().chain(&read).any(|(i, r)| *i == g && r.is_some());
-        // made of the same notes, in a clip that has both
-        let linked = |a: &[ModuleId], b: &[ModuleId]| {
-            let clip = |m: &ModuleId| doc.modules.get(m).and_then(|m| m.clip);
-            let meets = |(x, y): (&ModuleId, &ModuleId)| {
-                clip(x) == clip(y) && {
-                    let other = sat_modules::chain(doc, *y);
-                    sat_modules::chain(doc, *x).iter().any(|m| other.contains(m))
-                }
-            };
-            a.iter().flat_map(|x| b.iter().map(move |y| (x, y))).any(meets)
+        // made of the same notes
+        let linked = |a: ModuleId, b: ModuleId| {
+            let other = sat_modules::chain(doc, b);
+            sat_modules::chain(doc, a).iter().any(|m| other.contains(m))
         };
         let mut next = 0;
-        let made: Vec<Group> = groups
+        let made: Vec<Source> = modules
             .iter()
             .enumerate()
-            .map(|(i, members)| {
-                let most = members.iter().filter_map(|m| doc.modules.get(m)).map(|m| rings(doc, m)).max();
-                let n = if split(i) { most.unwrap_or(1).max(1) as u16 } else { 1 };
+            .map(|(i, &module)| {
+                let n = if split(i) { rings(doc, &doc.modules[&module]).max(1) as u16 } else { 1 };
                 next += n;
-                Group {
+                Source {
                     feeds: (next - n, next),
                     plays: plays.iter().filter(|(g, _)| *g == i).map(|(_, r)| *r).collect(),
-                    gated: members.iter().any(|m| sat_modules::gated(doc, *m)),
-                    with: starts.iter().any(|(s, _)| *s == i || linked(members, &groups[*s])),
-                    members: members.clone(),
+                    gated: sat_modules::gated(doc, module),
+                    with: starts.iter().any(|(s, _)| *s == i || linked(module, modules[*s])),
+                    module,
                 }
             })
             .collect();
@@ -206,44 +142,38 @@ impl Wiring {
         read.extend(always);
         read.sort_unstable();
         read.dedup();
-        Wiring { free: starts.is_empty() && any, groups: made, lanes: read, starts }
+        Wiring { free: starts.is_empty() && any, sources: made, lanes: read, starts }
     }
 
-    /// The group `module` is in.
-    pub fn group(&self, module: ModuleId) -> Option<usize> {
-        self.groups.iter().position(|g| g.members.contains(&module))
+    /// Which of them `module` is.
+    pub fn source(&self, module: ModuleId) -> Option<usize> {
+        self.sources.iter().position(|g| g.module == module)
     }
 
     /// The control lane output `p` is read on.
     pub fn lane(&self, p: &PortRef) -> Option<usize> {
-        let out = (self.group(p.module)?, sat_modules::wires::ring_of(&p.port));
+        let out = (self.source(p.module)?, sat_modules::wires::ring_of(&p.port));
         self.lanes.iter().position(|l| *l == out)
-    }
-
-    /// The module that stands for `p`'s, and its output.
-    pub fn stand_in(&self, p: &PortRef) -> PortRef {
-        let module = self.group(p.module).map_or(p.module, |g| self.groups[g].members[0]);
-        PortRef { module, ..p.clone() }
     }
 
     /// What a voice reads of an output (or, with `control`, what the control
     /// patch does, where no note plays).
     pub fn node(&self, (g, ring): Out, control: bool) -> Node {
-        let group = &self.groups[g];
+        let source = &self.sources[g];
         let lane = self.lanes.iter().position(|l| *l == (g, ring)).map_or(0, |i| i as u16 + 1);
         let starts = !control && self.starts.contains(&(g, ring));
         let feeds = match ring {
             _ if control => (0, 0),
-            Some(r) => (group.feeds.0 + r as u16, group.feeds.0 + r as u16 + 1),
-            None => group.feeds,
+            Some(r) => (source.feeds.0 + r as u16, source.feeds.0 + r as u16 + 1),
+            None => source.feeds,
         };
         // (with no gate coming in, none goes out)
-        Node { feeds, lane, starts: starts || !group.gated, with: !control && group.with && !starts, out: None }
+        Node { feeds, lane, starts: starts || !source.gated, with: !control && source.with && !starts, out: None }
     }
 
     /// The feeds of the notes gate `p` plays.
     pub fn feeds(&self, p: &PortRef) -> Option<std::ops::Range<u16>> {
-        let g = &self.groups[self.group(p.module)?];
+        let g = &self.sources[self.source(p.module)?];
         match sat_modules::wires::ring_of(&p.port) {
             Some(r) => Some(g.feeds.0 + r as u16..g.feeds.0 + r as u16 + 1),
             None => Some(g.feeds.0..g.feeds.1),
@@ -253,15 +183,16 @@ impl Wiring {
     /// Every row of notes `clip` gives: those that play, then those on the
     /// control lanes.
     pub fn lines(&self, doc: &Document, clip: ClipId) -> Vec<Line> {
-        if self.groups.is_empty() {
+        if self.sources.is_empty() {
             // (an instrument with no inputs for notes plays them all)
             let all = sat_modules::clip_sources(doc, clip).into_iter();
             return all.map(|source| Line { source, ring: None, lane: 0, feed: 0 }).collect();
         }
-        let here = |g: usize| self.groups[g].members.iter().copied().find(|m| doc.in_clip(*m, clip));
+        // (one that is off gives nothing)
+        let on = |m: ModuleId| sat_modules::blocks::sounds(doc, m, clip);
         let mut out = Vec::new();
-        for (i, g) in self.groups.iter().enumerate().filter(|(_, g)| g.gated && !g.plays.is_empty()) {
-            let Some(source) = here(i) else { continue };
+        for g in self.sources.iter().filter(|g| g.gated && !g.plays.is_empty() && on(g.module)) {
+            let source = g.module;
             if !g.split() && !g.plays.iter().any(Option::is_some) {
                 out.push(Line { source, ring: None, lane: 0, feed: g.feeds.0 });
                 continue;
@@ -272,7 +203,8 @@ impl Wiring {
             }
         }
         for (i, (g, ring)) in self.lanes.iter().enumerate() {
-            if let Some(source) = here(*g) {
+            let source = self.sources[*g].module;
+            if on(source) {
                 out.push(Line { source, ring: *ring, lane: i as u16 + 1, feed: 0 });
             }
         }
@@ -280,11 +212,9 @@ impl Wiring {
     }
 }
 
-/// What a clock or reset input hears, the same for clips wired alike.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+/// Where a live knob hears a signal.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Heard {
-    Nothing,
-    Lane(usize),
     On(usize, String),
     Port(PortRef),
 }
@@ -308,16 +238,11 @@ pub(crate) struct Shares {
 impl Shares {
     pub fn of(doc: &Document, tr: &Track, link: &Link) -> Shares {
         // the clocked modules, by what their clock and reset hear
-        let sources = link.wiring.groups.iter().flat_map(|g| &g.members);
-        let mut clocked: Vec<ModuleId> = sources.filter_map(|m| clocked_by(doc, *m)).collect();
-        clocked.sort();
-        clocked.dedup();
-        let heard = |m: ModuleId, port: &str| match pulses(doc, m, port) {
-            None => Heard::Nothing,
-            Some(p) => link.wiring.lane(&p).map_or(Heard::Port(p), Heard::Lane),
-        };
-        let clocks = alike(doc, clocked.into_iter().map(|m| (m, [CLOCK, RESET].map(|p| heard(m, p)))));
-        let clock_of = clocks.iter().enumerate().flat_map(|(i, v)| v.iter().map(move |m| (*m, i as u16))).collect();
+        let sources = link.wiring.sources.iter().map(|g| g.module);
+        let mut clocks: Vec<ModuleId> = sources.filter_map(|m| clocked_by(doc, m)).collect();
+        clocks.sort();
+        clocks.dedup();
+        let clock_of = clocks.iter().enumerate().map(|(i, m)| (*m, i as u16)).collect();
         // the live knobs, one set for the sources that have the same
         let mut all: Vec<Vec<LiveKnob>> = Vec::new();
         let mut set_of = BTreeMap::new();
@@ -338,15 +263,7 @@ impl Shares {
             }
         }
         let tap = Arc::new(ModTap::new(all.iter().map(Vec::len).sum(), 1));
-        Shares {
-            clocks: clocks.iter().map(|v| v[0]).collect(),
-            clock_of,
-            parts: Vec::new(),
-            running: Vec::new(),
-            knobs: all,
-            tap,
-            set_of,
-        }
+        Shares { clocks, clock_of, parts: Vec::new(), running: Vec::new(), knobs: all, tap, set_of }
     }
 
     /// The clock that steps module `m`.

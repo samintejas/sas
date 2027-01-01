@@ -331,6 +331,19 @@ impl Document {
         self.clips.values().filter(move |c| c.track == track)
     }
 
+    /// The clip whose dice `clip` rolls (see [`Clip::dice`]).
+    pub fn dice_of(&self, clip: ClipId) -> ClipId {
+        self.clips.get(&clip).and_then(|c| c.dice).unwrap_or(clip)
+    }
+
+    /// Where `module` is enabled in `clip`; `None` everywhere, as it has no
+    /// row.
+    pub fn blocks_of(&self, module: ModuleId, clip: ClipId) -> Option<Vec<Block>> {
+        self.modules.get(&module).filter(|m| m.row)?;
+        let c = self.clips.get(&clip)?;
+        Some(c.blocks.get(&module).map(|v| v.iter().copied().collect()).unwrap_or_default())
+    }
+
     /// The automation clips driving `target`.
     pub fn auto_clips<'a>(&'a self, target: &'a ParamTarget) -> impl Iterator<Item = &'a Clip> + 'a {
         self.clips.values().filter(move |c| c.auto.as_ref() == Some(target))

@@ -265,11 +265,11 @@ pub struct Module {
     /// The output a pinned scope shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<PortRef>,
-    /// The clip a note module belongs to: notes belong to the clip, sound
-    /// to the track. `None` for what the whole track has (its instrument,
-    /// its fx, its recorder), and for a note module no clip has yet.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub clip: Option<ClipId>,
+    /// It is enabled only inside its blocks in the track's regions (see
+    /// [`Clip::blocks`]) and has a row on the timeline for them. Without
+    /// one it is always enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub row: bool,
 }
 
 /// The plugin parameter a knob turns.
@@ -773,6 +773,35 @@ pub struct ChordSlot {
     pub octave: i8,
 }
 
+/// A stretch of a region in which a module is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Block {
+    /// Where it starts in the region's clip.
+    pub start: Ticks,
+    /// How long it is.
+    pub len: Ticks,
+    /// How far into what the module plays the block starts: a block that
+    /// was moved or cut takes its notes along.
+    pub from: Ticks,
+}
+
+impl Block {
+    /// A block over `start..end` with what the module plays there.
+    pub fn over(start: Ticks, end: Ticks) -> Block {
+        Block { start, len: Ticks(end.0 - start.0), from: start }
+    }
+
+    /// Where it ends.
+    pub fn end(&self) -> Ticks {
+        Ticks(self.start.0 + self.len.0)
+    }
+
+    /// Is `t` in it?
+    pub fn has(&self, t: Ticks) -> bool {
+        self.start <= t && t < self.end()
+    }
+}
+
 /// A clip: one slot in a track's clip dock.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
@@ -811,14 +840,10 @@ pub struct Clip {
     /// track, and placements drawn in the lane's row of the arrangement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto: Option<ParamTarget>,
-    /// The source modules no clip owns (see [`Module::clip`]) that play in
-    /// this clip, such as its recorder.
-    #[serde(default, skip_serializing_if = "OrdSet::is_empty")]
-    pub sources: OrdSet<ModuleId>,
-    /// The note processors this clip's notes pass through unchanged: they
-    /// are off in this clip.
-    #[serde(default, skip_serializing_if = "OrdSet::is_empty")]
-    pub thru: OrdSet<ModuleId>,
+    /// Where the modules with a row (see [`Module::row`]) are enabled in
+    /// it, by start and not overlapping.
+    #[serde(default, with = "entries", skip_serializing_if = "OrdMap::is_empty")]
+    pub blocks: OrdMap<ModuleId, Vector<Block>>,
     /// How it answers to the clip launcher.
     #[serde(default, skip_serializing_if = "ClipLaunch::is_default")]
     pub launch: ClipLaunch,

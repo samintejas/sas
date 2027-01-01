@@ -194,8 +194,7 @@ fn euclid_sources_play_their_steps_and_hand_edits() {
                 params,
                 pos: (0.0, 0.0),
             },
-            Op::SetClipSource { clip: s.bass_clip, module: old, on: false },
-            Op::SetClipSource { clip: s.bass_clip, module: eu, on: true },
+            Op::SetRow { module: old, on: true },
         ],
     )
     .unwrap();
@@ -1154,7 +1153,7 @@ fn an_lfo_on_euclid_pulses_plays_the_clip_live() {
     let (euclid, op) = sat_modules::add_module(s.h.doc(), src, sat_modules::EUCLID, (0.0, 200.0));
     s.h.apply("euclid", [op]).unwrap();
     let mut ops = sat_modules::play_ops(s.h.doc(), s.bass, euclid, s.bass_clip);
-    ops.push(Op::SetClipSource { clip: s.bass_clip, module: roll, on: false });
+    ops.extend(sat_modules::blocks::switch(s.h.doc(), roll, s.bass_clip, false));
     s.h.apply("play euclid", ops).unwrap();
     cabled(&mut s.h, euclid, "pitch", bass, "pitch");
     cabled(&mut s.h, euclid, "gate", bass, "gate");
@@ -1830,7 +1829,12 @@ fn forty_clips_each_play_a_euclid_of_their_own() {
     for i in 0..40 {
         let new = ClipId::new();
         s.h.apply("copy", [Op::DuplicateClip { src: s.bass_clip, id: new }, place(new, i)]).unwrap();
-        let own = sat_modules::clip_sources(s.h.doc(), new)[0];
+        let (own, op) = sat_modules::add_module(s.h.doc(), src, EUCLID, (0.0, 200.0));
+        let mut ops = vec![op];
+        ops.extend(sat_modules::blocks::follow(s.h.doc(), &ops, Some(new)));
+        ops.extend([set(own, "steps", 16.0), set(own, "hits", 4.0)]);
+        s.h.apply("add", ops).unwrap();
+        s.h.apply("wire", sat_modules::wire(s.h.doc(), own, new)).unwrap();
         // every other one is silent: its own knob, not the others'
         if i % 2 == 1 {
             s.h.apply("none", [set(own, "hits", 0.0)]).unwrap();
@@ -1938,8 +1942,11 @@ fn an_input_reads_the_cable_of_the_clip_that_plays() {
             EUCLID => vec![set(eu, "steps", 16.0), set(eu, "hits", 16.0), set(eu, "gate", 1.0)],
             _ => vec![set(eu, "dens", 1.0), set(eu, "vel", 0.0)],
         };
-        s.h.apply("euclid", [op, Op::SetModuleClip { module: eu, clip: Some(clip) }].into_iter().chain(on)).unwrap();
-        cable(&mut s.h, PortRef::new(eu, port), PortRef::new(vca, "cv"));
+        let row = Op::SetRow { module: eu, on: true };
+        let whole = Op::SetBlocks { clip, module: eu, blocks: Vector::unit(sat_modules::blocks::WHOLE) };
+        s.h.apply("euclid", [op, row, whole].into_iter().chain(on)).unwrap();
+        let (from, to) = (PortRef::new(eu, port), PortRef::new(vca, "cv"));
+        s.h.apply("cv", [Op::Connect { id: CableId::new(), from, to }]).unwrap();
         let place = Op::AddPlacement {
             id: PlacementId::new(),
             clip,
@@ -2237,7 +2244,10 @@ fn a_signal_moves_any_knob_of_any_note_module() {
         assert!(live::takes_live(kind, key), "{kind} {key}");
         // (an arp plays by its own chances and times: heard without it)
         let thru = [notefx::CHANCE, notefx::GROOVE].contains(&kind);
-        h.apply("thru", [Op::SetClipThru { clip: s.bass_clip, module: arp, thru }]).unwrap();
+        if thru {
+            let ops = sat_modules::blocks::switch(h.doc(), arp, s.bass_clip, false);
+            h.apply("thru", ops).unwrap();
+        }
         let still = render(h.doc(), 96_000);
         modulate(&mut h, uni.clone(), m, key, depth, None);
         assert_eq!(live::knobs(h.doc(), s.bass_clip, arp).len(), 1, "{kind}");
@@ -2432,8 +2442,7 @@ fn one_cable_carries_a_chord_and_another_sources_gate_chops_it() {
     let (eu, op2) = sat_modules::add_module(s.h.doc(), src, EUCLID, (0.0, 400.0));
     let set = |k: &str, value| Op::SetValue { target: ParamTarget::Module { module: eu, param: k.into() }, value };
     let steps = [set("steps", 16.0), set("hits", 8.0), set("gate", 0.9), set("vel", 1.0)];
-    s.h.apply("add", [op, op2, Op::SetModuleClip { module: eu, clip: Some(s.bass_clip) }].into_iter().chain(steps))
-        .unwrap();
+    s.h.apply("add", [op, op2].into_iter().chain(steps)).unwrap();
     cabled(&mut s.h, ids[2], "out", vca, "in");
     cabled(&mut s.h, vca, "out", ids[3], "in");
     cabled(&mut s.h, eu, "gate", vca, "cv");
@@ -2452,14 +2461,13 @@ fn each_ring_of_a_euclid_plays_what_it_is_cabled_to() {
     let mut s = song();
     let t = s.h.doc().tracks[&s.bass].clone();
     let (g, src) = (t.instrument_zone.unwrap(), t.source_zone.unwrap());
-    let roll = sat_modules::clip_sources(s.h.doc(), s.bass_clip)[0];
     s.h.apply("solo", [Op::SetTrackFlag { id: s.bass, flag: TrackFlag::Solo, on: true }]).unwrap();
     let (eu, op) = sat_modules::add_module(s.h.doc(), src, EUCLID, (0.0, 200.0));
     let set = |k: &str, value| Op::SetValue { target: ParamTarget::Module { module: eu, param: k.into() }, value };
-    s.h.apply("euclid", [op, Op::SetModuleClip { module: eu, clip: Some(s.bass_clip) }]).unwrap();
+    s.h.apply("euclid", [op]).unwrap();
     s.h.apply("ring", euclid::add_lane(s.h.doc(), eu, 55, 5).unwrap()).unwrap();
     let (a, b) = (plugged(&mut s.h, g, ins::BASS_808, (0.0, 0.0)), plugged(&mut s.h, g, ins::BASS_808, (0.0, 300.0)));
-    for m in [roll, eu] {
+    for m in s.h.doc().note_feeds(s.bass) {
         s.h.apply("unplug", sat_modules::unplug_ops(s.h.doc(), m)).unwrap();
     }
     assert_eq!(rms(&render(s.h.doc(), 48_000).0), 0.0, "nothing is cabled");

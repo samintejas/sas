@@ -28,9 +28,7 @@ fn copy(doc: &Document, clip: ClipId) -> Option<(ClipId, Vec<Op>)> {
 pub fn bring_back(from: &Document, clip: ClipId, doc: &Document) -> Vec<Op> {
     let Some(c) = from.clips.get(&clip) else { return Vec::new() };
     let id = clip;
-    let modules = sat_modules::own::bring_back(from, clip, doc);
-    let back = |m: &ModuleId| from.modules.get(m).is_some_and(|m| m.clip == Some(clip));
-    let there = |m: &ModuleId| doc.modules.contains_key(m) || back(m);
+    let there = |m: &ModuleId| doc.modules.contains_key(m);
     let mut ops = vec![Op::AddClip {
         id,
         track: c.track,
@@ -40,7 +38,6 @@ pub fn bring_back(from: &Document, clip: ClipId, doc: &Document) -> Vec<Op> {
         looped: c.looped,
         seed: c.seed,
     }];
-    ops.extend(modules);
     if c.audio.is_some() {
         ops.push(Op::SetClipAudio { clip, audio: c.audio.clone() });
     }
@@ -49,28 +46,16 @@ pub fn bring_back(from: &Document, clip: ClipId, doc: &Document) -> Vec<Op> {
         ops.push(Op::SetClipAuto { clip, target: c.auto.clone() });
     }
     // (of a module that is gone, nothing is left to set)
-    let has = |t: &ParamTarget| {
-        doc.base_value(t).is_some() || matches!(t, ParamTarget::Module { module, .. } if back(module))
-    };
+    let has = |t: &ParamTarget| doc.base_value(t).is_some();
     let envelopes = c.envelopes.iter().filter(|(t, _)| has(t));
     ops.extend(envelopes.map(|(t, p)| Op::SetClipEnvelope { clip, target: t.clone(), points: p.clone() }));
     let snapshot = c.snapshot.iter().filter(|(t, _)| has(t));
     ops.extend(snapshot.map(|(t, v)| Op::SetSnapshot { clip, target: t.clone(), value: Some(*v) }));
-    for ((module, _), p) in from.patterns.iter().filter(|((m, c), _)| *c == clip && there(m)) {
-        let module = *module;
-        ops.push(Op::WritePattern { module, clip, notes: p.notes.clone() });
-        if !p.overrides.is_empty() {
-            ops.push(Op::SetOverrides { module, clip, overrides: p.overrides.clone() });
-        }
-        if !p.chords.is_empty() {
-            ops.push(Op::WriteChords { module, clip, chords: p.chords.clone() });
-        }
-        if !p.steps.is_empty() {
-            ops.push(Op::SetSteps { module, clip, steps: p.steps.clone() });
-        }
+    for (module, _) in from.patterns.keys().filter(|(m, c)| *c == clip && there(m)) {
+        ops.extend(crate::join::pattern_ops(from, (*module, clip), (*module, clip)));
     }
-    ops.extend(c.sources.iter().filter(|m| there(m)).map(|m| Op::SetClipSource { clip, module: *m, on: true }));
-    ops.extend(c.thru.iter().filter(|m| there(m)).map(|m| Op::SetClipThru { clip, module: *m, thru: true }));
+    let rows = c.blocks.iter().filter(|(m, _)| doc.modules.get(m).is_some_and(|m| m.row));
+    ops.extend(rows.map(|(m, v)| Op::SetBlocks { clip, module: *m, blocks: v.clone() }));
     ops
 }
 

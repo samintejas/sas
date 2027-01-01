@@ -1070,7 +1070,7 @@ mod tests {
         };
         set(&mut doc, b, LaunchMode::Toggle, true);
         let d = v.due(&doc, &k, Some(b), Some(sc[1]), at);
-        assert_eq!(d.phase, Ticks(BAR / 2), "a bar and a half into four, in a one-bar clip");
+        assert_eq!(d.phase, Ticks(BAR / 2), "a bar and a half into four, in a one-bar region");
         assert_eq!(v.press(&doc, &k, Some(sc[1]), b), Press::Launch);
         v.queue(k.clone(), d);
         assert_eq!(v.press(&doc, &k, Some(sc[1]), b), Press::Cancel);

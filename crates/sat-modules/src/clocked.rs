@@ -6,8 +6,9 @@
 //! pace of the pulses), and each pulse at `reset` starts over. The note
 //! processors after them reshape the steps as they do on the grid.
 
+use im::Vector;
 use sat_doc::sat_time::Ticks;
-use sat_doc::{ClipId, Document, ModuleId, Note, PortRef};
+use sat_doc::{Block, ClipId, Document, ModuleId, Note, PortRef};
 
 use crate::{EUCLID, PortKind, PortSpec, TURING, macros, notefx, spec};
 
@@ -75,6 +76,8 @@ pub fn held(doc: &Document, source: ModuleId, arp: ModuleId, clip: ClipId, cycle
     let len = c.length.0;
     let mut edges: Vec<i64> =
         input.iter().flat_map(|n| [n.start.0, n.start.0 + n.len.0]).map(|t| t.clamp(0, len)).collect();
+    let blocks = doc.blocks_of(arp, clip).unwrap_or_else(|| vec![Block::over(Ticks::ZERO, c.length)]);
+    edges.extend(blocks.iter().flat_map(|b| [b.start.0, b.end().0]).map(|t| t.min(len)));
     edges.sort_unstable();
     edges.dedup();
     let step = step_len(doc, arp).0;
@@ -82,6 +85,9 @@ pub fn held(doc: &Document, source: ModuleId, arp: ModuleId, clip: ClipId, cycle
     let mut out: Vec<Held> = Vec::new();
     for w in edges.windows(2) {
         let (from, until) = (w[0], w[1]);
+        if !blocks.iter().any(|b| b.has(Ticks(from))) {
+            continue;
+        }
         let mut notes: Vec<Note> =
             input.iter().filter(|n| n.start.0 <= from && from < n.start.0 + n.len.0).copied().collect();
         if notes.is_empty() {
@@ -98,14 +104,33 @@ pub fn held(doc: &Document, source: ModuleId, arp: ModuleId, clip: ClipId, cycle
         let mut d = doc.clone();
         if let Some(c) = d.clips.get_mut(&clip) {
             c.length = round;
+            // (one enabled where the round is played is enabled for it all)
+            let on = |v: &Vector<Block>| v.iter().any(|b| b.has(Ticks(from)));
+            let whole = |v| if on(v) { Vector::unit(Block::over(Ticks::ZERO, round)) } else { Vector::new() };
+            c.blocks = c.blocks.iter().map(|(m, v)| (*m, whole(v))).collect();
         }
         out.push(Held {
             from: Ticks(from),
             until: Ticks(until),
-            restart: from == 0 || out.last().is_none_or(|h| h.until.0 < from),
+            restart: blocks.iter().any(|b| b.start.0 == from) || out.last().is_none_or(|h| h.until.0 < from),
             count: count as u32,
             notes: crate::effective_after(&d, source, clip, cycle, (arp, &steps)),
         });
     }
+    // where it has no block, what it hears passes it a step at a time
+    for g in crate::blocks::gaps(&blocks, c.length) {
+        let mut d = doc.clone();
+        if let Some(c) = d.clips.get_mut(&clip) {
+            c.blocks.insert(arp, Vector::new());
+        }
+        let all = crate::effective_notes_at(&d, source, clip, cycle);
+        let window = |n: &Note| crate::in_window(n, c.length, 0, g.start, g.len).map(|h| h.note);
+        let notes: Vec<Note> = all.iter().filter_map(window).collect();
+        if !notes.is_empty() {
+            let count = (g.len.0 + step - 1) / step;
+            out.push(Held { from: g.start, until: g.end(), restart: true, count: count as u32, notes });
+        }
+    }
+    out.sort_by_key(|h| h.from);
     out
 }

@@ -1154,7 +1154,7 @@ fn build_patch_of(doc: &Document, grid: ZoneId, link: &Link, voice: bool) -> Opt
     let mut slots = Vec::new();
     let mut feedback = Vec::new();
     // modules of other zones read here: sources as CV, the fx sending back
-    let mut foreign: Vec<ModuleId> = wiring.groups.iter().map(|g| g.members[0]).collect();
+    let mut foreign: Vec<ModuleId> = wiring.sources.iter().map(|g| g.module).collect();
     for p in &link.backs {
         if !foreign.contains(&p.module) {
             foreign.push(p.module);
@@ -1198,16 +1198,14 @@ fn build_patch_of(doc: &Document, grid: ZoneId, link: &Link, voice: bool) -> Opt
     extra.extend(leaving.iter().chain(sides).cloned());
     extra.extend(sent.iter().map(|(p, _)| p.clone()));
     // (a lane is read at the module that stands for it)
-    extra.extend(pinned(doc).map(|p| wiring.stand_in(&p)));
+    extra.extend(pinned(doc));
     let keep = |m: &Module| match ins::plays(&m.kind) {
         true => voice && ins::inside(doc, m),
         false => vkind(&m.kind).is_some() || [ins::BUS_RECEIVE, ins::NOTE_SPLIT].contains(&m.kind.as_str()),
     };
     let inside = voice;
     // the pictures of cables into instruments that read no signals
-    extra.extend(
-        doc.cables_on(grid).filter(|k| wiring.group(k.from.module).is_some()).map(|k| wiring.stand_in(&k.from)),
-    );
+    extra.extend(doc.cables_on(grid).filter(|k| wiring.source(k.from.module).is_some()).map(|k| k.from.clone()));
     let mut many = Vec::new();
     let nodes = graph(doc, grid, keep, &extra, &foreign, Some(&mut feedback), &mut many);
     let used = nodes.iter().flat_map(|(_, i, o)| i.iter().chain(o)).filter(|r| **r != NONE).max();
@@ -1219,7 +1217,7 @@ fn build_patch_of(doc: &Document, grid: ZoneId, link: &Link, voice: bool) -> Opt
     }
     let mut units: HashMap<ModuleId, Reg> = HashMap::new();
     for p in doc.routes_on(grid).flat_map(|r| std::iter::once(&r.from).chain(&r.via)).chain(&link.exports) {
-        if p.port == "pitch" && wiring.group(p.module).is_some() && !units.contains_key(&p.module) {
+        if p.port == "pitch" && wiring.source(p.module).is_some() && !units.contains_key(&p.module) {
             units.insert(p.module, next);
             next += 1;
         }
@@ -1237,8 +1235,8 @@ fn build_patch_of(doc: &Document, grid: ZoneId, link: &Link, voice: bool) -> Opt
         out.push(vm);
         slots.push(NO_MODULE);
     };
-    for (i, g) in wiring.groups.iter().enumerate() {
-        let lead = g.members[0];
+    for (i, g) in wiring.sources.iter().enumerate() {
+        let lead = g.module;
         let mut all = Vec::new();
         for ((_, port), reg) in regs.iter().filter(|((m, _), _)| *m == lead) {
             match sat_modules::wires::ring_of(port) {
@@ -1252,14 +1250,12 @@ fn build_patch_of(doc: &Document, grid: ZoneId, link: &Link, voice: bool) -> Opt
         if let Some(reg) = units.get(&lead) {
             source(&[(0, *reg)], vec![Node { out: Some(PITCH_UNIT), ..wiring.node((i, None), !inside) }]);
         }
-        for m in &g.members {
-            let reg = |key: &str| regs.get(&(lead, key)).copied().unwrap_or(NONE);
-            ports.extend(shown_ports(doc, *m, reg));
-        }
+        let reg = |key: &str| regs.get(&(lead, key)).copied().unwrap_or(NONE);
+        ports.extend(shown_ports(doc, lead, reg));
     }
     for (reg, from) in many {
         let of = |(m, port): &(ModuleId, &str)| {
-            let (g, ring) = (wiring.group(*m)?, sat_modules::wires::ring_of(port));
+            let (g, ring) = (wiring.source(*m)?, sat_modules::wires::ring_of(port));
             let k = ring.map_or_else(|| signal_of(port), |_| Some(1))?;
             Some(Node { out: Some(k as u8), ..wiring.node((g, ring), !inside) })
         };
@@ -1268,7 +1264,7 @@ fn build_patch_of(doc: &Document, grid: ZoneId, link: &Link, voice: bool) -> Opt
     let mut backs = false;
     let mut rows = HashMap::new();
     let mut bus_reads: Vec<u16> = Vec::new();
-    for (m, i, o) in nodes.into_iter().filter(|(m, _, _)| wiring.group(m.id).is_none()) {
+    for (m, i, o) in nodes.into_iter().filter(|(m, _, _)| wiring.source(m.id).is_none()) {
         let back = link.backs.iter().any(|p| p.module == m.id);
         let reg = |key: &str| regs.get(&(m.id, key)).copied().unwrap_or(NONE);
         if m.kind == ins::NOTE_SPLIT {
@@ -1348,13 +1344,13 @@ fn build_patch_of(doc: &Document, grid: ZoneId, link: &Link, voice: bool) -> Opt
         let mut at = (0..built.slots.len()).filter(|i| built.slots[*i] == r.module);
         let Some(to) = at.find(here) else { continue };
         let param = if built.rows.contains_key(&to) { param % 2 } else { param };
-        let src = built.knob(&wiring.stand_in(&r.from));
+        let src = built.knob(&r.from);
         if src == NONE {
             continue;
         }
         let curve = ModCurve { min: spec.min, max: spec.max, log: spec.log(), whole: spec.whole() };
         let (scale, offset) = polarity(doc, r);
-        let via = r.via.as_ref().map_or(NONE, |v| built.knob(&wiring.stand_in(v)));
+        let via = r.via.as_ref().map_or(NONE, |v| built.knob(v));
         routes.push(Route { module: to as u16, param: param as u8, src, depth: r.depth, curve, scale, offset, via });
     }
     // the engine runs them grouped by knob; the tap has a row per group
@@ -1872,10 +1868,8 @@ fn control(
     // the outputs moving live knobs need registers, as exports do
     let mut exports = link.exports.clone();
     exports.extend(on_reg);
-    // (a source's are read at the module that stands for its lane)
-    let at_lane = |p: &PortRef| link.wiring.stand_in(p);
     let pulls = || knobs().flat_map(|k| &k.pulls);
-    exports.extend(pulls().flat_map(|p| std::iter::once(&p.from).chain(&p.via)).map(&at_lane));
+    exports.extend(pulls().flat_map(|p| std::iter::once(&p.from).chain(&p.via)).cloned());
     let own = Link { exports, taps: None, wiring: link.wiring.clone(), ..Link::default() };
     let Some(mut built) = build_patch_of(doc, grid, &own, false) else {
         return i.with_clocks(heard(None), shares.parts.clone());
@@ -1886,11 +1880,11 @@ fn control(
                 .pulls
                 .iter()
                 .map(|p| sat_engine::Pull {
-                    reg: built.knob(&at_lane(&p.from)),
+                    reg: built.knob(&p.from),
                     depth: p.depth,
                     scale: p.scale,
                     offset: p.offset,
-                    via: p.via.as_ref().map_or(NONE, |v| built.knob(&at_lane(v))),
+                    via: p.via.as_ref().map_or(NONE, |v| built.knob(v)),
                 })
                 .filter(|p: &sat_engine::Pull| p.reg != NONE)
                 .collect(),
@@ -2046,6 +2040,34 @@ fn clocked_parts(
         let (start, end) = (p.start.0, p.start.0 + p.length.0);
         let arp = doc.modules[&m].kind == sat_modules::notefx::ARP;
         if !arp || !sat_modules::processes(doc, m, p.clip) {
+            let blocks = doc.blocks_of(m, p.clip).filter(|_| !arp);
+            if let Some(blocks) = blocks {
+                // each block counts from its own place in what the module
+                // makes, which goes on past it for a clock that runs fast
+                let mut all = doc.clone();
+                if let Some(c) = all.clips.get_mut(&p.clip) {
+                    c.blocks.insert(m, im::Vector::unit(Block::over(Ticks::ZERO, c.length)));
+                }
+                let cycles = if looped { ((p.offset.0 + p.length.0 + len - 1) / len).max(1) } else { 1 };
+                for (k, b) in (p.offset.0 / len..cycles).flat_map(|k| blocks.iter().map(move |b| (k, b))) {
+                    let zero = start - p.offset.0 + k * len + b.start.0;
+                    let (from, until) = (zero.max(start), (zero + b.len.0).min(end));
+                    if from >= until {
+                        continue;
+                    }
+                    let into = b.from.0 + from - zero;
+                    let late = into.rem_euclid(step);
+                    let window = Ticks((until - from).max(len));
+                    let part_of = Placement { start: Ticks::ZERO, offset: Ticks(into), length: window, ..*p };
+                    let of = Passes { first: passes.first + k as u64, looped: true, ..*passes };
+                    let mut notes = passes_of(&all, &part_of, (source, line.ring), &of);
+                    for n in &mut notes {
+                        (n.start.0, n.end.0) = (n.start.0 + late, n.end.0 + late);
+                    }
+                    part(from, until, true, (window.0 + late + step - 1) / step, notes);
+                }
+                continue;
+            }
             // the notes as they lie on the grid, step by step
             let late = p.offset.0.rem_euclid(step);
             let mut notes = passes_of(doc, p, (source, line.ring), passes);

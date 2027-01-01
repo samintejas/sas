@@ -540,7 +540,7 @@ impl Pattern {
             looped: true,
             seed: 1,
         }];
-        let roll = doc.modules_on(zone).find(|m| m.kind == crate::PIANO_ROLL && m.clip.is_none()).map(|m| m.id);
+        let roll = doc.modules_on(zone).find(|m| m.kind == crate::PIANO_ROLL).map(|m| m.id);
         let module = match roll.filter(|_| kind == crate::PIANO_ROLL) {
             Some(m) => m,
             None => {
@@ -551,7 +551,7 @@ impl Pattern {
                 id
             }
         };
-        ops.extend(crate::play_ops(doc, track, module, clip));
+        ops.extend(crate::blocks::play_new(doc, track, module, kind, clip));
         match self.play {
             Play::Chords(degrees, ..) => {
                 let steps: Vec<chords::Step> = degrees.iter().map(|d| chords::Step::Degree(*d, 4)).collect();
@@ -727,9 +727,6 @@ pub fn insert_after(doc: &Document, after: &Module, new: ModuleId, kind: &str) -
     let from = crate::ports(&after.kind).iter().find(|p| !p.input && p.kind == sort)?;
     let out = PortRef::new(after.id, from.key);
     let mut ops = Vec::new();
-    if after.clip.is_some() {
-        ops.push(Op::SetModuleClip { module: new, clip: after.clip });
-    }
     let new_out = PortRef::new(new, output);
     for k in doc.cables.values().filter(|k| k.from == out) {
         let to = &k.to;
@@ -756,9 +753,6 @@ fn notes_after(doc: &Document, after: &Module, new: ModuleId, kind: &str) -> Opt
         return None;
     }
     let mut ops = Vec::new();
-    if after.clip.is_some() {
-        ops.push(Op::SetModuleClip { module: new, clip: after.clip });
-    }
     let connect = |from: PortRef, to: PortRef| Op::Connect { id: CableId::new(), from, to };
     for (out, input) in links {
         let from = PortRef::new(after.id, out);

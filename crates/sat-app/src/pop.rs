@@ -111,7 +111,7 @@ impl App {
             (PopHit::Loop, Pop::Clip(c)) => {
                 let looped = self.history.doc().clips.get(&c).is_some_and(|c| !c.looped);
                 let props = ClipProps { looped: Some(looped), ..Default::default() };
-                self.edit("loop clip", vec![Op::UpdateClip { id: c, props }]);
+                self.edit("loop region", vec![Op::UpdateClip { id: c, props }]);
             }
             (PopHit::Capture(m), Pop::Clip(c)) => {
                 if let Some((roll, ops)) = sat_modules::chords::to_piano_roll(self.history.doc(), m, c) {
@@ -123,7 +123,7 @@ impl App {
             (PopHit::Commit, Pop::Clip(c)) => {
                 if let Some(ops) = sat_modules::groove::commit(self.history.doc(), c) {
                     self.edit("write groove", ops);
-                    self.say("the groove is in the notes now, and off for this clip".into());
+                    self.say("the groove is in the notes now, and off for this region".into());
                 }
             }
             (PopHit::Launch(h), _) => self.press_launch_section(h, pt, double),
@@ -168,7 +168,7 @@ impl App {
                 let on = self.arrange.selected_clip == Some(c.id);
                 row(c.name.clone(), self.theme.track(c.color.0), 1, on, Place::Clip(c.id));
             }
-            row("+ new clip".into(), self.theme.c.text_secondary, 1, false, Place::NewClip(t));
+            row("+ new region".into(), self.theme.c.text_secondary, 1, false, Place::NewClip(t));
         }
         self.open_menu(rows, Target::Places(places), at);
     }

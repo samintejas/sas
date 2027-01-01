@@ -252,7 +252,7 @@ impl Monkey {
             }
             4..7 if !clips.is_empty() => {
                 let c = clips[self.dice.below(clips.len())];
-                self.note(format!("edit clip {:?}", doc.clips[&c].name));
+                self.note(format!("edit region {:?}", doc.clips[&c].name));
                 self.app.select_clip(c);
                 self.app.open_editor();
             }

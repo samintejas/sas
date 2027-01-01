@@ -32,9 +32,9 @@ To render a frame without a window (any Vulkan, Metal or DX12 adapter,
 including Mesa's lavapipe):
 
 ```sh
-cargo run --release -p sat-ui --example screenshot -- arrange.png 2         # clip panel
+cargo run --release -p sat-ui --example screenshot -- arrange.png 2         # region panel
 cargo run --release -p sat-ui --example screenshot -- mixer.png 2 mixer     # mixer panel
-cargo run --release -p sat-ui --example screenshot -- euclid.png 2 euclid   # a clip by name
+cargo run --release -p sat-ui --example screenshot -- euclid.png 2 euclid   # a region by name
 cargo run --release -p sat-ui --example screenshot -- grid.png 2 clip grid  # its source grid
 cargo run --release -p sat-ui --example screenshot -- ins.png 2 clip instrument  # its instrument grid
 cargo run --release -p sat-ui --example screenshot -- fx.png 2 clip fx       # its fx grid
@@ -83,8 +83,8 @@ the budget the demo set takes, per callback size:
 | `sat-time` | ticks (960 PPQ), tempo map with step and linear ramps, meter map, quantisation | done |
 | `sat-doc` | entities, `Op` reducer, transactions, undo with gestures, project bundle | done |
 | `sat-dsp` | oscillators (polyBLEP), state-variable filter, ADSR, noise, drum voices, gain and pan laws, biquads, eq, compressor, delay, reverb, saturation, limiter, time stretching and pitch shifting, notes from audio | in progress |
-| `sat-engine` | flat schedule, mixer strips, test synth, patchable voice instrument, drum synth, sampler, audio clip playback with fades and crossfades, session clip launching, fx chains, automation, loop, lock-free commands, schedule swap with state carry-over, offline render | done (single-threaded) |
-| `sat-compile` | document → schedule: track tree, solo, sends, placements and looping clips, audio clip comps, instrument patches, samplers and fx chains from their grids, live parameter mapping, offline render with tail, stems | done |
+| `sat-engine` | flat schedule, mixer strips, test synth, patchable voice instrument, drum synth, sampler, audio region playback with fades and crossfades, session region launching, fx chains, automation, loop, lock-free commands, schedule swap with state carry-over, offline render | done (single-threaded) |
+| `sat-compile` | document → schedule: track tree, solo, sends, placements and looping regions, audio region comps, instrument patches, samplers and fx chains from their grids, live parameter mapping, offline render with tail, stems | done |
 | `sat-disk` | WAV import and export (hound), the open project's pool of decoded sounds, writing sounds into the bundle, waveform peaks | in progress |
 | `sat-modules` | built-in modules and their parameter specs: source modules (which editor each opens, the euclid generator, the drum kit, the hand-edit layer), instrument and fx modules, the default voice patch, fx chains and insertion, patching rules | in progress |
 | `sat-theme` | Dots design tokens (`assets/dots/tokens.json`) generated into a Rust `Palette`, the app's themes (`Look`), plus spacing, radius and type scales | done |
@@ -100,8 +100,12 @@ Phase 2 (shell + arrange) is done: the app opens, plays, mixes and saves a
 project file end to end. Phase 3 (source grid) is done: notes are edited
 in the piano roll or the euclid sequencer (any number of lanes, with hand
 edits over them) and heard while the set plays, and each track's source grid shows its
-modules. Every clip owns its note modules: a new clip or a copy gets its own to
-change, while the instrument and the effects belong to the track.
+modules. A track has one patch. A region (`Clip` in the code) holds the notes,
+chords, drawn steps and lanes, and blocks: a module with a row (`Module::row`)
+is enabled only where the region has a block for it (`Clip::blocks`,
+`sat_modules::blocks`), one without a row always. Note makers get rows as soon
+as a track has several. A block says where in what the module makes it starts,
+so moving or cutting it keeps its notes.
 A note module puts out the signals it makes, each on its own output: pitch,
 gate and velocity (a switch adds pan, pressure and slide), and a euclid also a
 gate for each ring. They are ordinary control cables into the instrument: one
@@ -111,23 +115,23 @@ high as the note is strong, so a drum needs only a gate. A gate into an adsr, a
 string or an instrument starts a voice; a vca's cv does so where nothing else
 is gated. `sat_modules::wires` says what is cabled to what.
 Note processors (transpose, scale, chord, arp, chance, velocity, merge) chain
-between a source and the instrument: the clip plays the chain's output while
-its editor edits the notes at the head of the chain.
+between the note makers and the instrument: the region plays the chain's
+output while its editor edits the notes at the head of the chain.
 The chord builder is a source that plays a chord progression in a key,
-like a chord-progression plugin: each clip holds its own progression,
+like a chord-progression plugin: each region holds its own progression,
 stored relative to the key (diatonic chords by scale degree, so they follow
 the scale; borrowed chords fixed), and the key is the project's or its own.
 Its editor has a circle of fifths (the key's chords lit, the best next ones
 marked), the key's triads, sevenths and ninths and the chords borrowed from
 the parallel key as pads, a bar under each pad for how well it follows the
-current chord, sixteen common progressions to lay over the clip, and the
+current chord, sixteen common progressions to lay over the region, and the
 progression with the notes each chord plays, to select, invert, move an
 octave, lengthen or remove. Its choices and knobs set voicing (close, drop 2,
 drop 3, spread, open), the rhythm (held, pulsed, off-beat, charleston, push,
 arps), strum, a bass note, voice leading (smooth), octave, gate, velocity and
 swing. A chord plays live while held (and with write on, is added or replaces
 the selected chord); keys 1 to 7 play the triads, with shift the sevenths,
-with alt the borrowed chords and with both the ninths. The clip's settings
+with alt the borrowed chords and with both the ninths. The region's settings
 write its chords down in a piano roll as notes.
 Any signal moves any knob or choice of a note module. Notes are worked out
 ahead of time as long as nothing does. Once a signal moves a knob behind a
@@ -156,38 +160,38 @@ macros and bypass switches change the sound live while it plays. The demo song i
 built-in modules only, down to its guitars and the leads that sing its tune;
 this is the phase 4 gate. Sounds live in the bundle's `audio/` folder; an
 imported sound is copied there when the project is saved. Phase 5 (session +
-recording) has started with the session view: a clip launcher where scenes
-are rows and tracks and groups are columns. Clips, scenes and groups launch
+recording) has started with the session view: a region launcher where scenes
+are rows and tracks and groups are columns. Regions, scenes and groups launch
 on the next bar (inside the loop when it is on), and a track that has
-launched a clip follows the session until "back to arrangement". Each clip
-has its own launch settings, on the clip's settings card: its mode
+launched a region follows the session until "back to arrangement". Each region
+has its own launch settings, on the region's settings card: its mode
 (trigger, gate, toggle, repeat), how long a launch waits (the project's
-setting or its own), legato (it comes in where the clip it replaces had got
+setting or its own), legato (it comes in where the region it replaces had got
 to) and a follow action: after so many loops or bars, one of two actions
 picked by chance (play on, stop, again, previous, next, first, last, any,
-other, or a scene's clip). Next and the like stay among the neighbouring
-slots of the track, with no empty slot between. A clip can sit in several
+other, or a scene's region). Next and the like stay among the neighbouring
+slots of the track, with no empty slot between. A region can sit in several
 slots and places as linked copies, marked with a link: an edit to one shows
 in all, until it is made unique. Audio
-clips hold takes of the same passage and a comp that picks which take plays
+regions hold takes of the same passage and a comp that picks which take plays
 where: each comp boundary is an equal-power crossfade (20 ms by default) and
-the clip has its own fades. In the arrange view an audio clip shows its
+the region has its own fades. In the arrange view an audio region shows its
 comped waveform with its crossfades and fade handles, and its takes in lanes
 underneath; swiping a lane comps that take in. Recording
 captures the default input onto the armed tracks: each pass becomes a take,
 and with the loop on every time round the loop is another take of the same
-clip, comped in where it was sung. Selecting an audio clip shows its comp
+region, comped in where it was sung. Selecting an audio region shows its comp
 in the bottom panel with its gain, fades and crossfade time. Setting
 `SAT_INPUT_WAV=some.wav` records from that file (played in real time)
 instead of a device, for headless runs. A track hears its input through its
 fx and strip when its monitor switch (in the mixer) is
 on "in", or on "auto" while it is armed and the transport is stopped or
 recording. Recording adds a recorder module to the track's source grid
-(its `input` picks both input channels or one) and wires new clips to it;
+(its `input` picks both input channels or one) and wires new regions to it;
 takes are shifted by the input and output latency the device reports, so
 they line up with what was heard. Phase 5 is done. Phase 6 (generative +
 export) has started with export: Ctrl+R (or `signals --export`) renders the song
-offline to a WAV file, running on past the last clip until reverb and delay
+offline to a WAV file, running on past the last region until reverb and delay
 tails fall silent, and Ctrl+Shift+E renders the loop range. The render runs
 the engine exactly as playback does, so it matches what was heard sample for
 sample whatever block size the audio device asked for (automation is
@@ -196,13 +200,13 @@ shift register of seeded random bits: `change` is the chance that the bit
 coming round flips (0 locks the phrase, 1 inverts it each time round), and
 the register picks pitches from a scale over a range and whether each step
 plays (`dens`). The phrase a
-clip starts with comes from the project seed and the clip; each time round
+region starts with comes from the project seed and the region; each time round
 the register goes on from what it has become, and with `reseed` on every time
 round plays a fresh phrase. All dice (turing, random arp, chance, velocity
 and groove `random`, song-synced random) also depend on `Document::take`:
 the app starts a new take on every play and a new lap when the song loops
 (no edit, never saved), so what is drawn, played, consolidated and exported
-agree until the next play. Launched clips have up to 64 passes worked out
+agree until the next play. Launched regions have up to 64 passes worked out
 ahead (`sat_modules::dice`) and go on through them, also when launched again.
 Its step
 editor shows each step's pitch, and hand edits, clear and bake work as on
@@ -213,7 +217,7 @@ them, which spares the CPU and sounds the same (fader, pan, sends and
 automation stay live). The patch is kept, so Ctrl+Shift+F again unfreezes it.
 Monitored input passes through a small cushion between the input and
 output clocks, so it no longer crackles when their buffer sizes differ, and
-audio clips fade out over 5 ms when the transport stops in them. Phase 6 is
+audio regions fade out over 5 ms when the transport stops in them. Phase 6 is
 done.
 
 Phase 7 (plugins): CLAP instruments and effects. The browser's plugins
@@ -285,25 +289,25 @@ every track assigned to it, along with its gain lane, mute and solo, and the
 tracks' own faders stay where they are. Post-fader sends follow it. A track
 is on one VCA at most, and VCAs do not nest.
 
-A warped audio clip follows the tempo in one of four ways. `beats` plays
+A warped audio region follows the tempo in one of four ways. `beats` plays
 grains that start again at every hit, for drums and loops; on long notes it
 is rough. `tones` is for one voice (a vocal, a bass), `complex` for chords
 and whole mixes; both keep hits sharp. `repitch` changes the speed like a
 tape. The first three also shift the pitch by up to 24 semitones either way,
 in cents with Shift. Voices shifted far sound smaller or bigger, since
 formants move along. `tones` and `complex` are rendered in the background
-after an edit: until they are ready the clip plays as `beats` does and its
+after an edit: until they are ready the region plays as `beats` does and its
 editor says "stretching…". An export waits for them.
 
-A `.wav` dropped on the arrangement becomes an audio clip at the insert
-point: on the selected track if that holds audio clips or nothing yet, else
+A `.wav` dropped on the arrangement becomes an audio region at the insert
+point: on the selected track if that holds audio regions or nothing yet, else
 on a new one. A tempo in its name ("break 96bpm.wav") warps it to the
 song's. A `.mid` becomes a track for each channel that plays, channel 10 a
 drum rack, with pitch wheel, aftertouch, pedal and MPE kept in the notes; a
-project without clips takes the file's tempo and time signatures as well.
+project without regions takes the file's tempo and time signatures as well.
 Export midi writes the arrangement the other way, generated notes included,
 and tracks whose notes bend or slide as MPE. Audio to midi writes down what
-an audio clip plays on a new track: a melody (with its bends, if asked for),
+an audio region plays on a new track: a melody (with its bends, if asked for),
 chords, or drum hits as kick, snare and hats. One clean voice comes out
 best; chords and full mixes want checking by ear.
 
@@ -355,7 +359,7 @@ Each phase ends with a gate you can run.
 1. **Core model + engine** (headless): `sat-doc`, `sat-time`, `sat-engine`, golden-render tests.
    Gate: 64 test tracks inside budget, zero allocations.
 2. **Shell + arrange**: app shell, timeline, mixer, groups, loop, autosave. Gate: open, play and mix a project file end to end.
-3. **Source grid**: modules, clip dock, patterns, piano roll, euclid. Gate: edit a clip in the bottom panel and hear it change.
+3. **Source grid**: modules, clip dock, patterns, piano roll, euclid. Gate: edit a region in the bottom panel and hear it change.
 4. **Instrument + fx grids**: built-in synth, sampler and fx modules, macros. Gate: a full song made with built-in modules only.
 5. **Session + recording**: scenes, recorder module, takes, comps, fades, crossfades. Gate: record, comp and crossfade a vocal.
 6. **Generative + export**: seeded generators, hand-edit layer, freeze, offline render. Gate: export matches the last playback sample for sample.

@@ -8,7 +8,7 @@
 use sat_doc::*;
 
 use crate::instrument::{self, NOTE_SPLIT};
-use crate::{gives_notes, ports};
+use crate::{gives_notes, notefx, ports};
 
 /// A signal of a note.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -111,33 +111,31 @@ pub fn feeds(doc: &Document, track: TrackId) -> Vec<ModuleId> {
     doc.note_feeds(track)
 }
 
-/// The note modules of `clip` whose gate goes nowhere.
-fn loose(doc: &Document, clip: &Clip) -> Vec<ModuleId> {
-    let zone = doc.tracks.get(&clip.track).and_then(|t| t.source_zone);
+/// The note modules of `track` whose gate goes nowhere, from the left.
+fn loose(doc: &Document, track: TrackId) -> Vec<ModuleId> {
+    let zone = doc.tracks.get(&track).and_then(|t| t.source_zone);
     let used = |m: ModuleId| doc.cables.values().any(|k| k.from.module == m && Sig::of(&k.from.port).is_some());
     let mut v: Vec<&Module> = zone
         .into_iter()
         .flat_map(|z| doc.modules_on(z))
-        .filter(|m| gives_notes(&m.kind) && m.clip.is_none_or(|c| c == clip.id) && !used(m.id))
+        .filter(|m| gives_notes(&m.kind) && crate::gated(doc, m.id) && !used(m.id))
         .collect();
     v.sort_by(|a, b| a.pos.0.total_cmp(&b.pos.0).then(a.pos.1.total_cmp(&b.pos.1)).then(a.id.cmp(&b.id)));
     v.into_iter().map(|m| m.id).collect()
 }
 
-/// The sources a clip plays: its own modules that feed its track's
-/// instrument, and those of nobody that are on in it. Where the instrument
-/// has nothing for notes to play, those that would.
+/// The note modules that play `track`: those that feed its instrument, or,
+/// where that has nothing for notes to play, those that would.
+pub(crate) fn players(doc: &Document, track: TrackId) -> Vec<ModuleId> {
+    let v = feeds(doc, track);
+    if v.is_empty() && !has_entry(doc, track) { loose(doc, track) } else { v }
+}
+
+/// The sources a clip plays: the note modules that play its track and are
+/// enabled somewhere in it.
 pub fn clip_sources(doc: &Document, clip: ClipId) -> Vec<ModuleId> {
     let Some(c) = doc.clips.get(&clip) else { return Vec::new() };
-    let plays = |m: &ModuleId| match doc.modules.get(m).and_then(|m| m.clip) {
-        Some(owner) => owner == clip,
-        None => c.sources.contains(m),
-    };
-    let v = feeds(doc, c.track);
-    if v.is_empty() && !has_entry(doc, c.track) {
-        return loose(doc, c).into_iter().filter(plays).collect();
-    }
-    v.into_iter().filter(plays).collect()
+    players(doc, c.track).into_iter().filter(|m| crate::blocks::sounds(doc, *m, clip)).collect()
 }
 
 /// `ops` without a cable taken out twice.
@@ -155,32 +153,75 @@ pub(crate) fn once(mut ops: Vec<Op>) -> Vec<Op> {
 }
 
 /// The ops that cable `module`'s signals into `track`'s instrument, unless
-/// it plays there already, in place of what else its clip has cabled there
-/// (`module` may be one the same batch adds).
+/// it plays there already: straight, or through a merge where another
+/// module does (a free side of one there is, else a new one). `module` may
+/// be one the same batch adds: a piano roll then.
 pub fn feed_ops(doc: &Document, track: TrackId, module: ModuleId) -> Vec<Op> {
-    if feeds(doc, track).contains(&module) {
+    feed_new(doc, track, module, crate::PIANO_ROLL)
+}
+
+/// [`feed_ops`], for a module of `kind` if it is not in `doc` yet.
+pub(crate) fn feed_new(doc: &Document, track: TrackId, module: ModuleId, kind: &str) -> Vec<Op> {
+    let feeds = feeds(doc, track);
+    if feeds.iter().any(|f| crate::chain(doc, *f).contains(&module)) {
         return Vec::new();
     }
-    let clip = |m: ModuleId| doc.modules.get(&m).and_then(|m| m.clip);
-    let has =
-        |s: Sig| doc.modules.get(&module).is_none_or(|m| ports(&m.kind).iter().any(|p| p.key == s.port() && !p.input));
+    let kind = doc.modules.get(&module).map_or(kind, |m| &m.kind);
+    let connect = |from: PortRef, to: PortRef| Op::Connect { id: CableId::new(), from, to };
+    let join = |merge: ModuleId, side: &str, m: ModuleId, kind: &str| -> Vec<Op> {
+        let links = links(kind, notefx::MERGE_NOTES, side).into_iter();
+        links.map(|(a, b)| connect(PortRef::new(m, a), PortRef::new(merge, b))).collect()
+    };
+    // (what it feeds can't feed it)
+    let after = |m: ModuleId| crate::chain(doc, module).contains(&m);
+    for f in feeds.iter().filter(|f| !after(**f)) {
+        for m in crate::chain(doc, *f) {
+            let sides = notefx::sides(notefx::MERGE_NOTES);
+            let free = |s: &&&str| {
+                !notefx::note_ins(notefx::MERGE_NOTES)
+                    .any(|p| p.key.ends_with(**s) && crate::upstream(doc, m, p.key).is_some())
+            };
+            if doc.modules[&m].kind == notefx::MERGE_NOTES
+                && let Some(side) = sides.iter().find(free)
+            {
+                return join(m, side, module, kind);
+            }
+        }
+        // its plain signals go on from a merge
+        let plain = |k: &&Cable| {
+            k.from.module == *f && carries(doc, k) && Sig::of(&k.from.port).is_some_and(|s| s.port() == k.from.port)
+        };
+        let on: Vec<&Cable> = doc.cables.values().filter(plain).collect();
+        if !on.iter().any(|k| is_gate(&k.from.port)) {
+            continue;
+        }
+        let m = &doc.modules[f];
+        let at = doc.modules.get(&module).map_or((m.pos.0, m.pos.1 + 220.0), |x| x.pos);
+        let pos = (m.pos.0.max(at.0) + 300.0, (m.pos.1 + at.1) / 2.0);
+        let (merge, op) = crate::add_module(doc, m.zone, notefx::MERGE_NOTES, pos);
+        let mut ops = vec![op];
+        for k in on {
+            ops.push(Op::Disconnect { id: k.id });
+            ops.push(connect(PortRef::new(merge, k.from.port.as_str()), k.to.clone()));
+        }
+        let [a, b] = [" 1", " 2"];
+        ops.extend(join(merge, a, *f, &m.kind));
+        ops.extend(join(merge, b, module, kind));
+        return ops;
+    }
+    // nothing plays there, or only single rings: it takes their place
+    let has = |s: Sig| ports(kind).iter().any(|p| p.key == s.port() && !p.input);
     let mut ops = Vec::new();
     for (sig, to) in entries(doc, track).into_iter().filter(|(s, _)| has(*s)) {
         let from = PortRef::new(module, sig.port());
-        let there: Vec<&Cable> = doc.cables.values().filter(|k| k.to == to).collect();
-        if there.iter().any(|k| k.from == from) {
-            continue;
-        }
-        // (a clip's own take no other clip's place)
-        let same = |k: &&&Cable| clip(k.from.module).is_none() || clip(k.from.module) == clip(module);
-        ops.extend(there.iter().filter(same).map(|k| Op::Disconnect { id: k.id }));
-        ops.push(Op::Connect { id: CableId::new(), from, to });
+        ops.extend(doc.cables.values().filter(|k| k.to == to).map(|k| Op::Disconnect { id: k.id }));
+        ops.push(connect(from, to));
     }
-    ops
+    once(ops)
 }
 
 /// Adds to `ops` the cables that bring notes to the instruments `ops` add:
-/// where a track had nothing for notes to play, those of its clips; else an
+/// where a track had nothing for notes to play, all it has; else an
 /// instrument gets those of the note modules that play already. Nothing is
 /// added to what `ops` cable themselves.
 pub(crate) fn join_notes(doc: &Document, ops: &mut Vec<Op>) {
@@ -210,13 +251,9 @@ pub(crate) fn join_notes(doc: &Document, ops: &mut Vec<Op>) {
             }
         };
         if !has_entry(doc, track) {
-            let clips: Vec<Clip> = next.clips_on(track).cloned().collect();
-            for c in clips {
-                for m in loose(&next, &c) {
-                    let on = next.modules[&m].clip.is_some() || c.sources.contains(&m);
-                    let more = if on { feed_ops(&next, track, m) } else { Vec::new() };
-                    add(&mut next, more);
-                }
+            for m in loose(&next, track) {
+                let more = feed_ops(&next, track, m);
+                add(&mut next, more);
             }
             continue;
         }
@@ -447,12 +484,8 @@ impl Heard {
 pub fn heard(doc: &Document, clip: ClipId) -> Vec<Heard> {
     let sources = clip_sources(doc, clip);
     // the cables of its modules into the instrument, by what they carry
-    let cables: Vec<(Sig, &Cable)> = doc
-        .cables
-        .values()
-        .filter(|k| carries(doc, k) && doc.in_clip(k.from.module, clip))
-        .filter_map(|k| Some((Sig::of(&k.from.port)?, k)))
-        .collect();
+    let cables: Vec<(Sig, &Cable)> =
+        doc.cables.values().filter(|k| carries(doc, k)).filter_map(|k| Some((Sig::of(&k.from.port)?, k))).collect();
     let mut out = Vec::new();
     for m in sources.iter().copied() {
         let mut rings: Vec<Option<usize>> = cables

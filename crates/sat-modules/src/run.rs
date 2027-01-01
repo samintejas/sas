@@ -11,7 +11,7 @@
 //! thread. With the knobs at rest it plays what is worked out ahead.
 
 use sat_doc::sat_time::{PPQ, Ticks};
-use sat_doc::{ChordSlot, ClipId, Document, Module, ModuleId, Note, PortRef, Step};
+use sat_doc::{Block, ChordSlot, ClipId, Document, Module, ModuleId, Note, PortRef, Step};
 
 use crate::live::LiveKnob;
 use crate::spec::ParamSpec;
@@ -29,6 +29,9 @@ struct Node {
     inputs: Vec<Input>,
     /// Its dice, before the time round and the take are rolled in.
     dice: u64,
+    /// Where it is enabled and, for a processor, what lies between; `None`
+    /// everywhere.
+    blocks: Option<(Vec<Block>, Vec<Block>)>,
     /// The notes taken out of it and put in by hand.
     removed: Vec<(Ticks, u8)>,
     added: Vec<Note>,
@@ -56,8 +59,6 @@ enum Kind {
     /// Takes notes one by one.
     Each,
     Arp(Trail),
-    /// Lets its notes through as they are.
-    Thru,
 }
 
 /// Where a turing is.
@@ -115,9 +116,10 @@ impl Trail {
         self.steps.iter().find(|s| s.0 == t).map(|s| s.1)
     }
 
-    /// The last step before `t`, if it is at most a beat ago.
-    fn before(&self, t: i64) -> Option<Option<usize>> {
-        self.steps.iter().filter(|s| s.0 < t && s.0 >= t - PPQ).max_by_key(|s| s.0).map(|s| s.1)
+    /// The last step before `t`, if it is at most a beat ago and since
+    /// `zero`.
+    fn before(&self, t: i64, zero: i64) -> Option<Option<usize>> {
+        self.steps.iter().filter(|s| s.0 < t && s.0 >= zero.max(t - PPQ)).max_by_key(|s| s.0).map(|s| s.1)
     }
 }
 
@@ -164,6 +166,8 @@ pub struct Runner {
     /// The arp a clock steps through, and where its count started.
     arp: Option<usize>,
     from: u32,
+    /// Where the module a clock steps through is enabled, if not everywhere.
+    on: Option<Vec<Block>>,
     room: Vec<Note>,
 }
 
@@ -174,7 +178,7 @@ impl Clone for Runner {
         let mut nodes = self.nodes.clone();
         nodes.iter_mut().for_each(Node::part);
         let (knobs, room) = (self.knobs.clone(), Vec::with_capacity(self.room.capacity()));
-        Runner { nodes, knobs, room, ..*self }
+        Runner { nodes, knobs, room, on: self.on.clone(), ..*self }
     }
 }
 
@@ -210,6 +214,21 @@ fn tidy(out: &mut Vec<Note>, from: usize) {
         }
     }
     out.truncate(kept);
+}
+
+/// Keeps of the notes from `from` on what sounds in ticks `a..b`: one that
+/// began before goes on from `a`, unless little is left of it.
+fn trim(out: &mut Vec<Note>, from: usize, a: i64, b: i64) {
+    retain(out, from, |n| n.start.0 < b && (n.start.0 >= a || n.start.0 + n.len.0 - a >= crate::CHASE_MIN));
+    for n in &mut out[from..] {
+        let end = (n.start.0 + n.len.0).min(b);
+        let late = (a - n.start.0).max(0);
+        if late > 0 {
+            n.expr = n.expr.from(Ticks(late));
+        }
+        n.start.0 += late;
+        n.len = Ticks((end - n.start.0).max(1));
+    }
 }
 
 /// Keeps the notes from `from` on that `keep` says to.
@@ -272,7 +291,13 @@ impl Runner {
             moved.push(Knob { nodes: on, lane, key: key.into(), spec, value: f32::NAN });
         }
         nodes.iter_mut().for_each(Node::part);
-        let arp = clocked::clocked_by(doc, source)
+        // (the steps of a clock lie where its pulses are, not on the grid)
+        let clocked = clocked::clocked_by(doc, source);
+        let mut on = None;
+        for i in (0..ids.len()).filter(|i| Some(ids[*i].0) == clocked) {
+            on = nodes[i].blocks.take().map(|b| b.0).or(on);
+        }
+        let arp = clocked
             .filter(|m| doc.modules[m].kind == notefx::ARP && crate::processes(doc, *m, clip))
             .and_then(|m| ids.iter().position(|i| i.0 == m));
         let room = nodes.iter().map(|n| 4 * n.most()).sum::<usize>();
@@ -288,6 +313,7 @@ impl Runner {
             salt: crate::dice::salt(doc),
             arp,
             from: 0,
+            on,
             room: Vec::with_capacity(room),
         })
     }
@@ -371,6 +397,12 @@ impl Runner {
         }
     }
 
+    /// Is what a clock steps through enabled at tick `t`, counted on from the
+    /// clip's first time round?
+    pub fn on_at(&self, t: i64) -> bool {
+        self.on.as_ref().is_none_or(|v| v.iter().any(|b| b.has(Ticks(t.rem_euclid(self.len)))))
+    }
+
     /// Does a clock step through an arp here, rather than through what the
     /// modules play on the song's grid?
     pub fn steps_arp(&self) -> bool {
@@ -418,34 +450,92 @@ impl Runner {
     /// Adds the notes of node `i` that sound in ticks `a..b` to `out`, by
     /// start and pitch.
     fn ask(&mut self, i: usize, a: i64, b: i64, ask: &Ask, out: &mut Vec<Note>) {
+        // (in the steps of a clocked arp there is no place in the clip)
+        let blocks = match ask.stepped {
+            None => self.nodes[i].blocks.take(),
+            Some(_) => None,
+        };
+        let Some((on, off)) = blocks else { return self.made(i, a, b, ask, out) };
+        let base = out.len();
+        match &self.nodes[i].kind {
+            Kind::Each => self.each(i, a, b, Some(&on), ask, out),
+            Kind::Arp(_) => {
+                let seed = crate::roll(self.nodes[i].dice, ask.cycle) ^ self.salt;
+                for v in [&on, &off] {
+                    for w in v.iter().filter(|w| w.start.0 < b && w.end().0 > a) {
+                        let (from, x, y) = (out.len(), a.max(w.start.0), b.min(w.end().0));
+                        if std::ptr::eq(v, &on) {
+                            self.arp(i, (x, y, w.start.0), ask, seed, out);
+                        } else {
+                            self.held_over(i, x, y, ask, out);
+                        }
+                        trim(out, from, w.start.0, w.end().0);
+                    }
+                }
+            }
+            _ => {
+                for w in on.iter().filter(|w| w.start.0 < b && w.end().0 > a) {
+                    // what it makes from `from` on, round by round
+                    let into = w.from.0 - w.start.0;
+                    let (x, y) = (a.max(w.start.0) + into, b.min(w.end().0) + into);
+                    for k in x.div_euclid(ask.len)..=(y - 1).div_euclid(ask.len) {
+                        let zero = k * ask.len;
+                        let (x, y) = ((x - zero).max(0), (y - zero).min(ask.len));
+                        let from = out.len();
+                        let round = Ask { cycle: (ask.cycle as i64 + k).max(0) as u64, ..*ask };
+                        self.made(i, x, y, &round, out);
+                        // (a note ends where its round does)
+                        trim(out, from, (w.from.0 - zero).max(0), (w.end().0 + into - zero).min(ask.len));
+                        out[from..].iter_mut().for_each(|n| n.start.0 += zero - into);
+                    }
+                }
+            }
+        }
+        self.nodes[i].blocks = Some((on, off));
+        tidy(out, base);
+    }
+
+    /// Adds the notes that come into node `i` and sound in ticks `a..b`.
+    fn held_over(&mut self, i: usize, a: i64, b: i64, ask: &Ask, out: &mut Vec<Note>) {
+        for j in 0..self.nodes[i].inputs.len() {
+            self.given(self.nodes[i].inputs[j], a, b, ask, out);
+        }
+    }
+
+    /// [`Self::ask`] of a node that takes notes one by one: those that start
+    /// in `blocks` (or all) are shaped, the others pass.
+    fn each(&mut self, i: usize, a: i64, b: i64, blocks: Option<&[Block]>, ask: &Ask, out: &mut Vec<Note>) {
+        let base = out.len();
+        let seed = crate::roll(self.nodes[i].dice, ask.cycle) ^ self.salt;
+        let (early, late) = notefx::reach(&self.nodes[i].module.kind);
+        self.held_over(i, a - late, b + early, ask, out);
+        // what it makes goes after what it is given, then in its place
+        let given = out.len();
+        for j in base..given {
+            let n = out[j];
+            if blocks.is_some_and(|v| !v.iter().any(|w| w.has(n.start))) {
+                if sounds(&n, a, b) {
+                    push(out, n);
+                }
+                continue;
+            }
+            notefx::each(&self.nodes[i].module, n, Ticks(ask.len), seed, &mut |n| {
+                if sounds(&n, a, b) {
+                    push(out, n);
+                }
+            });
+        }
+        out.drain(base..given);
+    }
+
+    /// [`Self::ask`], were the node enabled everywhere.
+    fn made(&mut self, i: usize, a: i64, b: i64, ask: &Ask, out: &mut Vec<Note>) {
         let base = out.len();
         // what feeds an arp a clock steps through is heard where the clip is
         let seed = crate::roll(self.nodes[i].dice, ask.cycle) ^ self.salt;
-        let inputs = self.nodes[i].inputs.len();
         match &self.nodes[i].kind {
-            Kind::Thru | Kind::Each => {
-                let m = &self.nodes[i].module;
-                let (early, late) =
-                    if matches!(self.nodes[i].kind, Kind::Each) { notefx::reach(&m.kind) } else { (0, 0) };
-                for j in 0..inputs {
-                    self.given(self.nodes[i].inputs[j], a - late, b + early, ask, out);
-                }
-                let Node { kind: Kind::Each, module, .. } = &self.nodes[i] else {
-                    return self.edit(i, a, b, base, out);
-                };
-                // what it makes goes after what it is given, then in its place
-                let given = out.len();
-                for j in base..given {
-                    let n = out[j];
-                    notefx::each(module, n, Ticks(ask.len), seed, &mut |n| {
-                        if sounds(&n, a, b) {
-                            push(out, n);
-                        }
-                    });
-                }
-                out.drain(base..given);
-            }
-            Kind::Arp(_) => self.arp(i, a, b, ask, seed, out),
+            Kind::Each => self.each(i, a, b, None, ask, out),
+            Kind::Arp(_) => self.arp(i, (a, b, 0), ask, seed, out),
             Kind::Notes(..) | Kind::Euclid(..) | Kind::Turing(..) | Kind::Chords(..) => {
                 self.nodes[i].generate(a, b, ask, seed, self.salt, out)
             }
@@ -491,12 +581,13 @@ impl Runner {
         tidy(out, base);
     }
 
-    fn arp(&mut self, i: usize, a: i64, b: i64, ask: &Ask, seed: u64, out: &mut Vec<Note>) {
+    /// What arp `i`, enabled since `zero`, plays in ticks `a..b`.
+    fn arp(&mut self, i: usize, (a, b, zero): (i64, i64, i64), ask: &Ask, seed: u64, out: &mut Vec<Note>) {
         let stepped = ask.stepped.filter(|s| s.arp == i);
         let base = out.len();
         let rate = crate::spec::rate_ticks(self.nodes[i].module.params.get("rate").copied().unwrap_or(1.0));
         let (long, upto) = (notefx::arp_len(&self.nodes[i].module).0, b.min(ask.len));
-        let mut t = (a - long + 1).max(0);
+        let mut t = (a - long + 1).max(zero);
         t += (rate - t % rate) % rate;
         while t < upto {
             let from = out.len();
@@ -507,7 +598,7 @@ impl Runner {
                     Some((t / rate) as usize)
                 }
                 None => {
-                    let step = self.count(i, t, rate, ask, out);
+                    let step = self.count(i, (t, zero), rate, ask, out);
                     self.held(i, t, ask, out);
                     step
                 }
@@ -524,14 +615,12 @@ impl Runner {
 
     /// Adds what arp `i` has held at `t` to `out`.
     fn held(&mut self, i: usize, t: i64, ask: &Ask, out: &mut Vec<Note>) {
-        for j in 0..self.nodes[i].inputs.len() {
-            self.given(self.nodes[i].inputs[j], t, t + 1, ask, out);
-        }
+        self.held_over(i, t, t + 1, ask, out);
     }
 
     /// The how manieth step since notes were held arp `i` plays at `t`:
     /// one on from the step before, or counted back where it comes in.
-    fn count(&mut self, i: usize, t: i64, rate: i64, ask: &Ask, out: &mut Vec<Note>) -> Option<usize> {
+    fn count(&mut self, i: usize, (t, zero): (i64, i64), rate: i64, ask: &Ask, out: &mut Vec<Note>) -> Option<usize> {
         /// Steps counted back at most: a whole number of most rounds.
         const BACK: usize = 240;
         let base = out.len();
@@ -543,7 +632,7 @@ impl Runner {
         if let Some(n) = trail.at(t) {
             return n;
         }
-        let before = trail.before(t);
+        let before = trail.before(t, zero);
         let mut holds = |me: &mut Runner, t: i64| {
             me.held(i, t, ask, out);
             let any = out.len() > base;
@@ -556,7 +645,7 @@ impl Runner {
             Some(n.map_or(0, |n| n + 1))
         } else {
             let mut n = 0;
-            while n < BACK && t - (n as i64 + 1) * rate >= 0 && holds(self, t - (n as i64 + 1) * rate) {
+            while n < BACK && t - (n as i64 + 1) * rate >= zero && holds(self, t - (n as i64 + 1) * rate) {
                 n += 1;
             }
             Some(n)
@@ -617,7 +706,7 @@ impl Node {
             Kind::Turing(..) => 64,
             Kind::Chords(..) => 1024,
             Kind::Arp(_) => 64,
-            Kind::Each | Kind::Thru => 0,
+            Kind::Each => 0,
         };
         own + most(&self.added)
     }
@@ -690,7 +779,7 @@ impl Node {
             Kind::Chords(p, slots, voices) => {
                 chords::play(p, slots, voices, Ticks(len), (a, b), &mut |n| push(out, n));
             }
-            Kind::Each | Kind::Arp(_) | Kind::Thru => {}
+            Kind::Each | Kind::Arp(_) => {}
         }
     }
 }
@@ -760,7 +849,6 @@ fn add(
             inputs.push(Input { base: at, pitch, pitched: ups[1].is_some(), vel });
         }
         match m.kind.as_str() {
-            _ if doc.clips[&clip].thru.contains(&id) => Kind::Thru,
             notefx::ARP => Kind::Arp(Trail::new()),
             _ => Kind::Each,
         }
@@ -797,6 +885,10 @@ fn add(
         ring,
         inputs,
         dice: crate::dice_for(doc, id, clip),
+        blocks: doc.blocks_of(id, clip).map(|v| {
+            let off = crate::blocks::gaps(&v, doc.clips[&clip].length);
+            (v, off)
+        }),
         removed: edits.map(|o| o.removed.iter().copied().collect()).unwrap_or_default(),
         added,
     });
@@ -913,17 +1005,36 @@ mod tests {
                 }
                 let source = *ids.last().unwrap();
                 h.set_take(sat_doc::Performance { play: 5, lap: 0 });
-                let mut r = Runner::new(h.doc(), clip, source, None, &[]).unwrap();
-                for cycle in [0, 1, 4, 300] {
-                    let want: Vec<(i64, i64, u8, f32)> = crate::effective_notes_at(h.doc(), source, clip, cycle)
-                        .iter()
-                        .map(|n| (n.start.0, n.len.0.min(8 * PPQ - n.start.0).max(1), n.pitch, n.velocity))
-                        .collect();
-                    assert!(!want.is_empty(), "{all:?}");
-                    for step in [23, 960] {
-                        let got = ran(&mut r, cycle, step);
-                        let got: Vec<_> = got.iter().map(|n| (n.start.0, n.len.0, n.pitch, n.velocity)).collect();
-                        assert!(got == want, "{all:?} at {step}:\n{got:?}\n{want:?}");
+                for blocks in [false, true] {
+                    // enabled here and there: moved, cut short and on past its end
+                    let b = |start: i64, len: i64, from: i64| sat_doc::Block {
+                        start: Ticks(start),
+                        len: Ticks(len),
+                        from: Ticks(from),
+                    };
+                    for (i, m) in ids.iter().enumerate().filter(|_| blocks) {
+                        let blocks = match i {
+                            0 => im::vector![b(480, 2500, 100), b(3000, 4000, 6000)],
+                            _ => im::vector![b(0, 1100, 0), b(1920 + 100 * i as i64, 3000, 1920 + 100 * i as i64)],
+                        };
+                        h.apply(
+                            "row",
+                            [Op::SetRow { module: *m, on: true }, Op::SetBlocks { clip, module: *m, blocks }],
+                        )
+                        .unwrap();
+                    }
+                    let mut r = Runner::new(h.doc(), clip, source, None, &[]).unwrap();
+                    for cycle in [0, 1, 4, 300] {
+                        let want: Vec<(i64, i64, u8, f32)> = crate::effective_notes_at(h.doc(), source, clip, cycle)
+                            .iter()
+                            .map(|n| (n.start.0, n.len.0.min(8 * PPQ - n.start.0).max(1), n.pitch, n.velocity))
+                            .collect();
+                        assert!(!want.is_empty(), "{all:?}");
+                        for step in [23, 960] {
+                            let got = ran(&mut r, cycle, step);
+                            let got: Vec<_> = got.iter().map(|n| (n.start.0, n.len.0, n.pitch, n.velocity)).collect();
+                            assert!(got == want, "{all:?} at {step}, {blocks}:\n{got:?}\n{want:?}");
+                        }
                     }
                 }
             }

@@ -108,6 +108,7 @@ pub fn remove_ops(doc: &Document, p: PlacementId) -> Vec<Op> {
 /// Ops gathered against a scratch copy of the document, so each step sees
 /// what the steps before it did (a module the first moved clip added is
 /// there for the second). The app applies [`Batch::ops`] as one edit.
+#[derive(Debug, Clone)]
 pub struct Batch {
     doc: Document,
     /// The ops so far, in order.
@@ -188,8 +189,8 @@ pub fn track_offset(doc: &Document, t: TrackId, rows: i32) -> Option<TrackId> {
 
 /// Ops that copy placement `p` onto `target` as a new clip playing `span`.
 /// On its own track this is [`copy_ops`]. On another track the copy keeps
-/// the clip's audio, or its note modules (which then play the target's
-/// instrument), and its gain and pan envelopes, now for the target.
+/// the clip's audio, or the notes it plays, written into the target's piano
+/// roll, and its gain and pan envelopes, now for the target.
 pub fn track_copy_ops(
     doc: &Document,
     p: &Placement,
@@ -214,10 +215,11 @@ pub fn track_copy_ops(
     if let Some(a) = &c.audio {
         ops.push(Op::SetClipAudio { clip: id, audio: Some(a.clone()) });
     } else {
-        ops.push(Op::CopyNotes { from: c.id, to: id, patterns: true });
-        for m in sat_modules::clip_sources(doc, c.id) {
-            ops.extend(sat_modules::feed_ops(doc, target, sat_doc::copy_of(m, id)));
-        }
+        let notes = sat_modules::clip_notes(doc, c.id);
+        let mut b = Batch::new(doc);
+        b.push(ops);
+        write_notes(&mut b, target, id, notes);
+        ops = b.ops;
     }
     for (t, points) in &c.envelopes {
         let to = match t {
@@ -230,6 +232,22 @@ pub fn track_copy_ops(
     let pid = PlacementId::new();
     ops.push(Op::AddPlacement { id: pid, clip: id, start: span.start, offset: span.offset, length: span.length });
     Some((id, pid, ops))
+}
+
+/// Writes `notes` into region `clip` of `track`: its piano roll, one that is
+/// added if it has none, plays them there and nothing else does.
+fn write_notes(b: &mut Batch, track: TrackId, clip: ClipId, notes: Vec<sat_doc::Note>) {
+    let Some(zone) = b.doc().tracks.get(&track).and_then(|t| t.source_zone) else { return };
+    let rolls = sat_modules::blocks::makers(b.doc(), track);
+    let roll = rolls.into_iter().find(|m| b.doc().modules[m].kind == sat_modules::PIANO_ROLL).unwrap_or_else(|| {
+        let at = crate::patch::free_pos(b.doc(), zone);
+        let (m, op) = sat_modules::add_module(b.doc(), zone, sat_modules::PIANO_ROLL, at);
+        b.push(vec![op]);
+        m
+    });
+    let ops = sat_modules::wire(b.doc(), roll, clip);
+    b.push(ops);
+    b.push(vec![Op::WritePattern { module: roll, clip, notes: notes.into() }]);
 }
 
 /// Ops that move placement `p` to `span` on `target`. On its own track it
@@ -678,8 +696,7 @@ mod tests {
         let d = h.doc();
         assert_eq!(d.placements[&pid].start, to.start);
         let (from, own) = (sat_modules::clip_sources(d, p.clip), sat_modules::clip_sources(d, id));
-        assert_eq!(own.len(), from.len());
-        assert!(own.iter().all(|m| d.modules[m].clip == Some(id)), "with note modules of its own");
+        assert_eq!(own, from, "on the same modules");
         assert_eq!(sat_modules::clip_notes(d, id), sat_modules::clip_notes(d, p.clip));
     }
 
@@ -859,7 +876,7 @@ mod tests {
         let lanes: Vec<_> =
             crate::automation::track_lanes(&doc, track).into_iter().filter(|l| !l.points.is_empty()).collect();
         for l in &lanes {
-            let clip = d.auto_clips(&l.target).next().expect("a clip per lane");
+            let clip = d.auto_clips(&l.target).next().expect("a region per lane");
             assert!(d.auto_slots.values().any(|x| *x == clip.id), "in its lane's slot");
             assert!(sat_modules::clip_sources(d, clip.id).is_empty(), "plays no notes");
             assert!(!d.clips_on(track).any(|x| x.id == clip.id), "not one of the track's note clips");

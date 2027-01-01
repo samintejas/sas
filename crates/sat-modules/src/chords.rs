@@ -797,28 +797,25 @@ pub fn to_piano_roll(
     let notes = crate::effective_notes(doc, heard, clip);
     let free = doc
         .modules_on(m.zone)
-        .filter(|r| r.kind == crate::PIANO_ROLL && doc.in_clip(r.id, clip))
+        .filter(|r| r.kind == crate::PIANO_ROLL)
         .find(|r| doc.pattern(r.id, clip).is_none_or(|p| p.notes.is_empty()))
         .map(|r| r.id);
     let mut ops = Vec::new();
     let roll = match free {
         Some(r) => r,
         None => {
-            let (id, op) = crate::add_module_in(doc, m.zone, crate::PIANO_ROLL, (m.pos.0, m.pos.1 + 220.0), Some(clip));
+            let (id, op) = crate::add_module(doc, m.zone, crate::PIANO_ROLL, (m.pos.0, m.pos.1 + 220.0));
             ops.push(op);
             id
         }
     };
     ops.push(sat_doc::Op::WritePattern { module: roll, clip, notes: Vector::from(notes) });
     // the roll plays the clip in place of what played it
-    let track = doc.clips.get(&clip)?.track;
-    ops.extend(crate::play_ops(doc, track, roll, clip));
-    if sources.contains(&heard) {
-        match doc.modules[&heard].clip {
-            Some(_) => ops.extend(crate::unplug_ops(doc, heard)),
-            None => ops.push(sat_doc::Op::SetClipSource { clip, module: heard, on: false }),
-        }
+    let mut next = doc.clone();
+    for op in &ops {
+        sat_doc::apply(&mut next, op.clone()).ok()?;
     }
+    ops.extend(crate::wire(&next, roll, clip));
     Some((roll, crate::wires::once(ops)))
 }
 

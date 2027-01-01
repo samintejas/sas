@@ -176,7 +176,7 @@ impl App {
             return "load".into();
         }
         match self.browse_track().filter(|t| self.takes(*t, item)) {
-            Some(_) if matches!(item, Item::Pattern(_)) => "make a clip".into(),
+            Some(_) if matches!(item, Item::Pattern(_)) => "make a region".into(),
             Some(t) => {
                 let name = if t == doc.master { "master" } else { &doc.tracks[&t].name };
                 if name.chars().count() <= 18 { format!("add to {name}") } else { "add to the track".into() }
@@ -629,9 +629,7 @@ impl App {
         let mut made = None;
         match track {
             Some(t) => {
-                let shown = patch::shown_clip(doc, t, self.arrange.selected_clip);
-                if let Some((id, mut ops)) = module_ops(doc, t, kind, setting, after, at, shown, |id| room(doc, t, id))
-                {
+                if let Some((id, mut ops)) = module_ops(doc, t, kind, setting, after, at, |id| room(doc, t, id)) {
                     made = Some(id);
                     if let Some(p) = &plug {
                         ops.extend(hosting::plug_ops(id, p));
@@ -642,8 +640,7 @@ impl App {
             None => {
                 let near = self.arrange.selected_track;
                 self.add_track_with(TrackKind::Track, near, |doc, t| {
-                    let Some((id, mut ops)) =
-                        module_ops(doc, t, kind, setting, None, None, None, |id| room(doc, t, id))
+                    let Some((id, mut ops)) = module_ops(doc, t, kind, setting, None, None, |id| room(doc, t, id))
                     else {
                         return Vec::new();
                     };
@@ -713,7 +710,7 @@ impl App {
             }
             Place::Canvas(t, pos) => {
                 let doc = self.history.doc();
-                if let Some((id, mut ops)) = module_ops(doc, t, SAMPLER, None, None, Some(pos), None, |_| Vec::new()) {
+                if let Some((id, mut ops)) = module_ops(doc, t, SAMPLER, None, None, Some(pos), |_| Vec::new()) {
                     let zone = doc.tracks[&t].instrument_zone;
                     if !doc.audio.contains_key(&file.id) {
                         ops.push(Op::AddAudio { file: file.clone() });
@@ -1033,7 +1030,6 @@ fn module_ops(
     setting: Option<usize>,
     after: Option<ModuleId>,
     at: Option<(f32, f32)>,
-    clip: Option<ClipId>,
     room: impl FnOnce(ModuleId) -> Vec<Op>,
 ) -> Option<(ModuleId, Vec<Op>)> {
     let zone = patch::module_zone(kind);
@@ -1042,13 +1038,12 @@ fn module_ops(
     let (id, mut ops) = if let Some(a) = after {
         const GAP: f32 = 24.0;
         let x = a.pos.0 + patch::card_w(a) as f32 + GAP;
-        let (id, op) = sat_modules::add_module_in(doc, g, kind, (x, a.pos.1), clip);
+        let (id, op) = sat_modules::add_module(doc, g, kind, (x, a.pos.1));
         let mut ops = vec![op];
         // what is to the right makes room, if it is in the way
         let new = sat_doc::Module { id, zone: g, kind: kind.into(), ..a.clone() };
         let step = patch::card_w(&new) as f32 + GAP;
-        let right: Vec<_> =
-            doc.modules_on(g).filter(|m| patch::seen(m, clip) && m.id != a.id && m.pos.0 >= x - GAP).collect();
+        let right: Vec<_> = doc.modules_on(g).filter(|m| m.id != a.id && m.pos.0 >= x - GAP).collect();
         if right.iter().any(|m| m.pos.0 < x + step) {
             ops.extend(right.iter().map(|m| Op::MoveModule { id: m.id, pos: (m.pos.0 + step, m.pos.1) }));
         }
@@ -1057,8 +1052,8 @@ fn module_ops(
     } else if zone == ZoneKind::Fx && at.is_none() {
         sat_modules::fx::insert(doc, g, kind)
     } else {
-        let pos = at.unwrap_or_else(|| patch::free_pos(doc, g, clip));
-        let (id, op) = sat_modules::add_module_in(doc, g, kind, pos, clip);
+        let pos = at.unwrap_or_else(|| patch::free_pos(doc, g));
+        let (id, op) = sat_modules::add_module(doc, g, kind, pos);
         (id, vec![op])
     };
     if let Some(s) = setting {
@@ -1073,7 +1068,7 @@ fn module_ops(
 /// was dropped, else in the first scene with room.
 fn pattern_ops(doc: &Document, i: usize, t: TrackId, place: &Place) -> Option<(ClipId, Vec<Op>)> {
     let bar = sat_ui::song::bar_at(doc, Ticks::ZERO).1;
-    let pos = patch::free_pos(doc, doc.tracks.get(&t)?.source_zone?, None);
+    let pos = patch::free_pos(doc, doc.tracks.get(&t)?.source_zone?);
     let (clip, mut ops) = PATTERNS[i].ops(doc, t, bar, pos)?;
     match place {
         Place::Slot(_, scene) => ops.push(Op::SetSlot { scene: *scene, track: t, clip: Some(clip) }),
@@ -1136,8 +1131,7 @@ mod tests {
         let (mut doc, t) = demo();
         let fx = doc.tracks[&t].fx_zones[0];
         let first = doc.modules_on(fx).find(|m| m.kind == sat_modules::fx::FX_IN).unwrap().id;
-        let (id, ops) =
-            module_ops(&doc, t, sat_modules::fx::CRUSH, None, Some(first), None, None, |_| Vec::new()).unwrap();
+        let (id, ops) = module_ops(&doc, t, sat_modules::fx::CRUSH, None, Some(first), None, |_| Vec::new()).unwrap();
         run(&mut doc, ops);
         let feeds =
             |doc: &Document, to: ModuleId| doc.cables.values().any(|k| k.from.module == first && k.to.module == to);
@@ -1147,7 +1141,7 @@ mod tests {
         // settings come with it
         let s = SETTINGS.iter().position(|s| !s.knobs.is_empty()).unwrap();
         let (id, ops) =
-            module_ops(&doc, t, SETTINGS[s].kind, Some(s), None, Some((40.0, 60.0)), None, |_| Vec::new()).unwrap();
+            module_ops(&doc, t, SETTINGS[s].kind, Some(s), None, Some((40.0, 60.0)), |_| Vec::new()).unwrap();
         run(&mut doc, ops);
         let (k, v) = SETTINGS[s].knobs[0];
         assert_eq!(doc.modules[&id].params.get(k), Some(&v));

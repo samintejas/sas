@@ -23,7 +23,7 @@ fn clicks() -> (History, sat_disk::Pool, ClipId, AudioId) {
     let (t, op) = Op::add_track("drums", None, 0);
     let clip = ClipId::new();
     h.apply(
-        "clip",
+        "region",
         [
             op,
             Op::AddClip {

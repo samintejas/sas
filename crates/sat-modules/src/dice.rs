@@ -60,7 +60,7 @@ pub fn passes(doc: &Document, clip: ClipId) -> u32 {
 fn varies(doc: &Document, clip: &Clip) -> bool {
     let Some(zone) = doc.tracks.get(&clip.track).and_then(|t| t.source_zone) else { return false };
     doc.modules_on(zone)
-        .filter(|m| doc.in_clip(m.id, clip.id))
+        .filter(|m| crate::blocks::enabled(doc, m.id, clip.id))
         .any(|m| crate::reseeds(doc, m.id) || crate::effective_notes(doc, m.id, clip.id).iter().any(|n| n.chance < 1.0))
 }
 
