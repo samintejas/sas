@@ -186,8 +186,7 @@ pub enum Op {
     /// takes it back.
     SetModuleClip { module: ModuleId, clip: Option<ClipId> },
     /// Hands the note modules a track's clips share out to the clips: what
-    /// a project from before clips had their own needs, and a new clip on a
-    /// track that has only modules yet.
+    /// a new clip needs on a track that has only modules yet.
     OwnNotes { track: TrackId, uses: Vector<ClipNotes> },
     /// Gives a clip its own copies of another clip's note modules, next to
     /// those it has; with `patterns`, also what is written on them, and the

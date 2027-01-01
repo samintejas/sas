@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use sat_doc::{Document, Module};
+use sat_doc::Document;
 
 /// The bundle folder states are kept in.
 pub const DIR: &str = "plugins";
@@ -96,26 +96,9 @@ pub fn of(doc: &Document) -> impl Iterator<Item = &str> {
     doc.modules.values().filter_map(|m| m.plugin_state.as_deref())
 }
 
-/// Takes in what `bundle` has for `doc`. Projects from before states had
-/// names keep one per module.
-pub fn open(bundle: &Path, doc: &mut Document) {
-    let dir = bundle.join(DIR);
-    read(&dir, of(doc));
-    let old = |m: &Module| m.plugin.is_some() && m.plugin_state.is_none();
-    let ids: Vec<_> = doc.modules.values().filter(|m| old(m)).map(|m| m.id).collect();
-    for id in ids {
-        let was = dir.join(format!("{id}.{EXT}"));
-        let name = was.exists().then(|| {
-            let new = fresh()?;
-            std::fs::copy(&was, &new)?;
-            keep(&new)
-        });
-        match name {
-            Some(Ok(n)) => doc.modules.get_mut(&id).into_iter().for_each(|m| m.plugin_state = Some(n.clone())),
-            Some(Err(e)) => eprintln!("{}: {e}", was.display()),
-            None => {}
-        }
-    }
+/// Takes in what `bundle` has for `doc`.
+pub fn open(bundle: &Path, doc: &Document) {
+    read(&bundle.join(DIR), of(doc));
 }
 
 /// Removes the states in `bundle` that neither its project, `doc`, nor any
@@ -198,15 +181,10 @@ mod tests {
                 sat_doc::file::write_backup(&bundle, &doc, "1", 5).unwrap();
             }
         }
-        let mut doc = with(&three);
+        let doc = with(&three);
         tidy(&bundle, &doc);
         let left = |s: &str| file_in(&dir, s).exists();
         assert!(left(&one) && !left(&two) && left(&three));
-        // a project from before is read by its module's name
-        std::fs::write(dir.join(format!("{m}.state")), b"four").unwrap();
-        doc.modules.get_mut(&m).unwrap().plugin_state = None;
-        open(&bundle, &mut doc);
-        assert_eq!(doc.modules[&m].plugin_state.as_deref(), Some(name_of(b"four").as_str()));
         // a name that leads elsewhere is nothing
         assert_eq!(file("../../etc/passwd"), None);
         let _ = std::fs::remove_dir_all(&bundle);

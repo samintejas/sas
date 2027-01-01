@@ -77,6 +77,11 @@ pub const fn sync(names: &'static [&'static str]) -> ParamSpec {
     p(SYNC, "", 0.0, names.len() as f32 - 1.0, 0.0, Unit::Choice(names))
 }
 
+/// [`sync`], following the song unless told not to.
+pub const fn synced(names: &'static [&'static str]) -> ParamSpec {
+    ParamSpec { default: 1.0, ..sync(names) }
+}
+
 /// The length, `at` by default.
 pub const fn len(at: &str) -> ParamSpec {
     p(LEN, "length", 0.0, LENGTHS.len() as f32 - 1.0, length(at), Unit::Length)

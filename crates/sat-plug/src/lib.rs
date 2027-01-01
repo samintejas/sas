@@ -137,7 +137,6 @@ pub struct ParamInfo {
     /// Default, 0–1 across its range.
     pub default: f64,
     /// What it was when this was asked.
-    #[serde(default)]
     pub now: f64,
     /// Worth a knob: not hidden, read-only or a bypass switch.
     pub shown: bool,
@@ -150,11 +149,6 @@ pub fn split_spec(spec: &str) -> (&str, Option<&str>) {
         Some((path, id)) if !id.is_empty() => (path, Some(id)),
         _ => (spec, None),
     }
-}
-
-/// Is the plugin `spec` names a VST3 one (rather than CLAP)?
-pub fn is_vst3(spec: &str) -> bool {
-    Path::new(split_spec(spec).0).extension().is_some_and(|x| x.eq_ignore_ascii_case("vst3"))
 }
 
 /// How many frames the audio device asks for at a time, or 0 if unknown:

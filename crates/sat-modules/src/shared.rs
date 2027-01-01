@@ -756,32 +756,6 @@ mod tests {
     }
 
     #[test]
-    fn projects_from_before_named_settings_sound_the_same() {
-        let mut h = History::new(Document::new(1), 100);
-        let (a, b) = (track(&mut h, GROOVE), track(&mut h, SCALE));
-        let zone = h.doc().modules[&b.fx].zone;
-        let (cb, op) = crate::add_module(h.doc(), zone, CHORD_BUILDER, (0.0, 300.0));
-        h.apply("cb", [op, set(b.fx, SHARE, 1.0), set(b.fx, "root", 2.0), set(b.fx, "scale", 3.0)]).unwrap();
-        // as the build before saved it: the knobs are the project's, the
-        // module's own are left over from another time
-        let mut g = groove::named("mpc 16-66").unwrap();
-        g.values.insert("timing".into(), 0.5);
-        h.apply("g", [Op::SetGroove { groove: g }, set(a.fx, "timing", 0.1)]).unwrap();
-        let mut doc = h.doc().clone();
-        doc.old_sharing = true;
-        crate::upgrade::upgrade(&mut doc);
-        let v = crate::effective_notes(&doc, a.fx, a.clip);
-        assert_eq!(v[1].start.0, 240 + 41);
-        assert!(!doc.groove.values.contains_key("timing"));
-        // the chord builder followed the scale module on its track
-        let p = crate::chords::Params::in_doc(&doc, &doc.modules[&cb]);
-        assert_eq!(p.key.label(), "d dorian");
-        let once = doc.clone();
-        crate::upgrade::upgrade(&mut doc);
-        assert_eq!(doc, once);
-    }
-
-    #[test]
     fn a_scale_picked_on_a_turing_is_its_own() {
         let mut h = History::new(Document::new(1), 100);
         let (id, op) = Op::add_track("t", None, 0);

@@ -15,7 +15,7 @@ const RATE: f32 = 44_100.0;
 const FX_RATE: f32 = 32_000.0;
 
 /// The kit's pads, in slice order: note 36 + index plays pad `index`, laid
-/// out on the General MIDI drum notes so the drum sequencer's rows fit.
+/// out on the General MIDI drum notes so the step rows fit.
 pub const KIT: [&str; 16] = [
     "kick",
     "rim",
