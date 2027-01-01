@@ -18,7 +18,7 @@ use serde_json::Value;
 use crate::doc::Document;
 
 /// The schema version this build reads and writes.
-pub const SCHEMA: u32 = 10;
+pub const SCHEMA: u32 = 11;
 const FORMAT: &str = "signals-project";
 const ZSTD_LEVEL: i32 = 3;
 

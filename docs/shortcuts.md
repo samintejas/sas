@@ -146,11 +146,11 @@ and loop with it.
 
 | Do this | What happens |
 |---|---|
-| a track header's automation button, a lane's + and ×, "automate a parameter…" in a header's menu | start a gain lane (or show / hide the track's lanes); pick anything on the track to automate (gain, pan, its macros, or any knob of its instrument and fx modules, each module opening its parameters); remove the lane. A module or macro lane plays wherever no region's cc lane for it is playing |
-| click an automation lane, drag a point, double-click a point | add a breakpoint (snapped to sixteenths; Alt places it freely), move it (its value shows while dragging), delete it; a return's or master's row is its gain lane |
+| a track header's automation button, a lane's + and ×, "automate a parameter…" in a header's menu | start a gain lane (or show / hide the track's lanes); pick anything on the track to automate (gain, pan, its macros, or any knob of its instrument and fx modules, each module opening its parameters); remove the lane. Gain, pan and sends run along the whole song; the lane of a module's knob or a macro belongs to the regions, so what you draw moves, loops, splits and copies with them |
+| click a knob in the patch | open that knob's lane under the track; click it again to close the lane if nothing is drawn in it |
+| click an automation lane (a knob's: inside a region), drag a point, double-click a point | add a breakpoint (snapped to sixteenths; Alt places it freely), move it (its value shows while dragging), delete it; a return's or master's row is its gain lane |
 | shift-click points or shift-drag a box on a lane, then drag or Delete | select several points, move them together (they stay between the points around them), delete them; Esc clears the selection |
 | alt-drag a segment of a lane, right-click a point or segment | bend the curve (up bows it up); a menu to make the segment linear, hold then jump, bent up or down, delete points, select all points, clear or remove the lane |
-| right-click a time selection, a track header or an empty launcher slot: automation to a launcher region | the track's arrangement automation over the range (or the loop) becomes a looping region in the launcher, edited in the piano roll's lane |
 
 ## Piano roll
 
@@ -163,7 +163,7 @@ and loop with it.
 | the quantise button, Q, the quantize page | quantize the selection (all notes when none is selected) to 1/32–1/4 or 1/16 and 1/8 triplets, by a strength, with swing on the off-beats, starts and/or ends, and an optional humanize that loosens timing and velocity afterwards |
 | the lane chooser (vel, pan, gain, and the region's gain and pan envelopes), alt-drag a note stem | edit each note's velocity, pan or gain; alt-drag sets the range around it that a value is picked from every time the note plays (the engine rolls it per play, so loops never repeat exactly) |
 | the dice button (opens the randomize page) | every play: set the selected notes' (or all notes') velocity, pan and gain ranges and chance with sliders; now: scatter velocity, chance, timing (up to a grid step), length, pitch (up to an octave, or seven degrees in key), pan and gain once, in one undo step; double-click a slider to turn it off |
-| the lane chooser's cc row, a cc lane | pick a macro or knob of the track's instrument or fx (the picker lists them by module); its lane belongs to the region and plays wherever the region plays, placed in the arrangement or launched, held flat before its first point and after its last; click to add points, drag them, double-click to delete |
+| the lane chooser's cc row, a cc lane | pick a macro or knob of the track's note modules, instrument or fx (the picker lists them by module); its lane belongs to the region and plays wherever the region plays, placed in the arrangement or launched, held flat before its first point and after its last; click to add points, drag them, double-click to delete |
 
 ## Patch
 

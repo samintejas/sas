@@ -7,10 +7,11 @@ use sat_doc::*;
 use sat_theme::{Rgba, Theme};
 use vello::kurbo::{Point, Rect};
 
+use crate::automation::CurveAt;
 use crate::blockrow::{BlockAt, BlockBox, RegionBox};
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Painter, TextStyle};
-use crate::session::{Col, SessionHit, SessionView};
+use crate::session::{SessionHit, SessionView};
 
 /// Width of the track header column.
 pub const HEADER_W: f64 = 204.0;
@@ -64,9 +65,9 @@ pub struct ArrangeState {
     /// Tracks whose automation lanes are folded away.
     pub hidden_lanes: BTreeSet<TrackId>,
     /// The breakpoint being dragged, shown with its value.
-    pub active_point: Option<(LaneId, usize)>,
-    /// Selected breakpoints: a lane and point indices.
-    pub auto_sel: Option<(LaneId, Vec<usize>)>,
+    pub active_point: Option<(CurveAt, usize)>,
+    /// Selected breakpoints: a curve and point indices.
+    pub auto_sel: Option<(CurveAt, Vec<usize>)>,
     /// Selected blocks in the module rows.
     pub blocks: Vec<BlockAt>,
     /// Where a click in an empty stretch of a module's row was: what is
@@ -458,8 +459,6 @@ pub enum Hit {
     /// The arrow that takes a track (a group: all of it) back to the
     /// arrangement; `None` is the one for the whole song.
     Back(Option<TrackId>),
-    /// The arrow that takes an automation lane back to the arrangement.
-    BackLane(LaneId),
     /// The button above the headers that adds a track.
     AddTrack,
     /// A take lane of an audio clip, at a clip time.
@@ -501,9 +500,9 @@ pub enum Hit {
     LaneRemove(LaneId),
     /// An automation breakpoint.
     AutoPoint {
-        /// Its lane.
-        lane: LaneId,
-        /// Its index in the lane.
+        /// Its curve.
+        at: CurveAt,
+        /// Its index in the curve.
         index: usize,
     },
     /// A block in a module's row.
@@ -524,8 +523,8 @@ pub enum Hit {
     AutoLane {
         /// The track.
         track: TrackId,
-        /// The lane, if it exists.
-        lane: Option<LaneId>,
+        /// The curve, if its lane exists.
+        at: Option<CurveAt>,
         /// Tick under the point.
         tick: Ticks,
         /// Height under the point, 0–1.
@@ -589,7 +588,7 @@ pub struct ArrangeLayout {
     pub regions: Vec<RegionBox>,
     /// Visible blocks in the module rows.
     pub blocks: Vec<BlockBox>,
-    /// Visible automation lanes.
+    /// Visible automation: a lane's curve, or a knob's in each region.
     pub autos: Vec<AutoBox>,
     /// The clip launcher beside the timeline, when shown (below the ruler).
     pub launcher: Option<Rect>,
@@ -607,16 +606,16 @@ pub struct ArrangeLayout {
     px_per_tick: f64,
 }
 
-/// An automation lane on screen.
+/// A curve of automation on screen.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AutoBox {
     /// The track.
     pub track: TrackId,
-    /// The lane (a return's or master's row shows one before it exists).
-    pub lane: Option<LaneId>,
+    /// The curve (a return's or master's row shows one before it exists).
+    pub at: Option<CurveAt>,
     /// What it drives.
     pub target: ParamTarget,
-    /// The timeline part of its row.
+    /// The timeline part of its row, or of one time round a region.
     pub rect: Rect,
     /// Its breakpoints on screen.
     pub points: Vec<Point>,
@@ -843,19 +842,10 @@ impl ArrangeLayout {
             let Some(c) = doc.clips.get(&p.clip) else { continue };
             let track = match st.drag_rows {
                 0 => Some(c.track),
-                _ if c.is_auto() => Some(c.track),
                 n if st.selection.contains(&p.id) => crate::arrange_edit::track_offset(doc, c.track, n),
                 _ => Some(c.track),
             };
-            // an automation clip sits in its parameter's lane
-            let lane = c.auto.as_ref().map(|x| crate::automation::lane_of(doc, x).map(|l| l.id));
-            let Some(row) = layout.rows.iter().find(|r| {
-                Some(r.track) == track
-                    && match lane {
-                        None => r.kind == RowKind::Track,
-                        Some(l) => l.is_some_and(|l| r.kind == RowKind::Lane(l)),
-                    }
-            }) else {
+            let Some(row) = layout.rows.iter().find(|r| Some(r.track) == track && r.kind == RowKind::Track) else {
                 continue;
             };
             let x0 = layout.x_of(p.start);
@@ -863,7 +853,7 @@ impl ArrangeLayout {
             if x1 <= timeline.x0 || x0 >= timeline.x1 {
                 continue;
             }
-            let lanes = if c.is_auto() { 0 } else { take_lanes(doc, row.track) };
+            let lanes = take_lanes(doc, row.track);
             // edge to edge: a hairline to the row below and the clip after
             let bottom = if lanes > 0 { row.y + row.clip_h - 1.0 } else { row.y + row.h - 1.0 };
             let rect = Rect::new(x0, row.y, (x1 - 1.0).max(x0 + 1.0), bottom);
@@ -894,34 +884,43 @@ impl ArrangeLayout {
             layout.regions.extend(regions);
             layout.blocks.extend(blocks);
         }
-        layout.autos = layout
-            .rows
-            .iter()
-            .filter_map(|r| {
-                let (lane, target) = match r.kind {
-                    RowKind::Lane(id) => (Some(id), doc.lanes.get(&id)?.target.clone()),
-                    RowKind::Return | RowKind::Vca | RowKind::Master => {
-                        let target = ParamTarget::Gain(r.track);
-                        (crate::automation::lane_of(doc, &target).map(|l| l.id), target)
-                    }
-                    _ => return None,
+        let mut autos = Vec::new();
+        for r in &layout.rows {
+            let (lane, target) = match r.kind {
+                RowKind::Lane(id) => match doc.lanes.get(&id) {
+                    Some(l) => (Some(id), l.target.clone()),
+                    None => continue,
+                },
+                RowKind::Return | RowKind::Vca | RowKind::Master => {
+                    let target = ParamTarget::Gain(r.track);
+                    (crate::automation::lane_of(doc, &target).map(|l| l.id), target)
+                }
+                _ => continue,
+            };
+            let y = r.y..r.y + r.h - 1.0;
+            let curve = |at: Option<CurveAt>, x0: f64, x1: f64| {
+                let rect = Rect::new(x0, y.start, x1, y.end);
+                let spot = |q: &Breakpoint| {
+                    let pos = crate::automation::pos_of(doc, &target, q.value);
+                    Point::new(layout.x_of(q.tick), crate::automation::y_of(rect, pos))
                 };
-                let rect = Rect::new(timeline.x0, r.y, timeline.x1, r.y + r.h - 1.0);
-                let points = lane
-                    .and_then(|id| doc.lanes.get(&id))
-                    .map(|l| {
-                        l.points
-                            .iter()
-                            .map(|q| {
-                                let pos = crate::automation::pos_of(doc, &target, q.value);
-                                Point::new(layout.x_of(q.tick), crate::automation::y_of(rect, pos))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                Some(AutoBox { track: r.track, lane, target, rect, points })
-            })
-            .collect();
+                let points = at.map(|at| at.points(doc).iter().map(spot).collect()).unwrap_or_default();
+                AutoBox { track: r.track, at, target: target.clone(), rect, points }
+            };
+            if let Some(lane) = lane.filter(|_| crate::automation::in_regions(doc, &target)) {
+                if st.timeline {
+                    for round in crate::automation::rounds(doc, r.track) {
+                        let (x0, x1) = (layout.x_of(round.start), layout.x_of(round.end));
+                        if x1 > timeline.x0 && x0 < timeline.x1 {
+                            autos.push(curve(Some(CurveAt { lane, round: Some(round) }), x0, x1 - 1.0));
+                        }
+                    }
+                }
+            } else {
+                autos.push(curve(lane.map(|lane| CurveAt { lane, round: None }), timeline.x0, timeline.x1));
+            }
+        }
+        layout.autos = autos;
         // clips being dragged to another track draw over what is there
         let lifted = |c: &ClipBox| st.drag_rows != 0 && st.selection.contains(&c.placement);
         clips.sort_by(|a, b| lifted(a).cmp(&lifted(b)).then(a.rect.x0.total_cmp(&b.rect.x0)));
@@ -1027,7 +1026,6 @@ impl ArrangeLayout {
         if self.gutter.contains(pt) {
             return match self.row_at(pt.y) {
                 Some(Row { track, kind: RowKind::Track | RowKind::Group, .. }) => Hit::Back(Some(*track)),
-                Some(Row { kind: RowKind::Lane(id), .. }) => Hit::BackLane(*id),
                 _ => Hit::Nothing,
             };
         }
@@ -1060,16 +1058,6 @@ impl ArrangeLayout {
                     None if session_records(doc, row.track) => SessionHit::Record(row.track, *scene),
                     None => SessionHit::Stop(row.track, *scene),
                 },
-                RowKind::Lane(id) if doc.tracks.get(&row.track).is_some_and(|t| t.kind.has_clips()) => {
-                    let Some(lane) = doc.lanes.get(&id) else { return Hit::Nothing };
-                    match doc.auto_slots.get(&(*scene, lane.target.clone())) {
-                        Some(c) if pt.x < cell.x0 + crate::session::PLAY_W.min(cell.height().max(16.0)) => {
-                            SessionHit::LaneLaunch(id, *scene, *c)
-                        }
-                        Some(c) => SessionHit::Select(*scene, *c),
-                        None => SessionHit::LaneStop(id, *scene),
-                    }
-                }
                 _ => SessionHit::Nothing,
             });
         }
@@ -1133,13 +1121,13 @@ impl ArrangeLayout {
             };
         }
         if let Some(a) = self.autos.iter().find(|a| a.rect.contains(pt)) {
-            if let Some(lane) = a.lane
+            if let Some(at) = a.at
                 && let Some(index) = a.points.iter().position(|q| (*q - pt).hypot() <= POINT_GRAB)
             {
-                return Hit::AutoPoint { lane, index };
+                return Hit::AutoPoint { at, index };
             }
             let pos = crate::automation::pos_at(a.rect, pt.y);
-            return Hit::AutoLane { track: a.track, lane: a.lane, tick: self.tick_at(pt.x), pos };
+            return Hit::AutoLane { track: a.track, at: a.at, tick: self.tick_at(pt.x), pos };
         }
         if self.headers.contains(pt)
             && let Some(r) = self.rows.iter().find(|r| (pt.y - (r.y + r.h)).abs() <= ROW_EDGE_GRAB)
@@ -1400,9 +1388,6 @@ fn draw_gutter(p: &mut Painter<'_>, th: &Theme, doc: &Document, session: &Sessio
             let r = Rect::new(l.gutter.x0, row.y, l.gutter.x1, row.y + row.h - 1.0);
             let on = match row.kind {
                 RowKind::Track | RowKind::Group => session.away(doc, row.track),
-                RowKind::Lane(id) => doc.lanes.get(&id).is_some_and(|x| {
-                    session.lanes.contains_key(&x.target) || session.lane_queued.contains_key(&x.target)
-                }),
                 _ => false,
             };
             if on {
@@ -1561,7 +1546,6 @@ pub fn draw(
         for cb in l.clips.iter().filter(|c| shown(c.rect)) {
             match (&doc.clips.get(&cb.clip).and_then(|c| c.audio.as_ref()), &tempo) {
                 (Some(a), Some(tempo)) => draw_audio_clip(p, th, doc, st, l, cb, a, tempo, sounds),
-                _ if doc.clips.get(&cb.clip).is_some_and(|c| c.is_auto()) => draw_auto_clip(p, th, doc, st, l, cb),
                 _ => draw_clip(p, th, doc, st, l, cb),
             }
         }
@@ -1572,15 +1556,14 @@ pub fn draw(
         }
         draw_time_sel(p, th, st, l);
         // a track playing the session greys out its arrangement clips, and
-        // a lane playing a launched automation clip its automation clips
-        let silenced = |cl: &Clip| match &cl.auto {
-            Some(x) => session.lanes.contains_key(x) || session.auto.contains(&cl.track),
-            None => session.following.contains(&cl.track),
-        };
+        // their automation where the launched one's plays instead
         for cb in &l.clips {
-            if doc.clips.get(&cb.clip).is_some_and(silenced) {
+            if doc.clips.get(&cb.clip).is_some_and(|c| session.following.contains(&c.track)) {
                 p.rect(cb.rect, th.c.bg_base.alpha(0.6));
             }
+        }
+        for a in l.autos.iter().filter(|a| session.auto.contains(&a.track)) {
+            p.rect(a.rect, th.c.bg_base.alpha(0.6));
         }
         // playhead
         let x = l.x_of(tr.playhead);
@@ -1742,7 +1725,7 @@ fn draw_row(
                     let y = row.y + 1.0 + band * i as f64;
                     let col = th.track(doc.tracks[k].color.0).mix(c.bg_base, 0.85);
                     for pl in doc.placements.values() {
-                        if doc.clips.get(&pl.clip).is_some_and(|cl| cl.track == *k && !cl.is_auto()) {
+                        if doc.clips.get(&pl.clip).is_some_and(|cl| cl.track == *k) {
                             let (x0, x1) = (l.x_of(pl.start), l.x_of(pl.start + pl.length));
                             p.rect(Rect::new(x0, y, x1 - 1.0, y + h), col);
                         }
@@ -1760,9 +1743,20 @@ fn draw_row(
             });
         }
         _ => {
-            if let Some(a) = l.autos.iter().find(|a| (a.rect.y0 - row.y).abs() < 0.5) {
-                p.clip(lane.intersect(l.timeline), |p| draw_automation(p, th, doc, st, a));
-            }
+            p.clip(lane.intersect(l.timeline), |p| {
+                // between the regions a knob is where it was set
+                if let RowKind::Lane(id) = row.kind
+                    && let Some(x) = doc.lanes.get(&id).filter(|x| crate::automation::in_regions(doc, &x.target))
+                    && let Some(v) = doc.base_value(&x.target)
+                {
+                    let r = Rect::new(l.timeline.x0, row.y, l.timeline.x1, row.y + row.h - 1.0);
+                    let y = crate::automation::y_of(r, crate::automation::pos_of(doc, &x.target, v));
+                    p.polyline(&[Point::new(r.x0, y), Point::new(r.x1, y)], 1.0, c.text_secondary.alpha(0.35));
+                }
+                for a in l.autos.iter().filter(|a| (a.rect.y0 - row.y).abs() < 0.5) {
+                    draw_automation(p, th, doc, st, a);
+                }
+            });
         }
     }
     p.hline(hr.x0, lane.x1, hr.y1 - 1.0, c.border_subtle);
@@ -1796,7 +1790,7 @@ fn draw_launcher(
             let name = doc.scenes.iter().find(|s| s.id == *id).map_or("", |s| s.name.as_str());
             let clips: Vec<(TrackId, ClipId)> =
                 doc.slots.iter().filter(|((s, _), _)| s == id).map(|((_, t), c)| (*t, *c)).collect();
-            let on = !clips.is_empty() && clips.iter().all(|(t, c)| session.plays(Col::Track(*t), Some(*id), *c));
+            let on = !clips.is_empty() && clips.iter().all(|(t, c)| session.plays(*t, Some(*id), *c));
             let tri = Rect::from_center_size((h.x0 + 11.0, h.center().y), (9.0, 9.0));
             icons::draw(p, Icon::Play, tri, if on { c.accent_primary } else { c.text_secondary });
             p.text_fit(h.x0 + 22.0, h.center().y, name, &TextStyle::mono(11.0, c.text_strong), h.width() - 26.0);
@@ -1808,7 +1802,7 @@ fn draw_launcher(
         icons::draw(p, Icon::Plus, Rect::from_center_size(a.center(), (11.0, 11.0)), c.text_secondary);
     }
     if let Some(s) = l.stop_all {
-        let any = !session.playing.is_empty() || !session.lanes.is_empty();
+        let any = !session.playing.is_empty();
         let sq = Rect::from_center_size(s.center(), (7.0, 7.0));
         p.rect(sq, if any { c.text_max } else { c.text_disabled });
     }
@@ -1828,13 +1822,12 @@ fn draw_launcher(
                         let Some(cell) = l.slot_rect(row, i) else { continue };
                         let clip = doc.slots.get(&(*scene, row.track)).and_then(|id| doc.clips.get(id));
                         let recording = session.recording.is_some_and(|(t, s, _)| t == row.track && s == *scene);
-                        let col = Col::Track(row.track);
                         let scene = *scene;
                         let linked = clip.is_some_and(|c| crate::session::slots_of(doc, c.id) > 1);
                         let typing = clip.and_then(|c| st.typing(Rename::Clip(c.id)));
                         let live = clip.is_some_and(|c| sat_modules::live::clip_is_live(doc, c.id));
                         let slot = crate::session::Slot {
-                            col,
+                            track: row.track,
                             scene,
                             clip,
                             follows,
@@ -1854,7 +1847,7 @@ fn draw_launcher(
                             let y0 = if tall { cell.center().y + 8.0 } else { cell.y0 + 2.0 };
                             let env = Rect::new(x0, y0, cell.x1 - 4.0, cell.y1 - 3.0);
                             let len = clip.length.0.max(1) as f64;
-                            let ink = if session.plays(col, Some(scene), clip.id) {
+                            let ink = if session.plays(row.track, Some(scene), clip.id) {
                                 th.on_color
                             } else {
                                 c.text_max.alpha(if tall { 1.0 } else { 0.45 })
@@ -1866,40 +1859,21 @@ fn draw_launcher(
                     }
                 }
                 RowKind::Lane(id) if doc.tracks.get(&row.track).is_some_and(|t| t.kind.has_clips()) => {
+                    // the knob's curve in each slot's region
                     let Some(lane) = doc.lanes.get(&id) else { continue };
                     for (i, (scene, _)) in l.scene_heads.iter().enumerate() {
                         let Some(cell) = l.slot_rect(row, i) else { continue };
-                        let clip = doc.auto_slots.get(&(*scene, lane.target.clone())).and_then(|id| doc.clips.get(id));
-                        let col = Col::Lane(&lane.target);
-                        let linked = clip.is_some_and(|c| crate::session::slots_of(doc, c.id) > 1);
-                        let typing = clip.and_then(|c| st.typing(Rename::Clip(c.id)));
-                        let slot = crate::session::Slot {
-                            col,
-                            scene: *scene,
-                            clip,
-                            follows: false,
-                            blink,
-                            armed: false,
-                            recording: false,
-                            live: false,
-                            linked,
-                            typing: typing.as_deref(),
+                        let clip = doc.slots.get(&(*scene, row.track)).and_then(|id| doc.clips.get(id));
+                        let Some((clip, pts)) = clip.and_then(|c| Some((c, c.envelopes.get(&lane.target)?))) else {
+                            continue;
                         };
-                        crate::session::draw_slot(p, th, session, st.selected_clip, tr, &slot, cell);
-                        // the clip's curve, behind its name
-                        if let Some(clip) = clip {
-                            let x0 = cell.x0 + crate::session::PLAY_W.min(cell.height().max(16.0)) + 3.0;
-                            let env = Rect::new(x0, cell.y0 + 3.0, cell.x1 - 3.0, cell.y1 - 3.0);
-                            let len = clip.length.0.max(1) as f64;
-                            let ink = if session.plays(col, Some(*scene), clip.id) {
-                                th.on_color
-                            } else {
-                                c.text_max.alpha(0.55)
-                            };
-                            p.clip(env, |p| {
-                                draw_envelopes(p, doc, clip, env, |ct| env.x0 + ct / len * env.width(), 0.0, len, ink)
-                            });
-                        }
+                        let on = session.plays(row.track, Some(*scene), clip.id);
+                        p.rect(cell, th.track(clip.color.0).mix(c.bg_base, if on { 0.5 } else { 0.25 }));
+                        let len = clip.length.0.max(1) as f64;
+                        let x_of = |ct: f64| cell.x0 + ct / len * cell.width();
+                        p.clip(cell, |p| {
+                            draw_envelope(p, doc, clip, (&lane.target, pts), cell, x_of, 0.0, len, c.text_max)
+                        });
                     }
                 }
                 RowKind::Module(m) => {
@@ -1909,7 +1883,7 @@ fn draw_launcher(
                         let Some(clip) = doc.slots.get(&(*scene, row.track)).and_then(|id| doc.clips.get(id)) else {
                             continue;
                         };
-                        let on = session.plays(Col::Track(row.track), Some(*scene), clip.id);
+                        let on = session.plays(row.track, Some(*scene), clip.id);
                         let col = th.track(clip.color.0).mix(c.bg_base, if on { 1.0 } else { 0.5 });
                         let k = cell.width() / clip.length.0.max(1) as f64;
                         for b in clip.blocks.get(&m).into_iter().flatten() {
@@ -1928,7 +1902,7 @@ fn draw_launcher(
                         for (k, t) in kids.iter().enumerate() {
                             let x = cell.x0 + 22.0 + k as f64 * w;
                             if let Some(clip) = doc.slots.get(&(*scene, *t)).and_then(|id| doc.clips.get(id)) {
-                                let on = session.plays(Col::Track(*t), Some(*scene), clip.id);
+                                let on = session.plays(*t, Some(*scene), clip.id);
                                 let col = th.track(clip.color.0).alpha(if on { 1.0 } else { 0.55 });
                                 p.rect(Rect::new(x, cell.center().y - 2.5, x + w - 2.0, cell.center().y + 2.5), col);
                             }
@@ -1950,27 +1924,33 @@ fn draw_launcher(
     });
 }
 
-/// Draws a lane: its curve between breakpoints and, outside them, the
-/// target's own value (which plays there), dimmed.
+/// Draws a curve of automation. In a lane the target's own value plays
+/// outside its breakpoints, dimmed; in a region, which is tinted, the first
+/// and last are held to its edges.
 fn draw_automation(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState, a: &AutoBox) {
     use crate::automation::{fmt_value, pos_of, y_of};
     let c = &th.c;
     let r = a.rect;
     let base = doc.base_value(&a.target).map(|v| y_of(r, pos_of(doc, &a.target, v)));
-    let lane = a.lane.and_then(|id| doc.lanes.get(&id));
-    let points: Vec<&Breakpoint> = lane.map(|l| l.points.iter().collect()).unwrap_or_default();
+    let points = a.at.map(|at| at.points(doc)).unwrap_or_default();
     let dim = c.text_secondary.alpha(0.7);
+    let round = a.at.and_then(|at| at.round);
+    if let Some(clip) = round.and_then(|r| doc.clips.get(&r.clip)) {
+        p.rect(r, th.track(clip.color.0).mix(c.bg_base, if points.is_empty() { 0.12 } else { 0.28 }));
+    }
     let (Some(first), Some(last)) = (a.points.first(), a.points.last()) else {
         if let Some(y) = base {
             p.polyline(&[Point::new(r.x0, y), Point::new(r.x1, y)], 1.0, dim);
         }
         return;
     };
-    if let Some(y) = base {
+    let mut line = vec![*first];
+    if round.is_some() {
+        line.insert(0, Point::new(r.x0.min(first.x), first.y));
+    } else if let Some(y) = base {
         p.polyline(&[Point::new(r.x0, y), Point::new(first.x, y)], 1.0, dim);
         p.polyline(&[Point::new(last.x, y), Point::new(r.x1, y)], 1.0, dim);
     }
-    let mut line = vec![*first];
     for (i, w) in a.points.windows(2).enumerate() {
         let (q0, q1) = (w[0], w[1]);
         match points.get(i).map(|b| b.curve) {
@@ -1985,15 +1965,21 @@ fn draw_automation(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &Arrange
             _ => line.push(q1),
         }
     }
-    p.polyline(&line, 1.25, c.text_strong);
+    if round.is_some() {
+        line.push(Point::new(r.x1.max(last.x), last.y));
+        // (what is trimmed off the region does not show)
+        p.clip(r, |p| p.polyline(&line, 1.25, c.text_strong));
+    } else {
+        p.polyline(&line, 1.25, c.text_strong);
+    }
     if let Some(b) = st.auto_box.filter(|b| b.overlaps(r)) {
         let b = b.intersect(r);
         p.rect(b, c.accent_primary.alpha(0.12));
         p.rrect_stroke(b, 0.0, 1.0, c.accent_primary_border);
     }
-    for (i, q) in a.points.iter().enumerate() {
-        let active = st.active_point.is_some_and(|(id, k)| Some(id) == a.lane && k == i);
-        let picked = st.auto_sel.as_ref().is_some_and(|(id, v)| Some(*id) == a.lane && v.contains(&i));
+    for (i, q) in a.points.iter().enumerate().filter(|(_, q)| q.x >= r.x0 - 1.0 && q.x <= r.x1 + 2.0) {
+        let active = st.active_point.is_some_and(|(at, k)| Some(at) == a.at && k == i);
+        let picked = st.auto_sel.as_ref().is_some_and(|(at, v)| Some(*at) == a.at && v.contains(&i));
         let (rad, fill) = if active || picked { (4.0, c.accent_primary) } else { (3.0, c.bg_base) };
         p.circle(*q, rad, fill);
         p.circle_stroke(*q, rad, 1.2, if active || picked { c.accent_primary } else { c.text_strong });
@@ -2117,43 +2103,6 @@ fn draw_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState,
     draw_selection(p, th, st, cb);
 }
 
-/// Draws an automation clip placed in its lane's row: a tinted box with
-/// its curve across it (repeating as it loops) and its name in the corner.
-fn draw_auto_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState, l: &ArrangeLayout, cb: &ClipBox) {
-    let c = &th.c;
-    let Some(clip) = doc.clips.get(&cb.clip) else { return };
-    let Some(pl) = doc.placements.get(&cb.placement) else { return };
-    let col = th.track(clip.color.0);
-    let r = cb.rect;
-    p.rect(r, col.mix(c.bg_base, 0.3));
-    p.clip(r, |p| {
-        let len = clip.length.0.max(1);
-        let mut k = (pl.offset.0 / len + 1) * len;
-        while k < pl.offset.0 + pl.length.0 {
-            let x = l.x_of(pl.start + Ticks(k - pl.offset.0));
-            p.vline(x, r.y0, r.y1, col.alpha(0.45));
-            k += len;
-        }
-        let body = Rect::new(r.x0 + 1.0, r.y0 + 3.0, r.x1 - 1.0, r.y1 - 3.0);
-        draw_envelopes(
-            p,
-            doc,
-            clip,
-            body,
-            |ct| {
-                let k = if clip.looped { ct } else { ct.min(clip.length.0 as f64) };
-                l.x_of_f((pl.start.0 - pl.offset.0) as f64 + k)
-            },
-            pl.offset.0 as f64,
-            (pl.offset.0 + pl.length.0) as f64,
-            c.text_max,
-        );
-        let name = st.typing(Rename::Clip(clip.id)).unwrap_or_else(|| clip.name.clone());
-        p.text_fit(r.x0 + 5.0, r.y0 + 8.0, &name, &TextStyle::mono(10.0, c.text_strong), r.width() - 10.0);
-    });
-    draw_selection(p, th, st, cb);
-}
-
 /// A clip row this tall (px) shows more: the clip's length, notes with
 /// their velocity, octave lines and its automation.
 pub const TALL_CLIP_H: f64 = 84.0;
@@ -2172,36 +2121,47 @@ pub(crate) fn draw_envelopes(
     to: f64,
     ink: Rgba,
 ) {
-    let len = clip.length.0.max(1) as f64;
     for (i, (target, pts)) in clip.envelopes.iter().enumerate().take(3) {
-        if pts.is_empty() {
-            continue;
-        }
-        let pos = |v: f32| crate::automation::pos_of(doc, target, v);
-        let y = |v: f32| crate::automation::y_of(body, pos(v));
-        let mut line = Vec::new();
-        // each loop pass of the clip repeats its envelope
-        let mut pass = (from / len).floor();
-        while pass * len < to {
-            let base = pass * len;
-            let first = pts[0];
-            let last = pts[pts.len() - 1];
-            line.push(Point::new(x_of(base.max(from)), y(first.value)));
-            for q in pts.iter() {
-                let ct = base + q.tick.0 as f64;
-                if ct >= from && ct <= to {
-                    line.push(Point::new(x_of(ct), y(q.value)));
-                }
-            }
-            line.push(Point::new(x_of((base + len).min(to)), y(last.value)));
-            if !clip.looped {
-                break;
-            }
-            pass += 1.0;
-        }
-        let a = if i == 0 { 0.85 } else { 0.4 };
-        p.polyline(&line, 1.2, ink.alpha(a));
+        let ink = ink.alpha(if i == 0 { 0.85 } else { 0.4 });
+        draw_envelope(p, doc, clip, (target, pts), body, &x_of, from, to, ink);
     }
+}
+
+/// Draws one of a clip's envelopes, as [`draw_envelopes`] does.
+#[allow(clippy::too_many_arguments)]
+fn draw_envelope(
+    p: &mut Painter<'_>,
+    doc: &Document,
+    clip: &Clip,
+    (target, pts): (&ParamTarget, &im::Vector<Breakpoint>),
+    body: Rect,
+    x_of: impl Fn(f64) -> f64,
+    from: f64,
+    to: f64,
+    ink: Rgba,
+) {
+    let (Some(first), Some(last)) = (pts.front(), pts.back()) else { return };
+    let len = clip.length.0.max(1) as f64;
+    let y = |v: f32| crate::automation::y_of(body, crate::automation::pos_of(doc, target, v));
+    let mut line = Vec::new();
+    // each loop pass of the clip repeats its envelope
+    let mut pass = (from / len).floor();
+    while pass * len < to {
+        let base = pass * len;
+        line.push(Point::new(x_of(base.max(from)), y(first.value)));
+        for q in pts.iter() {
+            let ct = base + q.tick.0 as f64;
+            if ct >= from && ct <= to {
+                line.push(Point::new(x_of(ct), y(q.value)));
+            }
+        }
+        line.push(Point::new(x_of((base + len).min(to)), y(last.value)));
+        if !clip.looped {
+            break;
+        }
+        pass += 1.0;
+    }
+    p.polyline(&line, 1.2, ink);
 }
 
 /// The song sections in the ruler's section lane: coloured tabs with their

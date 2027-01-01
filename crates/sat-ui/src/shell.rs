@@ -224,8 +224,6 @@ pub struct Frame<'a> {
     pub drag_clip: Option<DragClip>,
     /// Something dragged out of the browser.
     pub drag_item: Option<crate::browser::DragItem>,
-    /// The automation clip editor's point being dragged.
-    pub auto_point: Option<usize>,
     /// Whether stretched audio is still being rendered.
     pub stretching: bool,
     /// An open right-click menu.
@@ -247,8 +245,6 @@ pub struct Drawn {
     pub roll: Option<RollGeom>,
     /// The audio clip editor, when the selected clip is an audio clip.
     pub audio: Option<crate::audio_edit::AudioEditLayout>,
-    /// The automation clip editor, when the selected clip is one.
-    pub auto: Option<crate::auto_edit::AutoEditLayout>,
     /// The step editor, when the clip's source is a euclid.
     pub steps: Option<StepGeom>,
     /// The chord builder's editor, when the clip's source is one.
@@ -510,7 +506,6 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
     let mut ql = None;
     let mut rl = None;
     let mut ae = None;
-    let mut au = None;
     let mut sg = None;
     let mut cg = None;
     let mut br = None;
@@ -519,15 +514,8 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
             PanelView::Clip => {
                 let clip = f.arrange.selected_clip;
                 let audio = clip.filter(|c| f.doc.clips.get(c).is_some_and(|c| c.audio.is_some()));
-                let auto = clip.filter(|c| f.doc.clips.get(c).is_some_and(|c| c.is_auto()));
                 let pick = f.arrange.panel_source;
                 match clip.and_then(|c| steps::source(f.doc, c, pick)).map(|(_, e)| e) {
-                    _ if auto.is_some() => {
-                        au = auto.and_then(|c| {
-                            let active = f.auto_point;
-                            crate::auto_edit::draw(p, th, f.doc, c, f.session, &f.transport, active, sl.panel)
-                        })
-                    }
                     _ if audio.is_some() => {
                         ae = audio
                             .and_then(|c| crate::audio_edit::draw(p, th, f.doc, c, f.sounds, f.stretching, sl.panel))
@@ -586,7 +574,6 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
         quick: ql,
         roll: rl,
         audio: ae,
-        auto: au,
         steps: sg,
         chords: cg,
         grid: gl,

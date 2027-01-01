@@ -146,7 +146,7 @@ fn the_toolbar_shows_the_launcher_the_timeline_or_both() {
 }
 
 #[test]
-fn arrows_back_to_the_arrangement_for_the_song_a_group_a_track_and_a_lane() {
+fn arrows_back_to_the_arrangement_for_the_song_a_group_and_a_track() {
     let (d, l) = layout();
     assert_eq!(l.hit(l.back_all.center()), Hit::Back(None));
     assert_eq!(l.hit(l.add_track.center()), Hit::AddTrack);
@@ -155,7 +155,6 @@ fn arrows_back_to_the_arrangement_for_the_song_a_group_a_track_and_a_lane() {
         let hit = l.hit(Point::new(x, row.y + row.h / 2.0));
         match row.kind {
             RowKind::Track | RowKind::Group => assert_eq!(hit, Hit::Back(Some(row.track))),
-            RowKind::Lane(id) => assert_eq!(hit, Hit::BackLane(id)),
             _ => assert_eq!(hit, Hit::Nothing),
         }
     }
@@ -166,7 +165,7 @@ fn arrows_back_to_the_arrangement_for_the_song_a_group_a_track_and_a_lane() {
     assert!(!s.away(&d.doc, group));
     s.following.insert(kid);
     assert!(s.away(&d.doc, group) && s.away(&d.doc, kid) && s.any_launcher());
-    s.forget(&sat_ui::session::ColKey::Track(kid));
+    s.forget(kid);
     assert!(!s.away(&d.doc, group) && !s.any_launcher());
 }
 

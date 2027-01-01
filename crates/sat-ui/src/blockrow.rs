@@ -202,7 +202,7 @@ impl<'a> Edit<'a> {
             Plays::From(f) => Ticks(f.0 + t.0 - a.0),
         };
         let mut out = Vec::new();
-        let here = |p: &&Placement| self.doc.clips.get(&p.clip).is_some_and(|c| c.track == self.track && !c.is_auto());
+        let here = |p: &&Placement| self.doc.clips.get(&p.clip).is_some_and(|c| c.track == self.track);
         let mut all: Vec<&Placement> = self.doc.placements.values().filter(here).collect();
         all.sort_by_key(|p| (Some(p.id) != home, p.start, p.id));
         for p in all {
@@ -374,7 +374,7 @@ pub fn gap_at(doc: &Document, module: ModuleId, t: Ticks) -> Option<(Ticks, Tick
     let track = track_of(doc, module)?;
     let notes = has_notes(doc, module);
     let p = doc.placements.values().find(|p| {
-        let c = doc.clips.get(&p.clip).filter(|c| c.track == track && !c.is_auto());
+        let c = doc.clips.get(&p.clip).filter(|c| c.track == track);
         c.is_some_and(|c| !notes || blocks::plays_notes(c)) && p.start <= t && t < p.start + p.length
     })?;
     let c = &doc.clips[&p.clip];
@@ -438,7 +438,7 @@ pub(crate) fn boxes(
     let (mut regions, mut out) = (Vec::new(), Vec::new());
     let notes = has_notes(doc, module);
     for p in doc.placements.values() {
-        let Some(c) = doc.clips.get(&p.clip).filter(|c| c.track == track && !c.is_auto()) else { continue };
+        let Some(c) = doc.clips.get(&p.clip).filter(|c| c.track == track) else { continue };
         if notes && !blocks::plays_notes(c) {
             continue;
         }

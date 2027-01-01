@@ -121,7 +121,7 @@ fn a_launch_taken_back_leaves_what_plays_alone() {
         run.play(BLOCK);
         run.send(c.launches(track, None, BEAT as i64));
         if cancel {
-            run.send(c.cancel(track, None));
+            run.send(c.cancel(track));
         }
         run.play(BEAT * 2)
     };

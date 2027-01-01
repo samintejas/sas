@@ -125,8 +125,8 @@ fn a_clip_lane_drives_its_parameter_where_the_clip_plays() {
 }
 
 #[test]
-fn an_arrangement_lane_drives_a_module_parameter_where_no_clip_lane_plays() {
-    use sat_doc::{Breakpoint, Curve, LaneId, Op, ParamTarget};
+fn a_curve_along_the_song_drives_a_module_parameter_in_every_region() {
+    use sat_doc::{Breakpoint, Curve, ParamTarget};
     let peak = |x: &[f32]| x.iter().fold(0f32, |m, v| m.max(v.abs()));
     let bar = (60.0 / 124.0 * 4.0 * SR) as usize;
     let lane = |db: Option<f32>| {
@@ -136,11 +136,10 @@ fn an_arrangement_lane_drives_a_module_parameter_where_no_clip_lane_plays() {
         let vo =
             d.doc.modules.values().find(|m| m.zone == grid && m.kind == sat_modules::instrument::VOICE_OUT).unwrap().id;
         if let Some(db) = db {
-            let id = LaneId::new();
             let target = ParamTarget::Module { module: vo, param: "level".into() };
             let pts = vec![Breakpoint { tick: Ticks::ZERO, value: db, curve: Curve::Linear }];
             let mut h = sat_doc::History::new(d.doc.clone(), 4);
-            h.apply("lane", vec![Op::AddLane { id, target }, Op::SetLanePoints { id, points: pts.into() }]).unwrap();
+            h.apply("curve", sat_ui::automation::along_song(&d.doc, &target, &pts)).unwrap();
             d.doc = h.doc().clone();
         }
         let (l, _) = sat_compile::render_track(&d.doc, d.sounds.sounds(), SR, clip.track).unwrap();
@@ -148,5 +147,5 @@ fn an_arrangement_lane_drives_a_module_parameter_where_no_clip_lane_plays() {
     };
     let (plain, quiet) = (lane(None), lane(Some(-60.0)));
     assert!(plain > 0.05, "the bass plays");
-    assert!(quiet < plain * 0.05, "the arrangement lane holds it at -60 dB: {quiet} vs {plain}");
+    assert!(quiet < plain * 0.05, "the curve holds it at -60 dB: {quiet} vs {plain}");
 }

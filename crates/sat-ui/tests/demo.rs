@@ -72,10 +72,10 @@ fn the_demo_shows_off_the_toolbox() {
     assert_eq!(doc.modules.values().filter(|m| !m.slices.is_empty()).count(), 2);
     // cc lanes on clips, arrangement lanes with curves
     let cc = doc.clips.values().flat_map(|c| c.envelopes.keys()).filter(|t| matches!(t, ParamTarget::Module { .. }));
-    assert!(cc.count() >= 3);
+    assert!(cc.count() >= 8);
     let module_lanes: Vec<_> = doc.lanes.values().filter(|l| matches!(l.target, ParamTarget::Module { .. })).collect();
     assert!(module_lanes.len() >= 5);
-    assert!(module_lanes.iter().flat_map(|l| l.points.iter()).any(|p| matches!(p.curve, Curve::Bend(_))));
+    assert!(doc.clips.values().flat_map(|c| c.envelopes.values().flatten()).any(|p| matches!(p.curve, Curve::Bend(_))));
     // notes that roll a new velocity, pan or chance each time
     let rolled =
         doc.patterns.values().flat_map(|p| p.notes.iter()).filter(|n| n.expr.random() || n.chance < 1.0).count();

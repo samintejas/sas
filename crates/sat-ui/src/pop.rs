@@ -99,7 +99,7 @@ pub fn layout(doc: &Document, v: &PopView, pick: Option<ModuleId>, window: Rect)
         Pop::Clip(id) => {
             let clip = doc.clips.get(&id)?;
             let captures = crate::panel::panel_source(doc, id, pick)
-                .filter(|_| clip.audio.is_none() && !clip.is_auto())
+                .filter(|_| clip.audio.is_none())
                 .filter(|m| doc.modules.get(m).is_some_and(|m| m.kind != sat_modules::PIANO_ROLL));
             let grooves = sat_modules::groove::commit(doc, id).is_some();
             let last = 2.0 + f64::from(captures.is_some());

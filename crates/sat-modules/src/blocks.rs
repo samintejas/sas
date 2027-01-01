@@ -55,9 +55,9 @@ fn is_modulator(kind: &str) -> bool {
     [LFO, RANDOM, CLOCK, STEPS, FOLLOWER].contains(&kind)
 }
 
-/// Does `c` play notes (it is not an audio or an automation clip)?
+/// Does `c` play notes (it is not an audio clip)?
 pub fn plays_notes(c: &Clip) -> bool {
-    c.audio.is_none() && !c.is_auto()
+    c.audio.is_none()
 }
 
 /// The note makers of `track`, from the left.
@@ -91,7 +91,7 @@ pub fn sounds(doc: &Document, module: ModuleId, clip: ClipId) -> bool {
 /// module, those that play notes.
 fn regions(doc: &Document, track: TrackId, module: ModuleId) -> Vec<ClipId> {
     let notes = doc.modules.get(&module).is_some_and(|m| is_note_module(doc, m));
-    doc.clips_on(track).filter(|c| !c.is_auto() && (!notes || plays_notes(c))).map(|c| c.id).collect()
+    doc.clips_on(track).filter(|c| !notes || plays_notes(c)).map(|c| c.id).collect()
 }
 
 /// Ops that give `module` a row if it has none, with a block over every
@@ -320,8 +320,8 @@ fn rows(before: Option<&Document>, doc: &Document, likely: Option<ClipId>) -> Ve
 /// the same track), and if that says nothing of notes, the track's piano
 /// roll, else its first maker.
 fn furnish(doc: &Document, clip: ClipId, like: Option<ClipId>) -> Vec<Op> {
-    let Some(c) = doc.clips.get(&clip).filter(|c| !c.is_auto() && c.blocks.is_empty()) else { return Vec::new() };
-    let like = like.and_then(|l| doc.clips.get(&l)).filter(|l| l.track == c.track && l.id != clip && !l.is_auto());
+    let Some(c) = doc.clips.get(&clip).filter(|c| c.blocks.is_empty()) else { return Vec::new() };
+    let like = like.and_then(|l| doc.clips.get(&l)).filter(|l| l.track == c.track && l.id != clip);
     let note = |m: &ModuleId| doc.modules.get(m).is_some_and(|m| is_note_module(doc, m));
     let mut on: Vec<ModuleId> = like.map(|l| l.blocks.keys().copied().collect()).unwrap_or_default();
     on.retain(|m| plays_notes(c) || !note(m));

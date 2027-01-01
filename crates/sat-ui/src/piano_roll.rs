@@ -902,7 +902,8 @@ pub const SENDS: &str = "sends";
 /// for, as (target or heading, label), in picker order.
 pub fn cc_targets(doc: &Document, track: TrackId) -> Vec<(Option<ParamTarget>, String)> {
     let Some(tr) = doc.tracks.get(&track) else { return Vec::new() };
-    let grids: Vec<ZoneId> = tr.instrument_zone.into_iter().chain(tr.fx_zones.iter().copied()).collect();
+    let grids: Vec<ZoneId> =
+        tr.source_zone.into_iter().chain(tr.instrument_zone).chain(tr.fx_zones.iter().copied()).collect();
     let mut out = Vec::new();
     let macros: Vec<(ParamTarget, String)> = grids
         .iter()
@@ -922,7 +923,10 @@ pub fn cc_targets(doc: &Document, track: TrackId) -> Vec<(Option<ParamTarget>, S
     }
     for g in &grids {
         for m in doc.modules_on(*g) {
-            let mut specs = sat_modules::params_shown(m).peekable();
+            // (of a note module, what can move as it plays)
+            let notes = sat_modules::makes_notes(&m.kind);
+            let moves = |k: &str| !notes || sat_modules::live::takes_live(&m.kind, k);
+            let mut specs = sat_modules::params_shown(m).filter(|s| moves(s.key)).peekable();
             if specs.peek().is_none() {
                 continue;
             }
@@ -1255,9 +1259,8 @@ pub fn clip_bar<'d>(
         return None;
     };
     let module = panel::panel_source(doc, clip.id, pick).and_then(|m| doc.modules.get(&m));
-    let (icon, name) = match (&clip.auto, module) {
-        (Some(t), _) => (Icon::Pulse, crate::automation::lane_name(doc, t)),
-        (_, Some(m)) if clip.audio.is_none() => (source_icon(&m.kind), m.name.clone()),
+    let (icon, name) = match module {
+        Some(m) if clip.audio.is_none() => (source_icon(&m.kind), m.name.clone()),
         _ => (if clip.audio.is_some() { Icon::Pulse } else { Icon::Keys }, clip.name.clone()),
     };
     icons::draw(p, icon, Rect::new(x + 2.0, cy - 6.0, x + 14.0, cy + 6.0), th.track(clip.color.0));

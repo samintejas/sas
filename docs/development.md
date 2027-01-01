@@ -279,8 +279,7 @@ A plain keyboard's pitch wheel (two semitones) and aftertouch move every note
 it holds. One pitch held by two fingers at once counts as one note.
 
 Mixing: send levels are automated like any other parameter, with a lane in
-the arrangement and automation clips in the launcher, and a send can be
-taken before or after the fader. Modules that look ahead (the limiter, and
+the arrangement, and a send can be taken before or after the fader. Modules that look ahead (the limiter, and
 plugins that report a delay) are compensated: every other path waits for the
 slowest one, automation, the metronome and recordings are placed to match,
 and an export starts on the first beat. The settings show the total. Two

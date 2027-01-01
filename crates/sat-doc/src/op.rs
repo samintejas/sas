@@ -216,13 +216,6 @@ pub enum Op {
     RemoveScene { id: SceneId },
     /// Puts a clip in a session slot, or empties it with `None`.
     SetSlot { scene: SceneId, track: TrackId, clip: Option<ClipId> },
-    /// Makes a clip an automation clip for one of its track's parameters
-    /// (gain, pan, a send, a macro or a module parameter), or a plain clip again
-    /// with `None` (which empties its automation slots).
-    SetClipAuto { clip: ClipId, target: Option<ParamTarget> },
-    /// Puts an automation clip in its parameter's launcher slot in a
-    /// scene, or empties the slot with `None`.
-    SetAutoSlot { scene: SceneId, target: ParamTarget, clip: Option<ClipId> },
 
     // --- automation and time ---
     /// Adds an automation lane.
@@ -386,13 +379,13 @@ fn drop_module(d: &mut Document, m: ModuleId) {
     d.midi_map.retain(|_, t| !matches!(t, ParamTarget::Module { module, .. } if *module == m));
     let hit = |t: &ParamTarget| matches!(t, ParamTarget::Module { module, .. } if *module == m);
     d.clips.update_where(|c| c.snapshot.keys().any(hit), |c| c.snapshot.retain(|t, _| !hit(t)));
+    d.clips.update_where(|c| c.envelopes.keys().any(hit), |c| c.envelopes.retain(|t, _| !hit(t)));
     d.clips.update_where(
         |c| c.blocks.contains_key(&m),
         |c| {
             c.blocks.remove(&m);
         },
     );
-    drop_auto_clips(d, hit);
     // macros stop driving it
     let drives = |s: &MacroSlot| s.binds.iter().any(|b| b.module == m);
     d.zones.update_where(
@@ -412,24 +405,14 @@ fn drop_clip(d: &mut Document, c: ClipId) {
     d.patterns.retain(|(_, pc), _| *pc != c);
     d.placements.retain(|_, p| p.clip != c);
     d.slots.retain(|_, s| *s != c);
-    d.auto_slots.retain(|_, s| *s != c);
     d.clips.remove(&c);
 }
 
-/// Removes the automation clips whose parameter `gone` says is going away.
-fn drop_auto_clips(d: &mut Document, gone: impl Fn(&ParamTarget) -> bool) {
-    let clips: Vec<ClipId> = d.clips.values().filter(|c| c.auto.as_ref().is_some_and(&gone)).map(|c| c.id).collect();
-    for c in clips {
-        drop_clip(d, c);
-    }
-}
-
-/// Removes everything that drives send `target`: its lane, automation
-/// clips, clip envelopes, snapshots and controller knob.
+/// Removes everything that drives send `target`: its lane, clip
+/// envelopes, snapshots and controller knob.
 fn drop_send_target(d: &mut Document, target: &ParamTarget) {
     d.lanes.retain(|_, l| l.target != *target);
     d.midi_map.retain(|_, t| t != target);
-    drop_auto_clips(d, |t| t == target);
     d.clips.update_where(
         |c| c.envelopes.contains_key(target) || c.snapshot.contains_key(target),
         |c| {
@@ -451,6 +434,13 @@ fn own_target(d: &Document, track: TrackId, target: &ParamTarget) -> bool {
     }
 }
 
+/// Is `target` a knob of a track with regions? They hold its automation;
+/// its lane only says that it has a row.
+fn in_regions(d: &Document, target: &ParamTarget) -> bool {
+    matches!(target, ParamTarget::Module { .. } | ParamTarget::Macro { .. })
+        && d.target_track(target).and_then(|t| d.tracks.get(&t)).is_some_and(|t| t.kind.has_clips())
+}
+
 fn target_mentions_track(t: &ParamTarget, d: &Document, track: TrackId) -> bool {
     match t {
         ParamTarget::Gain(x) | ParamTarget::Pan(x) => *x == track,
@@ -468,7 +458,7 @@ fn drop_track(d: &mut Document, id: TrackId) {
     for c in t.children.iter() {
         drop_track(d, *c);
     }
-    let clips: Vec<ClipId> = d.all_clips_on(id).map(|c| c.id).collect();
+    let clips: Vec<ClipId> = d.clips_on(id).map(|c| c.id).collect();
     for c in clips {
         drop_clip(d, c);
     }
@@ -709,7 +699,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             d.lanes.retain(|_, l| !matches!(l.target, ParamTarget::Macro { zone: grid, .. } if grid == id));
             let hit = |k: &ParamTarget| matches!(k, ParamTarget::Macro { zone: grid, .. } if *grid == id);
             d.clips.update_where(|c| c.snapshot.keys().any(hit), |c| c.snapshot.retain(|k, _| !hit(k)));
-            drop_auto_clips(d, hit);
+            d.clips.update_where(|c| c.envelopes.keys().any(hit), |c| c.envelopes.retain(|t, _| !hit(t)));
             drop_grid(d, id);
             Structure
         }
@@ -1024,7 +1014,6 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     dice: None,
                     audio: None,
                     envelopes: OrdMap::new(),
-                    auto: None,
                     blocks: OrdMap::new(),
                     launch: ClipLaunch::default(),
                 },
@@ -1056,6 +1045,21 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                         }
                     },
                 );
+                // and so does automation past it, which holds its level
+                let past: Vec<ParamTarget> = c
+                    .envelopes
+                    .iter()
+                    .filter(|(_, v)| v.back().is_some_and(|p| p.tick > l))
+                    .map(|(t, _)| t.clone())
+                    .collect();
+                for t in past {
+                    let v = &mut c.envelopes[&t];
+                    let first = v.front().copied();
+                    v.retain(|p| p.tick <= l);
+                    if let (true, Some(p)) = (v.is_empty(), first) {
+                        v.push_back(Breakpoint { tick: Ticks::ZERO, ..p });
+                    }
+                }
                 c.length = l;
             }
             if let Some(n) = props.name {
@@ -1268,7 +1272,6 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                 },
             );
             d.slots.retain(|(s, _), _| *s != id);
-            d.auto_slots.retain(|(s, _), _| *s != id);
             Structure
         }
         Op::SetSlot { scene, track: t, clip } => {
@@ -1317,9 +1320,6 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             if d.zones.get(&m.zone).map(|z| z.track) != Some(c.track) {
                 return Err(OpError::NotAllowed("a region holds blocks for the modules of its own track"));
             }
-            if c.is_auto() {
-                return Err(OpError::NotAllowed("an automation clip enables nothing"));
-            }
             if !m.row {
                 return Err(OpError::NotAllowed("a module without a row is always enabled"));
             }
@@ -1336,42 +1336,6 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                 c.blocks.remove(&module);
             } else {
                 c.blocks.insert(module, v.into());
-            }
-            Structure
-        }
-        Op::SetClipAuto { clip, target } => {
-            let c = d.clips.get(&clip).ok_or_else(|| nf("clip", clip))?;
-            if let Some(t) = &target {
-                if !own_target(d, c.track, t) {
-                    return Err(OpError::NotAllowed(
-                        "an automation clip drives its own track's gain, pan, a send, a macro or a module parameter",
-                    ));
-                }
-                if c.audio.is_some() || d.patterns.keys().any(|(_, c)| *c == clip) {
-                    return Err(OpError::NotAllowed("an automation clip plays no notes or audio"));
-                }
-            }
-            if c.auto != target {
-                d.auto_slots.retain(|_, s| *s != clip);
-            }
-            d.clips.get_mut(&clip).unwrap().auto = target;
-            Structure
-        }
-        Op::SetAutoSlot { scene, target, clip } => {
-            if !d.scenes.iter().any(|s| s.id == scene) {
-                return Err(nf("scene", scene));
-            }
-            match clip {
-                Some(c) => {
-                    let cl = d.clips.get(&c).ok_or_else(|| nf("clip", c))?;
-                    if cl.auto.as_ref() != Some(&target) {
-                        return Err(OpError::NotAllowed("an automation slot holds a clip of its own parameter"));
-                    }
-                    d.auto_slots.insert((scene, target), c);
-                }
-                None => {
-                    d.auto_slots.remove(&(scene, target));
-                }
             }
             Structure
         }
@@ -1401,6 +1365,9 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     return Err(OpError::BadValue("bend is -1–1"));
                 }
             }
+            if in_regions(d, &lane.target) && !points.is_empty() {
+                return Err(OpError::NotAllowed("the regions of a track hold the automation of its knobs"));
+            }
             points.sort_by(|a, b| a.tick.cmp(&b.tick));
             let is_tempo = lane.target == ParamTarget::Tempo;
             d.lanes.get_mut(&id).unwrap().points = points;
@@ -1413,7 +1380,15 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             if id == d.tempo_lane {
                 return Err(OpError::NotAllowed("the tempo lane stays"));
             }
-            d.lanes.remove(&id).ok_or_else(|| nf("lane", id))?;
+            let lane = d.lanes.remove(&id).ok_or_else(|| nf("lane", id))?;
+            // a knob without a row is not automated in the regions either
+            if in_regions(d, &lane.target) {
+                let ids: Vec<ClipId> =
+                    d.clips.values().filter(|c| c.envelopes.contains_key(&lane.target)).map(|c| c.id).collect();
+                for c in ids {
+                    d.clips.get_mut(&c).unwrap().envelopes.remove(&lane.target);
+                }
+            }
             Structure
         }
         Op::SetMeter { changes } => {

@@ -69,7 +69,7 @@ pub use sat_dsp::loudness::{Loudness, LoudnessReading};
 pub use schedule::{
     Alarm, Buf, Meter, NodeId, NodeKind, Param, Schedule, ScheduleBuilder, ScheduleError, Strip, db_to_gain,
 };
-pub use schedule::{AutoClips, AutoSpan, ClipAuto, ClipEnvelope, LaneLaunch, MOD_TERMS, ModCurve, ParamAuto, ParamMod};
+pub use schedule::{AutoSpan, ClipAuto, ClipEnvelope, MOD_TERMS, ModCurve, ParamAuto, ParamMod};
 pub use sequencer::{Clocked, LaunchAt, SessionClip};
 pub(crate) use synth::dice;
 pub use synth::{NoteEvent, NoteExpr, Rolled, Synth, SynthParam, Wave};
@@ -113,13 +113,10 @@ pub enum Command {
         at: LaunchAt,
     },
     /// Drop the launch or stop waiting on a node (what plays plays on): an
-    /// instrument's or audio player's clip, a strip's clip envelopes, or
-    /// with `lane` the strip's automation lane with that key.
+    /// instrument's or audio player's clip, or a strip's clip envelopes.
     CancelLaunch {
         /// The node.
         node: NodeId,
-        /// The automation lane.
-        lane: Option<u64>,
     },
     /// How often the transport had looped (see [`Telemetry::clock`]) when
     /// the times of the launches that follow were worked out: any loop
@@ -140,19 +137,6 @@ pub enum Command {
         at: LaunchAt,
         /// The clip's envelopes take over the track's automation.
         takeover: bool,
-    },
-    /// Launch an automation clip (by key) in one of a track's automation
-    /// lanes (by its parameter's key) at a timeline sample, or stop the
-    /// lane's clip there with `None`.
-    LaunchLane {
-        /// The track's strip node.
-        node: NodeId,
-        /// The lane's key.
-        lane: u64,
-        /// The clip's key, or `None` to stop.
-        clip: Option<u64>,
-        /// When, in timeline samples.
-        at: LaunchAt,
     },
     /// Hands one of a track's nodes (instrument, audio player or strip) to
     /// the launcher from timeline sample `at`, or back to the arrangement.
@@ -501,12 +485,8 @@ impl Engine {
                     let at = self.on_lap(at);
                     self.sched.launch_envelopes(node, clip, at, takeover);
                 }
-                Command::LaunchLane { node, lane, clip, at } => {
-                    let at = self.on_lap(at);
-                    self.sched.launch_lane(node, lane, clip, at);
-                }
-                Command::CancelLaunch { node, lane } => {
-                    self.sched.cancel_launch(node, lane);
+                Command::CancelLaunch { node } => {
+                    self.sched.cancel_launch(node);
                 }
                 Command::LaunchLap(n) => self.launch_lap = Some(n),
                 Command::Source { node, launcher, at } => {
