@@ -26,6 +26,7 @@ use crate::bits::Bits;
 use crate::control::{self, is_control};
 use crate::latency::Line;
 use crate::plugged::{Late, Plugged};
+use crate::rows::{On, Turn, control_step};
 use crate::running::LivePart;
 use crate::sampler::{Sample, Sampler};
 use crate::sequencer::{Clocked, Cue, LOOK, Sequencer, SessionClip};
@@ -406,12 +407,15 @@ pub struct VModule {
     pub outs: [Reg; MAX_OUTS],
     /// Parameter values.
     pub params: [f32; MAX_PARAMS],
+    /// Whether it works here (see [`crate::TrackRows`]): a modulator puts
+    /// out nothing while it is off.
+    pub(crate) on: On,
 }
 
 impl VModule {
     /// A module with no connections and all parameters zero.
     pub fn new(kind: VKind) -> VModule {
-        VModule { kind, ins: [NONE; 4], outs: [NONE; MAX_OUTS], params: [0.0; MAX_PARAMS] }
+        VModule { kind, ins: [NONE; 4], outs: [NONE; MAX_OUTS], params: [0.0; MAX_PARAMS], on: On::default() }
     }
 }
 
@@ -986,6 +990,8 @@ pub struct Instrument {
     beside: Option<Box<Engine>>,
     /// The patch, held back to line up with the latest plugin beside it.
     hold: Option<Box<Late>>,
+    /// Some module turns on and off (see [`crate::TrackRows`]).
+    rows: bool,
 }
 
 /// A signal on a [`LiveKnob`].
@@ -1223,8 +1229,9 @@ impl Control {
     /// shape.
     fn adopt(&mut self, old: &mut Control) {
         fit(&mut self.high, &old.high);
-        let (p, op) = (&self.patch.mods, &old.patch.mods);
+        let (p, op) = (&mut self.patch.mods, &old.patch.mods);
         if p.len() == op.len() && p.iter().zip(op).all(|(a, b)| a.kind == b.kind && a.outs == b.outs) {
+            p.iter_mut().zip(op).for_each(|(a, b)| a.on.adopt(&b.on));
             self.voice.adopt(&mut old.voice);
             self.voice.tick = 0;
         }
@@ -1358,6 +1365,7 @@ impl Instrument {
             knob_tap: None,
             clocks: Box::default(),
             song: Transport::default(),
+            rows: false,
             beside: None,
             hold: None,
         }
@@ -1714,6 +1722,7 @@ impl Instrument {
     pub(crate) fn adopt(&mut self, old: &mut Instrument) {
         self.clock = old.clock;
         self.song = old.song;
+        self.rows |= old.rows;
         self.seq.adopt(&old.seq);
         if let (Some(c), Some(o)) = (self.ctl.as_deref_mut(), old.ctl.as_deref_mut()) {
             c.adopt(o);
@@ -1729,6 +1738,42 @@ impl Instrument {
         }
         if let (Some(a), Some(b)) = (&mut self.hold, &mut old.hold) {
             a.line.adopt(&mut b.line);
+        }
+    }
+
+    /// Turns a module of the patch (or of the `control` patch) on or off
+    /// from the next sample on.
+    pub(crate) fn turn(&mut self, control: bool, slot: usize, turn: Turn, song: &Transport, sr: f32) {
+        self.rows = true;
+        if control {
+            let Some(c) = self.ctl.as_deref_mut() else { return };
+            let Some(m) = c.patch.mods.get_mut(slot) else { return };
+            if let (true, Turn::On(age)) = (m.on.turn(turn), turn) {
+                restart(&mut c.voice.st[slot], m.kind, &m.params, age, song, sr);
+            }
+        } else if let Engine::Patch(voices) = &self.engine {
+            let mut program = write(&voices.0.program);
+            let Some(m) = program.patch.mods.get_mut(slot) else { return };
+            if let (true, Turn::On(age)) = (m.on.turn(turn), turn) {
+                for v in voices.0.all().each() {
+                    restart(&mut v.st[slot], m.kind, &m.params, age, song, sr);
+                }
+            }
+        }
+    }
+
+    /// `len` samples have run: the modules that turn on and off went on.
+    fn advance_rows(&mut self, len: usize, sr: f32) {
+        let go = |m: &mut VModule| {
+            if !m.on.plain() {
+                m.on.advance(len, control_step(sr), true);
+            }
+        };
+        if let Some(c) = self.ctl.as_deref_mut() {
+            c.patch.mods.iter_mut().for_each(go);
+        }
+        if let Engine::Patch(voices) = &self.engine {
+            write(&voices.0.program).patch.mods.iter_mut().for_each(go);
         }
     }
 
@@ -1867,11 +1912,12 @@ fn adopt(engine: &mut Engine, old: &mut Engine) {
     match (engine, old) {
         // voices carry over only if the patch kept its shape
         (Engine::Patch(voices), Engine::Patch(ov)) => {
-            let (p, op) = (read(&voices.0.program), read(&ov.0.program));
-            let (p, op) = (&p.patch, &op.patch);
+            let (mut p, op) = (write(&voices.0.program), read(&ov.0.program));
+            let (p, op) = (&mut p.patch, &op.patch);
             if p.mods.len() == op.mods.len()
                 && p.mods.iter().zip(&op.mods).all(|(a, b)| a.kind == b.kind && a.outs == b.outs)
             {
+                p.mods.iter_mut().zip(&op.mods).for_each(|(a, b)| a.on.adopt(&b.on));
                 let (mut to, mut from) = (voices.0.all(), ov.0.all());
                 for (a, b) in to.0.iter_mut().zip(&mut from.0) {
                     for (x, y) in a.voices.iter_mut().zip(b.voices.iter_mut()) {
@@ -2267,6 +2313,13 @@ impl Instrument {
         sr: f64,
         song: &Transport,
     ) {
+        self.play(out, off, len, pos, sr, song);
+        if self.rows {
+            self.advance_rows(len, sr as f32);
+        }
+    }
+
+    fn play(&mut self, out: &mut crate::Buf, off: usize, len: usize, pos: Option<i64>, sr: f64, song: &Transport) {
         if self.seq.starts(pos)
             && let Some(c) = self.ctl.as_deref_mut()
         {
@@ -2716,10 +2769,28 @@ pub(crate) fn lfo(
     (y * p[2], (y + 1.0) * 0.5 * p[2], 0.0)
 }
 
-/// One sample of a random module (see [`lfo`]).
+/// A modulator comes on `age` samples into a block: it starts over at the
+/// block's left edge, so it is brought to where it then is.
+pub(crate) fn restart(st: &mut ModState, kind: VKind, p: &[f32], age: i64, song: &Transport, sr: f32) {
+    let now = Transport::default().follow(song, 0, sr as f64);
+    match kind {
+        VKind::Lfo => {
+            let rate = if p[3] < 0.5 { (p[0] / sr) as f64 } else { now.rate(p[4]) as f64 };
+            st.osc.phase = (rate * age as f64).rem_euclid(1.0) as f32;
+            st.a = 0.0;
+        }
+        VKind::Random => st.n = 0,
+        VKind::Steps => (st.n, st.hi, st.hi2) = (0, false, false),
+        _ => {}
+    }
+}
+
+/// One sample of a random module (see [`lfo`]); `salt` (0 for none) makes
+/// it draw other numbers on the song's grid.
 pub(crate) fn random(
     st: &mut ModState,
     p: &[f32; MAX_PARAMS],
+    salt: u32,
     now: &SongAt,
     k: usize,
     note: u64,
@@ -2728,7 +2799,7 @@ pub(crate) fn random(
     let sync = p[2].round() as i32;
     if sync == 2 {
         let (n, at) = now.cycle(p[3], k);
-        let seed = p[4] as u32;
+        let seed = p[4] as u32 ^ salt;
         (st.a, st.b, st.osc.phase) = (random_at(n - 1, seed), random_at(n, seed), at);
         st.n = 1;
     } else {
@@ -2867,6 +2938,18 @@ fn run_patch(patch: &Patch, plan: &Plan, voices: &mut Locked, sr: f32, now: &Son
                 &m.params
             };
             let st = &mut v.st[i];
+            let (here, salt);
+            let (now, salt) = if m.on.plain() {
+                (now, 0)
+            } else {
+                (here, salt) = (m.on.song(now), m.on.salt(now));
+                (&here, salt)
+            };
+            let g_on = if m.on.plain() { 1.0 } else { m.on.control(now.from + k as i64, control_step(sr)) };
+            if g_on == 0.0 {
+                m.outs.iter().filter(|o| **o != NONE).for_each(|o| v.regs[*o as usize] = 0.0);
+                continue;
+            }
             let ins = |j: usize, d: f32| reg(&v.regs, m.ins[j], d);
             let mut fourth = 0.0;
             let (o0, o1, o2) = match m.kind {
@@ -2977,7 +3060,7 @@ fn run_patch(patch: &Patch, plan: &Plan, voices: &mut Locked, sr: f32, now: &Son
                     st.a = x + (st.a - x) * c;
                     (st.a, 0.0, 0.0)
                 }
-                VKind::Random => random(st, p, now, k, v.age, sr),
+                VKind::Random => random(st, p, salt, now, k, v.age, sr),
                 VKind::Clock => {
                     let c = clock(p, now, k);
                     (c[0], c[1], c[2])
@@ -3054,7 +3137,7 @@ fn run_patch(patch: &Patch, plan: &Plan, voices: &mut Locked, sr: f32, now: &Son
             };
             for (j, o) in [o0, o1, o2, o3, o4].into_iter().enumerate() {
                 if m.outs[j] != NONE {
-                    v.regs[m.outs[j] as usize] = o;
+                    v.regs[m.outs[j] as usize] = o * g_on;
                 }
             }
         }
@@ -3985,6 +4068,48 @@ fn run_module(
     s1: usize,
     cst: &mut Bits,
 ) {
+    if m.on.plain() {
+        return run_module_on(patch, plan, i, m, v, vi, sc, aux, sr, s0, s1, cst, 0);
+    }
+    let outs = m.outs.iter().filter(|o| **o != NONE).map(|o| *o as usize);
+    if m.on.holds() == Some(0.0) {
+        for o in outs {
+            sc.regs[o][s0..s1].fill(0.0);
+            cst.add(o);
+        }
+        return;
+    }
+    // in a block of its row it counts the song from there
+    let song = sc.song;
+    sc.song = m.on.song(&song);
+    run_module_on(patch, plan, i, m, v, vi, sc, aux, sr, s0, s1, cst, m.on.salt(&song));
+    sc.song = song;
+    if m.on.holds().is_none() {
+        for o in outs {
+            for k in s0..s1 {
+                sc.regs[o][k] *= m.on.control(song.from + k as i64, control_step(sr));
+            }
+        }
+    }
+}
+
+/// [`run_module`] of one that is on; `salt` is for [`random`].
+#[allow(clippy::too_many_arguments)]
+fn run_module_on(
+    patch: &Patch,
+    plan: &Plan,
+    i: usize,
+    m: &VModule,
+    v: &mut PVoice,
+    vi: usize,
+    sc: &mut Scratch,
+    aux: &mut [f32],
+    sr: f32,
+    s0: usize,
+    s1: usize,
+    cst: &mut Bits,
+    salt: u32,
+) {
     let st = &mut v.st[i];
     let (vel, pan, gain, note, feed) = (v.vel, v.pan, v.gain, v.age, v.feed);
     // the voice's pitch at the stretch's start, and whether it holds
@@ -4275,7 +4400,7 @@ fn run_module(
             st.a = x + (st.a - x) * c;
             (st.a, 0.0, 0.0)
         }),
-        VKind::Random => each!(|k, p, _ins| random(st, &p, &sc.song, k, note, sr)),
+        VKind::Random => each!(|k, p, _ins| random(st, &p, salt, &sc.song, k, note, sr)),
         VKind::Clock => {
             for k in s0..s1 {
                 let c = clock(&params(knobs, m, sc, k), &sc.song, k);

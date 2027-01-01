@@ -13,8 +13,9 @@ use sat_dsp::{Noise, db_gain};
 use std::sync::Arc;
 
 use crate::control;
-use crate::instrument::{MOD_TICK, ModState, ModTap, NONE, Reg, Returns, Route, Taps, VKind, lfo, random};
+use crate::instrument::{MOD_TICK, ModState, ModTap, NONE, Reg, Returns, Route, Taps, VKind, lfo, random, restart};
 use crate::latency::Line;
+use crate::rows::{On, Turn, control_step, fx_step};
 use crate::schedule::Buf;
 use crate::transport::{PlugEvent, Transport};
 use crate::watch::Watch;
@@ -257,6 +258,14 @@ pub struct Fx {
     /// second line holds the track's audio back.
     waits: Vec<[Line; FX_INS]>,
     held: [Buf; FX_INS],
+    /// Per module, whether it works here (see [`crate::TrackRows`]), and how
+    /// late what it hears is within the node.
+    on: Vec<On>,
+    late: Vec<usize>,
+    /// Per plugin, what goes round it while it is off, held back as long as
+    /// it takes; and room for the sound going round a module.
+    round: Vec<Line>,
+    spare: Buf,
     /// Per module, a plugin's input held back as long as the plugin takes,
     /// for when it is bypassed.
     dry: Vec<Line>,
@@ -284,6 +293,10 @@ impl Fx {
             waits: mods.iter().map(|_| Default::default()).collect(),
             held: std::array::from_fn(|_| buf()),
             dry: mods.iter().map(|_| Line::default()).collect(),
+            on: vec![On::default(); mods.len()],
+            late: vec![0; mods.len()],
+            round: mods.iter().map(|_| Line::default()).collect(),
+            spare: buf(),
             states: mods
                 .iter()
                 .map(|m| {
@@ -342,7 +355,10 @@ impl Fx {
             if m.kind == FxKind::In {
                 self.waits[i][1] = Line::new(from);
             }
-            self.dry[i] = Line::new(if matches!(self.states[i], State::External(_)) { own } else { 0 });
+            self.late[i] = from;
+            let plugin = matches!(self.states[i], State::External(_));
+            self.dry[i] = Line::new(if plugin || m.kind == FxKind::Limiter { own } else { 0 });
+            self.round[i] = Line::new(if plugin { own } else { 0 });
             for r in m.outs {
                 if r != NONE {
                     late[r as usize] = from + own;
@@ -366,6 +382,21 @@ impl Fx {
     /// way through look ahead.
     pub fn latency(&self) -> usize {
         self.latency
+    }
+
+    /// How late what module `slot` hears is within the node, in samples.
+    pub(crate) fn late(&self, slot: usize) -> usize {
+        self.late.get(slot).copied().unwrap_or(0)
+    }
+
+    /// Turns module `slot` on or off from the next sample on.
+    pub(crate) fn turn(&mut self, slot: usize, turn: Turn, song: &Transport) {
+        let (Some(on), Some(m)) = (self.on.get_mut(slot), self.mods.get(slot)) else { return };
+        if let (true, Turn::On(age), FxKind::Mod(kind), State::Mod(st)) =
+            (on.turn(turn), turn, m.kind, &mut self.states[slot])
+        {
+            restart(st, kind, &m.params, age, song, self.sr);
+        }
     }
 
     /// The same node sending registers `sends` back to the track's patch
@@ -554,6 +585,8 @@ impl Fx {
                     w.adopt(o);
                 }
                 self.dry[i].adopt(&mut old.dry[j]);
+                self.round[i].adopt(&mut old.round[j]);
+                self.on[i].adopt(&old.on[j]);
                 // an external processor's state lives in its host, not here
                 if let (State::Watch(new), State::Watch(old)) = (&self.states[i], &old.states[j]) {
                     // the screen already reads the new one
@@ -606,8 +639,9 @@ impl Fx {
                     continue;
                 }
                 let Some(b) = self.regs.get(m.ins[0] as usize) else { continue };
-                let g = db_gain(m.params[1]);
+                let (g, on) = (db_gain(m.params[1]), self.on[slot as usize]);
                 for k in 0..len {
+                    let g = g * on.level(k as i64, fx_step(self.sr));
                     buses.set(lane as usize, at + k as u64, b.l[off + k] * g, b.r[off + k] * g);
                 }
             }
@@ -621,6 +655,12 @@ impl Fx {
                 }
             }
             ret.advance(len);
+        }
+        for (on, m) in self.on.iter_mut().zip(&self.mods).filter(|(on, _)| !on.plain()) {
+            match m.kind {
+                FxKind::Mod(_) => on.advance(len, control_step(self.sr), true),
+                _ => on.advance(len, fx_step(self.sr), false),
+            }
         }
     }
 
@@ -659,12 +699,13 @@ impl Fx {
         // what the receives hear
         if let Some(buses) = &self.buses {
             let at = buses.at();
-            for m in self.mods.iter().filter(|m| m.kind == FxKind::BusRecv) {
+            for (m, on) in self.mods.iter().zip(&self.on).filter(|(m, _)| m.kind == FxKind::BusRecv) {
                 let Some(b) = self.regs.get_mut(m.outs[0] as usize) else { continue };
                 let bus = m.params[0].round().max(0.0) as usize;
                 let g = if m.params[FX_PARAMS - 1] > 0.5 { 0.0 } else { db_gain(m.params[1]) };
                 for k in 0..len {
                     let t = at + k as u64;
+                    let g = g * on.level(k as i64, fx_step(self.sr));
                     b.l[off + k] = buses.get(bus, 0, t) * g;
                     b.r[off + k] = buses.get(bus, 1, t) * g;
                 }
@@ -803,6 +844,11 @@ impl Fx {
             };
             let p = &p;
             let bypass = p[FX_PARAMS - 1] > 0.5;
+            // its level at sample `k`, unless it is fully on
+            let on = self.on[i];
+            let first = self.now.from;
+            let part = on.holds() != Some(1.0);
+            let level = |k: usize| on.level(first + k as i64, fx_step(sr));
             match m.kind {
                 FxKind::In => {
                     if !o[0].l.is_empty() {
@@ -847,6 +893,12 @@ impl Fx {
                         let rr = color::split(&mut z[1], src.r[k], p[0], sr);
                         // bypassed, everything goes out low
                         let (l, rr) = if bypass { ((src.l[k], 0.0), (src.r[k], 0.0)) } else { (l, rr) };
+                        let (l, rr) = if part {
+                            let g = level(k);
+                            ((l.0 + l.1 * (1.0 - g), l.1 * g), (rr.0 + rr.1 * (1.0 - g), rr.1 * g))
+                        } else {
+                            (l, rr)
+                        };
                         for (o, (l, rr)) in o.iter_mut().zip([(l.0, rr.0), (l.1, rr.1)]) {
                             if !o.l.is_empty() {
                                 (o.l[k], o.r[k]) = (l, rr);
@@ -857,23 +909,26 @@ impl Fx {
                 FxKind::Mod(kind) => {
                     let State::Mod(st) = &mut self.states[i] else { continue };
                     let (a, b) = (input(0), input(1));
+                    let off = on.holds() == Some(0.0);
+                    let (now, salt) = (on.song(&self.now), on.salt(&self.now));
                     for k in r.clone() {
                         let ins = |j: usize| {
                             let b = if j == 0 { a } else { b };
                             (b.l[k] + b.r[k]) * 0.5
                         };
                         let y = match kind {
-                            _ if bypass => (0.0, 0.0, 0.0),
-                            VKind::Lfo => lfo(st, p, ins(0), ins(1), None, &self.now, k, 0, sr),
-                            VKind::Random => random(st, p, &self.now, k, 0, sr),
+                            _ if bypass || off => (0.0, 0.0, 0.0),
+                            VKind::Lfo => lfo(st, p, ins(0), ins(1), None, &now, k, 0, sr),
+                            VKind::Random => random(st, p, salt, &now, k, 0, sr),
                             _ => {
                                 // the louder side
                                 let x = if a.l[k].abs() > a.r[k].abs() { a.l[k] } else { a.r[k] };
-                                let y = control::step(kind, st, &mut [], p, |_, _| x, |_| true, &self.now, k, sr);
+                                let y = control::step(kind, st, &mut [], p, |_, _| x, |_| true, &now, k, sr);
                                 (y[0], y[1], y[2])
                             }
                         };
-                        for (o, y) in o.iter_mut().zip([y.0, y.1]) {
+                        let g = if part { on.control(first + k as i64, control_step(sr)) } else { 1.0 };
+                        for (o, y) in o.iter_mut().zip([y.0 * g, y.1 * g]) {
                             if !o.l.is_empty() {
                                 (o.l[k], o.r[k]) = (y, y);
                             }
@@ -907,6 +962,9 @@ impl Fx {
                         // so switching it moves nothing
                         let (l, rr) = (&mut o[0].l[r.clone()], &mut o[0].r[r.clone()]);
                         if let State::Limiter(x) = state {
+                            for (l, r) in l.iter().zip(rr.iter()) {
+                                self.dry[i].step(*l, *r);
+                            }
                             x.pass(l, rr);
                         } else if self.dry[i].len() > 0 {
                             for (l, r) in l.iter_mut().zip(rr) {
@@ -914,13 +972,35 @@ impl Fx {
                             }
                         }
                     } else if !o[0].l.is_empty() {
-                        if self.dry[i].len() > 0 {
+                        // while it is off or fading: what rings out hears less
+                        // and the rest goes round it, others fade against the
+                        // sound they hear
+                        let rings = matches!(
+                            state,
+                            State::Delay(_)
+                                | State::Reverb(_)
+                                | State::Hall(_)
+                                | State::FilterDelay(_)
+                                | State::External(_)
+                        );
+                        let (dry, round, spare) = (&mut self.dry[i], &mut self.round[i], &mut self.spare);
+                        if dry.len() > 0 || part {
                             for k in r.clone() {
-                                self.dry[i].step(o[0].l[k], o[0].r[k]);
+                                let (x, y) = (o[0].l[k], o[0].r[k]);
+                                (spare.l[k], spare.r[k]) = dry.step(x, y);
+                                if rings && (part || round.len() > 0) {
+                                    let g = if part { level(k) } else { 1.0 };
+                                    (spare.l[k], spare.r[k]) = round.step(x * (1.0 - g), y * (1.0 - g));
+                                    (o[0].l[k], o[0].r[k]) = (x * g, y * g);
+                                }
                             }
                         }
+                        let round = rings && (part || round.len() > 0);
                         let (l, rr) = (&mut o[0].l[r.clone()], &mut o[0].r[r.clone()]);
                         match state {
+                            // off: nothing to work out
+                            State::Limiter(x) if on.holds() == Some(0.0) => x.pass(l, rr),
+                            _ if !rings && on.holds() == Some(0.0) => {}
                             State::Eq(e) => e.process(l, rr, p, sr),
                             State::Comp(c) => {
                                 let side = side.map(|s| (&s.l[r.clone()], &s.r[r.clone()]));
@@ -951,6 +1031,19 @@ impl Fx {
                             State::Watch(w) => w.write(l, rr),
                             State::Pitch(x) => x.process(l, rr, p, sr),
                             State::Mod(_) | State::Bands(_) | State::None => {}
+                        }
+                        let (spare, out) = (&self.spare, &mut o[0]);
+                        if round {
+                            for k in r.clone() {
+                                out.l[k] += spare.l[k];
+                                out.r[k] += spare.r[k];
+                            }
+                        } else if part && !rings {
+                            for k in r.clone() {
+                                let g = level(k);
+                                out.l[k] = out.l[k] * g + spare.l[k] * (1.0 - g);
+                                out.r[k] = out.r[k] * g + spare.r[k] * (1.0 - g);
+                            }
                         }
                     }
                 }

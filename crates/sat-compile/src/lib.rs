@@ -41,11 +41,11 @@ use sat_dsp::osc::Wavetable;
 use sat_dsp::stretch::Kind;
 use sat_engine::{
     ASIDE, AudioClipSegs, AudioPlayer, AudioSeg, AutoClips, AutoCurve, AutoPoint, AutoSpan, Automation, BESIDE, Buses,
-    ClipAuto, ClipEnvelope, ClockIn, Clocked, Command, FX_INS, FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel,
-    Instrument, Keys, LaunchAt, LivePart, MAX_OUTS, MAX_PARAMS, Meter, ModCurve, ModTap, Monitor, MonitorMode, NONE,
-    Node, NodeId, NodeKind, NoteEvent, OWN_SIGNAL, PITCH_UNIT, Param, ParamAuto, ParamMod, Patch, Player, Pulse, Reg,
-    Returns, Route, Running, Sample, Schedule, ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, Taps, VKind,
-    VModule, WarpMap, Watch, Wave, db_to_gain, pad_slot,
+    ClipAuto, ClipEnvelope, ClipRow, ClockIn, Clocked, Command, FX_INS, FX_PARAMS, Fx, FxKind, FxModule, GRAIN,
+    InputChannel, Instrument, Keys, LaunchAt, LivePart, MAX_OUTS, MAX_PARAMS, Meter, ModCurve, ModTap, Monitor,
+    MonitorMode, NONE, Node, NodeId, NodeKind, NoteEvent, OWN_SIGNAL, PITCH_UNIT, Param, ParamAuto, ParamMod, Patch,
+    Player, Pulse, Reg, Returns, Route, Row, Running, Sample, Schedule, ScheduleBuilder, Seat, SessionClip, Stretch,
+    Strip, Synth, SynthParam, Taps, TrackRows, VKind, VModule, WarpMap, Watch, Wave, db_to_gain, pad_slot,
 };
 use sat_modules::clocked::{CLOCK, RESET};
 use sat_modules::instrument as ins;
@@ -684,6 +684,52 @@ fn clip_lanes(
         }
     }
     out
+}
+
+/// Where the modules of `track` with a row work: in the blocks its regions
+/// have for them, as they are placed and as they are launched. (Note modules
+/// follow theirs where their notes are made.)
+fn track_rows(
+    doc: &Document,
+    track: TrackId,
+    players: Vec<NodeId>,
+    seats: &HashMap<ModuleId, Vec<Seat>>,
+    tempo: &TempoMap,
+    sr: f64,
+) -> TrackRows {
+    // (a cut block may have started before the song)
+    let at = |t: i64| match t {
+        0.. => tempo.tick_to_sample(Ticks(t), sr).round() as i64,
+        t => -(tempo.tick_to_sample(Ticks(-t), sr).round() as i64),
+    };
+    let mut rows = Vec::new();
+    for (module, seats) in seats {
+        let Some(m) = doc.modules.get(module).filter(|m| m.row) else { continue };
+        if doc.zones.get(&m.zone).is_none_or(|z| z.track != track) {
+            continue;
+        }
+        let stretch = |b: &Block| Stretch { start: at(b.start.0), end: at(b.end().0), edge: at(b.start.0 - b.from.0) };
+        let clip = |c: &Clip| ClipRow {
+            key: clip_key(c.id),
+            len: at(c.length.0).max(1),
+            looped: c.looped,
+            on: c.blocks.get(module).into_iter().flatten().map(stretch).collect(),
+        };
+        let clips = doc.clips_on(track).filter(|c| !c.is_auto()).map(clip).collect();
+        let mut arranged: Vec<Stretch> = Vec::new();
+        for p in doc.placements.values() {
+            let Some(c) = doc.clips.get(&p.clip).filter(|c| c.track == track && !c.is_auto()) else { continue };
+            arranged.extend(sat_modules::blocks::placed(c, *module, p).iter().map(stretch));
+        }
+        arranged.sort_by_key(|s| s.start);
+        // where regions lie over each other, the later one counts
+        for i in 1..arranged.len() {
+            arranged[i - 1].end = arranged[i - 1].end.min(arranged[i].start);
+        }
+        arranged.retain(|s| s.start < s.end);
+        rows.push(Row::new(seats.clone(), arranged, clips));
+    }
+    TrackRows::new(players, rows)
 }
 
 fn points_automation(points: &im::Vector<Breakpoint>, tempo: &TempoMap, sr: f64) -> Option<Automation> {
@@ -1661,8 +1707,17 @@ fn module_targets(doc: &Document, slots: &[ModuleId]) -> Vec<(ParamTarget, Param
     targets
 }
 
-/// The instrument a track plays its notes through, and where each module
-/// parameter lands in it.
+/// Where modules run in an instrument: each one, whether in its control
+/// patch, and its slot.
+type Places = Vec<(ModuleId, bool, u16)>;
+
+/// The modules in `slots` and their slots.
+fn places(slots: &[ModuleId], control: bool) -> impl Iterator<Item = (ModuleId, bool, u16)> + '_ {
+    slots.iter().enumerate().map(move |(i, m)| (*m, control, i as u16))
+}
+
+/// The instrument a track plays its notes through, where each module
+/// parameter lands in it, and where each module runs.
 #[allow(clippy::too_many_arguments)]
 fn build_instrument(
     doc: &Document,
@@ -1674,7 +1729,7 @@ fn build_instrument(
     plugins: &dyn Plugins,
     max_block: usize,
     shares: &Shares,
-) -> Option<(NodeKind, Vec<(ParamTarget, Param)>)> {
+) -> Option<(NodeKind, Vec<(ParamTarget, Param)>, Places)> {
     let g = track.instrument_zone?;
     // the instruments heard beside the patch: samplers, drum racks, 808s and
     // plugins side by side, each on its key range and the sources cabled
@@ -1709,6 +1764,7 @@ fn build_instrument(
     if let Some(mut built) = build_patch_linked(doc, g, link) {
         built.patch.tables = tables(doc, &built.slots, sounds);
         let Built { patch, slots, .. } = &mut built;
+        let mut at: Places = places(slots, false).collect();
         let mut targets = module_targets(doc, slots);
         targets.extend(pad_targets(doc, slots, 0));
         for (i, id) in slots.iter().enumerate() {
@@ -1733,22 +1789,23 @@ fn build_instrument(
         let mut i = Instrument::patch(events, built.patch);
         if !beside.is_empty() {
             i = wired(i.with_beside(layers()));
-            let at = |(t, p)| match p {
+            let beside = |(t, p)| match p {
                 Param::Module { slot, index } => (t, Param::Module { slot: slot | BESIDE, index }),
                 p => (t, p),
             };
-            targets.extend(module_targets(doc, &beside_ids).into_iter().map(at));
+            targets.extend(module_targets(doc, &beside_ids).into_iter().map(beside));
             targets.extend(pad_targets(doc, &beside_ids, BESIDE));
         }
-        let i = control(doc, g, link, sounds, i, shares, max_block);
-        return Some((NodeKind::Instrument(Box::new(i)), targets));
+        let (i, own) = control(doc, g, link, sounds, i, shares, max_block);
+        at.extend(own);
+        return Some((NodeKind::Instrument(Box::new(i)), targets, at));
     }
     if !beside.is_empty() {
         let i = wired(Instrument::layered(events, layers()));
-        let i = control(doc, g, link, sounds, i, shares, max_block);
+        let (i, at) = control(doc, g, link, sounds, i, shares, max_block);
         let mut targets = module_targets(doc, &beside_ids);
         targets.extend(pad_targets(doc, &beside_ids, 0));
-        return Some((NodeKind::Instrument(Box::new(i)), targets));
+        return Some((NodeKind::Instrument(Box::new(i)), targets, at));
     }
     let m = doc.modules_on(g).find(|m| m.kind == TEST_SYNTH)?;
     let wave = if m.params.get("wave").copied().unwrap_or(0.0) >= 0.5 { Wave::Saw } else { Wave::Sine };
@@ -1767,7 +1824,7 @@ fn build_instrument(
     .into_iter()
     .map(|(key, sp)| (ParamTarget::Module { module: m.id, param: key.into() }, Param::Synth(sp)))
     .collect();
-    Some((NodeKind::Synth(Box::new(s)), targets))
+    Some((NodeKind::Synth(Box::new(s)), targets, Places::new()))
 }
 
 /// The sampler, drum rack, 808 or plugin instrument `m`.
@@ -1834,6 +1891,7 @@ fn fixed_note(m: &Module) -> u8 {
 /// [`sat_modules::live`]).
 ///
 /// What clocks the track's sources comes from them too (see [`Shares`]).
+/// Also says where those modules run.
 fn control(
     doc: &Document,
     grid: ZoneId,
@@ -1842,7 +1900,7 @@ fn control(
     i: Instrument,
     shares: &Shares,
     max_block: usize,
-) -> Instrument {
+) -> (Instrument, Places) {
     let i = i.with_live(shares.running.clone());
     let wires: Vec<[Option<PortRef>; 2]> =
         shares.clocks.iter().map(|m| [CLOCK, RESET].map(|port| sat_modules::clocked::pulses(doc, *m, port))).collect();
@@ -1863,7 +1921,7 @@ fn control(
         wires.iter().map(|[clock, reset]| ClockIn { clock: of(clock), reset: of(reset) }).collect()
     };
     if knobs().next().is_none() && on_reg.is_empty() {
-        return i.with_clocks(heard(None), shares.parts.clone());
+        return (i.with_clocks(heard(None), shares.parts.clone()), Places::new());
     }
     // the outputs moving live knobs need registers, as exports do
     let mut exports = link.exports.clone();
@@ -1872,7 +1930,7 @@ fn control(
     exports.extend(pulls().flat_map(|p| std::iter::once(&p.from).chain(&p.via)).cloned());
     let own = Link { exports, taps: None, wiring: link.wiring.clone(), ..Link::default() };
     let Some(mut built) = build_patch_of(doc, grid, &own, false) else {
-        return i.with_clocks(heard(None), shares.parts.clone());
+        return (i.with_clocks(heard(None), shares.parts.clone()), Places::new());
     };
     let knobs = knobs()
         .map(|k| sat_engine::LiveKnob {
@@ -1903,8 +1961,9 @@ fn control(
         patch.ports.clear();
     }
     let dice = doc.take.play as u32;
+    let at = places(slots, true).collect();
     let i = i.with_dice(dice).with_knobs(knobs, shares.tap.clone());
-    i.with_clocks(hears, shares.parts.clone()).with_control(built.patch, max_block)
+    (i.with_clocks(hears, shares.parts.clone()).with_control(built.patch, max_block), at)
 }
 
 /// What works out the notes of `line` in placement `p` as they play, if
@@ -2762,6 +2821,7 @@ fn compile_inner(
     let mut strips: HashMap<TrackId, NodeId> = HashMap::new();
     let mut vcas: HashMap<TrackId, Vec<NodeId>> = HashMap::new();
     let mut tapped: Option<NodeId> = None;
+    let mut seats: HashMap<ModuleId, Vec<Seat>> = HashMap::new();
     // inputs of every bus: track strips, group strips and sends
     #[allow(clippy::type_complexity)]
     let mut bus_inputs: HashMap<TrackId, Vec<(NodeId, f32, Option<TrackId>)>> = HashMap::new();
@@ -2807,8 +2867,11 @@ fn compile_inner(
                     }
                 }
                 let inst = build_instrument(doc, tr, events, sounds, &mut taps, &link, plugins, max_block, &shares)
-                    .map(|(kind, targets)| {
+                    .map(|(kind, targets, at)| {
                         let id = nid(t, SALT_SYNTH);
+                        for (module, control, slot) in at {
+                            seats.entry(module).or_default().push(Seat { node: id, control, slot });
+                        }
                         for (target, param) in targets {
                             params.insert(target, (id, param, Conv::Same));
                         }
@@ -2876,6 +2939,9 @@ fn compile_inner(
                 Some(FxBuild { mods: chain, slots, imports, pairs, routes, sends, lanes, bused, out_imports, ports }),
             ) => {
                 let id = nid(t, SALT_FX);
+                for (module, control, slot) in places(&slots, false) {
+                    seats.entry(module).or_default().push(Seat { node: id, control, slot });
+                }
                 for (target, param) in module_targets(doc, &slots) {
                     params.insert(target, (id, param, Conv::Same));
                 }
@@ -3022,6 +3088,12 @@ fn compile_inner(
     };
     for a in clip_lanes(doc, &params, &macros, &mod_slots, &strips, &tempo, sample_rate) {
         b.param_auto(a);
+    }
+    for t in doc.tracks.values().filter(|t| t.kind.has_clips()) {
+        let played: Vec<NodeId> = [&players, &audio_nodes].into_iter().filter_map(|n| n.get(&t.id)).copied().collect();
+        if !played.is_empty() {
+            b.rows(track_rows(doc, t.id, played, &seats, &tempo, sample_rate));
+        }
     }
     // the other tracks are not heard, unless this one listens to a bus
     if let Some(t) = tap

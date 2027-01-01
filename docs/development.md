@@ -106,6 +106,12 @@ is enabled only where the region has a block for it (`Clip::blocks`,
 `sat_modules::blocks`), one without a row always. Note makers get rows as soon
 as a track has several. A block says where in what the module makes it starts,
 so moving or cutting it keeps its notes.
+Effects and modulators (lfo, random, clock, steps, follower) can have a row too
+(`blocks::can_row`). The engine turns those on and off at the very sample
+(`sat_engine::TrackRows`, in the arrangement and for launched clips): an effect
+fades over 5 ms against the sound it hears, echoes, reverbs and plugins stop
+hearing it and ring out, and a modulator starts over at its block's left edge
+and is 0 outside. With the song stopped every module works.
 A note module puts out the signals it makes, each on its own output: pitch,
 gate and velocity (a switch adds pan, pressure and slide), and a euclid also a
 gate for each ring. They are ordinary control cables into the instrument: one
