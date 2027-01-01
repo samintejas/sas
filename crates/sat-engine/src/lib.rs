@@ -19,7 +19,6 @@
 
 mod automation;
 mod bits;
-pub use bits::Live;
 mod bus;
 mod control;
 mod fx;
@@ -34,6 +33,7 @@ mod player;
 mod plugged;
 mod preview;
 mod probe;
+mod running;
 mod sampler;
 mod schedule;
 mod sequencer;
@@ -50,8 +50,8 @@ pub use bus::{BUS_DELAY, Buses};
 pub use fx::{External, FX_INS, FX_PARAMS, Fx, FxKind, FxModule, OWN_SIGNAL};
 pub use instrument::{
     ANY_FEED, ASIDE, BACK_DELAY, BESIDE, BUS_SIGNAL, CV_FEED, ClockIn, FEEDBACK_DELAY, Instrument, Keys, LiveKnob,
-    MAX_OUTS, MAX_PARAMS, MAX_VOICES, MOD_TICK, ModTap, NONE, Patch, Pick, Player, Pulse, Reg, Returns, Route, Taps,
-    VKind, VModule, pad_slot, pitch_range,
+    MAX_OUTS, MAX_PARAMS, MAX_VOICES, MOD_TICK, ModTap, NONE, Patch, Pick, Player, Pull, Pulse, Reg, Returns, Route,
+    Taps, VKind, VModule, pad_slot, pitch_range,
 };
 pub use metronome::ClickGrid;
 pub use midi_in::{LiveTargets, MAX_LIVE_TARGETS, MidiIn};
@@ -61,6 +61,7 @@ pub use parallel::{MAX_WORKERS, auto_workers, workers_for};
 pub use player::{AudioClipSegs, AudioPlayer, AudioSeg, GRAIN, WarpMap};
 pub use preview::Preview;
 pub use probe::{PROBE_FRAMES, PROBE_SPANS, PROBE_STEP, PROBES, Probe, ProbePort, Probes};
+pub use running::{LiveNotes, LivePart, Running};
 pub use sampler::{PlayMode, SLICE_BASE, Sample, wavetable_of};
 pub use sat_dsp::loudness::{Loudness, LoudnessReading};
 pub use schedule::{

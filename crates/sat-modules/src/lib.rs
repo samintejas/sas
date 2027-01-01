@@ -25,6 +25,7 @@ pub mod notefx;
 pub mod own;
 pub mod preset;
 pub mod rack;
+pub mod run;
 pub mod shared;
 pub mod signals;
 pub mod spec;
@@ -582,7 +583,8 @@ pub fn backward_cables(doc: &Document, zone: ZoneId) -> Vec<CableId> {
 
 /// The zone a route from output `from` to a knob of `module` belongs to:
 /// the knob's zone, when `from` is an output (control or audio) of a patch module
-/// in that zone or the track's instrument zone feeding its fx zone.
+/// in that zone or the track's instrument zone feeding its fx zone, or one
+/// that reaches a note module of the track.
 pub fn route_zone(doc: &Document, from: &PortRef, module: ModuleId) -> Option<ZoneId> {
     let (a, b) = (doc.modules.get(&from.module)?, doc.modules.get(&module)?);
     let zone = doc.zones.get(&a.zone)?;
@@ -595,12 +597,14 @@ pub fn route_zone(doc: &Document, from: &PortRef, module: ModuleId) -> Option<Zo
         ZoneKind::Source => to.kind == ZoneKind::Instrument,
         ZoneKind::Fx => a.zone == b.zone && fx::modulates(&a.kind),
     };
-    // an instrument zone's modulation moves its track's note generators
-    // live (see [`live`])
-    let live = zone.kind == ZoneKind::Instrument
-        && to.kind == ZoneKind::Source
-        && zone.track == to.track
-        && is_generator(&b.kind);
+    // the instrument zone's signals, and those of the note modules of the
+    // same clip, move note modules live (see [`live`])
+    let near = match zone.kind {
+        ZoneKind::Instrument => true,
+        ZoneKind::Source => a.clip.is_none() || b.clip.is_none() || a.clip == b.clip,
+        ZoneKind::Fx => false,
+    };
+    let live = near && to.kind == ZoneKind::Source && zone.track == to.track && makes_notes(&b.kind);
     let moves = out.kind != PortKind::Notes
         && ![RECORDER, instrument::VOICE_OUT].contains(&a.kind.as_str())
         && !instrument::native(&a.kind);
@@ -812,9 +816,19 @@ pub fn seed_for(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64) -> u
 
 /// [`seed_for`], the same in every take.
 fn phrase_seed(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64) -> u64 {
+    roll(dice_for(doc, module, clip), cycle)
+}
+
+/// The dice of one time round.
+pub(crate) fn roll(dice: u64, cycle: u64) -> u64 {
+    turing::mix(dice ^ turing::mix(cycle.wrapping_add(0x5eed)))
+}
+
+/// [`phrase_seed`] before the loop count is rolled in.
+pub(crate) fn dice_for(doc: &Document, module: ModuleId, clip: ClipId) -> u64 {
     let c = doc.clips.get(&clip).map_or(0, |c| c.seed);
     let ids = (doc.dice_of(clip).0.as_u128() as u64) ^ ((module.0.as_u128() >> 64) as u64).rotate_left(17);
-    turing::mix(doc.seed ^ turing::mix(c ^ ids) ^ turing::mix(cycle.wrapping_add(0x5eed)))
+    doc.seed ^ turing::mix(c ^ ids)
 }
 
 /// Does `module` play a new phrase each time round a looping clip? A note
@@ -857,15 +871,9 @@ fn turing_steps(doc: &Document, m: &Module, clip: ClipId, cycle: u64, n: usize) 
     if p.reseed {
         return p.sequence(n, seed_for(doc, m.id, clip, cycle));
     }
-    // after so many rounds (the way there is walked each time) it starts
-    // from the phrase again, and drifts another way
-    const ROUNDS: u64 = 256;
-    let dice = match cycle / ROUNDS {
-        0 => 0,
-        far => turing::mix(far),
-    };
     let seed = phrase_seed(doc, m.id, clip, 0);
-    p.drifted(n, seed, seed ^ dice::salt(doc) ^ dice, cycle % ROUNDS)
+    let (dice, rounds) = turing::drift(seed ^ dice::salt(doc), cycle);
+    p.drifted(n, seed, dice, rounds)
 }
 
 /// The notes a module produces for a clip before hand edits: its generator's
@@ -1132,7 +1140,7 @@ pub fn step_note(start: Ticks, len: Ticks, pitch: u8, velocity: f32) -> Note {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1186,7 +1194,7 @@ mod tests {
 
     /// A document with one track, a source module of `kind` and a one-bar clip
     /// wired to it.
-    fn setup(kind: &str) -> (History, ModuleId, ClipId) {
+    pub(crate) fn setup(kind: &str) -> (History, ModuleId, ClipId) {
         let mut h = History::new(Document::new(1), 50);
         let (track, op) = Op::add_track("t", None, 0);
         let Op::AddTrack { grids, .. } = &op else { unreachable!() };

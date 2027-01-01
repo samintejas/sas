@@ -87,6 +87,31 @@ fn a_launched_turing_drifts_each_time_round() {
 }
 
 #[test]
+fn a_turing_a_signal_moves_drifts_as_one_at_rest_does() {
+    let (mut s, m) = turing();
+    let g = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    let zone = s.h.doc().modules[&m].zone;
+    let (lfo, op) = sat_modules::add_module(s.h.doc(), g, ins::LFO, (0.0, 300.0));
+    s.h.apply("lfo", [op]).unwrap();
+    s.h.set_take(Performance { play: 3, lap: 0 });
+    for clocked in [false, true] {
+        if clocked {
+            let (clk, op) = sat_modules::add_module(s.h.doc(), g, ins::CLOCK, (0.0, 400.0));
+            s.h.apply("clock", [op, set(clk, "len", sat_dsp::sync::length("1/16"))]).unwrap();
+            cable(&mut s.h, clk, "pulse", m, "clock");
+        }
+        let rest = launched(&s, 2, 6);
+        assert!(changes(&rest) >= 2, "{rest:?}");
+        let id = ModRouteId::new();
+        let route = ModRoute::new(id, zone, PortRef::new(lfo, "out"), m, "gate", 0.0);
+        s.h.apply("route", [Op::SetModRoute { id, route: Some(route) }]).unwrap();
+        assert!(!sat_modules::live::knobs(s.h.doc(), s.bass_clip, m).is_empty());
+        assert_eq!(launched(&s, 2, 6), rest, "clocked {clocked}");
+        s.h.apply("unroute", [Op::SetModRoute { id, route: None }]).unwrap();
+    }
+}
+
+#[test]
 fn notes_with_a_chance_are_drawn_each_time_a_launched_clip_comes_round() {
     let mut s = song();
     let roll = sat_modules::feeds(s.h.doc(), s.bass)[0];

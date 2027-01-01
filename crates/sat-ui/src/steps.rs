@@ -247,6 +247,15 @@ pub struct StepGeom {
 }
 
 impl StepGeom {
+    /// The parameter of the knob, number or choice under `pt`.
+    pub fn param_at(&self, pt: Point) -> Option<&'static str> {
+        match self.hit(pt) {
+            StepHit::LaneField { lane, key } => euclid::key_of(lane, key),
+            StepHit::Knob(k) | StepHit::Drop(k) => Some(k),
+            _ => None,
+        }
+    }
+
     /// What is under `pt`.
     pub fn hit(&self, pt: Point) -> StepHit {
         if let Some(c) = self.cells.iter().find(|c| c.rect.contains(pt)) {
@@ -513,6 +522,7 @@ pub fn draw(
     pick: Option<ModuleId>,
     view: &StepView,
     tr: &TransportView,
+    live: &crate::patch::LiveMods,
     r: Rect,
 ) -> Option<StepGeom> {
     let c = &th.c;
@@ -571,6 +581,21 @@ pub fn draw(
             draw_turing(p, th, doc, &g, clip_ref, view.pass, playhead.map(|t| (t.0 / g.rate.0) as usize), r);
         }
         Editor::PianoRoll | Editor::Chords => {}
+    }
+    // what signals move
+    for (k, r) in &g.fields {
+        let Some(key) = euclid::key_of(g.lane, k) else { continue };
+        // (the numbers under the dial have no knob)
+        if NUMS.contains(k) {
+            if let Some(f) = doc.routes_to(m.id, key).next() {
+                p.circle(Point::new(r.x1 - 3.0, r.y0 + 5.0), 2.0, crate::patch::owner_color(th, f.from.module));
+            }
+        } else {
+            crate::face::mod_mark(p, th, doc, live, m, key, *r);
+        }
+    }
+    for (k, r) in g.knobs.iter().chain(&g.drops) {
+        crate::face::mod_mark(p, th, doc, live, m, k, *r);
     }
     Some(g)
 }

@@ -7,11 +7,12 @@
 //! more.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use sat_doc::*;
-use sat_engine::Clocked;
+use sat_engine::{Clocked, LivePart, ModTap};
 use sat_modules::clocked::{CLOCK, RESET, clocked_by, pulses};
-use sat_modules::live::{self, Space};
+use sat_modules::live::{self, LiveKnob, Pull};
 
 use crate::Link;
 
@@ -63,6 +64,12 @@ pub(crate) fn lanes_of(doc: &Document, tr: &Track) -> Vec<Vec<ModuleId>> {
             add(v, format!("via {by} {}", r.from.port));
         }
     }
+    // what one source moves the knobs of another with
+    for r in doc.routes_on(sg) {
+        for p in std::iter::once(&r.from).chain(r.via.as_ref()) {
+            add(p, "knob".into());
+        }
+    }
     // and what one source clocks another with
     for k in doc.cables_on(sg) {
         if [CLOCK, RESET].contains(&k.to.port.as_str()) {
@@ -82,6 +89,7 @@ pub(crate) fn lanes_of(doc: &Document, tr: &Track) -> Vec<Vec<ModuleId>> {
 enum Heard {
     Nothing,
     Lane(usize),
+    On(usize, String),
     Port(PortRef),
 }
 
@@ -93,9 +101,13 @@ pub(crate) struct Shares {
     clock_of: HashMap<ModuleId, u16>,
     /// What the clocks play in the arrangement.
     pub parts: Vec<Clocked>,
-    /// The clips' live knobs, those that are alike once.
-    pub spaces: Vec<Space>,
-    set_of: HashMap<ClipId, u16>,
+    /// What is worked out as the arrangement plays.
+    pub running: Vec<LivePart>,
+    /// The live knobs behind each source, those that are alike once.
+    pub knobs: Vec<Vec<LiveKnob>>,
+    /// Where those knobs are, one after the other.
+    pub tap: Arc<ModTap>,
+    set_of: BTreeMap<(ClipId, ModuleId), usize>,
 }
 
 impl Shares {
@@ -126,26 +138,33 @@ impl Shares {
         };
         let clocks = alike(doc, clocked.into_iter().map(|m| (m, [CLOCK, RESET].map(|p| heard(m, p)))));
         let clock_of = clocks.iter().enumerate().flat_map(|(i, v)| v.iter().map(move |m| (*m, i as u16))).collect();
-        // the live knobs, one set for the clips that have the same
-        let mut spaces: Vec<Space> = Vec::new();
-        let mut set_of = HashMap::new();
+        // the live knobs, one set for the sources that have the same
+        let mut all: Vec<Vec<LiveKnob>> = Vec::new();
+        let mut set_of = BTreeMap::new();
         for c in doc.clips_on(tr.id) {
-            let s = live::space(doc, c.id);
-            if !s.is_live() {
-                continue;
+            let mut sources = sat_modules::clip_sources(doc, c.id);
+            sources.extend((0..link.lanes.len()).filter_map(|i| link.lane_in(doc, i, c.id)));
+            for m in sources {
+                let knobs = live::knobs(doc, c.id, m);
+                if knobs.is_empty() {
+                    continue;
+                }
+                let i = all.iter().position(|x| same_knobs(link, x, &knobs)).unwrap_or_else(|| {
+                    all.push(knobs);
+                    all.len() - 1
+                });
+                set_of.insert((c.id, m), i);
             }
-            let i = spaces.iter().position(|x| same_knobs(doc, x, &s)).unwrap_or_else(|| {
-                spaces.push(s);
-                spaces.len() - 1
-            });
-            set_of.insert(c.id, i as u16);
         }
+        let tap = Arc::new(ModTap::new(all.iter().map(Vec::len).sum(), 1));
         Shares {
             feeds: feed_of,
             clocks: clocks.iter().map(|v| v[0]).collect(),
             clock_of,
             parts: Vec::new(),
-            spaces,
+            running: Vec::new(),
+            knobs: all,
+            tap,
             set_of,
         }
     }
@@ -166,19 +185,29 @@ impl Shares {
         !self.clock_of.is_empty() && clocked_by(doc, source).is_some_and(|m| self.clock_of.contains_key(&m))
     }
 
-    /// The set of live knobs `clip`'s notes play by.
-    pub fn set(&self, clip: ClipId) -> u16 {
-        self.set_of.get(&clip).copied().unwrap_or(0)
+    /// The live knobs the notes of `source` in `clip` play by, if it has
+    /// any, and how many of the track's are before them.
+    pub fn live(&self, clip: ClipId, source: ModuleId) -> Option<(&[LiveKnob], usize)> {
+        let i = *self.set_of.get(&(clip, source))?;
+        Some((&self.knobs[i], self.knobs[..i].iter().map(Vec::len).sum()))
+    }
+
+    /// Are the notes of `source` in `clip` worked out ahead, on the song's
+    /// grid?
+    pub fn ahead(&self, doc: &Document, clip: ClipId, source: ModuleId) -> bool {
+        !self.steps(doc, source) && !self.set_of.contains_key(&(clip, source))
+    }
+
+    /// Every source with live knobs, and its clip.
+    pub fn sets(&self) -> impl Iterator<Item = (ClipId, ModuleId)> {
+        self.set_of.keys().copied()
     }
 }
 
 /// Do these knobs sit and move alike?
-fn same_knobs(doc: &Document, a: &Space, b: &Space) -> bool {
-    let from = |k: &live::LiveKnob| doc.mod_routes.get(&k.route).map(|r| &r.from);
-    a.knobs.len() == b.knobs.len()
-        && a.knobs.iter().zip(&b.knobs).all(|(x, y)| {
-            from(x) == from(y)
-                && (x.base, x.depth, x.scale, x.offset, x.stride) == (y.base, y.depth, y.scale, y.offset, y.stride)
-                && x.edges == y.edges
-        })
+fn same_knobs(link: &Link, a: &[LiveKnob], b: &[LiveKnob]) -> bool {
+    let from = |p: &PortRef| link.lane(p.module).map_or(Heard::Port(p.clone()), |l| Heard::On(l, p.port.clone()));
+    let pull = |p: &Pull| (from(&p.from), p.via.as_ref().map(from), [p.depth, p.scale, p.offset].map(f32::to_bits));
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| x.base == y.base && x.pulls.iter().map(pull).eq(y.pulls.iter().map(pull)))
 }

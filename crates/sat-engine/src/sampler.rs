@@ -367,8 +367,6 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed: 0,
-            live: Default::default(),
-            set: 0,
             curves: 0,
             into: 0,
         }];
@@ -389,8 +387,6 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed: 0,
-            live: Default::default(),
-            set: 0,
             curves: 0,
             into: 0,
         }];
@@ -410,8 +406,6 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed: 0,
-            live: Default::default(),
-            set: 0,
             curves: 0,
             into: 0,
         }];
@@ -433,8 +427,6 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed: 0,
-            live: Default::default(),
-            set: 0,
             curves: 0,
             into: 0,
         }];
@@ -458,8 +450,6 @@ mod tests {
                 expr: crate::NoteExpr::NONE,
                 lane: 0,
                 feed: 0,
-                live: Default::default(),
-                set: 0,
                 curves: 0,
                 into: 0,
             }],
@@ -482,8 +472,6 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed: 0,
-            live: Default::default(),
-            set: 0,
             curves: 0,
             into: 0,
         };

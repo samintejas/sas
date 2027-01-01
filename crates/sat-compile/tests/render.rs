@@ -1165,32 +1165,24 @@ fn an_lfo_on_euclid_pulses_plays_the_clip_live() {
     // at no depth nothing changes
     s.h.apply("route", [route(0.0)]).unwrap();
     assert_eq!(render(s.h.doc(), 96_000), plain);
-    assert!(
-        !sat_modules::live::clip_is_live(s.h.doc(), s.bass_clip) || {
-            let p = s.h.doc().placements.values().find(|p| p.clip == s.bass_clip).unwrap();
-            placement_notes(s.h.doc(), p).iter().all(|n| n.live.is_none())
-        }
-    );
     // a quarter turn: 4 to 20 pulses, picked as each note starts
     s.h.apply("depth", [route(0.25)]).unwrap();
     assert!(sat_modules::live::clip_is_live(s.h.doc(), s.bass_clip));
-    let space = sat_modules::live::space(s.h.doc(), s.bass_clip);
-    assert_eq!(space.knobs[0].values.len(), 17);
-    let p = *s.h.doc().placements.values().find(|p| p.clip == s.bass_clip).unwrap();
-    let notes = placement_notes(s.h.doc(), &p);
-    assert!(notes.iter().any(|n| !n.live.is_none()), "notes only some settings play");
     let live = render(s.h.doc(), 96_000);
     assert_ne!(live, plain, "the lfo moves the pulses");
     assert_eq!(live, render(s.h.doc(), 96_000), "deterministic");
-    // five knobs at once, each with levels to go to
-    for key in ["rot", "note", "gate", "vel"] {
+    // every other knob it has too: each one counts, however many there are
+    let mut was = live;
+    for key in ["rot", "note", "acc", "gate", "vel", "swing", "steps", "rate"] {
         let id = ModRouteId::new();
-        let route = ModRoute::new(id, src, from.clone(), euclid, key, 0.2);
+        let route = ModRoute::new(id, src, from.clone(), euclid, key, if key == "rate" { 1.0 } else { 0.3 });
         s.h.apply("route", [Op::SetModRoute { id, route: Some(route) }]).unwrap();
+        let now = render(s.h.doc(), 96_000);
+        // (the 808 plays as long as it likes, and swing needs odd hits)
+        assert!(now != was || ["gate", "swing", "acc"].contains(&key), "{key}");
+        was = now;
     }
-    let space = sat_modules::live::space(s.h.doc(), s.bass_clip);
-    assert_eq!(space.knobs.iter().map(|k| k.values.len()).collect::<Vec<_>>(), [3; 5]);
-    assert_ne!(render(s.h.doc(), 96_000), live, "the other knobs move too");
+    assert_eq!(sat_modules::live::knobs(s.h.doc(), s.bass_clip, euclid).len(), 9);
 }
 
 #[test]
@@ -2115,6 +2107,180 @@ fn instruments_in_the_patch_and_beside_it_play_together() {
     cabled(&mut s.h, vca, "out", fin, "in");
     let through = play(&s.h);
     assert!((rms(&through.0) / rms(&straight.0) - 1.0).abs() < 0.05, "{} {}", rms(&through.0), rms(&straight.0));
+}
+
+/// The bass track's clip on an 808, played by an arp on a transposed euclid
+/// of two rings: (808, euclid, transpose, arp, lfo).
+fn note_chain(s: &mut Song) -> [ModuleId; 5] {
+    use sat_modules::{EUCLID, euclid, instrument as ins, notefx};
+    let t = s.h.doc().tracks[&s.bass].clone();
+    let (g, src) = (t.instrument_zone.unwrap(), t.source_zone.unwrap());
+    let roll = sat_modules::feeds(s.h.doc(), s.bass)[0];
+    let bass = plugged(&mut s.h, g, ins::BASS_808, (0.0, 0.0));
+    let mut add = |zone, kind, x| {
+        let (id, op) = sat_modules::add_module(s.h.doc(), zone, kind, (x, 200.0));
+        s.h.apply("add", [op]).unwrap();
+        id
+    };
+    let [eu, tr, arp] = [(EUCLID, 0.0), (notefx::TRANSPOSE, 300.0), (notefx::ARP, 600.0)].map(|(k, x)| add(src, k, x));
+    let lfo = add(g, ins::LFO, 300.0);
+    s.h.apply("ring", euclid::add_lane(s.h.doc(), eu, 55, 5).unwrap()).unwrap();
+    for (a, b, to) in [(eu, tr, "in"), (tr, arp, "in"), (arp, bass, "notes")] {
+        let ops = sat_modules::patch(s.h.doc(), &PortRef::new(a, "notes"), &PortRef::new(b, to), None).unwrap();
+        s.h.apply("cable", ops).unwrap();
+    }
+    let mut ops = sat_modules::play_ops(s.h.doc(), s.bass, arp, s.bass_clip);
+    ops.extend(sat_modules::unplug_ops(s.h.doc(), roll));
+    s.h.apply("play", ops).unwrap();
+    let set = |m, k: &str, v| Op::SetValue { target: ParamTarget::Module { module: m, param: k.into() }, value: v };
+    s.h.apply(
+        "square",
+        [
+            set(lfo, "rate", 0.7),
+            set(lfo, "wave", 3.0),
+            set(arp, "gate", 0.9),
+            set(arp, "rate", 0.0),
+            set(eu, "gate", 1.0),
+            set(eu, "l1.gate", 1.0),
+        ],
+    )
+    .unwrap();
+    [bass, eu, tr, arp, lfo]
+}
+
+/// Routes `from` onto knob `key` of `module`.
+fn modulate(
+    h: &mut History,
+    from: PortRef,
+    module: ModuleId,
+    key: &str,
+    depth: f32,
+    via: Option<PortRef>,
+) -> ModRouteId {
+    let id = ModRouteId::new();
+    let zone = sat_modules::route_zone(h.doc(), &from, module).expect("a signal reaches the knob");
+    let route = ModRoute { via, ..ModRoute::new(id, zone, from, module, key, depth) };
+    h.apply("route", [Op::SetModRoute { id, route: Some(route) }]).unwrap();
+    id
+}
+
+#[test]
+fn a_signal_moves_any_knob_of_any_note_module() {
+    use sat_modules::{live, notefx};
+    let mut s = song();
+    let [_, eu, tr, arp, lfo] = note_chain(&mut s);
+    let plain = render(s.h.doc(), 96_000);
+    assert!(rms(&plain.0) > 0.01);
+    let uni = PortRef::new(lfo, "uni");
+    // the second ring of the euclid, and modules that only pass notes on
+    for (m, key, depth) in [
+        (eu, "l1.note", 0.1),
+        (eu, "l1.hits", 0.2),
+        (tr, "semis", 0.25),
+        (arp, "rate", 0.9),
+        (arp, "mode", 0.8),
+        (arp, "octaves", 0.7),
+    ] {
+        let id = modulate(&mut s.h, uni.clone(), m, key, depth, None);
+        assert_eq!(live::knobs(s.h.doc(), s.bass_clip, arp).len(), 1, "{key}");
+        let moved = render(s.h.doc(), 96_000);
+        assert!(moved != plain, "{key}");
+        assert!(moved == render(s.h.doc(), 96_000), "{key}: deterministic");
+        s.h.apply("off", [Op::SetModRoute { id, route: None }]).unwrap();
+    }
+    assert!(render(s.h.doc(), 96_000) == plain);
+    // launched, a clip that a signal hardly moves plays as it does at rest
+    let launched = |doc: &Document| {
+        let c = compile(doc, SR, BLOCK).unwrap();
+        let cmd = c.launch(s.bass, Some(s.bass_clip), 4800).expect("a clip to launch");
+        let (mut e, mut h) = engine(c.schedule, 4);
+        h.send(cmd).unwrap();
+        h.send(Command::Play).unwrap();
+        let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+        let mut out = Vec::new();
+        for _ in 0..192_000 / BLOCK {
+            e.process(&mut l, &mut r);
+            out.extend_from_slice(&l);
+        }
+        out
+    };
+    let still = launched(s.h.doc());
+    let id = modulate(&mut s.h, uni.clone(), tr, "semis", 0.0, None);
+    assert!(launched(s.h.doc()) == still, "launched");
+    s.h.apply("off", [Op::SetModRoute { id, route: None }]).unwrap();
+    // the ones that come between a source and what it plays
+    for (kind, key, depth) in [
+        (notefx::CHORD, "chord", 0.5),
+        (notefx::CHANCE, "chance", -0.5),
+        (notefx::VELOCITY, "scale", -0.4),
+        (notefx::SCALE, "shift", 0.2),
+        (notefx::GROOVE, "timing", -1.0),
+    ] {
+        let doc = s.h.doc();
+        let (m, op) = sat_modules::add_module(doc, doc.modules[&arp].zone, kind, (450.0, 400.0));
+        let mut h = History::new(doc.clone(), 4);
+        let was = doc.cables.values().find(|k| k.from.module == tr).unwrap().id;
+        h.apply("add", [op, Op::Disconnect { id: was }]).unwrap();
+        for (a, b) in [(tr, m), (m, arp)] {
+            let ops = sat_modules::patch(h.doc(), &PortRef::new(a, "notes"), &PortRef::new(b, "in"), None).unwrap();
+            h.apply("cable", ops).unwrap();
+        }
+        assert!(live::takes_live(kind, key), "{kind} {key}");
+        // (an arp plays by its own chances and times: heard without it)
+        let thru = [notefx::CHANCE, notefx::GROOVE].contains(&kind);
+        h.apply("thru", [Op::SetClipThru { clip: s.bass_clip, module: arp, thru }]).unwrap();
+        let still = render(h.doc(), 96_000);
+        modulate(&mut h, uni.clone(), m, key, depth, None);
+        assert_eq!(live::knobs(h.doc(), s.bass_clip, arp).len(), 1, "{kind}");
+        assert!(render(h.doc(), 96_000) != still, "{kind}");
+    }
+}
+
+#[test]
+fn signals_on_a_note_knob_add_up_and_show_where_it_is() {
+    let mut s = song();
+    let [bass, eu, tr, arp, lfo] = note_chain(&mut s);
+    let g = s.h.doc().modules[&bass].zone;
+    let bi = PortRef::new(lfo, "out");
+    let one = modulate(&mut s.h, bi.clone(), tr, "semis", 0.25, None);
+    let alone = render(s.h.doc(), 96_000);
+    // the same again the other way round cancels it
+    let other = PortRef::new(lfo, "uni");
+    modulate(&mut s.h, other, tr, "semis", -0.25, None);
+    let both = render(s.h.doc(), 96_000);
+    assert!(both != alone, "two signals on one knob");
+    // scaled by the euclid's own gate
+    let r = s.h.doc().mod_routes[&one].clone();
+    let r = ModRoute { via: Some(PortRef::new(eu, "gate")), ..r };
+    s.h.apply("via", [Op::SetModRoute { id: one, route: Some(r) }]).unwrap();
+    assert!(render(s.h.doc(), 96_000) != both, "what scales it counts");
+    // while it plays, the knob says where it is
+    let c = compile(s.h.doc(), SR, BLOCK).unwrap();
+    let (mut e, mut h) = engine(c.schedule.clone(), 0);
+    h.send(Command::Play).unwrap();
+    let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+    let mut seen = Vec::new();
+    for _ in 0..96_000 / BLOCK {
+        e.process(&mut l, &mut r);
+        seen.extend(c.live_mod(tr, "semis"));
+    }
+    let (lo, hi) = seen.iter().fold((1.0f32, 0.0f32), |(a, b), v| (a.min(*v), b.max(*v)));
+    assert!(lo < hi && lo >= 0.0 && hi <= 1.0, "{lo} {hi}");
+    assert!(c.live_mod(arp, "rate").is_empty());
+    // another note module's pitch is a signal like any other
+    let ids: Vec<ModRouteId> = s.h.doc().mod_routes.keys().copied().collect();
+    s.h.apply("off", ids.into_iter().map(|id| Op::SetModRoute { id, route: None })).unwrap();
+    let plain = render(s.h.doc(), 96_000);
+    modulate(&mut s.h, PortRef::new(eu, "gate"), arp, "octaves", 1.0, None);
+    assert!(render(s.h.doc(), 96_000) != plain, "a gate opens the arp's octaves");
+    // and an arp a clock steps through still follows its knobs
+    let (clk, op) = sat_modules::add_module(s.h.doc(), g, sat_modules::instrument::CLOCK, (0.0, 700.0));
+    s.h.apply("clock", [op]).unwrap();
+    let ops = sat_modules::patch(s.h.doc(), &PortRef::new(clk, "pulse"), &PortRef::new(arp, "clock"), None).unwrap();
+    s.h.apply("cable", ops).unwrap();
+    let clocked = render(s.h.doc(), 96_000);
+    modulate(&mut s.h, bi, tr, "semis", 0.25, None);
+    assert!(render(s.h.doc(), 96_000) != clocked);
 }
 
 #[test]
