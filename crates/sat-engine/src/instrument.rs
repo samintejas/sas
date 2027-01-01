@@ -94,6 +94,51 @@ impl Pick {
     }
 }
 
+/// A note source read in a patch (see [`VKind::Source`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Node {
+    /// Its first feed (see [`NoteEvent::feed`]) and the one after its last.
+    pub feeds: (u16, u16),
+    /// Its control lane, counted from 1 (0: none).
+    pub lane: u16,
+    /// Its notes start voices.
+    pub starts: bool,
+    /// Only this one of its outputs is read, as the first (for an input
+    /// cabled from a source of each clip).
+    pub out: Option<u8>,
+}
+
+impl Node {
+    /// Does a voice playing a note of `feed` play one of its notes?
+    fn plays(&self, feed: u16) -> bool {
+        (self.feeds.0..self.feeds.1).contains(&feed) || (feed == ANY_FEED && self.starts)
+    }
+
+    fn at(&self, cv: &[Cv]) -> Option<Cv> {
+        cv.get((self.lane as usize).checked_sub(1)?).copied()
+    }
+
+    /// Its signals in the voices that play others' notes.
+    fn lane(&self, cv: &[Cv]) -> [f32; 7] {
+        let c = self.at(cv).unwrap_or_default().v;
+        let gate = if self.starts { 0.0 } else { c[0] * strength(c[2]) };
+        [c[1], gate, c[2], 0.0, 1.0, 0.0, 0.0]
+    }
+
+    /// Where output `j` of its module finds its signal.
+    fn signal(&self, j: usize) -> usize {
+        self.out.map_or(j, |o| o as usize % MAX_OUTS)
+    }
+}
+
+/// The one of `nodes` a voice playing a note of `feed` reads: the note's
+/// own (and true), else the one that played last.
+fn node(nodes: &[Node], feed: u16, cv: &[Cv]) -> Option<(Node, bool)> {
+    let last = || nodes.iter().rev().max_by_key(|n| n.at(cv).map_or(0, |c| c.at));
+    let own = nodes.iter().find(|n| n.plays(feed));
+    own.map(|n| (*n, true)).or_else(|| last().map(|n| (*n, false)))
+}
+
 /// Signals a patch sends to its track's fx: each one block long, the
 /// voices summed. The patch writes them before the fx node reads them (the
 /// two run one after the other in the track's task). Kept in atomics so a
@@ -221,10 +266,13 @@ pub enum VKind {
     /// A note source's signals, with no inputs. Out: those of a
     /// [`VKind::NoteIn`], but the gate is as high as the note is strong. In
     /// a voice playing one of its notes they are that note's; in the others
-    /// they are what its control lane reads, if it has one. Params: its
-    /// first feed (see [`NoteEvent::feed`]), the one after its last, and its
-    /// control lane counted from 1 (0: none, and its gate is low there).
+    /// they are what its control lane reads, if it has one, but the gate of
+    /// one whose notes start voices stays low there. Params: which of
+    /// [`Patch::sources`] it reads.
     Source,
+    /// In: pitch, gate. Out: the gate, while the pitch is in the range.
+    /// Params: lowest and highest pitch.
+    Range,
     /// In: pitch, fm, sync (audio; restarts on a rise through zero, one
     /// sample late). Out: audio. Params: wave, tune (st), fine (cents), fm
     /// amount, level, pulse width.
@@ -439,6 +487,8 @@ struct PVoice {
     heard: bool,
     /// Which source played the note (see [`NoteEvent::feed`]).
     feed: u16,
+    /// The note.
+    ev: NoteEvent,
 }
 
 /// How late a feedback cable delivers, in samples: the modules in a loop run
@@ -468,6 +518,7 @@ impl PVoice {
             play: patch.players.iter().map(Player::copy).collect(),
             heard: true,
             feed: 0,
+            ev: NoteEvent::new(0, 1, 60, 0.0),
         }
     }
 
@@ -631,6 +682,11 @@ pub struct Patch {
     /// The samplers, 808s and drum racks its voices play, one for each
     /// [`VKind::Player`], in module order.
     pub players: Vec<Player>,
+    /// What each [`VKind::Source`] reads.
+    pub sources: Vec<Vec<Node>>,
+    /// No note starts its voices: one of them plays as long as the song
+    /// does, for gates its own modules make.
+    pub free: bool,
     /// The notes its note in hears; `None` for every note there is. A note
     /// heard by neither it nor a player starts no voice.
     pub keys: Option<Keys>,
@@ -642,6 +698,10 @@ pub struct Patch {
 pub struct Player {
     module: u16,
     keys: Keys,
+    /// It plays what its inputs (pitch, gate, velocity) say rather than the
+    /// notes of `keys`, and this pitch with none cabled.
+    driven: bool,
+    note: f32,
     /// The parameter that says how many notes it plays at once, if one does.
     voices: Option<u8>,
     /// What each voice starts out with a copy of (never locked while
@@ -651,7 +711,7 @@ pub struct Player {
 
 impl PartialEq for Player {
     fn eq(&self, other: &Self) -> bool {
-        self.module == other.module && self.keys == other.keys
+        self.module == other.module && self.keys == other.keys && self.driven == other.driven && self.note == other.note
     }
 }
 
@@ -677,7 +737,15 @@ impl Player {
             Engine::Drums { .. } => Some(3),
             _ => None,
         };
-        Player { module, keys, voices, engine: Arc::new(Mutex::new(engine)) }
+        Player { module, keys, driven: false, note: MIDDLE, voices, engine: Arc::new(Mutex::new(engine)) }
+    }
+
+    /// Module `module` playing `i` as the signals in its inputs say: a note
+    /// each time its gate goes up, of the pitch and velocity there then. With
+    /// no pitch cabled it plays `note`, with no velocity it is as strong as
+    /// the gate is high.
+    pub fn driven(module: u16, i: Instrument, note: f32) -> Player {
+        Player { driven: true, note, ..Player::new(module, i, Keys::NONE) }
     }
 
     /// Notes it plays at once on its own, with its knobs at `p`.
@@ -750,6 +818,20 @@ fn bass_params(p: &[f32; MAX_PARAMS]) -> bass808::Params {
 }
 
 impl Patch {
+    /// What a [`VKind::Source`] with parameters `p` reads.
+    fn source(&self, p: &[f32; MAX_PARAMS]) -> &[Node] {
+        self.sources.get(p[0] as usize).map_or(&[], |v| v)
+    }
+
+    /// Does a note of `e`'s feed start a voice: does one of its sources
+    /// start them, or its old note in hear it?
+    fn hears(&self, e: &NoteEvent) -> bool {
+        if !self.sources.is_empty() {
+            return e.feed == FREE_FEED || self.sources.iter().flatten().any(|n| n.starts && n.plays(e.feed));
+        }
+        self.keys.as_ref().is_none_or(|k| k.plays(e))
+    }
+
     /// The voices its knob asks for.
     fn wants(&self) -> usize {
         if let Some(m) = self.mods.iter().find(|m| m.kind == VKind::NoteIn) {
@@ -893,6 +975,10 @@ pub fn pitch_range(lo: u8, hi: u8) -> u128 {
 pub const ANY_FEED: u16 = u16::MAX;
 /// [`NoteEvent::feed`] of the notes a CV to Notes module plays.
 pub const CV_FEED: u16 = u16::MAX - 1;
+
+/// [`NoteEvent::feed`] of the one note of a patch that plays by itself (see
+/// [`Patch::free`]).
+const FREE_FEED: u16 = u16::MAX - 2;
 
 /// An instrument node: plays note events through a patch, the drum rack or the sampler.
 #[derive(Debug, Clone)]
@@ -1993,7 +2079,7 @@ fn release_voices(voices: &mut Locked) {
 /// Starts a note on a patch's free (or oldest) voice; `clock` is this
 /// start's count.
 fn start_voice(patch: &Patch, voices: &mut Locked, clock: u64, e: &NoteEvent, sr: f32) {
-    let heard = patch.keys.as_ref().is_none_or(|k| k.plays(e));
+    let heard = patch.hears(e);
     if !heard && !patch.players.iter().any(|p| p.keys.plays(e)) {
         return;
     }
@@ -2009,6 +2095,7 @@ fn start_voice(patch: &Patch, voices: &mut Locked, clock: u64, e: &NoteEvent, sr
     let fresh = !v.active;
     v.heard = heard;
     v.feed = e.feed;
+    v.ev = *e;
     for (p, play) in patch.players.iter().zip(v.play.iter_mut()) {
         if p.keys.plays(e) {
             // the way out of the patch pans and scales the note
@@ -2017,7 +2104,7 @@ fn start_voice(patch: &Patch, voices: &mut Locked, clock: u64, e: &NoteEvent, sr
                 tune(play, &m.params, sr);
             }
             start_rolled(play, clock, e, plain, sr);
-        } else {
+        } else if !p.driven || fresh {
             silence(play);
         }
     }
@@ -2767,14 +2854,26 @@ fn run_patch(patch: &Patch, plan: &Plan, voices: &mut Locked, sr: f32, now: &Son
             let mut fourth = 0.0;
             let (o0, o1, o2) = match m.kind {
                 VKind::NoteIn => (pitch, if v.heard { g } else { 0.0 }, v.vel),
-                VKind::Source if plays_source(p, v.feed) => (pitch, g * strength(v.vel), v.vel),
                 VKind::Source => {
-                    let c = source_lane(cv, p);
-                    (c[1], c[0] * strength(c[2]), c[2])
+                    if let Some((n, own)) = node(patch.source(p), v.feed, cv) {
+                        let y = match own {
+                            true => [pitch, g * strength(v.vel), v.vel, v.pan, v.gain, t[1], t[2]],
+                            false => n.lane(cv),
+                        };
+                        for (j, &o) in m.outs.iter().enumerate().filter(|(_, o)| **o != NONE) {
+                            v.regs[o as usize] = y[n.signal(j)];
+                        }
+                    }
+                    continue;
                 }
+                VKind::Range => (range(p, ins(0, MIDDLE), ins(1, 0.0)), 0.0, 0.0),
                 VKind::Player => match patch.players.iter().position(|q| q.module as usize == i) {
                     Some(j) => {
                         tune(&mut v.play[j], p, sr);
+                        if patch.players[j].driven {
+                            let (pitch, gate) = (ins(0, patch.players[j].note), ins(1, 0.0));
+                            drive(&mut v.play[j], st, &v.ev, v.age, [pitch, gate, ins(2, gate)], sr);
+                        }
                         let (l, r) = sound(&mut v.play[j], &patch.curves, sr);
                         alive |= sounding(&v.play[j]);
                         ((l + r) * 0.5, 0.0, 0.0)
@@ -2938,8 +3037,6 @@ fn run_patch(patch: &Patch, plan: &Plan, voices: &mut Locked, sr: f32, now: &Son
             };
             let (o3, o4) = match m.kind {
                 VKind::NoteIn => (v.pan, v.gain),
-                VKind::Source if plays_source(p, v.feed) => (v.pan, v.gain),
-                VKind::Source => (0.0, 1.0),
                 VKind::CvIn => {
                     let c = lane_at(cv, p);
                     (c[2], c[3])
@@ -2949,11 +3046,7 @@ fn run_patch(patch: &Patch, plan: &Plan, voices: &mut Locked, sr: f32, now: &Son
                 _ if is_control(m.kind) => (fourth, 0.0),
                 _ => (0.0, 0.0),
             };
-            let (o5, o6) = match m.kind {
-                VKind::NoteIn => (t[1], t[2]),
-                VKind::Source if plays_source(p, v.feed) => (t[1], t[2]),
-                _ => (0.0, 0.0),
-            };
+            let (o5, o6) = if m.kind == VKind::NoteIn { (t[1], t[2]) } else { (0.0, 0.0) };
             for (j, o) in [o0, o1, o2, o3, o4, o5, o6].into_iter().enumerate() {
                 if m.outs[j] != NONE {
                     v.regs[m.outs[j] as usize] = o;
@@ -3024,16 +3117,29 @@ fn lane_at(cv: &[Cv], p: &[f32; MAX_PARAMS]) -> [f32; 4] {
     cv.get(p[0] as usize).copied().unwrap_or_default().v
 }
 
-/// Does a voice playing a note of `feed` play one of the
-/// [`VKind::Source`] with parameters `p`?
-fn plays_source(p: &[f32; MAX_PARAMS], feed: u16) -> bool {
-    (p[0]..p[1]).contains(&(feed as f32)) || feed == ANY_FEED
+/// The pitch an input with nothing cabled reads: middle C.
+const MIDDLE: f32 = 60.0;
+
+/// What a [`VKind::Range`] lets through of `gate`.
+fn range(p: &[f32; MAX_PARAMS], pitch: f32, gate: f32) -> f32 {
+    if (p[0]..=p[1]).contains(&pitch.round()) { gate } else { 0.0 }
 }
 
-/// What a [`VKind::Source`] with parameters `p` reads in the other voices.
-fn source_lane(cv: &[Cv], p: &[f32; MAX_PARAMS]) -> [f32; 4] {
-    let lane = (p[2] >= 1.0).then(|| p[2] as usize - 1);
-    lane.and_then(|i| cv.get(i)).copied().unwrap_or_default().v
+/// Plays a note on a player of a voice (at its note `ev`, its `age`th) each
+/// time the gate of `[pitch, gate, velocity]` goes up, until it goes down.
+fn drive(play: &mut Engine, st: &mut ModState, ev: &NoteEvent, age: u64, now: [f32; 3], sr: f32) {
+    let [pitch, gate, vel] = now;
+    let gate = high(gate);
+    // (a voice taken for another note plays it even if the gate stayed up)
+    if gate && (!st.hi || st.n != age as u32) {
+        let pitch = pitch.round().clamp(0.0, 127.0) as u8;
+        let e = NoteEvent { pitch, velocity: vel, len: crate::LIVE_HOLD, ..*ev };
+        // the way out of the patch pans and scales the note
+        start_rolled(play, age, &e, crate::Rolled { velocity: vel.clamp(0.0, 1.0), pan: 0.0, gain: 1.0 }, sr);
+    } else if !gate && st.hi {
+        release(play);
+    }
+    (st.hi, st.n) = (gate, age as u32);
 }
 
 /// How high the gate of a note of velocity `vel` is: never so low that it
@@ -3118,7 +3224,7 @@ impl Plan {
             (to(i), to(i + 1))
         });
         let lanes = mods.iter().filter(|m| m.kind == VKind::CvIn).map(|m| m.params[0] as usize + 1);
-        let sources = mods.iter().filter(|m| m.kind == VKind::Source).map(|m| m.params[2] as usize);
+        let sources = patch.sources.iter().flatten().map(|n| n.lane as usize);
         let lanes = lanes.chain(sources).chain(patch.picks.iter().flat_map(|p| &p.from).map(|(l, _)| *l as usize + 1));
         Plan {
             block,
@@ -3911,18 +4017,41 @@ fn run_module(
             }
             return;
         }
-        VKind::Source if !plays_source(p, feed) => {
-            let c = source_lane(&sc.cv, p);
-            mark(cst, &[0, 1, 2, 3, 4, 5, 6]);
-            for (j, x) in [c[1], c[0] * strength(c[2]), c[2], 0.0, 1.0, 0.0, 0.0].into_iter().enumerate() {
-                if m.outs[j] != NONE {
-                    sc.regs[m.outs[j] as usize][s0..s1].fill(x);
+        VKind::Source => {
+            let Some((n, own)) = node(patch.source(p), feed, &sc.cv) else { return };
+            let gate = sc.gate[s0];
+            let high = strength(vel);
+            let lane = n.lane(&sc.cv);
+            for (j, &o) in m.outs.iter().enumerate().filter(|(_, o)| **o != NONE) {
+                let (k, o) = (n.signal(j), o as usize);
+                let hold = match (own, k) {
+                    (false, _) => Some(lane[k]),
+                    (_, 1) if sc.gate[s0..s1].iter().all(|&g| g == gate) => Some(if gate { high } else { 0.0 }),
+                    (_, 1) => None,
+                    (_, 2) => Some(vel),
+                    (_, 3) => Some(pan),
+                    (_, 4) => Some(gain),
+                    (_, k) if still => Some(if k == 0 { pitch } else { 0.0 }),
+                    _ => None,
+                };
+                if let Some(x) = hold {
+                    sc.regs[o][s0..s1].fill(x);
+                    cst.add(o);
+                    continue;
+                }
+                for i in s0..s1 {
+                    sc.regs[o][i] = match k {
+                        0 => sc.pitch[i],
+                        1 if sc.gate[i] => high,
+                        1 => 0.0,
+                        5 => sc.press[i],
+                        _ => sc.slide[i],
+                    };
                 }
             }
             return;
         }
-        VKind::NoteIn | VKind::Source => {
-            let (heard, high) = if m.kind == VKind::Source { (true, strength(vel)) } else { (heard, 1.0) };
+        VKind::NoteIn => {
             let gate = sc.gate[s0];
             mark(cst, &[2, 3, 4]);
             if still {
@@ -3943,7 +4072,7 @@ fn run_module(
             }
             if m.outs[1] != NONE {
                 for k in s0..s1 {
-                    sc.regs[m.outs[1] as usize][k] = if heard && sc.gate[k] { high } else { 0.0 };
+                    sc.regs[m.outs[1] as usize][k] = if heard && sc.gate[k] { 1.0 } else { 0.0 };
                 }
             }
             return;
@@ -4056,6 +4185,10 @@ fn run_module(
                 if k == s0 || !fixed {
                     tune(play, &params(knobs, m, sc, k), sr);
                 }
+                if patch.players[j].driven {
+                    let (pitch, gate) = (reg_at(sc, m.ins[0], k, patch.players[j].note), reg_at(sc, m.ins[1], k, 0.0));
+                    drive(play, st, &v.ev, note, [pitch, gate, reg_at(sc, m.ins[2], k, gate)], sr);
+                }
                 let (l, r) = sound(play, &patch.curves, sr);
                 sc.alive[k] |= sounding(play);
                 if m.outs[0] != NONE {
@@ -4100,6 +4233,7 @@ fn run_module(
             0.0,
             0.0
         )),
+        VKind::Range => each!(|k, p, ins, _g| (range(&p, ins(0, MIDDLE), ins(1, 0.0)), 0.0, 0.0)),
         VKind::Filter => each!(|k, p, ins, _g| {
             let oct = ins(1, 0.0) * p[3] * 5.0 + (sc.pitch[k] - 60.0) / 12.0 * p[4];
             let hz = p[1] * oct.exp2();
@@ -4293,21 +4427,22 @@ mod tests {
     }
 
     /// Two sources: what comes out is the first's gate times the second's
-    /// pitch. With `lane` 1 each has a control lane, with 0 neither.
-    fn two_sources(lane: f32) -> Patch {
-        let source = |feed: f32, out: u16| {
+    /// pitch. With `lanes` each has a control lane.
+    fn two_sources(lanes: bool) -> Patch {
+        let source = |i: u16| {
             let mut m = VModule::new(VKind::Source);
-            m.outs = [out, out + 1, out + 2, NONE, NONE, NONE, NONE];
-            m.params[..3].copy_from_slice(&[feed, feed + 1.0, lane * (feed + 1.0)]);
+            (m.outs[0], m.outs[1]) = (2 * i, 2 * i + 1);
+            m.params[0] = i as f32;
             m
         };
+        let of =
+            |i: u16| vec![Node { feeds: (i, i + 1), lane: if lanes { i + 1 } else { 0 }, starts: i == 0, out: None }];
         let mut vca = VModule::new(VKind::Vca);
-        // the first's gate times the second's pitch
-        vca.ins = [1, 3, NONE, NONE];
-        vca.outs[0] = 6;
+        vca.ins = [1, 2, NONE, NONE];
+        vca.outs[0] = 4;
         let mut out = VModule::new(VKind::VoiceOut);
-        out.ins[0] = 6;
-        Patch { mods: vec![source(0.0, 0), source(1.0, 3), vca, out], ..Patch::default() }
+        out.ins[0] = 4;
+        Patch { mods: vec![source(0), source(1), vca, out], sources: vec![of(0), of(1)], ..Patch::default() }
     }
 
     #[test]
@@ -4318,13 +4453,44 @@ mod tests {
             assert_eq!(a, b, "a block and a sample at a time");
             a[3_000]
         };
-        let hit = |v| level(two_sources(0.0), vec![note(0, 0, v, 60)]);
+        let hit = |v| level(two_sources(false), vec![note(0, 0, v, 60)]);
         assert!(hit(1.0) > 0.1);
         assert!((hit(0.5) / hit(1.0) - 0.5).abs() < 1e-3, "half as hard, half as high");
-        assert_eq!(level(two_sources(0.0), vec![note(1, 0, 1.0, 60)]), 0.0, "the other source's gate stays low");
+        assert_eq!(level(two_sources(false), vec![note(1, 0, 1.0, 60)]), 0.0, "the other source starts no voice");
         // with a lane, the first's voice hears what the second plays
         let over = vec![note(0, 0, 1.0, 60), note(1, 2, 1.0, 30)];
-        assert!((level(two_sources(1.0), over) / hit(1.0) - 0.5).abs() < 1e-3, "an octave number half as high");
+        assert!((level(two_sources(true), over) / hit(1.0) - 0.5).abs() < 1e-3, "an octave number half as high");
+    }
+
+    #[test]
+    fn a_drum_plays_when_its_gate_goes_up_in_its_range() {
+        // source -> range -> drum rack, whose pitch is not cabled
+        let patch = |note: f32| {
+            let mut source = VModule::new(VKind::Source);
+            (source.outs[0], source.outs[1]) = (0, 1);
+            let mut split = VModule::new(VKind::Range);
+            (split.ins[0], split.ins[1], split.outs[0]) = (0, 1, 2);
+            (split.params[0], split.params[1]) = (40.0, 50.0);
+            let mut drum = VModule::new(VKind::Player);
+            (drum.ins[1], drum.outs[0]) = (2, 3);
+            let mut out = VModule::new(VKind::VoiceOut);
+            out.ins[0] = 3;
+            Patch {
+                mods: vec![source, split, drum, out],
+                sources: vec![vec![Node { feeds: (0, 1), lane: 0, starts: true, out: None }]],
+                players: vec![Player::driven(2, Instrument::drums(Vec::new(), 0.0, 0.0, 1.0), note)],
+                ..Patch::default()
+            }
+        };
+        let play = |note, pitch, vel| {
+            let (a, b) = both_ways(patch(note), vec![NoteEvent::new(0, 2_000, pitch, vel)], 3_000);
+            assert_eq!(a, b, "a block and a sample at a time");
+            a.iter().map(|x| x * x).sum::<f32>()
+        };
+        assert!(play(36.0, 45, 1.0) > 0.0);
+        assert_eq!(play(36.0, 60, 1.0), 0.0, "out of range");
+        assert_eq!(play(36.0, 45, 1.0), play(36.0, 48, 1.0), "the pitch is not cabled");
+        assert!(play(36.0, 45, 0.4) < play(36.0, 45, 1.0) * 0.5, "a softer hit is a lower gate");
     }
 
     /// Renders the patch twice, a block at a time and a sample at a time,
