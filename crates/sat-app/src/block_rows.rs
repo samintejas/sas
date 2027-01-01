@@ -226,7 +226,7 @@ impl App {
                 self.block_clipboard = blockrow::BlockClipboard::of(&doc, &sel);
                 self.edit_blocks("cut block", (blockrow::remove_ops(&doc, &sel), Vec::new()));
             }
-            _ if ch("d") => {
+            _ if ch("d") && !self.mods.shift_key() => {
                 if let Some(e) = blockrow::move_ops(&doc, &doc, &sel, (last - first).0, true) {
                     self.edit_blocks("duplicate block", e);
                 }

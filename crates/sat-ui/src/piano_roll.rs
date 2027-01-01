@@ -12,6 +12,7 @@ use crate::paint::{Align, Painter, TextStyle};
 use crate::panel;
 pub use crate::quantize::Quantize;
 pub use crate::randomize::{NoteValue, Param, RandomMode, Randomize};
+use crate::time_zoom::TimeZoom;
 
 pub use crate::panel::TABS_H;
 /// Width of the keyboard.
@@ -313,6 +314,10 @@ pub struct RollView {
     pub cc_menu: bool,
     /// How far the bend lane reaches, in semitones (wider if a note needs it).
     pub bend: f32,
+    /// The stretch of the region the audio editor shows.
+    pub stretch: TimeZoom,
+    /// What the wheel has turned short of a row.
+    pub wheel: f64,
     /// Generators are shown here too, by the notes they make, rather than in
     /// their own editors.
     pub makers: bool,
@@ -434,6 +439,8 @@ impl Default for RollView {
             cc: None,
             cc_menu: false,
             bend: 12.0,
+            stretch: TimeZoom::default(),
+            wheel: 0.0,
             makers: false,
             pass: 0,
         }

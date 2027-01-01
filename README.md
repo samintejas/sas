@@ -78,7 +78,7 @@ anything you like. To start your own:
    plays, or add a module from the browser on the left.
 5. When a row of regions sounds good, drag the scene's name onto the timeline. It
    becomes a section of your song.
-6. Press **Ctrl+S** to save and **Ctrl+R** to export a WAV.
+6. Press **Ctrl+S** to save, and choose **file › export song as wav** to export it.
 
 ## Handy keys
 
@@ -91,13 +91,14 @@ On a Mac, use Cmd instead of Ctrl.
 | C | metronome |
 | L | loop on or off |
 | 1, 2, 3 | region editor, panel, mixer |
-| 4 | open the track's patch, or go back to the song |
+| Tab | open the track's patch, or go back to the song |
 | Ctrl+K | find any track, view or command by typing |
 | Ctrl+F | search sounds, modules and samples |
 | Ctrl+E | split a region |
 | Ctrl+J | join regions into one |
 | Ctrl+D | duplicate |
-| Ctrl+Z | undo |
+| Ctrl+R | rename |
+| Ctrl+Z, Ctrl+Y | undo, redo |
 
 The full list, with everything you can click and drag, is in
 [keys and mouse](docs/shortcuts.md).

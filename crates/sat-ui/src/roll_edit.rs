@@ -69,6 +69,53 @@ pub fn delete(notes: &[Note], selected: &[usize]) -> Edited {
     normalize(notes)
 }
 
+/// Notes copied out of a pattern.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Copied {
+    /// The notes, from the grid line at or before the first one.
+    notes: Vec<Note>,
+    /// Where that line was.
+    pub from: Ticks,
+    /// The time they take up, in whole grid steps.
+    span: Ticks,
+}
+
+impl Copied {
+    /// The selected notes, on the grid `snap`.
+    pub fn of(notes: &[Note], selected: &[usize], snap: Option<Ticks>) -> Copied {
+        let sel: Vec<Note> = selected.iter().filter_map(|&i| notes.get(i)).copied().collect();
+        let from = snap_floor(sel.iter().map(|n| n.start).min().unwrap_or(Ticks::ZERO), snap);
+        let end = sel.iter().map(|n| n.start + n.len).max().unwrap_or(Ticks::ZERO);
+        let over = end - snap_floor(end, snap);
+        let end = if over.0 > 0 { end - over + snap.unwrap_or(over) } else { end };
+        let notes = sel.into_iter().map(|n| Note { start: n.start - from, ..n }).collect();
+        Copied { notes, from, span: end - from }
+    }
+
+    /// Whether nothing was copied.
+    pub fn is_empty(&self) -> bool {
+        self.notes.is_empty()
+    }
+
+    /// Where a copy right behind the notes goes.
+    pub fn behind(&self) -> Ticks {
+        self.from + self.span
+    }
+
+    /// Puts the notes into `notes` at `at` and selects them. What lies past
+    /// the clip's end `len` is left out; `None` if that is all of it.
+    pub fn paste(&self, notes: &[Note], at: Ticks, len: Ticks) -> Option<Edited> {
+        let mut t = tag(notes, &[]);
+        let old = t.len();
+        t.extend(self.notes.iter().filter_map(|n| {
+            let start = at + n.start;
+            let room = len - start;
+            (room.0 > 0).then(|| (Note { start, len: n.len.min(room), ..*n }, true))
+        }));
+        (t.len() > old).then(|| normalize(t))
+    }
+}
+
 /// Moves the selection by `dt` ticks and `dp` semitones, as a group: the
 /// move is limited so every selected note stays whole inside the clip and
 /// within 0–127.
@@ -235,6 +282,20 @@ mod tests {
         assert_eq!(e.selected, vec![1]);
         // clamped to end at the clip's end
         assert_eq!(e.notes[1].len, Ticks::sixteenths(12));
+    }
+
+    #[test]
+    fn copies_go_behind_in_grid_steps_and_stop_at_the_end() {
+        let grid = Some(Ticks::sixteenths(4));
+        // a beat and a half, a little late
+        let notes = [n(1, 1, 60), n(4, 2, 64)];
+        let c = Copied::of(&notes, &[0, 1], grid);
+        assert_eq!((c.from, c.behind()), (Ticks::ZERO, Ticks::sixteenths(8)));
+        let e = c.paste(&notes, c.behind(), Ticks::sixteenths(13)).unwrap();
+        assert_eq!(e.notes, [n(1, 1, 60), n(4, 2, 64), n(9, 1, 60), n(12, 1, 64)]);
+        assert_eq!(e.selected, [2, 3]);
+        assert_eq!(c.paste(&notes, Ticks::sixteenths(16), Ticks::sixteenths(16)), None);
+        assert!(Copied::of(&notes, &[], grid).is_empty());
     }
 
     #[test]

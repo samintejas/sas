@@ -6,7 +6,7 @@
 //! - space: play / stop; home: back to the start; l: loop on / off
 //! - click a clip to edit it in the bottom panel; click the ruler to move the playhead
 //! - drag faders and knobs (shift for fine steps, double-click to reset);
-//!   click m / s / arm buttons; tab switches the bottom panel between clip and mixer
+//!   click m / s / arm buttons; shift+tab steps the bottom panel
 //! - docked areas: drag the bottom panel's top edge or a sidebar's inner edge to
 //!   resize (drag it far to close; double-click the edge to collapse / close);
 //!   ctrl b shows or hides the browser (left),
@@ -29,14 +29,14 @@
 //!   move them, drag from an output to an input to wire it, drag a wire
 //!   off an input to rewire or unplug it; + module, + clip; delete removes the
 //!   selected module
-//! - m / s: mute / solo the selected track; ctrl+z / ctrl+shift+z: undo / redo
+//! - m / s: mute / solo the selected track; ctrl+z / ctrl+y: undo / redo
 //! - ctrl+o open (or drop a .signals folder on the window), ctrl+s save, ctrl+shift+s save as,
 //!   ctrl+n new, ctrl+q quit
 //! - the top bar's "file" button: new, open, open recent, save, save as, export
 //! - delete (or the right-click menu on a track header or mixer strip
 //!   row) deletes the selected track after its header was clicked; ctrl+z brings it back
-//! - ctrl+r export the song to WAV (with its tail); ctrl+shift+r export the loop range
-//! - wheel: scroll; shift+wheel: scroll time; ctrl+wheel: zoom
+//! - tab: the patch or the song; ctrl+r: rename; b: draw or select notes
+//! - wheel: scroll; shift+wheel: scroll sideways; ctrl+wheel or a pinch: zoom; alt+wheel: row heights
 //!
 //! `signals [project.signals]` opens a project bundle; without one it opens a demo.
 //! `signals --export out.wav [--loop] [--rate hz] [project.signals]` renders the song
@@ -54,6 +54,8 @@ mod export;
 mod hosting;
 mod input;
 mod jobs;
+#[cfg(test)]
+mod key_tests;
 mod launcher;
 mod midi;
 mod midi_file;
@@ -115,6 +117,7 @@ use sat_ui::settings::{Section, SettingsHit, SettingsLayout, SettingsView};
 use sat_ui::shell::{self, BottomButton, Frame, MainView, ShellLayout, TopButton, TransportButton};
 use sat_ui::signals;
 use sat_ui::steps::{StepField, StepGeom, StepHit, StepView};
+use sat_ui::time_zoom::TimeZoom;
 use vello::kurbo::{Point, Rect, Vec2};
 use vello::util::{RenderContext, RenderSurface};
 use vello::{AaConfig, RenderParams, Renderer, RendererOptions, Scene, wgpu};
@@ -808,7 +811,7 @@ enum AudioDrag {
     /// Dragging a field of the audio clip editor.
     Field { clip: ClipId, field: sat_ui::audio_edit::AudioField, from: f64, start: f64 },
     /// Dragging warp pin `index` of the clip in the audio clip editor.
-    Pin { clip: ClipId, index: usize, len: i64, wave: (f64, f64) },
+    Pin { clip: ClipId, index: usize },
 }
 
 /// What dropping a clip from a launcher slot does.
@@ -1218,6 +1221,8 @@ struct App {
     edge_at: Option<Instant>,
     audio_drag: Option<AudioDrag>,
     audio_layout: Option<sat_ui::audio_edit::AudioEditLayout>,
+    /// The patch gone back to the song from, still as it was.
+    grid_left: Option<sat_doc::ZoneId>,
     clip_drag: Option<ClipDrag>,
     /// A block held in a module's row.
     block_drag: Option<block_rows::BlockDrag>,
@@ -1235,6 +1240,8 @@ struct App {
     context: Option<(ContextMenu, Target)>,
     /// Placements copied or cut in the arrangement.
     clipboard: arrange_edit::Clipboard,
+    /// Notes copied or cut in the piano roll.
+    note_clipboard: roll_edit::Copied,
     /// Copied blocks.
     block_clipboard: sat_ui::blockrow::BlockClipboard,
     /// A breakpoint being dragged: its lane, index, and the lane's points when the drag began.
@@ -1394,6 +1401,7 @@ impl App {
             grid_fit: false,
             audio_drag: None,
             audio_layout: None,
+            grid_left: None,
             clip_drag: None,
             block_drag: None,
             sel_drag: None,
@@ -1403,6 +1411,7 @@ impl App {
             scene_drag: None,
             context: None,
             clipboard: Default::default(),
+            note_clipboard: Default::default(),
             block_clipboard: Default::default(),
             auto_drag: None,
             knob_press: None,
@@ -1530,6 +1539,8 @@ impl App {
         }
         self.track_focus = false;
         self.slot_focus = None;
+        // (their curves are the old song's)
+        self.note_clipboard = Default::default();
         self.mixer_scroll = 0.0;
         self.levels = Levels::new();
         self.roll = RollView {
@@ -2014,8 +2025,8 @@ impl App {
             ctx::Row::Line,
             ctx::item("import audio or midi…", "", Act::Import),
             ctx::Row::Line,
-            ctx::item("export song as wav…", k("ctrl r", "cmd r"), Act::ExportSong),
-            ctx::item("export loop as wav…", k("ctrl shift r", "cmd shift r"), Act::ExportLoop),
+            ctx::item("export song as wav…", "", Act::ExportSong),
+            ctx::item("export loop as wav…", "", Act::ExportLoop),
             ctx::item("export stems…", "groups as one", Act::ExportStems),
             ctx::item("export every track…", "", Act::ExportTracks),
             ctx::item("export midi…", "", Act::ExportMidi),
@@ -3022,6 +3033,7 @@ impl App {
             self.roll.lo = None;
             self.roll.zoom = None;
             self.roll.x0 = Ticks::ZERO;
+            self.roll.stretch = TimeZoom::default();
         }
         self.arrange.selected_clip = clip;
         // placements of another clip stay selected only alongside one of this clip
@@ -3576,6 +3588,45 @@ impl App {
         }
     }
 
+    /// Ctrl+V pastes the copied notes: at the grid line by the pointer when
+    /// that is over the notes (also when the keys go elsewhere), else behind
+    /// the selected notes, or where they came from.
+    fn paste_notes(&mut self, key: &Key) -> bool {
+        let ctrl = self.mods.control_key() || self.mods.super_key();
+        if !ctrl
+            || self.mods.shift_key()
+            || self.mods.alt_key()
+            || !matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("v"))
+            || self.panel != PanelView::Clip
+            || self.roll_drag.is_some()
+            || self.note_clipboard.is_empty()
+        {
+            return false;
+        }
+        let Some(g) = self.roll_geom.as_ref() else { return false };
+        let over = g.layout.grid.contains(self.cursor).then(|| g.layout.tick_at(self.cursor.x));
+        if over.is_none() && !self.panel_focus {
+            return false;
+        }
+        let Some((_, _, notes, len)) = self.roll_target() else { return false };
+        let at = match over {
+            Some(t) => roll_edit::snap_floor(t, self.roll.snap),
+            None if self.roll.selected.is_empty() => self.note_clipboard.from,
+            None => roll_edit::Copied::of(&notes, &self.roll.selected, self.roll.snap).behind(),
+        };
+        let e = self.note_clipboard.paste(&notes, at, len);
+        self.add_notes("paste notes", e);
+        true
+    }
+
+    /// Writes notes that were copied in, or says that there was no room.
+    fn add_notes(&mut self, label: &str, e: Option<Edited>) {
+        match e {
+            Some(e) => self.write_notes(label, e),
+            None => self.say("no room for the notes there: make the region longer".into()),
+        }
+    }
+
     /// Keys for the piano roll; returns whether the key was used.
     fn roll_key(&mut self, key: &Key) -> bool {
         if self.panel != PanelView::Clip || self.roll_drag.is_some() || self.mods.alt_key() || !self.panel_focus {
@@ -3608,6 +3659,18 @@ impl App {
                 self.write_notes("move notes", roll_edit::move_by(&notes, &sel, step, 0, len));
             }
             Key::Named(NamedKey::Escape) => self.roll.selected.clear(),
+            Key::Character(c)
+                if ctrl && !sel.is_empty() && (c.eq_ignore_ascii_case("c") || c.eq_ignore_ascii_case("x")) =>
+            {
+                self.note_clipboard = roll_edit::Copied::of(&notes, &sel, self.roll.snap);
+                if c.eq_ignore_ascii_case("x") {
+                    self.write_notes("cut notes", roll_edit::delete(&notes, &sel));
+                }
+            }
+            Key::Character(c) if ctrl && !self.mods.shift_key() && !sel.is_empty() && c.eq_ignore_ascii_case("d") => {
+                let copy = roll_edit::Copied::of(&notes, &sel, self.roll.snap);
+                self.add_notes("duplicate notes", copy.paste(&notes, copy.behind(), len));
+            }
             Key::Character(c) if !ctrl && c.eq_ignore_ascii_case("q") => self.quantize_roll(),
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("a") => self.roll.selected = (0..notes.len()).collect(),
             _ => return false,
@@ -4145,7 +4208,7 @@ impl App {
                 let rows = vec![
                     ctx::item("split at playhead", "ctrl e", Act::Split),
                     ctx::item("duplicate", "ctrl d", Act::Duplicate),
-                    ctx::item("duplicate linked", "ctrl shift d", Act::DuplicateLinked),
+                    ctx::item("duplicate linked", "alt d", Act::DuplicateLinked),
                     if shared { ctx::item("make unique", "", Act::MakeUnique) } else { ctx::off("make unique", "") },
                     ctx::item("consolidate", "ctrl j", Act::Consolidate),
                     ctx::item("loop selection", "ctrl l", Act::LoopSelection),
@@ -4155,7 +4218,7 @@ impl App {
                     paste(),
                     ctx::item("delete", "del", Act::Delete),
                     ctx::Row::Line,
-                    ctx::item("rename", "", Act::RenameClip),
+                    ctx::item("rename", "ctrl r", Act::RenameClip),
                     ctx::item("colour", "", Act::ColorClip),
                     ctx::item("loop region on / off", "", Act::ToggleClipLoop),
                     ctx::item("region settings", "", Act::ClipSettings),
@@ -4226,7 +4289,7 @@ impl App {
                 self.arrange.selection.clear();
                 self.arrange.time_sel = None;
                 let rows = vec![
-                    ctx::item("rename", "enter", Act::RenameSection),
+                    ctx::item("rename", "ctrl r", Act::RenameSection),
                     ctx::item("colour", "", Act::ColorSection),
                     ctx::Row::Line,
                     ctx::item("duplicate with its music", "ctrl d", Act::DuplicateSection),
@@ -4486,7 +4549,7 @@ impl App {
         match act {
             Act::Split => self.press_key(ctrl, ch("e")),
             Act::Duplicate | Act::DuplicateSection => self.press_key(ctrl, ch("d")),
-            Act::DuplicateLinked => self.press_key(ctrl | ModifiersState::SHIFT, ch("d")),
+            Act::DuplicateLinked => self.press_key(ModifiersState::ALT, ch("d")),
             Act::MakeUnique => {
                 let ops = sat_ui::links::unique_placements(&doc, &self.arrange.selection);
                 self.edit("make unique", ops);
@@ -4958,6 +5021,36 @@ impl App {
             }
         };
         self.arrange.renaming = name.map(|n| (what, n));
+        // the typing goes to the name
+        self.browser.typing = false;
+        self.browser.focus = false;
+    }
+
+    /// Starts renaming what is selected: in the patch its region (or its
+    /// track, with none), in the song a track clicked last, a section, a
+    /// region, else the selected track.
+    fn rename_selected(&mut self) {
+        if self.dock.zoom == Some(Zoom::Panel) {
+            // names are typed where the main view shows them
+            self.dock.zoom = None;
+        }
+        let doc = self.history.doc();
+        let a = &self.arrange;
+        let track = a
+            .selected_track
+            .filter(|t| doc.tracks.get(t).is_some_and(|t| t.kind != TrackKind::Master))
+            .map(Rename::Track);
+        let clip = a.selected_clip.map(Rename::Clip);
+        let what = if let (true, Some(l)) = (self.in_patch(), &self.grid_layout) {
+            patch::shown_clip(doc, l.track, a.selected_clip).map_or(Rename::Track(l.track), Rename::Clip)
+        } else {
+            let region = clip.filter(|_| self.slot_focus.is_some() || !a.selection.is_empty());
+            let section = a.selected_section.map(Rename::Section);
+            let of_track = track.filter(|_| self.track_focus);
+            let Some(what) = of_track.or(section).or(region).or(track) else { return };
+            what
+        };
+        self.start_rename(what);
     }
 
     /// Ends renaming, keeping the typed name (an empty one is ignored).
@@ -5772,20 +5865,30 @@ impl App {
     }
 
     /// Time edits over the time selection's range, on every track:
-    /// Ctrl+Shift+D duplicates it (moving the rest of the song later),
+    /// Ctrl+Shift+D duplicates it (moving the rest of the song later; with
+    /// regions selected instead, the time they span),
     /// Ctrl+Shift+Delete cuts it out (closing the gap), Ctrl+I inserts its
     /// length of silence at its start.
     fn time_key(&mut self, key: &Key) -> bool {
         if self.panel_focus || self.view != MainView::Arrange {
             return false;
         }
-        let Some(r) = self.arrange.time_sel.clone().filter(|t| t.is_range()) else { return false };
         let ctrl = self.mods.control_key() || self.mods.super_key();
         let shift = self.mods.shift_key();
         let doc = self.history.doc();
+        let twice = ctrl && shift && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("d"));
+        let sel = || self.arrange.selection.iter().filter_map(|p| doc.placements.get(p)).filter(|_| twice);
+        let spanned = || {
+            Some(TimeSel {
+                start: sel().map(|p| p.start).min()?,
+                end: sel().map(|p| p.start + p.length).max()?,
+                tracks: sel().filter_map(|p| doc.clips.get(&p.clip)).map(|c| c.track).collect(),
+            })
+        };
+        let Some(r) = self.arrange.time_sel.clone().filter(|t| t.is_range()).or_else(spanned) else { return false };
         let len = r.end - r.start;
         match key {
-            Key::Character(c) if ctrl && shift && c.eq_ignore_ascii_case("d") => {
+            _ if twice => {
                 self.edit("duplicate time", sat_ui::song::duplicate_time(doc, r.start, r.end));
                 self.arrange.time_sel = Some(TimeSel { start: r.end, end: r.end + len, ..r });
             }
@@ -5802,9 +5905,18 @@ impl App {
         true
     }
 
+    /// Whether `key` is Alt+D, which duplicates regions linked (a Mac types
+    /// ∂ with it).
+    fn linked_key(&self, key: &Key) -> bool {
+        let ctrl = self.mods.control_key() || self.mods.super_key();
+        self.mods.alt_key()
+            && !ctrl
+            && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("d") || c.as_str() == "∂")
+    }
+
     /// Arrangement keys while the main view has focus. With a time
     /// selection they act on the range (over its tracks), else on the
-    /// selected clips: Delete, Ctrl+D duplicate (with shift, linked), Ctrl+E split (at the
+    /// selected clips: Delete, Ctrl+D duplicate (Alt+D: linked), Ctrl+E split (at the
     /// range's edges, or at the insert point or playhead), Ctrl+J consolidate, Ctrl+C / X / V,
     /// Ctrl+A select all, Ctrl+L loop, Left / Right nudge by the snap,
     /// Up / Down move to the next track, Esc deselect.
@@ -5837,6 +5949,7 @@ impl App {
         let near = sel.iter().map(|p| p.start).min().unwrap_or(self.playback.playhead());
         let step = sat_ui::song::snap_len(&doc, near, self.arrange.snap).0;
         let ch = |c: &str| matches!(key, Key::Character(k) if ctrl && k.eq_ignore_ascii_case(c));
+        let linked = self.linked_key(key);
         if ch("a") {
             self.arrange.selection = doc.placements.keys().copied().collect();
             self.arrange.time_sel = None;
@@ -5886,7 +5999,8 @@ impl App {
                     self.arrange.selection.clear();
                 }
             }
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("d") => match &range {
+            // (with a time selection linked copies have no meaning)
+            _ if (ch("d") && !self.mods.shift_key()) || (linked && range.is_none()) => match &range {
                 Some(r) => {
                     let len = r.end - r.start;
                     let (made, ops) = arrange_edit::copy_range(&doc, &r.tracks, r.start, r.end, r.end);
@@ -5903,8 +6017,8 @@ impl App {
                     let mut made = std::collections::BTreeSet::new();
                     for p in &sel {
                         let to = Span { start: p.start + (last - first), ..Span::of(p) };
-                        // with shift, linked: the same clip again
-                        let copy = if self.mods.shift_key() {
+                        // linked: the same clip again
+                        let copy = if linked {
                             let (pid, op) = sat_ui::links::linked_placement(p, to);
                             Some((pid, vec![op]))
                         } else {
@@ -6234,12 +6348,11 @@ impl App {
                     return;
                 }
                 if let Some(hit) = ae::wave_hit(doc, clip, &self.playback.pool, l, pt) {
-                    let (len, wave) = (l.len, (l.wave.x0, l.wave.x1));
                     let a = match (hit, double) {
                         (ae::WaveHit::Pin(i), true) => ae::without_pin(doc, clip, i),
                         (ae::WaveHit::Pin(index), false) => {
                             self.history.begin_gesture("move pin");
-                            self.audio_drag = Some(AudioDrag::Pin { clip, index, len, wave });
+                            self.audio_drag = Some(AudioDrag::Pin { clip, index });
                             None
                         }
                         (ae::WaveHit::Ruler(at), _) => ae::with_pin(doc, clip, at),
@@ -6252,7 +6365,7 @@ impl App {
                         self.edit("pin", vec![Op::SetClipAudio { clip, audio: Some(a) }]);
                         // a new pin can be dragged straight away
                         match index {
-                            Some(index) if !double => self.audio_drag = Some(AudioDrag::Pin { clip, index, len, wave }),
+                            Some(index) if !double => self.audio_drag = Some(AudioDrag::Pin { clip, index }),
                             _ => self.history.end_gesture(),
                         }
                     }
@@ -6384,6 +6497,7 @@ impl App {
             || self.settings.is_some()
             || self.browser.typing
             || self.quick.typing.is_some()
+            || self.arrange.renaming.is_some()
         {
             return false;
         }
@@ -6794,6 +6908,7 @@ impl App {
             MainView::Grid(z) => doc.zones.get(&z).is_some_and(|z| z.track == track),
             _ => false,
         };
+        self.grid_left = None;
         if !same_track {
             self.grid = PatchView::default();
             self.grid_fit = true;
@@ -6804,6 +6919,9 @@ impl App {
 
     /// Leaves the patch for the song.
     fn leave_grid(&mut self) {
+        if let MainView::Grid(g) = self.view {
+            self.grid_left = Some(g);
+        }
         self.go(MainView::Arrange);
     }
 
@@ -7461,11 +7579,11 @@ impl App {
                     self.edit("audio region", vec![Op::SetClipAudio { clip, audio: Some(a) }]);
                 }
             }
-            AudioDrag::Pin { clip, index, len, wave } => {
+            AudioDrag::Pin { clip, index } => {
                 let Some(c) = doc.clips.get(&clip) else { return };
                 let Some(mut a) = c.audio.clone() else { return };
                 let Some(w) = &a.warp else { return };
-                let at = (self.cursor.x - wave.0) / (wave.1 - wave.0).max(1.0) * len as f64;
+                let Some(at) = self.audio_layout.as_ref().map(|l| l.tick_at(self.cursor.x)) else { return };
                 // on sixteenths unless shift is held
                 let at = if self.mods.shift_key() { at.round() as i64 } else { (at / 240.0).round() as i64 * 240 };
                 a.warp = Some(w.moved(index, Ticks(at)));
@@ -7852,6 +7970,14 @@ impl App {
     fn toggle_patch(&mut self) {
         if matches!(self.view, MainView::Grid(_)) {
             return self.leave_grid();
+        }
+        // back to the patch just left, as it was
+        let doc = self.history.doc();
+        if let Some(g) = self
+            .grid_left
+            .filter(|g| doc.zones.get(g).is_some_and(|z| self.arrange.selected_track.is_none_or(|t| t == z.track)))
+        {
+            return self.go(MainView::Grid(g));
         }
         self.open_patch();
     }
@@ -8272,7 +8398,8 @@ impl App {
         {
             return self.toggle_midi_map();
         }
-        if self.preset_key(key) || self.grid_key(key) {
+        // a name being typed takes every key
+        if self.rename_key(key) || self.preset_key(key) || self.grid_key(key) {
             return self.update_title();
         }
         let ctrl = self.mods.control_key() || self.mods.super_key();
@@ -8305,7 +8432,6 @@ impl App {
         if self.track_focus
             && !ctrl
             && matches!(key, Key::Named(NamedKey::Delete | NamedKey::Backspace))
-            && self.arrange.renaming.is_none()
             && self.arrange.selection.is_empty()
             && self.arrange.time_sel.is_none()
             && let Some(t) = self.arrange.selected_track
@@ -8313,7 +8439,7 @@ impl App {
             self.delete_track(t);
             return self.update_title();
         }
-        if self.rename_key(key)
+        if self.paste_notes(key)
             || self.section_key(key)
             || self.time_key(key)
             || self.zoom_key(key)
@@ -8330,6 +8456,9 @@ impl App {
         match key {
             Key::Named(NamedKey::Space) => self.toggle_play(shift),
             Key::Named(NamedKey::Home) => self.playback.locate(Ticks::ZERO),
+            // (alt+tab and the like are the system's)
+            Key::Named(NamedKey::Tab) if ctrl || self.mods.alt_key() => {}
+            Key::Named(NamedKey::Tab) if !shift => self.toggle_patch(),
             Key::Named(NamedKey::Tab) => {
                 // clip (in the patch), panel, mixer and round; a closed panel opens
                 if self.shell.is_some_and(|sl| sl.panel_open()) {
@@ -8351,11 +8480,13 @@ impl App {
                 self.step_track(matches!(key, Key::Named(NamedKey::ArrowDown)));
             }
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("z") => self.undo(shift),
+            Key::Character(c) if ctrl && !shift && c.eq_ignore_ascii_case("y") => self.undo(true),
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("s") => self.save(shift),
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("o") => self.open(),
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("n") => self.new_project(),
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("r") => {
-                self.export(if shift { export::Span::Loop } else { export::Span::Song })
+            Key::Character(c) if ctrl && !shift && c.eq_ignore_ascii_case("r") => self.rename_selected(),
+            Key::Character(c) if !ctrl && c.eq_ignore_ascii_case("b") && self.roll_geom.is_some() => {
+                self.roll.tool = if self.roll.tool == Tool::Draw { Tool::Select } else { Tool::Draw };
             }
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("q") => self.quit = true,
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("t") => {
@@ -8390,6 +8521,39 @@ impl App {
         self.update_title();
     }
 
+    /// Zooms what is under the pointer by `k`, about the pointer: the patch,
+    /// or the time of the song or of the region being edited.
+    fn zoom_here(&mut self, k: f64) {
+        if self.context.is_some() || self.pop_layout.as_ref().is_some_and(|l| l.rect.contains(self.cursor)) {
+            return;
+        }
+        match self.shell.and_then(|sl| sl.slot_at(self.cursor)) {
+            Some(Slot::Main) if self.in_patch() => self.zoom_grid(k),
+            Some(Slot::Main) => {
+                if let Some(l) = &self.layout {
+                    self.arrange.zoom_at(k, self.cursor.x.max(l.timeline.x0), l.timeline.x0);
+                }
+            }
+            Some(Slot::Panel) if self.panel == PanelView::Clip => {
+                if let Some(g) = self.roll_geom.clone() {
+                    self.zoom_roll(&g, k, self.cursor.x);
+                } else if let Some((r, len)) = self.stretched() {
+                    let pos = ((self.cursor.x - r.x0) / r.width().max(1.0)).clamp(0.0, 1.0);
+                    self.roll.stretch = self.roll.stretch.zoomed(k, pos, len);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Where the audio editor on screen draws its region, and the region's
+    /// length.
+    fn stretched(&self) -> Option<(vello::kurbo::Rect, f64)> {
+        self.audio_layout.as_ref().map(|l| (l.wave, l.len.max(1) as f64))
+    }
+
+    /// The wheel, the same everywhere: it scrolls, with shift sideways, with
+    /// ctrl it zooms about the pointer, with alt it sizes rows.
     fn scroll(&mut self, dx: f64, dy: f64) {
         if let Some((m, _)) = &mut self.context {
             return m.scroll_by(-dy);
@@ -8397,12 +8561,16 @@ impl App {
         if self.pop_layout.as_ref().is_some_and(|l| l.rect.contains(self.cursor)) {
             return;
         }
+        // some systems turn the wheel sideways themselves while shift is held
+        let turned = if dy == 0.0 { dx } else { dy };
+        let factor = (turned / 400.0).exp().clamp(0.5, 2.0);
+        if self.mods.control_key() || self.mods.super_key() {
+            return self.zoom_here(factor);
+        }
+        let alt = self.mods.alt_key();
+        let (dx, dy) =
+            if self.mods.shift_key() && !alt { (if dx.abs() > dy.abs() { dx } else { dy }, 0.0) } else { (dx, dy) };
         if matches!(self.view, MainView::Grid(_)) && self.shell.is_some_and(|sl| sl.arrange.contains(self.cursor)) {
-            if self.mods.control_key() || self.mods.super_key() {
-                // zoom about the pointer
-                return self.zoom_grid((dy / 400.0).exp());
-            }
-            let (dx, dy) = if self.mods.shift_key() { (dy, dx) } else { (dx, dy) };
             let z = self.grid.zoom();
             self.grid.scroll =
                 Vec2::new((self.grid.scroll.x - dx / z).max(0.0), (self.grid.scroll.y - dy / z).max(0.0));
@@ -8429,16 +8597,16 @@ impl App {
                 let max = self.mixer.as_ref().map(|m| m.max_scroll).unwrap_or(0.0);
                 self.mixer_scroll = (self.mixer_scroll - d).clamp(0.0, max);
             } else if let Some(g) = self.step_geom.clone().filter(|g| g.editor == Editor::Euclid) {
-                if matches!(g.hit(self.cursor), StepHit::Dial(_)) {
+                if matches!(g.hit(self.cursor), StepHit::Dial(_)) && !alt {
                     // the wheel over the dial turns the selected lane's pulses (shift: rotation)
                     let k = if self.mods.shift_key() { "rot" } else { "hits" };
                     let param = sat_modules::euclid::key(g.lane, k);
                     let doc = self.history.doc();
                     let spec = sat_modules::spec(sat_modules::EUCLID, &param).unwrap();
                     let v = sat_modules::macros::value(doc, g.module, &param).unwrap_or(spec.default);
-                    let d = if dy > 0.0 {
+                    let d = if turned > 0.0 {
                         1.0
-                    } else if dy < 0.0 {
+                    } else if turned < 0.0 {
                         -1.0
                     } else {
                         0.0
@@ -8455,33 +8623,32 @@ impl App {
                 }
             } else if let Some(g) = self.roll_geom.clone() {
                 let l = &g.layout;
-                let zoom = self.mods.control_key() || self.mods.super_key();
-                if self.mods.alt_key() {
+                if alt {
                     // alt + wheel: taller or shorter rows
-                    let k = (1.0 + dy * 0.004).clamp(0.5, 2.0);
-                    self.roll.row_h = (self.roll.row_h * k).clamp(piano_roll::ROW_H_RANGE.0, piano_roll::ROW_H_RANGE.1);
-                } else if zoom {
-                    // ctrl + wheel: zoom time around the pointer
-                    let k = (1.0 + dy * 0.004).clamp(0.5, 2.0);
-                    self.zoom_roll(&g, k, self.cursor.x);
-                } else if self.mods.shift_key() || dx.abs() > dy.abs() {
-                    let d = if self.mods.shift_key() && dx == 0.0 { dy } else { dx };
+                    self.roll.row_h =
+                        (self.roll.row_h * factor).clamp(piano_roll::ROW_H_RANGE.0, piano_roll::ROW_H_RANGE.1);
+                } else if dx.abs() > dy.abs() {
                     if !l.fits() {
                         self.roll.zoom = Some(l.px_per_beat());
-                        self.roll.x0 = Ticks((l.origin.0 as f64 - d / l.px_per_tick).max(0.0) as i64);
+                        self.roll.x0 = Ticks((l.origin.0 as f64 - dx / l.px_per_tick).max(0.0) as i64);
                     }
                 } else {
-                    // wheel up shows higher notes, a row per 20 px
-                    let rows = (dy / 20.0).round() as i32;
-                    self.roll.lo = Some(l.scrolled(rows));
+                    // wheel up shows higher notes, a row per 20 px (a trackpad
+                    // gets there in small steps)
+                    self.roll.wheel += dy / 20.0;
+                    let rows = self.roll.wheel.round();
+                    self.roll.wheel -= rows;
+                    self.roll.lo = Some(l.scrolled(rows as i32));
                 }
+            } else if let Some((r, len)) = self.stretched()
+                && dx.abs() > dy.abs()
+            {
+                self.roll.stretch = self.roll.stretch.scrolled(-dx / r.width().max(1.0), len);
             }
             return;
         }
-        if self.mods.alt_key() {
-            // some systems turn shift + wheel sideways
-            let d = if dy == 0.0 { dx } else { dy };
-            let k = (1.0 + d * 0.003).clamp(0.5, 2.0);
+        if alt {
+            let k = factor;
             let row = self.layout.as_ref().and_then(|l| l.row_at(self.cursor.y).copied());
             if self.mods.shift_key() {
                 // alt + shift + wheel: just the row under the pointer
@@ -8497,25 +8664,16 @@ impl App {
                 let r = self.arrange.track_h / old;
                 self.arrange.scroll_y = (self.arrange.scroll_y + above * (r - 1.0)).max(0.0);
             }
-        } else if self.mods.control_key() || self.mods.super_key() {
-            // ctrl + wheel: zoom time around the pointer
-            let d = if dy == 0.0 { dx } else { dy };
-            let k = (1.0 + d * 0.0015).clamp(0.5, 2.0);
-            if let Some(l) = &self.layout {
-                self.arrange.zoom_at(k, self.cursor.x.max(l.timeline.x0), l.timeline.x0);
-            }
-        } else if (self.mods.shift_key() || dx.abs() > dy.abs())
+        } else if dx.abs() > dy.abs()
             && let Some(l) = self.layout.as_ref()
             && let Some(lr) = l.launcher.filter(|r| r.x0 <= self.cursor.x && self.cursor.x < r.x1)
         {
             // over the launcher: its scenes
-            let d = if self.mods.shift_key() && dx == 0.0 { dy } else { dx };
             let all = self.history.doc().scenes.len() as f64 * l.slot_w + sat_ui::arrange::ADD_W;
-            self.arrange.launch_x = (self.arrange.launch_x - d).clamp(0.0, (all - lr.width()).max(0.0));
-        } else if self.mods.shift_key() || dx.abs() > dy.abs() {
-            let d = if self.mods.shift_key() { dy } else { dx };
+            self.arrange.launch_x = (self.arrange.launch_x - dx).clamp(0.0, (all - lr.width()).max(0.0));
+        } else if dx.abs() > dy.abs() {
             let ticks_per_px = 3840.0 / self.arrange.px_per_bar;
-            self.arrange.origin = Ticks((self.arrange.origin.0 as f64 - d * ticks_per_px).max(0.0) as i64);
+            self.arrange.origin = Ticks((self.arrange.origin.0 as f64 - dx * ticks_per_px).max(0.0) as i64);
         } else {
             self.arrange.scroll_y = (self.arrange.scroll_y - dy).max(0.0);
         }
@@ -8846,8 +9004,9 @@ impl App {
                 self.scroll(dx, dy);
             }
             WindowEvent::PinchGesture { delta, .. } => {
-                if matches!(self.view, MainView::Grid(_)) {
-                    self.zoom_grid(1.0 + delta);
+                // (a pinch can end in no number)
+                if delta.is_finite() {
+                    self.zoom_here((1.0 + delta).clamp(0.5, 2.0));
                 }
             }
             WindowEvent::DroppedFile(path) => self.bring_in(&path),
@@ -8960,7 +9119,7 @@ fn header_menu(doc: &Document, t: TrackId) -> Vec<ctx::Row> {
     let master = kind == TrackKind::Master;
     let can = |b: bool, label, hint, act| if b { ctx::item(label, hint, act) } else { ctx::off(label, hint) };
     vec![
-        can(!master, "rename", "", Act::RenameTrack),
+        can(!master, "rename", "ctrl r", Act::RenameTrack),
         can(!master, "colour", "", Act::ColorTrack),
         can(!master, "duplicate track", "", Act::DuplicateTrack),
         can(!master, "delete track", "del", Act::DeleteTrack),

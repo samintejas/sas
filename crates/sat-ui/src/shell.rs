@@ -487,7 +487,7 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
                     f.doc,
                     g,
                     f.grid,
-                    f.arrange.selected_clip,
+                    f.arrange,
                     f.sounds,
                     f.plugins,
                     f.live_mods,
@@ -517,8 +517,9 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
                 let pick = f.arrange.panel_source;
                 match clip.and_then(|c| steps::source(f.doc, c, pick)).map(|(_, e)| e).filter(|_| !f.roll.makers) {
                     _ if audio.is_some() => {
-                        ae = audio
-                            .and_then(|c| crate::audio_edit::draw(p, th, f.doc, c, f.sounds, f.stretching, sl.panel))
+                        ae = audio.and_then(|c| {
+                            crate::audio_edit::draw(p, th, f.doc, c, f.roll.stretch, f.sounds, f.stretching, sl.panel)
+                        })
                     }
                     Some(sat_modules::Editor::Euclid | sat_modules::Editor::Turing) => {
                         sg = steps::draw(p, th, f.doc, clip, pick, f.steps, &f.transport, f.live_mods, sl.panel)

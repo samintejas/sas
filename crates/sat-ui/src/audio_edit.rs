@@ -25,6 +25,7 @@ use crate::arrange::{clip_secs, clip_tick_at};
 use crate::paint::{Align, Painter, TextStyle};
 use crate::panel::TABS_H;
 use crate::piano_roll::{clip_bar, tools_rect};
+use crate::time_zoom::TimeZoom;
 
 /// An editable value of an audio clip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +127,8 @@ pub struct AudioEditLayout {
     pub wave: Rect,
     /// The clip's length, for placing clip time across the waveform.
     pub len: i64,
+    /// The stretch of the clip the waveform shows.
+    pub zoom: TimeZoom,
 }
 
 impl AudioEditLayout {
@@ -160,7 +163,7 @@ impl AudioEditLayout {
         tools.push((AudioTool::Slice, next(52.0)));
         tools.push((AudioTool::Midi, next(66.0)));
         let wave = Rect::new(r.x0 + 12.0, r.y0 + TABS_H + 8.0, r.x1 - 12.0, r.y1 - 12.0);
-        AudioEditLayout { fields, tools, wave, len: 0 }
+        AudioEditLayout { fields, tools, wave, len: 0, zoom: TimeZoom::default() }
     }
 
     /// The button under `pt`.
@@ -170,12 +173,12 @@ impl AudioEditLayout {
 
     /// The x of clip time `ct` across the waveform.
     pub fn x_of(&self, ct: f64) -> f64 {
-        self.wave.x0 + ct / self.len.max(1) as f64 * self.wave.width()
+        self.wave.x0 + self.zoom.pos(ct, self.len.max(1) as f64) * self.wave.width()
     }
 
     /// The clip time at `x` across the waveform.
     pub fn tick_at(&self, x: f64) -> f64 {
-        (x - self.wave.x0) / self.wave.width().max(1.0) * self.len.max(1) as f64
+        self.zoom.time((x - self.wave.x0) / self.wave.width().max(1.0), self.len.max(1) as f64)
     }
 
     /// The pin strip along the waveform's top.
@@ -411,6 +414,7 @@ pub fn draw(
     th: &Theme,
     doc: &Document,
     clip: ClipId,
+    zoom: TimeZoom,
     sounds: &sat_disk::Pool,
     busy: bool,
     r: Rect,
@@ -421,6 +425,7 @@ pub fn draw(
     let tempo = doc.tempo_map().ok()?;
     let mut l = AudioEditLayout::new(r);
     l.len = cl.length.0;
+    l.zoom = zoom;
     let warped = a.warp.is_some();
     for (f, fr) in &l.fields {
         p.rect(*fr, c.bg_field);
@@ -463,7 +468,7 @@ pub fn draw(
     if right - info.chars().count() as f64 * 7.3 > l.tools.iter().map(|t| t.1.x1).fold(0.0, f64::max) + 12.0 {
         p.text(right, cy, &info, &st, Align::Right);
     }
-    draw_wave(p, th, doc, cl, a, &tempo, sounds, l.wave);
+    draw_wave(p, th, doc, cl, a, &tempo, sounds, &l);
     draw_pins(p, th, doc, cl, a, sounds, &l);
     Some(l)
 }
@@ -477,14 +482,15 @@ fn draw_wave(
     a: &AudioClip,
     tempo: &TempoMap,
     sounds: &sat_disk::Pool,
-    w: Rect,
+    l: &AudioEditLayout,
 ) {
     let c = &th.c;
     let col = th.track(cl.color.0);
     let pl = placement(doc, cl);
     let len = cl.length.0.max(1) as f64;
-    let x_of = |ct: f64| w.x0 + ct / len * w.width();
-    let ct_of = |x: f64| (x - w.x0) / w.width() * len;
+    let w = l.wave;
+    let x_of = |ct: f64| l.x_of(ct);
+    let ct_of = |x: f64| l.tick_at(x);
     p.rect(w, th.c.bg_well);
     p.clip(w, |p| {
         // beats and bars of the clip
@@ -549,10 +555,10 @@ fn draw_wave(
         let fin = x_of(a.fade_in.0 as f64);
         let fout = x_of((cl.length.0 - a.fade_out.0) as f64);
         if a.fade_in.0 > 0 {
-            curve(p, Point::new(w.x0, bot), Point::new(fin, top));
+            curve(p, Point::new(x_of(0.0), bot), Point::new(fin, top));
         }
         if a.fade_out.0 > 0 {
-            curve(p, Point::new(w.x1, bot), Point::new(fout, top));
+            curve(p, Point::new(x_of(len), bot), Point::new(fout, top));
         }
         for x in [fin, fout] {
             p.rect(Rect::new(x - 4.0, top - 4.0, x + 4.0, top + 4.0), c.text_max);

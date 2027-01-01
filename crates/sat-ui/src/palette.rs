@@ -147,7 +147,7 @@ pub fn entries(doc: &Document) -> Vec<Entry> {
             label: "settings · audio".into(), hint: "", action: Action::Settings(crate::settings::Section::Audio)
         },
         Entry { label: "undo".into(), hint: "ctrl z", action: Action::Undo },
-        Entry { label: "redo".into(), hint: "ctrl shift z", action: Action::Redo },
+        Entry { label: "redo".into(), hint: "ctrl y", action: Action::Redo },
         Entry { label: "save".into(), hint: "ctrl s", action: Action::Save },
         Entry { label: "save as…".into(), hint: "ctrl shift s", action: Action::SaveAs },
         Entry { label: "new project".into(), hint: "ctrl n", action: Action::NewProject },

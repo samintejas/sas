@@ -53,14 +53,14 @@
 //! `SAT_SOURCE=<module name>` picks that source's tab in the clip panel (the selected clip's); a module kind, such
 //! as `turing`, adds one first.
 //! `SAT_KEY=<root>,<scale>` sets the project key (indexes into the scale
-//! lists); `SAT_ROLL=<words>` sets the piano roll: `fold`, `inkey`
+//! lists); `SAT_ROLL=<words>` sets the piano roll: `zoomed` (audio regions too), `fold`, `inkey`
 //! (key chooser open), `zoom=<px per beat>`, `x0=<ticks>`, `row=<px>`, `gain` or `pan` (the lane under the notes shows that clip envelope),
 //! `npan`/`ngain` (note pan or gain lane), `bend`/`press`/`slide` (that lane, some notes given curves),
 //! `random` (the inspector's randomize page, every play; with `now`, the
 //! scatter-once page with some amounts set), `rolled` (the clip's notes scattered once first) and `ranges` (the
 //! clip's notes given every-play ranges first); `quant` shows the quantize page; `cc` a cc lane, `ccmenu` its picker; `behind` a
 //! turing playing along, `makers` generators by their notes.
-//! `SAT_AUDIO=<words>` shows the "vox" audio clip's editor: `loop` swaps its audio for a generated two-bar
+//! `SAT_AUDIO=<words>` shows an audio clip's editor: `loop` swaps its audio for a generated two-bar
 //! drum loop at 96 bpm, `warp` turns warp on, `pin` adds a pin dragged a sixteenth late, `repitch` or `complex` sets that mode, `pitch` shifts it up a fifth, `slice` slices it to a new track and shows its notes,
 //! `notes` writes down its melody (with `loop`, its drums) on a new track.
 //! `SAT_ARRANGE=<words>` sets the arrangement: `sel` (clips selected), `range` (a time selection), `drag` (the
@@ -207,7 +207,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Ok(words) = std::env::var("SAT_AUDIO") {
         use sat_doc::*;
         let has = |w: &str| words.split(',').any(|x| x.trim() == w);
-        let clip = demo.doc.clips.values().find(|c| c.name == "vox").unwrap().id;
+        let clip = demo.doc.clips.values().find(|c| c.audio.is_some()).unwrap().id;
         demo.selected = clip;
         let mut h = History::new(demo.doc.clone(), 10);
         if has("loop") {
@@ -419,6 +419,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         h.apply("curves", ops).expect("curves apply");
         demo.doc = h.doc().clone();
     }
+    let stretch = sat_ui::time_zoom::TimeZoom::default();
     if roll_has("behind") {
         // a turing plays along in the selected region
         let c = demo.doc.clips[&demo.selected].clone();
@@ -430,6 +431,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         demo.doc = h.doc().clone();
     }
     let roll = RollView {
+        stretch: if roll_words.contains("zoomed") { stretch.zoomed(4.0, 0.6, 1.0e4) } else { stretch },
         cc,
         makers: roll_has("makers"),
         cc_menu: roll_has("ccmenu"),
