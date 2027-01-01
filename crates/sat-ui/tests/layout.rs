@@ -803,11 +803,13 @@ mod patch {
         // one of several note makers always has its row, an effect or an
         // lfo when its button is pressed
         assert!([pr, eu, merge].iter().all(|c| c.rows.is_none()));
-        for c in l.cards.iter().filter(|c| c.rows.is_some()) {
+        // (the patch runs on past the canvas)
+        let shown = |c: &&sat_ui::patch::Card| c.rows.is_some_and(|r| l.canvas.contains_rect(r));
+        for c in l.cards.iter().filter(shown) {
             assert_eq!(l.hit(c.rows.unwrap().center()), PatchHit::Rows(c.module));
             assert!(c.power.is_none_or(|w| c.rows.unwrap().x1 <= w.x0));
         }
-        assert!(l.cards.iter().any(|c| c.rows.is_some()));
+        assert!(l.cards.iter().any(|c| shown(&c)));
         let out = pr.outs[0].1;
         assert_eq!(l.hit(out), PatchHit::Out(pr.module, "pitch"));
         assert_eq!(l.hit(Point::new(out.x + 4.0, out.y + 3.0)), PatchHit::Out(pr.module, "pitch"));
