@@ -113,13 +113,6 @@ impl App {
                 let props = ClipProps { looped: Some(looped), ..Default::default() };
                 self.edit("loop region", vec![Op::UpdateClip { id: c, props }]);
             }
-            (PopHit::Capture(m), Pop::Clip(c)) => {
-                if let Some((roll, ops)) = sat_modules::chords::to_piano_roll(self.history.doc(), m, c) {
-                    self.edit("capture to piano roll", ops);
-                    self.show_source(roll);
-                    self.pop = None;
-                }
-            }
             (PopHit::Commit, Pop::Clip(c)) => {
                 if let Some(ops) = sat_modules::groove::commit(self.history.doc(), c) {
                     self.edit("write groove", ops);

@@ -42,6 +42,9 @@ pub fn bring_back(from: &Document, clip: ClipId, doc: &Document) -> Vec<Op> {
         ops.push(Op::SetClipAudio { clip, audio: c.audio.clone() });
     }
     ops.push(Op::SetClipLaunch { clip, launch: c.launch });
+    if c.hold.is_some() {
+        ops.push(Op::SetClipHold { clip, hold: c.hold });
+    }
     // (of a module that is gone, nothing is left to set)
     let has = |t: &ParamTarget| doc.base_value(t).is_some();
     let envelopes = c.envelopes.iter().filter(|(t, _)| has(t));

@@ -10,6 +10,7 @@ where this says Ctrl. Back to the [readme](../README.md).
 |---|---|
 | Space, Shift+Space, Home, `l` | play, or stop and go back to where play started (clicking the ruler while playing moves that point); pause where it is; back to the start; loop on / off. Settings › editing swaps Space and Shift+Space |
 | top bar: play, stop, record, loop, metronome | play / pause, stop (again: back to the start), record onto the armed tracks (arming the selected track if none is; starts the transport; again: stop recording, keep playing), loop on / off, clicks on / off; right-click record or the metronome for count-in, record quantize and overdub |
+| record while regions play from the launcher | every launch and stop is laid onto the timeline as you play them, in place of what those tracks had there; with nothing armed, only that is recorded |
 | top bar: drag the tempo, double-click it | change the tempo at the playhead (Shift: hundredths); type one (a bare number in the palette is a tempo) |
 | the top bar's 4/4 | a menu of metres: the one picked holds from the last change before the playhead. Bars, beats, the ruler and the "1 bar" snap follow it |
 | an armed track's in / auto / off | monitor its input always, while stopped or recording, or never |
@@ -103,7 +104,8 @@ where this says Ctrl. Back to the [readme](../README.md).
 | Delete, Left / Right, Up / Down, Ctrl+L, Esc | take the selection out of the arrangement or clear the time selection, nudge by the snap, move to the track above or below, loop over the selection, deselect |
 | right-click a region, empty timeline, a track header or a section | a menu of what can be done there: split, duplicate, consolidate, copy, cut, paste, delete, rename, colour, loop on or off; paste, new region, insert / delete / duplicate time, add a section; rename, colour, duplicate (patch, regions, automation, sends and session slots) or delete a track, add a track, group or return below it, move it up or down, show its automation, freeze it; rename, colour, duplicate, delete or loop a section |
 | double-click an empty lane | a new looping region there |
-| the length button in a note editor's header, or right-click a region: region settings | a card with the region's length, loop and launch settings, and capture to piano roll: write down what a generator plays as notes to edit, and switch it off in this region; write the groove into the notes does the same with a groove |
+| the length button in a note editor's header, or right-click a region: region settings | a card with the region's length, loop and launch settings, and write the groove into the notes: the notes move to where the groove plays them, and it is off in this region |
+| the dice at the right of a region (in the song or the launcher) | shows on regions that play something else every time (a turing, notes with a chance); click to hold what you heard last, so it plays the same every time; click again to let it roll |
 
 ## Song sections and time
 

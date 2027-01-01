@@ -8,6 +8,7 @@ use sat_engine::{Command, LaunchAt};
 use sat_ui::arrange::Rename;
 use sat_ui::context::{self as ctx, Act};
 use sat_ui::launch_inspector::{self, LaunchHit};
+use sat_ui::launch_record::LaunchRecord;
 use sat_ui::links;
 use sat_ui::session::{self, Due, Press, SessionHit, slot_of};
 use vello::kurbo::{Point, Rect};
@@ -35,17 +36,32 @@ impl App {
         let laps = self.playback.new_laps();
         if laps > 0 {
             let l = doc.loop_range;
+            if let Some(r) = self.launches_recorded() {
+                (0..laps).for_each(|_| r.jumped(l.end, l.start, true));
+            }
+            let l = self.history.doc().loop_range;
             self.session.wrapped(Ticks((l.end - l.start).0 * laps as i64));
             self.new_lap(laps);
         }
         let doc = self.history.doc();
         let mut send: Vec<(TrackId, Option<Due>)> = Vec::new();
         for (from, to) in std::mem::take(&mut self.playback.jumps) {
+            if let Some(r) = self.rec.as_mut().and_then(|r| r.launches.as_mut()) {
+                r.jumped(from, to, false);
+            }
             let moved = self.session.located(doc, from, to);
             send.extend(moved.into_iter().map(|(k, d)| (k, Some(d))));
         }
         let now = self.playback.playhead();
+        if let Some(r) = self.rec.as_mut().and_then(|r| r.launches.as_mut()) {
+            r.expect(&self.session);
+        }
         self.session.advance(doc, now);
+        if self.playback.counting_in().is_none()
+            && let Some(r) = self.rec.as_mut().and_then(|r| r.launches.as_mut())
+        {
+            r.look(doc, &self.session, now);
+        }
         // a repeat clip held down starts over on every line
         if let Some(h) = self.held.as_ref().filter(|h| h.mode == LaunchMode::Repeat)
             && self.playback.playing
@@ -71,6 +87,25 @@ impl App {
             }
         }
         now
+    }
+
+    /// Holds the dice of region `clip` as they fell last, so that it plays
+    /// the same every time, or lets them roll again.
+    pub fn toggle_dice(&mut self, clip: ClipId) {
+        let doc = self.history.doc();
+        let Some(c) = doc.clips.get(&clip) else { return };
+        let hold = if c.hold.is_some() { None } else { Some(doc.take) };
+        let text = match hold {
+            Some(_) => format!("{} plays the same every time now", c.name),
+            None => format!("{} rolls new dice every time it plays", c.name),
+        };
+        self.edit(if hold.is_some() { "hold dice" } else { "roll dice" }, vec![Op::SetClipHold { clip, hold }]);
+        self.say(text);
+    }
+
+    /// The launches of the recording under way.
+    fn launches_recorded(&mut self) -> Option<&mut LaunchRecord> {
+        self.rec.as_mut()?.launches.as_mut()
     }
 
     /// The line a clip's launches wait for: its own setting, or the project's.
@@ -138,6 +173,7 @@ impl App {
                 let all: std::collections::BTreeSet<TrackId> = tracks.collect();
                 all.into_iter().map(|k| (k, None, None)).collect()
             }
+            SessionHit::Dice(c) => return self.toggle_dice(c),
             SessionHit::Select(scene, c) => {
                 self.select_clip(c);
                 self.slot_focus = doc_key(self.history.doc(), c).map(|k| (k, scene));

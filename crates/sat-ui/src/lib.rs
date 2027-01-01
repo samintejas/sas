@@ -30,6 +30,7 @@ pub mod icons;
 pub mod import;
 pub mod join;
 pub mod launch_inspector;
+pub mod launch_record;
 pub mod links;
 pub mod midi_record;
 pub mod mixer;

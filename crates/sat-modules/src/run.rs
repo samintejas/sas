@@ -321,7 +321,7 @@ impl Runner {
             len: c.length.0.max(1),
             looped: c.looped,
             dice: crate::dice::clip_salt(doc, c),
-            salt: crate::dice::salt(doc),
+            salt: crate::dice::salt_in(doc, clip),
             arp,
             from: 0,
             on,

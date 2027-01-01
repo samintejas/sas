@@ -826,6 +826,10 @@ pub struct Clip {
     /// from. `None` for its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dice: Option<ClipId>,
+    /// The performance its dice are held on: what rolls them plays the same
+    /// every time. `None` rolls new ones in every take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<crate::Performance>,
     /// Recorded or imported audio: an audio clip plays this instead of notes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioClip>,

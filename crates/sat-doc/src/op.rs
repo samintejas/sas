@@ -185,6 +185,8 @@ pub enum Op {
     SetBlocks { clip: ClipId, module: ModuleId, blocks: Vector<Block> },
     /// Sets how a clip answers to the clip launcher.
     SetClipLaunch { clip: ClipId, launch: ClipLaunch },
+    /// Holds a clip's dice on a performance, or lets them roll with `None`.
+    SetClipHold { clip: ClipId, hold: Option<crate::Performance> },
     /// Makes a clip an audio clip (takes and comp), or a notes clip with `None`.
     SetClipAudio { clip: ClipId, audio: Option<AudioClip> },
     /// Replaces a clip's envelope for its track's gain, pan, a send, or a macro or
@@ -1016,6 +1018,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     envelopes: OrdMap::new(),
                     blocks: OrdMap::new(),
                     launch: ClipLaunch::default(),
+                    hold: None,
                 },
             );
             Structure
@@ -1291,6 +1294,10 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     d.slots.remove(&(scene, t));
                 }
             }
+            Structure
+        }
+        Op::SetClipHold { clip, hold } => {
+            d.clips.get_mut(&clip).ok_or_else(|| nf("clip", clip))?.hold = hold;
             Structure
         }
         Op::SetClipLaunch { clip, launch } => {

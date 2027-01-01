@@ -694,3 +694,68 @@ fn a_generators_notes_are_seen_and_copied_to_the_piano_roll() {
     app.undo(false);
     assert!(*app.history.doc() == before);
 }
+
+#[test]
+fn launches_are_recorded_onto_the_timeline() {
+    let (mut app, t, a, _) = euclids();
+    let scene = sat_doc::SceneId::new();
+    app.edit("scene", vec![Op::AddScene { id: scene, name: "one".into(), index: 0 }]);
+    app.edit("slot", vec![Op::SetSlot { track: t, scene, clip: Some(a) }]);
+    app.edit("bar", vec![Op::SetLaunchQuant { quant: sat_doc::LaunchQuant::Bar }]);
+    app.edit("not armed", vec![Op::SetTrackFlag { id: t, flag: TrackFlag::Arm, on: false }]);
+    let at = |app: &mut App, bars: f64| {
+        app.playback.clock = Some((Instant::now(), Ticks((bars * BAR as f64) as i64)));
+        app.run_session();
+    };
+    // (no engine runs here: the clock moves the playhead)
+    app.playback.handle = None;
+    // playing from the launcher when recording starts
+    app.launch(vec![(t, Some(a), Some(scene))], None);
+    at(&mut app, 1.1);
+    app.start_recording();
+    assert!(!app.history.doc().tracks[&t].armed, "nothing else is recorded");
+    at(&mut app, 5.5);
+    app.launch(vec![(t, None, None)], None);
+    at(&mut app, 6.2);
+    at(&mut app, 8.0);
+    let before = app.history.doc().clone();
+    app.stop_recording();
+    let doc = app.history.doc();
+    let mut v: Vec<_> = doc.placements.values().filter(|p| p.clip == a).copied().collect();
+    v.sort_by_key(|p| p.start);
+    let last = v.last().unwrap();
+    assert!((last.start.0 - BAR * 11 / 10).abs() < BAR / 50, "{last:?}");
+    assert_eq!(last.start + last.length, Ticks(BAR * 6));
+    assert_eq!(last.offset.0, last.start.0 % doc.clips[&a].length.0);
+    app.undo(false);
+    assert!(*app.history.doc() == before);
+}
+
+#[test]
+fn the_dice_of_a_region_are_held_from_its_header() {
+    let (mut app, t, a, b) = euclids();
+    let src = app.history.doc().tracks[&t].source_zone.unwrap();
+    let (turing, op) = sat_modules::add_module(app.history.doc(), src, sat_modules::TURING, (0.0, 400.0));
+    app.edit("turing", vec![op]);
+    let ops = sat_modules::wire(app.history.doc(), turing, a);
+    app.edit("play", ops);
+    app.lay_out(1800.0, 1100.0);
+    let click = |app: &mut App, clip| {
+        let r = app.layout.as_ref().unwrap().clips.iter().find(|c| c.clip == clip).unwrap().rect;
+        let at = sat_ui::session::dice_button(r).unwrap().center();
+        drag(app, at, at);
+    };
+    let held = |app: &App, clip: ClipId| app.history.doc().clips[&clip].hold.is_some();
+    app.new_take();
+    let notes = |app: &App| sat_modules::effective_notes(app.history.doc(), turing, a);
+    let heard = notes(&app);
+    click(&mut app, a);
+    assert!(held(&app, a));
+    app.new_take();
+    assert_eq!(notes(&app), heard);
+    click(&mut app, a);
+    assert!(!held(&app, a));
+    // one that rolls none has no dice to hold
+    click(&mut app, b);
+    assert!(!held(&app, b));
+}

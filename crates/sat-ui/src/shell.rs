@@ -559,7 +559,7 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
     }
     let pl = f.palette.map(|v| crate::palette::draw(&mut p, th, f.doc, v, Rect::new(0.0, 0.0, w, h)));
     let window = Rect::new(0.0, 0.0, w, h);
-    let pop = f.pop.and_then(|v| crate::pop::layout(f.doc, &v, f.arrange.panel_source, window));
+    let pop = f.pop.and_then(|v| crate::pop::layout(f.doc, &v, window));
     if let Some(l) = &pop {
         crate::pop::draw(&mut p, th, f.doc, f.arrange, l, f.pointer);
     }

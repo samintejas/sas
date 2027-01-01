@@ -137,6 +137,9 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
         if c.audio.is_some() {
             ops.push(Op::SetClipAudio { clip: n, audio: c.audio.clone() });
         }
+        if c.hold.is_some() {
+            ops.push(Op::SetClipHold { clip: n, hold: c.hold });
+        }
         if !c.launch.is_default() {
             ops.push(Op::SetClipLaunch { clip: n, launch: c.launch });
         }

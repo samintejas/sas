@@ -682,7 +682,7 @@ fn sort(v: &mut [Note]) {
 /// reseeds each time round. Another take rolls others (see
 /// [`sat_doc::Performance`]).
 pub fn seed_for(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64) -> u64 {
-    phrase_seed(doc, module, clip, cycle) ^ dice::salt(doc)
+    phrase_seed(doc, module, clip, cycle) ^ dice::salt_in(doc, clip)
 }
 
 /// [`seed_for`], the same in every take.
@@ -732,7 +732,7 @@ fn turing_steps(doc: &Document, m: &Module, clip: ClipId, cycle: u64, n: usize) 
         return p.sequence(n, seed_for(doc, m.id, clip, cycle));
     }
     let seed = phrase_seed(doc, m.id, clip, 0);
-    let (dice, rounds) = turing::drift(seed ^ dice::salt(doc), cycle);
+    let (dice, rounds) = turing::drift(seed ^ dice::salt_in(doc, clip), cycle);
     p.drifted(n, seed, dice, rounds)
 }
 

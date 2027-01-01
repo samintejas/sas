@@ -95,7 +95,7 @@ pub struct Document {
 ///
 /// It is no part of the project: two documents that differ only here are
 /// equal, and it is not saved.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct Performance {
     /// The performance. 0, as projects load, is always the same one.
     pub play: u64,

@@ -44,8 +44,6 @@ pub enum PopHit {
     Length(bool),
     /// Loops the clip, or plays it once.
     Loop,
-    /// Writes what a generator plays into a piano roll.
-    Capture(ModuleId),
     /// Writes the groove the clip plays with into its notes.
     Commit,
     /// A launch setting.
@@ -74,8 +72,6 @@ pub struct PopLayout {
     pub length: Option<(Rect, Rect, Rect)>,
     /// The loop switch.
     pub looped: Option<Rect>,
-    /// The capture row, for the generator the clip panel edits.
-    pub capture: Option<(ModuleId, Rect)>,
     /// The row that writes the clip's groove into its notes.
     pub commit: Option<Rect>,
     /// The launch settings.
@@ -87,8 +83,7 @@ pub struct PopLayout {
 }
 
 /// Lays `v`'s card out in `window`; none when what it is about is gone.
-/// `pick` is the source the clip panel edits.
-pub fn layout(doc: &Document, v: &PopView, pick: Option<ModuleId>, window: Rect) -> Option<PopLayout> {
+pub fn layout(doc: &Document, v: &PopView, window: Rect) -> Option<PopLayout> {
     let sized = |w: f64, h: f64| {
         let x0 = v.at.x.min(window.x1 - w - 4.0).max(window.x0 + 4.0);
         let y0 = if v.at.y + h > window.y1 - 4.0 { (v.at.y - h).max(window.y0 + 4.0) } else { v.at.y };
@@ -97,13 +92,9 @@ pub fn layout(doc: &Document, v: &PopView, pick: Option<ModuleId>, window: Rect)
     let place = |h: f64| sized(POP_W, h);
     match v.what {
         Pop::Clip(id) => {
-            let clip = doc.clips.get(&id)?;
-            let captures = crate::panel::panel_source(doc, id, pick)
-                .filter(|_| clip.audio.is_none())
-                .filter(|m| doc.modules.get(m).is_some_and(|m| m.kind != sat_modules::PIANO_ROLL));
+            doc.clips.get(&id)?;
             let grooves = sat_modules::groove::commit(doc, id).is_some();
-            let last = 2.0 + f64::from(captures.is_some());
-            let rows = last + f64::from(grooves);
+            let rows = 2.0 + f64::from(grooves);
             let rect = place(2.0 * PAD + rows * ROW_H + launch_inspector::height(doc, id));
             let row = |i: f64| {
                 let y = rect.y0 + PAD + i * ROW_H;
@@ -116,8 +107,7 @@ pub fn layout(doc: &Document, v: &PopView, pick: Option<ModuleId>, window: Rect)
                 rect,
                 length: Some((len, button(len.x1 - 48.0), button(len.x1 - 24.0))),
                 looped: Some(row(1.0)),
-                capture: captures.map(|m| (m, row(2.0))),
-                commit: grooves.then(|| row(last)),
+                commit: grooves.then(|| row(2.0)),
                 launch: Some(launch_inspector::layout(doc, id, rect.x0, rect.x1, rect.y0 + PAD + rows * ROW_H)),
                 mods: None,
                 setting: None,
@@ -133,7 +123,6 @@ pub fn layout(doc: &Document, v: &PopView, pick: Option<ModuleId>, window: Rect)
                 rect,
                 length: None,
                 looped: None,
-                capture: None,
                 commit: None,
                 launch: None,
                 mods,
@@ -148,7 +137,6 @@ pub fn layout(doc: &Document, v: &PopView, pick: Option<ModuleId>, window: Rect)
                 rect,
                 length: None,
                 looped: None,
-                capture: None,
                 commit: None,
                 launch: None,
                 mods: None,
@@ -174,9 +162,6 @@ impl PopLayout {
         }
         if self.looped.is_some_and(|r| r.contains(pt)) {
             return Some(PopHit::Loop);
-        }
-        if let Some((m, _)) = self.capture.filter(|(_, r)| r.contains(pt)) {
-            return Some(PopHit::Capture(m));
         }
         if self.commit.is_some_and(|r| r.contains(pt)) {
             return Some(PopHit::Commit);
@@ -233,9 +218,6 @@ pub fn draw(
         p.text(less.x0 - 8.0, len.center().y, &length_label(clip.length), &value, Align::Right);
         row(p, looped, "loop");
         p.text(looped.x1 - 8.0, looped.center().y, if clip.looped { "on" } else { "off" }, &value, Align::Right);
-        if let Some((_, r)) = l.capture {
-            row(p, r, "capture to a piano roll");
-        }
         if let Some(r) = l.commit {
             row(p, r, "write the groove into the notes");
         }
@@ -260,7 +242,7 @@ mod tests {
         let demo = crate::demo::demo();
         let window = Rect::new(0.0, 0.0, 1440.0, 900.0);
         let v = PopView { what: Pop::Clip(demo.selected), at: Point::new(1400.0, 580.0) };
-        let l = layout(&demo.doc, &v, None, window).unwrap();
+        let l = layout(&demo.doc, &v, window).unwrap();
         assert!(l.rect.x1 <= 1440.0 && l.rect.y1 <= 900.0 && l.rect.y0 >= 0.0);
         let (_, less, more) = l.length.unwrap();
         assert_eq!(l.hit(less.center()), Some(PopHit::Length(false)));
@@ -269,14 +251,8 @@ mod tests {
         let launch = l.launch.as_ref().unwrap();
         assert_eq!(l.hit(launch.controls.quant.center()), Some(PopHit::Launch(LaunchHit::Quant)));
         assert_eq!(l.hit(Point::new(10.0, 10.0)), None);
-        // a piano roll has nothing to capture; a generator does
-        assert!(l.capture.is_none());
-        let chords = demo.doc.clips.values().find(|c| c.name == "chords").unwrap().id;
-        let l = layout(&demo.doc, &PopView { what: Pop::Clip(chords), ..v }, None, window).unwrap();
-        let (m, r) = l.capture.unwrap();
-        assert_eq!(l.hit(r.center()), Some(PopHit::Capture(m)));
         // a clip that was deleted has no card
-        assert!(layout(&demo.doc, &PopView { what: Pop::Clip(ClipId::new()), ..v }, None, window).is_none());
+        assert!(layout(&demo.doc, &PopView { what: Pop::Clip(ClipId::new()), ..v }, window).is_none());
     }
 
     #[test]

@@ -165,6 +165,10 @@ impl SessionView {
     /// The pass through its clip that launch `d` on track `t` starts with.
     pub fn pass_at(&self, doc: &Document, t: TrackId, d: Due) -> u32 {
         let Some(c) = d.clip else { return 0 };
+        // (held dice: the same from the top, each time)
+        if doc.clips.get(&c).is_some_and(|c| c.hold.is_some()) {
+            return 0;
+        }
         if self.playing.get(&t) == Some(&c) { self.left_at(doc, t, d.at) } else { self.then.get(&c).copied() }
             .unwrap_or(0)
     }
@@ -499,6 +503,8 @@ pub enum SessionHit {
     Launch(TrackId, SceneId, ClipId),
     /// A clip's body, in a scene's slot: select it.
     Select(SceneId, ClipId),
+    /// The dice on a clip: hold them, or let them roll.
+    Dice(ClipId),
     /// A group's cell in a scene: launch its tracks' clips there.
     Group(TrackId, SceneId),
     /// An empty slot: stop that track (double-click: a new clip there).
@@ -549,6 +555,8 @@ pub struct Slot<'d> {
     pub live: bool,
     /// Its clip sits in other slots too: they are linked copies.
     pub linked: bool,
+    /// It rolls dice, and whether they are held.
+    pub dice: Option<bool>,
     /// The clip's new name, while it is being typed.
     pub typing: Option<&'d str>,
 }
@@ -556,6 +564,21 @@ pub struct Slot<'d> {
 /// How many launcher slots `clip` sits in.
 pub fn slots_of(doc: &Document, clip: ClipId) -> usize {
     doc.slots.values().filter(|c| **c == clip).count()
+}
+
+/// The dice button in the corner of a slot, or of a region's header on the
+/// timeline; none where there is no room for one.
+pub fn dice_button(r: Rect) -> Option<Rect> {
+    (r.width() >= 54.0 && r.height() >= 17.0).then(|| Rect::new(r.x1 - 22.0, r.y0, r.x1 - 5.0, r.y0 + 17.0))
+}
+
+/// Draws [`dice_button`]: dark when the dice are held.
+pub fn draw_dice(p: &mut Painter<'_>, th: &Theme, r: Rect, held: bool, ink: sat_theme::Rgba) {
+    let at = Rect::from_center_size(r.center(), (11.0, 11.0));
+    if held {
+        p.rect(Rect::from_center_size(r.center(), (15.0, 15.0)), ink);
+    }
+    icons::draw(p, Icon::Dice, at, if held { th.c.bg_surface } else { ink.alpha(0.75) });
 }
 
 /// Draws a session slot in `cell`: a clip with its launch triangle, play
@@ -614,6 +637,10 @@ pub fn draw_slot(
             let tall = cell.height() >= 40.0;
             let (mut mark_x, mark_y) =
                 if tall { (cell.x1 - 5.0, cell.y0 + 10.0) } else { (cell.x1 - 4.0 - env_w - live_w, cell.center().y) };
+            if let Some((held, r)) = slot.dice.zip(dice_button(cell)) {
+                draw_dice(p, th, r, held, ink);
+                mark_x = r.x0 - 1.0;
+            }
             for (on, icon) in [(clip.launch.follow.is_some(), Icon::Follow), (slot.linked, Icon::Link)] {
                 if on {
                     let r = Rect::new(mark_x - 11.0, mark_y - 5.5, mark_x, mark_y + 5.5);

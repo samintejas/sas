@@ -740,6 +740,8 @@ struct Recording {
     slot: Option<SlotRec>,
     /// Launched clips being overdubbed: track, clip, where it started.
     session_clips: Vec<(TrackId, ClipId, Ticks)>,
+    /// What the launcher plays, to be laid onto the timeline.
+    launches: Option<sat_ui::launch_record::LaunchRecord>,
 }
 
 impl Recording {
@@ -779,6 +781,7 @@ impl Recording {
             lin_head,
             slot: None,
             session_clips,
+            launches: None,
         }
     }
 }
@@ -2410,14 +2413,15 @@ impl App {
             .into_iter()
             .filter(|t| doc.tracks[t].armed && doc.tracks[t].kind == TrackKind::Track)
             .collect();
-        if tracks.is_empty() {
+        // with nothing armed, the launches are what is recorded
+        if tracks.is_empty() && self.session.following.is_empty() {
             match self.arrange.selected_track.filter(|t| doc.tracks.get(t).is_some_and(|x| x.kind == TrackKind::Track))
             {
                 Some(t) => {
                     self.toggle_flag(t, TrackFlag::Arm);
                     tracks.push(t);
                 }
-                None => return self.say("arm a track to record on first".into()),
+                None => self.say("no track is armed: recording what you launch".into()),
             }
         }
         let doc = self.history.doc();
@@ -2465,7 +2469,9 @@ impl App {
             .filter_map(|t| Some((t, *self.session.playing.get(&t)?, *self.session.started.get(&t)?)))
             .collect();
         self.session.overdub = session_clips.iter().map(|(t, _, _)| *t).collect();
-        self.rec = Some(Recording::new(here, loop_ticks, tracks, start, looping, skip, midi_tracks, session_clips));
+        let launches = sat_ui::launch_record::LaunchRecord::new(&self.session, here);
+        let rec = Recording::new(here, loop_ticks, tracks, start, looping, skip, midi_tracks, session_clips);
+        self.rec = Some(Recording { launches: Some(launches), ..rec });
         if let (Some(i), Some(rec)) = (&self.input, &mut self.rec)
             && !rec.tracks.is_empty()
         {
@@ -2552,6 +2558,7 @@ impl App {
 
     /// Ends a recording, turning it into takes.
     fn stop_recording(&mut self) {
+        let here = self.run_session();
         self.poll_recording();
         let Some(mut rec) = self.rec.take() else { return };
         self.playback.send(Command::SetRecording(false));
@@ -2572,6 +2579,17 @@ impl App {
                 self.rec_quantize,
             ));
         }
+        // what was launched, where it was heard
+        let doc = sat_ui::arrange_edit::Batch::after(self.history.doc(), &ops);
+        let (laid, more) = rec.launches.take().map_or_else(Default::default, |l| l.ops(&doc, here));
+        ops.extend(more);
+        let doc = sat_ui::arrange_edit::Batch::after(self.history.doc(), &ops);
+        if laid > 0 {
+            self.say(match laid {
+                1 => "1 region laid on the timeline".to_string(),
+                n => format!("{n} regions laid on the timeline"),
+            });
+        }
         // notes onto the tracks that play them
         let mut made = None;
         if !rec.midi_tracks.is_empty() {
@@ -2587,7 +2605,7 @@ impl App {
                 quantize: self.rec_quantize,
                 overdub: self.overdub,
             };
-            let mut batch = sat_ui::arrange_edit::Batch::new(self.history.doc());
+            let mut batch = sat_ui::arrange_edit::Batch::new(&doc);
             for t in &rec.midi_tracks {
                 let (clip, track_ops) = sat_ui::midi_record::record_ops(batch.doc(), *t, &take);
                 if batch.push(track_ops) {
@@ -2612,7 +2630,7 @@ impl App {
         let sample = sat_disk::Sample { rate: i.rate, l: rec.l, r: rec.r };
         for t in &rec.tracks {
             // each track records the input its recorder takes
-            let doc = self.history.doc();
+            let doc = &sat_ui::arrange_edit::Batch::after(self.history.doc(), &ops);
             let choice = sat_modules::recorder(doc, *t).and_then(|m| m.params.get("input").copied()).unwrap_or(0.0);
             let s = sat_ui::record::channels(&sample, choice);
             ops.extend(sat_ui::record::record(doc, &mut self.playback.pool, &[*t], &s, rec.start, rec.looping));
@@ -3741,6 +3759,7 @@ impl App {
             // (taken above)
             Hit::Block(_) | Hit::BlockEdge { .. } | Hit::BlockRow(..) | Hit::RowRemove(_) => {}
             Hit::Session(h) => self.session_hit(h, double, pt),
+            Hit::Dice(clip) => self.toggle_dice(clip),
             Hit::Clip { placement, clip } => {
                 self.arrange.selected_section = None;
                 let add = self.mods.shift_key() || self.mods.control_key() || self.mods.super_key();

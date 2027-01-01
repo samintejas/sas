@@ -481,6 +481,8 @@ pub enum Hit {
         /// The fade out (else the fade in).
         out: bool,
     },
+    /// The dice in a region's header: hold them, or let them roll.
+    Dice(ClipId),
     /// The left or right edge of a clip placement: drag to trim it.
     ClipEdge {
         /// The placement.
@@ -1054,6 +1056,7 @@ impl ArrangeLayout {
                 RowKind::Group => SessionHit::Group(row.track, *scene),
                 RowKind::Track => match doc.slots.get(&(*scene, row.track)) {
                     Some(c) if pt.x < cell.x0 + crate::session::PLAY_W => SessionHit::Launch(row.track, *scene, *c),
+                    Some(c) if on_dice(doc, *c, cell, pt) => SessionHit::Dice(*c),
                     Some(c) => SessionHit::Select(*scene, *c),
                     None if session_records(doc, row.track) => SessionHit::Record(row.track, *scene),
                     None => SessionHit::Stop(row.track, *scene),
@@ -1089,6 +1092,9 @@ impl ArrangeLayout {
             }
         }
         if let Some(c) = self.clips.iter().rev().find(|c| c.rect.contains(pt)) {
+            if doc.is_some_and(|doc| on_dice(doc, c.clip, c.rect, pt)) {
+                return Hit::Dice(c.clip);
+            }
             // the outer few pixels of a clip trim it; a narrow clip keeps its middle to move it
             let grab = (c.rect.width() / 4.0).min(EDGE_GRAB);
             if pt.x <= c.rect.x0 + grab {
@@ -1824,6 +1830,7 @@ fn draw_launcher(
                         let recording = session.recording.is_some_and(|(t, s, _)| t == row.track && s == *scene);
                         let scene = *scene;
                         let linked = clip.is_some_and(|c| crate::session::slots_of(doc, c.id) > 1);
+                        let rolls = clip.filter(|c| sat_modules::dice::rolls_in(doc, c.id));
                         let typing = clip.and_then(|c| st.typing(Rename::Clip(c.id)));
                         let live = clip.is_some_and(|c| sat_modules::live::clip_is_live(doc, c.id));
                         let slot = crate::session::Slot {
@@ -1836,6 +1843,7 @@ fn draw_launcher(
                             recording,
                             live,
                             linked,
+                            dice: rolls.map(|c| c.hold.is_some()),
                             typing: typing.as_deref(),
                         };
                         crate::session::draw_slot(p, th, session, st.selected_clip, tr, &slot, cell);
@@ -1991,6 +1999,11 @@ fn draw_automation(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &Arrange
     }
 }
 
+/// Is `pt` on the dice of `clip`, drawn at `r`?
+fn on_dice(doc: &Document, clip: ClipId, r: Rect, pt: Point) -> bool {
+    crate::session::dice_button(r).is_some_and(|b| b.contains(pt)) && sat_modules::dice::rolls_in(doc, clip)
+}
+
 fn draw_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState, l: &ArrangeLayout, cb: &ClipBox) {
     let c = &th.c;
     let Some(clip) = doc.clips.get(&cb.clip) else { return };
@@ -2003,6 +2016,8 @@ fn draw_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState,
     let col = if frozen { col.mix(Rgba::hex(0xa9c7d8), 0.45) } else { col };
     let r = cb.rect;
     let header_h = 17.0;
+    let dice = crate::session::dice_button(r).filter(|_| sat_modules::dice::rolls_in(doc, clip.id));
+    let dice_w = if dice.is_some() { 18.0 } else { 0.0 };
     p.rect(r, col.mix(th.c.bg_surface, 0.2));
     p.clip(r, |p| {
         p.rect(Rect::new(r.x0, r.y0, r.x1, r.y0 + header_h), col);
@@ -2011,8 +2026,11 @@ fn draw_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState,
             r.y0 + header_h / 2.0,
             &st.typing(Rename::Clip(clip.id)).unwrap_or_else(|| clip.name.clone()),
             &TextStyle::sans(11.5, th.on_color).medium(),
-            r.width() - 12.0,
+            r.width() - 12.0 - dice_w,
         );
+        if let Some(b) = dice {
+            crate::session::draw_dice(p, th, b, clip.hold.is_some(), th.on_color);
+        }
         // loop seams
         let len = clip.length.0;
         let mut k = (pl.offset.0 / len + 1) * len;
@@ -2029,7 +2047,7 @@ fn draw_clip(p: &mut Painter<'_>, th: &Theme, doc: &Document, st: &ArrangeState,
             let len = if clip.length.0 % bar == 0 { format!("{bars:.0} bar") } else { format!("{bars:.2} bar") };
             let info = if clip.looped { format!("{len} · loop") } else { len };
             let ink = th.on_color.alpha(0.7);
-            p.text(r.x1 - 6.0, r.y0 + header_h / 2.0, &info, &TextStyle::mono(10.0, ink), Align::Right);
+            p.text(r.x1 - 6.0 - dice_w, r.y0 + header_h / 2.0, &info, &TextStyle::mono(10.0, ink), Align::Right);
         }
         // note thumbnail
         let body = Rect::new(r.x0 + 2.0, r.y0 + header_h + 3.0, r.x1 - 2.0, r.y1 - 3.0);
