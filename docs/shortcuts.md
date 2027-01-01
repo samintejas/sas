@@ -174,7 +174,7 @@ and loop with it.
 |---|---|
 | the track and region name at the bottom left | the list of tracks and their regions: pick one to open its patch, + new region makes one |
 | pick another region (in the song, or from the name at the bottom left) | the patch is the track's, the same in every region. What belongs to a region are its notes, chords, drawn steps, lanes and which modules are enabled in it: modules that are off in the picked one are pale |
-| the tidy icon and the zoom at the bottom right, F | set the modules out in the order the signal runs; full size, or the whole patch in view (a patch opens with all of it in view) |
+| the tidy icon and the zoom at the bottom right, F | set the modules out in the order the signal runs; full size, or the whole patch in view (a patch opens with all of it in view, or from its start where that would take the knobs off the modules). Notes, instruments and effects share one canvas, told apart by colour; a module added to a tidy patch takes its place by its cables |
 | click a module that makes notes (piano roll, euclid, chords…) | its editor in the bottom panel |
 | drag a module's header, drag a knob, drag the canvas or wheel | move the module, change the value, pan |
 | drag from an out to an in that takes it, drag a cable off an in | connect them, reconnect or unplug it |

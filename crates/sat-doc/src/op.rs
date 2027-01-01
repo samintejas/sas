@@ -122,8 +122,6 @@ pub enum Op {
     RemoveModule { id: ModuleId },
     /// Moves a module on the canvas.
     MoveModule { id: ModuleId, pos: (f32, f32) },
-    /// Sets where a zone's positions count from (see [`Zone::at`]).
-    PlaceZone { id: ZoneId, at: Option<(f32, f32)> },
     /// Wires an output port to an input port.
     Connect { id: CableId, from: PortRef, to: PortRef },
     /// Removes a cable.
@@ -831,10 +829,6 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
         Op::MoveModule { id, pos } => {
             let m = d.modules.get_mut(&id).ok_or_else(|| nf("module", id))?;
             m.pos = pos;
-            Cosmetic
-        }
-        Op::PlaceZone { id, at } => {
-            d.zones.get_mut(&id).ok_or_else(|| nf("zone", id))?.at = at;
             Cosmetic
         }
         Op::Connect { id, from, to } => {

@@ -176,15 +176,16 @@ impl App {
     }
 
     /// Lines the patch's cards up by what feeds what, as one undo step, and
-    /// shows all of it.
+    /// shows it from its start.
     pub fn tidy_patch(&mut self, track: TrackId) {
         let ops = patch::tidy(self.history.doc(), track);
         if !ops.is_empty() {
             self.edit("tidy", ops);
         }
         self.grid_back = None;
-        self.fit_grid();
-        self.grid_back = None;
+        if let Some(size) = self.grid_layout.as_ref().map(|l| l.canvas.size()) {
+            (self.grid.zoom, self.grid.scroll) = patch::open(self.history.doc(), track, size);
+        }
     }
 
     /// The zoom number: 100%, or everything in view when it is at 100%.

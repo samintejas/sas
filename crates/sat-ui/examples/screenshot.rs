@@ -45,6 +45,7 @@
 //! `SAT_SCOPES=<word>[,<word>...]` plays the song into the selected clip and shows live signals on the selected clip's
 //! track, its patch fitted (view `grid`): `click=<module kind>` selects that module, `hover=<kind>` puts the pointer
 //! on a cable out of it, `pin=<kind>` pins its first output to the panel.
+//! `SAT_TIDY=1` tidies the selected clip's patch after the above.
 //! `SAT_UI_SCALE` sets the interface scale (0.9).
 //! `SAT_LAUNCHER=0` hides the clip launcher beside the arrangement (shown, with the verse playing, by default),
 //! `SAT_TIMELINE=0` the timeline;
@@ -1167,15 +1168,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // notes are edited in the patch: the song shows the quick panel
     let panel = if view == MainView::Arrange && panel == PanelView::Clip { PanelView::Quick } else { panel };
     dock.panel_h = dock.target(shell::panel_kind(&demo.doc, panel, state.selected_clip, state.panel_source));
-    // the patch view opens with its zone's region at the left edge
+    // SAT_TIDY=1 tidies the patch after all that
+    if std::env::var_os("SAT_TIDY").is_some() {
+        for op in sat_ui::patch::tidy(&demo.doc, demo.doc.clips[&demo.selected].track) {
+            sat_doc::apply(&mut demo.doc, op).unwrap();
+        }
+    }
+    // the patch view opens with its zone's first card at the left edge
     let zoom: Option<f64> = std::env::var("SAT_ZOOM").ok().and_then(|v| v.parse().ok());
-    let jump =
-        match view {
-            MainView::Grid(z) => demo.doc.zones.get(&z).map_or(vello::kurbo::Vec2::ZERO, |g| {
-                sat_ui::patch::jump(&sat_ui::patch::spans(&demo.doc, g.track), z)
-            }),
-            _ => vello::kurbo::Vec2::ZERO,
-        };
+    let jump = match view {
+        MainView::Grid(z) => sat_ui::patch::jump(&demo.doc, z),
+        _ => vello::kurbo::Vec2::ZERO,
+    };
     // the browser, with folders open and something picked
     let mut browser = sat_ui::browser::BrowserView {
         query: std::env::var("SAT_BROWSER_QUERY").unwrap_or_default(),
@@ -1314,7 +1318,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let MainView::Grid(z) = view {
             let room = shell::ShellLayout::new(w, h, &dock).arrange;
-            (patch_view.zoom, patch_view.scroll) = sat_ui::patch::fit(&demo.doc, track, room.size());
+            (patch_view.zoom, patch_view.scroll) = sat_ui::patch::open(&demo.doc, track, room.size());
             let l = sat_ui::patch::layout(&demo.doc, z, room, &patch_view, Some(demo.selected)).unwrap();
             for kind in words.split(',').filter_map(|w| w.strip_prefix("hover=")) {
                 let m = of(&demo.doc, kind);

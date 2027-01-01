@@ -113,8 +113,7 @@ pub fn shown_clip(doc: &Document, track: TrackId, selected: Option<ClipId>) -> O
 /// The zoom and scroll that fit `track`'s patch
 /// into a canvas of `size`, at most 1.
 pub fn fit(doc: &Document, track: TrackId, size: vello::kurbo::Size) -> (f64, Vec2) {
-    let sp = spans(doc, track);
-    let (w, h) = extent(&sp);
+    let (w, h) = extent(doc, track);
     // the corner controls stay clear of the lowest card
     let height = size.height - CORNER_H;
     if w <= 0.0 || size.width <= 0.0 || height <= 0.0 {
@@ -124,62 +123,98 @@ pub fn fit(doc: &Document, track: TrackId, size: vello::kurbo::Size) -> (f64, Ve
     (z, Vec2::ZERO)
 }
 
-/// Moves that set `track`'s modules out left to right as the signal runs:
-/// a column per step of it, what only modulates under it and next to what
-/// it moves, the uncabled ones at the end.
+/// The zoom and scroll a patch opens at: [`fit`], or as much of it from its
+/// start as shows with the knobs still on the cards.
+pub fn open(doc: &Document, track: TrackId, size: vello::kurbo::Size) -> (f64, Vec2) {
+    let (zoom, scroll) = fit(doc, track, size);
+    (zoom.max(COMPACT_BELOW), scroll)
+}
+
+/// Moves that set `track`'s modules out left to right as the signal runs,
+/// notes, instruments and effects alike: a column per step of it, what only
+/// modulates under it and next to what it moves, the uncabled ones at the
+/// end (uncabled note makers at the start).
 pub fn tidy(doc: &Document, track: TrackId) -> Vec<Op> {
     const GAP_X: f64 = 44.0;
     const GAP_Y: f64 = 28.0;
+    let zones = grid_kinds(doc, track);
+    let mut mods: Vec<&Module> = zones.iter().flat_map(|(_, z)| modules_on(doc, *z)).collect();
+    let by_id: HashMap<ModuleId, &Module> = mods.iter().map(|m| (m.id, *m)).collect();
+    let source = |m: ModuleId| doc.zones[&by_id[&m].zone].kind == ZoneKind::Source;
+    let back: Vec<CableId> = zones
+        .iter()
+        .flat_map(|(_, z)| {
+            sat_modules::feedback_cables(doc, *z).into_iter().chain(sat_modules::backward_cables(doc, *z))
+        })
+        .collect();
+    // from, to, and whether it only modulates
+    let mut links: Vec<(ModuleId, ModuleId, bool)> = zones
+        .iter()
+        .flat_map(|(_, z)| doc.cables_on(*z))
+        .filter(|k| !back.contains(&k.id) && k.to.module != k.from.module)
+        .filter_map(|k| {
+            let (from, to) = (by_id.get(&k.from.module)?, by_id.get(&k.to.module)?);
+            let kind = sat_modules::ports(&from.kind).iter().find(|p| !p.input && p.key == k.from.port)?.kind;
+            Some((from.id, to.id, kind == PortKind::Mod))
+        })
+        .collect();
+    // a voice out without a cable plays into the effects all the same
+    if let Some(to) = mods.iter().find(|m| m.kind == sat_modules::fx::FX_IN) {
+        links.extend(mods.iter().filter(|m| sat_modules::instrument::falls_in(doc, m)).map(|m| (m.id, to.id, false)));
+    }
+    // what has no cable but moves knobs goes by those
+    let cabled = |m: ModuleId| links.iter().any(|l| l.0 == m || l.1 == m);
+    let moves: Vec<_> = doc
+        .mod_routes
+        .values()
+        .filter(|r| by_id.contains_key(&r.from.module) && by_id.contains_key(&r.module))
+        .filter(|r| !cabled(r.from.module) && cabled(r.module))
+        .map(|r| (r.from.module, r.module, true))
+        .collect();
+    links.extend(moves);
+    // off the main line: what only modulates, or comes in from the side
+    let aside = |m: &Module| {
+        let only_mods = links.iter().filter(|l| l.0 == m.id).all(|l| l.2);
+        let starts = m.kind != sat_modules::fx::FX_IN && links.iter().all(|l| l.1 != m.id);
+        !source(m.id) && m.kind != sat_modules::fx::FX_OUT && (only_mods || starts)
+    };
+    // the longest way to each; loops are out, so this settles
+    let mut col: HashMap<ModuleId, usize> = links.iter().flat_map(|l| [(l.0, 0), (l.1, 0)]).collect();
+    for _ in 0..mods.len() {
+        for (a, b, _) in &links {
+            let at = col[a] + 1;
+            col.entry(*b).and_modify(|c| *c = (*c).max(at));
+        }
+    }
+    // those move up to just before the first thing they go to
+    for _ in 0..mods.len() {
+        for m in mods.iter().filter(|m| aside(m)) {
+            if let Some(to) = links.iter().filter(|l| l.0 == m.id).map(|l| col[&l.1]).min() {
+                col.insert(m.id, to.saturating_sub(1));
+            }
+        }
+    }
+    let last = col.values().max().map_or(0, |c| c + 1);
+    let col = |m: ModuleId| col.get(&m).copied().unwrap_or(if source(m) { 0 } else { last });
+    mods.sort_by_key(|m| col(m.id));
     let mut ops = Vec::new();
-    for (_, zone) in grid_kinds(doc, track) {
-        // back to zones laid out clear of each other
-        if doc.zones[&zone].at.is_some() {
-            ops.push(Op::PlaceZone { id: zone, at: None });
-        }
-        let back = sat_modules::feedback_cables(doc, zone);
-        // from, to, and whether it only modulates
-        let links: Vec<(ModuleId, ModuleId, bool)> = doc
-            .cables_on(zone)
-            .filter(|k| !back.contains(&k.id) && k.to.module != k.from.module)
-            .filter_map(|k| {
-                let from = doc.modules.get(&k.from.module)?;
-                doc.modules.get(&k.to.module).filter(|m| m.zone == zone)?;
-                let kind = sat_modules::ports(&from.kind).iter().find(|p| !p.input && p.key == k.from.port)?.kind;
-                Some((from.id, k.to.module, kind == PortKind::Mod))
-            })
-            .collect();
-        let mut mods: Vec<&Module> = modules_on(doc, zone).collect();
-        let modulates = |m: ModuleId| links.iter().filter(|l| l.0 == m).all(|l| l.2);
-        // the longest way to each; loops are out, so this settles
-        let mut col: HashMap<ModuleId, usize> = links.iter().flat_map(|l| [(l.0, 0), (l.1, 0)]).collect();
-        for _ in 0..mods.len() {
-            for (a, b, _) in &links {
-                let at = col[a] + 1;
-                col.entry(*b).and_modify(|c| *c = (*c).max(at));
-            }
-        }
-        // a modulator moves up to just before the first thing it moves
-        for _ in 0..mods.len() {
-            for m in mods.iter().filter(|m| modulates(m.id)) {
-                if let Some(to) = links.iter().filter(|l| l.0 == m.id).map(|l| col[&l.1]).min() {
-                    col.insert(m.id, to.saturating_sub(1));
-                }
-            }
-        }
-        let last = col.values().max().map_or(0, |c| c + 1);
-        // in a column: the signal first, then as they stood
-        mods.sort_by(|a, b| {
-            let key = |m: &Module| (col.get(&m.id).copied().unwrap_or(last), modulates(m.id));
-            key(a).cmp(&key(b)).then(a.pos.1.total_cmp(&b.pos.1)).then(a.pos.0.total_cmp(&b.pos.0))
+    let mut row: HashMap<ModuleId, f64> = HashMap::new();
+    let mut x = 0.0;
+    for column in mods.chunk_by(|a, b| col(a.id) == col(b.id)) {
+        // the signal first, then beside what feeds it, then as they stood
+        let beside = |m: &Module| {
+            let from: Vec<f64> = links.iter().filter(|l| l.1 == m.id).filter_map(|l| row.get(&l.0).copied()).collect();
+            from.iter().sum::<f64>() / from.len().max(1) as f64
+        };
+        let mut column: Vec<(bool, f64, &Module)> = column.iter().map(|m| (aside(m), beside(m), *m)).collect();
+        column.sort_by(|a, b| {
+            let out = |m: &Module| m.kind != sat_modules::fx::FX_OUT;
+            let stood = a.2.pos.1.total_cmp(&b.2.pos.1).then(a.2.pos.0.total_cmp(&b.2.pos.0));
+            a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(out(a.2).cmp(&out(b.2))).then(stood)
         });
-        let (mut x, mut y, mut w, mut at) = (0.0, 0.0, 0.0f64, None);
-        for m in mods {
-            let c = col.get(&m.id).copied().unwrap_or(last);
-            if at.is_some_and(|a| a != c) {
-                x += w + GAP_X;
-                (y, w) = (0.0, 0.0);
-            }
-            at = Some(c);
+        let (mut y, mut w) = (0.0, 0.0f64);
+        for (i, (_, _, m)) in column.iter().enumerate() {
+            row.insert(m.id, i as f64);
             let pos = (x as f32, y as f32);
             if pos != m.pos {
                 ops.push(Op::MoveModule { id: m.id, pos });
@@ -187,90 +222,41 @@ pub fn tidy(doc: &Document, track: TrackId) -> Vec<Op> {
             y += card_h(doc, m) + GAP_Y;
             w = w.max(card_w(m));
         }
+        x += w + GAP_X;
     }
     ops
 }
 
-/// Moves that part `track`'s cards where they lie on each other, as they
-/// were placed for another size: what is right of one moves further right,
-/// what is under it further down. None when nothing overlaps, or when the
-/// cards lie where they were put by hand.
-pub fn part(doc: &Document, track: TrackId) -> Vec<Op> {
-    const GAP: f64 = 24.0;
-    // cards this close side by side stand in one column
-    const COLUMN: f32 = 60.0;
-    let mut ops = Vec::new();
-    if by_hand(doc, track) {
-        return ops;
+/// `ops` on `track`, and then tidied if the patch was: one nobody has set
+/// out by hand stays in order as modules come in.
+pub fn keep_tidy(doc: &Document, track: TrackId, ops: &mut Vec<Op>) {
+    let mut next = doc.clone();
+    if tidy(doc, track).is_empty() && ops.iter().all(|op| sat_doc::apply(&mut next, op.clone()).is_ok()) {
+        ops.extend(tidy(&next, track));
     }
+}
+
+/// Do cards of `track` lie on each other?
+pub fn overlap(doc: &Document, track: TrackId) -> bool {
+    let all: Vec<Rect> = rects(doc, track).into_iter().map(|(_, r)| r).collect();
+    all.iter().enumerate().any(|(i, a)| all[i + 1..].iter().any(|b| over(*a, *b)))
+}
+
+/// `track`'s modules and their cards' places on the canvas.
+fn rects(doc: &Document, track: TrackId) -> Vec<(&Module, Rect)> {
+    let place = |m: &Module| Rect::from_origin_size((m.pos.0 as f64, m.pos.1 as f64), (card_w(m), card_h(doc, m)));
     let zones = grid_kinds(doc, track);
-    let mut moved = doc.clone();
-    for zone in zones.iter().map(|(_, z)| *z) {
-        let before = ops.len();
-        let doc = moved.clone();
-        let doc = &doc;
-        let mut mods: Vec<&Module> = modules_on(doc, zone).collect();
-        let rect = |m: &Module, pos: (f32, f32)| {
-            Rect::from_origin_size((pos.0 as f64, pos.1 as f64), (card_w(m), card_h(doc, m)))
-        };
-        let over = |a: Rect, b: Rect| {
-            let o = a.intersect(b);
-            o.width() > 0.0 && o.height() > 0.0
-        };
-        let clash =
-            mods.iter().enumerate().any(|(i, a)| mods[i + 1..].iter().any(|b| over(rect(a, a.pos), rect(b, b.pos))));
-        if !clash {
-            continue;
-        }
-        mods.sort_by(|a, b| a.pos.0.total_cmp(&b.pos.0).then(a.pos.1.total_cmp(&b.pos.1)));
-        let mut columns: Vec<Vec<&Module>> = Vec::new();
-        for m in mods {
-            match columns.last_mut().filter(|c| m.pos.0 - c[0].pos.0 < COLUMN) {
-                Some(c) => c.push(m),
-                None => columns.push(vec![m]),
-            }
-        }
-        let mut placed: Vec<Rect> = Vec::new();
-        let mut shift = 0.0f64;
-        for mut column in columns {
-            column.sort_by(|a, b| a.pos.1.total_cmp(&b.pos.1));
-            // down until each is clear of the one over it
-            let mut at: Vec<(&Module, Rect)> = Vec::new();
-            for m in column {
-                let mut r = rect(m, m.pos);
-                if let Some((_, up)) = at.last().filter(|(_, up)| r.y0 < up.y1) {
-                    r = r + Vec2::new(0.0, up.y1 + GAP - r.y0);
-                }
-                at.push((m, r));
-            }
-            // and the column right until all of it is clear of the others
-            loop {
-                let hits = at.iter().flat_map(|(_, r)| {
-                    let r = *r + Vec2::new(shift, 0.0);
-                    placed.iter().filter(move |q| over(r, **q)).map(move |q| q.x1 + GAP - r.x0)
-                });
-                match hits.fold(0.0, f64::max) {
-                    more if more > 0.0 => shift += more,
-                    _ => break,
-                }
-            }
-            for (m, r) in at {
-                let r = r + Vec2::new(shift, 0.0);
-                placed.push(r);
-                let pos = (r.x0 as f32, r.y0 as f32);
-                if pos != m.pos {
-                    ops.push(Op::MoveModule { id: m.id, pos });
-                }
-            }
-        }
-        for op in &ops[before..] {
-            let _ = sat_doc::apply(&mut moved, op.clone());
-        }
-    }
-    ops
+    zones.iter().flat_map(|(_, z)| modules_on(doc, *z)).map(|m| (m, place(m))).collect()
 }
 
-/// Room for the modules `ops` add (see [`part`]).
+fn over(a: Rect, b: Rect) -> bool {
+    let o = a.intersect(b);
+    o.width() > 0.0 && o.height() > 0.0
+}
+
+/// Room for the modules `ops` add: a new instrument or chain of effects
+/// lines the patch up (see [`tidy`]), anything else goes clear of the cards
+/// that are there.
 pub fn part_new(doc: &Document, ops: &[Op]) -> Vec<Op> {
     if !ops.iter().any(|op| matches!(op, Op::AddModule { .. })) {
         return Vec::new();
@@ -298,15 +284,15 @@ pub fn part_new(doc: &Document, ops: &[Op]) -> Vec<Op> {
         .collect();
     let mut out = Vec::new();
     for t in tracks {
-        out.extend(if by_hand(&next, t) { clear(&next, t, &touched) } else { part(&next, t) });
+        // a zone with several modules, all of them new
+        let filled = grid_kinds(&next, t).iter().any(|(_, z)| {
+            modules_on(&next, *z).count() > 1 && modules_on(&next, *z).all(|m| !doc.modules.contains_key(&m.id))
+        });
+        let was_tidy = doc.tracks.contains_key(&t) && tidy(doc, t).is_empty();
+        let line_up = filled && (was_tidy || overlap(&next, t));
+        out.extend(if line_up { tidy(&next, t) } else { clear(&next, t, &touched) });
     }
     out
-}
-
-/// Has a card of `track`'s patch been moved by hand, so that every zone
-/// stays where it is?
-pub fn by_hand(doc: &Document, track: TrackId) -> bool {
-    grid_kinds(doc, track).iter().any(|(_, z)| doc.zones[z].at.is_some())
 }
 
 /// Moves that take the cards `new` down until each is clear of every other
@@ -315,21 +301,14 @@ fn clear(doc: &Document, track: TrackId, new: &[ModuleId]) -> Vec<Op> {
     const GAP: f64 = 24.0;
     let mut placed: Vec<Rect> = Vec::new();
     let mut late = Vec::new();
-    for s in spans(doc, track) {
-        for m in modules_on(doc, s.zone) {
-            let at = (s.x + m.pos.0 as f64, s.y + m.pos.1 as f64);
-            let r = Rect::from_origin_size(at, (card_w(m), card_h(doc, m)));
-            if new.contains(&m.id) { late.push((m, r)) } else { placed.push(r) }
-        }
+    for (m, r) in rects(doc, track) {
+        if new.contains(&m.id) { late.push((m, r)) } else { placed.push(r) }
     }
     late.sort_by(|a, b| a.1.x0.total_cmp(&b.1.x0).then(a.1.y0.total_cmp(&b.1.y0)));
     let mut ops = Vec::new();
     for (m, was) in late {
         let mut r = was;
-        while let Some(q) = placed.iter().find(|q| {
-            let o = r.intersect(**q);
-            o.width() > 0.0 && o.height() > 0.0
-        }) {
+        while let Some(q) = placed.iter().find(|q| over(r, **q)) {
             r = r + Vec2::new(0.0, q.y1 + GAP - r.y0);
         }
         placed.push(r);
@@ -340,38 +319,25 @@ fn clear(doc: &Document, track: TrackId, new: &[ModuleId]) -> Vec<Op> {
     ops
 }
 
-/// Ops that move cards of `track` by `by` from where they were (`start`),
-/// anywhere on the canvas: over other zones' cards too. They keep their
-/// shape, stopping where the first would leave the canvas. The first such
-/// move fixes the zones in place, so no other card moves along.
-pub fn drag_ops(doc: &Document, track: TrackId, start: &[(ModuleId, (f32, f32))], by: Vec2) -> Vec<Op> {
-    let spans = spans(doc, track);
-    let origin = |id: ModuleId| {
-        let zone = doc.modules.get(&id)?.zone;
-        spans.iter().find(|s| s.zone == zone).map(|s| (s.x as f32, s.y as f32))
-    };
+/// Ops that move cards by `by` from where they were (`start`), anywhere on
+/// the canvas. They keep their shape, stopping where the first would leave
+/// it.
+pub fn drag_ops(doc: &Document, start: &[(ModuleId, (f32, f32))], by: Vec2) -> Vec<Op> {
     let (mut dx, mut dy) = (by.x as f32, by.y as f32);
-    for (id, p) in start {
-        let Some(o) = origin(*id) else { continue };
-        dx = dx.max(-(o.0 + p.0));
-        dy = dy.max(-(o.1 + p.1));
+    for (_, p) in start {
+        (dx, dy) = (dx.max(-p.0), dy.max(-p.1));
     }
-    let moves: Vec<Op> = start
+    start
         .iter()
         .map(|(id, p)| (*id, (p.0 + dx, p.1 + dy)))
         .filter(|(id, pos)| doc.modules.get(id).is_some_and(|m| m.pos != *pos))
         .map(|(id, pos)| Op::MoveModule { id, pos })
-        .collect();
-    if moves.is_empty() {
-        return moves;
-    }
-    let fix = spans.iter().filter(|s| doc.zones[&s.zone].at.is_none());
-    fix.map(|s| Op::PlaceZone { id: s.zone, at: Some((s.x as f32, s.y as f32)) }).chain(moves).collect()
+        .collect()
 }
 
-/// Parts the cards of every track (see [`part`]).
-pub fn part_all(doc: &mut Document) {
-    let ops: Vec<Op> = doc.tracks.keys().flat_map(|t| part(doc, *t)).collect();
+/// Lines up every track's patch (see [`tidy`]).
+pub fn tidy_all(doc: &mut Document) {
+    let ops: Vec<Op> = doc.tracks.keys().flat_map(|t| tidy(doc, *t)).collect();
     for op in ops {
         let _ = sat_doc::apply(doc, op);
     }
@@ -379,75 +345,18 @@ pub fn part_all(doc: &mut Document) {
 
 /// Height the controls in the canvas's bottom corners take.
 pub const CORNER_H: f64 = 34.0;
-/// Narrowest an open region gets.
-pub const REGION_MIN_W: f64 = 380.0;
 
-/// A zone's region on the canvas, in canvas space ((0, 0) is the top left
-/// of the first region).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Span {
-    /// The zone's kind.
-    pub kind: ZoneKind,
-    /// The zone.
-    pub zone: ZoneId,
-    /// Left edge.
-    pub x: f64,
-    /// Top edge.
-    pub y: f64,
-    /// Width.
-    pub w: f64,
-    /// Height, down to the end of its lowest module.
-    pub h: f64,
-    /// Where its cards are: they may lie left of or above its origin once
-    /// moved by hand.
-    pub area: Rect,
+/// The size of `track`'s whole patch, in canvas space.
+fn extent(doc: &Document, track: TrackId) -> (f64, f64) {
+    let far = rects(doc, track).iter().fold((0.0, 0.0), |(w, h), (_, r)| (r.x1.max(w), r.y1.max(h)));
+    (far.0 + 2.0 * MARGIN, far.1 + 2.0 * MARGIN)
 }
 
-/// The regions of `track`'s patch, each as large as its modules need: the
-/// sources and the instrument side by side, the effects in a row under them,
-/// or each where it is fixed (see [`sat_doc::Zone::at`]).
-pub fn spans(doc: &Document, track: TrackId) -> Vec<Span> {
-    let (mut x, mut below) = (0.0, 0.0f64);
-    grid_kinds(doc, track)
-        .into_iter()
-        .map(|(kind, zone)| {
-            let right = modules_on(doc, zone).map(|m| m.pos.0 as f64 + card_w(m)).fold(0.0, f64::max);
-            let low = modules_on(doc, zone).map(|m| m.pos.1 as f64 + card_h(doc, m)).fold(0.0, f64::max);
-            let (w, h) = ((right + 2.0 * MARGIN).max(REGION_MIN_W), low + 2.0 * MARGIN);
-            let (at_x, at_y) = if kind == ZoneKind::Fx { (0.0, below) } else { (x, 0.0) };
-            if kind != ZoneKind::Fx {
-                x += w;
-                below = below.max(h);
-            }
-            let fixed = doc.zones[&zone].at;
-            let (at_x, at_y) = fixed.map_or((at_x, at_y), |(x, y)| (x as f64, y as f64));
-            let left = modules_on(doc, zone).map(|m| m.pos.0 as f64).fold(0.0, f64::min);
-            let top = modules_on(doc, zone).map(|m| m.pos.1 as f64).fold(0.0, f64::min);
-            let area = Rect::new(at_x + left, at_y + top, at_x + w, at_y + h);
-            Span { kind, zone, x: at_x, y: at_y, w, h, area }
-        })
-        .collect()
-}
-
-/// The size of the whole patch, in canvas space.
-fn extent(spans: &[Span]) -> (f64, f64) {
-    spans.iter().fold((0.0, 0.0), |(w, h), s| (f64::max(w, s.x + s.w), f64::max(h, s.y + s.h)))
-}
-
-/// Where to pan to bring `zone`'s region to the canvas's top left.
-pub fn jump(spans: &[Span], zone: ZoneId) -> Vec2 {
-    spans.iter().find(|s| s.zone == zone).map_or(Vec2::ZERO, |s| Vec2::new(s.x, s.y))
-}
-
-/// A region on screen.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Region {
-    /// The zone's kind.
-    pub kind: ZoneKind,
-    /// The zone.
-    pub zone: ZoneId,
-    /// The whole region (may reach past the canvas).
-    pub rect: Rect,
+/// Where to pan to bring the first of `zone`'s cards to the canvas's top
+/// left.
+pub fn jump(doc: &Document, zone: ZoneId) -> Vec2 {
+    let first = modules_on(doc, zone).map(|m| m.pos).min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    first.map_or(Vec2::ZERO, |(x, y)| Vec2::new(x as f64, y as f64))
 }
 
 /// An overview of the whole patch in the canvas's corner.
@@ -457,8 +366,6 @@ pub struct Minimap {
     pub rect: Rect,
     /// Screen px per canvas-space px.
     pub scale: f64,
-    /// The regions, as (kind, rect on screen).
-    pub regions: Vec<(ZoneKind, Rect)>,
     /// The cards, as (zone kind, rect on screen).
     pub cards: Vec<(ZoneKind, Rect)>,
     /// The part of the patch the canvas shows, on screen.
@@ -760,8 +667,6 @@ pub struct PatchLayout {
     pub tidy: Rect,
     /// The zoom in percent beside it.
     pub percent: Rect,
-    /// The zones' regions.
-    pub regions: Vec<Region>,
     /// The preset name box, while one is typed.
     pub naming: Option<Rect>,
     /// Module canvas, on screen.
@@ -965,16 +870,18 @@ fn pads_h(m: &Module) -> f64 {
 /// Height of the column labels above a drum rack's pads.
 const PAD_HEAD_H: f64 = 14.0;
 
-/// A free spot for a new module. On a source grid: at the left edge, below
-/// the lowest card (cables run to the dock on the right, so new cards stay out
-/// of their way). Elsewhere: along the top, right of the rightmost card.
+/// A spot for a new module nobody has placed: under the others of its zone,
+/// or right of what comes before when it is the first.
 pub fn free_pos(doc: &Document, grid: ZoneId) -> (f32, f32) {
-    if doc.zones.get(&grid).is_some_and(|g| g.kind != ZoneKind::Source) {
-        let x = modules_on(doc, grid).map(|m| m.pos.0 + card_w(m) as f32 + 24.0).fold(0.0f32, f32::max);
-        return (x, 0.0);
+    const GAP: f32 = 24.0;
+    let low = |m: &Module| m.pos.1 + card_h(doc, m) as f32 + GAP;
+    if let Some(x) = modules_on(doc, grid).map(|m| m.pos.0).reduce(f32::min) {
+        return (x, modules_on(doc, grid).map(low).fold(0.0, f32::max));
     }
-    let y = modules_on(doc, grid).map(|m| m.pos.1 + card_h(doc, m) as f32 + 24.0).fold(0.0f32, f32::max);
-    (0.0, y)
+    let Some(track) = doc.zones.get(&grid).map(|z| z.track) else { return (0.0, 0.0) };
+    let before = grid_kinds(doc, track).into_iter().take_while(|(_, z)| *z != grid);
+    let right = |m: &Module| m.pos.0 + card_w(m) as f32 + GAP;
+    (before.flat_map(|(_, z)| modules_on(doc, z)).map(right).fold(0.0, f32::max), 0.0)
 }
 
 /// The depth a new modulation route starts at.
@@ -1411,10 +1318,9 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
 }
 
 /// The minimap for a patch whose content doesn't fit the canvas.
-fn minimap(spans: &[Span], cards: &[Card], canvas: Rect, world: Rect, scroll: Vec2) -> Option<Minimap> {
+fn minimap((w, h): (f64, f64), cards: &[Card], canvas: Rect, world: Rect, scroll: Vec2) -> Option<Minimap> {
     // canvas space with the scroll taken out: the patch from its top left
     let origin = world.origin() - scroll;
-    let (w, h) = extent(spans);
     let view_size = world.size();
     if (w <= view_size.width + 1.0 && h <= view_size.height + 1.0) || w <= 0.0 {
         return None;
@@ -1425,13 +1331,12 @@ fn minimap(spans: &[Span], cards: &[Card], canvas: Rect, world: Rect, scroll: Ve
     let (x1, y1) = (canvas.x1 - 12.0, canvas.y1 - CORNER_H - 4.0);
     let rect = Rect::new(x1 - size.x, y1 - size.y, x1, y1);
     let at = |x: f64, y: f64| Point::new(rect.x0 + (x - origin.x) * scale, rect.y0 + (y - origin.y) * scale);
-    let regions = spans.iter().map(|s| (s.kind, s.area.scale_from_origin(scale) + rect.origin().to_vec2())).collect();
     let cards = cards
         .iter()
         .map(|c| (c.color, Rect::from_points(at(c.rect.x0, c.rect.y0), at(c.rect.x1, c.rect.y1))))
         .collect();
     let view = Rect::from_points(at(world.x0, world.y0), at(world.x1, world.y1)).intersect(rect);
-    Some(Minimap { rect, scale, regions, cards, view, view_size, content: vello::kurbo::Size::new(w, h) })
+    Some(Minimap { rect, scale, cards, view, view_size, content: vello::kurbo::Size::new(w, h) })
 }
 
 /// The minimap's largest size.
@@ -1462,25 +1367,14 @@ pub fn layout(
     let zoom = view.zoom();
     let world = Rect::new(canvas.x0, canvas.y0, canvas.x0 + canvas.width() / zoom, canvas.y0 + canvas.height() / zoom);
     let compact = (zoom < COMPACT_BELOW).then_some(zoom);
-    let spans = spans(doc, track);
-    // where each zone's modules sit (not drawn: the modules' colours tell
-    // the zones apart)
-    let regions: Vec<Region> = spans
-        .iter()
-        .map(|s| {
-            let o = canvas.origin() + (s.area.origin().to_vec2() - view.scroll) * zoom;
-            let rect = Rect::from_origin_size(o, s.area.size() * zoom);
-            Region { kind: s.kind, zone: s.zone, rect }
-        })
-        .collect();
+    let zones = grid_kinds(doc, track);
     let mut cards: Vec<Card> = Vec::new();
-    for s in &spans {
-        let at = world + Vec2::new(s.x, s.y);
-        for m in modules_on(doc, s.zone) {
-            let mut c = card(doc, m, at, view.scroll, compact);
-            c.kind = s.kind;
-            c.color = color_zone(&m.kind, s.kind);
-            if s.kind != ZoneKind::Source && compact.is_none() {
+    for (kind, zone) in &zones {
+        for m in modules_on(doc, *zone) {
+            let mut c = card(doc, m, world, view.scroll, compact);
+            c.kind = *kind;
+            c.color = color_zone(&m.kind, *kind);
+            if *kind != ZoneKind::Source && compact.is_none() {
                 mod_list(doc, view, &mut c);
             }
             cards.push(c);
@@ -1502,7 +1396,7 @@ pub fn layout(
         }
     }
     let (frames, redirect) = groups(doc, &mut cards, compact);
-    let minimap = minimap(&spans, &cards, canvas, world, view.scroll);
+    let minimap = minimap(extent(doc, track), &cards, canvas, world, view.scroll);
     let thru = thru_links(doc, &cards);
     for c in cards.iter_mut().filter(|c| compact.is_none() && c.group.is_none()) {
         // (one of several note makers always has its row)
@@ -1531,9 +1425,9 @@ pub fn layout(
             .map_or(PortKind::Mod, |s| s.kind);
         Some((p, kind))
     };
-    let wires = spans
+    let wires = zones
         .iter()
-        .flat_map(|s| doc.cables_on(s.zone))
+        .flat_map(|(_, z)| doc.cables_on(*z))
         .filter_map(|k| {
             let (from, kind) = out_at(&k.from)?;
             let to = match redirect.get(&(k.to.module, k.to.port.as_str())) {
@@ -1561,7 +1455,6 @@ pub fn layout(
         place,
         tidy,
         percent,
-        regions,
         naming: view.naming.as_ref().map(|_| {
             let cx = (r.x0 + r.x1) / 2.0;
             Rect::new(cx - 160.0, r.y1 - 56.0, cx + 160.0, r.y1 - 20.0)
@@ -1934,7 +1827,7 @@ impl PatchLayout {
         let back = back_cables(doc, &self.wires);
         let far = |path: &BezPath| self.far_from(path, pt);
         let wires = self.wires.iter().map(|w| (far(&self.path_of(doc, w, &back)), Some(w.cable)));
-        let thru = self.thru.iter().map(|(a, b)| (far(&self.around(*a, *b, (0, 1))), None));
+        let thru = self.thru.iter().map(|(a, b)| (far(&self.around(*a, *b, (0, 1, a.y))), None));
         let (d, cable) = wires.chain(thru).min_by(|a, b| a.0.total_cmp(&b.0))?;
         if d > reach {
             return None;
@@ -1982,17 +1875,19 @@ impl PatchLayout {
     }
 
     /// Which of the cables that go round to the same card `w` is, by where
-    /// it goes in, and how many there are: each keeps to a lane of its own.
-    fn lane(&self, doc: &Document, w: &Wire) -> (usize, usize) {
+    /// it goes in, how many there are, and how far down the lowest of them
+    /// starts: each keeps to a lane of its own.
+    fn lane(&self, doc: &Document, w: &Wire) -> (usize, usize, f64) {
         let card = |w: &Wire| self.cards.iter().position(|c| is_end(c, w.to));
         let to = card(w);
         let mates = self.wires.iter().filter(|o| card(o) == to && crosses(doc, o));
-        let (mut at, mut n) = (0, 0);
+        let (mut at, mut n, mut low) = (0, 0, w.from.y);
         for o in mates {
+            low = low.max(o.from.y);
             n += 1;
             at += usize::from((o.to.y, o.from.y, o.cable) < (w.to.y, w.from.y, w.cable));
         }
-        (at, n.max(1))
+        (at, n.max(1), low)
     }
 
     /// The control points of a cable that feeds back, under every card
@@ -2008,33 +1903,69 @@ impl PatchLayout {
         feedback_controls(w.from, w.to, floor + 24.0)
     }
 
-    /// The way sound runs on to the effects: back down to them it goes
-    /// round the cards, between the rows, in lane `i` of `n` (nested, so that
-    /// none crosses another).
-    fn around(&self, a: Point, b: Point, (i, n): (usize, usize)) -> BezPath {
+    /// The way sound runs on to the effects: back down to them it swings
+    /// round the cards and through the gap between the rows, in lane `i` of
+    /// `n` (nested, so that none crosses another; the lowest starts at `low`).
+    fn around(&self, a: Point, b: Point, (i, n, low): (usize, usize, f64)) -> BezPath {
         // just over the card it goes to
         let to = self.cards.iter().find(|c| is_end(c, b));
         let Some(y) = to.map(|c| c.rect.y0 - MARGIN).filter(|y| b.x < a.x && *y > a.y) else {
             return crate::paint::cable_path(a, b);
         };
-        let mut p = BezPath::new();
-        p.move_to(a);
         let step = (12.0 / (n.max(2) - 1) as f64).min(5.0);
         let (up, side) = (i as f64 * step, n.saturating_sub(i + 1) as f64 * step);
-        let (x0, x1, y) = (b.x - 18.0 + side, a.x + 11.0 + side, y - up);
-        for (x, y) in [(x1, a.y), (x1, y), (x0, y), (x0, b.y), (b.x, b.y)] {
-            p.line_to((x, y));
-        }
+        // it sinks a little on its way through the gap
+        let (y0, y1) = (y - up - 5.0, y - up + 5.0);
+        // past the widest card under the one it leaves, short of the next column
+        let beside = || self.cards.iter().map(|c| c.rect).filter(|r| r.y1 > a.y && r.y0 < y0);
+        let edge = beside().filter(|r| r.x0 < a.x).map(|r| r.x1).fold(a.x, f64::max);
+        let room = beside().map(|r| r.x0 - edge).filter(|d| *d > 0.0).fold(f64::MAX, f64::min);
+        // all of them turn from the same height on, side by side
+        let turn = ((y0 - low.min(y0)) * 0.6).min(260.0);
+        // (the patch ends two margins past its last card)
+        let x = edge + (room - 18.0).clamp(10.0, 2.0 * MARGIN - 14.0) + side;
+        let top = Point::new(x, y0 - turn);
+        let back = 24.0 - side;
+        // the widest sweeps at either end that stay clear of the cards
+        let bend = |from: Point, c1: Point, c2: Point, to: Point| vello::kurbo::CubicBez::new(from, c1, c2, to);
+        let leave = |l: f64| {
+            let (c1, c2) = (Point::new(x, y0 - turn * 0.4), Point::new(x - (x - edge + l) * 0.4, y0));
+            bend(top, c1, c2, Point::new(edge - l, y0))
+        };
+        let arrive = |l: f64| bend(Point::new(b.x + l, y1), Point::new(b.x - back, y1), Point::new(b.x - back, b.y), b);
+        let most = (edge - b.x) / 2.0;
+        let widest = |f: &dyn Fn(f64) -> vello::kurbo::CubicBez| {
+            let tries = [240.0, 160.0, 100.0, 60.0, 30.0, 15.0].into_iter().filter(|l| *l <= most);
+            tries.map(f).find(|c| self.clear(c)).unwrap_or_else(|| f(0.0))
+        };
+        // out of the card it leaves, faster where a wider one is under it
+        let fall = |f: f64| bend(a, Point::new(x, a.y), Point::new(x, top.y - (top.y - a.y) * f), top);
+        let fall = [0.3, 0.6].map(fall).into_iter().find(|c| self.clear(c)).unwrap_or_else(|| fall(1.0));
+        let (first, last) = (widest(&leave), widest(&arrive));
+        let mid = first.p3.x.midpoint(last.p0.x);
+        let mut p = BezPath::new();
+        p.move_to(a);
+        p.curve_to(fall.p1, fall.p2, fall.p3);
+        p.curve_to(first.p1, first.p2, first.p3);
+        p.curve_to(Point::new(mid, y0), Point::new(mid, y1), last.p0);
+        p.curve_to(last.p1, last.p2, b);
         p
     }
 
-    /// The zone of the card at `pt`, else the one whose region holds it.
+    /// Whether `c` runs over no card between its ends, nor close over or
+    /// under one.
+    fn clear(&self, c: &vello::kurbo::CubicBez) -> bool {
+        use vello::kurbo::ParamCurve;
+        (1..32)
+            .map(|t| c.eval(t as f64 / 32.0))
+            .all(|q| !self.cards.iter().any(|k| k.rect.inflate(0.0, 4.0).contains(q)))
+    }
+
+    /// The zone of the card at `pt`.
     pub fn zone_at(&self, doc: &Document, pt: Point) -> Option<(ZoneKind, ZoneId)> {
         let at = self.to_world(pt);
-        if let Some(c) = self.cards.iter().rev().find(|c| c.rect.contains(at)) {
-            return doc.modules.get(&c.module).map(|m| (c.kind, m.zone));
-        }
-        self.regions.iter().find(|g| g.rect.contains(pt)).map(|g| (g.kind, g.zone))
+        let c = self.cards.iter().rev().find(|c| c.rect.contains(at))?;
+        doc.modules.get(&c.module).map(|m| (c.kind, m.zone))
     }
 
     /// Whether `key` of `module` shows as a knob: on its card, or on its
@@ -2341,7 +2272,7 @@ pub fn draw(
             p.text(mid.x, mid.y, "fb", &TextStyle::mono(8.5, col).medium(), Align::Center);
         }
         for (a, b) in &l.thru {
-            p.stroke_path(&l.around(*a, *b, (0, 1)), 2.0, port_color(th, PortKind::Audio));
+            p.stroke_path(&l.around(*a, *b, (0, 1, a.y)), 2.0, port_color(th, PortKind::Audio));
         }
         for w in l.wires.iter().filter(|w| !back.contains(&w.cable)) {
             let col = port_color(th, w.kind);
@@ -2369,7 +2300,7 @@ pub fn draw(
             let col = port_color(th, port_kind(doc, h.port.module, &h.port.port));
             let paths: Vec<BezPath> = match h.cable {
                 Some(k) => l.wires.iter().filter(|w| w.cable == k).map(|w| l.path_of(doc, w, &back)).collect(),
-                None => l.thru.iter().map(|(a, b)| l.around(*a, *b, (0, 1))).collect(),
+                None => l.thru.iter().map(|(a, b)| l.around(*a, *b, (0, 1, a.y))).collect(),
             };
             paths.iter().for_each(|path| p.stroke_path(path, 4.0, col));
         }
@@ -2683,7 +2614,7 @@ pub fn draw(
         }
     });
     if let Some(m) = &l.minimap {
-        draw_minimap(p, th, m, l.kind);
+        draw_minimap(p, th, m);
     }
     // the corners: which track and clip this is, then tidy and the zoom
     let cy = l.place.center().y;
@@ -2821,17 +2752,12 @@ fn zoomed(p: &mut Painter<'_>, l: &PatchLayout, f: impl FnOnce(&mut Painter<'_>)
     p.clip(l.canvas, |p| p.scene.append(&scene, Some(t)));
 }
 
-fn draw_minimap(p: &mut Painter<'_>, th: &Theme, m: &Minimap, focus: ZoneKind) {
+fn draw_minimap(p: &mut Painter<'_>, th: &Theme, m: &Minimap) {
     let c = &th.c;
     let frame = m.rect.inflate(4.0, 4.0);
     p.rect(frame, c.bg_surface.alpha(0.92));
     p.rect_stroke_px(frame, c.border_default);
     p.clip(m.rect, |p| {
-        for (k, r) in &m.regions {
-            let col = kind_color(*k);
-            p.rect(*r, col.alpha(if *k == focus { 0.06 } else { 0.025 }));
-            p.vline(r.x1, r.y0, r.y1, c.border_subtle);
-        }
         for (k, r) in &m.cards {
             p.rect(*r, kind_color(*k).alpha(0.55));
         }
@@ -2875,6 +2801,55 @@ fn draw_plugin(p: &mut Painter<'_>, th: &Theme, m: &Module, view: Option<&Plugin
         let at = Point::new(r.x1 - 12.0, r.center().y);
         let ink = if open { c.accent_primary } else { c.text_secondary };
         icons::draw(p, Icon::Expand, Rect::from_center_size(at, (12.0, 12.0)), ink);
+    }
+}
+
+#[cfg(test)]
+mod cable_tests {
+    use super::*;
+    use vello::kurbo::{ParamCurve, PathSeg};
+
+    /// Every cable into effects set out under the instruments curves all the
+    /// way, with no corner, and runs over no card.
+    #[test]
+    fn sound_curves_into_the_effects_clear_of_the_cards() {
+        let mut doc = crate::demo::demo().doc;
+        let tracks: Vec<TrackId> = doc.tracks.keys().copied().collect();
+        let mut back_left = 0;
+        for track in tracks {
+            for op in tidy(&doc, track) {
+                sat_doc::apply(&mut doc, op).unwrap();
+            }
+            // the effects in a row of their own, under the rest
+            let Some(fx) = doc.tracks[&track].fx_zones.front().copied() else { continue };
+            let all = rects(&doc, track);
+            let low = all.iter().filter(|(m, _)| m.zone != fx).map(|(_, r)| r.y1).fold(0.0, f64::max) as f32;
+            let left = modules_on(&doc, fx).map(|m| m.pos.0).fold(f32::MAX, f32::min);
+            let under = |m: &Module| (m.pos.0 - left, m.pos.1 + low + 48.0);
+            let moves: Vec<Op> = modules_on(&doc, fx).map(|m| Op::MoveModule { id: m.id, pos: under(m) }).collect();
+            for op in moves {
+                sat_doc::apply(&mut doc, op).unwrap();
+            }
+            let Some((_, zone)) = grid_kinds(&doc, track).into_iter().next() else { continue };
+            let room = Rect::new(0.0, 0.0, 1200.0, 600.0);
+            let l = layout(&doc, zone, room, &PatchView::default(), None).unwrap();
+            let cabled = l.wires.iter().filter(|w| crosses(&doc, w)).map(|w| (w.from, w.to, l.lane(&doc, w)));
+            for (a, b, lane) in cabled.chain(l.thru.iter().map(|(a, b)| (*a, *b, (0, 1, a.y)))) {
+                back_left += usize::from(b.x < a.x);
+                let segs: Vec<PathSeg> = l.around(a, b, lane).segments().collect();
+                let mut way: Option<Vec2> = None;
+                for s in &segs {
+                    let PathSeg::Cubic(c) = s else { panic!("a straight piece") };
+                    let (from, to) = ((c.p1 - c.p0).normalize(), (c.p3 - c.p2).normalize());
+                    assert!(way.is_none_or(|w| w.dot(from) > 0.999), "a corner at {:?}", c.p0);
+                    way = Some(to);
+                    for q in (1..50).map(|t| c.eval(t as f64 / 50.0)) {
+                        assert!(!l.cards.iter().any(|k| k.rect.contains(q)), "over a card at {q:?}");
+                    }
+                }
+            }
+        }
+        assert!(back_left > 0, "some go back to the left");
     }
 }
 
