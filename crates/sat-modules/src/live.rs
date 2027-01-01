@@ -64,7 +64,7 @@ pub fn level_at(points: &[Breakpoint], t: i64) -> f32 {
 /// uses.
 pub fn takes_live(kind: &str, param: &str) -> bool {
     crate::makes_notes(kind)
-        && ![crate::FIXED, crate::euclid::LANES].contains(&param)
+        && param != crate::euclid::LANES
         && crate::shared::uses_key(kind) != Some(param)
         && crate::spec(kind, param).is_some()
 }
@@ -87,11 +87,7 @@ pub fn knobs(doc: &Document, clip: ClipId, source: ModuleId) -> Vec<LiveKnob> {
         return Vec::new();
     }
     let live = |m: &ModuleId| {
-        crate::blocks::enabled(doc, *m, clip)
-            && doc.modules.get(m).is_some_and(|x| match crate::is_generator(&x.kind) {
-                true => crate::generating(x),
-                false => crate::notefx::is_processor(&x.kind),
-            })
+        crate::blocks::enabled(doc, *m, clip) && doc.modules.get(m).is_some_and(|x| crate::makes_notes(&x.kind))
     };
     let chain: Vec<ModuleId> = crate::chain(doc, source).into_iter().filter(live).collect();
     let moves = |m: ModuleId, param: &str| {

@@ -162,6 +162,7 @@ and loop with it.
 | select tool, shift-click, the grid button | box-select, add to the selection, change the grid (Alt drags off it) |
 | the quantise button, Q, the quantize page | quantize the selection (all notes when none is selected) to 1/32–1/4 or 1/16 and 1/8 triplets, by a strength, with swing on the off-beats, starts and/or ends, and an optional humanize that loosens timing and velocity afterwards |
 | the lane chooser (vel, pan, gain, and the region's gain and pan envelopes), alt-drag a note stem | edit each note's velocity, pan or gain; alt-drag sets the range around it that a value is picked from every time the note plays (the engine rolls it per play, so loops never repeat exactly) |
+| pale notes behind yours | what the track's other note modules play in the region; a name at the edge says which play higher or lower than what you see |
 | the dice button (opens the randomize page) | every play: set the selected notes' (or all notes') velocity, pan and gain ranges and chance with sliders; now: scatter velocity, chance, timing (up to a grid step), length, pitch (up to an octave, or seven degrees in key), pan and gain once, in one undo step; double-click a slider to turn it off |
 | the lane chooser's cc row, a cc lane | pick a macro or knob of the track's note modules, instrument or fx (the picker lists them by module); its lane belongs to the region and plays wherever the region plays, placed in the arrangement or launched, held flat before its first point and after its last; click to add points, drag them, double-click to delete |
 
@@ -200,7 +201,7 @@ and loop with it.
 | euclid: click a ring, a step on it, drag it | pick that sound; put a hit there or take it away; turn the ring (its hand edits come along). The row under the circle drags hits, steps and turn; the names over the steps pick, mute, add and remove sounds; the knobs on the right set note, rate, velocity, gate, accents and swing. A sound with 0 hits is a plain step row |
 | euclid: click a step, drag it up or down, Shift-click, Alt-click, the bar buttons | force it on or off, set its velocity, flam it, ratchet it (2, 3, 4 hits), show another bar |
 | euclid: the row under the steps, wheel over the circle | set the selected step's velocity, chance, ratchet, nudge, flam (double-click resets); change the picked ring's hits (Shift: turn) |
-| euclid: clear, bake, generative / fixed | drop the hand edits, fix generator and edits into plain steps, switch between them |
+| euclid, turing, chord builder: edit, notes, copy to piano roll; clear | their own editor, or the notes they make in the piano roll (only to look at); copy writes what the generator plays in this region into the piano roll, which plays there from then on while the generator plays on in the other regions; clear drops the hand edits |
 | turing: drag a knob, pick from a list, click a step | change steps, change, low, range, density, gate, velocity, key, rate or reseed; add or remove that step's note as a hand edit. Each step stands as high as its pitch |
 
 ## Scale and groove

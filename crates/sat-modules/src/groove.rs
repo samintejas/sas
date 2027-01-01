@@ -271,7 +271,7 @@ fn committable(doc: &Document, clip: ClipId) -> Vec<(ModuleId, ModuleId)> {
             let Some(up) = crate::upstream(doc, g.id, "gate").and_then(|u| doc.modules.get(&u.module)) else {
                 continue;
             };
-            let written = crate::edits_notes(&up.kind) && !crate::generating(up);
+            let written = crate::edits_notes(&up.kind) && !crate::is_generator(&up.kind);
             if written && doc.pattern(up.id, clip).is_some_and(|p| !p.notes.is_empty()) {
                 out.push((m, up.id));
             }

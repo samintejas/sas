@@ -215,7 +215,7 @@ the app starts a new take on every play and a new lap when the song loops
 agree until the next play. Launched regions have up to 64 passes worked out
 ahead (`sat_modules::dice`) and go on through them, also when launched again.
 Its step
-editor shows each step's pitch, and hand edits, clear and bake work as on
+editor shows each step's pitch, and hand edits and clear work as on
 the euclid. Ctrl+Shift+F (or "freeze"
 in the palette) freezes the selected track: its sources are rendered
 through its fx into the bundle's `freeze/` folder and played in place of

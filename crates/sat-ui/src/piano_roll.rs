@@ -313,6 +313,11 @@ pub struct RollView {
     pub cc_menu: bool,
     /// How far the bend lane reaches, in semitones (wider if a note needs it).
     pub bend: f32,
+    /// Generators are shown here too, by the notes they make, rather than in
+    /// their own editors.
+    pub makers: bool,
+    /// The time round the region whose notes of generators show.
+    pub pass: u64,
 }
 
 /// A page beside the piano roll.
@@ -429,6 +434,8 @@ impl Default for RollView {
             cc: None,
             cc_menu: false,
             bend: 12.0,
+            makers: false,
+            pass: 0,
         }
     }
 }
@@ -589,6 +596,44 @@ pub struct RollGeom {
     pub quant: Option<QuantPanel>,
     /// The randomize page, when open.
     pub random: Option<RandomPanel>,
+    /// What the other note modules play in the region, behind the notes.
+    pub behind: Vec<Behind>,
+    /// What the generator shown plays (it has no notes to edit).
+    pub made: Option<Vec<Note>>,
+}
+
+/// What another note module plays in a region.
+#[derive(Debug, Clone)]
+pub struct Behind {
+    /// The module.
+    pub module: ModuleId,
+    /// Its notes.
+    pub notes: Vec<Note>,
+}
+
+/// What plays in `clip` beside `module`, the `cycle`th time round.
+pub fn behind(doc: &Document, clip: ClipId, module: Option<ModuleId>, cycle: u64) -> Vec<Behind> {
+    let on = sat_modules::editing_sources(doc, clip).into_iter().filter(|(m, on)| *on && Some(*m) != module);
+    on.map(|(module, _)| Behind { module, notes: sat_modules::run::seen_notes(doc, module, clip, cycle) }).collect()
+}
+
+/// Width of a generator's [`maker_tools`], with the gap after them.
+pub const MAKER_W: f64 = 236.0;
+
+/// The start of every generator's header: whether its own editor shows or
+/// the notes it makes, and the button that copies them to a piano roll.
+pub fn maker_tools(tools: Rect) -> [Rect; 3] {
+    let cy = tools.center().y;
+    let at = |x: f64, w: f64| Rect::new(tools.x0 + x, cy - 10.0, tools.x0 + x + w, cy + 10.0);
+    [at(0.0, 48.0), at(48.0, 48.0), at(104.0, 122.0)]
+}
+
+/// Draws [`maker_tools`]; `notes` when the notes show.
+pub fn draw_maker_tools(p: &mut Painter<'_>, th: &Theme, tools: Rect, notes: bool) {
+    let [own, made, copy] = maker_tools(tools);
+    crate::area::button(p, th, own, "edit", !notes);
+    crate::area::button(p, th, made, "notes", notes);
+    crate::area::button(p, th, copy, "copy to piano roll", false);
 }
 
 /// A clip length a step shorter or longer: a bar at a time, a beat at a
@@ -796,17 +841,29 @@ pub fn geometry(
     let area = Rect::new(r.x0, r.y0 + TABS_H, roll_right, r.y1);
     let ins = Rect::new(roll_right, area.y0, r.x1, r.y1);
     let key = roll_key(doc, module);
-    let layout = RollLayout::with(area, clip, &notes, view.lo, view.row_h, view.zoom, view.x0, key, view.fold);
+    let maker = module.filter(|m| doc.modules.get(m).is_some_and(|m| sat_modules::is_generator(&m.kind)));
+    let made = maker.map(|m| match sat_modules::blocks::enabled(doc, m, clip.id) {
+        true => sat_modules::run::seen_notes(doc, m, clip.id, view.pass),
+        false => Vec::new(),
+    });
+    let behind = behind(doc, clip.id, module, view.pass);
+    // in view: its own notes, and what there is to play along with where that
+    // leaves room for it
+    let own = made.as_ref().unwrap_or(&notes);
+    let all: Vec<Note> = own.iter().chain(behind.iter().flat_map(|b| &b.notes)).copied().collect();
+    let (lo, hi) = all.iter().fold((127, 0), |(a, b), n| (a.min(n.pitch), b.max(n.pitch)));
+    let room = (area.height() - BEATS_H - VEL_H) / view.row_h;
+    let fit = if own.is_empty() || (hi as f64 - lo as f64) < room - 2.0 { &all } else { own };
+    let layout = RollLayout::with(area, clip, fit, view.lo, view.row_h, view.zoom, view.x0, key, view.fold);
     // the scale gives way in a narrow panel
     let room = bar.x1 - 200.0 - (bar.x0 + 64.0);
-    let lit = module.is_some();
-    let scale = at(
-        bar.x0 + 64.0,
-        if module.is_some() { (room - if lit { 98.0 } else { 0.0 }).clamp(56.0, 158.0) } else { 0.0 },
-    );
+    let lit = module.is_some() && maker.is_none();
+    let scale = at(bar.x0 + 64.0, if lit { (room - 98.0).clamp(56.0, 158.0) } else { 0.0 });
     let fold = if lit { at(scale.x1 + 4.0, 38.0) } else { Rect::ZERO };
     let in_key = if lit { at(fold.x1 + 4.0, 52.0) } else { Rect::ZERO };
-    let dice = at(bar.x1 - 30.0, 26.0);
+    // what a generator makes is only looked at
+    let edit = |r: Rect| if maker.is_some() { Rect::ZERO } else { r };
+    let dice = edit(at(bar.x1 - 30.0, 26.0));
     let lanes = lane_chooser(&layout, area);
     let lane_target = match view.lane {
         RollLane::Cc => view.cc.clone(),
@@ -836,9 +893,9 @@ pub fn geometry(
         module,
         layout,
         area,
-        tools: [(Tool::Draw, at(bar.x0, 26.0)), (Tool::Select, at(bar.x0 + 28.0, 26.0))],
-        snap: at(bar.x1 - 194.0, 78.0),
-        quantise: at(bar.x1 - 112.0, 76.0),
+        tools: [(Tool::Draw, edit(at(bar.x0, 26.0))), (Tool::Select, edit(at(bar.x0 + 28.0, 26.0)))],
+        snap: edit(at(bar.x1 - 194.0, 78.0)),
+        quantise: edit(at(bar.x1 - 112.0, 76.0)),
         scale,
         fold,
         in_key,
@@ -849,6 +906,8 @@ pub fn geometry(
         random: (view.side == Some(SidePage::Random)).then(|| RandomPanel::new(ins, view.random_mode)),
         quant: (view.side == Some(SidePage::Quantize)).then(|| QuantPanel::new(ins)),
         cc_menu: view.cc_menu.then(|| CcMenu::new(doc, clip.track, area)),
+        behind,
+        made,
     })
 }
 
@@ -1294,23 +1353,10 @@ pub fn clip_place(doc: &Document, clip: &Clip, tr: &TransportView) -> Option<(Ti
     Some((Ticks(rel.rem_euclid(clip.length.0)), first + rel.div_euclid(clip.length.0).max(0) as u64))
 }
 
-/// Draws the bottom panel for the selected clip and returns its geometry.
-#[allow(clippy::too_many_arguments)]
-pub fn draw(
-    p: &mut Painter<'_>,
-    th: &Theme,
-    doc: &Document,
-    clip: Option<ClipId>,
-    pick: Option<ModuleId>,
-    view: &RollView,
-    tr: &TransportView,
-    r: Rect,
-) -> Option<RollGeom> {
+/// Draws the piano roll's own tools in the header.
+fn draw_tools(p: &mut Painter<'_>, th: &Theme, doc: &Document, geom: &RollGeom, view: &RollView) {
     let c = &th.c;
-    let (Some(geom), Some(clip)) = (geometry(doc, clip, pick, r, view), clip_bar(p, th, doc, clip, pick, r)) else {
-        return None;
-    };
-    let roll_right = geom.area.x1;
+    let key = geom.layout.key;
     for ((t, br), ic) in geom.tools.iter().zip([Icon::Pencil, Icon::Pointer]) {
         let on = *t == view.tool;
         if on {
@@ -1321,7 +1367,6 @@ pub fn draw(
     }
     button(p, th, geom.snap, &snap_label(view.snap));
     crate::area::button(p, th, geom.quantise, "quantize", view.side == Some(SidePage::Quantize));
-    let key = geom.layout.key;
     if let Some(m) = geom.module {
         let off = roll_key(doc, Some(m)).scale == 0;
         let name = crate::setting::label(doc, m, true);
@@ -1350,9 +1395,34 @@ pub fn draw(
     crate::area::widget(p, th, geom.dice, random);
     let dc = if random { c.accent_primary } else { c.text_strong };
     icons::draw(p, Icon::Dice, Rect::from_center_size(geom.dice.center(), (13.0, 13.0)), dc);
+}
+
+/// Draws the bottom panel for the selected clip and returns its geometry.
+#[allow(clippy::too_many_arguments)]
+pub fn draw(
+    p: &mut Painter<'_>,
+    th: &Theme,
+    doc: &Document,
+    clip: Option<ClipId>,
+    pick: Option<ModuleId>,
+    view: &RollView,
+    tr: &TransportView,
+    r: Rect,
+) -> Option<RollGeom> {
+    let c = &th.c;
+    let (Some(geom), Some(clip)) = (geometry(doc, clip, pick, r, view), clip_bar(p, th, doc, clip, pick, r)) else {
+        return None;
+    };
+    let roll_right = geom.area.x1;
+    if geom.made.is_some() {
+        draw_maker_tools(p, th, tools_rect(r), true);
+    } else {
+        draw_tools(p, th, doc, &geom, view);
+    }
 
     // roll
     let (source, notes) = clip_notes(doc, clip.id, pick);
+    let notes = geom.made.clone().unwrap_or(notes);
     let players = source.map_or_else(Vec::new, |m| players(doc, clip.track, m));
     // the highest key in view, where a range running off the top is named
     let top = geom
@@ -1499,6 +1569,34 @@ pub fn draw(
                 p.rrect_stroke(at.inset(-0.5), 1.5, 1.0, th.source.alpha(0.85));
             }
         }
+        // what else plays there
+        let mut off = 0;
+        for b in &geom.behind {
+            let name = doc.modules.get(&b.module).map_or("", |m| m.name.as_str());
+            // (all of it above or below the rows in view)
+            let side = [b.notes.iter().all(|n| n.pitch > rl.hi), b.notes.iter().all(|n| n.pitch < rl.lo)];
+            if let Some(i) = side.iter().position(|x| *x).filter(|_| !b.notes.is_empty()) {
+                let y = if i == 0 { rl.grid.y0 + 9.0 } else { rl.grid.y1 - 9.0 };
+                let text = format!("{name} {}", ["above", "below"][i]);
+                let st = TextStyle::mono(9.5, c.text_secondary);
+                p.text(rl.grid.x1 - 8.0 - off as f64 * 110.0, y, &text, &st, Align::Right);
+                off += 1;
+                continue;
+            }
+            let mut named = false;
+            for n in b.notes.iter().filter(|n| rl.rows.contains(&n.pitch)) {
+                let nr = rl.note_rect(n).intersect(rl.grid);
+                if nr.width() <= 0.0 {
+                    continue;
+                }
+                p.rect(nr, c.text_secondary.alpha(0.30));
+                if !named && rh >= 9.0 {
+                    let at = Rect::new(nr.x0, nr.y0 - rh, nr.x1, nr.y0);
+                    p.text(at.x0 + 1.0, at.center().y, name, &TextStyle::mono(9.5, c.text_secondary), Align::Left);
+                    named = true;
+                }
+            }
+        }
         // notes; ones outside the key get a warning edge when the key is shaded
         let nc = th.source;
         for (i, n) in notes.iter().enumerate() {
@@ -1617,13 +1715,15 @@ pub fn draw(
                 p.vline(x, top.min(base), top.max(base), col);
                 p.circle(Point::new(x + 0.5, top), 2.5, col);
             }
-            p.text(
-                rl.vel.x1 - 8.0,
-                rl.vel.y0 + 9.0,
-                "alt-drag a stem: range picked every play",
-                &TextStyle::mono(9.5, c.text_secondary.alpha(0.7)),
-                Align::Right,
-            );
+            if geom.made.is_none() {
+                p.text(
+                    rl.vel.x1 - 8.0,
+                    rl.vel.y0 + 9.0,
+                    "alt-drag a stem: range picked every play",
+                    &TextStyle::mono(9.5, c.text_secondary.alpha(0.7)),
+                    Align::Right,
+                );
+            }
         });
         // playhead, if inside a placement of this clip
         if let Some(rel) = clip_playhead(doc, clip, tr) {

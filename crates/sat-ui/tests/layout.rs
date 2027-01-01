@@ -683,9 +683,7 @@ mod steps {
         assert_eq!(g.tabs.len(), 1);
         assert!(g.pages.is_empty());
         assert_eq!(g.steps_at.len(), 16);
-        assert_eq!(g.hit(g.bake.unwrap().center()), StepHit::Bake);
         assert_eq!(g.hit(g.clear.unwrap().center()), StepHit::Clear);
-        assert_eq!(g.hit(g.mode.unwrap().center()), StepHit::Mode);
         assert_eq!(g.hit(g.steps_at[9].1.center()), StepHit::LaneCell { lane: 0, step: 9 });
         // the fixture's hand edits: step 3 on, step 9 off
         let on: Vec<i64> = sat_modules::effective_notes(&d.doc, g.module, eu).iter().map(|n| n.start.0 / 240).collect();

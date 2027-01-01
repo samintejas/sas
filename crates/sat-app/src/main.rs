@@ -24,7 +24,7 @@
 //!   ratchet; the dial card's fields set the selected step's velocity,
 //!   chance, ratchet, nudge and flam. The wheel over the dial turns the
 //!   selected lane's pulses (shift: rotation), elsewhere scrolls the lanes.
-//!   Clear drops the edits, bake fixes everything into steps
+//!   Clear drops the edits; "copy to piano roll" writes the notes down
 //! - source grid (top bar button or "open source grid"): drag module headers to
 //!   move them, drag from an output to an input to wire it, drag a wire
 //!   off an input to rewire or unplug it; + module, + clip; delete removes the
@@ -2236,6 +2236,7 @@ impl App {
             .and_then(|t| self.sounding(t, self.playback.playhead()))
             .filter(|h| Some(h.0) == self.arrange.selected_clip);
         self.steps.pass = heard.map_or(0, |h| h.2);
+        self.roll.pass = self.steps.pass;
         // modules of the patch on screen are pale while they are off
         let at = selected.and_then(|t| self.sounding(t, self.playback.playhead()));
         self.grid.moment = match at {
@@ -3124,6 +3125,9 @@ impl App {
     /// Writes edited notes into the clip's pattern and takes their selection.
     fn write_notes(&mut self, label: &str, e: Edited) {
         let Some((clip, module, notes, _)) = self.roll_target() else { return };
+        if sat_modules::is_generator(&self.history.doc().modules[&module].kind) {
+            return;
+        }
         if e.notes != notes {
             self.edit(label, vec![Op::WritePattern { module, clip, notes: im::Vector::from(e.notes) }]);
         }
@@ -3182,6 +3186,13 @@ impl App {
             RollHit::Velocity { .. } if self.roll.lane.note_value().is_none() => RollHit::Nothing,
             h => h,
         };
+        // what a generator makes is only looked at; the region's lanes are not
+        if g.made.is_some()
+            && let RollHit::Grid { .. } | RollHit::Velocity { .. } | RollHit::Curve { .. } = hit
+        {
+            self.roll.selected.clear();
+            return self.say("a generator makes these: copy them to the piano roll to change them".into());
+        }
         let key = self.clip_key();
         let scaled = (self.roll.in_key || self.roll.fold) && key.scale != 0;
         match hit {
@@ -6131,6 +6142,43 @@ impl App {
         redraw
     }
 
+    /// A press on what every generator's header starts with: its editor or
+    /// its notes, and copying those to a piano roll.
+    fn press_maker_tools(&mut self, panel: Rect, pt: Point) -> bool {
+        let doc = self.history.doc();
+        let Some(clip) = self.arrange.selected_clip else { return false };
+        let Some(module) = panel::panel_source(doc, clip, self.arrange.panel_source) else { return false };
+        if !sat_modules::is_generator(&doc.modules[&module].kind) {
+            return false;
+        }
+        let hit = piano_roll::maker_tools(piano_roll::tools_rect(panel)).iter().position(|r| r.contains(pt));
+        match hit {
+            Some(2) => self.copy_to_roll(clip, module),
+            Some(i) => self.roll.makers = i == 1,
+            None => return false,
+        }
+        true
+    }
+
+    /// Writes what generator `module` plays in `clip` into a piano roll that
+    /// takes its place there, and shows it.
+    fn copy_to_roll(&mut self, clip: ClipId, module: ModuleId) {
+        use sat_modules::written::{NoCopy, to_roll};
+        let doc = self.history.doc();
+        let name = doc.modules[&module].name.clone();
+        match to_roll(doc, module, clip, self.steps.pass) {
+            Ok((roll, ops)) => {
+                self.edit("copy to piano roll", ops);
+                self.show_source(roll);
+                self.say(format!("the piano roll plays this region now, {name} the others"));
+            }
+            Err(NoCopy::Silent) => self.say(format!("{name} plays nothing in this region")),
+            Err(NoCopy::Cables) => {
+                self.say(format!("a piano roll can only stand in for {name} where its pitch and gate are both cabled"))
+            }
+        }
+    }
+
     fn press_panel(&mut self, sl: ShellLayout, pt: Point, double: bool) {
         if self.panel == PanelView::Clip && pt.y < sl.panel.y0 + panel::TABS_H && double {
             // double-click on the header maximizes, like a title bar
@@ -6199,6 +6247,9 @@ impl App {
                 let start = ae::value(doc, clip, field).unwrap_or(0.0);
                 self.history.begin_gesture("audio region");
                 self.audio_drag = Some(AudioDrag::Field { clip, field, from: pt.y, start });
+                return;
+            }
+            if self.press_maker_tools(sl.panel, pt) {
                 return;
             }
             if self.chord_geom.is_some() {
@@ -6484,10 +6535,6 @@ impl App {
             StepHit::LaneCell { lane, step } => {
                 self.steps.lane = lane;
                 self.steps.step = Some(step);
-                if !sat_modules::generating(m) {
-                    let ops = sat_modules::euclid::toggle(doc, module, clip, lane, step);
-                    return self.edit("step", ops);
-                }
                 let Some(st) = sat_modules::euclid::step_state(doc, module, clip, lane, step) else { return };
                 let on = |e: sat_doc::Step| sat_doc::Step { force: if st.generated { 0 } else { 1 }, ..e };
                 if self.mods.shift_key() {
@@ -6513,7 +6560,7 @@ impl App {
                 });
             }
             StepHit::Inspect(field) => {
-                let Some(step) = self.steps.step.filter(|_| sat_modules::generating(m)) else { return };
+                let Some(step) = self.steps.step else { return };
                 let lane = g.lane;
                 let Some(st) = sat_modules::euclid::step_state(doc, module, clip, lane, step) else { return };
                 if double || field == StepField::Flam {
@@ -6614,17 +6661,6 @@ impl App {
                     self.pick_choice(module, key, Point::new(r.x0, r.y1 + 2.0));
                 }
             }
-            StepHit::Mode => {
-                let want_fixed = g.mode.is_some_and(|r| pt.x >= r.center().x);
-                let ops = match (want_fixed, sat_modules::generating(m)) {
-                    (true, true) => sat_modules::bake_at(doc, module, clip, self.steps.pass),
-                    (false, false) => sat_modules::unbake(module),
-                    _ => Vec::new(),
-                };
-                if !ops.is_empty() {
-                    self.edit(if want_fixed { "bake" } else { "generate" }, ops);
-                }
-            }
             StepHit::Clear => {
                 let ops = if g.editor == Editor::Euclid {
                     sat_modules::euclid::clear(doc, module, clip)
@@ -6633,11 +6669,6 @@ impl App {
                 };
                 if !ops.is_empty() {
                     self.edit("clear edits", ops);
-                }
-            }
-            StepHit::Bake => {
-                if sat_modules::generating(m) {
-                    self.edit("bake", sat_modules::bake_at(doc, module, clip, self.steps.pass));
                 }
             }
             StepHit::Nothing => {}
@@ -6705,7 +6736,7 @@ impl App {
         if first {
             self.history.begin_gesture("turn ring");
         }
-        if step == 0 || !sat_modules::generating(&self.history.doc().modules[&module]) {
+        if step == 0 {
             return;
         }
         self.steps.step = None;

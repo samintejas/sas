@@ -31,6 +31,7 @@ pub mod signals;
 pub mod spec;
 pub mod turing;
 pub mod wires;
+pub mod written;
 
 pub use blocks::play_ops;
 pub use spec::{ParamSpec, Unit};
@@ -71,9 +72,6 @@ pub(crate) const MORE_P: ParamSpec = spec::p(MORE, "pan, pressure, slide", 0.0, 
 
 /// The audio output of the recorder.
 pub const AUDIO_OUT: PortSpec = PortSpec { key: "audio", kind: PortKind::Audio, input: false };
-
-/// The parameter that marks a generator as baked into a fixed pattern.
-pub const FIXED: &str = "fixed";
 
 /// What flows through a port. Audio and control are the same thing at the
 /// same rate, so each goes into the other.
@@ -546,11 +544,6 @@ pub fn is_generator(kind: &str) -> bool {
     kind == EUCLID || kind == TURING || kind == chords::CHORD_BUILDER
 }
 
-/// Is this module a generator that is currently generating (not baked)?
-pub fn generating(m: &Module) -> bool {
-    is_generator(&m.kind) && m.params.get(FIXED).copied().unwrap_or(0.0) < 0.5
-}
-
 /// Do this module kind's parameters decide notes (a generator or a note
 /// processor)?
 pub fn makes_notes(kind: &str) -> bool {
@@ -724,7 +717,7 @@ fn rolls(doc: &Document, m: &Module) -> bool {
     match m.kind.as_str() {
         notefx::ARP => knob("mode").round() == 3.0 || moved("mode"),
         notefx::VELOCITY | notefx::GROOVE => knob("random") > 0.0 || moved("random"),
-        TURING if generating(m) => {
+        TURING => {
             let p = turing::Params::in_doc(doc, m);
             p.reseed || p.change > 0.0 || moved("change") || moved("reseed")
         }
@@ -840,7 +833,7 @@ fn base_in(
         let blocks = doc.blocks_of(module, clip);
         return blocks::processed(&macros::resolved(doc, m), &inputs, blocks.as_deref(), c.length, seed);
     }
-    if generating(m) {
+    if is_generator(&m.kind) {
         return match m.kind.as_str() {
             EUCLID => {
                 let steps: Vec<sat_doc::Step> =
@@ -1050,7 +1043,7 @@ pub fn toggle_step_at(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64
     let Some(m) = doc.modules.get(&module) else { return Vec::new() };
     let pat = doc.pattern(module, clip);
     let slot = |n: &Note| n.start == note.start && n.pitch == note.pitch;
-    if generating(m) {
+    if is_generator(&m.kind) {
         let mut ops = Vec::new();
         if pat.is_none() {
             ops.push(Op::WritePattern { module, clip, notes: Vector::new() });
@@ -1085,26 +1078,6 @@ pub fn clear_edits(doc: &Document, module: ModuleId, clip: ClipId) -> Vec<Op> {
         Some(p) if !p.overrides.is_empty() => vec![Op::SetOverrides { module, clip, overrides: Overrides::default() }],
         _ => Vec::new(),
     }
-}
-
-/// Ops that bake a generator and its hand edits into a fixed pattern.
-pub fn bake(doc: &Document, module: ModuleId, clip: ClipId) -> Vec<Op> {
-    bake_at(doc, module, clip, 0)
-}
-
-/// [`bake`], keeping what it plays the `cycle`th time round.
-pub fn bake_at(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64) -> Vec<Op> {
-    let notes = Vector::from(effective_notes_at(doc, module, clip, cycle));
-    vec![
-        Op::WritePattern { module, clip, notes },
-        Op::SetOverrides { module, clip, overrides: Overrides::default() },
-        Op::SetValue { target: ParamTarget::Module { module, param: FIXED.into() }, value: 1.0 },
-    ]
-}
-
-/// Ops that switch a baked generator back to generating.
-pub fn unbake(module: ModuleId) -> Vec<Op> {
-    vec![Op::SetValue { target: ParamTarget::Module { module, param: FIXED.into() }, value: 0.0 }]
 }
 
 /// The note at a step for editors that write one note per step.
@@ -1224,25 +1197,6 @@ pub(crate) mod tests {
         h.apply("undo off", toggle_step(h.doc(), m, c, at(4))).unwrap();
         h.apply("undo on", toggle_step(h.doc(), m, c, at(6))).unwrap();
         assert_eq!(edit_counts(h.doc(), m, c), (0, 0));
-    }
-
-    #[test]
-    fn bake_fixes_the_result_and_unbake_regenerates() {
-        let (mut h, m, c) = setup(EUCLID);
-        let pitch = euclid::Params::of(&h.doc().modules[&m]).note;
-        h.apply("on", toggle_step(h.doc(), m, c, step_note(Ticks::sixteenths(2), Ticks(120), pitch, 0.7))).unwrap();
-        let before = effective_notes(h.doc(), m, c);
-        h.apply("bake", bake(h.doc(), m, c)).unwrap();
-        assert!(!generating(&h.doc().modules[&m]));
-        assert_eq!(edit_counts(h.doc(), m, c), (0, 0));
-        assert_eq!(effective_notes(h.doc(), m, c), before);
-        // a baked generator ignores its knobs
-        h.apply("hits", [Op::SetValue { target: ParamTarget::Module { module: m, param: "hits".into() }, value: 1.0 }])
-            .unwrap();
-        assert_eq!(effective_notes(h.doc(), m, c), before);
-        h.apply("gen", unbake(m)).unwrap();
-        assert_eq!(starts(&effective_notes(h.doc(), m, c)), vec![0]);
-        assert!(clear_edits(h.doc(), m, c).is_empty());
     }
 
     #[test]

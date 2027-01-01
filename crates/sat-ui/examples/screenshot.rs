@@ -57,7 +57,8 @@
 //! `npan`/`ngain` (note pan or gain lane), `bend`/`press`/`slide` (that lane, some notes given curves),
 //! `random` (the inspector's randomize page, every play; with `now`, the
 //! scatter-once page with some amounts set), `rolled` (the clip's notes scattered once first) and `ranges` (the
-//! clip's notes given every-play ranges first); `quant` shows the quantize page; `cc` a cc lane, `ccmenu` its picker.
+//! clip's notes given every-play ranges first); `quant` shows the quantize page; `cc` a cc lane, `ccmenu` its picker; `behind` a
+//! turing playing along, `makers` generators by their notes.
 //! `SAT_AUDIO=<words>` shows the "vox" audio clip's editor: `loop` swaps its audio for a generated two-bar
 //! drum loop at 96 bpm, `warp` turns warp on, `pin` adds a pin dragged a sixteenth late, `repitch` or `complex` sets that mode, `pitch` shifts it up a fifth, `slice` slices it to a new track and shows its notes,
 //! `notes` writes down its melody (with `loop`, its drums) on a new track.
@@ -417,8 +418,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         h.apply("curves", ops).expect("curves apply");
         demo.doc = h.doc().clone();
     }
+    if roll_has("behind") {
+        // a turing plays along in the selected region
+        let c = demo.doc.clips[&demo.selected].clone();
+        let zone = demo.doc.tracks[&c.track].source_zone.expect("a track with notes");
+        let mut h = sat_doc::History::new(demo.doc.clone(), 10);
+        let (t, op) = sat_modules::add_module(h.doc(), zone, sat_modules::TURING, (0.0, 400.0));
+        h.apply("add", [op]).expect("the turing applies");
+        h.apply("play", sat_modules::play_ops(h.doc(), c.track, t, c.id)).expect("it plays");
+        demo.doc = h.doc().clone();
+    }
     let roll = RollView {
         cc,
+        makers: roll_has("makers"),
         cc_menu: roll_has("ccmenu"),
         side: if roll_has("random") || roll_has("rolled") || roll_has("ranges") {
             Some(sat_ui::piano_roll::SidePage::Random)

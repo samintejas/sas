@@ -652,3 +652,45 @@ fn clicking_a_knob_opens_its_lane_and_what_is_drawn_there_is_the_regions() {
     click_knob(&mut app);
     assert!(has_lane(&app));
 }
+
+#[test]
+fn a_generators_notes_are_seen_and_copied_to_the_piano_roll() {
+    let (mut app, _, a, b) = euclids();
+    let euclid = sat_modules::clip_sources(app.history.doc(), a)[0];
+    app.select_clip(a);
+    app.open_editor();
+    app.show_source(euclid);
+    app.lay_out(1800.0, 1100.0);
+    assert!(app.step_geom.is_some());
+    let press = |app: &mut App, i: usize| {
+        let sl = app.shell.unwrap();
+        let at = piano_roll::maker_tools(piano_roll::tools_rect(sl.panel))[i].center();
+        drag(app, at, at);
+    };
+    press(&mut app, 1);
+    let notes = sat_modules::effective_notes(app.history.doc(), euclid, a);
+    let g = app.roll_geom.clone().unwrap();
+    assert_eq!(g.made.as_deref(), Some(&notes[..]));
+    // looked at, not drawn in
+    let before = app.history.doc().clone();
+    let at = g.layout.grid.center();
+    drag(&mut app, at, at);
+    assert!(*app.history.doc() == before);
+    press(&mut app, 2);
+    let roll = app.arrange.panel_source.unwrap();
+    assert_ne!(roll, euclid);
+    assert_eq!(sat_modules::effective_notes(app.history.doc(), roll, a), notes);
+    assert!(app.roll_geom.as_ref().unwrap().made.is_none());
+    // the other region still has its euclid
+    let on = |m, c| sat_modules::blocks::enabled(app.history.doc(), m, c);
+    assert_eq!([on(euclid, a), on(roll, a), on(euclid, b), on(roll, b)], [false, true, true, false]);
+    // both on: the euclid's notes lie behind those of the piano roll
+    let ops = sat_modules::blocks::switch(app.history.doc(), euclid, a, true);
+    app.edit("on", ops);
+    app.lay_out(1800.0, 1100.0);
+    let behind = &app.roll_geom.as_ref().unwrap().behind;
+    assert!(behind.len() == 1 && behind[0].module == euclid && behind[0].notes == notes);
+    app.undo(false);
+    app.undo(false);
+    assert!(*app.history.doc() == before);
+}

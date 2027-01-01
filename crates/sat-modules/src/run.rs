@@ -872,7 +872,7 @@ fn add(
             notefx::ARP => Kind::Arp(Trail::new()),
             _ => Kind::Each,
         }
-    } else if crate::generating(m) {
+    } else if crate::is_generator(&m.kind) {
         match m.kind.as_str() {
             EUCLID => {
                 let mut steps: Vec<Step> = pattern.map(|p| p.steps.iter().copied().collect()).unwrap_or_default();
@@ -914,6 +914,27 @@ fn add(
     });
     ids.push((id, ring));
     Some(nodes.len() - 1)
+}
+
+/// What `module` plays the `cycle`th time round `clip` with its region's
+/// automation of the knobs behind it, and no signal moving any: what there is
+/// to look at, or to write down.
+pub fn seen_notes(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64) -> Vec<Note> {
+    /// How often the knobs are looked at, in ticks.
+    const STEP: i64 = 30;
+    let mut knobs = live::knobs(doc, clip, module);
+    knobs.retain(|k| !k.auto.is_empty());
+    let runner = if knobs.is_empty() { None } else { Runner::new(doc, clip, module, None, &knobs) };
+    let Some(mut r) = runner else { return crate::effective_notes_at(doc, module, clip, cycle) };
+    let mut out = Vec::new();
+    for a in (0..r.len).step_by(STEP as usize) {
+        for (i, k) in knobs.iter().enumerate() {
+            r.turn(i, k.base, a);
+        }
+        r.play(cycle, a, (a + STEP).min(r.len), false, |n| out.push(n));
+    }
+    out.sort_by_key(|n| (n.start, n.pitch));
+    out
 }
 
 #[cfg(test)]

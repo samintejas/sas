@@ -2498,7 +2498,7 @@ pub fn draw(
             if let Some(k) = card.face.iter().find(dial) {
                 p.rect(k.rect, c.bg_well);
                 let clip = preview_clip(doc, m.id, selected_clip);
-                let rings = crate::steps::rings(doc, m, clip, 0, None);
+                let rings = crate::steps::rings(doc, m, clip, 0);
                 let d = crate::steps::Dial::new(k.rect, rings.len());
                 let col = clip.and_then(|c| doc.clips.get(&c)).map_or(c.accent_warning, |c| th.track(c.color.0));
                 crate::steps::draw_dial(p, th, &d, &rings, col, None);

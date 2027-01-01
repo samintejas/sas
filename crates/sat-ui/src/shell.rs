@@ -515,7 +515,7 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
                 let clip = f.arrange.selected_clip;
                 let audio = clip.filter(|c| f.doc.clips.get(c).is_some_and(|c| c.audio.is_some()));
                 let pick = f.arrange.panel_source;
-                match clip.and_then(|c| steps::source(f.doc, c, pick)).map(|(_, e)| e) {
+                match clip.and_then(|c| steps::source(f.doc, c, pick)).map(|(_, e)| e).filter(|_| !f.roll.makers) {
                     _ if audio.is_some() => {
                         ae = audio
                             .and_then(|c| crate::audio_edit::draw(p, th, f.doc, c, f.sounds, f.stretching, sl.panel))
