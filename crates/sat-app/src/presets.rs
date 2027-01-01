@@ -1,5 +1,5 @@
 //! Saved presets: one JSON file per preset in the user's config folder
-//! (`sat/presets/<name>.json`), listed by name.
+//! (`signals/presets/<name>.json`), listed by name.
 
 use std::path::PathBuf;
 

@@ -447,7 +447,7 @@ mod tests {
         assert_eq!((f.rate, f.channels, f.frames), (44_100, 1, 500));
         let mut h = History::new(Document::new(1), 10);
         h.apply("import", [Op::AddAudio { file: f.clone() }]).unwrap();
-        let bundle = dir.path().join("song.sat");
+        let bundle = dir.path().join("song.signals");
         sat_doc::file::save_bundle(&bundle, h.doc()).unwrap();
         assert_eq!(write_sounds(&bundle, h.doc(), pool.sounds()).unwrap(), 1);
         assert_eq!(write_sounds(&bundle, h.doc(), pool.sounds()).unwrap(), 0, "already there");

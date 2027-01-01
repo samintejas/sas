@@ -32,7 +32,7 @@ impl Found {
     /// The project's name.
     pub fn name(&self) -> String {
         let n = crate::project::name_of(&self.dir);
-        if self.dir.join("project.sat").exists() {
+        if self.dir.join("project.signals").exists() {
             return n;
         }
         // without the number that keeps a never-saved song's folder apart
@@ -120,10 +120,10 @@ fn newest(dir: &Path) -> Option<(PathBuf, SystemTime)> {
     let all = std::fs::read_dir(dir.join("backups")).ok()?;
     let last = all
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "sat"))
+        .filter(|p| p.extension().is_some_and(|x| x == "signals"))
         .max_by_key(|p| p.file_name().map(|n| n.to_os_string()))?;
     let at = time(&last)?;
-    let saved = time(&dir.join("project.sat"));
+    let saved = time(&dir.join("project.signals"));
     saved.is_none_or(|s| s <= at).then_some((last, at))
 }
 
@@ -155,7 +155,7 @@ pub fn log_panics() {
         if let Ok(mut f) = log {
             let at = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
             let trace = std::backtrace::Backtrace::force_capture();
-            let _ = writeln!(f, "sat {} at {at}: {info}\n{trace}\n", env!("CARGO_PKG_VERSION"));
+            let _ = writeln!(f, "Signals {} at {at}: {info}\n{trace}\n", env!("CARGO_PKG_VERSION"));
         }
         usual(info);
     }));
@@ -168,7 +168,7 @@ mod tests {
     #[test]
     fn unsaved_work_is_found_until_it_is_saved() {
         let dir = std::env::temp_dir().join(format!("sat-recover-{}", std::process::id()));
-        let song = dir.join("song.sat");
+        let song = dir.join("song.signals");
         let doc = sat_doc::Document::new(1);
         sat_doc::file::write_backup(&song, &doc, "000000000001-000", 3).unwrap();
         let last = sat_doc::file::write_backup(&song, &doc, "000000000002-000", 3).unwrap();

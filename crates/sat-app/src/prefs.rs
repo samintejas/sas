@@ -181,7 +181,7 @@ impl Prefs {
             .map(|(k, v)| format!("{k} = {v}\n"))
             .collect();
         format!(
-            "# sat settings\ntheme = {}\nui_scale = {:.2}\nsnap = {}\nlauncher = {}\ntimeline = {}\nnote_len = {}\nstop_returns = {}\naudio_buffer = {}\nengine_threads = {}\n\
+            "# Signals settings\ntheme = {}\nui_scale = {:.2}\nsnap = {}\nlauncher = {}\ntimeline = {}\nnote_len = {}\nstop_returns = {}\naudio_buffer = {}\nengine_threads = {}\n\
              left_open = {}\nleft_w = {:.0}\n\
              panel_open = {}\nroll_h = {:.0}\nmidi_inputs = {}\n\
              metronome = {}\nclick_db = {}\ncount_in = {}\nrec_quantize = {}\noverdub = {}\nscopes = {}, {}, {}\n{lists}",
