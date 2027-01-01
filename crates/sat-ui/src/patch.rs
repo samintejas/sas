@@ -521,8 +521,9 @@ pub struct LiveMods {
     pub frozen: Vec<u64>,
     /// What the pictures were a moment ago.
     pub memory: crate::visual::Kept,
-    /// The clip each track plays, and how far in it is.
-    pub playing: HashMap<TrackId, (ClipId, sat_doc::sat_time::Ticks)>,
+    /// The clip each track plays, how far in it is, and which pass through
+    /// it that is.
+    pub playing: HashMap<TrackId, (ClipId, sat_doc::sat_time::Ticks, u64)>,
 }
 
 impl LiveMods {
@@ -2539,7 +2540,9 @@ pub fn draw(
                 let pc = preview_clip(doc, m.id, selected_clip);
                 match pc.and_then(|id| doc.clips.get(&id)) {
                     Some(clip) => {
-                        let notes = sat_modules::effective_notes(doc, m.id, clip.id);
+                        // what rolls dice shows the phrase that is heard
+                        let heard = live.playing.get(&clip.track).filter(|h| h.0 == clip.id);
+                        let notes = sat_modules::effective_notes_at(doc, m.id, clip.id, heard.map_or(0, |h| h.2));
                         let (lo, hi) = notes.iter().fold((127u8, 0u8), |(a, b), n| (a.min(n.pitch), b.max(n.pitch)));
                         let span = (hi.saturating_sub(lo)).max(4) as f64;
                         let len = clip.length.0.max(1) as f64;

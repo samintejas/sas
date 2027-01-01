@@ -47,6 +47,8 @@ mod browse;
 #[cfg(test)]
 mod clip_tests;
 mod cushion;
+#[cfg(test)]
+mod dice_tests;
 mod export;
 mod hosting;
 mod input;
@@ -2165,18 +2167,43 @@ impl App {
     }
 
     /// The clip `track` plays at `at`, and how far in it is.
-    fn sounding(&self, track: TrackId, at: Ticks) -> Option<(ClipId, Ticks)> {
+    fn sounding(&self, track: TrackId, at: Ticks) -> Option<(ClipId, Ticks, u64)> {
+        use sat_modules::dice;
         let doc = self.history.doc();
-        let (clip, into) = if self.session.following.contains(&track) {
-            (*self.session.playing.get(&track)?, at - *self.session.started.get(&track)?)
+        if self.session.following.contains(&track) {
+            let clip = doc.clips.get(self.session.playing.get(&track)?)?;
+            let first = self.session.pass.get(&track).copied().unwrap_or(0);
+            let rel = at - *self.session.started.get(&track)?;
+            let (into, pass) = dice::place(clip, dice::passes(doc, clip.id), first, rel);
+            Some((clip.id, into, pass))
         } else {
             let mine =
                 |pl: &sat_doc::Placement| doc.clips.get(&pl.clip).is_some_and(|c| c.track == track && !c.is_auto());
             let on = |pl: &&sat_doc::Placement| at >= pl.start && at < pl.start + pl.length && mine(pl);
             let pl = doc.placements.values().find(on)?;
-            (pl.clip, at - pl.start + pl.offset)
-        };
-        Some((clip, Ticks(into.0.rem_euclid(doc.clips.get(&clip)?.length.0.max(1)))))
+            let (into, len) = (at - pl.start + pl.offset, doc.clips.get(&pl.clip)?.length.0.max(1));
+            let pass = dice::first_pass(doc, pl) + into.0.div_euclid(len).max(0) as u64;
+            Some((pl.clip, Ticks(into.0.rem_euclid(len)), pass))
+        }
+    }
+
+    /// Starts another take of the song, for play to start with: what is
+    /// random rolls its dice anew.
+    fn new_take(&mut self) {
+        self.take(sat_doc::Performance { play: now_nanos(), lap: 0 });
+    }
+
+    /// The song looped `laps` times: the next lap goes on rolling.
+    fn new_lap(&mut self, laps: u16) {
+        let now = self.history.doc().take;
+        self.take(sat_doc::Performance { lap: now.lap + laps as u64, ..now });
+    }
+
+    fn take(&mut self, to: sat_doc::Performance) {
+        self.history.set_take(to);
+        if sat_modules::dice::rolls(self.history.doc()) {
+            self.playback.recompile(self.history.doc());
+        }
     }
 
     fn redraw(&mut self) {
@@ -2229,6 +2256,12 @@ impl App {
             self.grid.scroll = scroll;
         }
         let plugin_views = self.playback.hosts.views();
+        let selected = self.arrange.selected_clip.and_then(|c| self.history.doc().clips.get(&c)).map(|c| c.track);
+        let heard = selected
+            .filter(|_| self.playback.playing)
+            .and_then(|t| self.sounding(t, self.playback.playhead()))
+            .filter(|h| Some(h.0) == self.arrange.selected_clip);
+        self.steps.pass = heard.map_or(0, |h| h.2);
         let frame = Frame {
             context: self.context.as_ref().map(|(m, _)| m),
             doc: self.history.doc(),
@@ -2241,6 +2274,7 @@ impl App {
                 metronome: self.playback.click.0,
                 overdub: self.overdub,
                 count_in: self.playback.counting_in(),
+                heard,
             },
             dock: self.dock,
             pop: self.pop,
@@ -2382,6 +2416,7 @@ impl App {
             self.stop_recording();
             self.playback.stop_at(self.stop_returns != pause);
         } else {
+            self.new_take();
             self.playback.toggle();
         }
     }
@@ -2461,6 +2496,7 @@ impl App {
         }
         self.playback.send(Command::SetRecording(true));
         if !self.playback.playing {
+            self.new_take();
             if count_in > 0 {
                 let doc = self.history.doc().clone();
                 self.playback.count_in(&doc, count_in);
@@ -2665,6 +2701,7 @@ impl App {
         self.session.recording = Some((track, scene, start_raw));
         self.playback.send(Command::SetRecording(true));
         if !playing {
+            self.new_take();
             if self.count_in > 0 {
                 let doc = self.history.doc().clone();
                 self.playback.count_in(&doc, self.count_in);
@@ -6561,9 +6598,9 @@ impl App {
         match g.hit(pt) {
             StepHit::Cell { step, pitch } => {
                 let start = g.tick_of(step);
-                let Some(s) = sat_modules::gen_steps(doc, module, clip) else { return };
+                let Some(s) = sat_modules::gen_steps_at(doc, module, clip, self.steps.pass) else { return };
                 let note = sat_modules::step_note(start, s.note_len, pitch, s.velocity);
-                let ops = sat_modules::toggle_step(doc, module, clip, note);
+                let ops = sat_modules::toggle_step_at(doc, module, clip, self.steps.pass, note);
                 self.edit("step", ops);
             }
             StepHit::LaneCell { lane, step } => {
@@ -6702,7 +6739,7 @@ impl App {
             StepHit::Mode => {
                 let want_fixed = g.mode.is_some_and(|r| pt.x >= r.center().x);
                 let ops = match (want_fixed, sat_modules::generating(m)) {
-                    (true, true) => sat_modules::bake(doc, module, clip),
+                    (true, true) => sat_modules::bake_at(doc, module, clip, self.steps.pass),
                     (false, false) => sat_modules::unbake(module),
                     _ => Vec::new(),
                 };
@@ -6722,7 +6759,7 @@ impl App {
             }
             StepHit::Bake => {
                 if sat_modules::generating(m) {
-                    self.edit("bake", sat_modules::bake(doc, module, clip));
+                    self.edit("bake", sat_modules::bake_at(doc, module, clip, self.steps.pass));
                 }
             }
             StepHit::Nothing => {}
@@ -7883,7 +7920,12 @@ impl App {
             Action::Dock(b) => self.toggle_dock(b),
             Action::Maximize => self.dock.toggle_zoom(Zoom::Panel),
             Action::Focus => self.dock.toggle_zoom(Zoom::Main),
-            Action::PlayStop => self.playback.toggle(),
+            Action::PlayStop => {
+                if !self.playback.playing {
+                    self.new_take();
+                }
+                self.playback.toggle();
+            }
             Action::Loop => self.toggle_loop(),
             Action::Tempo(v) => {
                 let op = sat_ui::song::set_tempo(self.history.doc(), self.playback.playhead(), v as f32 / 100.0);
