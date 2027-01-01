@@ -5,11 +5,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use sat_doc::sat_time::{TempoMap, Ticks};
-use sat_doc::{CurveId, Document, ModuleId, Note, Placement};
+use sat_doc::{CurveId, Document, Note, Placement};
 use sat_engine::{LiveNotes, NoteEvent, Running};
 use sat_modules::live::LiveKnob;
 use sat_modules::run::Runner;
 
+use crate::share::Line;
 use crate::{CurveBook, note_expr};
 
 /// What one source plays in a placement of its clip.
@@ -83,26 +84,28 @@ impl Time {
     }
 }
 
-/// Which of the track's knobs, lanes and feeds a source has.
+/// Which of the track's knobs a source has.
 pub(crate) struct Wired<'a> {
     pub knobs: &'a [LiveKnob],
     pub first: usize,
-    pub lane: u16,
-    pub feed: u16,
+    /// How many times round the clip came before.
+    pub passed: u64,
+    /// It goes round for as long as it is placed.
+    pub looped: bool,
 }
 
 impl Live {
-    /// `source` in placement `p`; `steps` says how its clock steps, if it
-    /// has one.
+    /// The notes of `line` in placement `p`; `steps` says how its clock steps,
+    /// if it has one.
     pub fn of(
         doc: &Document,
         p: &Placement,
-        source: ModuleId,
+        line: &Line,
         wired: &Wired,
         steps: Option<Steps>,
         book: &mut CurveBook,
     ) -> Option<Running> {
-        let runner = Runner::new(doc, p.clip, source, wired.knobs)?;
+        let runner = Runner::new(doc, p.clip, line.source, line.ring, wired.knobs)?;
         let mut curves = HashMap::new();
         for id in runner.curves() {
             // (worked out where the placement starts: they stretch with the
@@ -115,20 +118,21 @@ impl Live {
         let round = steps.and_then(|s| s.round);
         time.round = round.map(|len| (len, time.song(len).max(1)));
         let clip = &doc.clips[&p.clip];
-        let long = if clip.looped || round.is_some() { p.length.0 } else { p.length.0.min(clip.length.0 - p.offset.0) };
+        let long =
+            if wired.looped || round.is_some() { p.length.0 } else { p.length.0.min(clip.length.0 - p.offset.0) };
         Some(Running(Box::new(Live {
             runner,
             first: wired.first,
             count: wired.knobs.len(),
             time,
-            cycle: sat_modules::dice::first_pass(doc, p),
+            cycle: wired.passed,
             start: p.start.0,
             end: p.start.0 + p.length.0,
             offset: p.offset.0,
             step,
             steps: ((long + p.offset.0.rem_euclid(step) + step - 1) / step).max(1),
-            lane: wired.lane,
-            feed: wired.feed,
+            lane: line.lane,
+            feed: line.feed,
             curves,
         })))
     }

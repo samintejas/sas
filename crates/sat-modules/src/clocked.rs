@@ -71,8 +71,7 @@ const RANDOM_STEPS: usize = 64;
 pub fn held(doc: &Document, source: ModuleId, arp: ModuleId, clip: ClipId, cycle: u64) -> Vec<Held> {
     let (Some(m), Some(c)) = (doc.modules.get(&arp), doc.clips.get(&clip)) else { return Vec::new() };
     let m = &macros::resolved(doc, m);
-    let input = crate::upstream(doc, arp, "in").map(|u| crate::effective_notes_at(doc, u, clip, cycle));
-    let input = input.unwrap_or_default();
+    let input = crate::sides_in(doc, arp, clip, cycle, 0, None).into_iter().flatten().collect::<Vec<_>>();
     let len = c.length.0;
     let mut edges: Vec<i64> =
         input.iter().flat_map(|n| [n.start.0, n.start.0 + n.len.0]).map(|t| t.clamp(0, len)).collect();

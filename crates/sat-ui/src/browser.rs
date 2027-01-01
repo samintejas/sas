@@ -51,7 +51,6 @@ pub const MODULES: [(&str, &[&str]); 8] = {
                 n::VELOCITY,
                 n::MERGE_NOTES,
                 i::NOTE_SPLIT,
-                i::CV_TO_NOTES,
             ],
         ),
         (
@@ -66,7 +65,6 @@ pub const MODULES: [(&str, &[&str]); 8] = {
                 i::SAMPLER,
                 i::BASS_808,
                 i::DRUM_RACK,
-                i::NOTE_IN,
                 i::VOICE_OUT,
             ],
         ),

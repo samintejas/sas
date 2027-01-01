@@ -69,6 +69,8 @@ pub(crate) fn play(doc: &mut Document, plays: Vec<(ClipId, ModuleId)>) {
     }
     for (clip, module) in plays {
         let mut ops = sat_modules::feed_ops(doc, doc.clips[&clip].track, module);
+        // (beside the modules of the other clips, which are not theirs yet)
+        ops.retain(|op| !matches!(op, Op::Disconnect { .. }));
         ops.push(Op::SetClipSource { clip, module, on: true });
         done(doc, ops);
     }
@@ -328,16 +330,16 @@ pub fn vowel() -> sat_disk::Sample {
     sat_disk::Sample { rate: RATE, r: l.clone(), l }
 }
 
-use sat_modules::instrument::{ADSR, FILTER, NOTE_IN, VCO, VOICE_OUT};
+use sat_modules::instrument::{ADSR, FILTER, VCO, VOICE_OUT};
 
 /// A plucky saw bass.
 const BASS: &[(&str, &str, f32)] = &[
-    (NOTE_IN, "voices", 4.0),
     (FILTER, "cutoff", 420.0),
     (FILTER, "res", 0.35),
     (FILTER, "amount", 0.55),
     (ADSR, "d", 0.25),
     (ADSR, "s", 0.35),
+    (VOICE_OUT, "voices", 4.0),
     (VOICE_OUT, "level", -4.0),
 ];
 /// A short sine blip.

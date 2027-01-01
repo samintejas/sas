@@ -286,7 +286,7 @@ mod tests {
         });
         h.apply("patch", ops).unwrap();
         let rid = ModRouteId::new();
-        let r = ModRoute::new(rid, ig, PortRef::new(lfo, "out"), ids[2], "cutoff", 0.4);
+        let r = ModRoute::new(rid, ig, PortRef::new(lfo, "out"), ids[1], "cutoff", 0.4);
         h.apply("route", [Op::SetModRoute { id: rid, route: Some(r) }]).unwrap();
         let doc = h.doc().clone();
         let p = capture(&doc, &track_modules(&doc, a, None), "wobble bass");
@@ -295,7 +295,7 @@ mod tests {
         assert_eq!(p.routes.len(), 1);
         let n_mods = p.modules.len();
         let n_cables = p.cables.len();
-        assert!(n_mods >= 7 && n_cables >= 5, "{n_mods} {n_cables}");
+        assert!(n_mods >= 6 && n_cables >= 5, "{n_mods} {n_cables}");
         let (made, ops) = place(&doc, b, &p, |_| (100.0, 100.0));
         h.apply("preset", ops).unwrap();
         let d = h.doc();
@@ -327,7 +327,7 @@ mod tests {
         assert_eq!(h.doc().modules[&g2.knobs[0].0].kind, ins::FILTER);
         assert_eq!(g2.ports[0].1, "cutoff");
         // a part of it: only what's between the picked modules
-        let part = capture(&doc, &[ids[2], lfo], "two");
+        let part = capture(&doc, &[ids[1], lfo], "two");
         assert_eq!(part.modules.len(), 2);
         assert!(part.cables.is_empty() && part.routes.len() == 1);
     }

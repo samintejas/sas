@@ -4,7 +4,6 @@
 use std::sync::mpsc;
 
 use sat_doc::PluginKnob;
-use sat_modules::fx::NOTES;
 use sat_modules::instrument::{PLUGIN_SYNTH, VOICE_OUT, hosts_plugin, plugin_knob};
 use sat_plug::scan::{self, Installed, Known};
 use sat_ui::browser::Plug;
@@ -354,16 +353,10 @@ pub(super) fn room_ops(doc: &Document, zone: sat_doc::ZoneId, new: ModuleId, all
     {
         ops.push(Op::MoveModule { id: new, pos });
     }
-    let mut heard: Vec<&PortRef> = Vec::new();
-    for c in doc.cables.values() {
-        let to = &c.to;
-        if to.port != NOTES || !there.iter().any(|m| m.id == to.module) || there.iter().any(|m| m.id == c.from.module) {
-            continue;
-        }
-        if !heard.contains(&&c.from) {
-            heard.push(&c.from);
-            let to = PortRef::new(new, NOTES);
-            ops.push(Op::Connect { id: CableId::new(), from: c.from.clone(), to });
+    let track = doc.tracks.values().find(|t| t.instrument_zone == Some(zone));
+    for m in track.map_or_else(Vec::new, |t| sat_modules::feeds(doc, t.id)) {
+        for port in ["pitch", "gate"] {
+            ops.push(Op::Connect { id: CableId::new(), from: PortRef::new(m, port), to: PortRef::new(new, port) });
         }
     }
     ops.extend(there.iter().map(|m| Op::RemoveModule { id: m.id }));
@@ -433,17 +426,15 @@ mod tests {
     #[test]
     fn a_plugin_instrument_takes_the_place_and_the_notes_of_a_synth_patch() {
         let doc = sat_ui::demo::demo().doc;
-        let (zone, note_in) = doc
-            .modules
-            .values()
-            .filter(|m| m.kind == sat_modules::instrument::NOTE_IN)
-            .find(|m| doc.cables.values().any(|c| c.to.module == m.id))
-            .map(|m| (m.zone, m))
-            .expect("a cabled synth patch");
+        let played = |t: &&sat_doc::Track| !sat_modules::feeds(&doc, t.id).is_empty();
+        let synth = |z| doc.modules_on(z).any(|m| m.kind == VOICE_OUT);
+        let mut zones = doc.tracks.values().filter(played).filter_map(|t| t.instrument_zone);
+        let zone = zones.find(|z| synth(*z)).expect("a cabled synth patch");
+        let first = doc.modules_on(zone).map(|m| m.pos).min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
         let new = ModuleId::new();
         let ops = room_ops(&doc, zone, new, false, true);
         assert!(ops.iter().any(|o| matches!(o, Op::Connect { to: p, .. } if p.module == new)));
-        assert!(ops.iter().any(|o| matches!(o, Op::MoveModule { id, pos } if *id == new && *pos == note_in.pos)));
+        assert!(ops.iter().any(|o| matches!(o, Op::MoveModule { id, pos } if *id == new && Some(*pos) == first)));
         assert!(!room_ops(&doc, zone, new, false, false).iter().any(|o| matches!(o, Op::MoveModule { .. })));
     }
 

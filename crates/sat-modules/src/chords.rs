@@ -819,7 +819,7 @@ pub fn to_piano_roll(
             None => ops.push(sat_doc::Op::SetClipSource { clip, module: heard, on: false }),
         }
     }
-    Some((roll, ops))
+    Some((roll, crate::wires::once(ops)))
 }
 
 #[cfg(test)]
@@ -1004,7 +1004,7 @@ mod tests {
         let Op::AddTrack { grids, .. } = &op else { unreachable!() };
         let (grid, instrument) = (grids.source.unwrap(), grids.instrument.unwrap());
         h.apply("t", [op]).unwrap();
-        let (_, op) = crate::add_module(h.doc(), instrument, crate::instrument::NOTE_IN, (0.0, 0.0));
+        let (_, op) = crate::add_module(h.doc(), instrument, crate::instrument::SAMPLER, (0.0, 0.0));
         h.apply("in", [op]).unwrap();
         let (cb, op) = crate::add_module(h.doc(), grid, CHORD_BUILDER, (0.0, 0.0));
         let clip = ClipId::new();

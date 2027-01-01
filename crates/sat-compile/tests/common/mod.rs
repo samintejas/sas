@@ -242,3 +242,11 @@ pub fn sixty_four() -> Document {
     h.apply("build", ops).unwrap();
     h.doc().clone()
 }
+
+/// The ops that put the starting patch on `zone`, with the track's notes
+/// cabled into it, and its modules.
+pub fn synth(doc: &Document, zone: ZoneId, overrides: &[(&str, &str, f32)]) -> (Vec<Op>, Vec<ModuleId>) {
+    let (mut ops, ids) = sat_modules::instrument::default_patch_ops(zone, overrides);
+    sat_modules::instrument::plug_in(doc, &mut ops);
+    (ops, ids)
+}

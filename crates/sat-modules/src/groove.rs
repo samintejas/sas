@@ -267,7 +267,9 @@ fn committable(doc: &Document, clip: ClipId) -> Vec<(ModuleId, ModuleId)> {
     for s in crate::clip_sources(doc, clip) {
         for m in crate::chain(doc, s) {
             let Some(g) = doc.modules.get(&m).filter(|g| g.kind == GROOVE && !c.thru.contains(&m)) else { continue };
-            let Some(up) = crate::upstream(doc, g.id, "in").and_then(|u| doc.modules.get(&u)) else { continue };
+            let Some(up) = crate::upstream(doc, g.id, "gate").and_then(|u| doc.modules.get(&u.module)) else {
+                continue;
+            };
             let written = crate::edits_notes(&up.kind) && !crate::generating(up);
             if written && doc.pattern(up.id, clip).is_some_and(|p| !p.notes.is_empty()) {
                 out.push((m, up.id));

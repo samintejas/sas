@@ -11,7 +11,7 @@
 //! thread. With the knobs at rest it plays what is worked out ahead.
 
 use sat_doc::sat_time::{PPQ, Ticks};
-use sat_doc::{ChordSlot, ClipId, Document, Module, ModuleId, Note, Step};
+use sat_doc::{ChordSlot, ClipId, Document, Module, ModuleId, Note, PortRef, Step};
 
 use crate::live::LiveKnob;
 use crate::spec::ParamSpec;
@@ -23,14 +23,26 @@ struct Node {
     kind: Kind,
     /// The module, its knobs as they are now.
     module: Module,
-    /// What feeds it, by node.
-    inputs: Vec<usize>,
-    /// Its dice, before the time round is rolled in, and the take's.
+    /// The only ring of a euclid whose notes come out, if it is one.
+    ring: Option<usize>,
+    /// What feeds it, a row of notes each.
+    inputs: Vec<Input>,
+    /// Its dice, before the time round and the take are rolled in.
     dice: u64,
-    salt: u64,
     /// The notes taken out of it and put in by hand.
     removed: Vec<(Ticks, u8)>,
     added: Vec<Note>,
+}
+
+/// A row of notes cabled into a module: nodes giving the gate (else what
+/// else is there), and the pitch and velocity where they are others; no
+/// pitch at all leaves middle C.
+#[derive(Debug, Clone, Copy)]
+struct Input {
+    base: usize,
+    pitch: Option<usize>,
+    pitched: bool,
+    vel: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -130,7 +142,7 @@ struct Ask {
 /// A knob of the chain.
 #[derive(Debug, Clone)]
 struct Knob {
-    node: usize,
+    nodes: Vec<usize>,
     /// The lane of a euclid, and its parameter there.
     lane: usize,
     key: String,
@@ -146,8 +158,9 @@ pub struct Runner {
     knobs: Vec<Knob>,
     len: i64,
     looped: bool,
-    /// The dice of the notes' chances.
+    /// What the notes' chances draw from, and what the take adds to seeds.
     dice: u64,
+    salt: u64,
     /// The arp a clock steps through, and where its count started.
     arp: Option<usize>,
     from: u32,
@@ -226,35 +239,43 @@ fn most(v: &[Note]) -> usize {
 }
 
 impl Runner {
-    /// The chain behind what `source` plays in `clip`, its `knobs` moved by
-    /// signals. `None` if there is no such clip or source.
-    pub fn new(doc: &Document, clip: ClipId, source: ModuleId, knobs: &[LiveKnob]) -> Option<Runner> {
+    /// The chain behind what `source` (or only its ring `ring`, for a euclid)
+    /// plays in `clip`, its `knobs` moved by signals. `None` if there is no such clip or source.
+    pub fn new(
+        doc: &Document,
+        clip: ClipId,
+        source: ModuleId,
+        ring: Option<usize>,
+        knobs: &[LiveKnob],
+    ) -> Option<Runner> {
         let c = doc.clips.get(&clip)?;
         doc.modules.get(&source)?;
-        let mut ids: Vec<ModuleId> = Vec::new();
+        let mut ids: Vec<(ModuleId, Option<usize>)> = Vec::new();
         let mut nodes: Vec<Node> = Vec::new();
-        add(doc, clip, source, &mut ids, &mut nodes, 0);
+        add(doc, clip, (source, ring), &mut ids, &mut nodes, 0);
         // the knobs a signal moves are all there to be set
         let mut moved = Vec::new();
         for k in knobs {
-            let node = ids.iter().position(|m| *m == k.module);
-            let Some((node, spec)) = node.zip(crate::spec(&doc.modules[&k.module].kind, &k.param)) else {
-                continue;
-            };
-            let m = &mut nodes[node].module;
-            let value = m.params.get(&k.param).copied().unwrap_or(spec.default);
-            m.params.insert(k.param.clone(), value);
-            let (lane, key) = match m.kind.as_str() {
+            let Some(spec) = doc.modules.get(&k.module).and_then(|m| crate::spec(&m.kind, &k.param)) else { continue };
+            let mut on = Vec::new();
+            // (the rings of a euclid may be nodes of their own)
+            for node in (0..ids.len()).filter(|i| ids[*i].0 == k.module) {
+                let m = &mut nodes[node].module;
+                let value = m.params.get(&k.param).copied().unwrap_or(spec.default);
+                m.params.insert(k.param.clone(), value);
+                on.push(node);
+            }
+            let (lane, key) = match doc.modules[&k.module].kind.as_str() {
                 EUCLID => euclid::parse(&k.param).map_or((0, ""), |(l, k)| (l, k)),
                 _ => (0, k.param.as_str()),
             };
-            moved.push(Knob { node, lane, key: key.into(), spec, value: f32::NAN });
+            moved.push(Knob { nodes: on, lane, key: key.into(), spec, value: f32::NAN });
         }
         nodes.iter_mut().for_each(Node::part);
         let arp = clocked::clocked_by(doc, source)
             .filter(|m| doc.modules[m].kind == notefx::ARP && crate::processes(doc, *m, clip))
-            .and_then(|m| ids.iter().position(|i| *i == m));
-        let room = nodes.iter().map(|n| 2 * n.most()).sum::<usize>();
+            .and_then(|m| ids.iter().position(|i| i.0 == m));
+        let room = nodes.iter().map(|n| 4 * n.most()).sum::<usize>();
         // (what a chord makes of what it is given)
         let chords = nodes.iter().filter(|n| n.module.kind == notefx::CHORD).count() as u32;
         let room = (room + 64).saturating_mul(4usize.saturating_pow(chords)).min(1 << 16);
@@ -263,7 +284,8 @@ impl Runner {
             knobs: moved,
             len: c.length.0.max(1),
             looped: c.looped,
-            dice: turing::mix(doc.dice_of(clip).0.as_u128() as u64 ^ c.seed ^ doc.seed ^ crate::dice::salt(doc)),
+            dice: crate::dice::clip_salt(doc, c),
+            salt: crate::dice::salt(doc),
             arp,
             from: 0,
             room: Vec::with_capacity(room),
@@ -296,34 +318,8 @@ impl Runner {
             return;
         }
         k.value = v;
-        let Node { kind, module, .. } = &mut self.nodes[k.node];
-        if let Kind::Euclid(lanes, _) = kind {
-            if let Some(l) = lanes.get_mut(k.lane) {
-                l.set(&k.key, v);
-            }
-            return;
-        }
-        if let Some(x) = module.params.get_mut(k.key.as_str()) {
-            *x = v;
-        }
-        match kind {
-            Kind::Turing(p, now) => {
-                let was = p.steps;
-                *p = turing::Params::of(module);
-                // (a new chance of change changes what comes, not what was)
-                if was != p.steps
-                    && let Some(r) = &mut now.now
-                {
-                    (r.at, r.reg) = (0, r.start);
-                }
-            }
-            Kind::Chords(p, slots, voices) => {
-                *p = chords::Params::of(module);
-                for (v, x) in voices.iter_mut().zip(chords::voicings(p, slots)) {
-                    *v = x;
-                }
-            }
-            _ => {}
+        for node in &k.nodes {
+            self.nodes[*node].set(k.lane, &k.key, v);
         }
     }
 
@@ -361,10 +357,11 @@ impl Runner {
             let mut room = std::mem::take(&mut self.room);
             room.clear();
             self.ask(self.nodes.len() - 1, from, to, &ask, &mut room);
-            for n in &room {
+            for (i, n) in room.iter().enumerate() {
                 let end = (n.start.0 + n.len.0).min(len);
                 let late = from - n.start.0;
-                if late > 0 && !(begun && k == first && end - from >= crate::CHASE_MIN) || !self.rolls(n, cycle) {
+                if late > 0 && !(begun && k == first && end - from >= crate::CHASE_MIN) || !self.rolls(&room, i, cycle)
+                {
                     continue;
                 }
                 let (start, expr) = if late > 0 { (from, n.expr.from(Ticks(late))) } else { (n.start.0, n.expr) };
@@ -393,7 +390,7 @@ impl Runner {
         // with nothing held the arp waits at its first step
         let before = Ask { len: self.len, cycle, stepped: None, clip: self.len };
         for i in 0..self.nodes[arp].inputs.len() {
-            self.ask(self.nodes[arp].inputs[i], at, at + 1, &before, &mut room);
+            self.given(self.nodes[arp].inputs[i], at, at + 1, &before, &mut room);
         }
         if room.is_empty() || n < self.from {
             self.from = n + room.is_empty() as u32;
@@ -403,8 +400,8 @@ impl Runner {
             let k = (n - self.from) as i64;
             let ask = Ask { len: i64::MAX / 4, stepped: Some(Stepped { arp, at }), ..before };
             self.ask(self.nodes.len() - 1, k * step, (k + 1) * step, &ask, &mut room);
-            for n in room.iter().filter(|n| n.start.0 >= k * step) {
-                if self.rolls(n, turing::mix(cycle) ^ at as u64) {
+            for (i, n) in room.iter().enumerate().filter(|(_, n)| n.start.0 >= k * step) {
+                if self.rolls(&room, i, turing::mix(cycle) ^ at as u64) {
                     out(Note { start: Ticks(n.start.0 - k * step), ..*n });
                 }
             }
@@ -412,10 +409,10 @@ impl Runner {
         self.room = room;
     }
 
-    /// Does a note play this time, by its chance?
-    fn rolls(&self, n: &Note, cycle: u64) -> bool {
-        n.chance >= 1.0
-            || notefx::unit(self.dice ^ turing::mix(cycle), (n.start.0 as u64) << 7 | n.pitch as u64) < n.chance
+    /// Does note `i` of `row` (by start, then pitch) play this time, by its
+    /// chance?
+    fn rolls(&self, row: &[Note], i: usize, cycle: u64) -> bool {
+        row[i].chance >= 1.0 || crate::dice::plays(self.dice, cycle, row, i)
     }
 
     /// Adds the notes of node `i` that sound in ticks `a..b` to `out`, by
@@ -423,7 +420,7 @@ impl Runner {
     fn ask(&mut self, i: usize, a: i64, b: i64, ask: &Ask, out: &mut Vec<Note>) {
         let base = out.len();
         // what feeds an arp a clock steps through is heard where the clip is
-        let seed = crate::roll(self.nodes[i].dice, ask.cycle) ^ self.nodes[i].salt;
+        let seed = crate::roll(self.nodes[i].dice, ask.cycle) ^ self.salt;
         let inputs = self.nodes[i].inputs.len();
         match &self.nodes[i].kind {
             Kind::Thru | Kind::Each => {
@@ -431,7 +428,7 @@ impl Runner {
                 let (early, late) =
                     if matches!(self.nodes[i].kind, Kind::Each) { notefx::reach(&m.kind) } else { (0, 0) };
                 for j in 0..inputs {
-                    self.ask(self.nodes[i].inputs[j], a - late, b + early, ask, out);
+                    self.given(self.nodes[i].inputs[j], a - late, b + early, ask, out);
                 }
                 let Node { kind: Kind::Each, module, .. } = &self.nodes[i] else {
                     return self.edit(i, a, b, base, out);
@@ -450,10 +447,34 @@ impl Runner {
             }
             Kind::Arp(_) => self.arp(i, a, b, ask, seed, out),
             Kind::Notes(..) | Kind::Euclid(..) | Kind::Turing(..) | Kind::Chords(..) => {
-                self.nodes[i].generate(a, b, ask, seed, out)
+                self.nodes[i].generate(a, b, ask, seed, self.salt, out)
             }
         }
         self.edit(i, a, b, base, out);
+    }
+
+    /// Adds the notes that come in at `from` and sound in ticks `a..b`, each
+    /// with its pitch and velocity (see [`crate::wires::tie`]).
+    fn given(&mut self, from: Input, a: i64, b: i64, ask: &Ask, out: &mut Vec<Note>) {
+        let base = out.len();
+        self.ask(from.base, a, b, ask, out);
+        let end = out.len();
+        if !from.pitched {
+            out[base..].iter_mut().for_each(|n| n.pitch = 60);
+        }
+        // what goes with a note started with it, or was the last before it
+        // (looked for as far back as a bar)
+        let first = out[base..].iter().map(|n| n.start.0).fold(a, i64::min) - 4 * PPQ;
+        for (node, pitch) in [(from.pitch, true), (from.vel, false)] {
+            let Some(node) = node.filter(|_| end > base) else { continue };
+            self.ask(node, first, b, ask, out);
+            let (gate, other) = out[base..].split_at_mut(end - base);
+            crate::wires::tie(gate, other, |n, o| match pitch {
+                true => n.pitch = o.map_or(60, |o| o.pitch),
+                false => n.velocity = o.map_or(0.0, |o| o.velocity),
+            });
+            out.truncate(end);
+        }
     }
 
     /// Takes out and puts in what was by hand, and puts the notes of node
@@ -504,7 +525,7 @@ impl Runner {
     /// Adds what arp `i` has held at `t` to `out`.
     fn held(&mut self, i: usize, t: i64, ask: &Ask, out: &mut Vec<Note>) {
         for j in 0..self.nodes[i].inputs.len() {
-            self.ask(self.nodes[i].inputs[j], t, t + 1, ask, out);
+            self.given(self.nodes[i].inputs[j], t, t + 1, ask, out);
         }
     }
 
@@ -548,6 +569,39 @@ impl Runner {
 }
 
 impl Node {
+    /// Sets a knob (of ring `lane` of a euclid).
+    fn set(&mut self, lane: usize, key: &str, v: f32) {
+        let Node { kind, module, .. } = self;
+        if let Kind::Euclid(lanes, _) = kind {
+            if let Some(l) = lanes.get_mut(lane) {
+                l.set(key, v);
+            }
+            return;
+        }
+        if let Some(x) = module.params.get_mut(key) {
+            *x = v;
+        }
+        match kind {
+            Kind::Turing(p, now) => {
+                let was = p.steps;
+                *p = turing::Params::of(module);
+                // (a new chance of change changes what comes, not what was)
+                if was != p.steps
+                    && let Some(r) = &mut now.now
+                {
+                    (r.at, r.reg) = (0, r.start);
+                }
+            }
+            Kind::Chords(p, slots, voices) => {
+                *p = chords::Params::of(module);
+                for (v, x) in voices.iter_mut().zip(chords::voicings(p, slots)) {
+                    *v = x;
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Gives it knobs that nothing else shares, so that setting one copies
     /// nothing.
     fn part(&mut self) {
@@ -569,8 +623,8 @@ impl Node {
     }
 
     /// The notes a generator plays in ticks `a..b`, in no order.
-    fn generate(&mut self, a: i64, b: i64, ask: &Ask, seed: u64, out: &mut Vec<Note>) {
-        let len = ask.len;
+    fn generate(&mut self, a: i64, b: i64, ask: &Ask, seed: u64, salt: u64, out: &mut Vec<Note>) {
+        let (len, ring) = (ask.len, self.ring);
         match &mut self.kind {
             Kind::Notes(v, long) => {
                 let first = v.partition_point(|n| n.start.0 + *long <= a);
@@ -580,7 +634,9 @@ impl Node {
             }
             Kind::Euclid(lanes, edits) => {
                 let base = out.len();
-                for (l, p) in lanes.iter().enumerate().filter(|(_, p)| !p.mute && p.rate.0 > 0) {
+                for (l, p) in
+                    lanes.iter().enumerate().filter(|(l, p)| ring.is_none_or(|r| r == *l) && !p.mute && p.rate.0 > 0)
+                {
                     let (l, rate) = (l as u16, p.rate.0);
                     // (a step may start half a step early, with a grace
                     // note before it, or a whole one late, and last one)
@@ -607,7 +663,7 @@ impl Node {
                     Drift { seed, dice: seed, rounds: 0 }
                 } else {
                     let seed = crate::roll(self.dice, 0);
-                    let (dice, rounds) = turing::drift(seed ^ self.salt, ask.cycle);
+                    let (dice, rounds) = turing::drift(seed ^ salt, ask.cycle);
                     Drift { seed, dice, rounds }
                 };
                 let n = ((len + rate - 1) / rate) as usize;
@@ -666,16 +722,17 @@ impl Turning {
     }
 }
 
-/// Adds `id` and what feeds it, and says which node it is.
+/// Adds `id` (only its ring, if it says one) and what feeds it, and says
+/// which node it is.
 fn add(
     doc: &Document,
     clip: ClipId,
-    id: ModuleId,
-    ids: &mut Vec<ModuleId>,
+    (id, ring): (ModuleId, Option<usize>),
+    ids: &mut Vec<(ModuleId, Option<usize>)>,
     nodes: &mut Vec<Node>,
     depth: usize,
 ) -> Option<usize> {
-    if let Some(i) = ids.iter().position(|m| *m == id) {
+    if let Some(i) = ids.iter().position(|m| *m == (id, ring)) {
         return Some(i);
     }
     let m = doc.modules.get(&id)?;
@@ -686,9 +743,21 @@ fn add(
         if depth >= crate::MAX_CHAIN {
             return None;
         }
-        for p in notefx::note_ins(&m.kind) {
-            let up = crate::upstream(doc, id, p.key);
-            inputs.extend(up.and_then(|u| add(doc, clip, u, ids, nodes, depth + 1)));
+        let sides = notefx::sides(&m.kind);
+        for side in sides {
+            let up = |sig: &str| crate::upstream(doc, id, &format!("{sig}{side}"));
+            let ups = [up("gate"), up("pitch"), up("vel")];
+            // (one of several no gate comes into plays nothing)
+            let gated = ups[0].as_ref().is_some_and(|u| crate::gated(doc, u.module));
+            let Some(base) = ups.iter().flatten().next().filter(|_| gated || sides.len() == 1).cloned() else {
+                continue;
+            };
+            let mut node =
+                |p: &PortRef| add(doc, clip, (p.module, crate::wires::ring_of(&p.port)), ids, nodes, depth + 1);
+            let Some(at) = node(&base) else { continue };
+            let mut beside = |p: &Option<PortRef>| p.as_ref().filter(|p| p.module != base.module).and_then(&mut node);
+            let (pitch, vel) = (beside(&ups[1]), beside(&ups[2]));
+            inputs.push(Input { base: at, pitch, pitched: ups[1].is_some(), vel });
         }
         match m.kind.as_str() {
             _ if doc.clips[&clip].thru.contains(&id) => Kind::Thru,
@@ -712,6 +781,9 @@ fn add(
         }
     } else {
         let mut v: Vec<Note> = pattern.map(|p| p.notes.iter().copied().collect()).unwrap_or_default();
+        if let Some(i) = ring {
+            v.retain(|n| euclid::ring_at(m, n.pitch) == i);
+        }
         crate::sort(&mut v);
         let long = v.iter().map(|n| n.len.0).max().unwrap_or(0);
         Kind::Notes(v, long)
@@ -722,20 +794,20 @@ fn add(
     nodes.push(Node {
         kind,
         module,
+        ring,
         inputs,
         dice: crate::dice_for(doc, id, clip),
-        salt: crate::dice::salt(doc),
         removed: edits.map(|o| o.removed.iter().copied().collect()).unwrap_or_default(),
         added,
     });
-    ids.push(id);
+    ids.push((id, ring));
     Some(nodes.len() - 1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{add_module, euclid, live, patch};
+    use crate::{add_module, euclid, live};
     use sat_doc::{History, ModRoute, ModRouteId, Op, Overrides, ParamTarget, PortRef};
 
     /// A module's kind and what its knobs are at.
@@ -750,8 +822,8 @@ mod tests {
             if i > 0 {
                 let (m, op) = add_module(h.doc(), zone, kind, (300.0 * i as f32, 0.0));
                 h.apply("add", [op]).unwrap();
-                let to = notefx::note_ins(kind).next().unwrap().key;
-                let ops = patch(h.doc(), &PortRef::new(ids[i - 1], "notes"), &PortRef::new(m, to), None).unwrap();
+                let side = notefx::sides(kind)[0];
+                let ops = crate::wires::chain_ops(h.doc(), ids[i - 1], m, side).unwrap();
                 h.apply("cable", ops).unwrap();
                 ids.push(m);
             }
@@ -841,7 +913,7 @@ mod tests {
                 }
                 let source = *ids.last().unwrap();
                 h.set_take(sat_doc::Performance { play: 5, lap: 0 });
-                let mut r = Runner::new(h.doc(), clip, source, &[]).unwrap();
+                let mut r = Runner::new(h.doc(), clip, source, None, &[]).unwrap();
                 for cycle in [0, 1, 4, 300] {
                     let want: Vec<(i64, i64, u8, f32)> = crate::effective_notes_at(h.doc(), source, clip, cycle)
                         .iter()
@@ -880,7 +952,7 @@ mod tests {
         }
         let knobs = live::knobs(h.doc(), clip, ids[1]);
         assert_eq!(knobs.len(), moved.len());
-        let mut r = Runner::new(h.doc(), clip, ids[1], &knobs).unwrap();
+        let mut r = Runner::new(h.doc(), clip, ids[1], None, &knobs).unwrap();
         for (i, k) in knobs.iter().enumerate() {
             r.turn(i, k.base);
         }
@@ -908,12 +980,40 @@ mod tests {
         let overrides = Overrides { removed: im::ordset![(first.start, first.pitch)], added: im::vector![add] };
         h.apply("none", [Op::WritePattern { module: ids[0], clip, notes: im::vector![] }]).unwrap();
         h.apply("edit", [Op::SetOverrides { module: ids[0], clip, overrides }]).unwrap();
-        let mut r = Runner::new(h.doc(), clip, ids[0], &[]).unwrap();
+        let mut r = Runner::new(h.doc(), clip, ids[0], None, &[]).unwrap();
         let all = ran(&mut r, 0, 50);
         assert_eq!((all[0].start, all[0].pitch), (add.start, 90));
         let mut begun = Vec::new();
         r.play(0, 600, 610, true, |n| begun.push((n.start.0, n.len.0, n.pitch)));
         assert_eq!(begun, [(600, 1500, 90)]);
         r.play(0, 600, 610, false, |_| panic!("nothing starts here"));
+    }
+
+    #[test]
+    fn a_ring_and_a_pitch_from_elsewhere_run_as_they_are_worked_out_ahead() {
+        // the gates of one ring, with the pitches a scale makes of a turing
+        let (mut h, ids, clip) = chained(&[(EUCLID, &[]), (notefx::VELOCITY, &[("random", 0.3)])]);
+        h.apply("ring", euclid::add_lane(h.doc(), ids[0], 55, 5).unwrap()).unwrap();
+        let zone = h.doc().modules[&ids[0]].zone;
+        let (tu, a) = add_module(h.doc(), zone, TURING, (0.0, 300.0));
+        h.apply("turing", [a]).unwrap();
+        let (sc, b) = add_module(h.doc(), zone, notefx::SCALE, (200.0, 300.0));
+        h.apply("scale", [b]).unwrap();
+        for (from, port, to, into) in
+            [(tu, "pitch", sc, "pitch"), (sc, "pitch", ids[1], "pitch"), (ids[0], "2", ids[1], "gate")]
+        {
+            let ops = crate::patch(h.doc(), &PortRef::new(from, port), &PortRef::new(to, into), None).unwrap();
+            h.apply("cable", ops).unwrap();
+        }
+        let ahead = |h: &History, m, ring| crate::ring_notes_at(h.doc(), m, ring, clip, 1);
+        let same = |m, ring| {
+            let want: Vec<_> = ahead(&h, m, ring).iter().map(|n| (n.start, n.pitch, n.velocity)).collect();
+            let mut r = Runner::new(h.doc(), clip, m, ring, &[]).unwrap();
+            let got: Vec<_> = ran(&mut r, 1, 100).iter().map(|n| (n.start, n.pitch, n.velocity)).collect();
+            assert!(!want.is_empty() && got == want, "{got:?}\n{want:?}");
+        };
+        same(ids[1], None);
+        same(ids[0], Some(1));
+        assert!(ahead(&h, ids[0], Some(1)).len() < ahead(&h, ids[0], None).len());
     }
 }

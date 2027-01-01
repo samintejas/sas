@@ -273,7 +273,9 @@ fn euclids() -> (App, TrackId, ClipId, ClipId) {
     let (t, op) = Op::add_track("t", None, 0);
     sat_doc::apply(&mut doc, op).unwrap();
     let z = doc.tracks[&t].instrument_zone.unwrap();
-    for op in sat_modules::instrument::default_patch_ops(z, &[]).0 {
+    let mut ops = sat_modules::instrument::default_patch_ops(z, &[]).0;
+    sat_modules::instrument::plug_in(&doc, &mut ops);
+    for op in ops {
         sat_doc::apply(&mut doc, op).unwrap();
     }
     let mut app = app(doc, sat_disk::Pool::default());
@@ -354,9 +356,9 @@ fn another_instrument_plays_every_clip() {
     }
 }
 
-/// Patches `from` into the notes input of `to`, as a dragged cable does.
-fn cable(app: &mut App, from: (ModuleId, &str), to: ModuleId) {
-    let (from, to) = (PortRef::new(from.0, from.1), PortRef::new(to, "notes"));
+/// Patches `from` into `to`, as a dragged cable does.
+fn cable(app: &mut App, from: (ModuleId, &str), to: (ModuleId, &str)) {
+    let (from, to) = (PortRef::new(from.0, from.1), PortRef::new(to.0, to.1));
     let ops = sat_modules::patch_in(app.history.doc(), &from, &to, None, app.shown_clip()).unwrap();
     app.edit("patch", ops);
 }
@@ -394,14 +396,15 @@ fn one_euclid_plays_a_sampler_for_each_ring() {
     for (key, note) in [("lo1", 49.0), ("hi1", 49.0), ("lo2", 48.0), ("hi2", 48.0)] {
         turn(&mut app, split, key, note);
     }
-    cable(&mut app, (e, "notes"), split);
+    cable(&mut app, (e, "pitch"), (split, "pitch"));
+    cable(&mut app, (e, "gate"), (split, "gate"));
     // the hat's sampler played slices of a longer sound before: they go with it
     let slices = [0u64, 9_000, 20_000].into_iter().collect();
     app.edit("slices", vec![Op::SetModuleSlices { module: hat, slices }]);
     for (m, out, name) in [(hat, "1", "closed hat"), (kick, "2", "kick")] {
         let file = built(&mut app, name);
         app.load_file(Some(m), z, file);
-        cable(&mut app, (split, out), m);
+        cable(&mut app, (split, out), (m, "gate"));
     }
     assert!(app.history.doc().modules[&hat].slices.is_empty());
     let both = peak(&app);

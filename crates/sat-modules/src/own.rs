@@ -26,9 +26,11 @@ fn shared(doc: &Document, track: TrackId) -> Vec<ModuleId> {
 /// out moves the instrument, or clocks another source.
 pub fn signals(doc: &Document, among: &[ModuleId]) -> Vec<ModuleId> {
     let to_note = |k: &Cable| doc.modules.get(&k.to.module).is_some_and(|m| owned(doc, m));
+    // (what plays notes is heard where it plays)
+    let plays: Vec<ModuleId> = doc.tracks.keys().flat_map(|t| doc.note_feeds(*t)).collect();
     let cables = doc.cables.values().filter(|k| {
         let p = &k.to;
-        p.port != "notes" && (!to_note(k) || [CLOCK, RESET].contains(&p.port.as_str()))
+        if to_note(k) { [CLOCK, RESET].contains(&p.port.as_str()) } else { !plays.contains(&k.from.module) }
     });
     let routes = doc.mod_routes.values().flat_map(|r| std::iter::once(&r.from).chain(r.via.as_ref()));
     let mut out: Vec<ModuleId> =
@@ -152,7 +154,7 @@ pub fn bring_back(from: &Document, clip: ClipId, doc: &Document) -> Vec<Op> {
     ops
 }
 
-/// The modules of `track`'s instrument that take notes.
+/// The modules of `track`'s instrument that notes play.
 fn entries(doc: &Document, track: TrackId) -> Vec<ModuleId> {
     let zone = doc.tracks.get(&track).and_then(|t| t.instrument_zone);
     zone.into_iter().flat_map(|z| doc.modules_on(z)).filter(|m| crate::takes_notes(&m.kind)).map(|m| m.id).collect()
@@ -175,7 +177,7 @@ pub fn rewire(before: &Document, doc: &Document) -> Vec<Op> {
             if doc.notes_of(c.id).any(|m| fed.contains(&m.id)) {
                 continue;
             }
-            // (with nothing there to take notes, the loose ends count as played)
+            // (with nothing there for notes to play, the loose ends count as played)
             let played = crate::clip_sources(before, c.id);
             let lost = played.into_iter().filter(|m| doc.modules.get(m).is_some_and(|m| m.clip == Some(c.id)));
             ops.extend(lost.flat_map(|m| crate::feed_ops(doc, t.id, m)));
@@ -251,7 +253,7 @@ pub fn follow(doc: &Document, ops: &[Op], likely: Option<ClipId>) -> Vec<Op> {
             continue;
         };
         let Some(c) = m.clip.and_then(|c| after.clips.get(&c)) else { continue };
-        if crate::note_entry(&after, c.track).is_some()
+        if crate::wires::has_entry(&after, c.track)
             && crate::clip_sources(&after, c.id).is_empty()
             && !after.cables.values().any(|k| k.from.module == *id)
         {

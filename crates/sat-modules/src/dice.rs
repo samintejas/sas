@@ -7,7 +7,7 @@
 //! through the clip it is, and the clip itself.
 
 use sat_doc::sat_time::{PPQ, Ticks};
-use sat_doc::{Clip, ClipId, Document, Module, Placement};
+use sat_doc::{Clip, ClipId, Document, Module, Note, Placement};
 
 use crate::{TURING, notefx, turing};
 
@@ -21,6 +21,21 @@ const AHEAD: i64 = PPQ * 4 * 128;
 /// What this take adds to every seed: nothing in take 0.
 pub fn salt(doc: &Document) -> u64 {
     if doc.take.play == 0 { 0 } else { turing::mix(doc.take.play) }
+}
+
+/// What the notes of `clip` with a chance draw from.
+pub fn clip_salt(doc: &Document, clip: &Clip) -> u64 {
+    turing::mix(doc.dice_of(clip.id).0.as_u128() as u64 ^ clip.seed ^ doc.seed) ^ salt(doc)
+}
+
+/// Does note `i` of `row` (by start, then pitch) play the `cycle`th time, by
+/// its chance, with `dice` for the clip? The same draw for what is made of
+/// one note, whichever signal of it: it goes by where the note is among
+/// those that start with it, not by its pitch.
+pub fn plays(dice: u64, cycle: u64, row: &[Note], i: usize) -> bool {
+    let n = &row[i];
+    let rank = row[..i].iter().rev().take_while(|m| m.start == n.start).count();
+    notefx::unit(dice ^ turing::mix(cycle), (n.start.0 as u64) << 7 | rank as u64) < n.chance
 }
 
 /// Which pass through its clip `p` starts with: later ones each time the

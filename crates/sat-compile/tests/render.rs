@@ -226,7 +226,7 @@ fn instrument_grids_play_patches_and_drums() {
     let before = render(d, 24_000);
     let grid = d.tracks[&s.bass].instrument_zone.unwrap();
     let dgrid = d.tracks[&s.drums].instrument_zone.unwrap();
-    let (mut ops, ids) = ins::default_patch_ops(grid, &[(ins::FILTER, "cutoff", 900.0)]);
+    let (mut ops, ids) = synth(s.h.doc(), grid, &[(ins::FILTER, "cutoff", 900.0)]);
     let drum = ModuleId::new();
     ops.push(Op::AddModule {
         id: drum,
@@ -240,13 +240,13 @@ fn instrument_grids_play_patches_and_drums() {
     s.h.apply("patch", ops).unwrap();
     let c = sat_compile::compile(s.h.doc(), 48_000.0, 512).unwrap();
     let (patch, slots) = sat_compile::build_patch(s.h.doc(), grid).unwrap();
-    // note in comes first and voice out after the vca it reads
+    // what the roll plays comes first and voice out after the vca it reads
     let pos = |id: ModuleId| slots.iter().position(|x| *x == id).unwrap();
-    assert_eq!(pos(ids[0]), 0);
-    assert!(pos(ids[3]) < pos(ids[4]) && pos(ids[5]) < pos(ids[3]));
+    assert_eq!(pos(ModuleId::from_u128(0)), 0);
+    assert!(pos(ids[2]) < pos(ids[3]) && pos(ids[4]) < pos(ids[2]));
     assert_eq!(patch.mods.len(), 6);
     // a live knob reaches the patch without a recompile
-    let target = ParamTarget::Module { module: ids[2], param: "cutoff".into() };
+    let target = ParamTarget::Module { module: ids[1], param: "cutoff".into() };
     assert!(matches!(c.param_command(&target, 400.0), Some(Command::SetParam { .. })));
     let drum_target = ParamTarget::Module { module: drum, param: "decay".into() };
     assert!(c.param_command(&drum_target, 2.0).is_some());
@@ -255,7 +255,7 @@ fn instrument_grids_play_patches_and_drums() {
     assert_ne!(before, after, "bass and drums now play through the grid");
     assert_eq!(after, render(s.h.doc(), 24_000), "deterministic");
     // breaking the patch (no voice out) falls back to the test synth
-    s.h.apply("rm", [Op::RemoveModule { id: ids[4] }]).unwrap();
+    s.h.apply("rm", [Op::RemoveModule { id: ids[3] }]).unwrap();
     assert!(sat_compile::build_patch(s.h.doc(), grid).is_none());
 }
 
@@ -339,12 +339,12 @@ fn a_scope_hears_its_track_and_changes_nothing() {
 
 #[test]
 fn macros_drive_their_parameters() {
-    use sat_modules::{instrument as ins, macros};
+    use sat_modules::macros;
     let mut s = song();
     let grid = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
-    let (ops, ids) = ins::default_patch_ops(grid, &[]);
+    let (ops, ids) = synth(s.h.doc(), grid, &[]);
     s.h.apply("patch", ops).unwrap();
-    let filter = ids[2];
+    let filter = ids[1];
     let (index, ops) = macros::learn(s.h.doc(), filter, "cutoff").unwrap();
     s.h.apply("learn", ops).unwrap();
     let before = render(s.h.doc(), 24_000);
@@ -834,9 +834,9 @@ fn modulation_routes_move_knobs_in_the_voice_patch() {
     use sat_modules::instrument as ins;
     let mut s = song();
     let grid = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
-    let (ops, ids) = ins::default_patch_ops(grid, &[]);
+    let (ops, ids) = synth(s.h.doc(), grid, &[]);
     s.h.apply("patch", ops).unwrap();
-    let filter = ids[2];
+    let filter = ids[1];
     let before = render(s.h.doc(), 24_000);
     let (lfo, op) = sat_modules::add_module(s.h.doc(), grid, ins::LFO, (0.0, 0.0));
     s.h.apply("lfo", [op]).unwrap();
@@ -904,7 +904,7 @@ fn instrument_signals_reach_the_tracks_fx() {
     let mut s = song();
     let inst = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
     let fxz = s.h.doc().tracks[&s.bass].fx_zones[0];
-    let (ops, ids) = ins::default_patch_ops(inst, &[]);
+    let (ops, ids) = synth(s.h.doc(), inst, &[]);
     s.h.apply("patch", ops).unwrap();
     let (lfo, op) = sat_modules::add_module(s.h.doc(), inst, ins::LFO, (0.0, 400.0));
     s.h.apply("lfo", [op]).unwrap();
@@ -942,7 +942,7 @@ fn instrument_signals_reach_the_tracks_fx() {
     let (ring, ops) = fx::insert(s.h.doc(), fxz, fx::RING_MOD);
     s.h.apply("ring", ops).unwrap();
     let plain = render(s.h.doc(), 24_000);
-    let ops = sat_modules::patch(s.h.doc(), &PortRef::new(ids[1], "out"), &PortRef::new(ring, "carrier"), None)
+    let ops = sat_modules::patch(s.h.doc(), &PortRef::new(ids[0], "out"), &PortRef::new(ring, "carrier"), None)
         .expect("instrument to fx is forward");
     s.h.apply("carrier", ops).unwrap();
     let carried = render(s.h.doc(), 24_000);
@@ -950,7 +950,7 @@ fn instrument_signals_reach_the_tracks_fx() {
     assert!(rms(&carried.0) > 1e-4);
     // an fx-zone source can't move an instrument knob
     let id = ModRouteId::new();
-    let r = ModRoute::new(id, inst, PortRef::new(ring, "out"), ids[2], "cutoff", 0.5);
+    let r = ModRoute::new(id, inst, PortRef::new(ring, "out"), ids[1], "cutoff", 0.5);
     assert!(s.h.apply("back route", [Op::SetModRoute { id, route: Some(r) }]).is_err());
 }
 
@@ -960,9 +960,9 @@ fn the_tracks_fx_feeds_its_instrument_back_a_block_late() {
     let mut s = song();
     let inst = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
     let fxz = s.h.doc().tracks[&s.bass].fx_zones[0];
-    let (ops, ids) = ins::default_patch_ops(inst, &[]);
+    let (ops, ids) = synth(s.h.doc(), inst, &[]);
     s.h.apply("patch", ops).unwrap();
-    let [_note, vco, filter, ..] = ids[..] else { panic!() };
+    let [vco, filter, ..] = ids[..] else { panic!() };
     let cable = |h: &mut History, a: PortRef, b: PortRef| {
         let ops = sat_modules::patch(h.doc(), &a, &b, None).expect("the cable fits");
         h.apply("cable", ops).unwrap();
@@ -998,13 +998,12 @@ fn the_tracks_fx_feeds_its_instrument_back_a_block_late() {
 
 #[test]
 fn source_modules_send_their_notes_as_cv() {
-    use sat_modules::instrument as ins;
     let mut s = song();
     let tr = s.h.doc().tracks[&s.bass].clone();
     let (inst, src) = (tr.instrument_zone.unwrap(), tr.source_zone.unwrap());
-    let (ops, ids) = ins::default_patch_ops(inst, &[]);
+    let (ops, ids) = synth(s.h.doc(), inst, &[]);
     s.h.apply("patch", ops).unwrap();
-    let filter = ids[2];
+    let filter = ids[1];
     // a euclid nothing plays: its notes only go out as CV
     let (eu, op) = sat_modules::add_module(s.h.doc(), src, sat_modules::EUCLID, (0.0, 400.0));
     s.h.apply("euclid", [op]).unwrap();
@@ -1023,27 +1022,24 @@ fn source_modules_send_their_notes_as_cv() {
     s.h.apply("unroute", [Op::SetModRoute { id, route: None }]).unwrap();
     assert_eq!(render(s.h.doc(), 48_000), before, "no route, no change");
     // a cable from its pitch into the oscillator plays the euclid's notes
-    let ops = sat_modules::patch(s.h.doc(), &PortRef::new(eu, "pitch"), &PortRef::new(ids[1], "pitch"), None)
+    let ops = sat_modules::patch(s.h.doc(), &PortRef::new(eu, "pitch"), &PortRef::new(ids[0], "pitch"), None)
         .expect("source to instrument is forward");
     s.h.apply("pitch", ops).unwrap();
     assert_ne!(render(s.h.doc(), 48_000), before);
-    // sources don't reach the fx zone, and nothing runs backward into them
+    // sources don't reach the fx zone
     let fxz = tr.fx_zones[0];
     let (drive, ops) = sat_modules::fx::insert(s.h.doc(), fxz, sat_modules::fx::DRIVE);
     s.h.apply("drive", ops).unwrap();
     assert!(sat_modules::route_zone(s.h.doc(), &PortRef::new(eu, "gate"), drive).is_none());
     assert!(sat_modules::route_zone(s.h.doc(), &PortRef::new(eu, "gate"), filter) == Some(inst));
-    let lfo = s.h.doc().modules_on(inst).next().unwrap().id;
-    assert!(sat_modules::route_zone(s.h.doc(), &PortRef::new(lfo, "out"), eu).is_none());
 }
 
 #[test]
 fn launched_clips_send_source_cv_too() {
-    use sat_modules::instrument as ins;
     let mut s = song();
     let tr = s.h.doc().tracks[&s.bass].clone();
     let (inst, src) = (tr.instrument_zone.unwrap(), tr.source_zone.unwrap());
-    let (ops, ids) = ins::default_patch_ops(inst, &[]);
+    let (ops, ids) = synth(s.h.doc(), inst, &[]);
     s.h.apply("patch", ops).unwrap();
     let (eu, op) = sat_modules::add_module(s.h.doc(), src, sat_modules::EUCLID, (0.0, 400.0));
     s.h.apply("euclid", [op]).unwrap();
@@ -1063,36 +1059,48 @@ fn launched_clips_send_source_cv_too() {
     };
     let before = launch(s.h.doc());
     let id = ModRouteId::new();
-    let route = ModRoute::new(id, inst, PortRef::new(eu, "gate"), ids[2], "cutoff", 0.5);
+    let route = ModRoute::new(id, inst, PortRef::new(eu, "gate"), ids[1], "cutoff", 0.5);
     s.h.apply("route", [Op::SetModRoute { id, route: Some(route) }]).unwrap();
     assert_ne!(launch(s.h.doc()), before, "the launched clip's euclid moves the cutoff");
 }
 
 #[test]
-fn cv_to_notes_plays_the_drum_rack() {
+fn a_gate_made_in_the_patch_plays_the_drum_rack() {
     use sat_modules::instrument as ins;
     let mut s = song();
     let dgrid = s.h.doc().tracks[&s.drums].instrument_zone.unwrap();
     let rack = plugged(&mut s.h, dgrid, ins::DRUM_RACK, (0.0, 0.0));
+    s.h.apply("solo", [Op::SetTrackFlag { id: s.drums, flag: TrackFlag::Solo, on: true }]).unwrap();
     let plain = render(s.h.doc(), 48_000);
-    // a 4 hz square gate turned into notes
+    assert!(rms(&plain.0) > 0.0);
+    // unplugged, its clip's notes go nowhere
+    let roll = sat_modules::feeds(s.h.doc(), s.drums)[0];
+    s.h.apply("unplug", sat_modules::unplug_ops(s.h.doc(), roll)).unwrap();
+    assert_eq!(rms(&render(s.h.doc(), 48_000).0), 0.0, "no gate cabled: no notes");
+    // a 4 hz square as its gate
     let (lfo, op) = sat_modules::add_module(s.h.doc(), dgrid, ins::LFO, (0.0, 0.0));
     s.h.apply("lfo", [op]).unwrap();
     let set =
         |param: &str, value| Op::SetValue { target: ParamTarget::Module { module: lfo, param: param.into() }, value };
     s.h.apply("square", [set("rate", 4.0), set("wave", 3.0)]).unwrap();
-    let (cn, op) = sat_modules::add_module(s.h.doc(), dgrid, ins::CV_TO_NOTES, (0.0, 0.0));
-    s.h.apply("cv to notes", [op]).unwrap();
-    assert_eq!(render(s.h.doc(), 48_000), plain, "no gate cabled: no notes");
-    let ops = sat_modules::patch(s.h.doc(), &PortRef::new(lfo, "uni"), &PortRef::new(cn, "gate"), None).unwrap();
-    s.h.apply("gate", ops).unwrap();
-    let ops = sat_modules::patch(s.h.doc(), &PortRef::new(cn, "notes"), &PortRef::new(rack, "notes"), None).unwrap();
-    s.h.apply("notes", ops).unwrap();
+    assert_eq!(rms(&render(s.h.doc(), 48_000).0), 0.0);
+    cabled(&mut s.h, lfo, "uni", rack, "gate");
     let played = render(s.h.doc(), 48_000);
-    assert_ne!(played, plain, "the gate plays the rack too");
-    assert!(rms(&played.0) > rms(&plain.0));
+    assert!(rms(&played.0) > 0.01, "the gate plays the rack: {}", rms(&played.0));
+    for k in 1..4 {
+        let at = k * 12_000;
+        assert!(
+            rms(&played.0[at - 3_000..at]) < 0.5 * rms(&played.0[at..at + 3_000]),
+            "a hit every quarter second: {k} {} {}",
+            rms(&played.0[at - 3_000..at]),
+            rms(&played.0[at..at + 3_000])
+        );
+    }
     assert_eq!(played, render(s.h.doc(), 48_000), "deterministic");
-    s.h.apply("rm", [Op::RemoveModule { id: cn }]).unwrap();
+    s.h.undo();
+    s.h.undo();
+    s.h.undo();
+    s.h.undo();
     assert_eq!(render(s.h.doc(), 48_000), plain);
 }
 
@@ -1101,20 +1109,20 @@ fn a_note_split_sends_each_range_to_its_own_808() {
     use sat_modules::instrument as ins;
     let mut s = song();
     let g = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
-    let src = sat_modules::feeds(s.h.doc(), s.bass)[0];
+    let src = sat_modules::clip_sources(s.h.doc(), s.bass_clip)[0];
     let a = plugged(&mut s.h, g, ins::BASS_808, (0.0, 0.0));
     let one = render(s.h.doc(), 48_000);
     assert!(rms(&one.0) > 0.01);
     let (split, op) = sat_modules::add_module(s.h.doc(), g, ins::NOTE_SPLIT, (0.0, 300.0));
     s.h.apply("split", [op]).unwrap();
     let cable = |h: &mut sat_doc::History, a: ModuleId, pa: &str, b: ModuleId| {
-        let ops = sat_modules::patch(h.doc(), &PortRef::new(a, pa), &PortRef::new(b, "notes"), None).unwrap();
-        h.apply("cable", ops).unwrap();
+        cabled(h, a, pa, b, "gate");
     };
     let set = |m, k: &str, v| Op::SetValue { target: ParamTarget::Module { module: m, param: k.into() }, value: v };
     // the whole keyboard on out 4 to the first 808: as before
     s.h.apply("range", [set(split, "lo4", 0.0), set(split, "hi4", 127.0)]).unwrap();
-    cable(&mut s.h, src, "notes", split);
+    cable(&mut s.h, src, "gate", split);
+    cabled(&mut s.h, src, "pitch", split, "pitch");
     cable(&mut s.h, split, "4", a);
     assert_eq!(render(s.h.doc(), 48_000), one);
     // a second 808 on out 1, set to a key nothing plays: silent
@@ -1141,15 +1149,15 @@ fn an_lfo_on_euclid_pulses_plays_the_clip_live() {
     let mut s = song();
     let doc = s.h.doc();
     let (g, src) = (doc.tracks[&s.bass].instrument_zone.unwrap(), doc.tracks[&s.bass].source_zone.unwrap());
-    let roll = sat_modules::feeds(doc, s.bass)[0];
+    let roll = sat_modules::clip_sources(doc, s.bass_clip)[0];
     let bass = plugged(&mut s.h, g, ins::BASS_808, (0.0, 0.0));
     let (euclid, op) = sat_modules::add_module(s.h.doc(), src, sat_modules::EUCLID, (0.0, 200.0));
     s.h.apply("euclid", [op]).unwrap();
     let mut ops = sat_modules::play_ops(s.h.doc(), s.bass, euclid, s.bass_clip);
     ops.push(Op::SetClipSource { clip: s.bass_clip, module: roll, on: false });
     s.h.apply("play euclid", ops).unwrap();
-    let ops = sat_modules::patch(s.h.doc(), &PortRef::new(euclid, "notes"), &PortRef::new(bass, "notes"), None);
-    s.h.apply("notes", ops.unwrap()).unwrap();
+    cabled(&mut s.h, euclid, "pitch", bass, "pitch");
+    cabled(&mut s.h, euclid, "gate", bass, "gate");
     let plain = render(s.h.doc(), 96_000);
     assert!(rms(&plain.0) > 0.01);
     // a slow square lfo on the pulses knob
@@ -1190,9 +1198,9 @@ fn a_track_plays_as_many_voices_as_its_knob_says() {
     use sat_modules::instrument as ins;
     let mut s = song();
     let g = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
-    let (ops, ids) = ins::default_patch_ops(g, &[]);
+    let (ops, ids) = synth(s.h.doc(), g, &[]);
     s.h.apply("patch", ops).unwrap();
-    let target = ParamTarget::Module { module: ids[0], param: ins::VOICES.into() };
+    let target = ParamTarget::Module { module: ids[3], param: ins::VOICES.into() };
     let was = render(s.h.doc(), 48_000);
     assert_eq!(sat_compile::build_patch(s.h.doc(), g).unwrap().0.room, 8);
     s.h.apply("voices", [Op::SetValue { target: target.clone(), value: 100.0 }]).unwrap();
@@ -1206,7 +1214,7 @@ fn a_note_split_grows_to_sixteen_outputs() {
     use sat_modules::instrument as ins;
     let mut s = song();
     let g = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
-    let src = sat_modules::feeds(s.h.doc(), s.bass)[0];
+    let src = sat_modules::clip_sources(s.h.doc(), s.bass_clip)[0];
     let (a, op) = sat_modules::add_module(s.h.doc(), g, ins::BASS_808, (0.0, 0.0));
     let mut op = vec![op];
     ins::plug_in(s.h.doc(), &mut op);
@@ -1215,13 +1223,12 @@ fn a_note_split_grows_to_sixteen_outputs() {
     let one = render(s.h.doc(), 48_000);
     s.h.apply("add", [more]).unwrap();
     let shown = |h: &History| sat_modules::ports_shown(&h.doc().modules[&split]).len();
-    assert_eq!(shown(&s.h), 5, "four, as ever");
+    assert_eq!(shown(&s.h), 6, "four, as ever");
     let outs = |n| Op::SetValue { target: ParamTarget::Module { module: split, param: ins::OUTPUTS.into() }, value: n };
     s.h.apply("sixteen", [outs(16.0)]).unwrap();
-    assert_eq!(shown(&s.h), 17);
-    for (a, pa, b) in [(src, "notes", split), (split, "16", a)] {
-        let ops = sat_modules::patch(s.h.doc(), &PortRef::new(a, pa), &PortRef::new(b, "notes"), None).unwrap();
-        s.h.apply("cable", ops).unwrap();
+    assert_eq!(shown(&s.h), 18);
+    for (a, pa, b, pb) in [(src, "pitch", split, "pitch"), (src, "gate", split, "gate"), (split, "16", a, "gate")] {
+        cabled(&mut s.h, a, pa, b, pb);
     }
     assert_eq!(render(s.h.doc(), 48_000), one, "the last passes every note");
     // back to four: the cable waits
@@ -1234,9 +1241,9 @@ fn cables_back_in_a_voice_patch_feed_back_a_sample_late() {
     use sat_modules::instrument as ins;
     let mut s = song();
     let g = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
-    let (ops, ids) = ins::default_patch_ops(g, &[]);
+    let (ops, ids) = synth(s.h.doc(), g, &[]);
     s.h.apply("patch", ops).unwrap();
-    let [_note, vco, filter, vca, _out, _adsr] = ids[..] else { panic!() };
+    let [vco, filter, vca, _out, _adsr] = ids[..] else { panic!() };
     let cable = |h: &mut History, a: ModuleId, pa: &str, b: ModuleId, pb: &str| {
         let ops = sat_modules::patch(h.doc(), &PortRef::new(a, pa), &PortRef::new(b, pb), None).unwrap();
         h.apply("cable", ops).unwrap();
@@ -1319,18 +1326,18 @@ fn a_send_on_one_track_reaches_a_receive_on_another() {
     // bends the bass's oscillator
     let lead = s.h.doc().tracks[&s.lead].instrument_zone.unwrap();
     let bass = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
-    let (ops, lead_ids) = ins::default_patch_ops(lead, &[]);
+    let (ops, lead_ids) = synth(s.h.doc(), lead, &[]);
     s.h.apply("lead patch", ops).unwrap();
-    let (ops, bass_ids) = ins::default_patch_ops(bass, &[]);
+    let (ops, bass_ids) = synth(s.h.doc(), bass, &[]);
     s.h.apply("bass patch", ops).unwrap();
     let (cv_send, op) = sat_modules::add_module(s.h.doc(), lead, ins::BUS_SEND, (300.0, 400.0));
     s.h.apply("cv send", [op]).unwrap();
     let (cv_recv, op) = sat_modules::add_module(s.h.doc(), bass, ins::BUS_RECEIVE, (0.0, 400.0));
     s.h.apply("cv receive", [op]).unwrap();
-    cable(&mut s.h, PortRef::new(cv_recv, "out"), PortRef::new(bass_ids[1], "fm"));
-    set(&mut s.h, bass_ids[1], "fm", 0.5);
+    cable(&mut s.h, PortRef::new(cv_recv, "out"), PortRef::new(bass_ids[0], "fm"));
+    set(&mut s.h, bass_ids[0], "fm", 0.5);
     let alone = render(s.h.doc(), 96_000);
-    cable(&mut s.h, PortRef::new(lead_ids[5], "env"), PortRef::new(cv_send, "in"));
+    cable(&mut s.h, PortRef::new(lead_ids[4], "env"), PortRef::new(cv_send, "in"));
     let (patch, _) = sat_compile::build_patch(s.h.doc(), bass).unwrap();
     assert!(patch.buses.is_none(), "unlinked, no buses");
     let bent = render(s.h.doc(), 96_000);
@@ -1391,10 +1398,10 @@ fn oscillators_play_built_in_and_own_wavetables() {
     use sat_modules::instrument as ins;
     let mut s = song();
     let grid = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
-    let (ops, ids) = ins::default_patch_ops(grid, &[]);
+    let (ops, ids) = synth(s.h.doc(), grid, &[]);
     s.h.apply("patch", ops).unwrap();
     let (osc, op) = sat_modules::add_module(s.h.doc(), grid, ins::WAVETABLE, (196.0, 300.0));
-    let from = PortRef::new(ids[2], "in");
+    let from = PortRef::new(ids[1], "in");
     let old = s.h.doc().cables.values().find(|k| k.to == from).unwrap().id;
     let link = Op::Connect { id: CableId::new(), from: PortRef::new(osc, "out"), to: from };
     s.h.apply("wavetable", [op, Op::Disconnect { id: old }, link]).unwrap();
@@ -1427,10 +1434,9 @@ fn oscillators_play_built_in_and_own_wavetables() {
 
 #[test]
 fn notes_follow_their_curves_through_a_tempo_change() {
-    use sat_modules::instrument as ins;
     let mut s = song();
     let grid = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
-    let (ops, _) = ins::default_patch_ops(grid, &[]);
+    let (ops, _) = synth(s.h.doc(), grid, &[]);
     s.h.apply("patch", ops).unwrap();
     let (p, _) =
         s.h.doc().placements.values().map(|p| (*p, 0)).find(|(p, _)| s.h.doc().clips[&p.clip].track == s.bass).unwrap();
@@ -1487,9 +1493,9 @@ fn audio_and_control_go_into_each_other() {
     let mut s = song();
     let tr = s.h.doc().tracks[&s.bass].clone();
     let (inst, fxz) = (tr.instrument_zone.unwrap(), tr.fx_zones[0]);
-    let (ops, ids) = ins::default_patch_ops(inst, &[]);
+    let (ops, ids) = synth(s.h.doc(), inst, &[]);
     s.h.apply("patch", ops).unwrap();
-    let [note, vco, filter, _vca, _out, _adsr] = ids[..] else { panic!() };
+    let [vco, filter, _vca, _out, adsr] = ids[..] else { panic!() };
     let add = |h: &mut sat_doc::History, zone, kind| {
         let (m, op) = sat_modules::add_module(h.doc(), zone, kind, (90.0, 500.0));
         h.apply("add", [op]).unwrap();
@@ -1527,8 +1533,8 @@ fn audio_and_control_go_into_each_other() {
     let (fx_ring, ops) = fx::insert(s.h.doc(), fxz, fx::RING_MOD);
     s.h.apply("fx", ops).unwrap();
     changed(s.h.doc(), "a ring mod in the fx");
-    cable(&mut s.h, note, "vel", fx_ring, "carrier");
-    changed(s.h.doc(), "velocity as the carrier");
+    cable(&mut s.h, adsr, "env", fx_ring, "carrier");
+    changed(s.h.doc(), "the envelope as the carrier");
     // a sampler's sound goes anywhere, a plugin's only to the fx
     let smp = add(&mut s.h, inst, ins::SAMPLER);
     assert!(patch(s.h.doc(), &PortRef::new(smp, "out"), &PortRef::new(filter, "in"), None).is_some());
@@ -1564,7 +1570,7 @@ fn signals_can_be_looked_at_without_changing_the_sound() {
     let mut s = song();
     let grid = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
     let fxz = s.h.doc().tracks[&s.bass].fx_zones[0];
-    let (ops, ids) = ins::default_patch_ops(grid, &[]);
+    let (ops, ids) = synth(s.h.doc(), grid, &[]);
     s.h.apply("patch", ops).unwrap();
     let (drive, ops) = fx::insert(s.h.doc(), fxz, fx::DRIVE);
     s.h.apply("drive", ops).unwrap();
@@ -1573,7 +1579,7 @@ fn signals_can_be_looked_at_without_changing_the_sound() {
     s.h.apply("lfo", [op]).unwrap();
     let lfo_out = PortRef::new(lfo, "out");
     let env = s.h.doc().modules_on(grid).find(|m| m.kind == ins::ADSR).unwrap().id;
-    let ports = [PortRef::new(env, "env"), PortRef::new(ids[2], "out"), PortRef::new(drive, "out"), lfo_out.clone()];
+    let ports = [PortRef::new(env, "env"), PortRef::new(ids[1], "out"), PortRef::new(drive, "out"), lfo_out.clone()];
     let keys = ports.each_ref().map(port_key);
     let mut c = compile(s.h.doc(), SR, BLOCK).unwrap();
     let (plain, probes) = play_looking(&mut c, &[], 0);
@@ -1670,16 +1676,16 @@ fn a_clock_steps_through_a_euclid_a_turing_and_an_arp() {
     let mut s = song();
     let doc = s.h.doc();
     let (g, src) = (doc.tracks[&s.bass].instrument_zone.unwrap(), doc.tracks[&s.bass].source_zone.unwrap());
-    let roll = sat_modules::feeds(doc, s.bass)[0];
+    let roll = sat_modules::clip_sources(doc, s.bass_clip)[0];
     let set = |m, k: &str, v| Op::SetValue { target: ParamTarget::Module { module: m, param: k.into() }, value: v };
     let cable = |h: &mut History, a: ModuleId, pa: &str, b: ModuleId, pb: &str| {
         let ops = sat_modules::patch(h.doc(), &PortRef::new(a, pa), &PortRef::new(b, pb), None).unwrap();
         h.apply("cable", ops).unwrap();
     };
     // a patch that is only heard while a note is on, alone in the song
-    let (ops, ids) = ins::default_patch_ops(g, &[]);
+    let (ops, ids) = synth(s.h.doc(), g, &[]);
     s.h.apply("patch", ops).unwrap();
-    let adsr = ids[5];
+    let adsr = ids[4];
     let short = [set(adsr, "a", 0.001), set(adsr, "d", 0.01), set(adsr, "s", 1.0), set(adsr, "r", 0.002)];
     s.h.apply("short", short).unwrap();
     s.h.apply("solo", [Op::SetTrackFlag { id: s.bass, flag: TrackFlag::Solo, on: true }]).unwrap();
@@ -1687,9 +1693,8 @@ fn a_clock_steps_through_a_euclid_a_turing_and_an_arp() {
     s.h.apply("clock", [op]).unwrap();
     let pulse = |h: &mut History, len| h.apply("pulse", [set(clk, "len", sat_dsp::sync::length(len))]).unwrap();
     let play = |h: &mut History, m: ModuleId, old: ModuleId| {
-        let mut ops = sat_modules::play_ops(h.doc(), s.bass, m, s.bass_clip);
-        ops.extend(sat_modules::unplug_ops(h.doc(), old));
-        h.apply("play", ops).unwrap();
+        h.apply("unplug", sat_modules::unplug_ops(h.doc(), old)).unwrap();
+        h.apply("play", sat_modules::play_ops(h.doc(), s.bass, m, s.bass_clip)).unwrap();
     };
     let near = |a: &[usize], b: &[usize]| {
         assert!(a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) < 60), "{a:?} {b:?}");
@@ -1729,7 +1734,7 @@ fn a_clock_steps_through_a_euclid_a_turing_and_an_arp() {
     };
     let notes = Vector::from(vec![note(0, 48, 8), note(0, 52, 8), note(12, 55, 4)]);
     s.h.apply("chord", [Op::WritePattern { module: roll, clip: s.bass_clip, notes }]).unwrap();
-    cable(&mut s.h, roll, "notes", arp, "in");
+    chained(&mut s.h, roll, arp);
     play(&mut s.h, arp, old);
     cable(&mut s.h, clk, "pulse", arp, "clock");
     pulse(&mut s.h, "1/8t");
@@ -1757,9 +1762,9 @@ fn sound_colours_play_in_a_patch_and_among_the_effects() {
     let mut s = song();
     let g = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
     s.h.apply("solo", [Op::SetTrackFlag { id: s.bass, flag: TrackFlag::Solo, on: true }]).unwrap();
-    let (ops, ids) = ins::default_patch_ops(g, &[]);
+    let (ops, ids) = synth(s.h.doc(), g, &[]);
     s.h.apply("patch", ops).unwrap();
-    let (vco, filter) = (ids[1], ids[2]);
+    let (vco, filter) = (ids[0], ids[1]);
     let cable = |h: &mut History, a: ModuleId, pa: &str, b: ModuleId, pb: &str| {
         let ops = sat_modules::patch(h.doc(), &PortRef::new(a, pa), &PortRef::new(b, pb), None).unwrap();
         h.apply("cable", ops).unwrap();
@@ -1854,15 +1859,15 @@ fn a_track_has_as_many_clocks_and_modules_as_it_is_given() {
     let mut s = song();
     let doc = s.h.doc();
     let (g, src) = (doc.tracks[&s.bass].instrument_zone.unwrap(), doc.tracks[&s.bass].source_zone.unwrap());
-    let roll = sat_modules::feeds(doc, s.bass)[0];
+    let roll = sat_modules::clip_sources(doc, s.bass_clip)[0];
     let set = |m, k: &str, v| Op::SetValue { target: ParamTarget::Module { module: m, param: k.into() }, value: v };
     let cable = |h: &mut History, a: ModuleId, pa: &str, b: ModuleId, pb: &str| {
         let ops = sat_modules::patch(h.doc(), &PortRef::new(a, pa), &PortRef::new(b, pb), None).unwrap();
         h.apply("cable", ops).unwrap();
     };
-    let (ops, ids) = ins::default_patch_ops(g, &[]);
+    let (ops, ids) = synth(s.h.doc(), g, &[]);
     s.h.apply("patch", ops).unwrap();
-    let adsr = ids[5];
+    let adsr = ids[4];
     let short = [set(adsr, "a", 0.001), set(adsr, "d", 0.01), set(adsr, "s", 1.0), set(adsr, "r", 0.002)];
     s.h.apply("short", short).unwrap();
     s.h.apply("solo", [Op::SetTrackFlag { id: s.bass, flag: TrackFlag::Solo, on: true }]).unwrap();
@@ -1901,12 +1906,12 @@ fn a_track_has_as_many_clocks_and_modules_as_it_is_given() {
 
 #[test]
 fn an_input_reads_the_cable_of_the_clip_that_plays() {
-    use sat_modules::{EUCLID, instrument as ins};
+    use sat_modules::{EUCLID, TURING, instrument as ins};
     let mut s = song();
     let doc = s.h.doc();
     let (g, src) = (doc.tracks[&s.bass].instrument_zone.unwrap(), doc.tracks[&s.bass].source_zone.unwrap());
     let set = |m, k: &str, v| Op::SetValue { target: ParamTarget::Module { module: m, param: k.into() }, value: v };
-    let (ops, ids) = ins::default_patch_ops(g, &[]);
+    let (ops, ids) = synth(s.h.doc(), g, &[]);
     s.h.apply("patch", ops).unwrap();
     s.h.apply("solo", [Op::SetTrackFlag { id: s.bass, flag: TrackFlag::Solo, on: true }]).unwrap();
     let old: Vec<PlacementId> = doc_placements(s.h.doc(), s.bass);
@@ -1924,12 +1929,15 @@ fn an_input_reads_the_cable_of_the_clip_that_plays() {
     cable(&mut s.h, from, PortRef::new(vca, "in"));
     cable(&mut s.h, PortRef::new(vca, "out"), PortRef::new(out, "in"));
     // two clips, a bar each: one sends its euclid's gate there, the other
-    // its velocity
+    // its turing's velocity
     let second = ClipId::new();
     s.h.apply("copy", [Op::DuplicateClip { src: s.bass_clip, id: second }]).unwrap();
-    for (i, (clip, port)) in [(s.bass_clip, "gate"), (second, "vel")].into_iter().enumerate() {
-        let (eu, op) = sat_modules::add_module(s.h.doc(), src, EUCLID, (0.0, 400.0));
-        let on = [set(eu, "steps", 16.0), set(eu, "hits", 16.0), set(eu, "gate", 1.0), set(eu, "vel", 0.0)];
+    for (i, (clip, kind, port)) in [(s.bass_clip, EUCLID, "gate"), (second, TURING, "vel")].into_iter().enumerate() {
+        let (eu, op) = sat_modules::add_module(s.h.doc(), src, kind, (0.0, 400.0));
+        let on = match kind {
+            EUCLID => vec![set(eu, "steps", 16.0), set(eu, "hits", 16.0), set(eu, "gate", 1.0)],
+            _ => vec![set(eu, "dens", 1.0), set(eu, "vel", 0.0)],
+        };
         s.h.apply("euclid", [op, Op::SetModuleClip { module: eu, clip: Some(clip) }].into_iter().chain(on)).unwrap();
         cable(&mut s.h, PortRef::new(eu, port), PortRef::new(vca, "cv"));
         let place = Op::AddPlacement {
@@ -1984,6 +1992,11 @@ fn sampled(channels: usize, data: &[f32]) -> (Song, ModuleId, sat_compile::Sound
 fn cabled(h: &mut History, a: ModuleId, pa: &str, b: ModuleId, pb: &str) {
     let ops = sat_modules::patch(h.doc(), &PortRef::new(a, pa), &PortRef::new(b, pb), None);
     h.apply("cable", ops.unwrap_or_else(|| panic!("{pa} fits {pb}"))).unwrap();
+}
+
+fn chained(h: &mut History, a: ModuleId, b: ModuleId) {
+    let ops = sat_modules::wires::chain_ops(h.doc(), a, b, "").unwrap();
+    h.apply("chain", ops).unwrap();
 }
 
 fn unplug(h: &mut History, m: ModuleId) {
@@ -2066,7 +2079,7 @@ fn instruments_in_the_patch_and_beside_it_play_together() {
     s.h.apply("fx", fx::chain(fxz, &[])).unwrap();
     let fin = s.h.doc().modules_on(fxz).find(|m| m.kind == fx::FX_IN).unwrap().id;
     let play = |h: &History| sat_compile::render_track(h.doc(), &Default::default(), SR, bass).unwrap();
-    let (ops, ids) = ins::default_patch_ops(g, &[]);
+    let (ops, ids) = synth(s.h.doc(), g, &[]);
     s.h.apply("patch", ops).unwrap();
     let synth = play(&s.h);
     // an 808 and a drum rack beside the voices
@@ -2085,13 +2098,13 @@ fn instruments_in_the_patch_and_beside_it_play_together() {
     assert_eq!(play(&s.h), synth);
     // each through the synth's own filter, in its voices
     for m in [rack, a] {
-        cabled(&mut s.h, m, "out", ids[2], "in");
+        cabled(&mut s.h, m, "out", ids[1], "in");
         let y = play(&s.h);
         assert!(rms(&y.0) > 0.001 && y != synth);
         assert!(y.0.iter().all(|x| x.is_finite()));
         assert_eq!(live(&s.h), m == rack);
         unplug(&mut s.h, m);
-        cabled(&mut s.h, ids[1], "out", ids[2], "in");
+        cabled(&mut s.h, ids[0], "out", ids[1], "in");
         assert_eq!(play(&s.h), synth);
     }
     // the 808 alone in the patch slides and rings as it does outside
@@ -2115,7 +2128,7 @@ fn note_chain(s: &mut Song) -> [ModuleId; 5] {
     use sat_modules::{EUCLID, euclid, instrument as ins, notefx};
     let t = s.h.doc().tracks[&s.bass].clone();
     let (g, src) = (t.instrument_zone.unwrap(), t.source_zone.unwrap());
-    let roll = sat_modules::feeds(s.h.doc(), s.bass)[0];
+    let roll = sat_modules::clip_sources(s.h.doc(), s.bass_clip)[0];
     let bass = plugged(&mut s.h, g, ins::BASS_808, (0.0, 0.0));
     let mut add = |zone, kind, x| {
         let (id, op) = sat_modules::add_module(s.h.doc(), zone, kind, (x, 200.0));
@@ -2125,13 +2138,10 @@ fn note_chain(s: &mut Song) -> [ModuleId; 5] {
     let [eu, tr, arp] = [(EUCLID, 0.0), (notefx::TRANSPOSE, 300.0), (notefx::ARP, 600.0)].map(|(k, x)| add(src, k, x));
     let lfo = add(g, ins::LFO, 300.0);
     s.h.apply("ring", euclid::add_lane(s.h.doc(), eu, 55, 5).unwrap()).unwrap();
-    for (a, b, to) in [(eu, tr, "in"), (tr, arp, "in"), (arp, bass, "notes")] {
-        let ops = sat_modules::patch(s.h.doc(), &PortRef::new(a, "notes"), &PortRef::new(b, to), None).unwrap();
-        s.h.apply("cable", ops).unwrap();
-    }
-    let mut ops = sat_modules::play_ops(s.h.doc(), s.bass, arp, s.bass_clip);
-    ops.extend(sat_modules::unplug_ops(s.h.doc(), roll));
-    s.h.apply("play", ops).unwrap();
+    chained(&mut s.h, eu, tr);
+    chained(&mut s.h, tr, arp);
+    s.h.apply("unplug", sat_modules::unplug_ops(s.h.doc(), roll)).unwrap();
+    s.h.apply("play", sat_modules::play_ops(s.h.doc(), s.bass, arp, s.bass_clip)).unwrap();
     let set = |m, k: &str, v| Op::SetValue { target: ParamTarget::Module { module: m, param: k.into() }, value: v };
     s.h.apply(
         "square",
@@ -2211,7 +2221,7 @@ fn a_signal_moves_any_knob_of_any_note_module() {
     // the ones that come between a source and what it plays
     for (kind, key, depth) in [
         (notefx::CHORD, "chord", 0.5),
-        (notefx::CHANCE, "chance", -0.5),
+        (notefx::CHANCE, "chance", 0.5),
         (notefx::VELOCITY, "scale", -0.4),
         (notefx::SCALE, "shift", 0.2),
         (notefx::GROOVE, "timing", -1.0),
@@ -2219,11 +2229,10 @@ fn a_signal_moves_any_knob_of_any_note_module() {
         let doc = s.h.doc();
         let (m, op) = sat_modules::add_module(doc, doc.modules[&arp].zone, kind, (450.0, 400.0));
         let mut h = History::new(doc.clone(), 4);
-        let was = doc.cables.values().find(|k| k.from.module == tr).unwrap().id;
-        h.apply("add", [op, Op::Disconnect { id: was }]).unwrap();
+        h.apply("add", [op]).unwrap();
+        unplug(&mut h, tr);
         for (a, b) in [(tr, m), (m, arp)] {
-            let ops = sat_modules::patch(h.doc(), &PortRef::new(a, "notes"), &PortRef::new(b, "in"), None).unwrap();
-            h.apply("cable", ops).unwrap();
+            chained(&mut h, a, b);
         }
         assert!(live::takes_live(kind, key), "{kind} {key}");
         // (an arp plays by its own chances and times: heard without it)
@@ -2304,7 +2313,7 @@ fn sounds_meet_in_a_mix_on_the_way_into_the_effects() {
         (0..a.len().max(b.len())).map(|i| at(a, i) + at(b, i)).collect()
     };
     // a synth panned to one side, then an 808 beside it
-    let (ops, ids) = ins::default_patch_ops(g, &[]);
+    let (ops, ids) = synth(s.h.doc(), g, &[]);
     s.h.apply("patch", ops).unwrap();
     let voice = s.h.doc().modules_on(g).find(|m| m.kind == ins::VOICE_OUT).unwrap().id;
     set(&mut s.h, voice, "pan", -0.8);
@@ -2325,7 +2334,7 @@ fn sounds_meet_in_a_mix_on_the_way_into_the_effects() {
     assert!((rms(&quiet.1) / rms(&bassline.1) - 1.0).abs() < 0.02);
     // a module of the patch goes in like a voice out does, and a third sound
     // opens an input
-    cabled(&mut s.h, ids[3], "out", fin, "in");
+    cabled(&mut s.h, ids[2], "out", fin, "in");
     assert_eq!((into(&s.h, fin), into(&s.h, mix)), (1, 2));
     let rack = plugged(&mut s.h, g, ins::DRUM_RACK, (0.0, 900.0));
     assert_eq!((into(&s.h, fin), into(&s.h, mix)), (1, 3));
@@ -2336,8 +2345,8 @@ fn sounds_meet_in_a_mix_on_the_way_into_the_effects() {
     set(&mut s.h, voice, "level", 0.0);
     set(&mut s.h, voice, "pan", 0.0);
     let straight = play(&s.h);
-    unplug(&mut s.h, ids[3]);
-    cabled(&mut s.h, ids[3], "out", voice, "in");
+    unplug(&mut s.h, ids[2]);
+    cabled(&mut s.h, ids[2], "out", voice, "in");
     cabled(&mut s.h, voice, "out", mix, "1");
     let through = play(&s.h);
     assert!(rms(&straight.0) > 0.001 && near(&straight.0, &through.0) && near(&straight.1, &through.1));
@@ -2355,4 +2364,144 @@ fn sounds_meet_in_a_mix_on_the_way_into_the_effects() {
     // pulled out of the way in, nothing is heard
     unplug(&mut s.h, lim);
     assert_eq!(rms(&play(&s.h).0), 0.0);
+}
+
+/// The song's bass alone on [`synth`], its voice only heard while its
+/// envelope's gate is up: (song, roll, modules).
+fn plucked() -> (Song, ModuleId, Vec<ModuleId>) {
+    let mut s = song();
+    let g = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    let roll = sat_modules::clip_sources(s.h.doc(), s.bass_clip)[0];
+    let (ops, ids) = synth(s.h.doc(), g, &[]);
+    s.h.apply("patch", ops).unwrap();
+    let set = |k: &str, value| Op::SetValue { target: ParamTarget::Module { module: ids[4], param: k.into() }, value };
+    s.h.apply("short", [set("a", 0.001), set("d", 0.01), set("s", 1.0), set("r", 0.002)]).unwrap();
+    s.h.apply("solo", [Op::SetTrackFlag { id: s.bass, flag: TrackFlag::Solo, on: true }]).unwrap();
+    let one =
+        Note { start: Ticks::ZERO, len: Ticks::quarters(4), ..sat_modules::step_note(Ticks::ZERO, Ticks(1), 48, 1.0) };
+    let hold = Op::WritePattern { module: roll, clip: s.bass_clip, notes: vec![one].into() };
+    s.h.apply("hold", [hold]).unwrap();
+    (s, roll, ids)
+}
+
+#[test]
+fn only_what_is_cabled_is_heard() {
+    let (mut s, roll, ids) = plucked();
+    let loud = |s: &Song| rms(&render(s.h.doc(), 24_000).0);
+    let plain = render(s.h.doc(), 24_000);
+    assert!(loud(&s) > 0.01);
+    let cut = |h: &mut History, m: ModuleId, port: &str| {
+        let id = h.doc().cables.values().find(|k| k.to == PortRef::new(m, port)).unwrap().id;
+        h.apply("cut", [Op::Disconnect { id }]).unwrap();
+    };
+    // without its pitch cable the oscillator stays where it is, whatever is
+    // played
+    cut(&mut s.h, ids[0], "pitch");
+    let still = render(s.h.doc(), 24_000);
+    assert!(rms(&still.0) > 0.01 && still != plain);
+    let higher =
+        Note { start: Ticks::ZERO, len: Ticks::quarters(4), ..sat_modules::step_note(Ticks::ZERO, Ticks(1), 72, 1.0) };
+    // (nor does the filter follow it)
+    cut(&mut s.h, ids[1], "pitch");
+    let still = render(s.h.doc(), 24_000);
+    s.h.apply("higher", [Op::WritePattern { module: roll, clip: s.bass_clip, notes: vec![higher].into() }]).unwrap();
+    assert!(render(s.h.doc(), 24_000) == still);
+    // without its gate cable nothing plays
+    cut(&mut s.h, ids[4], "gate");
+    assert_eq!(loud(&s), 0.0);
+}
+
+#[test]
+fn one_cable_carries_a_chord_and_another_sources_gate_chops_it() {
+    use sat_modules::{EUCLID, instrument as ins};
+    let (mut s, roll, ids) = plucked();
+    let src = s.h.doc().modules[&roll].zone;
+    let g = s.h.doc().modules[&ids[0]].zone;
+    let one = render(s.h.doc(), 96_000);
+    let held = |pitch| Note {
+        start: Ticks::ZERO,
+        len: Ticks::quarters(4),
+        ..sat_modules::step_note(Ticks::ZERO, Ticks(1), pitch, 1.0)
+    };
+    let notes = [48, 55, 64].map(held).to_vec().into();
+    s.h.apply("chord", [Op::WritePattern { module: roll, clip: s.bass_clip, notes }]).unwrap();
+    let chord = render(s.h.doc(), 96_000);
+    assert!(rms(&chord.0) > 1.3 * rms(&one.0));
+    // the chord through a vca a euclid of eighths opens
+    let (vca, op) = sat_modules::add_module(s.h.doc(), g, ins::VCA, (900.0, 0.0));
+    let (eu, op2) = sat_modules::add_module(s.h.doc(), src, EUCLID, (0.0, 400.0));
+    let set = |k: &str, value| Op::SetValue { target: ParamTarget::Module { module: eu, param: k.into() }, value };
+    let steps = [set("steps", 16.0), set("hits", 8.0), set("gate", 0.9), set("vel", 1.0)];
+    s.h.apply("add", [op, op2, Op::SetModuleClip { module: eu, clip: Some(s.bass_clip) }].into_iter().chain(steps))
+        .unwrap();
+    cabled(&mut s.h, ids[2], "out", vca, "in");
+    cabled(&mut s.h, vca, "out", ids[3], "in");
+    cabled(&mut s.h, eu, "gate", vca, "cv");
+    let cut = render(s.h.doc(), 96_000).0;
+    for k in 0..8 {
+        let at = k * 12_000;
+        assert!(rms(&cut[at + 1_000..at + 5_000]) > 0.01, "open on step {k}");
+        assert!(rms(&cut[at + 6_500..at + 11_500]) < 1e-4, "shut after step {k}");
+    }
+    assert!(rms(&cut) < rms(&chord.0));
+}
+
+#[test]
+fn each_ring_of_a_euclid_plays_what_it_is_cabled_to() {
+    use sat_modules::{EUCLID, euclid, instrument as ins};
+    let mut s = song();
+    let t = s.h.doc().tracks[&s.bass].clone();
+    let (g, src) = (t.instrument_zone.unwrap(), t.source_zone.unwrap());
+    let roll = sat_modules::clip_sources(s.h.doc(), s.bass_clip)[0];
+    s.h.apply("solo", [Op::SetTrackFlag { id: s.bass, flag: TrackFlag::Solo, on: true }]).unwrap();
+    let (eu, op) = sat_modules::add_module(s.h.doc(), src, EUCLID, (0.0, 200.0));
+    let set = |k: &str, value| Op::SetValue { target: ParamTarget::Module { module: eu, param: k.into() }, value };
+    s.h.apply("euclid", [op, Op::SetModuleClip { module: eu, clip: Some(s.bass_clip) }]).unwrap();
+    s.h.apply("ring", euclid::add_lane(s.h.doc(), eu, 55, 5).unwrap()).unwrap();
+    let (a, b) = (plugged(&mut s.h, g, ins::BASS_808, (0.0, 0.0)), plugged(&mut s.h, g, ins::BASS_808, (0.0, 300.0)));
+    for m in [roll, eu] {
+        s.h.apply("unplug", sat_modules::unplug_ops(s.h.doc(), m)).unwrap();
+    }
+    assert_eq!(rms(&render(s.h.doc(), 48_000).0), 0.0, "nothing is cabled");
+    s.h.apply(
+        "beats",
+        [set("steps", 16.0), set("hits", 1.0), set("l1.steps", 16.0), set("l1.hits", 1.0), set("l1.rot", 4.0)],
+    )
+    .unwrap();
+    let first = |s: &Song| render(s.h.doc(), 48_000).0.iter().position(|x| x.abs() > 1e-4);
+    cabled(&mut s.h, eu, "2", b, "gate");
+    let second = first(&s).expect("the second ring plays the second 808");
+    cabled(&mut s.h, eu, "1", a, "gate");
+    let both = first(&s).unwrap();
+    assert!(both < 200 && second > 10_000, "{both} {second}");
+}
+
+#[test]
+fn a_track_without_clips_can_be_played_live() {
+    use sat_modules::instrument as ins;
+    for kind in [None, Some(ins::BASS_808)] {
+        let mut s = song();
+        let g = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+        let clips: Vec<ClipId> = s.h.doc().clips_on(s.bass).map(|c| c.id).collect();
+        s.h.apply("no clips", clips.into_iter().map(|id| Op::RemoveClip { id })).unwrap();
+        let src = s.h.doc().tracks[&s.bass].source_zone.unwrap();
+        let left: Vec<ModuleId> = s.h.doc().modules_on(src).map(|m| m.id).collect();
+        s.h.apply("no rolls", left.into_iter().map(|id| Op::RemoveModule { id })).unwrap();
+        match kind {
+            None => s.h.apply("patch", synth(s.h.doc(), g, &[]).0).map(|_| ()).unwrap(),
+            Some(k) => _ = plugged(&mut s.h, g, k, (0.0, 0.0)),
+        }
+        let c = compile(s.h.doc(), SR, BLOCK).unwrap();
+        let node = c.player(s.bass).unwrap();
+        let (mut e, mut h) = engine(c.schedule, 16);
+        h.send(Command::LiveTargets(sat_engine::LiveTargets::new([node, node]))).unwrap();
+        let (mut l, mut r) = (vec![0.0f32; 12_000], vec![0.0f32; 12_000]);
+        let mut play = |e: &mut sat_engine::Engine| {
+            l.chunks_mut(BLOCK).zip(r.chunks_mut(BLOCK)).for_each(|(l, r)| e.process(l, r));
+            rms(&l)
+        };
+        assert_eq!(play(&mut e), 0.0);
+        e.midi(sat_engine::MidiIn::Note { pitch: 50, velocity: 0.9, on: true });
+        assert!(play(&mut e) > 0.01, "{kind:?}");
+    }
 }

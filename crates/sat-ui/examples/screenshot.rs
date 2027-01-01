@@ -20,8 +20,7 @@
 //! ring mod fed by the oscillator (cables across zones), `cv` a euclid in the source zone whose gate moves the
 //! cutoff and whose cv drives the lfo's rate, `notes` a euclid of two rings and an arp on the
 //! clip with the lfo on their knobs and choices
-//! `SAT_CVNOTES=1` adds an lfo and a random into a CV to Notes that plays the selected clip's drum rack (or other
-//! note-taking instrument).
+//! `SAT_CVNOTES=1` lets an lfo and a random play the selected clip's instrument.
 //! `SAT_FEEDBACK=1` cables the selected clip's patch vca back into its mixer (a feedback cable).
 //! `SAT_GROUP=closed|open|knobs` groups the selected clip's patch filter, vca and adsr (shown as one card, opened, or with four knobs and a port on its card).
 //! `SAT_BACK=1` cables a delay in the selected clip's track fx back into its patch mixer (a block late).
@@ -287,20 +286,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var("SAT_ROLL").is_ok_and(|v| v.contains("heard"))
         && let Some(roll) = demo_roll(&demo)
     {
-        let out = sat_doc::PortRef::new(roll, "notes");
-        let (scale, op) = sat_modules::add_module(&demo.doc, demo.doc.modules[&roll].zone, "scale", (290.0, 200.0));
+        let m = &demo.doc.modules[&roll];
+        let (scale, op) = sat_modules::add_module(&demo.doc, m.zone, "scale", (290.0, 200.0));
+        let own = sat_doc::Op::SetModuleClip { module: scale, clip: m.clip };
         sat_doc::apply(&mut demo.doc, op).expect("a scale module");
+        sat_doc::apply(&mut demo.doc, own).expect("a scale module");
         // between the roll and what it plays
-        let was: Vec<sat_doc::Cable> = demo.doc.cables.values().filter(|k| k.from == out).cloned().collect();
-        let mut ends = vec![(out, sat_doc::PortRef::new(scale, "in"))];
-        ends.extend(was.iter().map(|k| (sat_doc::PortRef::new(scale, "notes"), k.to.clone())));
-        for (from, to) in ends {
-            for op in sat_modules::patch_in(&demo.doc, &from, &to, None, None).expect("a cable") {
-                sat_doc::apply(&mut demo.doc, op).expect("a cable");
-            }
-        }
-        for k in was {
-            sat_doc::apply(&mut demo.doc, sat_doc::Op::Disconnect { id: k.id }).expect("a cable");
+        let was: Vec<sat_doc::Cable> = demo.doc.cables.values().filter(|k| k.from.module == roll).cloned().collect();
+        let mut ops: Vec<_> = was.iter().map(|k| sat_doc::Op::Disconnect { id: k.id }).collect();
+        ops.extend(was.into_iter().map(|k| sat_doc::Op::Connect {
+            id: sat_doc::CableId::new(),
+            from: sat_doc::PortRef::new(scale, &k.from.port),
+            to: k.to,
+        }));
+        ops.extend(sat_modules::wires::chain_ops(&demo.doc, roll, scale, "").expect("cables"));
+        for op in ops {
+            sat_doc::apply(&mut demo.doc, op).expect("a cable");
         }
     }
     if std::env::var("SAT_ROLL").is_ok_and(|v| v.contains("song") || v.contains("named")) {
@@ -704,7 +705,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 live_mods.knobs.insert((module, key.to_string()), vec![0.3 + 0.1 * i as f32]);
             }
             h.apply("notes", ops).unwrap();
-            let ops = sat_modules::patch(h.doc(), &PortRef::new(eu, "notes"), &PortRef::new(arp, "in"), None);
+            let ops = sat_modules::wires::chain_ops(h.doc(), eu, arp, "");
             h.apply("cable", ops.unwrap()).unwrap();
             demo.doc = h.doc().clone();
             mod_knob = Some((eu, "hits"));
@@ -733,29 +734,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let track = demo.doc.clips[&demo.selected].track;
         let zone = demo.doc.tracks[&track].instrument_zone.unwrap();
         let mut h = sat_doc::History::new(demo.doc.clone(), 4);
-        let entry = sat_modules::note_entry(h.doc(), track).expect("an instrument that takes notes");
-        // the control modules in a row, the instrument after them
-        let (x0, y0) = h.doc().modules[&entry].pos;
+        let entries = sat_modules::wires::entries(h.doc(), track);
+        // the control modules in a row under the instrument
+        let pos = entries.iter().map(|(_, to)| h.doc().modules[&to.module].pos);
+        let (x0, y0) = pos.fold((f32::MAX, f32::MIN), |a, p| (a.0.min(p.0), a.1.max(p.1)));
+        let y0 = y0 + 330.0;
         let add = |h: &mut sat_doc::History, kind: &str, i: f32, row: f32| {
             let (id, op) = sat_modules::add_module(h.doc(), zone, kind, (x0 + 240.0 * i, y0 + 250.0 * row));
             h.apply("add", [op]).unwrap();
             id
         };
-        h.apply("move", [Op::MoveModule { id: entry, pos: (x0 + 240.0 * 3.0, y0) }]).unwrap();
         let rnd = add(&mut h, ins::RANDOM, 0.0, 0.0);
         let q = add(&mut h, ins::QUANTIZE, 1.0, 0.0);
         let lfo = add(&mut h, ins::LFO, 1.0, 1.0);
-        let cn = add(&mut h, ins::CV_TO_NOTES, 2.0, 0.0);
         let set =
             |m, p: &str, value| Op::SetValue { target: ParamTarget::Module { module: m, param: p.into() }, value };
         h.apply("knobs", [set(lfo, "rate", 6.0), set(lfo, "wave", 3.0), set(q, "transpose", -24.0)]).unwrap();
-        for (a, pa, b, pb) in [
-            (lfo, "uni", cn, "gate"),
-            (rnd, "step", q, "pitch"),
-            (q, "out", cn, "pitch"),
-            (cn, "notes", entry, "notes"),
-        ] {
-            if let Some(ops) = sat_modules::patch(h.doc(), &PortRef::new(a, pa), &PortRef::new(b, pb), None) {
+        let mut cables = vec![(PortRef::new(rnd, "step"), PortRef::new(q, "pitch"))];
+        cables.extend(entries.into_iter().filter_map(|(sig, to)| match sig {
+            sat_modules::wires::Sig::Pitch => Some((PortRef::new(q, "out"), to)),
+            sat_modules::wires::Sig::Gate => Some((PortRef::new(lfo, "uni"), to)),
+            sat_modules::wires::Sig::Vel => None,
+        }));
+        for (from, to) in cables {
+            if let Some(ops) = sat_modules::patch(h.doc(), &from, &to, None) {
                 h.apply("cable", ops).unwrap();
             }
         }
@@ -887,9 +889,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             (t.source_zone.unwrap(), t.instrument_zone.unwrap())
         };
         let mut h = sat_doc::History::new(demo.doc.clone(), 4);
-        let entry = sat_modules::note_entry(h.doc(), track).expect("an instrument that takes notes");
+        let entry = sat_modules::wires::entries(h.doc(), track).swap_remove(0).1;
         let old = sat_modules::clip_sources(h.doc(), clip);
-        let (x0, y0) = h.doc().modules[&entry].pos;
+        let (x0, y0) = h.doc().modules[&entry.module].pos;
         // a euclid plays the clip, an lfo moves its pulses
         let at = old.first().map_or((0.0, 0.0), |m| h.doc().modules[m].pos);
         let (euclid, op) = sat_modules::add_module(h.doc(), src, sat_modules::EUCLID, (at.0, at.1 + 240.0));
@@ -897,11 +899,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut ops = sat_modules::play_ops(h.doc(), track, euclid, clip);
         ops.extend(old.into_iter().flat_map(|m| sat_modules::unplug_ops(h.doc(), m)));
         h.apply("play", ops).unwrap();
-        if let Some(ops) =
-            sat_modules::patch(h.doc(), &PortRef::new(euclid, "notes"), &PortRef::new(entry, "notes"), None)
-        {
-            h.apply("cable", ops).unwrap();
-        }
         let (lfo, op) = sat_modules::add_module(h.doc(), zone, ins::LFO, (x0, y0 + 330.0));
         h.apply("lfo", [op]).unwrap();
         let set =
@@ -913,7 +910,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         demo.doc = h.doc().clone();
     }
     if std::env::var_os("SAT_OWN").is_some() {
-        use sat_doc::{Op, ParamTarget, PortRef};
+        use sat_doc::{Op, ParamTarget};
         let clip = demo.selected;
         let track = demo.doc.clips[&clip].track;
         let src = demo.doc.tracks[&track].source_zone.unwrap();
@@ -933,7 +930,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             |p: &str, value| Op::SetValue { target: ParamTarget::Module { module: euclid, param: p.into() }, value };
         ops.extend([set("hits", 5.0), set("steps", 16.0)]);
         h.apply("arp", ops).unwrap();
-        assert_eq!(sat_modules::clip_sources(h.doc(), clip), [PortRef::new(arp, "notes").module]);
+        assert_eq!(sat_modules::clip_sources(h.doc(), clip), [arp]);
         demo.doc = h.doc().clone();
     }
     if std::env::var_os("SAT_LAYERS").is_some() {
@@ -943,7 +940,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let zone = demo.doc.tracks[&track].instrument_zone.unwrap();
         let mut h = sat_doc::History::new(demo.doc.clone(), 4);
         let first = h.doc().modules_on(zone).find(|m| m.kind == ins::SAMPLER).expect("a sampler").clone();
-        let src = sat_modules::feeds(h.doc(), track)[0];
+        let src = sat_modules::clip_sources(h.doc(), demo.selected)[0];
         let (x0, y0) = first.pos;
         let mut all = vec![first.id];
         for (i, name) in ["low", "high"].into_iter().enumerate() {
@@ -986,14 +983,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let old: Vec<Op> =
             h.doc().cables.values().filter(|k| k.to.module == first.id).map(|k| Op::Disconnect { id: k.id }).collect();
         h.apply("unplug", old).unwrap();
-        if let Some(ops) = sat_modules::patch(h.doc(), &PortRef::new(src, "notes"), &PortRef::new(split, "notes"), None)
-        {
-            h.apply("cable", ops).unwrap();
-        }
+        let mut cables = ["pitch", "gate"].map(|p| (PortRef::new(src, p), PortRef::new(split, p))).to_vec();
         for (i, m) in all.iter().copied().enumerate() {
-            let out = (i + 1).to_string();
-            if let Some(ops) = sat_modules::patch(h.doc(), &PortRef::new(split, &out), &PortRef::new(m, "notes"), None)
-            {
+            cables.push((PortRef::new(src, "pitch"), PortRef::new(m, "pitch")));
+            cables.push((PortRef::new(split, (i + 1).to_string()), PortRef::new(m, "gate")));
+        }
+        for (from, to) in cables {
+            if let Some(ops) = sat_modules::patch(h.doc(), &from, &to, None) {
                 h.apply("cable", ops).unwrap();
             }
         }

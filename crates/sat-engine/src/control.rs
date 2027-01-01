@@ -94,7 +94,7 @@ fn phase(mode: f32, x: f32, a: f32, st: &mut ModState) -> f32 {
 
 /// The next sample of a control module: `ins(j, d)` reads input `j` (`d`
 /// with nothing cabled), `cabled` says which are, `aux` is the module's own
-/// memory, `k` the sample in `now` and `pitch` the voice's note.
+/// memory, `k` the sample in `now`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step(
     kind: VKind,
@@ -105,13 +105,12 @@ pub(crate) fn step(
     cabled: impl Fn(usize) -> bool,
     now: &SongAt,
     k: usize,
-    pitch: f32,
     sr: f32,
 ) -> [f32; 4] {
     match kind {
         VKind::Math => [math(p[0], ins(0, 0.0), ins(1, p[1])), 0.0, 0.0, 0.0],
         VKind::Ladder => {
-            let oct = ins(1, 0.0) * p[3] * 5.0 + (pitch - 60.0) / 12.0 * p[4];
+            let oct = ins(1, 0.0) * p[3] * 5.0 + (ins(2, 60.0) - 60.0) / 12.0 * p[4];
             let mode = p[0].round() as usize;
             [color::ladder(aux, ins(0, 0.0), p[1] * oct.exp2(), p[2], p[5], mode, sr), 0.0, 0.0, 0.0]
         }
@@ -363,9 +362,7 @@ mod tests {
         let song = Transport { playing: 1, bpm: 120.0, ..Transport::default() };
         let now = Transport::default().follow(&song, 0, 1000.0);
         let read = |k: usize| move |j: usize, d: f32| ins[j].map_or(d, |v| v.get(k).copied().unwrap_or(0.0));
-        (0..frames)
-            .map(|k| step(kind, &mut st, &mut aux, &p, read(k), |j| ins[j].is_some(), &now, k, 60.0, 1000.0))
-            .collect()
+        (0..frames).map(|k| step(kind, &mut st, &mut aux, &p, read(k), |j| ins[j].is_some(), &now, k, 1000.0)).collect()
     }
 
     /// A signal that is up in the given ranges.

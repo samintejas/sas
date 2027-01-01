@@ -938,7 +938,7 @@ fn beside(m: &Module) -> bool {
 
 /// Is a side's only port named? (Not when its colour says it all.)
 fn named_port(key: &str) -> bool {
-    !matches!(key, "in" | "out" | "notes" | "env")
+    !matches!(key, "in" | "out" | "env")
 }
 
 /// The room left and right of a card's face for its ports' names.
@@ -1559,7 +1559,7 @@ pub fn layout(
         let kind = sat_modules::ports(&doc.modules[&pr.module].kind)
             .iter()
             .find(|s| s.key == pr.port)
-            .map_or(PortKind::Notes, |s| s.kind);
+            .map_or(PortKind::Mod, |s| s.kind);
         Some((p, kind))
     };
     let wires = spans
@@ -2095,8 +2095,8 @@ impl PatchLayout {
     }
 
     /// The input port nearest `pt` within grabbing distance (for dropping a
-    /// cable), of those a cable carrying `kind` fits into if given.
-    pub fn input_near(&self, doc: &Document, pt: Point, kind: Option<PortKind>) -> Option<(ModuleId, &'static str)> {
+    /// cable).
+    pub fn input_near(&self, pt: Point) -> Option<(ModuleId, &'static str)> {
         let pt = self.to_world(pt);
         let grab = PORT_GRAB * 2.0 / self.zoom.min(1.0);
         self.cards
@@ -2109,7 +2109,6 @@ impl PatchLayout {
             })
             .map(|(m, k, p)| (m, k, (p - pt).hypot()))
             .filter(|(_, _, d)| *d <= grab)
-            .filter(|(m, k, _)| kind.is_none_or(|have| have.fits(port_kind(doc, *m, k))))
             .min_by(|a, b| a.2.total_cmp(&b.2))
             .map(|(m, k, _)| (m, k))
     }
@@ -2125,13 +2124,12 @@ pub fn port_kind(doc: &Document, module: ModuleId, port: &str) -> PortKind {
     doc.modules
         .get(&module)
         .and_then(|m| sat_modules::ports(&m.kind).iter().find(|s| s.key == port))
-        .map_or(PortKind::Notes, |s| s.kind)
+        .map_or(PortKind::Mod, |s| s.kind)
 }
 
 /// The colour of a cable or port.
 pub fn port_color(th: &Theme, k: PortKind) -> Rgba {
     match k {
-        PortKind::Notes => th.c.accent_warning,
         PortKind::Audio => th.instrument,
         PortKind::Mod => th.modulation,
     }
@@ -2383,7 +2381,8 @@ pub fn draw(
             match (fcol, chain.is_empty() || !in_source) {
                 (Some(fc), false) => {
                     // a source's notes into the instrument count when it plays
-                    let into = chain.contains(&k.to.module) || k.to.port == "notes";
+                    let into =
+                        chain.contains(&k.to.module) || doc.modules.get(&k.to.module).is_some_and(|m| m.zone == k.zone);
                     if into && chain.contains(&k.from.module) {
                         p.cable(w.from, w.to, 3.5, fc.alpha(0.35), false);
                         p.cable(w.from, w.to, 2.0, col, w.kind == PortKind::Mod);
@@ -2790,8 +2789,7 @@ pub fn kind_color(kind: ZoneKind) -> Rgba {
 /// own, but what only works on notes looks like the other note modules
 /// wherever it sits.
 pub fn color_zone(kind: &str, zone: ZoneKind) -> ZoneKind {
-    use sat_modules::instrument::{CV_TO_NOTES, NOTE_SPLIT};
-    if matches!(kind, NOTE_SPLIT | CV_TO_NOTES) { ZoneKind::Source } else { zone }
+    if kind == sat_modules::instrument::NOTE_SPLIT { ZoneKind::Source } else { zone }
 }
 
 /// The zone a module kind goes in.

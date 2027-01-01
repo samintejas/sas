@@ -419,7 +419,7 @@ pub fn scale_after(doc: &Document, source: ModuleId, clip: Option<sat_doc::ClipI
         let mut next: Vec<&Module> = doc
             .cables
             .values()
-            .filter(|k| k.from.module == seen[i] && k.from.port == crate::NOTES_OUT.key)
+            .filter(|k| k.from.module == seen[i])
             .filter_map(|k| doc.modules.get(&k.to.module))
             .filter(|m| crate::notefx::is_processor(&m.kind) && !seen.contains(&m.id))
             .collect();
@@ -590,11 +590,12 @@ mod tests {
             .map(|(t, p)| crate::step_note(Ticks(t), Ticks(120), p, 0.8))
             .into_iter()
             .collect();
-        let cable = Op::Connect {
-            id: sat_doc::CableId::new(),
-            from: sat_doc::PortRef::new(roll, "notes"),
-            to: sat_doc::PortRef::new(fx, "in"),
-        };
+        let (src, ins) = (h.doc().tracks[&id].source_zone, h.doc().tracks[&id].instrument_zone.unwrap());
+        assert_eq!(src, Some(zone));
+        let (_, op) = crate::add_module(h.doc(), ins, crate::instrument::SAMPLER, (0.0, 0.0));
+        h.apply("plays", [op]).unwrap();
+        let mut cables = crate::wires::chain_ops(h.doc(), roll, fx, "").unwrap();
+        cables.extend(crate::feed_ops(h.doc(), id, fx));
         let add = Op::AddClip {
             id: clip,
             track: id,
@@ -604,14 +605,10 @@ mod tests {
             looped: true,
             seed: 1,
         };
+        h.apply("cables", cables).unwrap();
         h.apply(
             "clip",
-            [
-                cable,
-                add,
-                Op::WritePattern { module: roll, clip, notes },
-                Op::SetClipSource { clip, module: fx, on: true },
-            ],
+            [add, Op::WritePattern { module: roll, clip, notes }, Op::SetClipSource { clip, module: fx, on: true }],
         )
         .unwrap();
         Track { roll, fx, clip }

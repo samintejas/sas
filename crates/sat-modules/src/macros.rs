@@ -120,7 +120,7 @@ mod tests {
         for op in ops {
             apply(&mut doc, op).unwrap();
         }
-        let filter = ids[2];
+        let filter = ids[1];
         let before = value(&doc, filter, "cutoff").unwrap();
         let (i, ops) = learn(&doc, filter, "cutoff").unwrap();
         assert_eq!(i, 0);

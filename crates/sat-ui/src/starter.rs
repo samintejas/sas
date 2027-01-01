@@ -196,8 +196,7 @@ mod tests {
             assert!(doc.slots.values().any(|c| *c == clip));
             assert_eq!(doc.tracks[&t].name, s.name);
             // what made the notes reaches the instrument
-            let entry = sat_modules::note_entry(&doc, t).unwrap();
-            assert!(!sat_modules::feeds(&doc, t).is_empty() && doc.modules.contains_key(&entry));
+            assert!(!sat_modules::feeds(&doc, t).is_empty(), "{}", s.name);
             // all of its macros found their knob, and made nothing jump
             let on = |z: Option<sat_doc::ZoneId>| z.map_or(0, |z| doc.zones[&z].slots.len());
             let track = &doc.tracks[&t];

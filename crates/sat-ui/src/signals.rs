@@ -6,8 +6,8 @@
 //! A control signal is drawn over a length of the song, always in the same
 //! place: what comes round with the song stands still while a line passes
 //! over it. Or each new note starts the picture over. Sound shows as its
-//! spectrum, its level or a standing wave, and notes as the clip's notes with
-//! where it is playing. In an instrument every note has signals of its own:
+//! spectrum, its level or a standing wave, and the pitch, gate and velocity
+//! of notes as the clip has them, with where it is playing. In an instrument every note has signals of its own:
 //! the newest note's show. [`Look`] says which of these, and a frozen scope
 //! stays as it is.
 
@@ -15,6 +15,7 @@ use sat_doc::*;
 use sat_dsp::sync::SongAt;
 use sat_engine::Probe;
 use sat_modules::signals::{Look, SPANS, STARTS, VIEWS};
+use sat_modules::wires::{self, Sig};
 use sat_modules::{PortKind, instrument as ins, signals};
 use sat_theme::{Rgba, Theme};
 use vello::kurbo::{Point, Rect};
@@ -174,8 +175,8 @@ pub fn looked_at(doc: &Document, patch: Option<&patch::PatchLayout>, panel: Opti
         .into_iter()
         .chain(tiles)
         .chain(pinned)
-        // notes are drawn from the clip
-        .filter(|p| patch::port_kind(doc, p.module, &p.port) != PortKind::Notes)
+        // what notes make is drawn from the clip
+        .filter(|p| notes_from(doc, p).is_none())
         .map(signals::port_key)
         .collect();
     keys.sort_unstable();
@@ -223,9 +224,13 @@ pub fn tiles(
     }
     let on = on_screen(card.rect);
     let w = on.width().clamp(TILES_W.0, TILES_W.1).min(canvas.width());
-    let kinds: Vec<PortKind> = ins.iter().chain(&outs).map(|(p, _)| patch::port_kind(doc, p.module, &p.port)).collect();
-    let set = kinds.iter().any(|k| *k != PortKind::Notes);
-    let foot = if set { HEAD_H } else { 0.0 };
+    let kinds: Vec<PortKind> = ins
+        .iter()
+        .chain(&outs)
+        .filter(|(p, _)| notes_from(doc, p).is_none())
+        .map(|(p, _)| patch::port_kind(doc, p.module, &p.port))
+        .collect();
+    let foot = if kinds.is_empty() { 0.0 } else { HEAD_H };
     let tiles_h = rows as f64 * TILE_H;
     let h = tiles_h + foot;
     let x = (on.center().x - w / 2.0).clamp(canvas.x0, (canvas.x1 - w).max(canvas.x0));
@@ -349,7 +354,6 @@ pub fn reading(doc: &Document, port: &PortRef, live: &LiveMods) -> String {
     let Some(s) = live.signal(port) else { return String::new() };
     let seen = seen(port, s, live);
     match patch::port_kind(doc, port.module, &port.port) {
-        PortKind::Notes => String::new(),
         PortKind::Audio => seen.say(|| {
             // NaN never wins a comparison
             let peak = s.last(8192).iter().fold(0.0f32, |a, v| a.max(v.abs()));
@@ -385,8 +389,10 @@ pub fn draw(
     let kind = patch::port_kind(doc, port.module, &port.port);
     let col = patch::port_color(th, kind);
     p.rect(r, th.c.bg_well);
+    if let Some(row) = notes_from(doc, port) {
+        return p.clip(r, |p| roll(p, th, doc, &row, clip, live, col, r));
+    }
     p.clip(r, |p| match (kind, live.signal(port)) {
-        (PortKind::Notes, _) => roll(p, th, doc, port, clip, live, col, r),
         (_, None) => quiet(p, th, "", r),
         (PortKind::Audio, Some(s)) => sound(p, th, s, seen(port, s, live), look, col, r),
         (PortKind::Mod, Some(s)) => {
@@ -571,43 +577,60 @@ fn control(p: &mut Painter<'_>, th: &Theme, s: &Probe, both: bool, pitch: bool, 
     }
 }
 
-/// The module whose notes `port` hands on, and the pitches it lets through.
-fn notes_from(doc: &Document, port: &PortRef) -> Option<(ModuleId, (u8, u8))> {
+/// What of which notes an output carries.
+struct Row {
+    module: ModuleId,
+    ring: Option<usize>,
+    sig: Sig,
+    /// The pitches it lets through.
+    keys: (u8, u8),
+}
+
+/// The notes `port` carries a signal of, if they are known ahead: a note
+/// module's, straight or through note splits, that no clock steps and no
+/// signal moves.
+fn notes_from(doc: &Document, port: &PortRef) -> Option<Row> {
     let (mut port, mut keys) = (port.clone(), (0, 127));
     // splits can follow each other; a loop of them ends here
     for _ in 0..8 {
         let m = doc.modules.get(&port.module)?;
         if m.kind != ins::NOTE_SPLIT {
-            let source = doc.zones.get(&m.zone).is_some_and(|z| z.kind == ZoneKind::Source);
-            return source.then_some((m.id, keys));
+            let sig = Sig::of(&port.port).filter(|_| sat_modules::gives_notes(&m.kind))?;
+            let set = m.clip.is_none_or(|c| sat_modules::live::knobs(doc, c, m.id).is_empty());
+            let row = Row { module: m.id, ring: wires::ring_of(&port.port), sig, keys };
+            return (set && sat_modules::clocked::clocked_by(doc, m.id).is_none()).then_some(row);
         }
         let (lo, hi) = ins::split_range(m, &port.port)?;
         keys = (lo.max(keys.0), hi.min(keys.1));
-        port = signals::into(doc, m.id, "notes")?;
+        port = signals::into(doc, m.id, "gate")?;
     }
     None
 }
 
+/// Draws the pitch of the clip's notes as lines over its length, a gate as
+/// blocks as high as the notes are strong, and velocities as steps.
 #[allow(clippy::too_many_arguments)]
 fn roll(
     p: &mut Painter<'_>,
     th: &Theme,
     doc: &Document,
-    port: &PortRef,
+    row: &Row,
     clip: Option<ClipId>,
     live: &LiveMods,
     col: Rgba,
     r: Rect,
 ) {
-    let Some((m, keys)) = notes_from(doc, port) else { return quiet(p, th, "played live", r) };
+    let (m, keys) = (row.module, row.keys);
     let track = doc.modules.get(&m).and_then(|m| doc.zones.get(&m.zone)).map(|z| z.track);
-    let playing = track.and_then(|t| live.playing.get(&t)).copied();
+    // (a module of another clip than the one that plays shows its own)
+    let own = doc.modules.get(&m).and_then(|m| m.clip);
+    let playing = track.and_then(|t| live.playing.get(&t)).copied().filter(|p| own.is_none_or(|c| c == p.0));
     let shown = match playing {
         Some((c, ..)) => Some(c),
         None => patch::preview_clip(doc, m, clip),
     };
     let Some(clip) = shown.and_then(|c| doc.clips.get(&c)) else { return quiet(p, th, "no notes", r) };
-    let mut notes = sat_modules::effective_notes_at(doc, m, clip.id, playing.map_or(0, |p| p.2));
+    let mut notes = sat_modules::ring_notes_at(doc, m, row.ring, clip.id, playing.map_or(0, |p| p.2));
     notes.retain(|n| (keys.0..=keys.1).contains(&n.pitch));
     if notes.is_empty() {
         return quiet(p, th, "no notes", r);
@@ -616,12 +639,31 @@ fn roll(
     let span = (hi - lo).max(4) as f64;
     let x = |t: i64| r.x0 + 3.0 + t as f64 / clip.length.0.max(1) as f64 * (r.width() - 6.0);
     let now = playing.map(|(_, t, _)| t.0);
-    for n in &notes {
+    let foot = r.y1 - 4.0;
+    for (i, n) in notes.iter().enumerate() {
         let (a, b) = (n.start.0, n.start.0 + n.len.0);
         let on = now.is_some_and(|t| (a..b).contains(&t));
-        let y = r.y1 - 5.0 - (n.pitch - lo) as f64 / span * (r.height() - 10.0);
         let ink = if on { th.c.text_max } else { col };
-        p.rect(Rect::new(x(a), y - 1.0, x(b).max(x(a) + 2.0) - 0.5, y + 1.0), ink);
+        let high = foot - n.velocity.clamp(0.0, 1.0) as f64 * (r.height() - 9.0);
+        let wide = |y0: f64, y1: f64, b: i64| Rect::new(x(a), y0, x(b).max(x(a) + 2.0) - 0.5, y1);
+        match row.sig {
+            Sig::Pitch => {
+                let y = r.y1 - 5.0 - (n.pitch - lo) as f64 / span * (r.height() - 10.0);
+                p.rect(wide(y - 1.0, y + 1.0, b), ink);
+            }
+            Sig::Gate => {
+                p.rect(wide(high, foot, b), ink.alpha(0.25));
+                p.rect(wide(high - 1.0, high + 1.0, b), ink);
+            }
+            // (it stays until the next)
+            Sig::Vel => {
+                let next = notes[i..].iter().map(|m| m.start.0).find(|s| *s > a).unwrap_or(clip.length.0);
+                p.rect(wide(high - 1.0, high + 1.0, next.max(a)), ink);
+            }
+        }
+    }
+    if row.sig == Sig::Gate {
+        p.hline(r.x0 + 3.0, r.x1 - 3.0, foot, th.c.border_default);
     }
     if let Some(t) = now {
         p.vline(x(t).round(), r.y0, r.y1, th.c.accent_primary);
@@ -694,7 +736,7 @@ mod tests {
         assert_eq!(parts(&[PortKind::Mod], look, 300.0), [Span, Start, Freeze]);
         assert_eq!(parts(&[PortKind::Audio], look, 300.0), [View, Freeze]);
         assert_eq!(parts(&[PortKind::Audio], View.set(look, 1), 300.0), [View, Span, Start, Freeze]);
-        assert!(parts(&[PortKind::Notes], look, 300.0).is_empty());
+        assert!(parts(&[], look, 300.0).is_empty());
         assert_eq!(parts(&[PortKind::Mod], look, 30.0), [Freeze]);
     }
 }

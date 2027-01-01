@@ -15,7 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use sat_doc::sat_time::{PPQ, Ticks};
 use sat_doc::*;
 use sat_modules::PIANO_ROLL;
+use sat_modules::clocked::{CLOCK, RESET};
 use sat_modules::notefx::{CHORD, GROOVE, SCALE, TRANSPOSE, VELOCITY};
+use sat_modules::wires::{self, Heard, Sig};
 
 use crate::arrange_edit::{Batch, crop, cut_points, level_at, with_room};
 use crate::session::ColKey;
@@ -138,16 +140,6 @@ fn written(doc: &Document, ps: &[Placement], start: Ticks, end: Ticks) -> Option
     Some((id, ops))
 }
 
-/// Where the notes of source `m` go: the instruments it is cabled to.
-fn goes_to(doc: &Document, m: ModuleId) -> BTreeSet<PortRef> {
-    let ins = |p: &PortRef| {
-        let zone = doc.modules.get(&p.module).and_then(|m| doc.zones.get(&m.zone));
-        zone.is_some_and(|z| z.kind == ZoneKind::Instrument)
-    };
-    let cables = doc.cables.values().filter(|k| k.from.module == m);
-    cables.filter(|k| ins(&k.to)).map(|k| k.to.clone()).collect()
-}
-
 /// The piano roll at the head of source `m`'s chain, if the chain shapes
 /// every note by itself, so that joining clips in front of it changes
 /// nothing: a groove also has to find its bars where they were.
@@ -163,8 +155,8 @@ fn plain_roll(doc: &Document, m: ModuleId, on_bars: bool) -> Option<ModuleId> {
     (keeps && kind(roll) == PIANO_ROLL).then_some(*roll)
 }
 
-/// A piece, and a source that plays in it.
-type Part = (Placement, ModuleId);
+/// A piece, and a row of notes that play in it.
+type Part = (Placement, Heard);
 
 /// The notes these modules play in their pieces, from `start`. A note cut
 /// between two pieces of the same notes that still follow on is whole again.
@@ -174,16 +166,16 @@ fn heard(doc: &Document, ps: &[Part], start: Ticks) -> Vec<Note> {
     let mut open: Vec<usize> = Vec::new();
     let mut at = start;
     for (p, m) in ps {
-        let (c, m) = (&doc.clips[&p.clip], *m);
-        let reseeds = sat_modules::reseeds(doc, m);
+        let c = &doc.clips[&p.clip];
+        let reseeds = m.reseeds(doc);
         let shift = p.start - start;
         let ends = std::mem::take(&mut open);
         let cycles = if c.looped { (p.offset.0 + p.length.0 - 1).max(0) / c.length.0.max(1) + 1 } else { 1 };
         let first = sat_modules::dice::first_pass(doc, p);
-        let mut notes = sat_modules::effective_notes_at(doc, m, c.id, first);
+        let mut notes = m.notes_at(doc, c.id, first);
         for k in 0..cycles {
             if reseeds && k > 0 {
-                notes = sat_modules::effective_notes_at(doc, m, c.id, first + k as u64);
+                notes = m.notes_at(doc, c.id, first + k as u64);
             }
             for h in notes.iter().filter_map(|n| sat_modules::in_window(n, c.length, k, p.offset, p.length)) {
                 let whole = ends.iter().copied().find(|i| {
@@ -220,32 +212,33 @@ fn heard(doc: &Document, ps: &[Part], start: Ticks) -> Vec<Note> {
 
 /// Whether the chains of `a` and `b` shape notes the same way in their
 /// clips: the same modules, set the same.
-fn alike(doc: &Document, a: Part, b: Part) -> bool {
-    let set = |(p, m): Part| -> Vec<_> {
+fn alike(doc: &Document, a: &Part, b: &Part) -> bool {
+    let set = |(p, h): &Part| -> Vec<_> {
         let thru = &doc.clips[&p.clip].thru;
-        let mods = sat_modules::chain(doc, m).into_iter().filter_map(|m| doc.modules.get(&m));
+        let mods = sat_modules::chain(doc, h.module).into_iter().filter_map(|m| doc.modules.get(&m));
         mods.map(|m| (sat_modules::macros::resolved(doc, m).params, m.kind.clone(), thru.contains(&m.id))).collect()
     };
-    a.1 == b.1 && a.0.clip == b.0.clip || set(a) == set(b)
+    a.1.module == b.1.module && a.0.clip == b.0.clip || set(a) == set(b)
 }
 
 /// Ops that write what these pieces play into the new clip `clip`.
 fn write_notes(doc: &Document, ps: &[Placement], start: Ticks, clip: ClipId) -> Option<Vec<Op>> {
     let first = &doc.clips[&ps.first()?.clip];
     let zone = doc.tracks.get(&first.track)?.source_zone?;
-    // what plays, by which instruments hear it; where several sources of a
-    // clip do, the first of each piece go together, and so on
-    let mut groups: BTreeMap<BTreeSet<PortRef>, Vec<Vec<Part>>> = BTreeMap::new();
+    // what plays, by where its pitch, gate and velocity go; where several
+    // rows of a clip go to the same, the first of each piece go together,
+    // and so on
+    type To = Vec<(Sig, PortRef)>;
+    let mut groups: BTreeMap<To, Vec<Vec<Part>>> = BTreeMap::new();
     for p in ps {
-        let mut n: BTreeMap<BTreeSet<PortRef>, usize> = BTreeMap::new();
-        for m in sat_modules::clip_sources(doc, p.clip) {
-            let to = goes_to(doc, m);
-            let i = n.entry(to.clone()).or_default();
-            let g = groups.entry(to).or_default();
+        let mut n: BTreeMap<To, usize> = BTreeMap::new();
+        for h in wires::heard(doc, p.clip) {
+            let i = n.entry(h.to.clone()).or_default();
+            let g = groups.entry(h.to.clone()).or_default();
             if g.len() == *i {
                 g.push(Vec::new());
             }
-            g[*i].push((*p, m));
+            g[*i].push((*p, h));
             *i += 1;
         }
     }
@@ -258,15 +251,24 @@ fn write_notes(doc: &Document, ps: &[Placement], start: Ticks, clip: ClipId) -> 
     let heads: Vec<ModuleId> = sat_modules::clip_sources(doc, first.id).into_iter().filter_map(head).collect();
     let kept = |parts: &Vec<Vec<Part>>| -> Option<(ModuleId, ModuleId)> {
         let [parts] = &parts[..] else { return None };
-        let lead = parts.first().filter(|(p, m)| p.clip == first.id && own.contains(m))?;
-        let roll = plain_roll(doc, lead.1, on_bars)?;
+        let lead = parts.first().filter(|(p, h)| p.clip == first.id && own.contains(&h.module))?;
+        // (all its signals its own)
+        let whole = |(_, h): &Part| (h.ring, h.pitch, h.vel) == (None, None, None);
+        let roll = plain_roll(doc, lead.1.module, on_bars).filter(|_| parts.iter().all(whole))?;
         let alone = heads.iter().filter(|h| **h == roll).count() == 1;
-        (alone && parts.iter().all(|x| alike(doc, *lead, *x))).then_some((lead.1, roll))
+        (alone && parts.iter().all(|x| alike(doc, lead, x))).then_some((lead.1.module, roll))
     };
     let keep: Vec<(ModuleId, ModuleId)> = groups.values().filter_map(&kept).collect();
     // the first clip's modules that are still heard: those chains, and what
     // moves the instrument
-    let signals = sat_modules::own::signals(doc, &own);
+    // (not what only says the pitch or velocity of notes written down here)
+    let beside = |h: &Heard| [h.pitch, h.vel].into_iter().flatten();
+    let beside: BTreeSet<ModuleId> = wires::heard(doc, first.id).iter().flat_map(beside).collect();
+    let moves = |m: &ModuleId| {
+        doc.mod_routes.values().any(|r| r.from.module == *m || r.via.as_ref().is_some_and(|v| v.module == *m))
+            || doc.cables_on(zone).any(|k| k.from.module == *m && [CLOCK, RESET].contains(&k.to.port.as_str()))
+    };
+    let signals = sat_modules::own::signals(doc, &own).into_iter().filter(|m| !beside.contains(m) || moves(m));
     let stay: BTreeSet<ModuleId> =
         keep.iter().map(|k| k.0).chain(signals).flat_map(|m| sat_modules::chain(doc, m)).collect();
     let mut batch = Batch::new(doc);
@@ -296,16 +298,21 @@ fn write_notes(doc: &Document, ps: &[Placement], start: Ticks, clip: ClipId) -> 
         // written into a roll that plays to the same instruments
         let mut notes: Vec<Note> = parts.iter().flat_map(|v| heard(doc, v, start)).collect();
         notes.sort_by_key(|n| (n.start, n.pitch));
-        for (_, m) in parts.iter().flatten().filter(|(p, m)| p.clip == first.id && stay.contains(m)) {
-            let ops = sat_modules::unplug_ops(batch.doc(), copy_of(*m, clip));
-            batch.push(ops);
+        for (_, h) in parts.iter().flatten().filter(|(p, _)| p.clip == first.id) {
+            for m in [Some(h.module), h.pitch, h.vel].into_iter().flatten().filter(|m| stay.contains(m)) {
+                let ops = sat_modules::unplug_ops(batch.doc(), copy_of(m, clip));
+                batch.push(ops);
+            }
         }
         let d = batch.doc();
         let pos = crate::patch::free_pos(d, zone, Some(clip));
         let (roll, add) = sat_modules::add_module_in(d, zone, PIANO_ROLL, pos, Some(clip));
-        let from = PortRef::new(roll, "notes");
         let mut ops = vec![add, Op::SetModuleClip { module: roll, clip: Some(clip) }];
-        ops.extend(to.iter().map(|to| Op::Connect { id: CableId::new(), from: from.clone(), to: to.clone() }));
+        ops.extend(to.iter().map(|(sig, to)| Op::Connect {
+            id: CableId::new(),
+            from: PortRef::new(roll, sig.port()),
+            to: to.clone(),
+        }));
         ops.push(Op::WritePattern { module: roll, clip, notes: notes.into() });
         batch.push(ops);
     }
@@ -642,6 +649,57 @@ mod tests {
             Span::of(&d.placements[&place]),
             Span { start: Ticks::ZERO, offset: Ticks::ZERO, length: Ticks(BAR * 5) }
         );
+    }
+
+    #[test]
+    fn each_ring_of_a_euclid_joins_into_what_it_played() {
+        use sat_modules::{EUCLID, euclid, instrument::BASS_808};
+        let mut doc = Document::new(1);
+        let (track, add) = Op::add_track("drums", None, 0);
+        apply(&mut doc, add).unwrap();
+        let t = doc.tracks[&track].clone();
+        let (eu, op) = sat_modules::add_module(&doc, t.source_zone.unwrap(), EUCLID, (0.0, 0.0));
+        apply(&mut doc, op).unwrap();
+        doc = run(&doc, euclid::add_lane(&doc, eu, 55, 5).unwrap());
+        let (clip, name) = (ClipId::new(), "drums".to_string());
+        let length = Ticks(BAR);
+        let mut ops = vec![
+            Op::AddClip { id: clip, track, name, color: Color(1), length, looped: true, seed: 1 },
+            Op::SetModuleClip { module: eu, clip: Some(clip) },
+        ];
+        for (ring, y) in [("1", 0.0), ("2", 300.0)] {
+            let (m, op) = sat_modules::add_module(&doc, t.instrument_zone.unwrap(), BASS_808, (0.0, y));
+            let cable = |from: &str, to| Op::Connect {
+                id: CableId::new(),
+                from: PortRef::new(eu, from),
+                to: PortRef::new(m, to),
+            };
+            ops.extend([op, cable(ring, "gate"), cable("pitch", "pitch")]);
+        }
+        let ids = [PlacementId::new(), PlacementId::new()];
+        for (i, id) in ids.into_iter().enumerate() {
+            ops.push(Op::AddPlacement { id, clip, start: Ticks(BAR * i as i64), offset: Ticks::ZERO, length });
+        }
+        let doc = run(&doc, ops);
+        // the notes at each input
+        let rows = |d: &Document| {
+            let mut v: BTreeMap<(Sig, PortRef), BTreeSet<(i64, u8)>> = BTreeMap::new();
+            for p in d.placements.values() {
+                for h in wires::heard(d, p.clip) {
+                    let notes = heard(d, &[(*p, h.clone())], Ticks::ZERO);
+                    for to in &h.to {
+                        v.entry(to.clone()).or_default().extend(notes.iter().map(|n| (n.start.0, n.pitch)));
+                    }
+                }
+            }
+            v
+        };
+        let before = rows(&doc);
+        let gates = before.iter().filter(|(k, _)| k.0 == Sig::Gate).map(|(_, v)| v);
+        assert_eq!(gates.collect::<BTreeSet<_>>().len(), 2, "{before:?}");
+        let (d, clip, _) = joined(&doc, &ids);
+        assert_eq!(rows(&d), before);
+        assert!(d.notes_of(clip).all(|m| m.kind == PIANO_ROLL));
     }
 
     #[test]
