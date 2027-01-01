@@ -436,16 +436,16 @@ fn auto_curve(c: Curve) -> AutoCurve {
 /// it loops, honouring offset, length and note chance.
 pub fn placement_notes(doc: &Document, p: &Placement) -> Vec<TimelineNote> {
     let mut out: Vec<TimelineNote> =
-        sat_modules::clip_sources(doc, p.clip).into_iter().flat_map(|m| placement_notes_of(doc, p, m)).collect();
+        sat_modules::wires::heard(doc, p.clip).iter().flat_map(|h| heard_notes(doc, p, h)).collect();
     // several sources merge in time order (a stable sort keeps one source's order)
     out.sort_by_key(|n| n.start);
     out
 }
 
-/// [`placement_notes`] for the notes `module` makes for the clip (which
-/// need not feed it).
-pub fn placement_notes_of(doc: &Document, p: &Placement, module: ModuleId) -> Vec<TimelineNote> {
-    passes_of(doc, p, (module, None), &Passes::placed(doc, p))
+/// [`placement_notes`] for one row of them.
+pub fn heard_notes(doc: &Document, p: &Placement, h: &sat_modules::wires::Heard) -> Vec<TimelineNote> {
+    let notes_at = |cycle| h.notes_at(doc, p.clip, cycle);
+    rolled(doc, p, h.module, h.reseeds(doc), &notes_at, &Passes::placed(doc, p))
 }
 
 /// The passes through a clip a placement plays.
@@ -471,9 +471,21 @@ fn passes_of(
     (module, ring): (ModuleId, Option<usize>),
     passes: &Passes,
 ) -> Vec<TimelineNote> {
+    let notes_at = |cycle| sat_modules::ring_notes_at(doc, module, ring, p.clip, cycle);
+    rolled(doc, p, module, sat_modules::reseeds(doc, module), &notes_at, passes)
+}
+
+/// [`passes_of`] with the notes of `module` a pass has in `notes_at`: others
+/// each time if it `reseeds`.
+fn rolled(
+    doc: &Document,
+    p: &Placement,
+    module: ModuleId,
+    reseeds: bool,
+    notes_at: &dyn Fn(u64) -> Vec<Note>,
+    passes: &Passes,
+) -> Vec<TimelineNote> {
     let Some(clip) = doc.clips.get(&p.clip) else { return Vec::new() };
-    let reseeds = sat_modules::reseeds(doc, module);
-    let notes_at = |cycle: u64| sat_modules::ring_notes_at(doc, module, ring, clip.id, cycle);
     let mut notes = notes_at(passes.first);
     let len = clip.length.0;
     let win_end = p.offset.0 + p.length.0;

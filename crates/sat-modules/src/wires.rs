@@ -406,3 +406,84 @@ pub fn tie(gate: &mut [Note], other: &[Note], put: impl Fn(&mut Note, Option<&No
         i += n;
     }
 }
+
+/// Notes a clip plays on its track's instrument: those of one gate cabled
+/// into it, with the pitch and velocity cabled in beside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Heard {
+    /// The module the gate is of.
+    pub module: ModuleId,
+    /// Only this ring of it.
+    pub ring: Option<usize>,
+    /// The module their pitch comes from, if another.
+    pub pitch: Option<ModuleId>,
+    /// The module their velocity comes from, if another.
+    pub vel: Option<ModuleId>,
+    /// The inputs all of that goes into.
+    pub to: Vec<(Sig, PortRef)>,
+}
+
+impl Heard {
+    /// The notes the `cycle`th time round `clip`.
+    pub fn notes_at(&self, doc: &Document, clip: ClipId, cycle: u64) -> Vec<Note> {
+        let mut notes = crate::ring_notes_at(doc, self.module, self.ring, clip, cycle);
+        if let Some(m) = self.pitch {
+            tie(&mut notes, &crate::effective_notes_at(doc, m, clip, cycle), |n, o| n.pitch = o.map_or(60, |o| o.pitch));
+        }
+        if let Some(m) = self.vel {
+            let other = crate::effective_notes_at(doc, m, clip, cycle);
+            tie(&mut notes, &other, |n, o| n.velocity = o.map_or(0.0, |o| o.velocity));
+        }
+        notes
+    }
+
+    /// Does what it plays differ each time round?
+    pub fn reseeds(&self, doc: &Document) -> bool {
+        [Some(self.module), self.pitch, self.vel].into_iter().flatten().any(|m| crate::reseeds(doc, m))
+    }
+}
+
+/// What `clip` plays, a row for each gate cabled into the instrument.
+pub fn heard(doc: &Document, clip: ClipId) -> Vec<Heard> {
+    let sources = clip_sources(doc, clip);
+    // the cables of its modules into the instrument, by what they carry
+    let cables: Vec<(Sig, &Cable)> = doc
+        .cables
+        .values()
+        .filter(|k| carries(doc, k) && doc.in_clip(k.from.module, clip))
+        .filter_map(|k| Some((Sig::of(&k.from.port)?, k)))
+        .collect();
+    let mut out = Vec::new();
+    for m in sources.iter().copied() {
+        let mut rings: Vec<Option<usize>> = cables
+            .iter()
+            .filter(|(s, k)| *s == Sig::Gate && k.from.module == m)
+            .map(|(_, k)| ring_of(&k.from.port))
+            .collect();
+        rings.sort_unstable();
+        rings.dedup();
+        if rings.is_empty() {
+            rings.push(None);
+        }
+        // its own, or the one other module's that says it
+        let from = |sig: Sig| {
+            let all = || cables.iter().filter(move |(s, _)| *s == sig).map(|(_, k)| k.from.module);
+            let mut others = all().filter(|x| !sources.contains(x));
+            let other = others.next().filter(|o| others.all(|x| x == *o));
+            other.filter(|_| !all().any(|x| x == m))
+        };
+        let (pitch, vel) = (from(Sig::Pitch), from(Sig::Vel));
+        for ring in rings {
+            let goes = |(s, k): &&(Sig, &Cable)| match s {
+                Sig::Gate => k.from.module == m && ring_of(&k.from.port) == ring,
+                Sig::Pitch => k.from.module == pitch.unwrap_or(m),
+                Sig::Vel => k.from.module == vel.unwrap_or(m),
+            };
+            let mut to: Vec<(Sig, PortRef)> = cables.iter().filter(goes).map(|(s, k)| (*s, k.to.clone())).collect();
+            to.sort();
+            to.dedup();
+            out.push(Heard { module: m, ring, pitch, vel, to });
+        }
+    }
+    out
+}

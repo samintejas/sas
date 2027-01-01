@@ -18,7 +18,7 @@ use sat_modules::fx::{
     TREMOLO, UTILITY,
 };
 use sat_modules::instrument::{
-    ADSR, ATTEN, BASS_808, CV_MIX, FILTER, FM_OP, FOLD, LFO, MIXER, NOTE_IN, SAMPLER, SLEW, STRING, UNISON, VCA, VCO,
+    ADSR, ATTEN, BASS_808, CV_MIX, FILTER, FM_OP, FOLD, LFO, MIXER, SAMPLER, SLEW, STRING, UNISON, VCA, VCO,
     VOICE_OUT,
 };
 
@@ -49,8 +49,9 @@ fn rnd(note: Note, chance: f32, vel_range: f32, pan_range: f32, gain_range: f32)
     Note { chance, expr: Expr { vel_range, pan_range, gain_range, ..Expr::NONE }, ..note }
 }
 
-/// A modular patch: modules (kind, position, parameter tweaks) and cables
-/// (from module index, port, to module index, port).
+/// A modular patch: modules (kind, position, parameter tweaks), numbered from
+/// 1, and cables (from module, port, to module, port); 0 is the note module
+/// that plays it.
 type Patch<'a> = (&'a [(&'a str, (f32, f32), &'a [(&'a str, f32)])], &'a [(usize, &'a str, usize, &'a str)]);
 
 struct B {
@@ -124,9 +125,11 @@ impl B {
         id
     }
 
-    /// Builds `patch` on `grid`; returns its modules' ids in order.
-    fn patch(&mut self, grid: ZoneId, (mods, cables): Patch) -> Vec<ModuleId> {
-        let ids: Vec<ModuleId> = mods.iter().map(|(k, pos, t)| self.module(grid, k, *pos, t)).collect();
+    /// Builds `patch` on `grid`, played by `source`; returns its modules' ids
+    /// in order, `source` first.
+    fn patch(&mut self, source: ModuleId, grid: ZoneId, (mods, cables): Patch) -> Vec<ModuleId> {
+        let mut ids = vec![source];
+        ids.extend(mods.iter().map(|(k, pos, t)| self.module(grid, k, *pos, t)));
         for (a, pa, b, pb) in cables {
             self.ops.push(Op::Connect {
                 id: CableId::new(),
@@ -324,7 +327,6 @@ pub struct Demo {
 /// low-pass, all of it drifting in pitch like a worn tape: vapor pads.
 const PADS: Patch = (
     &[
-        (NOTE_IN, (0.0, 0.0), &[("voices", 8.0)]),
         (LFO, (0.0, 330.0), &[("rate", 0.35), ("depth", 0.12)]),
         (CV_MIX, (196.0, 0.0), &[("g1", 1.0), ("g2", 1.0)]),
         (UNISON, (392.0, 0.0), &[("voices", 5.0), ("detune", 18.0), ("level", 0.6)]),
@@ -332,7 +334,7 @@ const PADS: Patch = (
         (MIXER, (588.0, 0.0), &[("g1", 0.0), ("g2", -3.0), ("g3", -60.0)]),
         (FILTER, (784.0, 0.0), &[("cutoff", 1400.0), ("res", 0.15), ("amount", 0.35), ("track", 0.3)]),
         (VCA, (980.0, 0.0), &[]),
-        (VOICE_OUT, (1176.0, 0.0), &[("level", -14.0)]),
+        (VOICE_OUT, (1176.0, 0.0), &[("voices", 8.0), ("level", -14.0)]),
         (ADSR, (588.0, 330.0), &[("a", 0.7), ("d", 1.6), ("s", 0.75), ("r", 1.6)]),
     ],
     &[
@@ -348,13 +350,13 @@ const PADS: Patch = (
         (0, "gate", 9, "gate"),
         (9, "env", 7, "cv"),
         (9, "env", 6, "cutoff"),
+        (0, "pitch", 6, "pitch"),
     ],
 );
 
 /// A mono lead: a hard-synced saw over a square, with glide and vibrato.
 const LEAD: Patch = (
     &[
-        (NOTE_IN, (0.0, 0.0), &[("voices", 1.0)]),
         (SLEW, (196.0, 0.0), &[("rise", 0.035), ("fall", 0.035)]),
         (LFO, (196.0, 230.0), &[("rate", 5.4), ("depth", 0.2)]),
         (CV_MIX, (392.0, 0.0), &[("g1", 1.0), ("g2", 1.0)]),
@@ -363,7 +365,7 @@ const LEAD: Patch = (
         (MIXER, (784.0, 0.0), &[("g1", 0.0), ("g2", -2.0), ("g3", -60.0)]),
         (FILTER, (980.0, 0.0), &[("cutoff", 4500.0), ("res", 0.3), ("amount", 0.35), ("track", 0.5)]),
         (VCA, (1176.0, 0.0), &[]),
-        (VOICE_OUT, (1372.0, 0.0), &[("level", -2.0)]),
+        (VOICE_OUT, (1372.0, 0.0), &[("voices", 1.0), ("level", -2.0)]),
         (ADSR, (784.0, 300.0), &[("a", 0.008), ("d", 0.4), ("s", 0.65), ("r", 0.25)]),
     ],
     &[
@@ -380,6 +382,7 @@ const LEAD: Patch = (
         (0, "gate", 10, "gate"),
         (10, "env", 8, "cv"),
         (10, "env", 7, "cutoff"),
+        (0, "pitch", 7, "pitch"),
     ],
 );
 
@@ -387,12 +390,11 @@ const LEAD: Patch = (
 /// with velocity, so soft notes are palm mutes. The amp is in the fx.
 const GUITAR: Patch = (
     &[
-        (NOTE_IN, (0.0, 0.0), &[("voices", 8.0)]),
         (STRING, (196.0, 0.0), &[("decay", 7.0), ("bright", 0.8), ("pick", 0.13), ("pluck", 1.0)]),
         (ATTEN, (196.0, 330.0), &[("amount", 1.0), ("offset", -0.6)]),
         (FILTER, (392.0, 0.0), &[("cutoff", 1500.0), ("res", 0.1), ("amount", 1.0), ("track", 0.2)]),
         (VCA, (588.0, 0.0), &[]),
-        (VOICE_OUT, (784.0, 0.0), &[("level", 0.0)]),
+        (VOICE_OUT, (784.0, 0.0), &[("voices", 8.0), ("level", 0.0)]),
         (ADSR, (392.0, 330.0), &[("a", 0.001), ("d", 0.1), ("s", 1.0), ("r", 0.035)]),
     ],
     &[
@@ -405,19 +407,19 @@ const GUITAR: Patch = (
         (4, "out", 5, "in"),
         (0, "gate", 6, "gate"),
         (6, "env", 4, "cv"),
+        (0, "pitch", 3, "pitch"),
     ],
 );
 
 /// A reese bass: a stack of detuned saws, folded and filtered.
 const REESE: Patch = (
     &[
-        (NOTE_IN, (0.0, 0.0), &[("voices", 1.0)]),
         (UNISON, (196.0, 0.0), &[("voices", 4.0), ("detune", 22.0), ("width", 0.4), ("level", 0.8)]),
         (LFO, (196.0, 400.0), &[("rate", 1.375), ("depth", 0.35)]),
         (FOLD, (392.0, 0.0), &[("fold", 0.18), ("amount", 0.3)]),
         (FILTER, (588.0, 0.0), &[("cutoff", 900.0), ("res", 0.25), ("amount", 0.3), ("track", 0.3)]),
         (VCA, (784.0, 0.0), &[]),
-        (VOICE_OUT, (980.0, 0.0), &[("level", -4.0)]),
+        (VOICE_OUT, (980.0, 0.0), &[("voices", 1.0), ("level", -4.0)]),
         (ADSR, (392.0, 330.0), &[("a", 0.003), ("d", 0.25), ("s", 0.8), ("r", 0.06)]),
     ],
     &[
@@ -430,6 +432,7 @@ const REESE: Patch = (
         (0, "gate", 7, "gate"),
         (7, "env", 5, "cv"),
         (7, "env", 4, "cutoff"),
+        (0, "pitch", 4, "pitch"),
     ],
 );
 
@@ -437,11 +440,10 @@ const REESE: Patch = (
 /// a glassy electric piano.
 const KEYS: Patch = (
     &[
-        (NOTE_IN, (0.0, 0.0), &[("voices", 10.0)]),
         (FM_OP, (196.0, 330.0), &[("ratio", 3.0), ("level", 0.55)]),
         (FM_OP, (392.0, 0.0), &[("ratio", 3.0), ("fm", 0.22), ("level", 0.8)]),
         (VCA, (588.0, 0.0), &[]),
-        (VOICE_OUT, (784.0, 0.0), &[("level", -8.0)]),
+        (VOICE_OUT, (784.0, 0.0), &[("voices", 10.0), ("level", -8.0)]),
         (ADSR, (392.0, 400.0), &[("a", 0.002), ("d", 1.6), ("s", 0.12), ("r", 0.7)]),
     ],
     &[
@@ -459,13 +461,12 @@ const KEYS: Patch = (
 /// envelope: the trance-gated arp.
 const PLUCK: Patch = (
     &[
-        (NOTE_IN, (0.0, 0.0), &[("voices", 8.0)]),
         (VCO, (196.0, 0.0), &[("wave", 3.0), ("level", 0.5), ("pw", 0.25)]),
         (VCO, (196.0, 300.0), &[("wave", 2.0), ("tune", 12.0), ("level", 0.3)]),
         (MIXER, (392.0, 0.0), &[("g1", 0.0), ("g2", 0.0), ("g3", -60.0)]),
         (FILTER, (588.0, 0.0), &[("cutoff", 900.0), ("res", 0.35), ("amount", 0.65), ("track", 0.4)]),
         (VCA, (784.0, 0.0), &[]),
-        (VOICE_OUT, (980.0, 0.0), &[("level", -4.0)]),
+        (VOICE_OUT, (980.0, 0.0), &[("voices", 8.0), ("level", -4.0)]),
         (ADSR, (392.0, 300.0), &[("a", 0.001), ("d", 0.2), ("s", 0.0), ("r", 0.2)]),
     ],
     &[
@@ -479,6 +480,7 @@ const PLUCK: Patch = (
         (0, "gate", 7, "gate"),
         (7, "env", 5, "cv"),
         (7, "env", 4, "cutoff"),
+        (0, "pitch", 4, "pitch"),
     ],
 );
 
@@ -487,7 +489,6 @@ const PLUCK: Patch = (
 /// the filter.
 const VOICE: Patch = (
     &[
-        (NOTE_IN, (0.0, 0.0), &[("voices", 1.0)]),
         (SLEW, (196.0, 0.0), &[("rise", 0.03), ("fall", 0.03)]),
         (LFO, (0.0, 330.0), &[("rate", 5.6), ("depth", 0.35)]),
         (ATTEN, (196.0, 230.0), &[("amount", 1.0)]),
@@ -499,7 +500,7 @@ const VOICE: Patch = (
         (CV_MIX, (784.0, 300.0), &[("g1", 0.6), ("g2", 0.5)]),
         (FILTER, (980.0, 0.0), &[("cutoff", 3200.0), ("res", 0.28), ("amount", 0.45), ("track", 0.6)]),
         (VCA, (1176.0, 0.0), &[]),
-        (VOICE_OUT, (1372.0, 0.0), &[("level", -3.0)]),
+        (VOICE_OUT, (1372.0, 0.0), &[("voices", 1.0), ("level", -3.0)]),
     ],
     &[
         (0, "pitch", 1, "in"),
@@ -519,19 +520,19 @@ const VOICE: Patch = (
         (10, "out", 11, "in"),
         (8, "env", 11, "cv"),
         (11, "out", 12, "in"),
+        (0, "pitch", 10, "pitch"),
     ],
 );
 
 /// The drops' lead: seven wide saws over a square an octave down, bright.
 const ANTHEM: Patch = (
     &[
-        (NOTE_IN, (0.0, 0.0), &[("voices", 6.0)]),
         (UNISON, (196.0, 0.0), &[("voices", 7.0), ("detune", 17.0), ("width", 0.9), ("level", 0.6)]),
         (VCO, (196.0, 400.0), &[("wave", 3.0), ("tune", -12.0), ("level", 0.3), ("pw", 0.4)]),
         (MIXER, (392.0, 0.0), &[("g1", 0.0), ("g2", -4.0), ("g3", -60.0)]),
         (FILTER, (588.0, 0.0), &[("cutoff", 7500.0), ("res", 0.15), ("amount", 0.3), ("track", 0.4)]),
         (VCA, (784.0, 0.0), &[]),
-        (VOICE_OUT, (980.0, 0.0), &[("level", -8.0)]),
+        (VOICE_OUT, (980.0, 0.0), &[("voices", 6.0), ("level", -8.0)]),
         (ADSR, (392.0, 330.0), &[("a", 0.006), ("d", 0.5), ("s", 0.75), ("r", 0.18)]),
     ],
     &[
@@ -545,20 +546,20 @@ const ANTHEM: Patch = (
         (0, "gate", 7, "gate"),
         (7, "env", 5, "cv"),
         (7, "env", 4, "cutoff"),
+        (0, "pitch", 4, "pitch"),
     ],
 );
 
 /// A soft triangle and an fm bell that wander in pitch: a tune off a worn tape.
 const TAPE: Patch = (
     &[
-        (NOTE_IN, (0.0, 0.0), &[("voices", 4.0)]),
         (LFO, (0.0, 330.0), &[("rate", 0.8), ("depth", 0.22)]),
         (CV_MIX, (196.0, 0.0), &[("g1", 1.0), ("g2", 1.0)]),
         (VCO, (392.0, 0.0), &[("wave", 1.0), ("level", 0.6)]),
         (FM_OP, (392.0, 330.0), &[("ratio", 3.0), ("feedback", 0.1), ("level", 0.25)]),
         (MIXER, (588.0, 0.0), &[("g1", 0.0), ("g2", -4.0), ("g3", -60.0)]),
         (VCA, (784.0, 0.0), &[]),
-        (VOICE_OUT, (980.0, 0.0), &[("level", -4.0)]),
+        (VOICE_OUT, (980.0, 0.0), &[("voices", 4.0), ("level", -4.0)]),
         (ADSR, (588.0, 330.0), &[("a", 0.03), ("d", 1.4), ("s", 0.5), ("r", 1.2)]),
     ],
     &[
@@ -578,11 +579,10 @@ const TAPE: Patch = (
 /// Short saw chords through a resonant filter, for gated stabs.
 const STAB: Patch = (
     &[
-        (NOTE_IN, (0.0, 0.0), &[("voices", 8.0)]),
         (UNISON, (196.0, 0.0), &[("voices", 5.0), ("detune", 24.0), ("width", 1.0), ("level", 0.6)]),
         (FILTER, (392.0, 0.0), &[("cutoff", 1100.0), ("res", 0.35), ("amount", 0.6), ("track", 0.2)]),
         (VCA, (588.0, 0.0), &[]),
-        (VOICE_OUT, (784.0, 0.0), &[("level", -6.0)]),
+        (VOICE_OUT, (784.0, 0.0), &[("voices", 8.0), ("level", -6.0)]),
         (ADSR, (392.0, 330.0), &[("a", 0.001), ("d", 0.16), ("s", 0.35), ("r", 0.05)]),
     ],
     &[
@@ -593,6 +593,7 @@ const STAB: Patch = (
         (0, "gate", 5, "gate"),
         (5, "env", 3, "cv"),
         (5, "env", 2, "cutoff"),
+        (0, "pitch", 2, "pitch"),
     ],
 );
 
@@ -841,7 +842,7 @@ pub fn demo() -> Demo {
     let s_riff = b.clip(sub, bseq, "808 riff", 1, 4, under, &[(8, 8), (52, 8)]);
 
     let (reese, rseq, rins) = b.track("reese", 1, Some(low), Some((sat_modules::PIANO_ROLL, "piano roll")));
-    let reese_mods = b.patch(rins, REESE);
+    let reese_mods = b.patch(rseq, rins, REESE);
     let riff_bass: Vec<Note> = RIFF
         .iter()
         .map(|(s, l, r, open)| n(*s, *l, if *r > 38 { r - 12 } else { *r }, if *open { 0.95 } else { 0.7 }))
@@ -893,7 +894,7 @@ pub fn demo() -> Demo {
         [("guitar l", 0.12, 0.8, -0.9), ("guitar r", 0.17, 0.74, 0.9)].into_iter().enumerate()
     {
         let (g, gseq, gins) = b.track(name, 4, Some(guitars), Some((sat_modules::PIANO_ROLL, "piano roll")));
-        let m = b.patch(gins, GUITAR);
+        let m = b.patch(gseq, gins, GUITAR);
         b.set(m[1], "pick", pick);
         b.set(m[1], "bright", tone);
         let by = i as i64 * 5;
@@ -911,7 +912,7 @@ pub fn demo() -> Demo {
     for (k, v) in [("octave", 3.0), ("voicing", 3.0), ("rhythm", 0.0), ("gate", 1.0), ("vel", 0.6)] {
         b.set(cb, k, v);
     }
-    b.patch(pins, PADS);
+    b.patch(cb, pins, PADS);
     let changes: Vec<ChordSlot> =
         CHANGES.iter().enumerate().map(|(i, (c, _))| c.slot(bars(i as i64), bars(1))).collect();
     let c_pads = b.clip(pads, cb, "chords", 6, 16, Vec::new(), &[(0, 8), (16, 16), (36, 16), (60, 8), (72, 16)]);
@@ -927,7 +928,7 @@ pub fn demo() -> Demo {
 
     // the keys' figure: a broken chord a bar, thinned by chance
     let (keys, yseq, yins) = b.track("keys", 6, Some(music), Some((sat_modules::PIANO_ROLL, "piano roll")));
-    b.patch(yins, KEYS);
+    b.patch(yseq, yins, KEYS);
     // the tones of each chord, close to one another
     let tones = |root: u8| -> [u8; 4] {
         match root {
@@ -948,7 +949,7 @@ pub fn demo() -> Demo {
     let y_main = b.clip(keys, yseq, "keys", 6, 16, figure, &[(0, 8), (16, 16), (60, 8), (88, 1)]);
 
     let (arp, aseq, ains) = b.track("arp", 5, Some(music), Some((sat_modules::PIANO_ROLL, "piano roll")));
-    let pluck = b.patch(ains, PLUCK);
+    let pluck = b.patch(aseq, ains, PLUCK);
     let order = [0usize, 2, 1, 3, 2, 1, 3, 2, 0, 3, 1, 2, 3, 1, 2, 3];
     let run = |chords: &[(Step, u8)], up: u8| -> Vec<Note> {
         (0..chords.len() as i64 * 16)
@@ -966,7 +967,7 @@ pub fn demo() -> Demo {
     b.cc(a_main, pluck[4], "cutoff", &[(0.0, 350.0, Curve::Bend(0.4)), (16.0, 3200.0, Curve::Linear)]);
 
     let (lead, lseq, lins) = b.track("lead", 3, Some(music), Some((sat_modules::PIANO_ROLL, "piano roll")));
-    let lead_mods = b.patch(lins, LEAD);
+    let lead_mods = b.patch(lseq, lins, LEAD);
     let hook_notes: [(i64, i64, u8); 27] = [
         (0, 6, 69),
         (6, 4, 72),
@@ -1026,7 +1027,8 @@ pub fn demo() -> Demo {
     // ---- the tune: a singing lead, a wide one for the drops, a worn tape, stabs
     let tune = b.group("melody", 7, None);
     let (voice, vseq, vins) = b.track("voice", 7, Some(tune), Some((sat_modules::PIANO_ROLL, "piano roll")));
-    let voice_mods = b.patch(vins, VOICE);
+    b.set(vseq, sat_modules::MORE, 1.0);
+    let voice_mods = b.patch(vseq, vins, VOICE);
     // phrased as a singer would: long notes are scooped into from below, then
     // swell, and the vibrato comes in with the swell
     let mut sung = Vec::new();
@@ -1056,7 +1058,7 @@ pub fn demo() -> Demo {
 
     // the drops: the tune in octaves, the second time with a voice under it
     let (anthem, nseq, nins) = b.track("anthem", 7, Some(tune), Some((sat_modules::PIANO_ROLL, "piano roll")));
-    b.patch(nins, ANTHEM);
+    b.patch(nseq, nins, ANTHEM);
     let octaves: Vec<Note> = TUNE.iter().flat_map(|(s, l, p)| [n(*s, *l, *p, 0.95), n(*s, *l, *p - 12, 0.7)]).collect();
     let second =
         TUNE.iter().filter(|t| t.1 >= 4).map(|(s, l, p)| n(*s, *l, below(*p, CHANGES[(*s / 16) as usize].1), 0.75));
@@ -1066,7 +1068,7 @@ pub fn demo() -> Demo {
 
     // the tape: its first line in the intro, half of it in the break, its end at the end
     let (tape, tseq, tins) = b.track("tape", 7, Some(tune), Some((sat_modules::PIANO_ROLL, "piano roll")));
-    b.patch(tins, TAPE);
+    b.patch(tseq, tins, TAPE);
     let worn = |lo: i64, hi: i64| -> Vec<Note> {
         TUNE.iter().filter(|t| (lo..hi).contains(&t.0)).map(|(s, l, p)| n(*s, *l, *p, 0.7)).collect()
     };
@@ -1076,7 +1078,7 @@ pub fn demo() -> Demo {
     b.clip(tape, tseq, "last line", 7, 8, end, &[(88, 8)]);
 
     let (chops, cseq, cins) = b.track("stabs", 7, Some(tune), Some((sat_modules::PIANO_ROLL, "piano roll")));
-    let stab_mods = b.patch(cins, STAB);
+    let stab_mods = b.patch(cseq, cins, STAB);
     let chord = |at: i64, len: i64, root: u8, vel: f32| {
         [24, 31, 36].map(|up| rnd(n(at, len, root + up, vel), 1.0, 0.08, 0.3, 0.0))
     };

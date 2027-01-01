@@ -767,7 +767,7 @@ pub fn players(doc: &Document, track: sat_doc::TrackId, source: ModuleId) -> Vec
     let v: Vec<(String, u128, u8)> = natives
         .iter()
         .enumerate()
-        .map(|(i, m)| (m.name.clone(), sat_modules::instrument::plays_from(doc, m, source), i as u8))
+        .map(|(i, m)| (m.name.clone(), sat_modules::wires::plays_from(doc, m, source), i as u8))
         .collect();
     if v.len() == 1 && v[0].1 == u128::MAX { Vec::new() } else { v }
 }
