@@ -125,7 +125,7 @@ where
 impl IHostApplicationTrait for HostSide {
     unsafe fn getName(&self, name: *mut String128) -> tresult {
         let Some(n) = (unsafe { name.as_mut() }) else { return kInvalidArgument };
-        wide("sat", n);
+        wide("Signals", n);
         kResultOk
     }
 

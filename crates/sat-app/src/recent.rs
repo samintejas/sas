@@ -51,13 +51,13 @@ mod tests {
 
     #[test]
     fn newest_first_without_repeats() {
-        let mut l = parse("/a.sat\n\n/b.sat\n/a.sat\n");
-        assert_eq!(l, vec![PathBuf::from("/a.sat"), PathBuf::from("/b.sat")]);
-        push(&mut l, Path::new("/b.sat"));
-        assert_eq!(l[0], PathBuf::from("/b.sat"));
+        let mut l = parse("/a.signals\n\n/b.signals\n/a.signals\n");
+        assert_eq!(l, vec![PathBuf::from("/a.signals"), PathBuf::from("/b.signals")]);
+        push(&mut l, Path::new("/b.signals"));
+        assert_eq!(l[0], PathBuf::from("/b.signals"));
         assert_eq!(l.len(), 2);
         for i in 0..20 {
-            push(&mut l, Path::new(&format!("/{i}.sat")));
+            push(&mut l, Path::new(&format!("/{i}.signals")));
         }
         assert_eq!(l.len(), MAX);
     }
