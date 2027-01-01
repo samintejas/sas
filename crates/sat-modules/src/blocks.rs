@@ -33,16 +33,20 @@ pub fn is_maker(kind: &str) -> bool {
 pub fn can_row(doc: &Document, module: ModuleId) -> bool {
     let Some(m) = doc.modules.get(&module) else { return false };
     let Some(z) = doc.zones.get(&m.zone) else { return false };
-    doc.tracks.get(&z.track).is_some_and(|t| t.kind.has_clips())
-        && match z.kind {
-            ZoneKind::Source => gives_notes(&m.kind) && m.kind != notefx::MERGE_NOTES && m.kind != crate::RECORDER,
-            ZoneKind::Instrument => is_modulator(&m.kind),
-            ZoneKind::Fx => {
-                crate::fx::bypassable(&m.kind)
-                    && !crate::fx::shows_audio(&m.kind)
-                    && ![crate::fx::MERGE, crate::fx::SPLIT].contains(&m.kind.as_str())
-            }
+    doc.tracks.get(&z.track).is_some_and(|t| t.kind.has_clips()) && may_row(&m.kind, z.kind)
+}
+
+/// [`can_row`], for any module of `kind` in a zone of `zone`.
+pub fn may_row(kind: &str, zone: ZoneKind) -> bool {
+    match zone {
+        ZoneKind::Source => gives_notes(kind) && kind != notefx::MERGE_NOTES && kind != crate::RECORDER,
+        ZoneKind::Instrument => is_modulator(kind),
+        ZoneKind::Fx => {
+            crate::fx::bypassable(kind)
+                && !crate::fx::shows_audio(kind)
+                && ![crate::fx::MERGE, crate::fx::SPLIT].contains(&kind)
         }
+    }
 }
 
 /// Is `kind`, of an instrument, a modulator with a time of its own?

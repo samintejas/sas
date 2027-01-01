@@ -105,7 +105,7 @@ use sat_ui::note_curves;
 use sat_ui::paint::{Fonts, color};
 use sat_ui::palette::{self, Action, PaletteLayout, PaletteView};
 use sat_ui::panel::{self, PanelView};
-use sat_ui::patch::{self, PatchHit, PatchLayout, PatchView};
+use sat_ui::patch::{self, Moment, PatchHit, PatchLayout, PatchView};
 use sat_ui::piano_roll::{self, RollGeom, RollHit, RollView, Tool, clip_notes, next_snap};
 use sat_ui::pop::Pop;
 use sat_ui::randomize;
@@ -2254,6 +2254,13 @@ impl App {
             .and_then(|t| self.sounding(t, self.playback.playhead()))
             .filter(|h| Some(h.0) == self.arrange.selected_clip);
         self.steps.pass = heard.map_or(0, |h| h.2);
+        // modules of the patch on screen are pale while they are off
+        let at = selected.and_then(|t| self.sounding(t, self.playback.playhead()));
+        self.grid.moment = match at {
+            Some((c, t, _)) if self.playback.playing || Some(c) == self.arrange.selected_clip => Moment::At(c, t),
+            None if self.playback.playing => Moment::Rest,
+            _ => Moment::Region,
+        };
         let frame = Frame {
             context: self.context.as_ref().map(|(m, _)| m),
             doc: self.history.doc(),
@@ -7477,12 +7484,10 @@ impl App {
                 self.press_plugin(id);
             }
             PatchHit::Bypass(id) => self.toggle_bypass(id),
-            PatchHit::Plays(m) => {
-                let doc = self.history.doc();
-                if let Some(clip) = patch::shown_clip(doc, l.track, self.arrange.selected_clip) {
-                    let on = !sat_modules::blocks::enabled(doc, m, clip);
-                    self.edit("enable module", sat_modules::blocks::switch(doc, m, clip, on));
-                }
+            PatchHit::Rows(m) => {
+                let ops = sat_ui::blockrow::toggle(self.history.doc(), m);
+                self.arrange.hidden_lanes.remove(&l.track);
+                self.edit("rows", ops);
             }
             PatchHit::Group(g) if double => self.toggle_group(g),
             PatchHit::GroupClose(g) => self.toggle_group(g),

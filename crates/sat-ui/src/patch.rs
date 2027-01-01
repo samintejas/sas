@@ -34,6 +34,29 @@ pub const PORT_GRAB: f64 = 9.0;
 pub const CABLE_GRAB: f64 = 6.0;
 /// Canvas margin before module position (0, 0).
 pub const MARGIN: f64 = 24.0;
+/// The moment a patch is shown at: modules are pale while they are off.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Moment {
+    /// None: a module is on if it is anywhere in the selected region.
+    #[default]
+    Region,
+    /// The track plays this region, this far in.
+    At(ClipId, sat_doc::sat_time::Ticks),
+    /// The track rests.
+    Rest,
+}
+
+impl Moment {
+    /// Is `module`, which has a row, on then (in `region`, if it is picked)?
+    fn on(&self, doc: &Document, module: ModuleId, region: Option<&Clip>) -> bool {
+        match self {
+            Moment::Region => region.is_none_or(|c| sat_modules::blocks::enabled(doc, module, c.id)),
+            Moment::At(c, t) => sat_modules::blocks::enabled_at(doc, module, *c, *t),
+            Moment::Rest => false,
+        }
+    }
+}
+
 /// What the grid view shows besides the document.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PatchView {
@@ -45,6 +68,8 @@ pub struct PatchView {
     pub wire: Option<(Point, Point, PortKind)>,
     /// The knob under the pointer (or being dragged): its modulation shows.
     pub knob: Option<(ModuleId, &'static str)>,
+    /// When the patch is shown.
+    pub moment: Moment,
     /// Modules whose mod list is open.
     pub open_mods: Vec<ModuleId>,
     /// Mapping mode: wiggling a knob sets how far this output moves it.
@@ -528,9 +553,9 @@ pub struct Card {
     pub header: Rect,
     /// The bypass switch, on effects.
     pub power: Option<Rect>,
-    /// On note modules: the switch that turns it on or off in the selected
-    /// region.
-    pub plays: Option<Rect>,
+    /// The button that gives the module a row of blocks on the timeline, or
+    /// takes it away.
+    pub rows: Option<Rect>,
     /// Output ports: key and where the dot is.
     pub outs: Vec<(&'static str, Point)>,
     /// Input ports: key and where the dot is.
@@ -702,8 +727,8 @@ pub enum PatchHit {
     Map(ModuleId),
     /// Elsewhere on a module.
     Module(ModuleId),
-    /// A source's switch: on or off in the selected clip.
-    Plays(ModuleId),
+    /// A module's rows button.
+    Rows(ModuleId),
     /// A closed group's card, or an opened group's name tab: drag to
     /// move the group, double-click to open or close it.
     Group(GroupId),
@@ -898,6 +923,9 @@ fn gutters(m: &Module) -> (f64, f64) {
     (side(true), side(false))
 }
 
+/// Width of a card's rows button.
+const ROWS_W: f64 = 20.0;
+
 /// A card's width.
 pub fn card_w(m: &Module) -> f64 {
     if sat_modules::rack::is_rack(m) {
@@ -913,7 +941,7 @@ pub fn card_w(m: &Module) -> f64 {
     };
     // the header's name and switches fit too
     let kind = sat_modules::label_of(&m.kind);
-    let switches = if module_zone(&m.kind) == ZoneKind::Source { 22.0 } else { 0.0 }
+    let switches = if sat_modules::blocks::may_row(&m.kind, module_zone(&m.kind)) { ROWS_W + 6.0 } else { 0.0 }
         + if sat_modules::fx::bypassable(&m.kind) { 28.0 } else { 0.0 }
         + if maps(m) { 40.0 } else { 0.0 };
     (l + face + r).max(36.0 + kind.chars().count() as f64 * 7.3 + switches + 8.0).round()
@@ -1282,7 +1310,7 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
             rect,
             header,
             power,
-            plays: None,
+            rows: None,
             outs,
             ins,
             preview: None,
@@ -1362,7 +1390,7 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
         rect,
         header,
         power,
-        plays: None,
+        rows: None,
         outs,
         ins,
         preview,
@@ -1476,19 +1504,18 @@ pub fn layout(
     let (frames, redirect) = groups(doc, &mut cards, compact);
     let minimap = minimap(&spans, &cards, canvas, world, view.scroll);
     let thru = thru_links(doc, &cards);
-    // a note processor is switched on and off in a region, and so are note
-    // makers where there are several
-    let several = sat_modules::blocks::makers(doc, track).len() > 1;
-    let switched = |c: &Card| {
-        let kind = &doc.modules[&c.module].kind;
-        let maker = several && sat_modules::blocks::is_maker(kind);
-        // (a merge that is off would do the same)
-        let shapes = sat_modules::notefx::is_processor(kind) && kind != sat_modules::notefx::MERGE_NOTES;
-        c.kind == ZoneKind::Source && (maker || shapes) && c.group.is_none()
-    };
-    for c in cards.iter_mut().filter(|c| switched(c) && compact.is_none()) {
+    for c in cards.iter_mut().filter(|c| compact.is_none() && c.group.is_none()) {
+        // (one of several note makers always has its row)
+        if !sat_modules::blocks::can_row(doc, c.module) || !crate::blockrow::can_close(doc, c.module) {
+            continue;
+        }
         let hy = c.header.center().y;
-        c.plays = Some(Rect::new(c.rect.x1 - 26.0, hy - 9.0, c.rect.x1 - 8.0, hy + 9.0));
+        let x1 = c.map.or(c.power).map_or(c.rect.x1 - 8.0, |r| r.x0 - 4.0);
+        let rows = Rect::new(x1 - ROWS_W, hy - 9.0, x1, hy + 9.0);
+        c.rows = Some(rows);
+        for k in c.face.iter_mut().filter(|k| k.in_header()) {
+            k.rect = k.rect + Vec2::new((rows.x0 - 6.0 - k.rect.x1).min(0.0), 0.0);
+        }
     }
     let out_at = |pr: &PortRef| -> Option<(Point, PortKind)> {
         let p = match redirect.get(&(pr.module, pr.port.as_str())) {
@@ -1715,7 +1742,7 @@ fn groups(
         c.ins.clear();
         c.outs.clear();
         c.power = None;
-        c.plays = None;
+        c.rows = None;
         c.preview = None;
         c.params.clear();
         c.pads.clear();
@@ -1795,8 +1822,8 @@ impl PatchLayout {
             if c.power.is_some_and(|r| r.contains(pt)) {
                 return PatchHit::Bypass(c.module);
             }
-            if c.plays.is_some_and(|r| r.contains(pt)) {
-                return PatchHit::Plays(c.module);
+            if c.rows.is_some_and(|r| r.contains(pt)) {
+                return PatchHit::Rows(c.module);
             }
             let whose = c.face.iter().find(|k| k.in_header() && k.rect.contains(pt));
             if let Some(k) = whose {
@@ -2422,12 +2449,18 @@ pub fn draw(
             let name = TextStyle::mono(12.0, c.text_max).medium();
             if card.plugin {
                 // the maker's name for it can be long
-                p.text_fit(r.x0 + 28.0, hy, &m.name, &name, card.power.map_or(r.x1 - 10.0, |w| w.x0) - r.x0 - 30.0);
+                p.text_fit(
+                    r.x0 + 28.0,
+                    hy,
+                    &m.name,
+                    &name,
+                    card.rows.or(card.power).map_or(r.x1 - 10.0, |w| w.x0) - r.x0 - 30.0,
+                );
             } else {
                 p.text(r.x0 + 28.0, hy, &m.name, &name, Align::Left);
             }
             let kind = sat_modules::label_of(&m.kind);
-            let right = card.map.or(card.power).or(card.plays).map_or(r.x1 - 10.0, |pw| pw.x0 - 6.0);
+            let right = card.rows.or(card.map).or(card.power).map_or(r.x1 - 10.0, |pw| pw.x0 - 6.0);
             let shares = card.face.iter().any(|k| k.in_header());
             if kind != m.name && !shares && !card.plugin {
                 p.text(right, hy, kind, &TextStyle::mono(10.5, c.text_secondary), Align::Right);
@@ -2436,15 +2469,9 @@ pub fn draw(
             if let Some(pw) = card.power {
                 icons::draw(p, Icon::Power, pw.inset(-3.0), if off { c.text_secondary } else { c.accent_primary });
             }
-            // on or off in the selected clip: a dot in its colour, or a ring
-            if let (Some(pl), Some(cl)) = (card.plays, focus) {
-                let col = th.track(cl.color.0);
-                let ctr = pl.center();
-                if sat_modules::processes(doc, m.id, cl.id) {
-                    p.circle(ctr, 5.0, col);
-                } else {
-                    p.circle_stroke(ctr, 4.5, 1.5, c.text_secondary);
-                }
+            if let Some(b) = card.rows {
+                let icon = Rect::from_center_size(b.center(), (14.0, 14.0));
+                icons::draw(p, Icon::Timeline, icon, if m.row { c.accent_primary } else { c.text_secondary });
             }
             let named =
                 |side: &[(&str, Point)]| !beside(m) || side.len() > 1 || side.iter().any(|(k, _)| named_port(k));
@@ -2618,8 +2645,10 @@ pub fn draw(
                 let body = Rect::new(r.x0 + 1.0, card.header.y1 + 1.0, r.x1 - 1.0, r.y1 - 1.0);
                 p.rect(body, c.bg_surface.alpha(0.6));
             }
-            // source modules that don't play the selected clip step back
-            if !chain.is_empty() && !mine && !sel && card.kind == ZoneKind::Source {
+            // what is off just now, and source modules that don't play the
+            // selected clip, step back
+            let idle = !chain.is_empty() && !mine && card.kind == ZoneKind::Source;
+            if m.row && !view.moment.on(doc, m.id, focus) || !m.row && idle && !sel {
                 p.rect(r, th.c.bg_base.alpha(0.55));
             }
         }
