@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use sat_doc::{
-    CableId, ClipId, Document, Endpoint, LaneId, ModRoute, ModRouteId, ModuleId, NewZones, Op, ParamTarget,
-    PlacementId, PortRef, TrackFlag, TrackId, TrackKind, ZoneId,
+    CableId, ClipId, Document, LaneId, ModRoute, ModRouteId, ModuleId, NewZones, Op, ParamTarget, PlacementId, PortRef,
+    TrackFlag, TrackId, TrackKind, ZoneId,
 };
 
 /// Old ids to the copy's ids.
@@ -118,7 +118,7 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
         let sizes = tr.panel_sizes.iter().filter_map(|(m, s)| Some((of(m)?, *s))).collect();
         ops.push(Op::SetPanelSizes { track: id, sizes });
     }
-    // clips, before the cables that feed their inlets
+    // clips, before the cables of their note modules
     for c in doc.all_clips_on(t) {
         let n = ClipId::new();
         ids.clips.insert(c.id, n);
@@ -146,11 +146,7 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
     }
     for g in &grids {
         for k in doc.cables_on(*g) {
-            let to = match &k.to {
-                Endpoint::Port(p) => Endpoint::Port(ids.port(p)?),
-                Endpoint::Inlet(c) => Endpoint::Inlet(*ids.clips.get(c)?),
-            };
-            ops.push(Op::Connect { id: CableId::new(), from: ids.port(&k.from)?, to });
+            ops.push(Op::Connect { id: CableId::new(), from: ids.port(&k.from)?, to: ids.port(&k.to)? });
         }
         for r in doc.routes_on(*g) {
             let nid = ModRouteId::new();

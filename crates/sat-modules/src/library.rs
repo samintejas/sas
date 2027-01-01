@@ -4,8 +4,7 @@
 
 use sat_doc::sat_time::{PPQ, Ticks};
 use sat_doc::{
-    CableId, ClipId, Document, Endpoint, Expr, Key, Module, ModuleId, Note, Op, PortRef, TrackId, TrackKind, ZoneId,
-    ZoneKind,
+    CableId, ClipId, Document, Expr, Key, Module, ModuleId, Note, Op, PortRef, TrackId, TrackKind, ZoneId, ZoneKind,
 };
 use sat_dsp::scale;
 
@@ -322,11 +321,7 @@ fn add(ops: &mut Vec<Op>, grid: ZoneId, kind: &str, knobs: Knobs, pos: (f32, f32
 }
 
 fn cable(ops: &mut Vec<Op>, from: (ModuleId, &str), to: (ModuleId, &str)) {
-    ops.push(Op::Connect {
-        id: CableId::new(),
-        from: PortRef::new(from.0, from.1),
-        to: Endpoint::Port(PortRef::new(to.0, to.1)),
-    });
+    ops.push(Op::Connect { id: CableId::new(), from: PortRef::new(from.0, from.1), to: PortRef::new(to.0, to.1) });
 }
 
 impl Sound {
@@ -347,9 +342,8 @@ impl Sound {
         // the note cables that came into the old instrument
         let mut played_by: Vec<PortRef> = Vec::new();
         for k in doc.cables.values() {
-            if let Endpoint::Port(to) = &k.to
-                && to.port == "notes"
-                && old.contains(&to.module)
+            if k.to.port == "notes"
+                && old.contains(&k.to.module)
                 && !old.contains(&k.from.module)
                 && !played_by.contains(&k.from)
             {
@@ -372,7 +366,7 @@ impl Sound {
             ops.push(op);
         }
         for from in played_by {
-            let to = Endpoint::Port(PortRef::new(entry, "notes"));
+            let to = PortRef::new(entry, "notes");
             ops.push(Op::Connect { id: CableId::new(), from, to });
         }
         ins::plug_in(doc, &mut ops);
@@ -676,7 +670,7 @@ pub fn role(doc: &Document, clip: ClipId) -> Option<&'static str> {
         |k: &str| crate::clip_sources(doc, clip).iter().any(|m| doc.modules.get(m).is_some_and(|m| m.kind == k));
     let zone = doc.tracks.get(&c.track)?.instrument_zone;
     let rack = zone.is_some_and(|z| doc.modules_on(z).any(|m| m.kind == ins::DRUM_RACK));
-    if rack || kinds(crate::EUCLID) || kinds(crate::DRUM_SEQ) {
+    if rack || kinds(crate::EUCLID) {
         return Some("drums");
     }
     if kinds(chords::CHORD_BUILDER) {
@@ -755,7 +749,7 @@ pub fn insert_after(doc: &Document, after: &Module, new: ModuleId, kind: &str) -
     }
     let new_out = PortRef::new(new, output);
     for k in doc.cables.values().filter(|k| k.from == out) {
-        let Endpoint::Port(to) = &k.to else { continue };
+        let to = &k.to;
         let Some(m) = doc.modules.get(&to.module) else { continue };
         // audio on its way to an effect of its own keeps its cable; on its way
         // into the effects (straight, or through a mix there) it goes through
@@ -766,7 +760,7 @@ pub fn insert_after(doc: &Document, after: &Module, new: ModuleId, kind: &str) -
             ops.push(Op::Connect { id: CableId::new(), from: new_out.clone(), to: k.to.clone() });
         }
     }
-    ops.push(Op::Connect { id: CableId::new(), from: out, to: Endpoint::Port(PortRef::new(new, input)) });
+    ops.push(Op::Connect { id: CableId::new(), from: out, to: PortRef::new(new, input) });
     // clips that play `after` play it through the new module
     let fed = zone.kind == ZoneKind::Source && crate::feeds(doc, zone.track).contains(&after.id);
     for c in doc.clips_on(zone.track).filter(|c| fed && c.sources.contains(&after.id)) {
@@ -878,13 +872,7 @@ mod tests {
             id
         };
         let into = |doc: &Document, m: ModuleId| -> Vec<ModuleId> {
-            doc.cables
-                .values()
-                .filter_map(|k| match &k.to {
-                    Endpoint::Port(p) if k.from.module == m => Some(p.module),
-                    _ => None,
-                })
-                .collect()
+            doc.cables.values().filter(|k| k.from.module == m).map(|k| k.to.module).collect()
         };
         // notes: the clip now plays the arp, which plays the roll
         let arp = put(&mut doc, crate::PIANO_ROLL, notefx::ARP);

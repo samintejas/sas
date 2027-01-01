@@ -13,7 +13,6 @@
 pub mod bus;
 pub mod chords;
 pub mod clocked;
-pub mod drum;
 pub mod euclid;
 pub mod fx;
 pub mod groove;
@@ -30,7 +29,6 @@ pub mod shared;
 pub mod signals;
 pub mod spec;
 pub mod turing;
-pub mod upgrade;
 
 pub use spec::{ParamSpec, Unit};
 
@@ -40,9 +38,6 @@ use sat_doc::*;
 
 /// Module kind of the piano roll.
 pub const PIANO_ROLL: &str = "piano_roll";
-/// Module kind of the old drum sequencer, replaced by the euclid's lanes:
-/// projects that have one are converted when they load (see [`upgrade`]).
-pub const DRUM_SEQ: &str = "drum_seq";
 /// Module kind of the euclidean generator.
 pub const EUCLID: &str = "euclid";
 /// Module kind of the turing (shift register) generator.
@@ -130,14 +125,14 @@ const CLOCKED_PORTS: [PortSpec; 7] = [
 
 /// Whether a module kind is a source whose notes also go out as CV.
 pub fn sends_cv(kind: &str) -> bool {
-    matches!(kind, PIANO_ROLL | DRUM_SEQ | EUCLID | TURING | chords::CHORD_BUILDER)
+    matches!(kind, PIANO_ROLL | EUCLID | TURING | chords::CHORD_BUILDER)
 }
 
 /// The ports of a module kind.
 pub fn ports(kind: &str) -> &'static [PortSpec] {
     match kind {
         EUCLID | TURING => &CLOCKED_PORTS,
-        PIANO_ROLL | DRUM_SEQ | chords::CHORD_BUILDER => &SOURCE_PORTS,
+        PIANO_ROLL | chords::CHORD_BUILDER => &SOURCE_PORTS,
         RECORDER => &[AUDIO_OUT],
         k if notefx::is_processor(k) => notefx::ports(k),
         k if fx::is_fx(k) => fx::ports(k),
@@ -352,7 +347,7 @@ pub fn clip_notes(doc: &Document, clip: ClipId) -> Vec<Note> {
 /// they already go there (`module` may be one the same batch adds).
 pub fn feed_ops(doc: &Document, track: TrackId, module: ModuleId) -> Vec<Op> {
     let Some(entry) = note_entry(doc, track) else { return Vec::new() };
-    let to = Endpoint::Port(PortRef::new(entry, "notes"));
+    let to = PortRef::new(entry, "notes");
     if doc.cables.values().any(|k| k.from.module == module && k.to == to) {
         return Vec::new();
     }
@@ -376,9 +371,7 @@ pub fn unplug_ops(doc: &Document, module: ModuleId) -> Vec<Op> {
     let into = |m: &ModuleId| {
         doc.modules.get(m).and_then(|m| doc.zones.get(&m.zone)).is_some_and(|z| z.kind == ZoneKind::Instrument)
     };
-    let feed = |k: &&Cable| {
-        k.from.module == module && matches!(&k.to, Endpoint::Port(p) if p.port == "notes" && into(&p.module))
-    };
+    let feed = |k: &&Cable| k.from.module == module && k.to.port == "notes" && into(&k.to.module);
     doc.cables.values().filter(feed).map(|k| Op::Disconnect { id: k.id }).collect()
 }
 
@@ -431,18 +424,14 @@ pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableI
             return None;
         }
         for k in &cables {
-            if let Endpoint::Port(p) = &k.to
-                && k.from.module == m
-                && !seen.contains(&p.module)
-            {
-                seen.push(p.module);
+            if k.from.module == m && !seen.contains(&k.to.module) {
+                seen.push(k.to.module);
             }
         }
         i += 1;
     }
-    let dest = Endpoint::Port(to.clone());
     let mut ops: Vec<Op> = moving.map(|id| Op::Disconnect { id }).into_iter().collect();
-    if cables.iter().any(|k| k.from == *from && k.to == dest) && moving.is_none() {
+    if cables.iter().any(|k| k.from == *from && k.to == *to) && moving.is_none() {
         return Some(Vec::new());
     }
     // a notes input merges every cable into it; others take one
@@ -451,11 +440,11 @@ pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableI
         // (each clip has one of its own there, from its note modules)
         let clip = |m: ModuleId| doc.modules.get(&m).and_then(|m| m.clip);
         let others = |k: &Cable| clip(k.from.module).is_some_and(|c| a.clip.is_some_and(|x| x != c));
-        for k in cables.iter().filter(|k| k.to == dest && !others(k)) {
+        for k in cables.iter().filter(|k| k.to == *to && !others(k)) {
             ops.push(Op::Disconnect { id: k.id });
         }
     }
-    ops.push(Op::Connect { id: CableId::new(), from: from.clone(), to: dest });
+    ops.push(Op::Connect { id: CableId::new(), from: from.clone(), to: to.clone() });
     if entry {
         instrument::join_up(doc, &mut ops);
     }
@@ -571,9 +560,8 @@ pub fn feedback_cables(doc: &Document, zone: ZoneId) -> Vec<CableId> {
     let mut ids = Vec::new();
     let mut edges = Vec::new();
     for k in doc.cables_on(zone) {
-        if let Endpoint::Port(p) = &k.to
-            && p.port != "notes"
-            && let (Some(a), Some(b)) = (idx(k.from.module), idx(p.module))
+        if k.to.port != "notes"
+            && let (Some(a), Some(b)) = (idx(k.from.module), idx(k.to.module))
         {
             ids.push(k.id);
             edges.push((a, b));
@@ -677,10 +665,10 @@ pub fn editing_source(doc: &Document, clip: ClipId) -> Option<ModuleId> {
     None
 }
 
-/// Is `kind` a note source with its own clip editor (piano roll, drum seq,
+/// Is `kind` a note source with its own clip editor (piano roll,
 /// euclid, turing, chord builder)?
 pub fn edits_notes(kind: &str) -> bool {
-    matches!(kind, PIANO_ROLL | DRUM_SEQ | EUCLID | TURING) || kind == chords::CHORD_BUILDER
+    matches!(kind, PIANO_ROLL | EUCLID | TURING) || kind == chords::CHORD_BUILDER
 }
 
 /// Every source a clip's editor can switch to, in tab order, each with
@@ -727,7 +715,7 @@ const MAX_CHAIN: usize = 256;
 
 /// The module patched into `port` of `module`.
 pub(crate) fn upstream(doc: &Document, module: ModuleId, port: &str) -> Option<ModuleId> {
-    let to = Endpoint::Port(PortRef::new(module, port));
+    let to = PortRef::new(module, port);
     doc.cables.values().find(|k| k.to == to).map(|k| k.from.module)
 }
 
@@ -781,11 +769,6 @@ pub fn default_params(kind: &str) -> im::OrdMap<String, f32> {
     if kind == instrument::DRUM_RACK {
         v.extend(rack::default_pads());
     }
-    // a new delay follows the song (one saved without the switch has a time
-    // of its own)
-    if kind == fx::DELAY || kind == fx::FILTER_DELAY {
-        v.insert(spec::SYNC.into(), 1.0);
-    }
     v
 }
 
@@ -814,7 +797,8 @@ pub fn timed(kind: &str) -> Option<&'static str> {
 
 /// Does `m` run on a length rather than its own rate or time?
 pub fn synced(m: &Module) -> bool {
-    timed(&m.kind).is_some() && m.params.get(spec::SYNC).is_some_and(|v| *v >= 0.5)
+    let follows = |s: &ParamSpec| m.params.get(spec::SYNC).copied().unwrap_or(s.default) >= 0.5;
+    timed(&m.kind).is_some() && spec(&m.kind, spec::SYNC).is_some_and(follows)
 }
 
 fn sort(v: &mut [Note]) {
@@ -1159,8 +1143,7 @@ pub(crate) mod tests {
         for op in ops {
             apply(&mut doc, op).unwrap();
         }
-        let into_cv: Vec<_> =
-            doc.cables.values().filter(|k| k.to == Endpoint::Port(pr(vca, "cv"))).map(|k| k.from.clone()).collect();
+        let into_cv: Vec<_> = doc.cables.values().filter(|k| k.to == pr(vca, "cv")).map(|k| k.from.clone()).collect();
         assert_eq!(into_cv, vec![pr(note, "vel")]);
     }
 
@@ -1333,7 +1316,6 @@ pub(crate) mod tests {
         assert_eq!(starts(&effective_notes(h.doc(), m, c)), vec![0]);
         assert_eq!(edit_counts(h.doc(), m, c), (0, 0));
         assert!(!shapes_notes(h.doc(), &ParamTarget::Module { module: m, param: "x".into() }));
-        assert_eq!(editor_of(DRUM_SEQ), Editor::PianoRoll, "converted on load");
         assert_eq!(editor_of("anything"), Editor::PianoRoll);
         assert_eq!(shared::Uses::of_value(default_params(PIANO_ROLL)["key"]), shared::Uses::Off);
     }
@@ -1399,11 +1381,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn new_delays_follow_the_song_and_old_ones_keep_their_time() {
+    fn new_delays_follow_the_song() {
         for k in [fx::DELAY, fx::FILTER_DELAY] {
             assert_eq!(default_params(k)[spec::SYNC], 1.0);
-            // one saved before the switch has no value for it
-            assert_eq!(spec(k, spec::SYNC).unwrap().default, 0.0);
             assert_eq!(params_with(k, &[("time", 0.2)])[spec::SYNC], 0.0);
             assert_eq!(params_with(k, &[("mix", 0.2)])[spec::SYNC], 1.0);
             assert_eq!(timed(k), Some("time"));
@@ -1414,7 +1394,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_quantizer_follows_the_song_scale_and_old_ones_keep_theirs() {
+    fn a_quantizer_follows_the_song_scale_or_has_its_own() {
         let mut h = History::new(Document::new(1), 100);
         let (t, op) = Op::add_track("t", None, 0);
         h.apply("t", [op, Op::SetKey { key: sat_doc::Key { root: 9, scale: 2 } }]).unwrap();
@@ -1429,12 +1409,5 @@ pub(crate) mod tests {
         h.apply("own", ops).unwrap();
         assert_eq!(root(&h), 4.0);
         assert_eq!(h.doc().key.root, 9);
-        // saved without the switch: its own scale
-        let mut doc = h.doc().clone();
-        let mut m = doc.modules[&q].clone();
-        m.params.remove(shared::SHARE);
-        doc.modules.insert(q, m);
-        upgrade::upgrade(&mut doc);
-        assert_eq!(macros::resolved(&doc, &doc.modules[&q]).params["root"], 4.0);
     }
 }

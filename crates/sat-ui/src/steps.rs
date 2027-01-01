@@ -321,7 +321,7 @@ pub fn source(doc: &Document, clip: ClipId, pick: Option<ModuleId>) -> Option<(&
 /// The name a lane shows: the drum rack pad its note plays, else the note.
 pub fn lane_name(doc: &Document, track: TrackId, note: u8) -> String {
     sat_modules::rack::of_track(doc, track)
-        .and_then(|r| sat_modules::rack::pads(doc, r).into_iter().find(|p| p.note == note))
+        .and_then(|r| sat_modules::rack::pads(r).into_iter().find(|p| p.note == note))
         .map_or_else(|| note_name(note), |p| p.name().to_string())
 }
 

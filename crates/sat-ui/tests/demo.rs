@@ -66,8 +66,7 @@ fn the_demo_shows_off_the_toolbox() {
     ] {
         assert!(kinds.contains(&k), "no {k}");
     }
-    // the drums are multi-lane euclids now (the old drum sequencer converted)
-    assert!(!kinds.contains(&sat_modules::DRUM_SEQ));
+    // the drums are euclids with a lane for each sound
     assert!(doc.modules.values().any(|m| m.kind == sat_modules::EUCLID && sat_modules::euclid::lane_count(m) > 4));
     // the two sliced kits
     assert_eq!(doc.modules.values().filter(|m| !m.slices.is_empty()).count(), 2);

@@ -102,7 +102,7 @@ fn instrument_patches_drums_and_samplers_do_not_allocate() {
     let cable = |a: ModuleId, pa: &str, b: ModuleId, pb: &str| Op::Connect {
         id: CableId::new(),
         from: PortRef::new(a, pa),
-        to: Endpoint::Port(PortRef::new(b, pb)),
+        to: PortRef::new(b, pb),
     };
     s.h.apply(
         "cables",

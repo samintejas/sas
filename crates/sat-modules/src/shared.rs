@@ -420,10 +420,7 @@ pub fn scale_after(doc: &Document, source: ModuleId, clip: Option<sat_doc::ClipI
             .cables
             .values()
             .filter(|k| k.from.module == seen[i] && k.from.port == crate::NOTES_OUT.key)
-            .filter_map(|k| match &k.to {
-                sat_doc::Endpoint::Port(p) => doc.modules.get(&p.module),
-                _ => None,
-            })
+            .filter_map(|k| doc.modules.get(&k.to.module))
             .filter(|m| crate::notefx::is_processor(&m.kind) && !seen.contains(&m.id))
             .collect();
         next.sort_by(|a, b| a.pos.1.total_cmp(&b.pos.1).then(a.id.cmp(&b.id)));
@@ -596,7 +593,7 @@ mod tests {
         let cable = Op::Connect {
             id: sat_doc::CableId::new(),
             from: sat_doc::PortRef::new(roll, "notes"),
-            to: sat_doc::Endpoint::Port(sat_doc::PortRef::new(fx, "in")),
+            to: sat_doc::PortRef::new(fx, "in"),
         };
         let add = Op::AddClip {
             id: clip,
@@ -753,32 +750,6 @@ mod tests {
         assert_eq!(crate::effective_notes(h.doc(), a.fx, a.clip), heard);
         assert_eq!(crate::effective_notes(h.doc(), a.roll, a.clip), heard);
         assert!(groove::commit(h.doc(), a.clip).is_none(), "once");
-    }
-
-    #[test]
-    fn projects_from_before_named_settings_sound_the_same() {
-        let mut h = History::new(Document::new(1), 100);
-        let (a, b) = (track(&mut h, GROOVE), track(&mut h, SCALE));
-        let zone = h.doc().modules[&b.fx].zone;
-        let (cb, op) = crate::add_module(h.doc(), zone, CHORD_BUILDER, (0.0, 300.0));
-        h.apply("cb", [op, set(b.fx, SHARE, 1.0), set(b.fx, "root", 2.0), set(b.fx, "scale", 3.0)]).unwrap();
-        // as the build before saved it: the knobs are the project's, the
-        // module's own are left over from another time
-        let mut g = groove::named("mpc 16-66").unwrap();
-        g.values.insert("timing".into(), 0.5);
-        h.apply("g", [Op::SetGroove { groove: g }, set(a.fx, "timing", 0.1)]).unwrap();
-        let mut doc = h.doc().clone();
-        doc.old_sharing = true;
-        crate::upgrade::upgrade(&mut doc);
-        let v = crate::effective_notes(&doc, a.fx, a.clip);
-        assert_eq!(v[1].start.0, 240 + 41);
-        assert!(!doc.groove.values.contains_key("timing"));
-        // the chord builder followed the scale module on its track
-        let p = crate::chords::Params::in_doc(&doc, &doc.modules[&cb]);
-        assert_eq!(p.key.label(), "d dorian");
-        let once = doc.clone();
-        crate::upgrade::upgrade(&mut doc);
-        assert_eq!(doc, once);
     }
 
     #[test]

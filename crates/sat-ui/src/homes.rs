@@ -50,13 +50,6 @@ pub fn settle(doc: &Document, ops: &[Op]) -> Vec<Op> {
     out
 }
 
-/// Ops that put every clip of `doc` without a home into the launcher: how
-/// projects from when unused clips were kept in a clip bank open.
-pub fn house_all(doc: &Document) -> Vec<Op> {
-    let has = housed(doc);
-    house(doc, doc.clips.keys().filter(|c| !has.contains(c)).copied().collect())
-}
-
 /// The first scene with room in column `k`; a new one, and the op that adds
 /// it, when there is none.
 pub fn free_scene(doc: &Document, k: &ColKey) -> (SceneId, Option<Op>) {
@@ -121,21 +114,5 @@ mod tests {
         assert_eq!(settle(&one, std::slice::from_ref(&last)), vec![Op::RemoveClip { id: clip }]);
         // edits that move no clips are not looked into
         assert!(settle(&one, &[Op::SetValue { target: ParamTarget::Gain(doc.master), value: 1.0 }]).is_empty());
-    }
-
-    #[test]
-    fn clips_kept_in_the_old_bank_open_in_the_launcher() {
-        let demo = crate::demo::demo();
-        let mut doc = demo.doc;
-        doc.placements.clear();
-        doc.slots.clear();
-        doc.auto_slots.clear();
-        let scenes = doc.scenes.len();
-        let d = after(&doc, house_all(&doc));
-        assert_eq!(housed(&d).len(), doc.clips.len(), "none is lost");
-        assert_eq!(d.clips, doc.clips);
-        let most = doc.tracks.keys().map(|t| doc.clips_on(*t).filter(|c| !c.is_auto()).count()).max().unwrap();
-        assert!(d.scenes.len() >= scenes.max(most));
-        assert!(house_all(&d).is_empty());
     }
 }

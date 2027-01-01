@@ -34,8 +34,7 @@ pub const BUS_SEND: &str = "bus_send";
 /// Hears a bus, a block late, as a control signal.
 pub const BUS_RECEIVE: &str = "bus_receive";
 /// The drum rack: each note it maps plays a drum sound (see [`crate::rack`]).
-/// The key is the drum synth's it grew out of, so older projects open.
-pub const DRUM_RACK: &str = "drum_synth";
+pub const DRUM_RACK: &str = "drum_rack";
 /// A self-contained 808 bass: punchy sine, long tail, glide, drive.
 pub const BASS_808: &str = "bass_808";
 /// A self-contained sampler: plays its module's sound (see `Module::audio`).
@@ -179,15 +178,13 @@ pub fn plays_inside(kind: &str) -> bool {
 /// Does instrument `m` play inside its zone's voice patch: is its sound
 /// cabled into a module there?
 pub fn inside(doc: &sat_doc::Document, m: &sat_doc::Module) -> bool {
-    plays_inside(&m.kind)
-        && doc.cables_on(m.zone).any(|k| k.from.module == m.id && matches!(k.to, sat_doc::Endpoint::Port(_)))
+    plays_inside(&m.kind) && doc.cables_on(m.zone).any(|k| k.from.module == m.id)
 }
 
 /// Does cable `k` run from a track's instrument straight into the fx `in`,
 /// where it is what the track itself plays?
 pub fn joins(doc: &sat_doc::Document, k: &sat_doc::Cable) -> bool {
-    let sat_doc::Endpoint::Port(p) = &k.to else { return false };
-    let Some(to) = doc.modules.get(&p.module).filter(|m| m.kind == crate::fx::FX_IN) else { return false };
+    let Some(to) = doc.modules.get(&k.to.module).filter(|m| m.kind == crate::fx::FX_IN) else { return false };
     doc.modules.get(&k.from.module).is_some_and(|m| m.zone != to.zone)
 }
 
@@ -205,10 +202,8 @@ pub fn enters(doc: &sat_doc::Document, m: &sat_doc::Module) -> bool {
             _ => continue,
         }
         for k in doc.cables_on(m.zone).filter(|k| k.from.module == m.id) {
-            if let sat_doc::Endpoint::Port(p) = &k.to
-                && !seen.contains(&p.module)
-            {
-                seen.push(p.module);
+            if !seen.contains(&k.to.module) {
+                seen.push(k.to.module);
             }
         }
     }
@@ -229,7 +224,7 @@ pub fn falls_in(doc: &sat_doc::Document, m: &sat_doc::Module) -> bool {
 
 /// The cables into the fx `in` module `entry`.
 fn ways_in(doc: &sat_doc::Document, entry: sat_doc::ModuleId) -> Vec<&sat_doc::Cable> {
-    let to = sat_doc::Endpoint::Port(sat_doc::PortRef::new(entry, "in"));
+    let to = sat_doc::PortRef::new(entry, "in");
     doc.cables.values().filter(|k| k.to == to).collect()
 }
 
@@ -254,7 +249,7 @@ pub fn join_up(doc: &sat_doc::Document, ops: &mut Vec<sat_doc::Op>) {
 /// says which voice outs without a cable are heard.
 fn joined(doc: &sat_doc::Document, fell: &dyn Fn(&sat_doc::Module) -> bool) -> Vec<sat_doc::Op> {
     use crate::fx::{FX_IN, INPUTS, MERGE, MIX_INS, mix_ins};
-    use sat_doc::{CableId, Endpoint, Module, ModuleId, Op, ParamTarget, PortRef};
+    use sat_doc::{CableId, Module, ModuleId, Op, ParamTarget, PortRef};
     /// Room for a mix's card in front of the way in.
     const ROOM: f32 = 250.0;
     let mut out = Vec::new();
@@ -288,14 +283,14 @@ fn joined(doc: &sat_doc::Document, fell: &dyn Fn(&sat_doc::Module) -> bool) -> V
         let cable = |from: &PortRef, module: ModuleId, i: usize| Op::Connect {
             id: CableId::new(),
             from: from.clone(),
-            to: Endpoint::Port(PortRef::new(module, (i + 1).to_string())),
+            to: PortRef::new(module, (i + 1).to_string()),
         };
         // a mix that leads in already takes what it has room for
         let mix = |p: &PortRef| doc.modules.get(&p.module).filter(|m| m.kind == MERGE && m.zone == fx);
         if let Some(i) = lines.iter().position(|(p, _)| mix(p).is_some()) {
             let m = mix(&lines[i].0).expect("it is one");
             let taken = |i: &usize| {
-                let to = Endpoint::Port(PortRef::new(m.id, (i + 1).to_string()));
+                let to = PortRef::new(m.id, (i + 1).to_string());
                 doc.cables.values().any(|k| k.to == to)
             };
             let free: Vec<usize> = (0..MIX_INS).filter(|i| !taken(i)).collect();
@@ -326,7 +321,7 @@ fn joined(doc: &sat_doc::Document, fell: &dyn Fn(&sat_doc::Module) -> bool) -> V
             }
             lines.insert(0, (PortRef::new(id, "out"), None));
             if lines.len() == 1 {
-                let to = Endpoint::Port(PortRef::new(entry.id, "in"));
+                let to = PortRef::new(entry.id, "in");
                 out.push(Op::Connect { id: CableId::new(), from: lines[0].0.clone(), to });
             }
         }
@@ -344,7 +339,7 @@ fn joined(doc: &sat_doc::Document, fell: &dyn Fn(&sat_doc::Module) -> bool) -> V
 /// in a mix (see [`join_up`]).
 pub fn plug_in(doc: &sat_doc::Document, ops: &mut Vec<sat_doc::Op>) {
     use crate::fx::FX_IN;
-    use sat_doc::{CableId, Endpoint, ModuleId, Op, PortRef, ZoneId};
+    use sat_doc::{CableId, ModuleId, Op, PortRef, ZoneId};
     let gone = |id: ModuleId| ops.iter().any(|o| matches!(o, Op::RemoveModule { id: x } if *x == id));
     let made = |zone: ZoneId, ok: &dyn Fn(&str) -> bool| -> Vec<ModuleId> {
         let of = |o: &Op| match o {
@@ -378,7 +373,7 @@ pub fn plug_in(doc: &sat_doc::Document, ops: &mut Vec<sat_doc::Op>) {
             if ops.iter().any(|o| matches!(o, Op::Connect { from, .. } if from.module == m)) {
                 continue;
             }
-            let (from, to) = (PortRef::new(m, "out"), Endpoint::Port(PortRef::new(entry, "in")));
+            let (from, to) = (PortRef::new(m, "out"), PortRef::new(entry, "in"));
             cables.push(Op::Connect { id: CableId::new(), from, to });
         }
     }
@@ -414,7 +409,7 @@ fn heard_at(
     let mut out = Vec::new();
     let mut cabled = false;
     for k in doc.cables_on(m.zone) {
-        if !matches!(&k.to, sat_doc::Endpoint::Port(p) if p.module == m.id && p.port == "notes") {
+        if !(k.to.module == m.id && k.to.port == "notes") {
             continue;
         }
         cabled = true;
@@ -1095,7 +1090,7 @@ pub fn default_patch_ops(
     grid: sat_doc::ZoneId,
     overrides: &[(&str, &str, f32)],
 ) -> (Vec<sat_doc::Op>, Vec<sat_doc::ModuleId>) {
-    use sat_doc::{CableId, Endpoint, ModuleId, Op, PortRef};
+    use sat_doc::{CableId, ModuleId, Op, PortRef};
     let (mods, cables) = default_patch();
     let ids: Vec<ModuleId> = mods.iter().map(|_| ModuleId::new()).collect();
     let mut ops: Vec<Op> = mods
@@ -1119,11 +1114,7 @@ pub fn default_patch_ops(
         })
         .collect();
     for (a, pa, b, pb) in cables {
-        ops.push(Op::Connect {
-            id: CableId::new(),
-            from: PortRef::new(ids[a], pa),
-            to: Endpoint::Port(PortRef::new(ids[b], pb)),
-        });
+        ops.push(Op::Connect { id: CableId::new(), from: PortRef::new(ids[a], pa), to: PortRef::new(ids[b], pb) });
     }
     (ops, ids)
 }
@@ -1193,9 +1184,7 @@ mod join_tests {
         let (zone, fxz) = (d.tracks[&t].instrument_zone.unwrap(), d.tracks[&t].fx_zones[0]);
         all(&mut d, fx::chain(fxz, &[]));
         let entry = d.modules_on(fxz).find(|m| m.kind == FX_IN).unwrap().id;
-        let into = |d: &Document, m: ModuleId| {
-            d.cables.values().filter(|k| matches!(&k.to, Endpoint::Port(p) if p.module == m)).count()
-        };
+        let into = |d: &Document, m: ModuleId| d.cables.values().filter(|k| k.to.module == m).count();
         let mixes = |d: &Document| d.modules_on(fxz).filter(|m| m.kind == MERGE).cloned().collect::<Vec<_>>();
         let plug = |d: &mut Document, n: usize| {
             let mut ops = Vec::new();
@@ -1222,7 +1211,7 @@ mod join_tests {
         at.sort_by(|a, b| a.0.total_cmp(&b.0));
         assert!(at.windows(2).all(|w| w[1].0 - w[0].0 > 100.0), "no card on another: {at:?}");
         // a cable pulled out stays out when something else is added
-        let k = d.cables.values().find(|k| k.to == Endpoint::Port(PortRef::new(entry, "in"))).unwrap().id;
+        let k = d.cables.values().find(|k| k.to == PortRef::new(entry, "in")).unwrap().id;
         apply(&mut d, Op::Disconnect { id: k }).unwrap();
         plug(&mut d, 1);
         assert_eq!((mixes(&d).len(), into(&d, entry)), (2, 1));

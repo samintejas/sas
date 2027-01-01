@@ -44,12 +44,8 @@ fn known_file() -> PathBuf {
     places::data().join("plugins.json")
 }
 
-/// The plugins to show. One installed as CLAP and as VST3 is there once, as
-/// CLAP, which passes on more of what a note does.
+/// The plugins to show.
 fn listed(plugins: Vec<Installed>) -> Vec<Arc<Plug>> {
-    let vst3 = |i: &Installed| sat_plug::is_vst3(&i.spec);
-    let key = |i: &Installed| (i.found.name.to_lowercase(), i.found.instrument);
-    let clap: std::collections::HashSet<_> = plugins.iter().filter(|i| !vst3(i)).map(key).collect();
     let both = |i: Installed| {
         let plug = |instrument| {
             Arc::new(Plug {
@@ -63,8 +59,7 @@ fn listed(plugins: Vec<Installed>) -> Vec<Arc<Plug>> {
         let effect = i.found.effect || !i.found.instrument;
         [i.found.instrument.then(|| plug(true)), effect.then(|| plug(false))]
     };
-    let shown = plugins.into_iter().filter(|i| !vst3(i) || !clap.contains(&key(i)));
-    shown.flat_map(both).flatten().collect()
+    plugins.into_iter().flat_map(both).flatten().collect()
 }
 
 impl App {
@@ -96,8 +91,7 @@ impl App {
 
     /// Asks for a plugin file that is in none of the usual folders.
     pub(super) fn add_plugin_file(&mut self) {
-        // a VST3 plugin can be a folder, which is picked by the library in it
-        let mut kinds = scan::EXTENSIONS.to_vec();
+        let mut kinds = vec![scan::EXTENSION];
         if cfg!(target_os = "linux") {
             kinds.push("so");
         }
@@ -362,13 +356,13 @@ pub(super) fn room_ops(doc: &Document, zone: sat_doc::ZoneId, new: ModuleId, all
     }
     let mut heard: Vec<&PortRef> = Vec::new();
     for c in doc.cables.values() {
-        let Endpoint::Port(to) = &c.to else { continue };
+        let to = &c.to;
         if to.port != NOTES || !there.iter().any(|m| m.id == to.module) || there.iter().any(|m| m.id == c.from.module) {
             continue;
         }
         if !heard.contains(&&c.from) {
             heard.push(&c.from);
-            let to = Endpoint::Port(PortRef::new(new, NOTES));
+            let to = PortRef::new(new, NOTES);
             ops.push(Op::Connect { id: CableId::new(), from: c.from.clone(), to });
         }
     }
@@ -437,34 +431,18 @@ mod tests {
     }
 
     #[test]
-    fn a_plugin_in_both_formats_is_listed_once() {
-        let there = |spec: &str, name: &str, instrument| Installed {
-            spec: spec.into(),
-            found: scan::Found { name: name.into(), instrument, effect: !instrument, ..Default::default() },
-        };
-        let all = vec![
-            there("/a/Hall.clap|x", "Hall", false),
-            there("/b/hall.vst3|y", "hall", false),
-            there("/b/Hall.vst3|z", "Hall", true),
-            there("/b/Room.vst3|r", "Room", false),
-        ];
-        let specs: Vec<_> = listed(all).iter().map(|p| p.spec.clone()).collect();
-        assert_eq!(specs, ["/a/Hall.clap|x", "/b/Hall.vst3|z", "/b/Room.vst3|r"]);
-    }
-
-    #[test]
     fn a_plugin_instrument_takes_the_place_and_the_notes_of_a_synth_patch() {
         let doc = sat_ui::demo::demo().doc;
         let (zone, note_in) = doc
             .modules
             .values()
             .filter(|m| m.kind == sat_modules::instrument::NOTE_IN)
-            .find(|m| doc.cables.values().any(|c| matches!(&c.to, Endpoint::Port(p) if p.module == m.id)))
+            .find(|m| doc.cables.values().any(|c| c.to.module == m.id))
             .map(|m| (m.zone, m))
             .expect("a cabled synth patch");
         let new = ModuleId::new();
         let ops = room_ops(&doc, zone, new, false, true);
-        assert!(ops.iter().any(|o| matches!(o, Op::Connect { to: Endpoint::Port(p), .. } if p.module == new)));
+        assert!(ops.iter().any(|o| matches!(o, Op::Connect { to: p, .. } if p.module == new)));
         assert!(ops.iter().any(|o| matches!(o, Op::MoveModule { id, pos } if *id == new && *pos == note_in.pos)));
         assert!(!room_ops(&doc, zone, new, false, false).iter().any(|o| matches!(o, Op::MoveModule { .. })));
     }

@@ -10,7 +10,6 @@ struct Fx {
     src: ZoneId,
     seq: ModuleId,
     clip: ClipId,
-    cable: CableId,
 }
 
 fn note(start: i64, pitch: u8) -> Note {
@@ -24,8 +23,8 @@ fn note(start: i64, pitch: u8) -> Note {
     }
 }
 
-/// A project with one track, a step sequencer on its source grid wired into
-/// one clip, and a pattern in that clip.
+/// A project with one track, a step sequencer on its source grid that
+/// plays in one clip, and a pattern in that clip.
 fn fixture() -> Fx {
     let mut h = History::new(Document::new(7), 100);
     let (track, op) = Op::add_track("bass", None, 0);
@@ -33,7 +32,6 @@ fn fixture() -> Fx {
     let src = h.doc().tracks[&track].source_zone.unwrap();
     let seq = ModuleId::new();
     let clip = ClipId::new();
-    let cable = CableId::new();
     h.apply(
         "build",
         [
@@ -54,12 +52,12 @@ fn fixture() -> Fx {
                 looped: true,
                 seed: 1,
             },
-            Op::Connect { id: cable, from: PortRef::new(seq, "notes"), to: Endpoint::Inlet(clip) },
+            Op::SetClipSource { clip, module: seq, on: true },
             Op::WritePattern { module: seq, clip, notes: Vector::from(vec![note(4, 40), note(0, 36)]) },
         ],
     )
     .unwrap();
-    Fx { h, track, src, seq, clip, cable }
+    Fx { h, track, src, seq, clip }
 }
 
 #[test]
@@ -81,12 +79,12 @@ fn patterns_are_sorted_and_keyed_by_module_and_clip() {
 }
 
 #[test]
-fn one_inlet_is_one_clip() {
+fn a_refused_op_refuses_its_whole_transaction() {
     let mut f = fixture();
-    let other = ModuleId::new();
+    let (other, gone) = (ModuleId::new(), ModuleId::new());
     let err =
         f.h.apply(
-            "second feed",
+            "a cable to nowhere",
             [
                 Op::AddModule {
                     id: other,
@@ -96,28 +94,27 @@ fn one_inlet_is_one_clip() {
                     params: OrdMap::new(),
                     pos: (1.0, 0.0),
                 },
-                Op::Connect { id: CableId::new(), from: PortRef::new(other, "notes"), to: Endpoint::Inlet(f.clip) },
+                Op::Connect { id: CableId::new(), from: PortRef::new(other, "notes"), to: PortRef::new(gone, "in") },
             ],
         )
         .unwrap_err();
-    assert_eq!(err, OpError::InletTaken);
-    // the whole transaction was refused, including the module
+    assert!(matches!(err, OpError::NotFound(_)));
     assert!(!f.h.doc().modules.contains_key(&other));
 }
 
 #[test]
-fn a_copy_is_a_second_wire_from_the_same_path() {
+fn a_copy_plays_the_same_source() {
     let mut f = fixture();
     let copy = ClipId::new();
     let modules_before = f.h.doc().modules.len();
-    f.h.apply("duplicate", [Op::DuplicateClip { src: f.clip, id: copy, cable: Some(CableId::new()) }]).unwrap();
+    f.h.apply("duplicate", [Op::DuplicateClip { src: f.clip, id: copy }]).unwrap();
     let d = f.h.doc();
     // the patch is not duplicated
     assert_eq!(d.modules.len(), modules_before);
     // the pattern is
     assert_eq!(d.pattern(f.seq, copy), d.pattern(f.seq, f.clip));
-    // and the new inlet is fed from the same port
-    assert_eq!(d.inlet_cable(copy).unwrap().from, d.cables[&f.cable].from);
+    // and it plays the same source
+    assert_eq!(d.clips[&copy].sources, d.clips[&f.clip].sources);
     // editing the copy does not touch the original
     let mut f2 = f;
     f2.h.apply("edit copy", [Op::WritePattern { module: f2.seq, clip: copy, notes: Vector::new() }]).unwrap();
@@ -216,7 +213,7 @@ fn value_changes_are_not_structural() {
     let tx = f.h.apply("knob", [Op::SetValue { target: ParamTarget::Gain(f.track), value: -4.5 }]).unwrap();
     assert_eq!(tx.changes, vec![Change::Value { target: ParamTarget::Gain(f.track), value: -4.5 }]);
     assert!(!tx.is_structural());
-    let tx = f.h.apply("wire", [Op::Disconnect { id: f.cable }]).unwrap();
+    let tx = f.h.apply("off", [Op::SetClipSource { clip: f.clip, module: f.seq, on: false }]).unwrap();
     assert!(tx.is_structural());
 }
 
@@ -329,11 +326,20 @@ fn a_gesture_is_one_undo_step() {
 #[test]
 fn removing_a_module_cleans_up() {
     let mut f = fixture();
-    let lane = LaneId::new();
+    let (lane, next) = (LaneId::new(), ModuleId::new());
     let target = ParamTarget::Module { module: f.seq, param: "rate".into() };
     f.h.apply(
         "auto",
         [
+            Op::AddModule {
+                id: next,
+                grid: f.src,
+                kind: "transpose".into(),
+                name: "transpose".into(),
+                params: OrdMap::new(),
+                pos: (1.0, 0.0),
+            },
+            Op::Connect { id: CableId::new(), from: PortRef::new(f.seq, "notes"), to: PortRef::new(next, "in") },
             Op::SetValue { target: target.clone(), value: 0.5 },
             Op::AddLane { id: lane, target: target.clone() },
             Op::SetSnapshot { clip: f.clip, target, value: Some(0.1) },
@@ -343,7 +349,7 @@ fn removing_a_module_cleans_up() {
     f.h.apply("rm", [Op::RemoveModule { id: f.seq }]).unwrap();
     let d = f.h.doc();
     assert!(d.cables.is_empty() && d.patterns.is_empty() && !d.lanes.contains_key(&lane));
-    assert!(d.clips[&f.clip].snapshot.is_empty());
+    assert!(d.clips[&f.clip].snapshot.is_empty() && d.clips[&f.clip].sources.is_empty());
 }
 
 #[test]
@@ -366,7 +372,7 @@ fn bundle_round_trip() {
 fn rejects_newer_schema_and_foreign_files() {
     let newer = serde_json::json!({"format": "signals-project", "schema": 999, "doc": {}});
     let bytes = zstd_bytes(&newer);
-    assert!(matches!(file::from_bytes(&bytes), Err(file::FileError::TooNew(999))));
+    assert!(matches!(file::from_bytes(&bytes), Err(file::FileError::OtherVersion(999))));
     let other = serde_json::json!({"format": "nope", "schema": 1, "doc": {}});
     assert!(matches!(file::from_bytes(&zstd_bytes(&other)), Err(file::FileError::NotAProject)));
 }
@@ -441,13 +447,13 @@ fn automation_clips_drive_one_parameter_and_sit_in_its_lane_slots() {
     assert!(!d.clips_on(f.track).any(|c| c.id == auto), "not one of the track's note clips");
     assert_eq!(d.all_clips_on(f.track).count(), 2);
     assert_eq!(d.auto_slots.get(&(scene, gain.clone())), Some(&auto));
-    // a wired clip cannot drive automation, nor another track's parameter,
+    // a clip that plays notes cannot drive automation, nor another track's parameter,
     // and a slot holds only its own parameter's clips
     let refuse = |h: &mut History, op: Op| assert!(h.apply("x", [op]).is_err());
     refuse(&mut f.h, Op::SetClipAuto { clip: f.clip, target: Some(gain.clone()) });
     refuse(&mut f.h, Op::SetClipAuto { clip: auto, target: Some(ParamTarget::Tempo) });
     refuse(&mut f.h, Op::SetAutoSlot { scene, target: ParamTarget::Pan(f.track), clip: Some(auto) });
-    refuse(&mut f.h, Op::Connect { id: CableId::new(), from: PortRef::new(f.seq, "notes"), to: Endpoint::Inlet(auto) });
+    refuse(&mut f.h, Op::SetClipSource { clip: auto, module: f.seq, on: true });
     // saved and loaded, it is the same
     let json = serde_json::to_string(f.h.doc()).unwrap();
     let back: Document = serde_json::from_str(&json).unwrap();
@@ -461,20 +467,6 @@ fn automation_clips_drive_one_parameter_and_sit_in_its_lane_slots() {
     assert!(h3.doc().auto_slots.is_empty());
     f.h.apply("rm", [Op::RemoveClip { id: auto }]).unwrap();
     assert!(f.h.doc().auto_slots.is_empty());
-}
-
-#[test]
-fn projects_saved_before_automation_clips_still_load() {
-    let f = fixture();
-    let mut v = serde_json::to_value(f.h.doc()).unwrap();
-    // an older file has neither field
-    v.as_object_mut().unwrap().remove("auto_slots");
-    for c in v["clips"].as_object_mut().unwrap().values_mut() {
-        c.as_object_mut().unwrap().remove("auto");
-    }
-    let d: Document = serde_json::from_value(v).unwrap();
-    assert_eq!(&d, f.h.doc());
-    assert!(d.clips.values().all(|c| !c.is_auto()));
 }
 
 #[test]
@@ -587,8 +579,7 @@ fn a_clips_launch_settings_are_checked_saved_and_copied() {
     assert!(f.h.apply("bad", [bad(Follow { chance: f32::NAN, ..follow })]).is_err());
     assert!(f.h.apply("bad", [bad(Follow { after: FollowAfter::Bars(0), ..follow })]).is_err());
     let copy = ClipId::new();
-    let cable = f.h.doc().inlet_cable(clip).map(|_| CableId::new());
-    f.h.apply("copy", [Op::DuplicateClip { src: clip, id: copy, cable }]).unwrap();
+    f.h.apply("copy", [Op::DuplicateClip { src: clip, id: copy }]).unwrap();
     assert_eq!(f.h.doc().clips[&copy].launch, launch);
     // a jump to a scene that goes becomes nothing; undo brings both back
     f.h.apply("rm", [Op::RemoveScene { id: scene }]).unwrap();
@@ -628,11 +619,11 @@ fn note_curves_are_checked_sorted_and_dropped_on_load_when_unused() {
 
 #[test]
 fn a_clips_note_modules_are_its_own() {
-    let Fx { mut h, src, seq, clip, cable, .. } = fixture();
-    h.apply("unplug", [Op::Disconnect { id: cable }, Op::SetModuleClip { module: seq, clip: Some(clip) }]).unwrap();
+    let Fx { mut h, src, seq, clip, .. } = fixture();
+    h.apply("own", [Op::SetModuleClip { module: seq, clip: Some(clip) }]).unwrap();
     // a copy gets modules of its own, notes and all
     let id = ClipId::new();
-    h.apply("copy", [Op::DuplicateClip { src: clip, id, cable: None }]).unwrap();
+    h.apply("copy", [Op::DuplicateClip { src: clip, id }]).unwrap();
     let own = copy_of(seq, id);
     let d = h.doc();
     assert_eq!(d.notes_of(id).map(|m| m.id).collect::<Vec<_>>(), [own]);
@@ -642,11 +633,7 @@ fn a_clips_note_modules_are_its_own() {
     h.apply("knob", [Op::SetValue { target, value: 5.0 }]).unwrap();
     assert!(h.doc().modules[&seq].params.is_empty());
     // no notes, cables or sources across clips
-    let across = Op::Connect {
-        id: CableId::new(),
-        from: PortRef::new(seq, "notes"),
-        to: Endpoint::Port(PortRef::new(own, "notes")),
-    };
+    let across = Op::Connect { id: CableId::new(), from: PortRef::new(seq, "notes"), to: PortRef::new(own, "notes") };
     for op in [
         Op::WritePattern { module: seq, clip: id, notes: Vector::new() },
         Op::SetClipSource { clip: id, module: seq, on: true },

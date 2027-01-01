@@ -293,10 +293,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // between the roll and what it plays
         let was: Vec<sat_doc::Cable> = demo.doc.cables.values().filter(|k| k.from == out).cloned().collect();
         let mut ends = vec![(out, sat_doc::PortRef::new(scale, "in"))];
-        ends.extend(was.iter().filter_map(|k| match &k.to {
-            sat_doc::Endpoint::Port(to) => Some((sat_doc::PortRef::new(scale, "notes"), to.clone())),
-            _ => None,
-        }));
+        ends.extend(was.iter().map(|k| (sat_doc::PortRef::new(scale, "notes"), k.to.clone())));
         for (from, to) in ends {
             for op in sat_modules::patch_in(&demo.doc, &from, &to, None, None).expect("a cable") {
                 sat_doc::apply(&mut demo.doc, op).expect("a cable");
@@ -986,13 +983,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         h.apply("ranges", ops).unwrap();
         // the split takes over the sampler's own cable
-        let old: Vec<Op> = h
-            .doc()
-            .cables
-            .values()
-            .filter(|k| matches!(&k.to, sat_doc::Endpoint::Port(p) if p.module == first.id))
-            .map(|k| Op::Disconnect { id: k.id })
-            .collect();
+        let old: Vec<Op> =
+            h.doc().cables.values().filter(|k| k.to.module == first.id).map(|k| Op::Disconnect { id: k.id }).collect();
         h.apply("unplug", old).unwrap();
         if let Some(ops) = sat_modules::patch(h.doc(), &PortRef::new(src, "notes"), &PortRef::new(split, "notes"), None)
         {

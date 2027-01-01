@@ -1,24 +1,18 @@
 //! The drum rack: the instrument-grid module that turns notes into drum
 //! sounds. Each note it maps is a pad playing one synthesised drum sound
 //! (see `sat_dsp::drums`) with its own level, tune, decay and pan; a note
-//! with no pad plays nothing. Source modules (the drum sequencer among them)
-//! only make notes: which sound a note makes is decided here.
+//! with no pad plays nothing. Source modules only
+//! make notes: which sound a note makes is decided here.
 //!
 //! Pads live in the module's parameters: `pad{N}` is note `N`'s sound (an
 //! index into [`SOUNDS`], below 0 when unmapped) and `pad{N}.level`,
-//! `pad{N}.tune`, `pad{N}.decay` and `pad{N}.pan` its mix. [`MAPPED`] marks a
-//! rack whose pads are spelled out; a rack without it (saved before pads
-//! existed) plays the General MIDI map on every note, as it always did, and
-//! spells its pads out on the first pad edit.
+//! `pad{N}.tune`, `pad{N}.decay` and `pad{N}.pan` its mix.
 
 use sat_doc::*;
 use sat_dsp::drums::{Kind, Pad as DspPad};
 
 use crate::instrument::DRUM_RACK;
 use crate::spec::{ParamSpec, Unit, p};
-
-/// Set to 1 once a rack's pads are spelled out in its parameters.
-pub const MAPPED: &str = "pads";
 
 /// The sounds a pad can play, by index (the order of `Kind::ALL`).
 pub const SOUNDS: [&str; 9] = ["kick", "rim", "snare", "clap", "ch hat", "op hat", "tom", "cymbal", "blip"];
@@ -124,10 +118,6 @@ pub struct Pad {
 }
 
 impl Pad {
-    fn new(note: u8, sound: usize) -> Pad {
-        Pad { note, sound, level: 0.0, tune: 0.0, decay: 1.0, pan: 0.0 }
-    }
-
     /// The value of `part`.
     pub fn get(&self, part: Part) -> f32 {
         match part {
@@ -162,26 +152,13 @@ pub fn is_rack(m: &Module) -> bool {
     m.kind == DRUM_RACK
 }
 
-/// Are `m`'s pads spelled out (rather than the General MIDI map)?
-pub fn mapped(m: &Module) -> bool {
-    m.params.get(MAPPED).is_some_and(|v| *v > 0.5)
-}
-
-/// Default parameters of a new rack: its pads spelled out from [`KIT`].
+/// Default parameters of a new rack: the pads of [`KIT`].
 pub fn default_pads() -> impl Iterator<Item = (String, f32)> {
-    std::iter::once((MAPPED.to_string(), 1.0)).chain(KIT.iter().map(|(n, s)| (key(*n, Part::Sound), *s as f32)))
+    KIT.iter().map(|(n, s)| (key(*n, Part::Sound), *s as f32))
 }
 
-/// `m`'s pads, lowest note first. A rack with no map yet shows the default
-/// kit's notes plus every other note its track's clips play, each on its
-/// General MIDI sound (what it plays).
-pub fn pads(doc: &Document, m: &Module) -> Vec<Pad> {
-    if !mapped(m) {
-        let mut notes: Vec<u8> = KIT.iter().map(|(n, _)| *n).chain(played(doc, m.zone)).collect();
-        notes.sort_unstable();
-        notes.dedup();
-        return notes.into_iter().map(|n| Pad::new(n, Kind::of(n).index())).collect();
-    }
+/// `m`'s pads, lowest note first.
+pub fn pads(m: &Module) -> Vec<Pad> {
     (0..128u8)
         .filter_map(|n| {
             let v = *m.params.get(&key(n, Part::Sound))?;
@@ -200,24 +177,10 @@ pub fn pads(doc: &Document, m: &Module) -> Vec<Pad> {
         .collect()
 }
 
-/// The pitches the clips of the track playing instrument grid `grid` use.
-fn played(doc: &Document, grid: ZoneId) -> Vec<u8> {
-    let Some(t) = doc.tracks.values().find(|t| t.instrument_zone == Some(grid)) else { return Vec::new() };
-    doc.clips_on(t.id)
-        .filter_map(|c| crate::editing_source(doc, c.id).map(|s| (s, c.id)))
-        .flat_map(|(s, c)| crate::effective_notes(doc, s, c))
-        .map(|n| n.pitch)
-        .collect()
-}
-
-/// What the engine plays for every note of `m`: its pads, or the General
-/// MIDI map for a rack with no map yet.
-pub fn engine_map(doc: &Document, m: &Module) -> Vec<DspPad> {
-    if !mapped(m) {
-        return (0..128u8).map(DspPad::gm).collect();
-    }
+/// What the engine plays for every note of `m`: its pads.
+pub fn engine_map(m: &Module) -> Vec<DspPad> {
     let mut map = vec![DspPad::default(); 128];
-    for p in pads(doc, m) {
+    for p in pads(m) {
         map[p.note as usize] = p.dsp();
     }
     map
@@ -229,38 +192,22 @@ pub fn of_track(doc: &Document, track: TrackId) -> Option<&Module> {
     doc.modules_on(g).find(|m| is_rack(m))
 }
 
-/// Ops spelling out rack `module`'s map, when it has none yet (so a pad
-/// edit doesn't change what the other notes play).
-pub fn spell_out(doc: &Document, module: ModuleId) -> Vec<Op> {
-    doc.modules.get(&module).map_or_else(Vec::new, |m| spell(doc, m))
-}
-
-fn spell(doc: &Document, m: &Module) -> Vec<Op> {
-    if mapped(m) {
-        return Vec::new();
-    }
-    let set = |param: String, value: f32| Op::SetValue { target: ParamTarget::Module { module: m.id, param }, value };
-    let mut ops = vec![set(MAPPED.into(), 1.0)];
-    ops.extend(pads(doc, m).into_iter().map(|p| set(key(p.note, Part::Sound), p.sound as f32)));
-    ops
-}
-
 fn set(module: ModuleId, note: u8, part: Part, value: f32) -> Op {
     Op::SetValue { target: ParamTarget::Module { module, param: key(note, part) }, value }
 }
 
 /// Ops giving note `note` of rack `module` sound `sound`.
 pub fn set_sound(doc: &Document, module: ModuleId, note: u8, sound: usize) -> Vec<Op> {
-    let Some(m) = doc.modules.get(&module) else { return Vec::new() };
-    let mut ops = spell(doc, m);
-    ops.push(set(module, note, Part::Sound, sound.min(SOUNDS.len() - 1) as f32));
-    ops
+    if !doc.modules.contains_key(&module) {
+        return Vec::new();
+    }
+    vec![set(module, note, Part::Sound, sound.min(SOUNDS.len() - 1) as f32)]
 }
 
 /// Ops cycling note `note`'s sound to the next (or previous) one.
 pub fn step_sound(doc: &Document, module: ModuleId, note: u8, up: bool) -> Vec<Op> {
     let Some(m) = doc.modules.get(&module) else { return Vec::new() };
-    let Some(p) = pads(doc, m).into_iter().find(|p| p.note == note) else { return Vec::new() };
+    let Some(p) = pads(m).into_iter().find(|p| p.note == note) else { return Vec::new() };
     let n = SOUNDS.len();
     set_sound(doc, module, note, if up { (p.sound + 1) % n } else { (p.sound + n - 1) % n })
 }
@@ -268,13 +215,12 @@ pub fn step_sound(doc: &Document, module: ModuleId, note: u8, up: bool) -> Vec<O
 /// Ops moving note `from`'s pad to note `to` (when `to` is free).
 pub fn move_pad(doc: &Document, module: ModuleId, from: u8, to: u8) -> Vec<Op> {
     let Some(m) = doc.modules.get(&module) else { return Vec::new() };
-    let pads = pads(doc, m);
+    let pads = pads(m);
     let Some(p) = pads.iter().find(|p| p.note == from).copied() else { return Vec::new() };
     if to > 127 || pads.iter().any(|q| q.note == to) {
         return Vec::new();
     }
-    let mut ops = spell(doc, m);
-    ops.push(set(module, from, Part::Sound, -1.0));
+    let mut ops = vec![set(module, from, Part::Sound, -1.0)];
     for part in [Part::Sound, Part::Level, Part::Tune, Part::Decay, Part::Pan] {
         ops.push(set(module, to, part, p.get(part)));
     }
@@ -285,14 +231,13 @@ pub fn move_pad(doc: &Document, module: ModuleId, from: u8, to: u8) -> Vec<Op> {
 /// General MIDI sound. Returns the note too.
 pub fn add_pad(doc: &Document, module: ModuleId) -> Option<(u8, Vec<Op>)> {
     let m = doc.modules.get(&module)?;
-    let pads = pads(doc, m);
+    let pads = pads(m);
     let note = match pads.iter().map(|p| p.note).max() {
         Some(127) => (0..128u8).find(|n| !pads.iter().any(|p| p.note == *n))?,
         Some(hi) => hi + 1,
         None => 36,
     };
-    let mut ops = spell(doc, m);
-    ops.push(set(module, note, Part::Sound, Kind::of(note).index() as f32));
+    let mut ops = vec![set(module, note, Part::Sound, Kind::of(note).index() as f32)];
     for part in Part::KNOBS {
         ops.push(set(module, note, part, part.spec().default));
     }
@@ -301,19 +246,10 @@ pub fn add_pad(doc: &Document, module: ModuleId) -> Option<(u8, Vec<Op>)> {
 
 /// Ops unmapping note `note` (it plays nothing after).
 pub fn remove_pad(doc: &Document, module: ModuleId, note: u8) -> Vec<Op> {
-    let Some(m) = doc.modules.get(&module) else { return Vec::new() };
-    let mut ops = spell(doc, m);
-    ops.push(set(module, note, Part::Sound, -1.0));
-    ops
-}
-
-/// Does changing `target` change which notes a rack maps (so the schedule
-/// must be recompiled)?
-pub fn remaps(doc: &Document, target: &ParamTarget) -> bool {
-    match target {
-        ParamTarget::Module { module, param } => param == MAPPED && doc.modules.get(module).is_some_and(is_rack),
-        _ => false,
+    if !doc.modules.contains_key(&module) {
+        return Vec::new();
     }
+    vec![set(module, note, Part::Sound, -1.0)]
 }
 
 #[cfg(test)]
@@ -347,26 +283,20 @@ mod tests {
     }
 
     #[test]
-    fn a_new_rack_maps_the_kit_and_edits_spell_out_old_racks() {
+    fn a_new_rack_maps_the_kit_and_its_pads_edit() {
         let defaults: Vec<(String, f32)> = default_pads().collect();
-        let (d, id) = rack(&defaults.iter().map(|(k, v)| (k.as_str(), *v)).collect::<Vec<_>>());
-        let ps = pads(&d, &d.modules[&id]);
+        let (mut d, id) = rack(&defaults.iter().map(|(k, v)| (k.as_str(), *v)).collect::<Vec<_>>());
+        let ps = pads(&d.modules[&id]);
         assert_eq!(ps.iter().map(|p| p.note).collect::<Vec<_>>(), [36, 37, 38, 39, 42, 45, 46, 49]);
         assert_eq!(ps[4].name(), "ch hat");
-        let map = engine_map(&d, &d.modules[&id]);
+        let map = engine_map(&d.modules[&id]);
         assert!(map[36].on && !map[40].on, "only pads play");
 
-        // a rack from before pads plays the General MIDI map
-        let (mut d, id) = rack(&[]);
-        assert!(engine_map(&d, &d.modules[&id]).iter().all(|p| p.on));
-        assert_eq!(pads(&d, &d.modules[&id]).len(), KIT.len());
-        // editing one pad spells the rest out first
         for op in set_sound(&d, id, 36, 2) {
             apply(&mut d, op).unwrap();
         }
         let m = &d.modules[&id];
-        assert!(mapped(m));
-        let ps = pads(&d, m);
+        let ps = pads(m);
         assert_eq!(ps.len(), KIT.len());
         assert_eq!((ps[0].note, ps[0].name()), (36, "snare"));
         // add, move and remove
@@ -379,13 +309,13 @@ mod tests {
         for op in remove_pad(&d, id, 37) {
             apply(&mut d, op).unwrap();
         }
-        let notes: Vec<u8> = pads(&d, &d.modules[&id]).iter().map(|p| p.note).collect();
+        let notes: Vec<u8> = pads(&d.modules[&id]).iter().map(|p| p.note).collect();
         assert_eq!(notes, [36, 38, 39, 42, 45, 46, 49, 60]);
         assert!(move_pad(&d, id, 60, 36).is_empty(), "taken");
         for op in step_sound(&d, id, 60, true) {
             apply(&mut d, op).unwrap();
         }
-        let p60 = pads(&d, &d.modules[&id]).into_iter().find(|p| p.note == 60).unwrap();
+        let p60 = pads(&d.modules[&id]).into_iter().find(|p| p.note == 60).unwrap();
         assert_eq!(p60.sound, (Kind::of(50).index() + 1) % SOUNDS.len());
     }
 }

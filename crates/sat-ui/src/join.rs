@@ -139,13 +139,13 @@ fn written(doc: &Document, ps: &[Placement], start: Ticks, end: Ticks) -> Option
 }
 
 /// Where the notes of source `m` go: the instruments it is cabled to.
-fn goes_to(doc: &Document, m: ModuleId) -> BTreeSet<Endpoint> {
+fn goes_to(doc: &Document, m: ModuleId) -> BTreeSet<PortRef> {
     let ins = |p: &PortRef| {
         let zone = doc.modules.get(&p.module).and_then(|m| doc.zones.get(&m.zone));
         zone.is_some_and(|z| z.kind == ZoneKind::Instrument)
     };
     let cables = doc.cables.values().filter(|k| k.from.module == m);
-    cables.filter(|k| matches!(&k.to, Endpoint::Port(p) if ins(p))).map(|k| k.to.clone()).collect()
+    cables.filter(|k| ins(&k.to)).map(|k| k.to.clone()).collect()
 }
 
 /// The piano roll at the head of source `m`'s chain, if the chain shapes
@@ -234,9 +234,9 @@ fn write_notes(doc: &Document, ps: &[Placement], start: Ticks, clip: ClipId) -> 
     let zone = doc.tracks.get(&first.track)?.source_zone?;
     // what plays, by which instruments hear it; where several sources of a
     // clip do, the first of each piece go together, and so on
-    let mut groups: BTreeMap<BTreeSet<Endpoint>, Vec<Vec<Part>>> = BTreeMap::new();
+    let mut groups: BTreeMap<BTreeSet<PortRef>, Vec<Vec<Part>>> = BTreeMap::new();
     for p in ps {
-        let mut n: BTreeMap<BTreeSet<Endpoint>, usize> = BTreeMap::new();
+        let mut n: BTreeMap<BTreeSet<PortRef>, usize> = BTreeMap::new();
         for m in sat_modules::clip_sources(doc, p.clip) {
             let to = goes_to(doc, m);
             let i = n.entry(to.clone()).or_default();

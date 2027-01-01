@@ -1,11 +1,9 @@
 //! The euclidean sequencer: any number of lanes, each spreading `hits`
 //! onsets as evenly as possible over its own `steps`, rotated, with an
-//! evenly spread subset accented, at its own note, rate and swing. It
-//! replaces the drum sequencer: a lane with no hits is a plain step row.
+//! evenly spread subset accented, at its own note, rate and swing. A lane
+//! with no hits is a plain step row.
 //!
-//! Lane 0's parameters keep the original single-lane keys (`steps`, `hits`,
-//! ...), so old projects, macros and automation still point at them; lane
-//! `i > 0` uses `l{i}.steps` and so on. `lanes` holds how many there are.
+//! Lane 0's parameters are `steps`, `hits` and so on; lane `i > 0` uses `l{i}.steps` and so on. `lanes` holds how many there are.
 //!
 //! Each clip can force steps on or off and give any step its own velocity,
 //! chance, ratchet, flam and nudge (see [`sat_doc::Step`]).
@@ -418,6 +416,26 @@ pub fn turn(doc: &Document, module: ModuleId, clip: ClipId, lane: usize, by: i64
     ops
 }
 
+/// Ops that make `module` a plain step sequencer: a lane with no hits for
+/// each of `notes`, a sixteenth a step.
+pub fn step_rows(module: ModuleId, notes: &[u8]) -> Vec<Op> {
+    let set = |param: String, value: f32| Op::SetValue { target: ParamTarget::Module { module, param }, value };
+    let mut ops = vec![set(LANES.into(), notes.len().max(1) as f32)];
+    for (i, note) in notes.iter().enumerate() {
+        ops.extend(PARAMS.iter().map(|p| {
+            let v = match p.key {
+                "note" => *note as f32,
+                "hits" => 0.0,
+                "gate" => 1.0,
+                "vel" => 0.8,
+                _ => p.default,
+            };
+            set(key(i, p.key), v)
+        }));
+    }
+    ops
+}
+
 /// Ops that add a lane playing `note`, set up as a euclid of `hits` over 16
 /// sixteenths. `None` when the euclid is full.
 pub fn add_lane(doc: &Document, module: ModuleId, note: u8, hits: usize) -> Option<Vec<Op>> {
@@ -539,8 +557,7 @@ pub fn write_notes(doc: &Document, module: ModuleId, clip: ClipId, notes: &[Note
     ]
 }
 
-/// Ops that clear a clip's step edits on every lane (and the old note
-/// edits layer).
+/// Ops that clear a clip's step edits on every lane, and its hand-added notes.
 pub fn clear(doc: &Document, module: ModuleId, clip: ClipId) -> Vec<Op> {
     let mut ops = crate::clear_edits(doc, module, clip);
     if doc.pattern(module, clip).is_some_and(|p| !p.steps.is_empty()) {
@@ -549,7 +566,7 @@ pub fn clear(doc: &Document, module: ModuleId, clip: ClipId) -> Vec<Op> {
     ops
 }
 
-/// How many steps of the clip are edited (plus old note edits).
+/// How many steps of the clip are edited (plus hand-added notes).
 pub fn edit_count(doc: &Document, module: ModuleId, clip: ClipId) -> usize {
     let (a, r) = crate::edit_counts(doc, module, clip);
     a + r + doc.pattern(module, clip).map_or(0, |p| p.steps.len())

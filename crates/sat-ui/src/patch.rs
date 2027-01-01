@@ -137,15 +137,12 @@ pub fn tidy(doc: &Document, track: TrackId) -> Vec<Op> {
         // from, to, and whether it only modulates
         let links: Vec<(ModuleId, ModuleId, bool)> = doc
             .cables_on(zone)
-            .filter(|k| !back.contains(&k.id))
-            .filter_map(|k| match &k.to {
-                Endpoint::Port(to) if to.module != k.from.module => {
-                    let from = doc.modules.get(&k.from.module)?;
-                    doc.modules.get(&to.module).filter(|m| m.zone == zone)?;
-                    let kind = sat_modules::ports(&from.kind).iter().find(|p| !p.input && p.key == k.from.port)?.kind;
-                    Some((from.id, to.module, kind == PortKind::Mod))
-                }
-                _ => None,
+            .filter(|k| !back.contains(&k.id) && k.to.module != k.from.module)
+            .filter_map(|k| {
+                let from = doc.modules.get(&k.from.module)?;
+                doc.modules.get(&k.to.module).filter(|m| m.zone == zone)?;
+                let kind = sat_modules::ports(&from.kind).iter().find(|p| !p.input && p.key == k.from.port)?.kind;
+                Some((from.id, k.to.module, kind == PortKind::Mod))
             })
             .collect();
         // every clip's own from the same corner, under what is the track's
@@ -926,7 +923,7 @@ pub fn card_h(doc: &Document, m: &Module) -> f64 {
     } else {
         rows_of(m).iter().map(|k| row_h(doc, m.id, k)).sum()
     };
-    let body = preview + rows + pads_h(doc, m);
+    let body = preview + rows + pads_h(m);
     // ports stand beside what the card shows, or over a list of rows
     let body = if beside(m) { body.max(PORT_H * ports) } else { body + PORT_H * ports + 4.0 };
     HEADER_H + body + 8.0
@@ -985,11 +982,11 @@ fn maps(m: &Module) -> bool {
 }
 
 /// Height of a drum rack's pad rows and add button (0 for other modules).
-fn pads_h(doc: &Document, m: &Module) -> f64 {
+fn pads_h(m: &Module) -> f64 {
     if !sat_modules::rack::is_rack(m) {
         return 0.0;
     }
-    6.0 + PAD_HEAD_H + PAD_ROW_H * (sat_modules::rack::pads(doc, m).len() + 1) as f64
+    6.0 + PAD_HEAD_H + PAD_ROW_H * (sat_modules::rack::pads(m).len() + 1) as f64
 }
 
 /// Height of the column labels above a drum rack's pads.
@@ -1402,7 +1399,7 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
     if sat_modules::rack::is_rack(m) {
         use sat_modules::rack::Part;
         y += 6.0 + PAD_HEAD_H;
-        for pad in sat_modules::rack::pads(doc, m) {
+        for pad in sat_modules::rack::pads(m) {
             let row = Rect::new(rect.x0 + 8.0, y + 1.0, rect.x1 - 8.0, y + PAD_ROW_H - 1.0);
             let note_rect = Rect::new(row.x0, row.y0, row.x0 + 36.0, row.y1);
             let sound = Rect::new(note_rect.x1 + 3.0, row.y0, note_rect.x1 + 75.0, row.y1);
@@ -1569,15 +1566,12 @@ pub fn layout(
         .flat_map(|s| doc.cables_on(s.zone))
         .filter_map(|k| {
             let (from, kind) = out_at(&k.from)?;
-            let to = match &k.to {
-                Endpoint::Inlet(_) => return None,
-                Endpoint::Port(p) => match redirect.get(&(p.module, p.port.as_str())) {
-                    Some(at) => *at,
-                    None => {
-                        let c = cards.iter().find(|c| c.module == p.module && c.group.is_none())?;
-                        c.ins.iter().find(|(key, _)| *key == p.port)?.1
-                    }
-                },
+            let to = match redirect.get(&(k.to.module, k.to.port.as_str())) {
+                Some(at) => *at,
+                None => {
+                    let c = cards.iter().find(|c| c.module == k.to.module && c.group.is_none())?;
+                    c.ins.iter().find(|(key, _)| *key == k.to.port)?.1
+                }
             };
             Some(Wire { cable: k.id, from, to, kind })
         })
@@ -1686,7 +1680,7 @@ fn groups(
         let in_group = |m: ModuleId| g.members.contains(&m);
         let mut ports: Vec<(ModuleId, &'static str, bool, f64)> = Vec::new();
         for k in doc.cables.values() {
-            let Endpoint::Port(to) = &k.to else { continue };
+            let to = &k.to;
             let ends = [(k.from.module, k.from.port.as_str(), false), (to.module, to.port.as_str(), true)];
             if in_group(k.from.module) == in_group(to.module) {
                 continue;
@@ -2165,7 +2159,7 @@ pub fn clip_chain(doc: &Document, clip: ClipId) -> Vec<ModuleId> {
     while i < chain.len() {
         let to = chain[i];
         for k in doc.cables.values() {
-            if matches!(&k.to, Endpoint::Port(p) if p.module == to) && !chain.contains(&k.from.module) {
+            if k.to.module == to && !chain.contains(&k.from.module) {
                 chain.push(k.from.module);
             }
         }
@@ -2388,10 +2382,7 @@ pub fn draw(
             match (fcol, chain.is_empty() || !in_source) {
                 (Some(fc), false) => {
                     // a source's notes into the instrument count when it plays
-                    let into = match &k.to {
-                        Endpoint::Inlet(_) => false,
-                        Endpoint::Port(pr) => chain.contains(&pr.module) || pr.port == "notes",
-                    };
+                    let into = chain.contains(&k.to.module) || k.to.port == "notes";
                     if into && chain.contains(&k.from.module) {
                         p.cable(w.from, w.to, 3.5, fc.alpha(0.35), false);
                         p.cable(w.from, w.to, 2.0, col, w.kind == PortKind::Mod);
@@ -2602,7 +2593,7 @@ pub fn draw(
                     p.text(kr.center().x, hy, part.spec().label, &head, Align::Center);
                 }
             }
-            let pads = if card.pads.is_empty() { Vec::new() } else { sat_modules::rack::pads(doc, m) };
+            let pads = if card.pads.is_empty() { Vec::new() } else { sat_modules::rack::pads(m) };
             for (i, (row, pad)) in card.pads.iter().zip(&pads).enumerate() {
                 p.rect(row.note_rect, c.bg_field);
                 let name = sat_modules::euclid::note_name(row.note);
@@ -2611,7 +2602,7 @@ pub fn draw(
                 p.rect(row.sound, c.bg_control);
                 let sy = row.sound.center().y;
                 let dot = Rect::new(row.sound.x0 + 6.0, sy - 3.0, row.sound.x0 + 12.0, sy + 3.0);
-                // the same colour as the note's row in the drum sequencer
+                // the same colour as the note's row in the step editor
                 p.rect(dot, th.track(i as u8));
                 p.text(row.sound.x0 + 17.0, sy, pad.name(), &txt, Align::Left);
                 for (part, kr) in &row.knobs {
@@ -2920,7 +2911,7 @@ mod focus_tests {
     use super::*;
 
     #[test]
-    fn a_clips_chain_is_what_feeds_its_inlet() {
+    fn a_clips_chain_is_what_plays_in_it() {
         let demo = crate::fixture::fixture();
         let doc = &demo.doc;
         let clip = |name: &str| doc.clips.values().find(|c| c.name == name).unwrap().id;
