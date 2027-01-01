@@ -187,9 +187,16 @@ evaluated per sample, not per block). The turing generator is a looping
 shift register of seeded random bits: `change` is the chance that the bit
 coming round flips (0 locks the phrase, 1 inverts it each time round), and
 the register picks pitches from a scale over a range and whether each step
-plays (`dens`). Its seed comes from the project seed and the clip, so it
-plays and exports the same every time; with `reseed` on, every time round a
-looping clip plays a fresh phrase from (clip seed, loop count). Its step
+plays (`dens`). The phrase a
+clip starts with comes from the project seed and the clip; each time round
+the register goes on from what it has become, and with `reseed` on every time
+round plays a fresh phrase. All dice (turing, random arp, chance, velocity
+and groove `random`, song-synced random) also depend on `Document::take`:
+the app starts a new take on every play and a new lap when the song loops
+(no edit, never saved), so what is drawn, played, consolidated and exported
+agree until the next play. Launched clips have up to 64 passes worked out
+ahead (`sat_modules::dice`) and go on through them, also when launched again.
+Its step
 editor shows each step's pitch, and hand edits, clear and bake work as on
 the euclid. Ctrl+Shift+F (or "freeze"
 in the palette) freezes the selected track: its sources are rendered

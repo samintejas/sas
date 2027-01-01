@@ -19,8 +19,9 @@ pub(crate) struct Live {
     /// Its knobs are `count` of the track's, from `first` on.
     first: usize,
     count: usize,
-    tempo: Arc<TempoMap>,
-    sr: f64,
+    time: Time,
+    /// The time round it starts with.
+    cycle: u64,
     /// The placement: where it is, and how far into the clip it starts.
     start: i64,
     end: i64,
@@ -34,6 +35,54 @@ pub(crate) struct Live {
     curves: HashMap<CurveId, u32>,
 }
 
+/// How a source steps with its clock.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Steps {
+    /// A step on the song's grid, in ticks.
+    pub len: i64,
+    /// For a launched clip, its length: each time round lies as the first
+    /// does.
+    pub round: Option<i64>,
+}
+
+/// Where ticks are, in samples.
+#[derive(Debug, Clone)]
+struct Time {
+    tempo: Arc<TempoMap>,
+    sr: f64,
+    /// See [`Steps::round`], in ticks and samples.
+    round: Option<(i64, i64)>,
+}
+
+impl Time {
+    fn song(&self, tick: i64) -> i64 {
+        self.tempo.tick_to_sample(Ticks(tick), self.sr).round() as i64
+    }
+
+    fn at(&self, tick: i64) -> i64 {
+        match self.round {
+            Some((len, long)) => tick.div_euclid(len) * long + self.song(tick.rem_euclid(len)),
+            None => self.song(tick),
+        }
+    }
+
+    /// The first tick at or after sample `t`.
+    fn tick(&self, t: i64) -> i64 {
+        let (zero, t) = match self.round {
+            Some((len, long)) => (t.div_euclid(long) * len, t.rem_euclid(long)),
+            None => (0, t),
+        };
+        let mut tick = self.tempo.sample_to_tick(t as f64, self.sr).round().max(0.0) as i64;
+        while tick > 0 && self.song(tick - 1) >= t {
+            tick -= 1;
+        }
+        while self.song(tick) < t {
+            tick += 1;
+        }
+        zero + tick
+    }
+}
+
 /// Which of the track's knobs, lanes and feeds a source has.
 pub(crate) struct Wired<'a> {
     pub knobs: &'a [LiveKnob],
@@ -43,14 +92,14 @@ pub(crate) struct Wired<'a> {
 }
 
 impl Live {
-    /// `source` in placement `p`; `step` is how long its clock's steps are
-    /// on the song's grid, if it has one.
+    /// `source` in placement `p`; `steps` says how its clock steps, if it
+    /// has one.
     pub fn of(
         doc: &Document,
         p: &Placement,
         source: ModuleId,
         wired: &Wired,
-        step: Option<i64>,
+        steps: Option<Steps>,
         book: &mut CurveBook,
     ) -> Option<Running> {
         let runner = Runner::new(doc, p.clip, source, wired.knobs)?;
@@ -61,15 +110,18 @@ impl Live {
             let (n, _) = book.of(&sat_doc::Expr { curves: Some(id), ..sat_doc::Expr::NONE }, p.start);
             curves.insert(id, n);
         }
-        let step = step.unwrap_or(1).max(1);
+        let step = steps.map_or(1, |s| s.len).max(1);
+        let mut time = Time { tempo: book.tempo.clone(), sr: book.sr, round: None };
+        let round = steps.and_then(|s| s.round);
+        time.round = round.map(|len| (len, time.song(len).max(1)));
         let clip = &doc.clips[&p.clip];
-        let long = if clip.looped { p.length.0 } else { p.length.0.min(clip.length.0 - p.offset.0) };
+        let long = if clip.looped || round.is_some() { p.length.0 } else { p.length.0.min(clip.length.0 - p.offset.0) };
         Some(Running(Box::new(Live {
             runner,
             first: wired.first,
             count: wired.knobs.len(),
-            tempo: book.tempo.clone(),
-            sr: book.sr,
+            time,
+            cycle: sat_modules::dice::first_pass(doc, p),
             start: p.start.0,
             end: p.start.0 + p.length.0,
             offset: p.offset.0,
@@ -81,31 +133,11 @@ impl Live {
         })))
     }
 
-    fn at(&self, tick: i64) -> i64 {
-        at(&self.tempo, self.sr, tick)
-    }
-
-    /// The first tick at or after sample `t`.
-    fn tick(&self, t: i64) -> i64 {
-        let mut tick = self.tempo.sample_to_tick(t as f64, self.sr).round().max(0.0) as i64;
-        while tick > 0 && self.at(tick - 1) >= t {
-            tick -= 1;
-        }
-        while self.at(tick) < t {
-            tick += 1;
-        }
-        tick
-    }
-
     fn turn(&mut self, knob: &dyn Fn(usize) -> f32) {
         for i in 0..self.count {
             self.runner.turn(i, knob(self.first + i));
         }
     }
-}
-
-fn at(tempo: &TempoMap, sr: f64, tick: i64) -> i64 {
-    tempo.tick_to_sample(Ticks(tick), sr).round() as i64
 }
 
 impl LiveNotes for Live {
@@ -118,15 +150,15 @@ impl LiveNotes for Live {
         begun: bool,
         out: &mut dyn FnMut(NoteEvent),
     ) {
-        let (a, b) = (self.tick(from).max(self.start), self.tick(to).min(self.end));
+        let (a, b) = (self.time.tick(from).max(self.start), self.time.tick(to).min(self.end));
         if a >= b {
             return;
         }
         self.turn(knob);
-        let Live { runner, tempo, sr, start, end, offset, lane, feed, curves, .. } = self;
-        let at = |t| at(tempo, *sr, t);
+        let Live { runner, time, cycle: first, start, end, offset, lane, feed, curves, .. } = self;
+        let at = |t| time.at(t);
         let into = *offset - *start;
-        runner.play(cycle, a + into, b + into, begun, |n| {
+        runner.play(*first + cycle, a + into, b + into, begun, |n| {
             let (s, e) = (n.start.0 - into, (n.start.0 + n.len.0 - into).min(*end));
             let (from, long) = (at(s), at(e) - at(s));
             out(event(&n, from, long, (*lane, *feed), curves, at(s + n.expr.skip.0) - from));
@@ -135,24 +167,24 @@ impl LiveNotes for Live {
 
     fn pulse(&mut self, knob: &dyn Fn(usize) -> f32, cycle: u64, n: u32, when: i64, out: &mut dyn FnMut(NoteEvent)) {
         self.turn(knob);
-        let now = self.tick(when);
-        let Live { runner, tempo, sr, start, offset, step, steps, lane, feed, curves, .. } = self;
-        let base = at(tempo, *sr, *start);
-        let samples = |t: i64| at(tempo, *sr, *start + t) - base;
+        let now = self.time.tick(when);
+        let Live { runner, time, cycle: first, start, offset, step, steps, lane, feed, curves, .. } = self;
+        let base = time.at(*start);
+        let samples = |t: i64| time.at(*start + t) - base;
         let mut play = |n: &Note, s: i64, from: i64| {
             let long = samples(s + n.len.0) - samples(s);
             let into = samples(s + n.expr.skip.0) - samples(s);
             out(event(n, samples(s) - samples(from), long, (*lane, *feed), curves, into));
         };
         if runner.steps_arp() {
-            runner.step(cycle, now - *start + *offset, n, *step, |n| play(&n, n.start.0, 0));
+            runner.step(*first + cycle, now - *start + *offset, n, *step, |n| play(&n, n.start.0, 0));
             return;
         }
         // the notes as they lie on the grid, step by step
         let k = n as i64 % *steps;
         let zero = *offset - offset.rem_euclid(*step);
         let (a, b) = (zero + k * *step, zero + (k + 1) * *step);
-        runner.play(cycle, a.max(*offset), b, a <= *offset, |n| play(&n, n.start.0 - zero, k * *step));
+        runner.play(*first + cycle, a.max(*offset), b, a <= *offset, |n| play(&n, n.start.0 - zero, k * *step));
     }
 
     fn jump(&mut self) {

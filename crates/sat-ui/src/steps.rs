@@ -49,6 +49,9 @@ pub struct StepView {
     pub lane: usize,
     /// The step selected on that lane.
     pub step: Option<usize>,
+    /// The pass through the clip whose steps a turing shows: the one that
+    /// plays, or the first.
+    pub pass: u64,
 }
 
 /// A setting of the selected step, in the dial card's inspector.
@@ -408,7 +411,8 @@ pub fn geometry(
                     g.drops.push((k, Rect::new(x, y, x + w - 4.0, y + 22.0)));
                 }
             }
-            let pitches = sat_modules::gen_steps(doc, m.id, clip.id).map(|s| s.pitches).unwrap_or_default();
+            let pitches =
+                sat_modules::gen_steps_at(doc, m.id, clip.id, view.pass).map(|s| s.pitches).unwrap_or_default();
             let x0 = body.x0 + GEN_W + 1.0;
             let w = (body.x1 - x0) / PAGE as f64;
             for i in 0..n {
@@ -574,7 +578,7 @@ pub fn draw(
             draw_rings(p, th, doc, &g, clip_ref, &lanes, view, playhead, r);
         }
         Editor::Turing => {
-            draw_turing(p, th, doc, &g, clip_ref, playhead.map(|t| (t.0 / g.rate.0) as usize), r);
+            draw_turing(p, th, doc, &g, clip_ref, view.pass, playhead.map(|t| (t.0 / g.rate.0) as usize), r);
         }
         Editor::PianoRoll | Editor::Chords => {}
     }
@@ -943,19 +947,21 @@ fn step_bar(
     edit_mark(p, th, r, l);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_turing(
     p: &mut Painter<'_>,
     th: &Theme,
     doc: &Document,
     g: &StepGeom,
     clip_ref: &Clip,
+    pass: u64,
     cur: Option<usize>,
     r: Rect,
 ) {
     let c = &th.c;
     let m = &doc.modules[&g.module];
     let body = Rect::new(r.x0, r.y0 + TABS_H, r.x1, r.y1);
-    let notes = sat_modules::effective_notes(doc, g.module, g.clip);
+    let notes = sat_modules::effective_notes_at(doc, g.module, g.clip, pass);
     let pat = doc.pattern(g.module, g.clip);
     let look = |step: usize, pitch: u8| -> Look {
         let t = g.tick_of(step);

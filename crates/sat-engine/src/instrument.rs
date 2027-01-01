@@ -1095,11 +1095,15 @@ pub struct Control {
 impl Control {
     /// A control patch; one without a CV to Notes module plays no notes
     /// (it only moves live knobs and drives `clocks`). It runs blocks of up
-    /// to `max_block` samples.
-    fn new(patch: Patch, clocks: Vec<ClockIn>, max_block: usize) -> Control {
+    /// to `max_block` samples, its dice seeded with `dice`.
+    fn new(patch: Patch, clocks: Vec<ClockIn>, max_block: usize, dice: u64) -> Control {
         let m = patch.mods.iter().find(|m| m.kind == VKind::CvToNotes).copied();
         let plan = Plan::of(&patch);
-        let voice = PVoice { active: true, remaining: crate::LIVE_HOLD, ..PVoice::new(&patch, plan.regs) };
+        let mut voice = PVoice { active: true, remaining: crate::LIVE_HOLD, ..PVoice::new(&patch, plan.regs) };
+        // every module draws its own numbers
+        for (i, s) in voice.st.iter_mut().enumerate() {
+            s.noise = Noise::new(crate::dice(dice, i));
+        }
         let inputs = clocks.iter().map(|c| [0, 1].iter().filter(|i| c.reg(**i).is_some()).count()).sum::<usize>();
         let sc = Box::new(Scratch::new(&patch, &plan));
         Control {
@@ -1331,6 +1335,14 @@ impl Instrument {
         self.with_lanes()
     }
 
+    /// The same instrument rolling the dice numbered `dice` for all that is
+    /// random in it. Comes before [`Instrument::with_control`]; one that
+    /// takes over from another goes on with the other's.
+    pub fn with_dice(mut self, dice: u32) -> Instrument {
+        self.clock = dice as u64;
+        self
+    }
+
     /// The same instrument with the curves its notes follow (see
     /// [`NoteEvent::curves`]).
     pub fn with_curves(mut self, curves: Arc<[TouchCurves]>) -> Instrument {
@@ -1364,7 +1376,7 @@ impl Instrument {
         sanitize(&mut patch);
         let on_reg = |c: &ClockIn| c.reg(0).is_some() || c.reg(1).is_some();
         let clocks = if self.clocks.iter().any(on_reg) { self.clocks.to_vec() } else { Vec::new() };
-        let mut c = Control::new(patch, clocks, max_block);
+        let mut c = Control::new(patch, clocks, max_block, self.clock);
         c.track = Track::new(&self.knobs, max_block);
         self.ctl = (c.gate != NONE || !self.knobs.is_empty() || !c.clocks.is_empty()).then(|| Box::new(c));
         self
@@ -2061,10 +2073,7 @@ fn start_voice(patch: &Patch, voices: &mut Locked, clock: u64, e: &NoteEvent, sr
         v.fb.fill(0.0);
         aux.fill(0.0);
         for (i, s) in v.st.iter_mut().enumerate() {
-            *s = ModState {
-                noise: Noise::new((clock as u32).wrapping_mul(31).wrapping_add(i as u32)),
-                ..ModState::default()
-            };
+            *s = ModState { noise: Noise::new(crate::dice(clock, i)), ..ModState::default() };
         }
     }
 }

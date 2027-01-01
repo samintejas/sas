@@ -92,6 +92,16 @@ impl NoteExpr {
     }
 }
 
+/// A seed for a module's own noise: `n` counts on from small numbers, and the
+/// noise source gives much the same first values for seeds close together,
+/// so they are scrambled (splitmix64).
+pub(crate) fn dice(n: u64, module: usize) -> u32 {
+    let mut z = n.wrapping_mul(64).wrapping_add(module as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (z >> 32) as u32 ^ z as u32
+}
+
 /// Oscillator shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wave {
@@ -287,6 +297,25 @@ impl Synth {
             let i = off + k;
             out.l[i] += s * self.level;
             out.r[i] += s * self.level;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dice;
+
+    #[test]
+    fn the_first_value_of_every_note_and_module_is_anywhere() {
+        // one module note after note, and modules side by side
+        let first = |n, m| sat_dsp::Noise::new(dice(n, m)).sample();
+        for v in [(1..201).map(|n| first(n, 2)).collect::<Vec<f32>>(), (0..200).map(|m| first(0, m)).collect()] {
+            let mean = v.iter().sum::<f32>() / v.len() as f32;
+            assert!(mean.abs() < 0.2, "{mean}");
+            for quarter in [-1.0, -0.5, 0.0, 0.5] {
+                let n = v.iter().filter(|x| (quarter..quarter + 0.5).contains(*x)).count();
+                assert!((25..75).contains(&n), "{n} from {quarter}");
+            }
         }
     }
 }

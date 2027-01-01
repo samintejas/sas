@@ -57,6 +57,13 @@ pub struct SessionView {
     pub next: HashMap<ColKey, Next>,
     /// State of the dice follow actions roll.
     pub dice: u64,
+    /// The pass through its clip each playing track started with: one with
+    /// dice in it plays something else in each (see
+    /// [`sat_modules::dice::passes`]).
+    pub pass: HashMap<TrackId, u32>,
+    /// The pass each clip that has played starts with next: it goes on
+    /// where it left off.
+    pub then: HashMap<ClipId, u32>,
 }
 
 /// A launch (a clip, or a stop with none) waiting to land.
@@ -207,6 +214,11 @@ impl SessionView {
             .collect();
         changed |= !ended.is_empty();
         for k in ended {
+            if let ColKey::Track(t) = &k
+                && let (Some(c), Some(n)) = (self.playing.get(t).copied(), self.left_at(doc, *t, playhead))
+            {
+                self.then.insert(c, n);
+            }
             self.stop(&k);
         }
         changed
@@ -218,9 +230,30 @@ impl SessionView {
         tracks.chain(self.lanes.iter().map(|(x, c)| (ColKey::Lane(x.clone()), *c)))
     }
 
+    /// The pass through its clip that launch `d` in column `k` starts with.
+    pub fn pass_at(&self, doc: &Document, k: &ColKey, d: Due) -> u32 {
+        let (ColKey::Track(t), Some(c)) = (k, d.clip) else { return 0 };
+        if self.playing.get(t) == Some(&c) { self.left_at(doc, *t, d.at) } else { self.then.get(&c).copied() }
+            .unwrap_or(0)
+    }
+
+    /// The pass after the one track `t`'s clip is in just before `at`.
+    fn left_at(&self, doc: &Document, t: TrackId, at: Ticks) -> Option<u32> {
+        let (clip, start) = (doc.clips.get(self.playing.get(&t)?)?, *self.started.get(&t)?);
+        let len = clip.length.0.max(1);
+        let times = ((at - start).0.max(1) + len - 1) / len;
+        let times = if clip.looped { times } else { 1 };
+        let n = sat_modules::dice::passes(doc, clip.id) as i64;
+        Some(((self.pass.get(&t).copied().unwrap_or(0) as i64 + times) % n) as u32)
+    }
+
     fn land(&mut self, doc: &Document, k: ColKey, d: Due) {
         self.next.remove(&k);
+        let pass = self.pass_at(doc, &k, d);
         if let ColKey::Track(t) = &k {
+            if let (Some(c), Some(n)) = (self.playing.get(t).copied(), self.left_at(doc, *t, d.at)) {
+                self.then.insert(c, n);
+            }
             self.following.insert(*t);
             // a clip carrying envelopes takes over the track's automation;
             // one without hands it back to the arrangement
@@ -235,6 +268,7 @@ impl SessionView {
             ColKey::Track(t) => {
                 self.playing.insert(*t, c);
                 self.started.insert(*t, d.at - d.phase);
+                self.pass.insert(*t, pass);
             }
             ColKey::Lane(x) => {
                 self.lanes.insert(x.clone(), c);
@@ -253,6 +287,7 @@ impl SessionView {
             ColKey::Track(t) => {
                 self.playing.remove(t);
                 self.started.remove(t);
+                self.pass.remove(t);
             }
             ColKey::Lane(x) => {
                 self.lanes.remove(x);
