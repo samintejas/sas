@@ -249,7 +249,7 @@ pub struct Drawn {
     pub audio: Option<crate::audio_edit::AudioEditLayout>,
     /// The automation clip editor, when the selected clip is one.
     pub auto: Option<crate::auto_edit::AutoEditLayout>,
-    /// The step editor, when the clip's source is a drum seq or euclid.
+    /// The step editor, when the clip's source is a euclid.
     pub steps: Option<StepGeom>,
     /// The chord builder's editor, when the clip's source is one.
     pub chords: Option<crate::chords::ChordGeom>,

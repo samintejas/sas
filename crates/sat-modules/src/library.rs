@@ -676,7 +676,7 @@ pub fn role(doc: &Document, clip: ClipId) -> Option<&'static str> {
         |k: &str| crate::clip_sources(doc, clip).iter().any(|m| doc.modules.get(m).is_some_and(|m| m.kind == k));
     let zone = doc.tracks.get(&c.track)?.instrument_zone;
     let rack = zone.is_some_and(|z| doc.modules_on(z).any(|m| m.kind == ins::DRUM_RACK));
-    if rack || kinds(crate::EUCLID) || kinds(crate::DRUM_SEQ) {
+    if rack || kinds(crate::EUCLID) {
         return Some("drums");
     }
     if kinds(chords::CHORD_BUILDER) {

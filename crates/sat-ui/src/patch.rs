@@ -926,7 +926,7 @@ pub fn card_h(doc: &Document, m: &Module) -> f64 {
     } else {
         rows_of(m).iter().map(|k| row_h(doc, m.id, k)).sum()
     };
-    let body = preview + rows + pads_h(doc, m);
+    let body = preview + rows + pads_h(m);
     // ports stand beside what the card shows, or over a list of rows
     let body = if beside(m) { body.max(PORT_H * ports) } else { body + PORT_H * ports + 4.0 };
     HEADER_H + body + 8.0
@@ -985,11 +985,11 @@ fn maps(m: &Module) -> bool {
 }
 
 /// Height of a drum rack's pad rows and add button (0 for other modules).
-fn pads_h(doc: &Document, m: &Module) -> f64 {
+fn pads_h(m: &Module) -> f64 {
     if !sat_modules::rack::is_rack(m) {
         return 0.0;
     }
-    6.0 + PAD_HEAD_H + PAD_ROW_H * (sat_modules::rack::pads(doc, m).len() + 1) as f64
+    6.0 + PAD_HEAD_H + PAD_ROW_H * (sat_modules::rack::pads(m).len() + 1) as f64
 }
 
 /// Height of the column labels above a drum rack's pads.
@@ -1393,7 +1393,7 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
     if sat_modules::rack::is_rack(m) {
         use sat_modules::rack::Part;
         y += 6.0 + PAD_HEAD_H;
-        for pad in sat_modules::rack::pads(doc, m) {
+        for pad in sat_modules::rack::pads(m) {
             let row = Rect::new(rect.x0 + 8.0, y + 1.0, rect.x1 - 8.0, y + PAD_ROW_H - 1.0);
             let note_rect = Rect::new(row.x0, row.y0, row.x0 + 36.0, row.y1);
             let sound = Rect::new(note_rect.x1 + 3.0, row.y0, note_rect.x1 + 75.0, row.y1);
@@ -2581,7 +2581,7 @@ pub fn draw(
                     p.text(kr.center().x, hy, part.spec().label, &head, Align::Center);
                 }
             }
-            let pads = if card.pads.is_empty() { Vec::new() } else { sat_modules::rack::pads(doc, m) };
+            let pads = if card.pads.is_empty() { Vec::new() } else { sat_modules::rack::pads(m) };
             for (i, (row, pad)) in card.pads.iter().zip(&pads).enumerate() {
                 p.rect(row.note_rect, c.bg_field);
                 let name = sat_modules::euclid::note_name(row.note);
@@ -2590,7 +2590,7 @@ pub fn draw(
                 p.rect(row.sound, c.bg_control);
                 let sy = row.sound.center().y;
                 let dot = Rect::new(row.sound.x0 + 6.0, sy - 3.0, row.sound.x0 + 12.0, sy + 3.0);
-                // the same colour as the note's row in the drum sequencer
+                // the same colour as the note's row in the step editor
                 p.rect(dot, th.track(i as u8));
                 p.text(row.sound.x0 + 17.0, sy, pad.name(), &txt, Align::Left);
                 for (part, kr) in &row.knobs {

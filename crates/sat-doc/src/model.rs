@@ -116,13 +116,10 @@ pub struct Track {
     /// Sends to returns.
     pub sends: Vector<Send>,
     /// The source zone of its patch (tracks only).
-    #[serde(alias = "source_grid")]
     pub source_zone: Option<ZoneId>,
     /// The instrument zone of its patch (tracks only).
-    #[serde(alias = "instrument_grid")]
     pub instrument_zone: Option<ZoneId>,
     /// Fx zones in signal order.
-    #[serde(alias = "fx_grids")]
     pub fx_zones: Vector<ZoneId>,
     /// Armed for recording.
     pub armed: bool,
@@ -190,7 +187,6 @@ pub struct Zone {
     /// Macro values, normalised 0–1.
     pub macros: [f32; MACROS],
     /// What each assigned macro is called and drives, by index.
-    #[serde(default)]
     pub slots: OrdMap<u8, MacroSlot>,
     /// Where its modules' positions count from on the track's canvas. `None`
     /// until a module is first moved by hand: the canvas then lays the zones
@@ -235,7 +231,6 @@ pub struct Module {
     /// Its id.
     pub id: ModuleId,
     /// The zone it sits in.
-    #[serde(alias = "grid")]
     pub zone: ZoneId,
     /// Module type key, such as `"euclid"` or `"piano_roll"`.
     pub kind: String,
@@ -336,7 +331,6 @@ pub struct Cable {
     /// Its id.
     pub id: CableId,
     /// The zone it is in.
-    #[serde(alias = "grid")]
     pub zone: ZoneId,
     /// The output port it leaves.
     pub from: PortRef,
@@ -467,7 +461,6 @@ pub enum ParamTarget {
     /// One of a zone's 16 macros.
     Macro {
         /// The zone.
-        #[serde(alias = "grid")]
         zone: ZoneId,
         /// 0–15.
         index: u8,
@@ -783,13 +776,10 @@ pub struct ChordSlot {
     pub quality: u8,
     /// Thirds stacked on the degree for a diatonic chord (3 a triad, 4 a
     /// seventh, 5 a ninth), or 0 for a fixed chord.
-    #[serde(default)]
     pub stack: u8,
     /// Inversion: how many of the lowest notes move up an octave (0–5).
-    #[serde(default)]
     pub inversion: u8,
     /// Octave shift from the builder's octave (-3–3).
-    #[serde(default)]
     pub octave: i8,
 }
 
@@ -831,9 +821,8 @@ pub struct Clip {
     /// track, and placements drawn in the lane's row of the arrangement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto: Option<ParamTarget>,
-    /// The source modules no clip owns that play in this clip: its recorder,
-    /// and how clips had their notes before each owned its note modules
-    /// (see [`Module::clip`]).
+    /// The source modules no clip owns (see [`Module::clip`]) that play in
+    /// this clip, such as its recorder.
     #[serde(default, skip_serializing_if = "OrdSet::is_empty")]
     pub sources: OrdSet<ModuleId>,
     /// The note processors this clip's notes pass through unchanged: they
@@ -1108,14 +1097,12 @@ pub struct Warp {
     /// Tempo the source was played at.
     pub bpm: f32,
     /// How it changes speed.
-    #[serde(default)]
     pub mode: WarpMode,
     /// Pitch shift in semitones (up to [`Warp::MAX_PITCH`] either way); a
     /// repitched clip has the pitch its speed gives it.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub pitch: f32,
     /// Pins, increasing in both tick and secs.
-    #[serde(default)]
     pub markers: Vector<WarpMarker>,
 }
 
@@ -1369,10 +1356,8 @@ pub struct Key {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Groove {
     /// The groove it started from.
-    #[serde(default)]
     pub name: String,
     /// Parameter values by key.
-    #[serde(default)]
     pub values: OrdMap<String, f32>,
 }
 

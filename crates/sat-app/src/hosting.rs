@@ -44,12 +44,8 @@ fn known_file() -> PathBuf {
     places::data().join("plugins.json")
 }
 
-/// The plugins to show. One installed as CLAP and as VST3 is there once, as
-/// CLAP, which passes on more of what a note does.
+/// The plugins to show.
 fn listed(plugins: Vec<Installed>) -> Vec<Arc<Plug>> {
-    let vst3 = |i: &Installed| sat_plug::is_vst3(&i.spec);
-    let key = |i: &Installed| (i.found.name.to_lowercase(), i.found.instrument);
-    let clap: std::collections::HashSet<_> = plugins.iter().filter(|i| !vst3(i)).map(key).collect();
     let both = |i: Installed| {
         let plug = |instrument| {
             Arc::new(Plug {
@@ -63,8 +59,7 @@ fn listed(plugins: Vec<Installed>) -> Vec<Arc<Plug>> {
         let effect = i.found.effect || !i.found.instrument;
         [i.found.instrument.then(|| plug(true)), effect.then(|| plug(false))]
     };
-    let shown = plugins.into_iter().filter(|i| !vst3(i) || !clap.contains(&key(i)));
-    shown.flat_map(both).flatten().collect()
+    plugins.into_iter().flat_map(both).flatten().collect()
 }
 
 impl App {
@@ -96,8 +91,7 @@ impl App {
 
     /// Asks for a plugin file that is in none of the usual folders.
     pub(super) fn add_plugin_file(&mut self) {
-        // a VST3 plugin can be a folder, which is picked by the library in it
-        let mut kinds = scan::EXTENSIONS.to_vec();
+        let mut kinds = vec![scan::EXTENSION];
         if cfg!(target_os = "linux") {
             kinds.push("so");
         }
@@ -434,22 +428,6 @@ mod tests {
 
     fn up(app: &App, m: ModuleId) -> bool {
         !app.playback.hosts.params(m).is_empty()
-    }
-
-    #[test]
-    fn a_plugin_in_both_formats_is_listed_once() {
-        let there = |spec: &str, name: &str, instrument| Installed {
-            spec: spec.into(),
-            found: scan::Found { name: name.into(), instrument, effect: !instrument, ..Default::default() },
-        };
-        let all = vec![
-            there("/a/Hall.clap|x", "Hall", false),
-            there("/b/hall.vst3|y", "hall", false),
-            there("/b/Hall.vst3|z", "Hall", true),
-            there("/b/Room.vst3|r", "Room", false),
-        ];
-        let specs: Vec<_> = listed(all).iter().map(|p| p.spec.clone()).collect();
-        assert_eq!(specs, ["/a/Hall.clap|x", "/b/Hall.vst3|z", "/b/Room.vst3|r"]);
     }
 
     #[test]

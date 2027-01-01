@@ -78,7 +78,7 @@ pub enum Icon {
     Euclid,
     /// Three stacked notes (chord builder).
     Chord,
-    /// A row of steps (drum sequencer).
+    /// A row of steps.
     Steps,
     /// Two chain links: a linked copy.
     Link,

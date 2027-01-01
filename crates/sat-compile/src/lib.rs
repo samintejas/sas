@@ -1724,7 +1724,7 @@ fn player(doc: &Document, m: &Module, sounds: &Sounds, plugins: &dyn Plugins) ->
         }
         ins::DRUM_RACK => Instrument::drums(Vec::new(), v[0], v[1], v[2])
             .with_voices(v[3] as usize, module_voices(doc, m))
-            .with_pads(&rack::engine_map(doc, m)),
+            .with_pads(&rack::engine_map(m)),
         ins::PLUGIN_SYNTH => Instrument::plugged(m.id.0.as_u128() as u64, plugins.processor(m.id), v),
         _ => Instrument::bass_808(Vec::new(), v),
     }

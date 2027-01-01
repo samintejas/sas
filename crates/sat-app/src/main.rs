@@ -1308,27 +1308,12 @@ fn track_shown(doc: &Document, clip: Option<ClipId>) -> Option<TrackId> {
         .or_else(|| doc.tracks_in_order().into_iter().find(|t| doc.tracks[t].kind == TrackKind::Track))
 }
 
-/// `doc` with the clips that play nowhere, which projects from before used to
-/// keep in a clip bank, put in the launcher, and what to say about that.
-fn housed(mut doc: Document) -> (Document, Option<String>) {
-    let ops = sat_ui::homes::house_all(&doc);
-    let n = ops.iter().filter(|op| matches!(op, Op::SetSlot { .. } | Op::SetAutoSlot { .. })).count();
-    for op in ops {
-        if let Err(e) = sat_doc::apply(&mut doc, op) {
-            eprintln!("unused clips: {e}");
-        }
-    }
-    let s = if n == 1 { "" } else { "s" };
-    (doc, (n > 0).then(|| format!("{n} unused clip{s} moved from the clip bank to the launcher")))
-}
-
 /// How long a notice stays in the status bar.
 const NOTICE: Duration = Duration::from_secs(8);
 
 impl App {
     /// The app showing `doc`, before it has a window.
     fn new(doc: Document, project: Project, selected: Option<ClipId>, pool: sat_disk::Pool) -> App {
-        let (doc, moved) = housed(doc);
         let saved = prefs::Prefs::load(prefs::Prefs::defaults());
         let playback = Playback::start(&doc, pool, saved.buffer, saved.threads, saved.midi_inputs);
         let mut arrange =
@@ -1453,9 +1438,6 @@ impl App {
             plug_step: None,
         };
         app.playback.set_click(prefs.metronome, prefs.click_db);
-        if let Some(s) = moved {
-            app.say(s);
-        }
         app
     }
 
@@ -1538,9 +1520,7 @@ impl App {
         let doc = self.history.doc();
         let patterns = changes.iter().any(|c| match c {
             sat_doc::Change::Pattern { .. } => true,
-            sat_doc::Change::Value { target, .. } => {
-                sat_modules::shapes_notes(doc, target) || sat_modules::rack::remaps(doc, target)
-            }
+            sat_doc::Change::Value { target, .. } => sat_modules::shapes_notes(doc, target),
             _ => false,
         });
         if structural || patterns {
@@ -1558,10 +1538,6 @@ impl App {
 
     /// Replaces the document (after open or new) and resets the view.
     fn load(&mut self, doc: Document) {
-        let (doc, moved) = housed(doc);
-        if let Some(s) = moved {
-            self.say(s);
-        }
         self.jobs.cancel_freeze(None);
         self.playback.stop();
         self.session.clear();
@@ -1675,7 +1651,7 @@ impl App {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         match ext.as_str() {
             "mid" | "midi" => self.import_midi(path),
-            "clap" | "vst3" => self.add_plugin(path),
+            "clap" => self.add_plugin(path),
             "wav" if matches!(self.view, MainView::Grid(_)) => self.drop_sound(path),
             "wav" => self.import_audio(path),
             _ => self.open_path(path),
@@ -6703,9 +6679,9 @@ impl App {
                 let used: Vec<u8> = lanes.iter().map(|l| l.note).collect();
                 // the next drum rack pad no lane plays, else a step above the last lane
                 let track = doc.clips.get(&clip).map(|c| c.track);
-                let pad = track.and_then(|t| sat_modules::rack::of_track(doc, t)).and_then(|r| {
-                    sat_modules::rack::pads(doc, r).into_iter().map(|p| p.note).find(|n| !used.contains(n))
-                });
+                let pad = track
+                    .and_then(|t| sat_modules::rack::of_track(doc, t))
+                    .and_then(|r| sat_modules::rack::pads(r).into_iter().map(|p| p.note).find(|n| !used.contains(n)));
                 let note = pad.unwrap_or_else(|| lanes.last().map_or(48, |l| l.note.saturating_add(1).min(127)));
                 if let Some(ops) = sat_modules::euclid::add_lane(doc, module, note, 4) {
                     self.edit("add lane", ops);
@@ -7438,11 +7414,6 @@ impl App {
             }
             PatchHit::PadKnob(id, note, part) => {
                 self.grid.selected = Some(id);
-                // a rack from before pads spells its map out first
-                let spell = sat_modules::rack::spell_out(self.history.doc(), id);
-                if !spell.is_empty() {
-                    self.edit("map pads", spell);
-                }
                 let travel = l.card(id).and_then(|c| c.pads.first()).map_or(44.0, |r| r.knobs[0].1.width() * 3.0);
                 let target = ParamTarget::Module { module: id, param: sat_modules::rack::key(note, part) };
                 self.begin_drag(target, Axis::Horizontal { travel }, double);
