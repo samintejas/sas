@@ -16,6 +16,7 @@ use crate::paint::{Align, Painter, TextStyle};
 use crate::panel::TABS_H;
 use crate::piano_roll::clip_bar;
 use crate::session::SessionView;
+use crate::time_zoom::TimeZoom;
 
 /// Height of the bar ruler over the curve.
 pub const RULER_H: f64 = 18.0;
@@ -47,19 +48,29 @@ pub struct AutoEditLayout {
     pub ruler: Rect,
     /// The clip's length.
     pub len: Ticks,
+    /// The stretch of it that shows.
+    pub zoom: TimeZoom,
     /// Its points on screen.
     pub points: Vec<Point>,
 }
 
 impl AutoEditLayout {
-    /// Lays out `clip` (an automation clip) in the bottom panel `r`.
-    pub fn new(doc: &Document, clip: &Clip, r: Rect) -> Option<AutoEditLayout> {
+    /// Lays out the stretch `zoom` of `clip` (an automation clip) in the
+    /// bottom panel `r`.
+    pub fn new(doc: &Document, clip: &Clip, zoom: TimeZoom, r: Rect) -> Option<AutoEditLayout> {
         let target = clip.auto.clone()?;
         let top = r.y0 + TABS_H + 6.0;
         let ruler = Rect::new(r.x0 + 12.0, top, r.x1 - 12.0, top + RULER_H);
         let area = Rect::new(ruler.x0, ruler.y1, ruler.x1, (r.y1 - 12.0).max(ruler.y1 + 20.0));
-        let mut l =
-            AutoEditLayout { clip: clip.id, target: target.clone(), area, ruler, len: clip.length, points: Vec::new() };
+        let mut l = AutoEditLayout {
+            clip: clip.id,
+            target: target.clone(),
+            area,
+            ruler,
+            len: clip.length,
+            zoom,
+            points: Vec::new(),
+        };
         l.points = clip
             .auto_points()
             .map(|ps| {
@@ -71,13 +82,14 @@ impl AutoEditLayout {
 
     /// Screen x of clip time `t`.
     pub fn x_of(&self, t: Ticks) -> f64 {
-        self.area.x0 + t.0 as f64 / self.len.0.max(1) as f64 * self.area.width()
+        self.area.x0 + self.zoom.pos(t.0 as f64, self.len.0.max(1) as f64) * self.area.width()
     }
 
     /// Clip time at screen x, inside the clip.
     pub fn tick_at(&self, x: f64) -> Ticks {
-        let f = ((x - self.area.x0) / self.area.width().max(1.0)).clamp(0.0, 1.0);
-        Ticks((f * self.len.0 as f64).round() as i64)
+        let len = self.len.0.max(1) as f64;
+        let t = self.zoom.time((x - self.area.x0) / self.area.width().max(1.0), len);
+        Ticks(t.clamp(0.0, len).round() as i64)
     }
 
     /// What is under `pt`.
@@ -103,6 +115,7 @@ pub fn draw(
     th: &Theme,
     doc: &Document,
     clip: ClipId,
+    zoom: TimeZoom,
     session: &SessionView,
     transport: &TransportView,
     active: Option<usize>,
@@ -110,16 +123,39 @@ pub fn draw(
 ) -> Option<AutoEditLayout> {
     let c = &th.c;
     let cl = clip_bar(p, th, doc, Some(clip), None, r)?;
-    let l = AutoEditLayout::new(doc, cl, r)?;
-    let target = &l.target;
-    let col = th.track(cl.color.0);
+    let l = AutoEditLayout::new(doc, cl, zoom, r)?;
     let a = l.area;
     p.rect(Rect::new(a.x0, l.ruler.y0, a.x1, a.y1), c.bg_base);
     p.rrect_stroke(Rect::new(a.x0, l.ruler.y0, a.x1, a.y1).inset(-0.5), 2.0, 1.0, c.border_subtle);
     p.hline(a.x0, a.x1, l.ruler.y1, c.border_subtle);
+    if zoom.fits() {
+        draw_curve(p, th, doc, cl, &l, session, transport, active);
+    } else {
+        p.clip(Rect::new(a.x0, l.ruler.y0, a.x1, a.y1), |p| {
+            draw_curve(p, th, doc, cl, &l, session, transport, active);
+        });
+    }
+    Some(l)
+}
+
+/// The beats, the curve and its points.
+#[allow(clippy::too_many_arguments)]
+fn draw_curve(
+    p: &mut Painter<'_>,
+    th: &Theme,
+    doc: &Document,
+    cl: &Clip,
+    l: &AutoEditLayout,
+    session: &SessionView,
+    transport: &TransportView,
+    active: Option<usize>,
+) {
+    let (c, a, target) = (&th.c, l.area, &l.target);
+    let col = th.track(cl.color.0);
     // bars and beats
     let beats = (cl.length.0 / PPQ).max(1);
-    let px_beat = a.width() / (cl.length.0 as f64 / PPQ as f64);
+    let px_beat = l.x_of(Ticks(PPQ)) - l.x_of(Ticks::ZERO);
+    let (x0, x1) = (l.x_of(Ticks::ZERO), l.x_of(l.len));
     for b in 0..=beats {
         let x = l.x_of(Ticks(b * PPQ));
         let bar = b % 4 == 0;
@@ -138,7 +174,7 @@ pub fn draw(
     }
     let pts: Vec<Breakpoint> = cl.auto_points().map(|v| v.iter().copied().collect()).unwrap_or_default();
     if let (Some(first), Some(last)) = (l.points.first(), l.points.last()) {
-        let mut line = vec![Point::new(a.x0, first.y), *first];
+        let mut line = vec![Point::new(x0, first.y), *first];
         for (i, w) in l.points.windows(2).enumerate() {
             let (q0, q1) = (w[0], w[1]);
             match pts.get(i).map(|b| b.curve) {
@@ -153,10 +189,10 @@ pub fn draw(
                 _ => line.push(q1),
             }
         }
-        line.push(Point::new(a.x1, last.y));
+        line.push(Point::new(x1, last.y));
         // a soft fill under the curve, in the clip's colour
         let mut fill = line.clone();
-        fill.extend([Point::new(a.x1, a.y1), Point::new(a.x0, a.y1)]);
+        fill.extend([Point::new(x1, a.y1), Point::new(x0, a.y1)]);
         let mut path = vello::kurbo::BezPath::new();
         path.move_to(fill[0]);
         for q in &fill[1..] {
@@ -191,5 +227,4 @@ pub fn draw(
             p.vline(x, l.ruler.y0, a.y1, c.accent_primary);
         }
     }
-    Some(l)
 }

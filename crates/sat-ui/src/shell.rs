@@ -491,7 +491,7 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
                     f.doc,
                     g,
                     f.grid,
-                    f.arrange.selected_clip,
+                    f.arrange,
                     f.sounds,
                     f.plugins,
                     f.live_mods,
@@ -525,12 +525,14 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
                     _ if auto.is_some() => {
                         au = auto.and_then(|c| {
                             let active = f.auto_point;
-                            crate::auto_edit::draw(p, th, f.doc, c, f.session, &f.transport, active, sl.panel)
+                            let z = f.roll.stretch;
+                            crate::auto_edit::draw(p, th, f.doc, c, z, f.session, &f.transport, active, sl.panel)
                         })
                     }
                     _ if audio.is_some() => {
-                        ae = audio
-                            .and_then(|c| crate::audio_edit::draw(p, th, f.doc, c, f.sounds, f.stretching, sl.panel))
+                        ae = audio.and_then(|c| {
+                            crate::audio_edit::draw(p, th, f.doc, c, f.roll.stretch, f.sounds, f.stretching, sl.panel)
+                        })
                     }
                     Some(sat_modules::Editor::Euclid | sat_modules::Editor::Turing) => {
                         sg = steps::draw(p, th, f.doc, clip, pick, f.steps, &f.transport, f.live_mods, sl.panel)

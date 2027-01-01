@@ -56,5 +56,6 @@ pub mod slice;
 pub mod song;
 pub mod starter;
 pub mod steps;
+pub mod time_zoom;
 pub mod tracks;
 pub mod visual;

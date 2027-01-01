@@ -12,6 +12,7 @@ use sat_modules::{PortKind, PortSpec};
 use sat_theme::{Rgba, Theme};
 use vello::kurbo::{BezPath, ParamCurveNearest, Point, Rect, Vec2};
 
+use crate::arrange::{ArrangeState, Rename};
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Painter, TextStyle};
 use crate::signals::{self, Hover, Tile};
@@ -2270,13 +2271,14 @@ pub fn draw(
     doc: &Document,
     grid: ZoneId,
     view: &PatchView,
-    selected_clip: Option<ClipId>,
+    arrange: &ArrangeState,
     sounds: &sat_disk::Pool,
     plugins: &PluginViews,
     live: &LiveMods,
     pointer: Point,
     r: Rect,
 ) -> Option<PatchLayout> {
+    let selected_clip = arrange.selected_clip;
     let mut l = layout(doc, grid, r, view, selected_clip)?;
     if view.wire.is_none()
         && let Some((port, cable)) = l.cable_at(doc, pointer)
@@ -2690,15 +2692,24 @@ pub fn draw(
     let boxed = |p: &mut Painter<'_>, r: Rect| {
         p.rect(r, if r.contains(pointer) { c.bg_hover } else { c.bg_base });
     };
+    let typed = |what: Rename, name: &str| arrange.typing(what).unwrap_or_else(|| name.into());
     boxed(p, l.place);
     let mut x = l.place.x0 + 9.0;
     p.rect(Rect::new(x, cy - 4.5, x + 9.0, cy + 4.5), tcol);
     x += 16.0;
-    x += p.text(x, cy, &tr.name, &TextStyle::sans(13.0, c.text_max).medium(), Align::Left);
+    x +=
+        p.text(x, cy, &typed(Rename::Track(tr.id), &tr.name), &TextStyle::sans(13.0, c.text_max).medium(), Align::Left);
     if let Some(clip) = focus {
         // the patch is the track's; only its notes are the clip's
         x += 10.0 + p.text(x + 10.0, cy, NOTES_OF, &TextStyle::sans(13.0, c.text_secondary), Align::Left);
-        x += 5.0 + p.text(x + 5.0, cy, &clip.name, &TextStyle::sans(13.0, c.text_primary), Align::Left);
+        x += 5.0
+            + p.text(
+                x + 5.0,
+                cy,
+                &typed(Rename::Clip(clip.id), &clip.name),
+                &TextStyle::sans(13.0, c.text_primary),
+                Align::Left,
+            );
     }
     icons::draw(p, Icon::ChevronDown, Rect::new(x + 7.0, cy - 5.0, x + 17.0, cy + 5.0), c.text_secondary);
     boxed(p, l.tidy);
@@ -2731,7 +2742,7 @@ pub fn draw_alone(p: &mut Painter<'_>, th: &Theme, doc: &Document, module: Modul
             doc,
             m.zone,
             &PatchView::default(),
-            None,
+            &ArrangeState::default(),
             &sounds,
             &plugins,
             &live,

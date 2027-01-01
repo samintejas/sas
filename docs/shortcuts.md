@@ -4,6 +4,18 @@ Everything you can press, click and drag in Signals, by area. Shift makes most
 drags finer, and double-clicking a knob or fader resets it. On a Mac, use Cmd
 where this says Ctrl. Back to the [readme](../README.md).
 
+## The wheel and the trackpad
+
+The same gesture does the same thing in the song, the piano roll, the audio and
+automation region editors and the patch.
+
+| Do this | What happens |
+|---|---|
+| wheel, or two fingers | scroll: tracks, notes, the patch, the mixer, the browser |
+| Shift+wheel, or two fingers sideways | scroll sideways: time, the launcher's scenes, the patch |
+| Ctrl+wheel, or a pinch (on a Mac) | zoom about the pointer: time, or the patch |
+| Alt+wheel | taller or shorter rows: tracks, or the piano roll's notes |
+
 ## Playing and recording
 
 | Do this | What happens |
@@ -25,13 +37,13 @@ where this says Ctrl. Back to the [readme](../README.md).
 | Do this | What happens |
 |---|---|
 | Ctrl+O, Ctrl+S, Ctrl+Shift+S, Ctrl+N, Ctrl+Q | open, save, save as, new, quit (Cmd on macOS) |
-| Ctrl+R, Ctrl+Shift+R | export the song (with its tail) or the loop range to WAV |
+| file: export song as wav…, export loop as wav… | write the song (with its tail) or the loop range to a WAV |
 | file: export stems…, export every track…, export midi… | write a folder of WAVs with groups as one, or with every track; write the arrangement's notes as a MIDI file |
 | drop a `.signals` folder on the window | open it |
 | drop a `.wav` on the window, or file: import audio or midi… | place it as an audio region at the insert point (else the playhead), warped if its name gives a tempo; several go one after another. Dropped on a patch it loads into the track's sampler instead, adding one if there is none |
 | drop a `.mid` on the window | lay it out on new tracks from the insert point, one for each channel |
 | right-click a region: export as midi…, audio to midi… | write a notes region as a MIDI file; write down what an audio region plays on a new track |
-| Ctrl+Z, Ctrl+Shift+Z | undo, redo |
+| Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z | undo, redo |
 | Ctrl+Shift+F | freeze the selected track (render its sources and fx to audio), or unfreeze it |
 
 ## Getting around
@@ -45,13 +57,14 @@ where this says Ctrl. Back to the [readme](../README.md).
 | click a mixer strip while a patch is shown | the patch follows to that track |
 | Esc in a grid with nothing selected | back to the arrangement or session it was opened from |
 | top bar: sidebar icon, file, search, sliders | show or hide the left sidebar, open the File menu, the command palette, settings (also ctrl ,) |
-| Tab | step the bottom panel through the region editor, the panel and the mixer (a collapsed panel opens) |
+| Tab | switch between the song and the selected track's patch, which comes back as you left it |
+| Ctrl+R | rename the selected region, section or track (in the patch: its region). Enter keeps the name, Esc gives it up |
+| Shift+Tab | step the bottom panel through the region editor, the panel and the mixer (a collapsed panel opens) |
 | drag the bottom panel's top edge or a sidebar's inner edge | resize it; dragged far enough it collapses or closes; double-click the edge to collapse or close |
 | Ctrl+B | show or hide the left sidebar |
 | Ctrl+Space, or double-click the panel's header | maximize the area under the pointer: the bottom panel over the main view, or the main view over everything; again restores |
 | Ctrl+= / Ctrl+- / Ctrl+0 | interface scale up / down / back to 90% (a window opens a little under the display's scale so more fits) |
 | settings › interface › theme | carbon light (the default), carbon, graphite or dark |
-| wheel, Shift+wheel, Ctrl+wheel | scroll tracks (or the mixer), scroll time, zoom |
 
 ## Browser
 
@@ -73,7 +86,7 @@ where this says Ctrl. Back to the [readme](../README.md).
 |---|---|
 | a region's triangle, a scene's triangle or name, a group's cell | launch it on the next bar (starting the transport if stopped); a scene launches its row and stops tracks with an empty slot |
 | a region's name, an empty slot, stop all, Shift+wheel | select it, stop that track, stop everything, scroll scenes that do not fit |
-| double-click an empty slot; Delete, Ctrl+D, Ctrl+Shift+D on a clicked region | a new region there; take the region out of the slot, duplicate it into the next empty slot, duplicate it linked |
+| double-click an empty slot; Delete, Ctrl+D, Alt+D on a clicked region | a new region there; take the region out of the slot, duplicate it into the next empty slot, duplicate it linked |
 | the + beside the scene names | add a scene |
 | right-click a region | its settings, duplicate (into the next empty slot), duplicate linked, make unique, rename, colour, loop, remove from the slot, delete |
 | drag a region to another slot of its track (Alt: a copy of its own) | a linked copy there |
@@ -96,7 +109,7 @@ where this says Ctrl. Back to the [readme](../README.md).
 | drag on empty timeline, click empty timeline | draw a time selection over the tracks you drag across (the regions in it are selected; Shift adds), set the insert point (and the playhead, when stopped) |
 | drag the loop brace in the ruler, under the sections | move an edge, move the whole loop, or drag outside it to draw a new loop; click the brace to turn the loop on or off |
 | Alt-drag a region, Ctrl+D | drag copies (the originals stay), duplicate the selection (or the time selection) right after itself; a copy is a region of its own playing the same notes or audio |
-| Ctrl+Shift+D | duplicate the selected regions as linked copies |
+| Alt+D | duplicate the selected regions as linked copies |
 | Ctrl+E | split the selected regions at the insert point or playhead, or the regions in the time selection at its edges; the halves are separate regions. A note that rings over the cut keeps sounding, and is whole again when the halves are consolidated |
 | Ctrl+J | consolidate: the selected regions of each track, or what plays in the time selection, become one region that sounds the same, also when they come from different regions. Notes stay notes; audio is written to a new sound. Notes and audio on one track are not joined with each other |
 | Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+A | copy or cut the selection (or what plays in the time selection), paste at the insert point or playhead onto the selected track (several tracks keep their layout), select every region |
@@ -111,7 +124,7 @@ where this says Ctrl. Back to the [readme](../README.md).
 |---|---|
 | the section lane in the ruler (intro, verse, chorus...) | double-click empty lane to add a section (up to the next one, at most 8 bars), click to select it (and move the playhead there when stopped), double-click or Enter to rename, drag its right edge to resize the marker, drag it to another section boundary or bar to move it and all its music there (the rest of the song closes up and makes room) |
 | with a section selected, Delete, Alt+Delete, Ctrl+D, Ctrl+L | delete the section and its music (the song closes the gap), remove only the marker, duplicate it and its music right after it (the rest moves later), loop it |
-| with a time selection, Ctrl+Shift+D, Ctrl+Shift+Delete, Ctrl+I | on every track: duplicate the range right after itself, cut the range out of the song, insert its length of silence at its start; regions, automation (tempo too), sections, the loop and time signatures all move with the song |
+| with a time selection, Ctrl+Shift+D, Ctrl+Shift+Delete, Ctrl+I | on every track: duplicate the range right after itself (with regions selected instead, the time they span), cut the range out of the song, insert its length of silence at its start; regions, automation (tempo too), sections, the loop and time signatures all move with the song |
 
 ## Zoom and row heights
 
@@ -159,6 +172,7 @@ and loop with it.
 | click empty space (draw tool) | draw a note; keep dragging to set its length |
 | drag a note, its right edge, the velocity lane | move it (time and pitch), resize it, set velocity; the selection moves together |
 | double-click a note, Delete, arrows, Ctrl+A, Esc | delete, delete the selection, nudge by the grid or transpose (Shift: octave), select all, clear |
+| B | switch between the draw and the select tool |
 | select tool, shift-click, the grid button | box-select, add to the selection, change the grid (Alt drags off it) |
 | the quantise button, Q, the quantize page | quantize the selection (all notes when none is selected) to 1/32–1/4 or 1/16 and 1/8 triplets, by a strength, with swing on the off-beats, starts and/or ends, and an optional humanize that loosens timing and velocity afterwards |
 | the lane chooser (vel, pan, gain, and the region's gain and pan envelopes), alt-drag a note stem | edit each note's velocity, pan or gain; alt-drag sets the range around it that a value is picked from every time the note plays (the engine rolls it per play, so loops never repeat exactly) |

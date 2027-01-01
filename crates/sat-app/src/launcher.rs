@@ -196,7 +196,7 @@ impl App {
     }
 
     /// Keys for the launcher slot clicked last: delete its clip, or
-    /// duplicate it (with shift, linked).
+    /// duplicate it (Alt+D: linked).
     pub fn slot_key(&mut self, key: &winit::keyboard::Key) -> bool {
         use winit::keyboard::{Key, NamedKey};
         let Some((k, scene)) = self.slot_focus.clone() else { return false };
@@ -206,13 +206,8 @@ impl App {
         let ctrl = self.mods.control_key() || self.mods.super_key();
         let act = match key {
             Key::Named(NamedKey::Delete | NamedKey::Backspace) if !ctrl => Act::ClearSlot,
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("d") => {
-                if self.mods.shift_key() {
-                    Act::DuplicateLinked
-                } else {
-                    Act::Duplicate
-                }
-            }
+            Key::Character(c) if ctrl && !self.mods.shift_key() && c.eq_ignore_ascii_case("d") => Act::Duplicate,
+            _ if self.linked_key(key) => Act::DuplicateLinked,
             _ => return false,
         };
         self.slot_act(act, k, scene);
@@ -458,10 +453,10 @@ pub fn slot_menu(doc: &Document, clip: ClipId) -> Vec<ctx::Row> {
         ctx::item("edit in the patch", "double-click", Act::OpenClip),
         ctx::Row::Line,
         ctx::item("duplicate", "ctrl d", Act::Duplicate),
-        ctx::item("duplicate linked", "ctrl shift d", Act::DuplicateLinked),
+        ctx::item("duplicate linked", "alt d", Act::DuplicateLinked),
         if shared { ctx::item("make unique", "", Act::MakeUnique) } else { ctx::off("make unique", "") },
         ctx::Row::Line,
-        ctx::item("rename", "", Act::RenameClip),
+        ctx::item("rename", "ctrl r", Act::RenameClip),
         ctx::item("colour", "", Act::ColorClip),
         ctx::item(if looped { "loop region off" } else { "loop region on" }, "", Act::ToggleClipLoop),
         ctx::Row::Line,

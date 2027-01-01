@@ -196,9 +196,9 @@ recording. Recording adds a recorder module to the track's source grid
 (its `input` picks both input channels or one) and wires new regions to it;
 takes are shifted by the input and output latency the device reports, so
 they line up with what was heard. Phase 5 is done. Phase 6 (generative +
-export) has started with export: Ctrl+R (or `signals --export`) renders the song
+export) has started with export: the File menu (or `signals --export`) renders the song
 offline to a WAV file, running on past the last region until reverb and delay
-tails fall silent, and Ctrl+Shift+E renders the loop range. The render runs
+tails fall silent, or the loop range. The render runs
 the engine exactly as playback does, so it matches what was heard sample for
 sample whatever block size the audio device asked for (automation is
 evaluated per sample, not per block). The turing generator is a looping

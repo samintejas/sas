@@ -61,9 +61,9 @@ const KEYS: [&str; 26] = [
     "r", " ", "/",
 ];
 /// With ctrl; q (quit) and k's palette are on their own.
-const CTRL: [&str; 24] = [
+const CTRL: [&str; 26] = [
     "z", "z", "z", "d", "e", "c", "x", "v", "a", "l", "i", "t", "b", "j", "=", "-", "0", "m", "k", "f", "g", "s", ",",
-    "u",
+    "u", "r", "y",
 ];
 const NAMED: [NamedKey; 13] = [
     NamedKey::Delete,
