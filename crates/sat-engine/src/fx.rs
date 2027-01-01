@@ -21,6 +21,8 @@ use crate::watch::Watch;
 
 /// Parameter slots per fx module; the last is the bypass switch.
 pub const FX_PARAMS: usize = 10;
+/// Most inputs an fx module has (a [`FxKind::Merge`] has them all).
+pub const FX_INS: usize = 8;
 /// Added to a register's number in [`Route::src`] and [`Route::via`] to read
 /// it rather than a signal of the patch (see [`Fx::with_routes`]).
 pub const OWN_SIGNAL: Reg = 1 << 15;
@@ -30,7 +32,7 @@ const EXTERNAL_PARAMS: usize = 7;
 /// What an fx module does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FxKind {
-    /// The track's audio.
+    /// The track's audio, and what its input carries.
     In,
     /// Back to the track (summed when there are several).
     Out,
@@ -58,7 +60,7 @@ pub enum FxKind {
     Bands,
     /// Pitch shifter.
     Pitch,
-    /// Two inputs to one output.
+    /// Up to [`FX_INS`] inputs to one output, each with its level (dB).
     Merge,
     /// Chorus.
     Chorus,
@@ -120,7 +122,7 @@ pub struct FxModule {
     /// A stable key (from the module's id) so state survives recompiles.
     pub key: u64,
     /// Input registers, [`NONE`] when unconnected.
-    pub ins: [Reg; 2],
+    pub ins: [Reg; FX_INS],
     /// Output registers, [`NONE`] when unconnected.
     pub outs: [Reg; 2],
     /// Parameter values in spec order; the last (> 0.5) bypasses.
@@ -130,7 +132,7 @@ pub struct FxModule {
 impl FxModule {
     /// An unconnected module with every parameter at 0.
     pub fn new(kind: FxKind, key: u64) -> FxModule {
-        FxModule { kind, key, ins: [NONE; 2], outs: [NONE; 2], params: [0.0; FX_PARAMS] }
+        FxModule { kind, key, ins: [NONE; FX_INS], outs: [NONE; 2], params: [0.0; FX_PARAMS] }
     }
 }
 
@@ -222,6 +224,9 @@ pub struct Fx {
     /// (signal, register).
     taps: Option<Arc<Taps>>,
     imports: Vec<(u16, Reg)>,
+    /// The same for signals in stereo: (left signal, register), the right
+    /// one being the next.
+    pairs: Vec<(u16, Reg)>,
     /// Knobs the patch signals move: `src` and `via` are signal indices.
     routes: Vec<Route>,
     /// The modules' own parameter values while routes move them.
@@ -247,10 +252,11 @@ pub struct Fx {
     probes: Option<Arc<crate::Probes>>,
     /// How late the node's output is, in samples.
     latency: usize,
-    /// Per module, what holds each input back until the other (or, for an
-    /// out, the other outs) catches up; and the two inputs held back.
-    waits: Vec<[Line; 2]>,
-    held: [Buf; 2],
+    /// Per module, what holds each input back until the others (or, for an
+    /// out, the other outs) catch up; and the inputs held back. An in's
+    /// second line holds the track's audio back.
+    waits: Vec<[Line; FX_INS]>,
+    held: [Buf; FX_INS],
     /// Per module, a plugin's input held back as long as the plugin takes,
     /// for when it is bypassed.
     dry: Vec<Line>,
@@ -276,7 +282,7 @@ impl Fx {
         let mut fx = Fx {
             latency: 0,
             waits: mods.iter().map(|_| Default::default()).collect(),
-            held: [buf(), buf()],
+            held: std::array::from_fn(|_| buf()),
             dry: mods.iter().map(|_| Line::default()).collect(),
             states: mods
                 .iter()
@@ -297,6 +303,7 @@ impl Fx {
             sr,
             taps: None,
             imports: Vec::new(),
+            pairs: Vec::new(),
             routes: Vec::new(),
             last: vec![0.0; nregs],
             knobs: None,
@@ -332,6 +339,9 @@ impl Fx {
                 _ => 0,
             };
             self.waits[i] = ins.map(|x| Line::new(x.map_or(0, |x| from - x)));
+            if m.kind == FxKind::In {
+                self.waits[i][1] = Line::new(from);
+            }
             self.dry[i] = Line::new(if matches!(self.states[i], State::External(_)) { own } else { 0 });
             for r in m.outs {
                 if r != NONE {
@@ -446,6 +456,14 @@ impl Fx {
         self.imports = imports.into_iter().filter(|(_, r)| (*r as usize) < self.regs.len()).collect();
         self.taps = Some(taps);
         self.with_routes(routes)
+    }
+
+    /// The same node reading some of those signals in stereo: each (signal,
+    /// register) has its left side in `signal` and its right in the next.
+    pub fn with_pairs(mut self, pairs: Vec<(u16, Reg)>) -> Fx {
+        self.grow(&pairs);
+        self.pairs = pairs;
+        self
     }
 
     /// The same node with `routes` moving its knobs: from the patch's
@@ -621,6 +639,13 @@ impl Fx {
                     b.r[k] = v;
                 }
             }
+            for &(i, reg) in &self.pairs {
+                let b = &mut self.regs[reg as usize];
+                for k in r.clone() {
+                    b.l[k] = taps.get(i as usize, k);
+                    b.r[k] = taps.get(i as usize + 1, k);
+                }
+            }
         }
         if let Some(taps) = &self.outs {
             for &(i, reg) in &self.out_imports {
@@ -766,7 +791,8 @@ impl Fx {
             let p = self.synced(i, m.params, off, len);
             // an input that is early waits for the other
             for (k, w) in self.waits[i].iter_mut().enumerate().filter(|(_, w)| w.len() > 0) {
-                w.run(&self.regs[m.ins[k] as usize], &mut self.held[k], off, len);
+                let from = if m.kind == FxKind::In { &self.input } else { &self.regs[m.ins[k] as usize] };
+                w.run(from, &mut self.held[k], off, len);
             }
             let input = |k: usize| -> &Buf {
                 match m.ins[k] {
@@ -781,8 +807,10 @@ impl Fx {
                 FxKind::In => {
                     if !o[0].l.is_empty() {
                         let (g, w) = (db_gain(p[0]), p[1]);
+                        let own = if self.waits[i][1].len() > 0 { &self.held[1] } else { &self.input };
+                        let more = input(0);
                         for k in r.clone() {
-                            let (a, b) = (self.input.l[k], self.input.r[k]);
+                            let (a, b) = (own.l[k] + more.l[k], own.r[k] + more.r[k]);
                             let (mid, side) = ((a + b) * 0.5, (a - b) * 0.5 * w);
                             o[0].l[k] = (mid + side) * g;
                             o[0].r[k] = (mid - side) * g;
@@ -854,11 +882,14 @@ impl Fx {
                 }
                 FxKind::Merge => {
                     if !o[0].l.is_empty() {
-                        let (a, b) = (input(0), input(1));
-                        let (ga, gb) = (db_gain(p[0]), db_gain(p[1]));
-                        for k in r.clone() {
-                            o[0].l[k] = a.l[k] * ga + b.l[k] * gb;
-                            o[0].r[k] = a.r[k] * ga + b.r[k] * gb;
+                        o[0].l[r.clone()].fill(0.0);
+                        o[0].r[r.clone()].fill(0.0);
+                        for j in (0..FX_INS).filter(|j| m.ins[*j] != NONE) {
+                            let (a, g) = (input(j), db_gain(p[j]));
+                            for k in r.clone() {
+                                o[0].l[k] += a.l[k] * g;
+                                o[0].r[k] += a.r[k] * g;
+                            }
                         }
                     }
                 }
@@ -1028,7 +1059,7 @@ mod tests {
         boost.outs[0] = 3;
         boost.params[0] = 6.0; // the side path is louder
         let mut c = FxModule::new(FxKind::Comp, 4);
-        c.ins = [1, 3];
+        (c.ins[0], c.ins[1]) = (1, 3);
         c.outs[0] = 4;
         c.params[..5].copy_from_slice(&[-30.0, 10.0, 0.001, 0.1, 0.0]);
         let mut fout = FxModule::new(FxKind::Out, 5);
@@ -1064,7 +1095,7 @@ mod tests {
         quiet.outs[0] = 3;
         quiet.params[0] = -120.0;
         let mut g = FxModule::new(FxKind::Gate, 4);
-        g.ins = [1, 3];
+        (g.ins[0], g.ins[1]) = (1, 3);
         g.outs[0] = 4;
         g.params[..5].copy_from_slice(&[-40.0, 0.001, 0.01, 0.05, -80.0]);
         let mut fout = FxModule::new(FxKind::Out, 5);
@@ -1089,7 +1120,7 @@ mod tests {
         (lim.ins[0], lim.outs[0]) = (1, 3);
         lim.params[1] = 0.1;
         let mut m = FxModule::new(FxKind::Merge, 4);
-        (m.ins, m.outs[0]) = ([3, 2], 4);
+        (m.ins[0], m.ins[1], m.outs[0]) = (3, 2, 4);
         let mut fout = FxModule::new(FxKind::Out, 5);
         fout.ins[0] = 4;
         // a second way out, straight from the input
@@ -1116,7 +1147,7 @@ mod tests {
         s.outs = [1, 2];
         s.params[0] = 0.5;
         let mut m = FxModule::new(FxKind::Merge, 3);
-        m.ins = [1, 2];
+        (m.ins[0], m.ins[1]) = (1, 2);
         m.outs[0] = 3;
         let mut fout = FxModule::new(FxKind::Out, 4);
         fout.ins[0] = 3;

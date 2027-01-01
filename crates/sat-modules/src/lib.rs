@@ -174,18 +174,39 @@ pub fn spec(kind: &str, key: &str) -> Option<&'static ParamSpec> {
 pub fn params_shown(m: &Module) -> impl Iterator<Item = &'static ParamSpec> {
     let plugin = instrument::hosts_plugin(&m.kind);
     let knobs = m.plugin_knobs.len();
-    let outs = if m.kind == instrument::NOTE_SPLIT { instrument::split_outs(m) } else { usize::MAX };
+    let rows = counted(m).unwrap_or(usize::MAX);
     params_of(&m.kind).iter().filter(move |s| {
         (!plugin || instrument::plugin_knob(s.key).is_none_or(|i| i < knobs))
-            && (outs == usize::MAX || instrument::split_knob(s.key).is_none_or(|i| i < outs))
+            && (rows == usize::MAX || row_knob(&m.kind, s.key).is_none_or(|i| i < rows))
     })
 }
 
+/// How many of its numbered ports `m` shows, if a knob of its sets that:
+/// the outputs of a note split, the inputs of a mix.
+pub fn counted(m: &Module) -> Option<usize> {
+    match m.kind.as_str() {
+        instrument::NOTE_SPLIT => Some(instrument::split_outs(m)),
+        fx::MERGE => Some(fx::mix_ins(m)),
+        _ => None,
+    }
+}
+
+/// The numbered port of a module of `kind` (see [`counted`]) that knob `key`
+/// belongs to (0-based).
+pub fn row_knob(kind: &str, key: &str) -> Option<usize> {
+    match kind {
+        instrument::NOTE_SPLIT => instrument::split_knob(key),
+        fx::MERGE => fx::mix_knob(key),
+        _ => None,
+    }
+}
+
 /// The ports `m` shows: all of its kind's, but a note split has as many
-/// outputs as it is set to.
+/// outputs, and a mix as many inputs, as it is set to.
 pub fn ports_shown(m: &Module) -> &'static [PortSpec] {
     let all = ports(&m.kind);
-    if m.kind == instrument::NOTE_SPLIT { &all[..=instrument::split_outs(m)] } else { all }
+    // (the numbered ones come after the other)
+    counted(m).map_or(all, |n| &all[..=n])
 }
 
 /// What `m` calls parameter `key`: a plugin's knobs go by the plugin's
@@ -376,6 +397,9 @@ pub fn wire(doc: &Document, module: ModuleId, clip: ClipId) -> Vec<Op> {
 /// the instrument zone forward to the track's fx zone, or from that fx zone
 /// back to the instrument zone, a block late), moving the cable
 /// `moving` if one is being dragged and replacing whatever fed `to`.
+/// The way into the effects takes one sound: what is cabled there beside
+/// another goes through a mix, added if there is none (see
+/// [`instrument::join_up`]).
 /// `None` when the ports do not fit (see [`PortKind::fits`]), when the cable
 /// would make a loop where none may be, or when nothing could play it.
 pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableId>) -> Option<Vec<Op>> {
@@ -421,9 +445,9 @@ pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableI
     if cables.iter().any(|k| k.from == *from && k.to == dest) && moving.is_none() {
         return Some(Vec::new());
     }
-    // a notes input merges every cable into it, and so does the way into the
-    // effects; others take one
-    if inp.kind != PortKind::Notes && b.kind != fx::FX_IN {
+    // a notes input merges every cable into it; others take one
+    let entry = b.kind == fx::FX_IN;
+    if inp.kind != PortKind::Notes && !entry {
         // (each clip has one of its own there, from its note modules)
         let clip = |m: ModuleId| doc.modules.get(&m).and_then(|m| m.clip);
         let others = |k: &Cable| clip(k.from.module).is_some_and(|c| a.clip.is_some_and(|x| x != c));
@@ -432,20 +456,22 @@ pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableI
         }
     }
     ops.push(Op::Connect { id: CableId::new(), from: from.clone(), to: dest });
+    if entry {
+        instrument::join_up(doc, &mut ops);
+    }
     Some(ops)
 }
 
 /// Is there a signal in the outputs of `a` that `b`'s input `inp` can hear?
 /// A plugin instrument runs beside the voice patch, so its sound only goes
-/// to the fx zone; a recorder's goes to its clips. The way into the effects
-/// hears instruments, not the effects themselves.
+/// to the fx zone, as does a voice out's; a recorder's goes to its clips.
 fn plays_into(doc: &Document, a: &Module, b: &Module, inp: &PortSpec) -> bool {
     if inp.kind == PortKind::Notes {
         return true;
     }
     let fx = doc.zones.get(&b.zone).is_some_and(|z| z.kind == ZoneKind::Fx);
-    if b.kind == fx::FX_IN && a.zone == b.zone {
-        return false;
+    if a.kind == instrument::VOICE_OUT {
+        return fx;
     }
     let inside = instrument::plays_inside(&a.kind) && a.zone == b.zone;
     a.kind != RECORDER && (!instrument::native(&a.kind) || fx || inside)
@@ -587,7 +613,9 @@ pub fn route_zone(doc: &Document, from: &PortRef, module: ModuleId) -> Option<Zo
         && to.kind == ZoneKind::Source
         && zone.track == to.track
         && is_generator(&b.kind);
-    let moves = out.kind != PortKind::Notes && a.kind != RECORDER && !instrument::native(&a.kind);
+    let moves = out.kind != PortKind::Notes
+        && ![RECORDER, instrument::VOICE_OUT].contains(&a.kind.as_str())
+        && !instrument::native(&a.kind);
     (moves && a.id != b.id && ((reaches && doc.forward(a.zone, b.zone)) || live)).then_some(b.zone)
 }
 
@@ -731,6 +759,7 @@ pub fn shapes_notes(doc: &Document, target: &ParamTarget) -> bool {
         ParamTarget::Module { module, param } => doc.modules.get(module).is_some_and(|m| {
             makes_notes(&m.kind)
                 || m.kind == instrument::NOTE_SPLIT
+                || (m.kind == fx::MERGE && param == fx::INPUTS)
                 // a send's lane and a receive's signal are fixed when compiled
                 || (param == bus::BUS && (bus::is_send(&m.kind) || bus::is_receive(&m.kind)))
                 // so is the room for an instrument's voices

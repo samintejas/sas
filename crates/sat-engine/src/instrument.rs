@@ -49,6 +49,9 @@ pub(crate) fn voices_set(v: f32) -> usize {
 pub const NONE: Reg = Reg::MAX;
 /// Most outputs per module.
 pub const MAX_OUTS: usize = 7;
+/// The parameter of a [`VKind::VoiceOut`] that keeps it out of the
+/// instrument's output (> 0.5), so it is only heard in its own outputs.
+pub const ASIDE: usize = 2;
 /// Samples between modulation updates; values glide linearly in between.
 pub const MOD_TICK: u32 = 16;
 
@@ -251,7 +254,8 @@ pub enum VKind {
     /// [`sat_dsp::sync::LENGTHS`], used in place of the rate by 1 and 2).
     Lfo,
     /// In: audio, right (then the first is the left, and pan a balance).
-    /// Params: level (dB), pan.
+    /// Out: what it plays, left and right, for exports only.
+    /// Params: level (dB), pan, [`ASIDE`].
     VoiceOut,
     /// In: 1, 2, 3. Out: their sum. Params: gain 1, 2, 3 (-1–1), offset.
     CvMix,
@@ -2811,9 +2815,11 @@ fn run_patch(patch: &Patch, plan: &Plan, voices: &mut Locked, sr: f32, now: &Son
                     let (gl, gr) = pan_gains((p[1] + v.pan).clamp(-1.0, 1.0));
                     let right =
                         if m.ins[1] == NONE { s } else { ins(1, 0.0) * db_gain(p[0]) * v.fade.max(0.0) * v.gain };
-                    *l += s * gl;
-                    *r += right * gr;
-                    (0.0, 0.0, 0.0)
+                    if p[ASIDE] <= 0.5 {
+                        *l += s * gl;
+                        *r += right * gr;
+                    }
+                    (s * gl, right * gr, 0.0)
                 }
                 VKind::CvMix => (ins(0, 0.0) * p[0] + ins(1, 0.0) * p[1] + ins(2, 0.0) * p[2] + p[3], 0.0, 0.0),
                 VKind::Atten => (ins(0, 0.0) * p[0] * ins(1, 1.0) + p[1], 0.0, 0.0),
@@ -3744,8 +3750,7 @@ fn run_voice(
                     } else {
                         reg_at(sc, m.ins[1], k, 0.0) * lvl * sc.fade[k].max(0.0) * v.gain
                     };
-                    sc.l[k] += s * gl;
-                    sc.r[k] += right * gr;
+                    voice_out(sc, m, k, s * gl, right * gr);
                 }
                 continue;
             }
@@ -3758,8 +3763,7 @@ fn run_voice(
                     reg_at(sc, m.ins[1], k, 0.0) * db_gain(p[0]) * sc.fade[k].max(0.0) * v.gain
                 };
                 let (gl, gr) = pan_gains((p[1] + v.pan).clamp(-1.0, 1.0));
-                sc.l[k] += s * gl;
-                sc.r[k] += right * gr;
+                voice_out(sc, m, k, s * gl, right * gr);
             }
         }
         for (e, &reg) in patch.exports.iter().enumerate() {
@@ -3779,6 +3783,21 @@ fn run_voice(
     }
     sc.cst = cst;
     n
+}
+
+/// What voice out `m` plays at sample `k`: into the voices' sum, unless it
+/// plays aside, and into its own outputs.
+#[inline]
+fn voice_out(sc: &mut Scratch, m: &VModule, k: usize, l: f32, r: f32) {
+    if m.params[ASIDE] <= 0.5 {
+        sc.l[k] += l;
+        sc.r[k] += r;
+    }
+    for (reg, x) in [(m.outs[0], l), (m.outs[1], r)] {
+        if reg != NONE {
+            sc.regs[reg as usize][k] = x;
+        }
+    }
 }
 
 /// The declick fade a sample on: up with the gate, down without it unless
