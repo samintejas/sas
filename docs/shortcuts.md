@@ -161,7 +161,7 @@ where this says Ctrl. Back to the [readme](../README.md).
 | the dot on a note effect | let the picked clip's notes through as they are, or change them again |
 | a module's display: drag its handles | shape it where you see it: a filter's cutoff and resonance, an envelope's stages, an eq's bands, a delay's time and feedback, and so on. Click a sampler's or wavetable's sound name to load a file |
 | sampler: click its waveform | load a WAV (white line: where notes start; amber: where the loop starts) |
-| right-click a knob: modulation… ; right-click a source of modulation: what it moves… | a card with what moves the knob and how far, or every knob the source moves |
+| right-click a knob or a choice: modulation… (note modules too, and the knobs and rings in the euclid, turing and chord editors); right-click a source of modulation: what it moves… | a card with what moves the knob and how far, or every knob the source moves |
 | right-click a knob in the patch | map it to a macro, or take it off its macro |
 | a parameter row with a macro badge (m1–m16) | drag it to play its macro |
 

@@ -192,6 +192,22 @@ fn instrument_patches_drums_and_samplers_do_not_allocate() {
         s.h.apply("fx", ops).unwrap();
     }
     assert_eq!(sat_compile::build_fx(s.h.doc(), fx_grid).unwrap().0.len(), 9);
+    // an arp on the bass's notes, with an lfo on two of its knobs
+    let src = s.h.doc().tracks[&s.bass].source_zone.unwrap();
+    let roll = sat_modules::feeds(s.h.doc(), s.bass)[0];
+    let (arp, op) = sat_modules::add_module(s.h.doc(), src, sat_modules::notefx::ARP, (300.0, 0.0));
+    let (lfo, lfo_op) = sat_modules::add_module(s.h.doc(), grid, ins::LFO, (600.0, 0.0));
+    s.h.apply("arp", [op, lfo_op]).unwrap();
+    let ops = sat_modules::patch(s.h.doc(), &PortRef::new(roll, "notes"), &PortRef::new(arp, "in"), None).unwrap();
+    s.h.apply("cable", ops).unwrap();
+    let mut ops = sat_modules::play_ops(s.h.doc(), s.bass, arp, s.bass_clip);
+    for key in ["rate", "gate"] {
+        let id = ModRouteId::new();
+        let route = ModRoute::new(id, src, PortRef::new(lfo, "out"), arp, key, 0.5);
+        ops.push(Op::SetModRoute { id, route: Some(route) });
+    }
+    s.h.apply("modulate", ops).unwrap();
+    assert!(sat_modules::live::space(s.h.doc(), s.bass_clip, arp).total > 1);
     let c = sat_compile::compile_with(s.h.doc(), SR, BLOCK, &sounds).unwrap();
     let c_nodes = (c.player(s.bass).unwrap(), c.player(s.lead).unwrap());
     let cutoff = c.param_command(&ParamTarget::Module { module: ids[2], param: "cutoff".into() }, 300.0).unwrap();

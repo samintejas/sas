@@ -494,3 +494,51 @@ fn a_samplers_cable_is_pulled_out_and_put_in_with_the_mouse() {
     drag(&mut app, p, q);
     assert_eq!(from(&app, filter), port(mix, "1"), "the way in is taken, by the mix");
 }
+
+#[test]
+fn a_note_modules_knobs_are_modulated_like_any_other() {
+    let (mut app, t, a, _) = euclids();
+    let doc = app.history.doc();
+    let (src, z) = (doc.tracks[&t].source_zone.unwrap(), doc.tracks[&t].instrument_zone.unwrap());
+    let euclid = sat_modules::clip_sources(doc, a)[0];
+    let (lfo, op) = sat_modules::add_module(doc, z, sat_modules::instrument::LFO, (0.0, 500.0));
+    app.edit("lfo", vec![op]);
+    let (arp, op) = sat_modules::add_module(app.history.doc(), src, sat_modules::notefx::ARP, (0.0, 400.0));
+    app.edit("arp", vec![op]);
+    let ops = sat_modules::euclid::add_lane(app.history.doc(), euclid, 60, 3).unwrap();
+    app.edit("ring", ops);
+    app.open_patch();
+    app.select_clip(a);
+    app.open_editor();
+    app.show_source(euclid);
+    app.steps.lane = 1;
+    app.lay_out(1800.0, 1100.0);
+    app.lay_out(1800.0, 1100.0);
+    // right-click, "modulation…", "+ add", and the lfo is there to pick
+    let l = app.grid_layout.clone().unwrap();
+    let on_card = |m, k: &str| l.to_view(l.card(m).unwrap().face.iter().find(|c| c.key == k).unwrap().rect.center());
+    let g = app.step_geom.clone().unwrap();
+    let in_editor = |k: &str| g.fields.iter().find(|(x, _)| *x == k).unwrap().1.center();
+    for (at, m, key) in [
+        (on_card(euclid, "hits"), euclid, "hits"),
+        (on_card(arp, "rate"), arp, "rate"),
+        (in_editor("hits"), euclid, "l1.hits"),
+        (in_editor("vel"), euclid, "l1.vel"),
+    ] {
+        app.cursor = at;
+        app.right_press();
+        let (_, target) = app.context.take().unwrap();
+        assert!(matches!(target, Target::Knob(x, k) if x == m && k == key), "{key}");
+        app.run_act(Act::Modulation, target);
+        app.lay_out(1800.0, 1100.0);
+        app.press_mod_section(sat_ui::mod_inspector::ModHit::Add, at, false);
+        let (_, target) = app.context.take().unwrap();
+        let Target::ModSource { sources, .. } = &target else { panic!("a list of sources") };
+        let i = sources.iter().position(|s| *s == PortRef::new(lfo, "out")).expect("the lfo is offered");
+        app.run_act(Act::Pick(i as u16), target);
+        assert_eq!(app.history.doc().routes_to(m, key).count(), 1, "{key}");
+        app.pop = None;
+        app.lay_out(1800.0, 1100.0);
+    }
+    assert!(sat_modules::live::clip_is_live(app.history.doc(), a));
+}

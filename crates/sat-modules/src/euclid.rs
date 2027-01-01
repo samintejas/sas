@@ -71,6 +71,14 @@ pub fn key(lane: usize, k: &str) -> String {
     if lane == 0 { k.to_string() } else { format!("l{lane}.{k}") }
 }
 
+/// [`key`] for one of the lane parameters, without making a string.
+pub fn key_of(lane: usize, k: &str) -> Option<&'static str> {
+    static KEYS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let i = PARAMS.iter().position(|p| p.key == k)?;
+    let all = || (0..MAX_LANES).flat_map(|l| PARAMS.iter().map(move |p| key(l, p.key))).collect();
+    KEYS.get_or_init(all).get(lane * PARAMS.len() + i).map(String::as_str)
+}
+
 /// `hits` onsets over `steps`, as evenly as possible, starting on a hit.
 pub fn rhythm(steps: usize, hits: usize) -> Vec<bool> {
     let hits = hits.min(steps);
@@ -679,6 +687,8 @@ mod tests {
 
     #[test]
     fn keys_name_lanes() {
+        assert_eq!((key_of(0, "hits"), key_of(3, "hits")), (Some("hits"), Some("l3.hits")));
+        assert_eq!((key_of(MAX_LANES, "hits"), key_of(1, "no")), (None, None));
         assert_eq!(key(0, "hits"), "hits");
         assert_eq!(key(3, "hits"), "l3.hits");
         assert_eq!(parse("l3.hits"), Some((3, "hits")));

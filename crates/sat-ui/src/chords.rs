@@ -329,6 +329,7 @@ pub fn draw(
     pick: Option<ModuleId>,
     view: &ChordView,
     tr: &TransportView,
+    live: &crate::patch::LiveMods,
     r: Rect,
 ) -> Option<ChordGeom> {
     let c = &th.c;
@@ -396,6 +397,9 @@ pub fn draw(
         let spec = sat_modules::spec(&m.kind, k).unwrap();
         let v = sat_modules::macros::value(doc, m.id, k).unwrap_or(spec.default);
         controls::knob_at(p, th, *kr, spec.label, spec.pos(v), &spec.show(v), c.text_strong);
+    }
+    for (k, r) in g.knobs.iter().chain(&g.drops) {
+        crate::face::mod_mark(p, th, doc, live, m, k, *r);
     }
     Some(g)
 }

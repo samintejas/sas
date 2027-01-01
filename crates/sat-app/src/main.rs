@@ -3893,6 +3893,21 @@ impl App {
         }
     }
 
+    /// The knob (or choice) at `pt` in the editor of a euclid, a turing or a
+    /// chord builder.
+    fn editor_knob(&self, pt: Point) -> Option<(ModuleId, &'static str)> {
+        if self.panel != PanelView::Clip || self.shell.and_then(|sl| sl.slot_at(pt)) != Some(Slot::Panel) {
+            return None;
+        }
+        let steps = self.step_geom.as_ref().and_then(|g| Some((g.module, g.param_at(pt)?)));
+        let chords = || {
+            let g = self.chord_geom.as_ref()?;
+            let on = g.knobs.iter().chain(&g.drops).find(|(_, r)| r.contains(pt))?;
+            Some((g.module, on.0))
+        };
+        steps.or_else(chords)
+    }
+
     /// A right-click: in the arrangement, a menu for what is under the
     /// pointer (selecting it first, as a left click would).
     fn right_press(&mut self) {
@@ -3923,6 +3938,14 @@ impl App {
         }
         if let Some((rows, target)) = self.quick_menu(pt).or_else(|| self.browser_menu(pt)) {
             return self.open_menu(rows, target, pt);
+        }
+        // a knob in a note module's editor: what moves it
+        if let Some((m, key)) = self.editor_knob(pt) {
+            let doc = self.history.doc();
+            if doc.modules.get(&m).is_some_and(|x| sat_modules::live::takes_live(&x.kind, key)) {
+                let rows = vec![ctx::item("modulation\u{2026}", "", Act::Modulation)];
+                return self.open_menu(rows, Target::Knob(m, key), pt);
+            }
         }
         // a mixer strip: the track's menu
         let on_track = match self.shell.and_then(|sl| sl.slot_at(pt)) {
@@ -4000,7 +4023,7 @@ impl App {
         }
         // a knob in the patch: what modulates it, and a macro for it, or none
         if matches!(self.view, MainView::Grid(_))
-            && let Some(PatchHit::Param(m, key)) = self.grid_layout.as_ref().map(|l| l.hit(pt))
+            && let Some((m, key)) = self.grid_layout.as_ref().and_then(|l| l.moves_at(self.history.doc(), pt))
         {
             let doc = self.history.doc();
             let free = doc.modules.get(&m).is_some_and(|x| sat_modules::macros::free_slot(doc, x.zone).is_some());
@@ -7264,13 +7287,13 @@ impl App {
                     self.grid.selected = Some(id);
                 }
             }
-            PatchHit::Param(id, key)
+            PatchHit::Param(id, key) | PatchHit::Choice(id, key) | PatchHit::Dropdown(id, key)
                 if self
                     .grid
                     .mapping
                     .as_ref()
                     .is_some_and(|s| sat_modules::route_zone(self.history.doc(), s, id).is_some())
-                    && l.is_knob(id, key) =>
+                    && (l.is_knob(id, key) || l.moves_at(self.history.doc(), spt) == Some((id, key))) =>
             {
                 // mapping mode: the drag sets how far the source moves this knob
                 let Some(src) = self.grid.mapping.clone() else { return };
@@ -7710,7 +7733,7 @@ impl App {
         // a new cable dropped on a knob of the patch modulates it
         if let PatchDrag::Wire { from, detach: None, .. } = &d
             && let Some(l) = self.grid_layout.as_ref()
-            && let PatchHit::Param(module, key) = l.hit(self.cursor)
+            && let Some((module, key)) = l.moves_at(self.history.doc(), self.cursor)
             && let Some(zone) = sat_modules::route_zone(self.history.doc(), from, module)
         {
             let doc = self.history.doc();

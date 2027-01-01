@@ -158,7 +158,11 @@ impl ModSection {
 pub fn knob_name(doc: &Document, module: ModuleId, param: &str) -> String {
     let Some(m) = doc.modules.get(&module) else { return param.to_string() };
     let label = sat_modules::param_label(m, param);
-    format!("{} \u{b7} {label}", m.name)
+    // of a euclid, which ring
+    match sat_modules::euclid::parse(param).filter(|(l, _)| *l > 0 && m.kind == sat_modules::EUCLID) {
+        Some((lane, _)) => format!("{} \u{b7} {label}, ring {}", m.name, lane + 1),
+        None => format!("{} \u{b7} {label}", m.name),
+    }
 }
 
 /// Draws the section.
