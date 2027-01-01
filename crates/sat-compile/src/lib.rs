@@ -1379,6 +1379,8 @@ fn build_patch_ending(
         ports,
         probes: None,
         players: Vec::new(),
+        sources: Vec::new(),
+        free: false,
         keys: None,
     };
     Some((patch, slots))
