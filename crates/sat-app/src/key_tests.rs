@@ -54,7 +54,7 @@ fn select(app: &mut App, p: sat_doc::Placement) {
 #[test]
 fn tab_goes_between_the_song_and_the_patch_as_it_was() {
     let mut app = app();
-    let p = placed(&app, |c| c.audio.is_none() && !c.is_auto());
+    let p = placed(&app, |c| c.audio.is_none());
     select(&mut app, p);
     named(&mut app, NONE, NamedKey::Tab);
     assert!(app.in_patch());
@@ -93,7 +93,7 @@ fn another_tracks_patch_opens_after_the_last_one() {
 fn ctrl_r_renames_what_is_selected_and_typing_reaches_only_the_name() {
     let mut app = app();
     let before = app.history.doc().clone();
-    let p = placed(&app, |c| c.audio.is_none() && !c.is_auto());
+    let p = placed(&app, |c| c.audio.is_none());
     let track = before.clips[&p.clip].track;
     select(&mut app, p);
     let typed = |app: &mut App| {
@@ -131,7 +131,7 @@ fn ctrl_r_renames_what_is_selected_and_typing_reaches_only_the_name() {
 #[test]
 fn ctrl_shift_d_duplicates_time_and_alt_d_a_linked_region() {
     let mut app = app();
-    let p = placed(&app, |c| c.audio.is_none() && !c.is_auto());
+    let p = placed(&app, |c| c.audio.is_none());
     let before = app.history.doc().clone();
     let end = |d: &Document| d.placements.values().map(|p| p.start + p.length).max().unwrap();
     select(&mut app, p);
@@ -201,25 +201,6 @@ fn the_wheel_zooms_and_scrolls_alike_in_the_song_and_every_editor() {
     wheel(&mut app, SHIFT, 0.0, -100.0);
     let s = app.audio_layout.clone().unwrap();
     assert!((s.x_of(0.0) - (z.x_of(0.0) - 100.0)).abs() < 1e-6);
-
-    // an automation region's curve
-    let (t, scene) = (app.arrange.selected_track.unwrap(), app.history.doc().scenes[0].id);
-    app.new_auto_clip(ParamTarget::Gain(t), scene, Vec::new(), Ticks::quarters(16));
-    app.lay_out(SIZE.0, SIZE.1);
-    let l = app.auto_layout.clone().unwrap();
-    assert!(l.zoom.fits(), "another region shows whole");
-    app.cursor = Point::new(l.area.x0 + 500.0, l.area.center().y);
-    wheel(&mut app, CTRL, 0.0, 200.0);
-    let z = app.auto_layout.clone().unwrap();
-    assert!(!z.zoom.fits() && (z.tick_at(app.cursor.x) - l.tick_at(app.cursor.x)).0.abs() <= 1);
-    // a click lands where the curve is drawn
-    app.last_click = None;
-    app.press();
-    app.released();
-    app.lay_out(SIZE.0, SIZE.1);
-    let z = app.auto_layout.clone().unwrap();
-    let step = z.x_of(app.auto_snap().unwrap()) - z.x_of(Ticks::ZERO);
-    assert!(z.points.iter().any(|q| (q.x - app.cursor.x).abs() <= step), "{:?}", z.points);
 }
 
 #[test]

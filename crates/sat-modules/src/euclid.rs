@@ -363,17 +363,9 @@ pub fn set_step(doc: &Document, module: ModuleId, clip: ClipId, edit: Step) -> V
     vec![Op::SetSteps { module, clip, steps: v }]
 }
 
-/// Ops that turn step `step` of lane `lane` on or off for `clip`. While the
-/// euclid generates, the step is forced (or let go back to the generator);
-/// when it is baked, the fixed pattern's note is added or removed.
+/// Ops that turn step `step` of lane `lane` on or off for `clip`. The
+/// step is forced, or let go back to the generator.
 pub fn toggle(doc: &Document, module: ModuleId, clip: ClipId, lane: usize, step: usize) -> Vec<Op> {
-    let Some(m) = doc.modules.get(&module) else { return Vec::new() };
-    let l = Params::lane(&crate::macros::resolved(doc, m), lane);
-    if !crate::generating(m) {
-        let at = Ticks(step as i64 * l.rate.0);
-        let note = crate::step_note(at, l.note_len(), l.note, l.vel);
-        return crate::toggle_step(doc, module, clip, note);
-    }
     let Some(st) = step_state(doc, module, clip, lane, step) else { return Vec::new() };
     let want = !st.on;
     let force = if want == st.generated {

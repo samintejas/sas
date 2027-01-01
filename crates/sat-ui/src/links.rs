@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use sat_doc::*;
 
 use crate::arrange_edit::Span;
-use crate::session::{ColKey, slots_of};
+use crate::session::{slot_of, slots_of};
 
 /// How many slots and arrangement places play `clip`.
 pub fn uses(doc: &Document, clip: ClipId) -> usize {
@@ -42,8 +42,8 @@ pub fn bring_back(from: &Document, clip: ClipId, doc: &Document) -> Vec<Op> {
         ops.push(Op::SetClipAudio { clip, audio: c.audio.clone() });
     }
     ops.push(Op::SetClipLaunch { clip, launch: c.launch });
-    if c.auto.is_some() {
-        ops.push(Op::SetClipAuto { clip, target: c.auto.clone() });
+    if c.hold.is_some() {
+        ops.push(Op::SetClipHold { clip, hold: c.hold });
     }
     // (of a module that is gone, nothing is left to set)
     let has = |t: &ParamTarget| doc.base_value(t).is_some();
@@ -61,19 +61,19 @@ pub fn bring_back(from: &Document, clip: ClipId, doc: &Document) -> Vec<Op> {
 
 /// Ops that put `clip`'s own copy in column `k`'s slot in `scene`: the copy
 /// and the ops.
-pub fn copy_to_slot(doc: &Document, k: &ColKey, scene: SceneId, clip: ClipId) -> Option<(ClipId, Vec<Op>)> {
+pub fn copy_to_slot(doc: &Document, k: TrackId, scene: SceneId, clip: ClipId) -> Option<(ClipId, Vec<Op>)> {
     let (id, mut ops) = copy(doc, clip)?;
-    ops.push(k.set_slot(scene, Some(id)));
+    ops.push(Op::SetSlot { scene, track: k, clip: Some(id) });
     Some((id, ops))
 }
 
 /// Ops that duplicate the clip in column `k`'s slot in `scene` into the
 /// next empty slot after it (in a new scene when there is none), as a
 /// linked copy or a clip of its own: the clip there and the ops.
-pub fn duplicate_slot(doc: &Document, k: &ColKey, scene: SceneId, linked: bool) -> Option<(ClipId, Vec<Op>)> {
-    let clip = k.slot(doc, scene)?;
+pub fn duplicate_slot(doc: &Document, k: TrackId, scene: SceneId, linked: bool) -> Option<(ClipId, Vec<Op>)> {
+    let clip = slot_of(doc, k, scene)?;
     let i = doc.scenes.iter().position(|s| s.id == scene)?;
-    let empty = doc.scenes.iter().skip(i + 1).find(|s| k.slot(doc, s.id).is_none()).map(|s| s.id);
+    let empty = doc.scenes.iter().skip(i + 1).find(|s| slot_of(doc, k, s.id).is_none()).map(|s| s.id);
     let mut ops = Vec::new();
     let to = empty.unwrap_or_else(|| {
         let (id, n) = (SceneId::new(), doc.scenes.len());
@@ -81,7 +81,7 @@ pub fn duplicate_slot(doc: &Document, k: &ColKey, scene: SceneId, linked: bool) 
         id
     });
     if linked {
-        ops.push(k.set_slot(to, Some(clip)));
+        ops.push(Op::SetSlot { scene: to, track: k, clip: Some(clip) });
         return Some((clip, ops));
     }
     let (id, more) = copy_to_slot(doc, k, to, clip)?;
@@ -91,8 +91,8 @@ pub fn duplicate_slot(doc: &Document, k: &ColKey, scene: SceneId, linked: bool) 
 
 /// Ops that give column `k`'s slot in `scene` a clip of its own; `None` if
 /// the clip there is used nowhere else.
-pub fn unique_slot(doc: &Document, k: &ColKey, scene: SceneId) -> Option<(ClipId, Vec<Op>)> {
-    let clip = k.slot(doc, scene).filter(|c| uses(doc, *c) > 1)?;
+pub fn unique_slot(doc: &Document, k: TrackId, scene: SceneId) -> Option<(ClipId, Vec<Op>)> {
+    let clip = slot_of(doc, k, scene).filter(|c| uses(doc, *c) > 1)?;
     copy_to_slot(doc, k, scene, clip)
 }
 
@@ -136,13 +136,13 @@ mod tests {
     }
 
     /// The demo with one drum clip alone in the first scene.
-    fn set() -> (Document, ColKey, SceneId, ClipId) {
+    fn set() -> (Document, TrackId, SceneId, ClipId) {
         let demo = crate::demo::demo();
         let track = demo.doc.clips[&demo.selected].track;
-        let k = ColKey::Track(track);
+        let k = track;
         let scenes: Vec<SceneId> = demo.doc.scenes.iter().map(|s| s.id).collect();
-        let mut ops: Vec<Op> = scenes.iter().map(|s| k.set_slot(*s, None)).collect();
-        ops.push(k.set_slot(scenes[0], Some(demo.selected)));
+        let mut ops: Vec<Op> = scenes.iter().map(|s| Op::SetSlot { scene: *s, track: k, clip: None }).collect();
+        ops.push(Op::SetSlot { scene: scenes[0], track: k, clip: Some(demo.selected) });
         (apply_all(&demo.doc, ops), k, scenes[0], demo.selected)
     }
 
@@ -150,19 +150,19 @@ mod tests {
     fn a_linked_copy_is_the_same_clip_and_a_plain_one_is_not() {
         let (doc, k, scene, clip) = set();
         let second = doc.scenes[1].id;
-        let (c, ops) = duplicate_slot(&doc, &k, scene, true).unwrap();
+        let (c, ops) = duplicate_slot(&doc, k, scene, true).unwrap();
         let linked = apply_all(&doc, ops);
-        assert_eq!((c, k.slot(&linked, second)), (clip, Some(clip)));
+        assert_eq!((c, slot_of(&linked, k, second)), (clip, Some(clip)));
         assert_eq!(slots_of(&linked, clip), 2);
-        let (c, ops) = duplicate_slot(&doc, &k, scene, false).unwrap();
+        let (c, ops) = duplicate_slot(&doc, k, scene, false).unwrap();
         let plain = apply_all(&doc, ops);
         assert_ne!(c, clip);
-        assert_eq!(k.slot(&plain, second), Some(c));
+        assert_eq!(slot_of(&plain, k, second), Some(c));
         assert_eq!(plain.clips[&c].name, plain.clips[&clip].name);
         // with every later slot taken, a scene is added
         let mut full = doc.clone();
         for _ in 0..doc.scenes.len() {
-            let ops = duplicate_slot(&full, &k, scene, true).unwrap().1;
+            let ops = duplicate_slot(&full, k, scene, true).unwrap().1;
             full = apply_all(&full, ops);
         }
         assert_eq!(full.scenes.len(), doc.scenes.len() + 1);
@@ -183,17 +183,17 @@ mod tests {
     fn making_a_slot_unique_leaves_the_other_copies_alone() {
         let (doc, k, scene, clip) = set();
         let second = doc.scenes[1].id;
-        let doc = apply_all(&doc, duplicate_slot(&doc, &k, scene, true).unwrap().1);
-        let (own, ops) = unique_slot(&doc, &k, second).unwrap();
+        let doc = apply_all(&doc, duplicate_slot(&doc, k, scene, true).unwrap().1);
+        let (own, ops) = unique_slot(&doc, k, second).unwrap();
         let doc = apply_all(&doc, ops);
-        assert_eq!((k.slot(&doc, scene), k.slot(&doc, second)), (Some(clip), Some(own)));
-        assert!(unique_slot(&doc, &k, second).is_none(), "it is alone now");
+        assert_eq!((slot_of(&doc, k, scene), slot_of(&doc, k, second)), (Some(clip), Some(own)));
+        assert!(unique_slot(&doc, k, second).is_none(), "it is alone now");
     }
 
     #[test]
     fn placements_made_unique_keep_their_places() {
         let (doc, k, scene, clip) = set();
-        let doc = apply_all(&doc, vec![k.set_slot(scene, None)]);
+        let doc = apply_all(&doc, vec![Op::SetSlot { scene, track: k, clip: None }]);
         let old: Vec<PlacementId> = doc.placements.values().filter(|p| p.clip == clip).map(|p| p.id).collect();
         let mut doc = apply_all(&doc, old.into_iter().map(|id| Op::RemovePlacement { id }).collect());
         let bar = Ticks::quarters(4);

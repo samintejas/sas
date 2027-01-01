@@ -113,13 +113,6 @@ impl App {
                 let props = ClipProps { looped: Some(looped), ..Default::default() };
                 self.edit("loop region", vec![Op::UpdateClip { id: c, props }]);
             }
-            (PopHit::Capture(m), Pop::Clip(c)) => {
-                if let Some((roll, ops)) = sat_modules::chords::to_piano_roll(self.history.doc(), m, c) {
-                    self.edit("capture to piano roll", ops);
-                    self.show_source(roll);
-                    self.pop = None;
-                }
-            }
             (PopHit::Commit, Pop::Clip(c)) => {
                 if let Some(ops) = sat_modules::groove::commit(self.history.doc(), c) {
                     self.edit("write groove", ops);
@@ -183,15 +176,16 @@ impl App {
     }
 
     /// Lines the patch's cards up by what feeds what, as one undo step, and
-    /// shows all of it.
+    /// shows it from its start.
     pub fn tidy_patch(&mut self, track: TrackId) {
         let ops = patch::tidy(self.history.doc(), track);
         if !ops.is_empty() {
             self.edit("tidy", ops);
         }
         self.grid_back = None;
-        self.fit_grid();
-        self.grid_back = None;
+        if let Some(size) = self.grid_layout.as_ref().map(|l| l.canvas.size()) {
+            (self.grid.zoom, self.grid.scroll) = patch::open(self.history.doc(), track, size);
+        }
     }
 
     /// The zoom number: 100%, or everything in view when it is at 100%.

@@ -667,7 +667,7 @@ impl App {
             }
             self.grid.selected = made;
             self.grid.picked.clear();
-            self.bring_into_view(track, z, pos);
+            self.bring_into_view(pos);
         }
         self.update_title();
     }
@@ -678,13 +678,11 @@ impl App {
         there.is_some_and(|m| hosting::plays(kind) || m.plugin.is_none())
     }
 
-    /// Pans the patch of `track` so that the card at `pos` in `zone` shows.
-    fn bring_into_view(&mut self, track: TrackId, zone: sat_doc::ZoneId, pos: (f32, f32)) {
-        let spans = patch::spans(self.history.doc(), track);
-        let Some(span) = spans.iter().find(|s| s.zone == zone) else { return };
+    /// Pans the patch so that the card at `pos` shows.
+    fn bring_into_view(&mut self, pos: (f32, f32)) {
         let room = self.grid_layout.as_ref().map_or(self.shell.map(|s| s.arrange.size()), |l| Some(l.canvas.size()));
         let Some(room) = room.map(|r| r / self.grid.zoom()) else { return };
-        let (x, y) = (span.x + patch::MARGIN + pos.0 as f64, span.y + patch::MARGIN + pos.1 as f64);
+        let (x, y) = (patch::MARGIN + pos.0 as f64, patch::MARGIN + pos.1 as f64);
         let s = &mut self.grid.scroll;
         if x < s.x || x + patch::CARD_W + patch::MARGIN > s.x + room.width {
             s.x = (x - room.width / 2.0).max(0.0);
@@ -957,23 +955,9 @@ impl App {
                 // a sound, pattern or preset is for the whole track
                 None => return self.takes(l.track, item).then_some((l.canvas, Place::Track(l.track))),
             };
-            let (_, z) = patch::grid_kinds(doc, l.track).into_iter().find(|(k, _)| *k == zone)?;
-            // canvas space to the zone's: a card of it knows, else its region
-            let origin = l
-                .cards
-                .iter()
-                .find_map(|c| {
-                    let m = doc.modules.get(&c.module).filter(|m| m.zone == z)?;
-                    Some(c.rect.origin() - Vec2::new(m.pos.0 as f64, m.pos.1 as f64))
-                })
-                .or_else(|| {
-                    let s = patch::spans(doc, l.track).into_iter().find(|s| s.zone == z)?;
-                    let at = Vec2::new(s.x + patch::MARGIN, s.y + patch::MARGIN);
-                    Some(l.canvas.origin() + at - self.grid.scroll)
-                })?;
-            let pos = ((world.x - origin.x) as f32, (world.y - origin.y) as f32);
-            // zones still laid out by themselves grow right and down only
-            let pos = if patch::by_hand(doc, l.track) { pos } else { (pos.0.max(0.0), pos.1.max(0.0)) };
+            patch::grid_kinds(doc, l.track).into_iter().find(|(k, _)| *k == zone)?;
+            let at = patch::to_pos(l.canvas, self.grid.scroll, world);
+            let pos = (at.0.max(0.0), at.1.max(0.0));
             return Some((l.canvas, Place::Canvas(l.track, pos)));
         }
         let l = self.layout.as_ref()?;
@@ -1043,7 +1027,9 @@ fn module_ops(
         // what is to the right makes room, if it is in the way
         let new = sat_doc::Module { id, zone: g, kind: kind.into(), ..a.clone() };
         let step = patch::card_w(&new) as f32 + GAP;
-        let right: Vec<_> = doc.modules_on(g).filter(|m| m.id != a.id && m.pos.0 >= x - GAP).collect();
+        let zones = patch::grid_kinds(doc, t);
+        let all = zones.iter().flat_map(|(_, z)| doc.modules_on(*z));
+        let right: Vec<_> = all.filter(|m| m.id != a.id && m.pos.0 >= x - GAP).collect();
         if right.iter().any(|m| m.pos.0 < x + step) {
             ops.extend(right.iter().map(|m| Op::MoveModule { id: m.id, pos: (m.pos.0 + step, m.pos.1) }));
         }
@@ -1061,6 +1047,10 @@ fn module_ops(
     }
     ops.extend(room(id));
     sat_modules::instrument::plug_in(doc, &mut ops);
+    // one that wasn't dropped somewhere goes where its cables say
+    if at.is_none() {
+        patch::keep_tidy(doc, t, &mut ops);
+    }
     Some((id, ops))
 }
 
@@ -1137,7 +1127,7 @@ mod tests {
             |doc: &Document, to: ModuleId| doc.cables.values().any(|k| k.from.module == first && k.to.module == to);
         assert!(feeds(&doc, id));
         // nothing lies on top of it
-        assert!(patch::part(&doc, t).is_empty());
+        assert!(!patch::overlap(&doc, t));
         // settings come with it
         let s = SETTINGS.iter().position(|s| !s.knobs.is_empty()).unwrap();
         let (id, ops) =

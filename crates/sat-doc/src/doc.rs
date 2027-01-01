@@ -70,10 +70,6 @@ pub struct Document {
     pub sections: Vector<Section>,
     /// How long launches in the clip launcher wait.
     pub launch_quant: LaunchQuant,
-    /// Automation clips in the launcher, keyed by (scene, parameter): each
-    /// automated parameter has a row of slots under its track.
-    #[serde(default, with = "entries", skip_serializing_if = "OrdMap::is_empty")]
-    pub auto_slots: OrdMap<(SceneId, ParamTarget), ClipId>,
     /// Controller knobs mapped to the values they move (MIDI learn).
     #[serde(default, with = "entries", skip_serializing_if = "OrdMap::is_empty")]
     pub midi_map: OrdMap<MidiCc, ParamTarget>,
@@ -99,7 +95,7 @@ pub struct Document {
 ///
 /// It is no part of the project: two documents that differ only here are
 /// equal, and it is not saved.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct Performance {
     /// The performance. 0, as projects load, is always the same one.
     pub play: u64,
@@ -176,7 +172,6 @@ impl Document {
             grooves: OrdMap::new(),
             sections: Vector::new(),
             launch_quant: LaunchQuant::Bar,
-            auto_slots: OrdMap::new(),
             midi_map: OrdMap::new(),
             mod_routes: OrdMap::new(),
             groups: OrdMap::new(),
@@ -321,13 +316,8 @@ impl Document {
         self.mod_routes.values().filter(move |r| r.module == module && r.param == param)
     }
 
-    /// The note and audio clips on a track (not its automation clips).
+    /// The clips on a track.
     pub fn clips_on(&self, track: TrackId) -> impl Iterator<Item = &Clip> {
-        self.clips.values().filter(move |c| c.track == track && c.auto.is_none())
-    }
-
-    /// Every clip on a track, automation clips included.
-    pub fn all_clips_on(&self, track: TrackId) -> impl Iterator<Item = &Clip> {
         self.clips.values().filter(move |c| c.track == track)
     }
 
@@ -342,11 +332,6 @@ impl Document {
         self.modules.get(&module).filter(|m| m.row)?;
         let c = self.clips.get(&clip)?;
         Some(c.blocks.get(&module).map(|v| v.iter().copied().collect()).unwrap_or_default())
-    }
-
-    /// The automation clips driving `target`.
-    pub fn auto_clips<'a>(&'a self, target: &'a ParamTarget) -> impl Iterator<Item = &'a Clip> + 'a {
-        self.clips.values().filter(move |c| c.auto.as_ref() == Some(target))
     }
 
     /// The track that owns an automatable parameter: a gain's or pan's

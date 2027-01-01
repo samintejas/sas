@@ -45,6 +45,7 @@
 //! `SAT_SCOPES=<word>[,<word>...]` plays the song into the selected clip and shows live signals on the selected clip's
 //! track, its patch fitted (view `grid`): `click=<module kind>` selects that module, `hover=<kind>` puts the pointer
 //! on a cable out of it, `pin=<kind>` pins its first output to the panel.
+//! `SAT_TIDY=1` tidies the selected clip's patch after the above.
 //! `SAT_UI_SCALE` sets the interface scale (0.9).
 //! `SAT_LAUNCHER=0` hides the clip launcher beside the arrangement (shown, with the verse playing, by default),
 //! `SAT_TIMELINE=0` the timeline;
@@ -52,19 +53,20 @@
 //! `SAT_SOURCE=<module name>` picks that source's tab in the clip panel (the selected clip's); a module kind, such
 //! as `turing`, adds one first.
 //! `SAT_KEY=<root>,<scale>` sets the project key (indexes into the scale
-//! lists); `SAT_ROLL=<words>` sets the piano roll: `zoomed` (audio and automation regions too), `fold`, `inkey`
+//! lists); `SAT_ROLL=<words>` sets the piano roll: `zoomed` (audio regions too), `fold`, `inkey`
 //! (key chooser open), `zoom=<px per beat>`, `x0=<ticks>`, `row=<px>`, `gain` or `pan` (the lane under the notes shows that clip envelope),
 //! `npan`/`ngain` (note pan or gain lane), `bend`/`press`/`slide` (that lane, some notes given curves),
 //! `random` (the inspector's randomize page, every play; with `now`, the
 //! scatter-once page with some amounts set), `rolled` (the clip's notes scattered once first) and `ranges` (the
-//! clip's notes given every-play ranges first); `quant` shows the quantize page; `cc` a cc lane, `ccmenu` its picker.
+//! clip's notes given every-play ranges first); `quant` shows the quantize page; `cc` a cc lane, `ccmenu` its picker; `behind` a
+//! turing playing along, `makers` generators by their notes.
 //! `SAT_AUDIO=<words>` shows an audio clip's editor: `loop` swaps its audio for a generated two-bar
 //! drum loop at 96 bpm, `warp` turns warp on, `pin` adds a pin dragged a sixteenth late, `repitch` or `complex` sets that mode, `pitch` shifts it up a fifth, `slice` slices it to a new track and shows its notes,
 //! `notes` writes down its melody (with `loop`, its drums) on a new track.
 //! `SAT_ARRANGE=<words>` sets the arrangement: `sel` (clips selected), `range` (a time selection), `drag` (the
 //! selection dragged a track down), `loopoff` (the loop brace off), `section` (the verse selected), `rename` (it renamed),
 //! `scrolled` (clips run past the timeline's left edge), `tall` (the 808 track and a lane resized on
-//! their own), `autoclip` (an automation clip of the cutoff lane in the launcher), `stopq` (a stop queued on the
+//! their own), `stopq` (a stop queued on the
 //! 808 track, launches quantized to 4 bars), `edge` (the resize handle on a clip's left edge), `blocks` (module rows
 //! with blocks under the selected clip's track).
 
@@ -381,6 +383,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .collect();
             let mut h = sat_doc::History::new(demo.doc.clone(), 4);
+            h.apply("row", sat_ui::automation::missing_row(&demo.doc, &t)).unwrap();
             h.apply("cc", vec![Op::SetClipEnvelope { clip: clip.id, target: t.clone(), points: pts.into() }])
                 .expect("cc lane applies");
             demo.doc = h.doc().clone();
@@ -417,9 +420,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         demo.doc = h.doc().clone();
     }
     let stretch = sat_ui::time_zoom::TimeZoom::default();
+    if roll_has("behind") {
+        // a turing plays along in the selected region
+        let c = demo.doc.clips[&demo.selected].clone();
+        let zone = demo.doc.tracks[&c.track].source_zone.expect("a track with notes");
+        let mut h = sat_doc::History::new(demo.doc.clone(), 10);
+        let (t, op) = sat_modules::add_module(h.doc(), zone, sat_modules::TURING, (0.0, 400.0));
+        h.apply("add", [op]).expect("the turing applies");
+        h.apply("play", sat_modules::play_ops(h.doc(), c.track, t, c.id)).expect("it plays");
+        demo.doc = h.doc().clone();
+    }
     let roll = RollView {
         stretch: if roll_words.contains("zoomed") { stretch.zoomed(4.0, 0.6, 1.0e4) } else { stretch },
         cc,
+        makers: roll_has("makers"),
         cc_menu: roll_has("ccmenu"),
         side: if roll_has("random") || roll_has("rolled") || roll_has("ranges") {
             Some(sat_ui::piano_roll::SidePage::Random)
@@ -584,34 +598,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if let Some(l) = demo.doc.lanes.values().find(|l| matches!(l.target, sat_doc::ParamTarget::Module { .. })) {
                 state.sizes.insert(RowSize::Lane(l.id), 96.0);
-            }
-        }
-        // `autoclip`: the track with a module lane gets an automation clip of bars 1–8 in the launcher
-        if arrange_words.contains("autoclip") {
-            let lane = demo.doc.lanes.values().find(|l| matches!(l.target, sat_doc::ParamTarget::Module { .. }));
-            if let Some(sat_doc::ParamTarget::Module { module, .. }) = lane.map(|l| l.target.clone()) {
-                let track = demo.doc.zones[&demo.doc.modules[&module].zone].track;
-                if let Some((id, ops)) = ae::automation_clip_ops(&demo.doc, track, bars(0), bars(8), None) {
-                    let mut h = sat_doc::History::new(demo.doc.clone(), 4);
-                    h.apply("auto", ops).unwrap();
-                    // a gain riser of its own in the next scene, and the
-                    // cutoff lane's bars 13–16 as a clip placed there
-                    let gain = sat_doc::ParamTarget::Gain(track);
-                    let pt = |b: i64, value: f32, curve| sat_doc::Breakpoint { tick: bars(b), value, curve };
-                    let riser = vec![pt(0, -30.0, sat_doc::Curve::Bend(0.5)), pt(4, 0.0, sat_doc::Curve::Linear)];
-                    let scene = h.doc().scenes.get(2).map(|s| s.id);
-                    let (rid, ops) = ae::auto_clip_ops(h.doc(), &gain, bars(4), riser, scene).unwrap();
-                    h.apply("riser", ops).unwrap();
-                    if let Some((_, _, ops)) = ae::lane_to_clip_ops(h.doc(), lane.unwrap().id, bars(12), bars(16)) {
-                        h.apply("placed", ops).unwrap();
-                    }
-                    demo.doc = h.doc().clone();
-                    state.selected_clip = Some(if arrange_words.contains("riser") { rid } else { id });
-                    state.selected_track = Some(track);
-                    state.sizes.insert(sat_ui::arrange::RowSize::Track(track), 96.0);
-                    // scrolled down to the track and its lanes
-                    state.scroll_y = 300.0;
-                }
             }
         }
     }
@@ -1109,7 +1095,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for ((scene, track), clip) in demo.doc.slots.iter() {
             if *scene == verse {
                 session.playing.insert(*track, *clip);
-                session.scenes.insert(sat_ui::session::ColKey::Track(*track), verse);
+                session.scenes.insert(*track, verse);
                 session.started.insert(*track, sat_ui::demo::bars(4));
                 session.following.insert(*track);
             }
@@ -1117,19 +1103,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let brk = demo.doc.scenes[2].id;
         if let Some(((_, t), c)) = demo.doc.slots.iter().find(|((s, _), _)| *s == brk) {
             session.queued.insert(*t, Due::new(Some(*c), sat_ui::demo::bars(8)).in_scene(Some(brk)));
-        }
-    }
-    // SAT_ARRANGE=autoclip: the first automation clip plays in its lane, the riser waits for bar 9
-    if launcher && arrange_words.contains("autoclip") {
-        let auto: Vec<_> = demo.doc.auto_slots.iter().map(|((s, x), c)| (*s, x.clone(), *c)).collect();
-        for (scene, target, clip) in auto {
-            if matches!(target, sat_doc::ParamTarget::Gain(_)) {
-                let due = Due::new(Some(clip), sat_ui::demo::bars(8)).in_scene(Some(scene));
-                session.lane_queued.insert(target, due);
-            } else if session.lanes.is_empty() || Some(scene) == demo.doc.scenes.front().map(|s| s.id) {
-                session.lanes.insert(target.clone(), clip);
-                session.lane_started.insert(target, sat_ui::demo::bars(4));
-            }
         }
     }
     // SAT_ARRANGE=stopq: the 808 track has a stop queued for bar 9, and launches wait 4 bars
@@ -1197,15 +1170,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // notes are edited in the patch: the song shows the quick panel
     let panel = if view == MainView::Arrange && panel == PanelView::Clip { PanelView::Quick } else { panel };
     dock.panel_h = dock.target(shell::panel_kind(&demo.doc, panel, state.selected_clip, state.panel_source));
-    // the patch view opens with its zone's region at the left edge
+    // SAT_TIDY=1 tidies the patch after all that
+    if std::env::var_os("SAT_TIDY").is_some() {
+        for op in sat_ui::patch::tidy(&demo.doc, demo.doc.clips[&demo.selected].track) {
+            sat_doc::apply(&mut demo.doc, op).unwrap();
+        }
+    }
+    // the patch view opens with its zone's first card at the left edge
     let zoom: Option<f64> = std::env::var("SAT_ZOOM").ok().and_then(|v| v.parse().ok());
-    let jump =
-        match view {
-            MainView::Grid(z) => demo.doc.zones.get(&z).map_or(vello::kurbo::Vec2::ZERO, |g| {
-                sat_ui::patch::jump(&sat_ui::patch::spans(&demo.doc, g.track), z)
-            }),
-            _ => vello::kurbo::Vec2::ZERO,
-        };
+    let jump = match view {
+        MainView::Grid(z) => sat_ui::patch::jump(&demo.doc, z),
+        _ => vello::kurbo::Vec2::ZERO,
+    };
     // the browser, with folders open and something picked
     let mut browser = sat_ui::browser::BrowserView {
         query: std::env::var("SAT_BROWSER_QUERY").unwrap_or_default(),
@@ -1344,7 +1320,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let MainView::Grid(z) = view {
             let room = shell::ShellLayout::new(w, h, &dock).arrange;
-            (patch_view.zoom, patch_view.scroll) = sat_ui::patch::fit(&demo.doc, track, room.size());
+            (patch_view.zoom, patch_view.scroll) = sat_ui::patch::open(&demo.doc, track, room.size());
             let l = sat_ui::patch::layout(&demo.doc, z, room, &patch_view, Some(demo.selected)).unwrap();
             for kind in words.split(',').filter_map(|w| w.strip_prefix("hover=")) {
                 let m = of(&demo.doc, kind);
@@ -1429,7 +1405,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         file_menu: false,
         drag_clip: None,
         drag_item: None,
-        auto_point: None,
         stretching: false,
     };
     let t = std::time::Instant::now();

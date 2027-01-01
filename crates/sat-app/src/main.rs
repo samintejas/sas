@@ -6,7 +6,7 @@
 //! - space: play / stop; home: back to the start; l: loop on / off
 //! - click a clip to edit it in the bottom panel; click the ruler to move the playhead
 //! - drag faders and knobs (shift for fine steps, double-click to reset);
-//!   click m / s / arm buttons; tab switches the bottom panel between clip and mixer
+//!   click m / s / arm buttons; shift+tab steps the bottom panel
 //! - docked areas: drag the bottom panel's top edge or a sidebar's inner edge to
 //!   resize (drag it far to close; double-click the edge to collapse / close);
 //!   ctrl b shows or hides the browser (left),
@@ -24,7 +24,7 @@
 //!   ratchet; the dial card's fields set the selected step's velocity,
 //!   chance, ratchet, nudge and flam. The wheel over the dial turns the
 //!   selected lane's pulses (shift: rotation), elsewhere scrolls the lanes.
-//!   Clear drops the edits, bake fixes everything into steps
+//!   Clear drops the edits; "copy to piano roll" writes the notes down
 //! - source grid (top bar button or "open source grid"): drag module headers to
 //!   move them, drag from an output to an input to wire it, drag a wire
 //!   off an input to rewire or unplug it; + module, + clip; delete removes the
@@ -95,7 +95,7 @@ use sat_ui::arrange::{
     ArrangeLayout, ArrangeState, Hit, LoopPart, Rename, RowKind, RowSize, TimeSel, Tool as SongTool, TransportView,
 };
 use sat_ui::arrange_edit::{self, Span};
-use sat_ui::automation;
+use sat_ui::automation::{self, CurveAt};
 use sat_ui::browser::{BrowserLayout, BrowserView};
 use sat_ui::context::{self as ctx, Act, ContextMenu};
 use sat_ui::controls::{self, SILENT_DB};
@@ -112,7 +112,7 @@ use sat_ui::piano_roll::{self, RollGeom, RollHit, RollView, Tool, clip_notes, ne
 use sat_ui::pop::Pop;
 use sat_ui::randomize;
 use sat_ui::roll_edit::{self, Edited};
-use sat_ui::session::{ColKey, Due, SessionHit, SessionView};
+use sat_ui::session::{Due, SessionHit, SessionView};
 use sat_ui::settings::{Section, SettingsHit, SettingsLayout, SettingsView};
 use sat_ui::shell::{self, BottomButton, Frame, MainView, ShellLayout, TopButton, TransportButton};
 use sat_ui::signals;
@@ -743,6 +743,8 @@ struct Recording {
     slot: Option<SlotRec>,
     /// Launched clips being overdubbed: track, clip, where it started.
     session_clips: Vec<(TrackId, ClipId, Ticks)>,
+    /// What the launcher plays, to be laid onto the timeline.
+    launches: Option<sat_ui::launch_record::LaunchRecord>,
 }
 
 impl Recording {
@@ -782,6 +784,7 @@ impl Recording {
             lin_head,
             slot: None,
             session_clips,
+            launches: None,
         }
     }
 }
@@ -800,11 +803,6 @@ struct SlotRec {
 /// A drag on an audio clip in the arrange view.
 #[derive(Debug, Clone)]
 enum AudioDrag {
-    /// Moving a point in the automation clip editor.
-    AutoPoint { clip: ClipId, target: ParamTarget, index: usize, points: Vec<Breakpoint> },
-    /// Bending a segment in the automation clip editor (alt drag): the
-    /// segment from point `index`, its bend and the pointer's y at the press.
-    AutoBend { clip: ClipId, target: ParamTarget, index: usize, start: f32, y: f64, points: Vec<Breakpoint> },
     /// Swiping a take lane: the take plays over the swiped range (or, for
     /// a click, over the comp segment under the press).
     Comp { clip: ClipId, take: u16, origin: Ticks, from: Ticks, start: Box<sat_doc::AudioClip> },
@@ -821,7 +819,7 @@ enum AudioDrag {
 enum Drop {
     /// Place it in the arrangement at this tick.
     Arrange(Ticks),
-    /// Put it in its track's (or its lane's) launcher slot in this scene.
+    /// Put it in its track's launcher slot in this scene.
     Slot(sat_doc::SceneId),
 }
 
@@ -866,17 +864,17 @@ enum LanePick {
     Module(ModuleId),
 }
 
-/// A drag on an automation lane.
+/// A drag on a curve of automation.
 #[derive(Debug, Clone)]
 enum AutoDrag {
-    /// One point, from where the lane's points were.
-    Point { lane: LaneId, index: usize, pts: Vec<Breakpoint> },
+    /// One point, from where the curve's points were.
+    Point { at: CurveAt, index: usize, pts: Vec<Breakpoint> },
     /// The selected points together, from the press.
-    Many { lane: LaneId, sel: Vec<usize>, pts: Vec<Breakpoint>, press: Point },
+    Many { at: CurveAt, sel: Vec<usize>, pts: Vec<Breakpoint>, press: Point },
     /// Bend the segment that starts at `index`.
-    Bend { lane: LaneId, index: usize, pts: Vec<Breakpoint>, press: Point, start: f32, rising: bool },
-    /// Box-select points on a lane; `keep` is the selection to add to.
-    Box { lane: LaneId, from: Point, keep: Vec<usize> },
+    Bend { at: CurveAt, index: usize, pts: Vec<Breakpoint>, press: Point, start: f32, rising: bool },
+    /// Box-select points on a curve; `keep` is the selection to add to.
+    Box { at: CurveAt, from: Point, keep: Vec<usize> },
 }
 
 /// What a right-click menu was opened on.
@@ -949,17 +947,16 @@ enum Target {
     Section(sat_doc::SectionId),
     /// The lane picker for a track.
     Lanes(TrackId, Vec<LanePick>),
-    /// Points on a lane (the segment menu when one point).
-    Points(LaneId, Vec<usize>),
-    /// A lane's empty space.
-    AutoLane(LaneId),
+    /// Points on a curve (the segment menu when one point).
+    Points(CurveAt, Vec<usize>),
+    /// A curve's empty space.
+    AutoLane(CurveAt),
     /// The File menu, with the recent projects it lists.
     File(Vec<PathBuf>),
-    /// A track's automation from `start` to `end`, for an automation clip
-    /// (in a scene's slot, if one was right-clicked).
-    Capture { track: TrackId, start: Ticks, end: Ticks, scene: Option<sat_doc::SceneId> },
+    /// An empty launcher slot.
+    EmptySlot(TrackId, Option<sat_doc::SceneId>),
     /// The clip in a launcher slot.
-    Slot(ColKey, sat_doc::SceneId),
+    Slot(TrackId, sat_doc::SceneId),
     /// A list of a clip's launch settings.
     ClipLaunch(ClipId, launcher::LaunchList),
     /// The ways to stretch an audio clip.
@@ -970,9 +967,6 @@ enum Target {
     PatchModule(ModuleId, TrackId),
     /// A grouped module's knob (`port` false) or port in the patch view.
     GroupItem { module: ModuleId, key: &'static str, port: bool },
-    /// A lane's automation from `start` to `end`: an automation clip placed
-    /// there, or (with a scene) put in the lane's slot in that scene.
-    LaneRange { lane: LaneId, start: Ticks, end: Ticks, scene: Option<sat_doc::SceneId> },
 }
 
 /// A drag on a song section: its body (to move it and its music) or its
@@ -1002,12 +996,6 @@ struct LoopDrag {
     from: sat_doc::LoopRange,
     at: Ticks,
     press: Point,
-}
-
-/// The loop's range when the loop is on, else the whole song.
-fn loop_or_song(doc: &Document) -> (Ticks, Ticks) {
-    let lr = doc.loop_range;
-    if lr.enabled && lr.end > lr.start { (lr.start, lr.end) } else { sat_ui::arrange::song_span(doc) }
 }
 
 /// The comp with `take` over the segment of `a` holding clip time `at`.
@@ -1233,7 +1221,6 @@ struct App {
     edge_at: Option<Instant>,
     audio_drag: Option<AudioDrag>,
     audio_layout: Option<sat_ui::audio_edit::AudioEditLayout>,
-    auto_layout: Option<sat_ui::auto_edit::AutoEditLayout>,
     /// The patch gone back to the song from, still as it was.
     grid_left: Option<sat_doc::ZoneId>,
     clip_drag: Option<ClipDrag>,
@@ -1245,8 +1232,6 @@ struct App {
     loop_drag: Option<LoopDrag>,
     /// A row being resized, or the ruler dragged to zoom.
     view_drag: Option<ViewDrag>,
-    /// A header menu's automation capture (the menu's own target is the header).
-    capture_target: Option<Target>,
     /// A song section being dragged.
     section_drag: Option<SectionDrag>,
     /// A scene's name held down, and where.
@@ -1261,12 +1246,14 @@ struct App {
     block_clipboard: sat_ui::blockrow::BlockClipboard,
     /// A breakpoint being dragged: its lane, index, and the lane's points when the drag began.
     auto_drag: Option<AutoDrag>,
+    /// A knob pressed in the patch, and where: let go there it was clicked.
+    knob_press: Option<(ParamTarget, Point)>,
     /// The last press was in the bottom panel (keys go to its editor), else
     /// in the main view (keys edit clips there).
     panel_focus: bool,
     /// The launcher slot the last press was on: its clip is what delete
     /// deletes and ctrl d duplicates.
-    slot_focus: Option<(ColKey, sat_doc::SceneId)>,
+    slot_focus: Option<(TrackId, sat_doc::SceneId)>,
     /// The clip last picked on each track, so selecting a track again
     /// brings back the clip it showed.
     last_clip: HashMap<TrackId, ClipId>,
@@ -1414,14 +1401,12 @@ impl App {
             grid_fit: false,
             audio_drag: None,
             audio_layout: None,
-            auto_layout: None,
             grid_left: None,
             clip_drag: None,
             block_drag: None,
             sel_drag: None,
             loop_drag: None,
             view_drag: None,
-            capture_target: None,
             section_drag: None,
             scene_drag: None,
             context: None,
@@ -1429,6 +1414,7 @@ impl App {
             note_clipboard: Default::default(),
             block_clipboard: Default::default(),
             auto_drag: None,
+            knob_press: None,
             panel_focus: false,
             slot_focus: None,
             last_clip: HashMap::new(),
@@ -2181,8 +2167,7 @@ impl App {
             let (into, pass) = dice::place(clip, dice::passes(doc, clip.id), first, rel);
             Some((clip.id, into, pass))
         } else {
-            let mine =
-                |pl: &sat_doc::Placement| doc.clips.get(&pl.clip).is_some_and(|c| c.track == track && !c.is_auto());
+            let mine = |pl: &sat_doc::Placement| doc.clips.get(&pl.clip).is_some_and(|c| c.track == track);
             let on = |pl: &&sat_doc::Placement| at >= pl.start && at < pl.start + pl.length && mine(pl);
             let pl = doc.placements.values().find(on)?;
             let (into, len) = (at - pl.start + pl.offset, doc.clips.get(&pl.clip)?.length.0.max(1));
@@ -2252,9 +2237,11 @@ impl App {
             && let Some(z) = self.history.doc().zones.get(&z)
         {
             let canvas = ShellLayout::new(w, h, &self.dock).arrange;
-            let (zoom, scroll) = patch::fit(self.history.doc(), z.track, canvas.size());
-            // f goes to full size, at the zone it was opened for
-            self.grid_back = (zoom < 1.0).then_some((1.0, self.grid.scroll));
+            let all = patch::fit(self.history.doc(), z.track, canvas.size()).0;
+            let (zoom, scroll) = patch::open(self.history.doc(), z.track, canvas.size());
+            // f goes to full size, at the zone it was opened for, or first
+            // shows what there was no room for
+            self.grid_back = (zoom < 1.0 && zoom == all).then_some((1.0, self.grid.scroll));
             self.grid.zoom = zoom;
             self.grid.scroll = scroll;
         }
@@ -2265,6 +2252,7 @@ impl App {
             .and_then(|t| self.sounding(t, self.playback.playhead()))
             .filter(|h| Some(h.0) == self.arrange.selected_clip);
         self.steps.pass = heard.map_or(0, |h| h.2);
+        self.roll.pass = self.steps.pass;
         // modules of the patch on screen are pale while they are off
         let at = selected.and_then(|t| self.sounding(t, self.playback.playhead()));
         self.grid.moment = match at {
@@ -2318,10 +2306,6 @@ impl App {
             file_menu: matches!(self.context, Some((_, Target::File(_)))),
             drag_clip,
             drag_item,
-            auto_point: match &self.audio_drag {
-                Some(AudioDrag::AutoPoint { index, .. }) => Some(*index),
-                _ => None,
-            },
             stretching: self.playback.stretches.waiting() > 0,
         };
         let mut scene = Scene::new();
@@ -2344,7 +2328,6 @@ impl App {
         }
         self.roll_geom = drawn.roll;
         self.audio_layout = drawn.audio;
-        self.auto_layout = drawn.auto;
         self.step_geom = drawn.steps;
         self.chord_geom = drawn.chords;
         if matches!(self.view, MainView::Grid(_)) && drawn.grid.is_none() && drawn.shell.main_shown() {
@@ -2443,14 +2426,15 @@ impl App {
             .into_iter()
             .filter(|t| doc.tracks[t].armed && doc.tracks[t].kind == TrackKind::Track)
             .collect();
-        if tracks.is_empty() {
+        // with nothing armed, the launches are what is recorded
+        if tracks.is_empty() && self.session.following.is_empty() {
             match self.arrange.selected_track.filter(|t| doc.tracks.get(t).is_some_and(|x| x.kind == TrackKind::Track))
             {
                 Some(t) => {
                     self.toggle_flag(t, TrackFlag::Arm);
                     tracks.push(t);
                 }
-                None => return self.say("arm a track to record on first".into()),
+                None => self.say("no track is armed: recording what you launch".into()),
             }
         }
         let doc = self.history.doc();
@@ -2498,7 +2482,9 @@ impl App {
             .filter_map(|t| Some((t, *self.session.playing.get(&t)?, *self.session.started.get(&t)?)))
             .collect();
         self.session.overdub = session_clips.iter().map(|(t, _, _)| *t).collect();
-        self.rec = Some(Recording::new(here, loop_ticks, tracks, start, looping, skip, midi_tracks, session_clips));
+        let launches = sat_ui::launch_record::LaunchRecord::new(&self.session, here);
+        let rec = Recording::new(here, loop_ticks, tracks, start, looping, skip, midi_tracks, session_clips);
+        self.rec = Some(Recording { launches: Some(launches), ..rec });
         if let (Some(i), Some(rec)) = (&self.input, &mut self.rec)
             && !rec.tracks.is_empty()
         {
@@ -2585,6 +2571,7 @@ impl App {
 
     /// Ends a recording, turning it into takes.
     fn stop_recording(&mut self) {
+        let here = self.run_session();
         self.poll_recording();
         let Some(mut rec) = self.rec.take() else { return };
         self.playback.send(Command::SetRecording(false));
@@ -2605,6 +2592,17 @@ impl App {
                 self.rec_quantize,
             ));
         }
+        // what was launched, where it was heard
+        let doc = sat_ui::arrange_edit::Batch::after(self.history.doc(), &ops);
+        let (laid, more) = rec.launches.take().map_or_else(Default::default, |l| l.ops(&doc, here));
+        ops.extend(more);
+        let doc = sat_ui::arrange_edit::Batch::after(self.history.doc(), &ops);
+        if laid > 0 {
+            self.say(match laid {
+                1 => "1 region laid on the timeline".to_string(),
+                n => format!("{n} regions laid on the timeline"),
+            });
+        }
         // notes onto the tracks that play them
         let mut made = None;
         if !rec.midi_tracks.is_empty() {
@@ -2620,7 +2618,7 @@ impl App {
                 quantize: self.rec_quantize,
                 overdub: self.overdub,
             };
-            let mut batch = sat_ui::arrange_edit::Batch::new(self.history.doc());
+            let mut batch = sat_ui::arrange_edit::Batch::new(&doc);
             for t in &rec.midi_tracks {
                 let (clip, track_ops) = sat_ui::midi_record::record_ops(batch.doc(), *t, &take);
                 if batch.push(track_ops) {
@@ -2645,7 +2643,7 @@ impl App {
         let sample = sat_disk::Sample { rate: i.rate, l: rec.l, r: rec.r };
         for t in &rec.tracks {
             // each track records the input its recorder takes
-            let doc = self.history.doc();
+            let doc = &sat_ui::arrange_edit::Batch::after(self.history.doc(), &ops);
             let choice = sat_modules::recorder(doc, *t).and_then(|m| m.params.get("input").copied()).unwrap_or(0.0);
             let s = sat_ui::record::channels(&sample, choice);
             ops.extend(sat_ui::record::record(doc, &mut self.playback.pool, &[*t], &s, rec.start, rec.looping));
@@ -2703,7 +2701,7 @@ impl App {
         let lr = doc.loop_range;
         let loop_ticks = (lr.enabled && lr.end > lr.start).then_some((lr.start, lr.end));
         // the track's clip stops where recording starts
-        self.launch(vec![(ColKey::Track(track), None, None)], None);
+        self.launch(vec![(track, None, None)], None);
         let mut rec = Recording::new(here, loop_ticks, Vec::new(), 0.0, None, 0, Vec::new(), Vec::new());
         let start = rec.lin_head + (start_raw - here).max(Ticks::ZERO);
         rec.slot = Some(SlotRec { track, scene, start, end: None, made: None });
@@ -2750,9 +2748,9 @@ impl App {
                 r.lin_head = r.head_unwrap.at(here);
                 r.lin_head
             });
-            let k = ColKey::Track(track);
+            let k = track;
             let due = Due::new(Some(clip), here + (end - lin_here)).in_scene(Some(scene));
-            if self.send_launch(&k, due) {
+            if self.send_launch(k, due) {
                 self.session.queue(k, due);
             }
             if let Some(slot) = self.rec.as_mut().and_then(|r| r.slot.as_mut()) {
@@ -2940,6 +2938,7 @@ impl App {
     }
 
     fn end_drag(&mut self) {
+        self.click_knob();
         self.end_quick_drag();
         if self.drag.take().is_some() | self.tempo_drag.take().is_some() | self.groove_drag.take().is_some() {
             self.history.end_gesture();
@@ -3099,7 +3098,7 @@ impl App {
             self.arrange.selected_track = None;
             self.track_focus = false;
         }
-        if self.slot_focus.as_ref().is_some_and(|(k, s)| k.slot(doc, *s).is_none()) {
+        if self.slot_focus.as_ref().is_some_and(|(k, s)| sat_ui::session::slot_of(doc, *k, *s).is_none()) {
             self.slot_focus = None;
         }
         if self.arrange.selected_clip.is_some_and(|c| !doc.clips.contains_key(&c)) {
@@ -3158,6 +3157,9 @@ impl App {
     /// Writes edited notes into the clip's pattern and takes their selection.
     fn write_notes(&mut self, label: &str, e: Edited) {
         let Some((clip, module, notes, _)) = self.roll_target() else { return };
+        if sat_modules::is_generator(&self.history.doc().modules[&module].kind) {
+            return;
+        }
         if e.notes != notes {
             self.edit(label, vec![Op::WritePattern { module, clip, notes: im::Vector::from(e.notes) }]);
         }
@@ -3216,6 +3218,13 @@ impl App {
             RollHit::Velocity { .. } if self.roll.lane.note_value().is_none() => RollHit::Nothing,
             h => h,
         };
+        // what a generator makes is only looked at; the region's lanes are not
+        if g.made.is_some()
+            && let RollHit::Grid { .. } | RollHit::Velocity { .. } | RollHit::Curve { .. } = hit
+        {
+            self.roll.selected.clear();
+            return self.say("a generator makes these: copy them to the piano roll to change them".into());
+        }
         let key = self.clip_key();
         let scaled = (self.roll.in_key || self.roll.fold) && key.scale != 0;
         match hit {
@@ -3267,15 +3276,12 @@ impl App {
                         let tick = roll_edit::snap_round(tick, snap).clamp(Ticks::ZERO, len);
                         let value = automation::value_at(doc, &target, pos);
                         let (after, index) = automation::insert(&points, tick, value);
+                        // (a knob that moves has its row on the timeline)
+                        let mut ops: Vec<Op> = automation::missing_row(doc, &target).into_iter().collect();
+                        let points = after.clone().into();
+                        ops.push(Op::SetClipEnvelope { clip: g.clip, target: target.clone(), points });
                         self.history.begin_gesture("add point");
-                        self.edit(
-                            "add point",
-                            vec![Op::SetClipEnvelope {
-                                clip: g.clip,
-                                target: target.clone(),
-                                points: after.clone().into(),
-                            }],
-                        );
+                        self.edit("add point", ops);
                         self.roll_drag = Some(RollDrag::Envelope { target, index, points: after });
                     }
                 }
@@ -3818,6 +3824,7 @@ impl App {
             // (taken above)
             Hit::Block(_) | Hit::BlockEdge { .. } | Hit::BlockRow(..) | Hit::RowRemove(_) => {}
             Hit::Session(h) => self.session_hit(h, double, pt),
+            Hit::Dice(clip) => self.toggle_dice(clip),
             Hit::Clip { placement, clip } => {
                 self.arrange.selected_section = None;
                 let add = self.mods.shift_key() || self.mods.control_key() || self.mods.super_key();
@@ -3901,11 +3908,6 @@ impl App {
                 }
             }
             Hit::Back(Some(t)) => self.track_back(t),
-            Hit::BackLane(id) => {
-                if let Some(x) = self.history.doc().lanes.get(&id).map(|l| l.target.clone()) {
-                    self.lane_back(x);
-                }
-            }
             Hit::Fold(t) => {
                 if !self.arrange.collapsed.remove(&t) {
                     self.arrange.collapsed.insert(t);
@@ -4004,7 +4006,6 @@ impl App {
     /// pointer (selecting it first, as a left click would).
     fn right_press(&mut self) {
         let pt = self.cursor;
-        self.capture_target = None;
         if self.context.take().is_some() || self.palette.is_some() || self.settings.is_some() {
             return;
         }
@@ -4266,12 +4267,6 @@ impl App {
                     ctx::item("add a section here", "", Act::AddSection),
                     ctx::item("select all regions", "ctrl a", Act::SelectAll),
                 ];
-                let range = self.arrange.time_sel.as_ref().filter(|_| in_range && is_track).map(|r| (r.start, r.end));
-                if let Some((start, end)) = range {
-                    let mut rows = rows;
-                    rows.insert(8, time("automation to launcher clips", "", Act::AutomationClip));
-                    return self.open_menu(rows, Target::Capture { track: t, start, end, scene: None }, pt);
-                }
                 (rows, Target::Lane(is_track.then_some(t), at))
             }
             Hit::Header(t)
@@ -4287,14 +4282,6 @@ impl App {
                 self.focus_track(t);
                 self.track_focus = true;
                 let rows = header_menu(&doc, t);
-                if doc.tracks[&t].kind == TrackKind::Track {
-                    let mut rows = rows;
-                    let (start, end) = loop_or_song(&doc);
-                    rows.insert(14, ctx::item("automation to launcher clips", "loop", Act::AutomationClip));
-                    // the header's other acts still go to the header
-                    self.capture_target = Some(Target::Capture { track: t, start, end, scene: None });
-                    return self.open_menu(rows, Target::Header(t), pt);
-                }
                 (rows, Target::Header(t))
             }
             Hit::Section { id, .. } => {
@@ -4312,11 +4299,11 @@ impl App {
                 ];
                 (rows, Target::Section(id))
             }
-            Hit::AutoPoint { lane, index } => {
-                let mut which = self.picked(lane);
+            Hit::AutoPoint { at, index } => {
+                let mut which = self.picked(at);
                 if !which.contains(&index) {
                     which = vec![index];
-                    self.arrange.auto_sel = Some((lane, which.clone()));
+                    self.arrange.auto_sel = Some((at, which.clone()));
                 }
                 let n = which.len();
                 let pl = if n > 1 { "s" } else { "" };
@@ -4334,15 +4321,11 @@ impl App {
                     ctx::item(format!("delete point{pl}"), "del", Act::DeletePoints),
                     ctx::item("select all points", "", Act::SelectLanePoints),
                 ];
-                (rows, Target::Points(lane, which))
+                (rows, Target::Points(at, which))
             }
-            Hit::AutoLane { lane: Some(lane), tick, .. } => {
-                let pts: Vec<Breakpoint> =
-                    doc.lanes.get(&lane).map(|l| l.points.iter().copied().collect()).unwrap_or_default();
-                let track = layout.autos.iter().find(|a| a.lane == Some(lane)).map(|a| a.track);
-                if let Some(t) = track {
-                    self.focus_track(t);
-                }
+            Hit::AutoLane { at: Some(at), tick, track, .. } => {
+                let pts = at.points(&doc);
+                self.focus_track(track);
                 let mut rows = Vec::new();
                 let target = match automation::segment_at(&pts, tick) {
                     Some(i) => {
@@ -4354,9 +4337,9 @@ impl App {
                             ctx::item("bend down", "alt drag", Act::CurveDown),
                             ctx::Row::Line,
                         ]);
-                        Target::Points(lane, vec![i])
+                        Target::Points(at, vec![i])
                     }
-                    None => Target::AutoLane(lane),
+                    None => Target::AutoLane(at),
                 };
                 let some = !pts.is_empty();
                 let can = |b: bool, label: &str, hint, act| {
@@ -4364,73 +4347,40 @@ impl App {
                 };
                 rows.extend([
                     can(some, "select all points", "shift drag", Act::SelectLanePoints),
-                    can(some, "clear the lane", "", Act::ClearLane),
+                    can(
+                        some,
+                        if at.round.is_some() { "clear it in this region" } else { "clear the lane" },
+                        "",
+                        Act::ClearLane,
+                    ),
                     ctx::item("remove the lane", "", Act::RemoveLane),
                 ]);
-                // the time selection over it can become an automation clip
-                if let Some(r) =
-                    self.arrange.time_sel.clone().filter(|r| r.is_range() && r.start <= tick && tick < r.end)
-                {
-                    rows.insert(0, ctx::item("automation clip from the selection", "", Act::LaneClip));
-                    rows.insert(1, ctx::Row::Line);
-                    self.capture_target = Some(Target::LaneRange { lane, start: r.start, end: r.end, scene: None });
-                }
-                if track.is_some() {
-                    rows.push(ctx::Row::Line);
-                    rows.push(ctx::item("automate a parameter…", "+", Act::AddLane));
-                }
+                rows.push(ctx::Row::Line);
+                rows.push(ctx::item("automate a parameter…", "+", Act::AddLane));
                 (rows, target)
             }
             Hit::SectionLane(at) | Hit::Ruler(at) | Hit::LoopStrip(_, at) => {
                 (vec![ctx::item("add a section here", "", Act::AddSection)], Target::Lane(None, at))
             }
-            Hit::Session(
-                SessionHit::Launch(_, scene, clip)
-                | SessionHit::LaneLaunch(_, scene, clip)
-                | SessionHit::Select(scene, clip),
-            ) => {
+            Hit::Session(SessionHit::Launch(_, scene, clip) | SessionHit::Select(scene, clip)) => {
                 self.select_clip(clip);
-                let Some(k) = doc.clips.get(&clip).map(ColKey::of) else { return };
+                let Some(k) = doc.clips.get(&clip).map(|c| c.track) else { return };
                 (launcher::slot_menu(&doc, clip), Target::Slot(k, scene))
-            }
-            Hit::Session(SessionHit::LaneStop(lane, scene)) => {
-                // an empty automation slot: a new clip, or the lane's loop as one
-                let (start, end) = loop_or_song(&doc);
-                let has = doc.lanes.get(&lane).is_some_and(|l| !l.points.is_empty());
-                let rows = vec![
-                    ctx::item("new automation clip", "double-click", Act::NewAutoClip),
-                    if has {
-                        ctx::item("the lane's loop as a clip", "", Act::LaneClip)
-                    } else {
-                        ctx::off("the lane's loop as a clip", "")
-                    },
-                ];
-                (rows, Target::LaneRange { lane, start, end, scene: Some(scene) })
             }
             Hit::Session(SessionHit::Stop(t, _) | SessionHit::Record(t, _))
                 if doc.tracks.get(&t).is_some_and(|x| x.kind == TrackKind::Track) =>
             {
-                // an empty slot: an automation clip of the loop's automation
                 let scene = layout.scene_heads.iter().find(|(_, h)| (h.x0..h.x1).contains(&pt.x)).map(|(s, _)| *s);
-                let (start, end) = loop_or_song(&doc);
-                let rows = vec![
-                    ctx::item("new region", "double-click", Act::NewClip),
-                    ctx::item("new automation clip", "from the loop", Act::AutomationClip),
-                ];
-                (rows, Target::Capture { track: t, start, end, scene })
+                (vec![ctx::item("new region", "double-click", Act::NewClip)], Target::EmptySlot(t, scene))
             }
             _ => return,
         };
         self.open_menu(rows, target, pt);
     }
 
-    /// Removes an automation lane, with the automation clips that sit in it.
+    /// Removes an automation lane, with a knob's automation in the regions.
     fn remove_lane(&mut self, id: LaneId) {
-        let doc = self.history.doc();
-        let Some(target) = doc.lanes.get(&id).map(|l| l.target.clone()) else { return };
-        let mut ops: Vec<Op> = doc.auto_clips(&target).map(|c| Op::RemoveClip { id: c.id }).collect();
-        ops.push(Op::RemoveLane { id });
-        self.edit("remove lane", ops);
+        self.edit("remove lane", vec![Op::RemoveLane { id }]);
     }
 
     /// A menu that drops down from the button at `r`.
@@ -4493,15 +4443,6 @@ impl App {
         self.context = Some((ContextMenu::new(rows, pt, window), target));
     }
 
-    /// Makes an automation clip of `track`'s automation from `start` to
-    /// `end` in the launcher, and selects it.
-    fn capture_automation(&mut self, track: TrackId, start: Ticks, end: Ticks, scene: Option<sat_doc::SceneId>) {
-        let doc = self.history.doc();
-        let Some((id, ops)) = arrange_edit::automation_clip_ops(doc, track, start, end, scene) else { return };
-        self.edit("automation clip", ops);
-        self.select_clip(id);
-    }
-
     /// Runs `key` as if pressed with `mods` held.
     fn press_key(&mut self, mods: ModifiersState, key: Key) {
         let held = std::mem::replace(&mut self.mods, mods);
@@ -4511,9 +4452,8 @@ impl App {
 
     /// Does what a right-click menu row says, on what the menu was opened on.
     fn run_act(&mut self, act: Act, target: Target) {
-        let capture = self.capture_target.take();
         match (act, &target) {
-            (act, Target::Slot(k, scene)) => return self.slot_act(act, k.clone(), *scene),
+            (act, Target::Slot(k, scene)) => return self.slot_act(act, *k, *scene),
             (Act::RemoveFolder, Target::Folder(path)) => return self.remove_folder(path),
             (Act::FindPlugins, _) => return self.find_plugins(),
             (Act::TurnLast, Target::Knob(m, key)) => return self.turn_last(*m, key),
@@ -4592,45 +4532,8 @@ impl App {
             (Act::Pick(n), Target::ClipLaunch(clip, list)) => return self.pick_launch(*clip, *list, n as usize),
             _ => {}
         }
-        if act == Act::NewAutoClip
-            && let Target::LaneRange { lane, scene: Some(scene), .. } = target
-        {
-            if let Some(t) = self.history.doc().lanes.get(&lane).map(|l| l.target.clone()) {
-                self.new_auto_clip(t, scene, Vec::new(), Ticks::quarters(16));
-            }
-            return;
-        }
-        if act == Act::LaneClip {
-            let target = if matches!(target, Target::LaneRange { .. }) { Some(target) } else { capture };
-            let Some(Target::LaneRange { lane, start, end, scene }) = target else { return };
-            let doc = self.history.doc();
-            match scene {
-                Some(scene) => {
-                    let Some(l) = doc.lanes.get(&lane) else { return };
-                    let pts: Vec<Breakpoint> = l.points.iter().copied().collect();
-                    let cut = arrange_edit::cut_points(&pts, start, end);
-                    let t = l.target.clone();
-                    self.new_auto_clip(t, scene, cut, end - start);
-                }
-                None => {
-                    let Some((id, pid, ops)) = arrange_edit::lane_to_clip_ops(doc, lane, start, end) else { return };
-                    self.edit("automation clip", ops);
-                    self.select_clip(id);
-                    self.arrange.selection = [pid].into();
-                    self.arrange.time_sel = None;
-                }
-            }
-            return;
-        }
-        if let (Act::NewClip, Target::Capture { track, scene, .. }) = (act, &target) {
+        if let (Act::NewClip, Target::EmptySlot(track, scene)) = (act, &target) {
             return self.new_slot_clip(*track, *scene);
-        }
-        if act == Act::AutomationClip {
-            let target = if matches!(target, Target::Capture { .. }) { Some(target) } else { capture };
-            if let Some(Target::Capture { track, start, end, scene }) = target {
-                self.capture_automation(track, start, end, scene);
-            }
-            return;
         }
         let ctrl = ModifiersState::CONTROL;
         let ch = |c: &str| Key::Character(c.into());
@@ -4934,9 +4837,8 @@ impl App {
                 }
             }
             Act::CurveLinear | Act::CurveHold | Act::CurveUp | Act::CurveDown | Act::DeletePoints => {
-                let Target::Points(lane, which) = target else { return };
-                let Some(l) = doc.lanes.get(&lane) else { return };
-                let pts: Vec<Breakpoint> = l.points.iter().copied().collect();
+                let Target::Points(at, which) = target else { return };
+                let pts = at.points(&doc);
                 let (label, after, sel) = match act {
                     Act::DeletePoints => ("delete points", automation::remove_all(&pts, &which), Vec::new()),
                     _ => {
@@ -4958,25 +4860,21 @@ impl App {
                         ("curve", after, which.clone())
                     }
                 };
-                self.set_points(label, lane, after, sel);
+                self.set_points(label, at, after, sel);
             }
             Act::SelectLanePoints => {
-                let lane = match target {
-                    Target::AutoLane(l) | Target::Points(l, _) => l,
-                    _ => return,
-                };
-                let n = doc.lanes.get(&lane).map_or(0, |l| l.points.len());
-                self.arrange.auto_sel = (n > 0).then(|| (lane, (0..n).collect()));
+                let (Target::AutoLane(at) | Target::Points(at, _)) = target else { return };
+                let n = at.points(&doc).len();
+                self.arrange.auto_sel = (n > 0).then(|| (at, (0..n).collect()));
             }
             Act::ClearLane => {
-                if let Target::AutoLane(lane) | Target::Points(lane, _) = target {
-                    self.set_points("clear lane", lane, Vec::new(), Vec::new());
+                if let Target::AutoLane(at) | Target::Points(at, _) = target {
+                    self.set_points("clear lane", at, Vec::new(), Vec::new());
                 }
             }
             Act::AddLane if matches!(target, Target::AutoLane(_) | Target::Points(..)) => {
-                let (Target::AutoLane(lane) | Target::Points(lane, _)) = target else { return };
-                let t =
-                    self.layout.as_ref().and_then(|l| l.autos.iter().find(|a| a.lane == Some(lane)).map(|a| a.track));
+                let (Target::AutoLane(at) | Target::Points(at, _)) = target else { return };
+                let t = self.layout.as_ref().and_then(|l| l.autos.iter().find(|a| a.at == Some(at)).map(|a| a.track));
                 if let Some(t) = t {
                     self.open_lane_picker(t, None);
                 }
@@ -5000,9 +4898,9 @@ impl App {
                 }
             }
             Act::RemoveLane => {
-                if let Target::AutoLane(lane) | Target::Points(lane, _) = target {
+                if let Target::AutoLane(at) | Target::Points(at, _) = target {
                     self.arrange.auto_sel = None;
-                    self.remove_lane(lane);
+                    self.remove_lane(at.lane);
                 }
             }
             _ => {
@@ -5477,6 +5375,41 @@ impl App {
         self.context = Some((ContextMenu::new(rows, self.cursor, window), Target::Lanes(t, picks)));
     }
 
+    /// A knob in the patch let go where it was pressed: its automation has a
+    /// row under the track from here on, or no longer if it was still empty.
+    fn click_knob(&mut self) {
+        let Some((target, _)) = self.knob_press.take().filter(|(_, at)| (self.cursor - *at).hypot() < 3.0) else {
+            return;
+        };
+        let doc = self.history.doc();
+        // (a knob that a macro turns is automated through it)
+        let target = match &target {
+            ParamTarget::Module { module, param } => match sat_modules::macros::bound(doc, *module, param) {
+                Some((index, _)) => ParamTarget::Macro { zone: doc.modules[module].zone, index },
+                None => target,
+            },
+            _ => target,
+        };
+        let Some(track) = doc.target_track(&target) else { return };
+        let name = automation::lane_name(doc, &target);
+        match automation::lane_of(doc, &target) {
+            Some(l) if automation::is_empty(doc, l) => {
+                let id = l.id;
+                self.remove_lane(id);
+                self.say(format!("closed the lane of {name}"));
+            }
+            Some(_) => {
+                self.arrange.hidden_lanes.remove(&track);
+                self.say(format!("{name} has its lane on the timeline"));
+            }
+            None if automation::track_targets(doc, track).iter().any(|(x, _)| x.as_ref() == Some(&target)) => {
+                self.add_lane_for(track, target);
+                self.say(format!("{name} has a lane on the timeline now"));
+            }
+            None => {}
+        }
+    }
+
     /// Adds a lane for `target` under track `t` and shows the track's lanes.
     fn add_lane_for(&mut self, t: TrackId, target: ParamTarget) {
         let doc = self.history.doc();
@@ -5488,15 +5421,16 @@ impl App {
         self.arrange.hidden_lanes.remove(&t);
     }
 
-    /// Sets the lane's points, selecting `sel` among them.
-    fn set_points(&mut self, label: &str, lane: LaneId, pts: Vec<Breakpoint>, sel: Vec<usize>) {
-        self.edit(label, vec![Op::SetLanePoints { id: lane, points: pts.into() }]);
-        self.arrange.auto_sel = (!sel.is_empty()).then_some((lane, sel));
+    /// Sets a curve's points, selecting `sel` among them.
+    fn set_points(&mut self, label: &str, at: CurveAt, pts: Vec<Breakpoint>, sel: Vec<usize>) {
+        let Some(op) = at.set(self.history.doc(), pts) else { return };
+        self.edit(label, vec![op]);
+        self.arrange.auto_sel = (!sel.is_empty()).then_some((at, sel));
     }
 
-    /// The selected points of `lane`.
-    fn picked(&self, lane: LaneId) -> Vec<usize> {
-        self.arrange.auto_sel.as_ref().filter(|(id, _)| *id == lane).map(|(_, v)| v.clone()).unwrap_or_default()
+    /// The selected points of a curve.
+    fn picked(&self, at: CurveAt) -> Vec<usize> {
+        self.arrange.auto_sel.as_ref().filter(|(x, _)| *x == at).map(|(_, v)| v.clone()).unwrap_or_default()
     }
 
     /// A press on a lane: on a point, drag it (with the other selected
@@ -5508,13 +5442,12 @@ impl App {
         let shift = self.mods.shift_key();
         let snap = if alt { None } else { Some(Ticks::sixteenths(1)) };
         match hit {
-            Hit::AutoPoint { lane, index } => {
-                let Some(l) = self.history.doc().lanes.get(&lane) else { return };
-                let pts: Vec<Breakpoint> = l.points.iter().copied().collect();
-                let mut sel = self.picked(lane);
+            Hit::AutoPoint { at, index } => {
+                let pts = at.points(self.history.doc());
+                let mut sel = self.picked(at);
                 if double {
                     let which = if sel.contains(&index) { sel } else { vec![index] };
-                    self.set_points("delete point", lane, automation::remove_all(&pts, &which), Vec::new());
+                    self.set_points("delete point", at, automation::remove_all(&pts, &which), Vec::new());
                     self.arrange.active_point = None;
                     return;
                 }
@@ -5525,29 +5458,26 @@ impl App {
                         }
                         None => sel.push(index),
                     }
-                    self.arrange.auto_sel = (!sel.is_empty()).then_some((lane, sel));
+                    self.arrange.auto_sel = (!sel.is_empty()).then_some((at, sel));
                     return;
                 }
                 self.history.begin_gesture("move point");
                 if sel.len() > 1 && sel.contains(&index) {
-                    self.auto_drag = Some(AutoDrag::Many { lane, sel, pts, press: self.cursor });
+                    self.auto_drag = Some(AutoDrag::Many { at, sel, pts, press: self.cursor });
                     return;
                 }
-                self.arrange.auto_sel = Some((lane, vec![index]));
-                self.arrange.active_point = Some((lane, index));
-                self.auto_drag = Some(AutoDrag::Point { lane, index, pts });
+                self.arrange.auto_sel = Some((at, vec![index]));
+                self.arrange.active_point = Some((at, index));
+                self.auto_drag = Some(AutoDrag::Point { at, index, pts });
             }
-            Hit::AutoLane { lane: Some(lane), .. } if shift => {
-                let keep = self.picked(lane);
-                self.auto_drag = Some(AutoDrag::Box { lane, from: self.cursor, keep });
+            Hit::AutoLane { at: Some(at), .. } if shift => {
+                let keep = self.picked(at);
+                self.auto_drag = Some(AutoDrag::Box { at, from: self.cursor, keep });
             }
-            Hit::AutoLane { lane: Some(lane), tick, .. }
-                if alt
-                    && self.history.doc().lanes.get(&lane).is_some_and(|l| {
-                        automation::segment_at(&l.points.iter().copied().collect::<Vec<_>>(), tick).is_some()
-                    }) =>
+            Hit::AutoLane { at: Some(at), tick, .. }
+                if alt && automation::segment_at(&at.points(self.history.doc()), tick).is_some() =>
             {
-                let pts: Vec<Breakpoint> = self.history.doc().lanes[&lane].points.iter().copied().collect();
+                let pts = at.points(self.history.doc());
                 let Some(index) = automation::segment_at(&pts, tick) else { return };
                 let start = match pts[index].curve {
                     Curve::Bend(k) => k,
@@ -5556,27 +5486,30 @@ impl App {
                 let rising = pts[index + 1].value >= pts[index].value;
                 self.history.begin_gesture("bend");
                 self.arrange.auto_sel = None;
-                self.auto_drag = Some(AutoDrag::Bend { lane, index, pts, press: self.cursor, start, rising });
+                self.auto_drag = Some(AutoDrag::Bend { at, index, pts, press: self.cursor, start, rising });
             }
-            Hit::AutoLane { track, lane, tick, pos } => {
+            Hit::AutoLane { track, at, tick, pos } => {
                 self.arrange.auto_sel = None;
                 let doc = self.history.doc();
                 let mut ops = Vec::new();
-                let (id, target, pts) = match lane.and_then(|id| doc.lanes.get(&id)) {
-                    Some(l) => (l.id, l.target.clone(), l.points.iter().copied().collect::<Vec<_>>()),
-                    None => {
-                        let id = LaneId::new();
-                        ops.push(Op::AddLane { id, target: ParamTarget::Gain(track) });
-                        (id, ParamTarget::Gain(track), Vec::new())
-                    }
-                };
-                let tick = arrange_edit::snap_round(tick, snap).max(Ticks::ZERO);
-                let (after, index) = automation::insert(&pts, tick, automation::value_at(doc, &target, pos));
-                ops.push(Op::SetLanePoints { id, points: after.clone().into() });
+                let target = at.and_then(|at| doc.lanes.get(&at.lane)).map(|l| l.target.clone());
+                let target = target.unwrap_or(ParamTarget::Gain(track));
+                let at = at.unwrap_or_else(|| {
+                    let lane = LaneId::new();
+                    ops.push(Op::AddLane { id: lane, target: target.clone() });
+                    CurveAt { lane, round: None }
+                });
+                let (lo, hi) = at.span(doc);
+                let tick = arrange_edit::snap_round(tick, snap).clamp(lo, hi).max(Ticks::ZERO);
+                let value = automation::value_at(doc, &target, pos);
+                let (after, index) = automation::insert(&at.points(doc), tick, value);
+                let mut d = doc.clone();
+                let set = ops.iter().all(|op| sat_doc::apply(&mut d, op.clone()).is_ok());
+                ops.extend(at.set(&d, after.clone()).filter(|_| set));
                 self.history.begin_gesture("add point");
                 self.edit("add point", ops);
-                self.arrange.active_point = Some((id, index));
-                self.auto_drag = Some(AutoDrag::Point { lane: id, index, pts: after });
+                self.arrange.active_point = Some((at, index));
+                self.auto_drag = Some(AutoDrag::Point { at, index, pts: after });
             }
             _ => {}
         }
@@ -5585,18 +5518,17 @@ impl App {
     fn auto_drag_to(&mut self) {
         let (Some(d), Some(l)) = (self.auto_drag.clone(), self.layout.as_ref()) else { return };
         let doc = self.history.doc();
-        let lane = match &d {
-            AutoDrag::Point { lane, .. }
-            | AutoDrag::Many { lane, .. }
-            | AutoDrag::Bend { lane, .. }
-            | AutoDrag::Box { lane, .. } => *lane,
-        };
-        let Some(target) = doc.lanes.get(&lane).map(|x| x.target.clone()) else { return };
-        let Some(a) = l.autos.iter().find(|a| a.lane == Some(lane)) else { return };
+        let (AutoDrag::Point { at, .. }
+        | AutoDrag::Many { at, .. }
+        | AutoDrag::Bend { at, .. }
+        | AutoDrag::Box { at, .. }) = d;
+        let Some(a) = l.autos.iter().find(|a| a.at == Some(at)) else { return };
+        let (target, (lo, hi)) = (a.target.clone(), at.span(doc));
         let snap = if self.mods.alt_key() { None } else { Some(Ticks::sixteenths(1)) };
         let (after, sel) = match d {
             AutoDrag::Point { index, pts, .. } => {
-                let tick = arrange_edit::snap_round(l.tick_at(self.cursor.x), snap).max(Ticks::ZERO);
+                let tick = arrange_edit::snap_round(l.tick_at(self.cursor.x), snap);
+                let tick = tick.clamp(lo, hi).max(Ticks::ZERO);
                 let value = automation::value_at(doc, &target, automation::pos_at(a.rect, self.cursor.y));
                 (automation::move_point(&pts, index, tick, value), vec![index])
             }
@@ -5604,7 +5536,7 @@ impl App {
                 let dt = l.tick_at(self.cursor.x) - l.tick_at(press.x);
                 let dt = arrange_edit::snap_round(dt, snap);
                 let dpos = automation::pos_at(a.rect, self.cursor.y) - automation::pos_at(a.rect, press.y);
-                automation::move_points(doc, &target, &pts, &sel, dt, dpos)
+                automation::move_points(doc, &target, &pts, &sel, dt, dpos, (lo, hi))
             }
             AutoDrag::Bend { index, pts, press, start, rising, .. } => {
                 let k = automation::bend_for(start, press.y - self.cursor.y, rising);
@@ -5618,18 +5550,20 @@ impl App {
                 sel.extend(a.points.iter().enumerate().filter(|(_, q)| b.contains(**q)).map(|(i, _)| i));
                 sel.sort_unstable();
                 sel.dedup();
-                self.arrange.auto_sel = (!sel.is_empty()).then_some((lane, sel));
+                self.arrange.auto_sel = (!sel.is_empty()).then_some((at, sel));
                 return;
             }
         };
-        if doc.lanes.get(&lane).is_some_and(|x| x.points.iter().ne(after.iter())) {
-            self.edit("move point", vec![Op::SetLanePoints { id: lane, points: after.into() }]);
+        if at.points(doc) != after
+            && let Some(op) = at.set(doc, after)
+        {
+            self.edit("move point", vec![op]);
         }
         if !sel.is_empty() {
             if sel.len() == 1 {
-                self.arrange.active_point = Some((lane, sel[0]));
+                self.arrange.active_point = Some((at, sel[0]));
             }
-            self.arrange.auto_sel = Some((lane, sel));
+            self.arrange.auto_sel = Some((at, sel));
         }
     }
 
@@ -5735,11 +5669,7 @@ impl App {
         let i = l.scene_heads.iter().position(|(_, h)| (h.x0..h.x1).contains(&pt.x))?;
         let doc = self.history.doc();
         let c = doc.clips.get(&doc.placements.get(anchor)?.clip)?;
-        let row = l.rows.iter().find(|r| match (&c.auto, r.kind) {
-            (None, RowKind::Track) => r.track == c.track,
-            (Some(x), RowKind::Lane(id)) => doc.lanes.get(&id).is_some_and(|l| l.target == *x),
-            _ => false,
-        });
+        let row = l.rows.iter().find(|r| r.kind == RowKind::Track && r.track == c.track);
         Some((c.id, l.scene_heads[i].0, row.and_then(|r| l.slot_rect(r, i))))
     }
 
@@ -5754,12 +5684,6 @@ impl App {
             order.iter().position(|t| *t == r.track)
         };
         let (Some(a), Some(b)) = (index(press.y), index(self.cursor.y)) else { return self.arrange.drag_rows };
-        // automation clips stay in their lanes
-        let auto =
-            |id: &PlacementId| doc.placements.get(id).and_then(|p| doc.clips.get(&p.clip)).is_some_and(|c| c.is_auto());
-        if items.iter().any(|(id, _)| auto(id)) {
-            return 0;
-        }
         let at: Vec<usize> = items
             .iter()
             .filter_map(|(id, _)| doc.placements.get(id).and_then(|p| doc.clips.get(&p.clip)))
@@ -5784,7 +5708,7 @@ impl App {
             self.edit("region to launcher", ops);
             if let Some(c) = made.first() {
                 self.select_clip(*c);
-                let k = self.history.doc().clips.get(c).map(ColKey::of);
+                let k = self.history.doc().clips.get(c).map(|c| c.track);
                 self.slot_focus = k.map(|k| (k, scene));
             }
             return;
@@ -5900,27 +5824,6 @@ impl App {
         match self.view {
             MainView::Arrange => {
                 let l = self.layout.as_ref()?;
-                if let Some(x) = &c.auto {
-                    // an automation clip lands in its own lane: a slot, or the timeline
-                    let lane = automation::lane_of(doc, x)?.id;
-                    let row = l.row_at(pt.y).filter(|r| r.kind == RowKind::Lane(lane));
-                    if let Some(lr) = l.launcher
-                        && lr.contains(pt)
-                    {
-                        let i = l.scene_heads.iter().position(|(_, h)| (h.x0..h.x1).contains(&pt.x))?;
-                        let any = l.row_at(pt.y)?;
-                        let cell = l.slot_rect(any, i)?;
-                        return Some((cell, row.is_some(), Drop::Slot(l.scene_heads[i].0)));
-                    }
-                    if !l.timeline.contains(pt) {
-                        return None;
-                    }
-                    let any = l.row_at(pt.y)?;
-                    let start =
-                        sat_ui::song::snap_round(doc, l.tick_at(pt.x - 20.0), self.arrange.snap).max(Ticks::ZERO);
-                    let r = Rect::new(l.x_of(start), any.y + 2.0, l.x_of(start + c.length), any.y + any.h - 3.0);
-                    return Some((r, row.is_some(), Drop::Arrange(start)));
-                }
                 if let Some(lr) = l.launcher
                     && lr.contains(pt)
                 {
@@ -5949,10 +5852,11 @@ impl App {
             Some((_, true, Drop::Arrange(start))) => self.place_clip(clip, start),
             Some((_, true, Drop::Slot(scene))) => {
                 let doc = self.history.doc();
-                let Some(k) = doc.clips.get(&clip).map(ColKey::of) else { return };
+                let Some(k) = doc.clips.get(&clip).map(|c| c.track) else { return };
                 // the same clip, linked; with alt a copy of its own
-                let copy = if self.mods.alt_key() { sat_ui::links::copy_to_slot(doc, &k, scene, clip) } else { None };
-                let (clip, ops) = copy.unwrap_or_else(|| (clip, vec![k.set_slot(scene, Some(clip))]));
+                let copy = if self.mods.alt_key() { sat_ui::links::copy_to_slot(doc, k, scene, clip) } else { None };
+                let (clip, ops) =
+                    copy.unwrap_or_else(|| (clip, vec![Op::SetSlot { scene, track: k, clip: Some(clip) }]));
                 self.edit("slot region", ops);
                 self.select_clip(clip);
             }
@@ -6020,13 +5924,11 @@ impl App {
         if self.panel_focus || self.view != MainView::Arrange || self.clip_drag.is_some() {
             return false;
         }
-        if let Some((lane, which)) = self.arrange.auto_sel.clone() {
+        if let Some((at, which)) = self.arrange.auto_sel.clone() {
             match key {
                 Key::Named(NamedKey::Delete | NamedKey::Backspace) => {
-                    if let Some(l) = self.history.doc().lanes.get(&lane) {
-                        let pts: Vec<Breakpoint> = l.points.iter().copied().collect();
-                        self.set_points("delete points", lane, automation::remove_all(&pts, &which), Vec::new());
-                    }
+                    let pts = at.points(self.history.doc());
+                    self.set_points("delete points", at, automation::remove_all(&pts, &which), Vec::new());
                     self.arrange.active_point = None;
                     return true;
                 }
@@ -6196,7 +6098,7 @@ impl App {
                 let targets: Option<Vec<TrackId>> = sel
                     .iter()
                     .map(|p| {
-                        let c = doc.clips.get(&p.clip).filter(|c| !c.is_auto())?;
+                        let c = doc.clips.get(&p.clip)?;
                         arrange_edit::track_offset(&doc, c.track, rows)
                     })
                     .collect();
@@ -6280,16 +6182,7 @@ impl App {
         let length = sat_ui::piano_roll::stepped_length(len, longer);
         if length != len {
             let props = sat_doc::ClipProps { length: Some(length), ..Default::default() };
-            let mut ops = vec![Op::UpdateClip { id: clip, props }];
-            // an automation clip's points past the new end go
-            let c = &self.history.doc().clips[&clip];
-            if let (Some(target), Some(points)) = (c.auto.clone(), c.auto_points()) {
-                let kept: im::Vector<Breakpoint> = points.iter().copied().filter(|p| p.tick <= length).collect();
-                if kept.len() != points.len() {
-                    ops.insert(0, Op::SetClipEnvelope { clip, target, points: kept });
-                }
-            }
-            self.edit("region length", ops);
+            self.edit("region length", vec![Op::UpdateClip { id: clip, props }]);
         }
     }
 
@@ -6384,6 +6277,43 @@ impl App {
         redraw
     }
 
+    /// A press on what every generator's header starts with: its editor or
+    /// its notes, and copying those to a piano roll.
+    fn press_maker_tools(&mut self, panel: Rect, pt: Point) -> bool {
+        let doc = self.history.doc();
+        let Some(clip) = self.arrange.selected_clip else { return false };
+        let Some(module) = panel::panel_source(doc, clip, self.arrange.panel_source) else { return false };
+        if !sat_modules::is_generator(&doc.modules[&module].kind) {
+            return false;
+        }
+        let hit = piano_roll::maker_tools(piano_roll::tools_rect(panel)).iter().position(|r| r.contains(pt));
+        match hit {
+            Some(2) => self.copy_to_roll(clip, module),
+            Some(i) => self.roll.makers = i == 1,
+            None => return false,
+        }
+        true
+    }
+
+    /// Writes what generator `module` plays in `clip` into a piano roll that
+    /// takes its place there, and shows it.
+    fn copy_to_roll(&mut self, clip: ClipId, module: ModuleId) {
+        use sat_modules::written::{NoCopy, to_roll};
+        let doc = self.history.doc();
+        let name = doc.modules[&module].name.clone();
+        match to_roll(doc, module, clip, self.steps.pass) {
+            Ok((roll, ops)) => {
+                self.edit("copy to piano roll", ops);
+                self.show_source(roll);
+                self.say(format!("the piano roll plays this region now, {name} the others"));
+            }
+            Err(NoCopy::Silent) => self.say(format!("{name} plays nothing in this region")),
+            Err(NoCopy::Cables) => {
+                self.say(format!("a piano roll can only stand in for {name} where its pitch and gate are both cabled"))
+            }
+        }
+    }
+
     fn press_panel(&mut self, sl: ShellLayout, pt: Point, double: bool) {
         if self.panel == PanelView::Clip && pt.y < sl.panel.y0 + panel::TABS_H && double {
             // double-click on the header maximizes, like a title bar
@@ -6399,10 +6329,6 @@ impl App {
             }
             if piano_roll::maximise_button(sl.panel).contains(pt) {
                 return self.dock.toggle_zoom(Zoom::Panel);
-            }
-            if let Some(l) = self.auto_layout.clone() {
-                self.press_auto_edit(l, pt, double);
-                return;
             }
             if let (Some(l), Some(clip)) = (&self.audio_layout, self.arrange.selected_clip) {
                 use sat_ui::audio_edit as ae;
@@ -6455,6 +6381,9 @@ impl App {
                 let start = ae::value(doc, clip, field).unwrap_or(0.0);
                 self.history.begin_gesture("audio region");
                 self.audio_drag = Some(AudioDrag::Field { clip, field, from: pt.y, start });
+                return;
+            }
+            if self.press_maker_tools(sl.panel, pt) {
                 return;
             }
             if self.chord_geom.is_some() {
@@ -6741,10 +6670,6 @@ impl App {
             StepHit::LaneCell { lane, step } => {
                 self.steps.lane = lane;
                 self.steps.step = Some(step);
-                if !sat_modules::generating(m) {
-                    let ops = sat_modules::euclid::toggle(doc, module, clip, lane, step);
-                    return self.edit("step", ops);
-                }
                 let Some(st) = sat_modules::euclid::step_state(doc, module, clip, lane, step) else { return };
                 let on = |e: sat_doc::Step| sat_doc::Step { force: if st.generated { 0 } else { 1 }, ..e };
                 if self.mods.shift_key() {
@@ -6770,7 +6695,7 @@ impl App {
                 });
             }
             StepHit::Inspect(field) => {
-                let Some(step) = self.steps.step.filter(|_| sat_modules::generating(m)) else { return };
+                let Some(step) = self.steps.step else { return };
                 let lane = g.lane;
                 let Some(st) = sat_modules::euclid::step_state(doc, module, clip, lane, step) else { return };
                 if double || field == StepField::Flam {
@@ -6871,17 +6796,6 @@ impl App {
                     self.pick_choice(module, key, Point::new(r.x0, r.y1 + 2.0));
                 }
             }
-            StepHit::Mode => {
-                let want_fixed = g.mode.is_some_and(|r| pt.x >= r.center().x);
-                let ops = match (want_fixed, sat_modules::generating(m)) {
-                    (true, true) => sat_modules::bake_at(doc, module, clip, self.steps.pass),
-                    (false, false) => sat_modules::unbake(module),
-                    _ => Vec::new(),
-                };
-                if !ops.is_empty() {
-                    self.edit(if want_fixed { "bake" } else { "generate" }, ops);
-                }
-            }
             StepHit::Clear => {
                 let ops = if g.editor == Editor::Euclid {
                     sat_modules::euclid::clear(doc, module, clip)
@@ -6890,11 +6804,6 @@ impl App {
                 };
                 if !ops.is_empty() {
                     self.edit("clear edits", ops);
-                }
-            }
-            StepHit::Bake => {
-                if sat_modules::generating(m) {
-                    self.edit("bake", sat_modules::bake_at(doc, module, clip, self.steps.pass));
                 }
             }
             StepHit::Nothing => {}
@@ -6962,7 +6871,7 @@ impl App {
         if first {
             self.history.begin_gesture("turn ring");
         }
-        if step == 0 || !sat_modules::generating(&self.history.doc().modules[&module]) {
+        if step == 0 {
             return;
         }
         self.steps.step = None;
@@ -6991,7 +6900,7 @@ impl App {
     }
 
     /// Shows the patch with zone `g` in focus: a patch that was not on
-    /// screen opens with all of it in view, one that was scrolls to the zone.
+    /// screen opens from its start (see [`patch::open`]), one that was scrolls to the zone.
     fn show_grid(&mut self, g: sat_doc::ZoneId) {
         let doc = self.history.doc();
         let Some(track) = doc.zones.get(&g).map(|z| z.track) else { return };
@@ -7004,7 +6913,7 @@ impl App {
             self.grid = PatchView::default();
             self.grid_fit = true;
         }
-        self.grid.scroll = patch::jump(&patch::spans(doc, track), g);
+        self.grid.scroll = patch::jump(doc, g);
         self.go(MainView::Grid(g));
     }
 
@@ -7365,7 +7274,7 @@ impl App {
         {
             return self.zoom_in_at(pt);
         }
-        // a click in another zone's region puts that zone in focus, where it is
+        // a click on another zone's card puts that zone in focus
         if l.canvas.contains(pt)
             && !matches!(hit, PatchHit::Pin(_) | PatchHit::Scope(_) | PatchHit::Look(_))
             && let Some((_, z)) = l.zone_at(self.history.doc(), pt).filter(|(k, _)| *k != l.kind)
@@ -7472,6 +7381,8 @@ impl App {
                         travel: l.card(id).and_then(|c| c.params.first()).map_or(150.0, |(_, r)| r.width()),
                     }
                 };
+                let plain = self.midi_map.is_none() && !self.learn;
+                self.knob_press = plain.then(|| (target.clone(), self.cursor));
                 self.begin_drag(target, axis, double);
             }
             PatchHit::Choice(id, key) => {
@@ -7641,9 +7552,6 @@ impl App {
 
     fn audio_drag_to(&mut self) {
         let Some(d) = self.audio_drag.clone() else { return };
-        if let AudioDrag::AutoPoint { .. } | AudioDrag::AutoBend { .. } = d {
-            return self.auto_edit_drag_to(d);
-        }
         let Some(l) = self.layout.as_ref() else { return };
         let doc = self.history.doc();
         match d {
@@ -7697,93 +7605,7 @@ impl App {
                     self.edit("fade", vec![Op::SetClipAudio { clip, audio: Some(a) }]);
                 }
             }
-            AudioDrag::AutoPoint { .. } | AudioDrag::AutoBend { .. } => {}
         }
-    }
-
-    /// Follows a drag in the automation clip editor.
-    fn auto_edit_drag_to(&mut self, d: AudioDrag) {
-        let Some(l) = self.auto_layout.clone() else { return };
-        let doc = self.history.doc();
-        let (clip, target, after) = match d {
-            AudioDrag::AutoPoint { clip, target, index, points } => {
-                let tick = l.tick_at(self.cursor.x);
-                let tick = if self.mods.shift_key() { tick } else { arrange_edit::snap_round(tick, self.auto_snap()) };
-                let value = automation::value_at(doc, &target, sat_ui::automation::pos_at(l.area, self.cursor.y));
-                (clip, target, automation::move_point(&points, index, tick.min(l.len), value))
-            }
-            AudioDrag::AutoBend { clip, target, index, start, y, points } => {
-                let rising = points.get(index + 1).zip(points.get(index)).is_some_and(|(b, a)| {
-                    automation::pos_of(doc, &target, b.value) > automation::pos_of(doc, &target, a.value)
-                });
-                let bend = automation::bend_for(start, y - self.cursor.y, rising);
-                let curve = if bend == 0.0 { sat_doc::Curve::Linear } else { sat_doc::Curve::Bend(bend) };
-                (clip, target, automation::set_curve(&points, &[index], curve))
-            }
-            _ => return,
-        };
-        let now = doc.clips.get(&clip).and_then(|c| c.envelopes.get(&target));
-        if now.is_none_or(|p| p.iter().ne(after.iter())) {
-            self.edit("automation", vec![Op::SetClipEnvelope { clip, target, points: after.into() }]);
-        }
-    }
-
-    /// The grid points snap to in the automation clip editor: the
-    /// arrangement's, else sixteenths.
-    fn auto_snap(&self) -> Option<Ticks> {
-        Some(self.arrange.snap.unwrap_or(Ticks::sixteenths(1)))
-    }
-
-    /// A press in the automation clip editor.
-    fn press_auto_edit(&mut self, l: sat_ui::auto_edit::AutoEditLayout, pt: Point, double: bool) -> bool {
-        use sat_ui::auto_edit::AutoEditHit;
-        let Some(hit) = l.hit(pt) else { return false };
-        let (clip, target) = (l.clip, l.target.clone());
-        let doc = self.history.doc();
-        let points: Vec<Breakpoint> =
-            doc.clips.get(&clip).and_then(|c| c.auto_points()).map_or_else(Vec::new, |p| p.iter().copied().collect());
-        match hit {
-            AutoEditHit::Point(i) if double => {
-                let after = automation::remove(&points, i);
-                self.edit("delete point", vec![Op::SetClipEnvelope { clip, target, points: after.into() }]);
-            }
-            AutoEditHit::Point(index) => {
-                self.history.begin_gesture("move point");
-                self.audio_drag = Some(AudioDrag::AutoPoint { clip, target, index, points });
-            }
-            AutoEditHit::Area { tick, .. } if self.mods.alt_key() => {
-                let Some(index) = automation::segment_at(&points, tick) else { return true };
-                let start = match points[index].curve {
-                    sat_doc::Curve::Bend(b) => b,
-                    _ => 0.0,
-                };
-                self.history.begin_gesture("bend");
-                self.audio_drag = Some(AudioDrag::AutoBend { clip, target, index, start, y: pt.y, points });
-            }
-            AutoEditHit::Area { tick, pos } => {
-                let tick = if self.mods.shift_key() { tick } else { arrange_edit::snap_round(tick, self.auto_snap()) };
-                let value = automation::value_at(doc, &target, pos);
-                let (after, index) = automation::insert(&points, tick.min(l.len), value);
-                self.history.begin_gesture("add point");
-                self.edit(
-                    "add point",
-                    vec![Op::SetClipEnvelope { clip, target: target.clone(), points: after.clone().into() }],
-                );
-                self.audio_drag = Some(AudioDrag::AutoPoint { clip, target, index, points: after });
-            }
-        }
-        true
-    }
-
-    /// A new automation clip for `target`, four bars long and flat at the
-    /// parameter's value, in its lane's slot in `scene`; selected, so the
-    /// bottom panel shows it to draw in.
-    fn new_auto_clip(&mut self, target: ParamTarget, scene: sat_doc::SceneId, points: Vec<Breakpoint>, len: Ticks) {
-        let doc = self.history.doc();
-        let Some((id, ops)) = arrange_edit::auto_clip_ops(doc, &target, len, points, Some(scene)) else { return };
-        self.edit("automation clip", ops);
-        self.select_clip(id);
-        self.open_editor();
     }
 
     /// Pans the patch while a card or cable is held at its edge. When to
@@ -7823,9 +7645,8 @@ impl App {
         let pt = self.grid_layout.as_ref().map_or(self.cursor, |l| l.to_world(self.cursor));
         match d {
             PatchDrag::Cards { from, start } => {
-                let Some(track) = self.grid_layout.as_ref().map(|l| l.track) else { return };
                 // `from` is on the canvas itself, so scrolling on the way counts
-                let ops = patch::drag_ops(self.history.doc(), track, &start, pt + self.grid.scroll - from);
+                let ops = patch::drag_ops(self.history.doc(), &start, pt + self.grid.scroll - from);
                 if !ops.is_empty() {
                     self.edit("move module", ops);
                 }
@@ -8725,12 +8546,10 @@ impl App {
         }
     }
 
-    /// Where the audio or automation editor on screen draws its region, and
-    /// the region's length.
+    /// Where the audio editor on screen draws its region, and the region's
+    /// length.
     fn stretched(&self) -> Option<(vello::kurbo::Rect, f64)> {
-        let audio = self.audio_layout.as_ref().map(|l| (l.wave, l.len));
-        let (r, len) = audio.or_else(|| self.auto_layout.as_ref().map(|l| (l.area, l.len.0)))?;
-        Some((r, len.max(1) as f64))
+        self.audio_layout.as_ref().map(|l| (l.wave, l.len.max(1) as f64))
     }
 
     /// The wheel, the same everywhere: it scrolls, with shift sideways, with
@@ -9110,7 +8929,6 @@ impl App {
         self.auto_drag = None;
         self.space_pan = None;
         self.held = None;
-        self.capture_target = None;
         self.context = None;
         self.pop = None;
         self.palette = None;

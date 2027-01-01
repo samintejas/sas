@@ -21,7 +21,7 @@ use crate::arrange::TransportView;
 use crate::controls;
 use crate::paint::{Align, Painter, TextStyle};
 use crate::panel::TABS_H;
-use crate::piano_roll::{clip_bar, clip_playhead, tools_rect};
+use crate::piano_roll::{MAKER_W, clip_bar, clip_playhead, draw_maker_tools, tools_rect};
 
 /// The knobs down the right edge.
 pub const KNOBS: [&str; 4] = ["octave", "gate", "vel", "swing"];
@@ -240,8 +240,9 @@ pub fn geometry(
     let tools = tools_rect(r);
     let ty = tools.center().y;
     let b = |x0: f64, w: f64| Rect::new(x0, ty - 10.0, x0 + w, ty + 10.0);
-    g.buttons.push((ChordHit::Write, b(tools.x0, 48.0)));
-    g.buttons.push((ChordHit::Presets, b(tools.x0 + 52.0, 104.0)));
+    let left = tools.x0 + MAKER_W;
+    g.buttons.push((ChordHit::Write, b(left, 48.0)));
+    g.buttons.push((ChordHit::Presets, b(left + 52.0, 104.0)));
     let mut x = tools.x1 - 46.0;
     g.buttons.push((ChordHit::Clear, b(x, 46.0)));
     if view.selected.is_some_and(|i| i < progression.len()) {
@@ -336,6 +337,7 @@ pub fn draw(
     let clip_ref = clip_bar(p, th, doc, clip, pick, r)?;
     let g = geometry(doc, clip, pick, r, view)?;
     let m = &doc.modules[&g.module];
+    draw_maker_tools(p, th, tools_rect(r), false);
     let params = chords::Params::in_doc(doc, m);
     let key = params.key;
     let col = th.track(clip_ref.color.0);

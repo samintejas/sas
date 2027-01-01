@@ -66,42 +66,13 @@ fn a_send_follows_its_lane() {
 }
 
 #[test]
-fn a_send_plays_automation_clips_and_clip_envelopes() {
+fn a_send_plays_the_automation_in_its_regions() {
     let (mut s, send) = send_only();
-    let id = ClipId::new();
-    s.h.apply(
-        "auto clip",
-        [
-            Op::AddClip {
-                id,
-                track: s.lead,
-                name: "send".into(),
-                color: Color(1),
-                length: Ticks::quarters(4),
-                looped: true,
-                seed: 1,
-            },
-            Op::SetClipAuto { clip: id, target: Some(send.clone()) },
-            Op::SetClipEnvelope { clip: id, target: send.clone(), points: Vector::unit(point(Ticks::ZERO, -120.0)) },
-        ],
-    )
-    .unwrap();
-    let play = |cmds: &dyn Fn(&sat_compile::Compiled) -> Vec<Command>| {
-        let c = compile(s.h.doc(), SR, BLOCK).unwrap();
-        let cmds = cmds(&c);
-        let (mut e, mut h) = engine(c.schedule, 16);
-        for cmd in cmds {
-            h.send(cmd).unwrap();
-        }
-        h.send(Command::Play).unwrap();
-        let (mut l, mut r) = (vec![0.0f32; 96_000], vec![0.0f32; 96_000]);
-        for (l, r) in l.chunks_mut(BLOCK).zip(r.chunks_mut(BLOCK)) {
-            e.process(l, r);
-        }
-        rms(&l[52_000..])
-    };
-    assert!(play(&|_| vec![]) > 0.01, "not launched: the send's own level");
-    assert!(play(&|c| vec![c.launch_lane(&send, s.lead, Some(id), 0).unwrap()]) < 1e-5);
+    let down = Vector::unit(point(Ticks::ZERO, -120.0));
+    assert!(rms(&render_blocks(s.h.doc(), 96_000, BLOCK)[52_000..]) > 0.01, "the send's own level");
+    let clip = s.h.doc().clips_on(s.lead).next().unwrap().id;
+    s.h.apply("down", [Op::SetClipEnvelope { clip, target: send, points: down }]).unwrap();
+    assert!(rms(&render_blocks(s.h.doc(), 96_000, BLOCK)[52_000..]) < 1e-5);
 }
 
 #[test]
@@ -150,7 +121,7 @@ fn removing_a_send_or_its_return_removes_what_drives_it() {
                 looped: true,
                 seed: 1,
             },
-            Op::SetClipAuto { clip, target: Some(send.clone()) },
+            Op::SetClipEnvelope { clip, target: send.clone(), points: Vector::unit(point(Ticks::ZERO, 0.0)) },
             Op::MapMidi { cc: MidiCc { channel: 0, cc: 7 }, target: Some(send.clone()) },
         ],
     )
@@ -159,7 +130,7 @@ fn removing_a_send_or_its_return_removes_what_drives_it() {
         let mut h = History::new(s.h.doc().clone(), 10);
         h.apply("remove", [op]).unwrap();
         let d = h.doc();
-        assert!(!d.lanes.contains_key(&lane) && !d.clips.contains_key(&clip) && d.midi_map.is_empty());
+        assert!(!d.lanes.contains_key(&lane) && d.clips[&clip].envelopes.is_empty() && d.midi_map.is_empty());
         compile(d, SR, BLOCK).unwrap();
     }
     // a clip cannot drive a send its track does not have

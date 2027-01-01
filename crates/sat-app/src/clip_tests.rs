@@ -52,7 +52,7 @@ fn a_place(app: &App) -> (PlacementId, Point) {
     let l = app.layout.as_ref().unwrap();
     let c = l.clips.iter().find(|c| {
         let clip = &doc.clips[&c.clip];
-        clip.audio.is_none() && !clip.is_auto() && c.rect.width() > 40.0 && l.timeline.contains(c.rect.center())
+        clip.audio.is_none() && c.rect.width() > 40.0 && l.timeline.contains(c.rect.center())
     });
     c.map(|c| (c.placement, c.rect.center())).unwrap()
 }
@@ -140,8 +140,8 @@ fn an_empty_slot_takes_a_new_clip_and_delete_removes_it() {
     let mut app = demo();
     let doc = app.history.doc().clone();
     let t = arrange_edit::clip_tracks(&doc)[0];
-    let (scene, k) = (doc.scenes[0].id, ColKey::Track(t));
-    app.edit("empty", vec![k.set_slot(scene, None)]);
+    let (scene, k) = (doc.scenes[0].id, t);
+    app.edit("empty", vec![Op::SetSlot { scene, track: k, clip: None }]);
     app.lay_out(1800.0, 1100.0);
     let n = app.history.doc().clips.len();
     let at = slot(&app, t, 0);
@@ -592,4 +592,170 @@ fn blocks_are_drawn_dragged_copied_and_deleted() {
         app.undo(false);
     }
     assert!(*app.history.doc() == empty);
+}
+
+#[test]
+fn clicking_a_knob_opens_its_lane_and_what_is_drawn_there_is_the_regions() {
+    let (mut app, t, a, b) = euclids();
+    let euclid = sat_modules::clip_sources(app.history.doc(), a)[0];
+    let hits = ParamTarget::Module { module: euclid, param: "hits".into() };
+    let click_knob = |app: &mut App| {
+        if app.view == MainView::Arrange {
+            app.open_patch();
+        }
+        for _ in 0..2 {
+            app.lay_out(1800.0, 1100.0);
+        }
+        let l = app.grid_layout.clone().unwrap();
+        let knob = l.card(euclid).unwrap().face.iter().find(|c| c.key == "hits").unwrap().rect.center();
+        let at = l.to_view(knob);
+        drag(app, at, at);
+    };
+    let has_lane = |app: &App| automation::lane_of(app.history.doc(), &hits).is_some();
+    click_knob(&mut app);
+    assert!(has_lane(&app));
+    // again closes it, as nothing is drawn in it
+    click_knob(&mut app);
+    assert!(!has_lane(&app));
+    click_knob(&mut app);
+    // the region goes round twice
+    let p = app.history.doc().placements.values().find(|p| p.clip == a).copied().unwrap();
+    let len = app.history.doc().clips[&a].length;
+    app.edit(
+        "longer",
+        vec![Op::UpdatePlacement { id: p.id, start: p.start, offset: p.offset, length: Ticks(len.0 * 2) }],
+    );
+    app.view = MainView::Arrange;
+    app.lay_out(1800.0, 1100.0);
+    let boxes = |app: &App| -> Vec<sat_ui::arrange::AutoBox> {
+        let l = app.layout.as_ref().unwrap();
+        l.autos.iter().filter(|x| x.track == t && x.target == hits).cloned().collect()
+    };
+    let points = |app: &App, clip| -> Vec<i64> {
+        let env = app.history.doc().clips[&clip].envelopes.get(&hits).cloned().unwrap_or_default();
+        env.iter().map(|p| p.tick.0).collect()
+    };
+    assert_eq!(boxes(&app).len(), 3, "twice round the first, and the second");
+    // drawn the second time round, it is there the first time too
+    let at = boxes(&app)[1].rect;
+    let at = at.origin() + (at.width() * 0.5, at.height() * 0.3);
+    drag(&mut app, at, at);
+    assert_eq!(points(&app, a), [len.0 / 2]);
+    assert!(points(&app, b).is_empty());
+    let drawn: Vec<usize> = boxes(&app).iter().map(|x| x.points.len()).collect();
+    assert_eq!(drawn, [1, 1, 0]);
+    // dragged past its region's end it stays inside
+    let from = boxes(&app)[0].points[0];
+    drag(&mut app, from, from + (900.0, 0.0));
+    assert!(points(&app, a)[0] <= len.0 && points(&app, a)[0] > len.0 / 2);
+    // a lane with something in it is not closed by a click
+    click_knob(&mut app);
+    assert!(has_lane(&app));
+}
+
+#[test]
+fn a_generators_notes_are_seen_and_copied_to_the_piano_roll() {
+    let (mut app, _, a, b) = euclids();
+    let euclid = sat_modules::clip_sources(app.history.doc(), a)[0];
+    app.select_clip(a);
+    app.open_editor();
+    app.show_source(euclid);
+    app.lay_out(1800.0, 1100.0);
+    assert!(app.step_geom.is_some());
+    let press = |app: &mut App, i: usize| {
+        let sl = app.shell.unwrap();
+        let at = piano_roll::maker_tools(piano_roll::tools_rect(sl.panel))[i].center();
+        drag(app, at, at);
+    };
+    press(&mut app, 1);
+    let notes = sat_modules::effective_notes(app.history.doc(), euclid, a);
+    let g = app.roll_geom.clone().unwrap();
+    assert_eq!(g.made.as_deref(), Some(&notes[..]));
+    // looked at, not drawn in
+    let before = app.history.doc().clone();
+    let at = g.layout.grid.center();
+    drag(&mut app, at, at);
+    assert!(*app.history.doc() == before);
+    press(&mut app, 2);
+    let roll = app.arrange.panel_source.unwrap();
+    assert_ne!(roll, euclid);
+    assert_eq!(sat_modules::effective_notes(app.history.doc(), roll, a), notes);
+    assert!(app.roll_geom.as_ref().unwrap().made.is_none());
+    // the other region still has its euclid
+    let on = |m, c| sat_modules::blocks::enabled(app.history.doc(), m, c);
+    assert_eq!([on(euclid, a), on(roll, a), on(euclid, b), on(roll, b)], [false, true, true, false]);
+    // both on: the euclid's notes lie behind those of the piano roll
+    let ops = sat_modules::blocks::switch(app.history.doc(), euclid, a, true);
+    app.edit("on", ops);
+    app.lay_out(1800.0, 1100.0);
+    let behind = &app.roll_geom.as_ref().unwrap().behind;
+    assert!(behind.len() == 1 && behind[0].module == euclid && behind[0].notes == notes);
+    app.undo(false);
+    app.undo(false);
+    assert!(*app.history.doc() == before);
+}
+
+#[test]
+fn launches_are_recorded_onto_the_timeline() {
+    let (mut app, t, a, _) = euclids();
+    let scene = sat_doc::SceneId::new();
+    app.edit("scene", vec![Op::AddScene { id: scene, name: "one".into(), index: 0 }]);
+    app.edit("slot", vec![Op::SetSlot { track: t, scene, clip: Some(a) }]);
+    app.edit("bar", vec![Op::SetLaunchQuant { quant: sat_doc::LaunchQuant::Bar }]);
+    app.edit("not armed", vec![Op::SetTrackFlag { id: t, flag: TrackFlag::Arm, on: false }]);
+    let at = |app: &mut App, bars: f64| {
+        app.playback.clock = Some((Instant::now(), Ticks((bars * BAR as f64) as i64)));
+        app.run_session();
+    };
+    // (no engine runs here: the clock moves the playhead)
+    app.playback.handle = None;
+    // playing from the launcher when recording starts
+    app.launch(vec![(t, Some(a), Some(scene))], None);
+    at(&mut app, 1.1);
+    app.start_recording();
+    assert!(!app.history.doc().tracks[&t].armed, "nothing else is recorded");
+    at(&mut app, 5.5);
+    app.launch(vec![(t, None, None)], None);
+    at(&mut app, 6.2);
+    at(&mut app, 8.0);
+    let before = app.history.doc().clone();
+    app.stop_recording();
+    let doc = app.history.doc();
+    let mut v: Vec<_> = doc.placements.values().filter(|p| p.clip == a).copied().collect();
+    v.sort_by_key(|p| p.start);
+    let last = v.last().unwrap();
+    assert!((last.start.0 - BAR * 11 / 10).abs() < BAR / 50, "{last:?}");
+    assert_eq!(last.start + last.length, Ticks(BAR * 6));
+    assert_eq!(last.offset.0, last.start.0 % doc.clips[&a].length.0);
+    app.undo(false);
+    assert!(*app.history.doc() == before);
+}
+
+#[test]
+fn the_dice_of_a_region_are_held_from_its_header() {
+    let (mut app, t, a, b) = euclids();
+    let src = app.history.doc().tracks[&t].source_zone.unwrap();
+    let (turing, op) = sat_modules::add_module(app.history.doc(), src, sat_modules::TURING, (0.0, 400.0));
+    app.edit("turing", vec![op]);
+    let ops = sat_modules::wire(app.history.doc(), turing, a);
+    app.edit("play", ops);
+    app.lay_out(1800.0, 1100.0);
+    let click = |app: &mut App, clip| {
+        let r = app.layout.as_ref().unwrap().clips.iter().find(|c| c.clip == clip).unwrap().rect;
+        let at = sat_ui::session::dice_button(r).unwrap().center();
+        drag(app, at, at);
+    };
+    let held = |app: &App, clip: ClipId| app.history.doc().clips[&clip].hold.is_some();
+    app.new_take();
+    let notes = |app: &App| sat_modules::effective_notes(app.history.doc(), turing, a);
+    let heard = notes(&app);
+    click(&mut app, a);
+    assert!(held(&app, a));
+    app.new_take();
+    assert_eq!(notes(&app), heard);
+    click(&mut app, a);
+    assert!(!held(&app, a));
+    // one that rolls none has no dice to hold
+    click(&mut app, b);
+    assert!(!held(&app, b));
 }

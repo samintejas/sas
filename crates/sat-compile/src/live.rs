@@ -137,9 +137,10 @@ impl Live {
         })))
     }
 
-    fn turn(&mut self, knob: &dyn Fn(usize) -> f32) {
+    /// Turns the knobs to where they are at tick `at` of the clip.
+    fn turn(&mut self, knob: &dyn Fn(usize) -> f32, at: i64) {
         for i in 0..self.count {
-            self.runner.turn(i, knob(self.first + i));
+            self.runner.turn(i, knob(self.first + i), at);
         }
     }
 }
@@ -158,7 +159,7 @@ impl LiveNotes for Live {
         if a >= b {
             return;
         }
-        self.turn(knob);
+        self.turn(knob, a - self.start + self.offset);
         let Live { runner, time, cycle: first, start, end, offset, lane, feed, curves, .. } = self;
         let at = |t| time.at(t);
         let into = *offset - *start;
@@ -174,7 +175,7 @@ impl LiveNotes for Live {
         if !self.runner.on_at(now - self.start + self.offset) {
             return;
         }
-        self.turn(knob);
+        self.turn(knob, now - self.start + self.offset);
         let Live { runner, time, cycle: first, start, offset, step, steps, lane, feed, curves, .. } = self;
         let base = time.at(*start);
         let samples = |t: i64| time.at(*start + t) - base;

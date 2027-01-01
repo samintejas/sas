@@ -11,9 +11,9 @@
 //! thread. With the knobs at rest it plays what is worked out ahead.
 
 use sat_doc::sat_time::{PPQ, Ticks};
-use sat_doc::{Block, ChordSlot, ClipId, Document, Module, ModuleId, Note, PortRef, Step};
+use sat_doc::{Block, Breakpoint, ChordSlot, ClipId, Document, Module, ModuleId, Note, PortRef, Step};
 
-use crate::live::LiveKnob;
+use crate::live::{self, LiveKnob};
 use crate::spec::ParamSpec;
 use crate::{EUCLID, TURING, chords, clocked, euclid, macros, notefx, turing};
 
@@ -150,6 +150,9 @@ struct Knob {
     key: String,
     spec: &'static ParamSpec,
     value: f32,
+    /// The clip's automation of it, and the position it is in place of.
+    auto: Vec<Breakpoint>,
+    base: f32,
 }
 
 /// The modules behind one source of a clip, running.
@@ -288,7 +291,15 @@ impl Runner {
                 EUCLID => euclid::parse(&k.param).map_or((0, ""), |(l, k)| (l, k)),
                 _ => (0, k.param.as_str()),
             };
-            moved.push(Knob { nodes: on, lane, key: key.into(), spec, value: f32::NAN });
+            moved.push(Knob {
+                nodes: on,
+                lane,
+                key: key.into(),
+                spec,
+                value: f32::NAN,
+                auto: k.auto.clone(),
+                base: k.base,
+            });
         }
         nodes.iter_mut().for_each(Node::part);
         // (the steps of a clock lie where its pulses are, not on the grid)
@@ -310,7 +321,7 @@ impl Runner {
             len: c.length.0.max(1),
             looped: c.looped,
             dice: crate::dice::clip_salt(doc, c),
-            salt: crate::dice::salt(doc),
+            salt: crate::dice::salt_in(doc, clip),
             arp,
             from: 0,
             on,
@@ -332,9 +343,18 @@ impl Runner {
         written.chain(added).map(|n| n.expr).chain(steps.map(|s| s.expr)).filter_map(|e| e.curves)
     }
 
-    /// Turns the `i`th knob to position `pos` (0–1).
-    pub fn turn(&mut self, i: usize, pos: f32) {
+    /// Turns the `i`th knob to position `pos` (0–1), or as far from where its
+    /// automation has it at tick `at`, counted on from the clip's first time
+    /// round, as `pos` is from where it was set.
+    pub fn turn(&mut self, i: usize, pos: f32, at: i64) {
         let Some(k) = self.knobs.get_mut(i) else { return };
+        let pos = match k.auto.is_empty() {
+            true => pos,
+            false => {
+                let at = if self.looped { at.rem_euclid(self.len) } else { at };
+                live::level_at(&k.auto, at) + pos - k.base
+            }
+        };
         let v = if k.spec.whole() {
             k.spec.at(pos as f64)
         } else {
@@ -852,7 +872,7 @@ fn add(
             notefx::ARP => Kind::Arp(Trail::new()),
             _ => Kind::Each,
         }
-    } else if crate::generating(m) {
+    } else if crate::is_generator(&m.kind) {
         match m.kind.as_str() {
             EUCLID => {
                 let mut steps: Vec<Step> = pattern.map(|p| p.steps.iter().copied().collect()).unwrap_or_default();
@@ -894,6 +914,27 @@ fn add(
     });
     ids.push((id, ring));
     Some(nodes.len() - 1)
+}
+
+/// What `module` plays the `cycle`th time round `clip` with its region's
+/// automation of the knobs behind it, and no signal moving any: what there is
+/// to look at, or to write down.
+pub fn seen_notes(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64) -> Vec<Note> {
+    /// How often the knobs are looked at, in ticks.
+    const STEP: i64 = 30;
+    let mut knobs = live::knobs(doc, clip, module);
+    knobs.retain(|k| !k.auto.is_empty());
+    let runner = if knobs.is_empty() { None } else { Runner::new(doc, clip, module, None, &knobs) };
+    let Some(mut r) = runner else { return crate::effective_notes_at(doc, module, clip, cycle) };
+    let mut out = Vec::new();
+    for a in (0..r.len).step_by(STEP as usize) {
+        for (i, k) in knobs.iter().enumerate() {
+            r.turn(i, k.base, a);
+        }
+        r.play(cycle, a, (a + STEP).min(r.len), false, |n| out.push(n));
+    }
+    out.sort_by_key(|n| (n.start, n.pitch));
+    out
 }
 
 #[cfg(test)]
@@ -1042,6 +1083,26 @@ mod tests {
     }
 
     #[test]
+    fn a_region_automates_the_knobs_behind_its_notes() {
+        let (mut h, ids, clip) = chained(&[(EUCLID, &[("note", 40.0)])]);
+        let target = sat_doc::ParamTarget::Module { module: ids[0], param: "note".into() };
+        let half = h.doc().clips[&clip].length.0 / 2;
+        let pt = |t: i64, value| Breakpoint { tick: Ticks(t), value, curve: sat_doc::Curve::Hold };
+        let points = im::vector![pt(0, 50.0), pt(half, 60.0)];
+        h.apply("auto", [Op::SetClipEnvelope { clip, target, points }]).unwrap();
+        let knobs = live::knobs(h.doc(), clip, ids[0]);
+        assert!(knobs.len() == 1 && knobs[0].pulls.is_empty() && live::clip_is_live(h.doc(), clip));
+        let mut r = Runner::new(h.doc(), clip, ids[0], None, &knobs).unwrap();
+        // the same on the second time round, and a signal adds to it
+        let more = 12.0 / 127.0;
+        for (at, add, pitch) in [(0, 0.0, 50), (half, 0.0, 60), (2 * half, 0.0, 50), (0, more, 62)] {
+            r.turn(0, knobs[0].base + add, at);
+            let notes = ran(&mut r, 0, 960);
+            assert!(!notes.is_empty() && notes.iter().all(|n| n.pitch.abs_diff(pitch) <= 1), "{at} {notes:?}");
+        }
+    }
+
+    #[test]
     fn a_knob_moves_as_finely_as_it_is_turned_and_there_are_as_many_as_there_are() {
         let (mut h, ids, clip) = chained(&[(EUCLID, &[]), (notefx::ARP, &[("rate", 0.0)])]);
         h.apply("ring", euclid::add_lane(h.doc(), ids[0], 55, 5).unwrap()).unwrap();
@@ -1065,21 +1126,21 @@ mod tests {
         assert_eq!(knobs.len(), moved.len());
         let mut r = Runner::new(h.doc(), clip, ids[1], None, &knobs).unwrap();
         for (i, k) in knobs.iter().enumerate() {
-            r.turn(i, k.base);
+            r.turn(i, k.base, 0);
         }
         let rest = ran(&mut r, 0, 30);
         let gate = knobs.iter().position(|k| k.module == ids[1] && k.param == "gate").unwrap();
         let mut lens: Vec<i64> = (0..60)
             .map(|i| {
-                r.turn(gate, 0.1 + i as f32 / 100.0);
+                r.turn(gate, 0.1 + i as f32 / 100.0, 0);
                 ran(&mut r, 0, 960)[0].len.0
             })
             .collect();
         lens.dedup();
         assert!(lens.len() > 50, "every position is its own length");
-        r.turn(gate, knobs[gate].base);
+        r.turn(gate, knobs[gate].base, 0);
         let last = knobs.iter().position(|k| k.param == "l1.note").unwrap();
-        r.turn(last, 1.0);
+        r.turn(last, 1.0, 0);
         assert_ne!(ran(&mut r, 0, 30), rest);
     }
 

@@ -7,7 +7,7 @@
 //! through the clip it is, and the clip itself.
 
 use sat_doc::sat_time::{PPQ, Ticks};
-use sat_doc::{Clip, ClipId, Document, Module, Note, Placement};
+use sat_doc::{Clip, ClipId, Document, Module, Note, Performance, Placement};
 
 use crate::{TURING, notefx, turing};
 
@@ -20,12 +20,27 @@ const AHEAD: i64 = PPQ * 4 * 128;
 
 /// What this take adds to every seed: nothing in take 0.
 pub fn salt(doc: &Document) -> u64 {
-    if doc.take.play == 0 { 0 } else { turing::mix(doc.take.play) }
+    salt_of(doc.take)
+}
+
+fn salt_of(take: Performance) -> u64 {
+    if take.play == 0 { 0 } else { turing::mix(take.play) }
+}
+
+/// The performance `clip` plays: the one its dice are held on, else the
+/// song's.
+pub fn take_of(doc: &Document, clip: ClipId) -> Performance {
+    doc.clips.get(&clip).and_then(|c| c.hold).unwrap_or(doc.take)
+}
+
+/// [`salt`] for the notes of `clip`.
+pub fn salt_in(doc: &Document, clip: ClipId) -> u64 {
+    salt_of(take_of(doc, clip))
 }
 
 /// What the notes of `clip` with a chance draw from.
 pub fn clip_salt(doc: &Document, clip: &Clip) -> u64 {
-    turing::mix(doc.dice_of(clip.id).0.as_u128() as u64 ^ clip.seed ^ doc.seed) ^ salt(doc)
+    turing::mix(doc.dice_of(clip.id).0.as_u128() as u64 ^ clip.seed ^ doc.seed) ^ salt_in(doc, clip.id)
 }
 
 /// Does note `i` of `row` (by start, then pitch) play the `cycle`th time, by
@@ -41,12 +56,13 @@ pub fn plays(dice: u64, cycle: u64, row: &[Note], i: usize) -> bool {
 /// Which pass through its clip `p` starts with: later ones each time the
 /// song has looped, so that the passes of one lap go on from the last's.
 pub fn first_pass(doc: &Document, p: &Placement) -> u64 {
-    if doc.take.lap == 0 {
+    let lap = take_of(doc, p.clip).lap;
+    if lap == 0 {
         return 0;
     }
     let len = doc.clips.get(&p.clip).map_or(1, |c| c.length.0.max(1));
     let r = doc.loop_range;
-    doc.take.lap * ((r.end - r.start).0.max(1) as u64).div_ceil(len as u64)
+    lap * ((r.end - r.start).0.max(1) as u64).div_ceil(len as u64)
 }
 
 /// How many passes through `clip` the launcher has worked out; they come
@@ -62,6 +78,21 @@ fn varies(doc: &Document, clip: &Clip) -> bool {
     doc.modules_on(zone)
         .filter(|m| crate::blocks::enabled(doc, m.id, clip.id))
         .any(|m| crate::reseeds(doc, m.id) || crate::effective_notes(doc, m.id, clip.id).iter().any(|n| n.chance < 1.0))
+}
+
+/// Does what `clip` plays roll dice, so that another take of it sounds
+/// different?
+pub fn rolls_in(doc: &Document, clip: ClipId) -> bool {
+    let Some(c) = doc.clips.get(&clip).filter(|c| c.audio.is_none()) else { return false };
+    let Some(zone) = doc.tracks.get(&c.track).and_then(|t| t.source_zone) else { return false };
+    let chance = |m: &Module| {
+        doc.pattern(m.id, clip).is_some_and(|p| {
+            p.notes.iter().chain(&p.overrides.added).any(|n| n.chance < 1.0) || p.steps.iter().any(|s| s.chance < 1.0)
+        })
+    };
+    doc.modules_on(zone)
+        .filter(|m| crate::blocks::enabled(doc, m.id, clip))
+        .any(|m| m.kind == notefx::CHANCE || crate::rolls(doc, m) || chance(m))
 }
 
 /// Does anything in the song roll dice, so that another take sounds

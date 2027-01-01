@@ -213,7 +213,7 @@ mod tests {
             for op in ops {
                 sat_doc::apply(&mut laid, op).unwrap();
             }
-            assert!(crate::patch::part(&laid, t).is_empty(), "{}", s.name);
+            assert!(!crate::patch::overlap(&laid, t), "{}", s.name);
             assert_eq!(s.takes_kit(), doc.modules.values().any(|m| m.audio.is_some()));
         }
     }

@@ -146,7 +146,7 @@ fn the_toolbar_shows_the_launcher_the_timeline_or_both() {
 }
 
 #[test]
-fn arrows_back_to_the_arrangement_for_the_song_a_group_a_track_and_a_lane() {
+fn arrows_back_to_the_arrangement_for_the_song_a_group_and_a_track() {
     let (d, l) = layout();
     assert_eq!(l.hit(l.back_all.center()), Hit::Back(None));
     assert_eq!(l.hit(l.add_track.center()), Hit::AddTrack);
@@ -155,7 +155,6 @@ fn arrows_back_to_the_arrangement_for_the_song_a_group_a_track_and_a_lane() {
         let hit = l.hit(Point::new(x, row.y + row.h / 2.0));
         match row.kind {
             RowKind::Track | RowKind::Group => assert_eq!(hit, Hit::Back(Some(row.track))),
-            RowKind::Lane(id) => assert_eq!(hit, Hit::BackLane(id)),
             _ => assert_eq!(hit, Hit::Nothing),
         }
     }
@@ -166,7 +165,7 @@ fn arrows_back_to_the_arrangement_for_the_song_a_group_a_track_and_a_lane() {
     assert!(!s.away(&d.doc, group));
     s.following.insert(kid);
     assert!(s.away(&d.doc, group) && s.away(&d.doc, kid) && s.any_launcher());
-    s.forget(&sat_ui::session::ColKey::Track(kid));
+    s.forget(kid);
     assert!(!s.away(&d.doc, group) && !s.any_launcher());
 }
 
@@ -684,9 +683,7 @@ mod steps {
         assert_eq!(g.tabs.len(), 1);
         assert!(g.pages.is_empty());
         assert_eq!(g.steps_at.len(), 16);
-        assert_eq!(g.hit(g.bake.unwrap().center()), StepHit::Bake);
         assert_eq!(g.hit(g.clear.unwrap().center()), StepHit::Clear);
-        assert_eq!(g.hit(g.mode.unwrap().center()), StepHit::Mode);
         assert_eq!(g.hit(g.steps_at[9].1.center()), StepHit::LaneCell { lane: 0, step: 9 });
         // the fixture's hand edits: step 3 on, step 9 off
         let on: Vec<i64> = sat_modules::effective_notes(&d.doc, g.module, eu).iter().map(|n| n.start.0 / 240).collect();
@@ -745,7 +742,7 @@ mod patch {
         let track = d.doc.clips[&d.selected].track;
         let grid = d.doc.tracks[&track].instrument_zone.unwrap();
         let l = layout(&d.doc, grid, area(), &PatchView::default()).unwrap();
-        let m = l.minimap.clone().expect("three regions don't fit at 100%");
+        let m = l.minimap.clone().expect("the patch doesn't fit at 100%");
         assert!(l.canvas.contains_rect(m.rect));
         assert_eq!(l.hit(m.rect.center()), PatchHit::Minimap);
         assert!(
@@ -803,11 +800,14 @@ mod patch {
         // one of several note makers always has its row, an effect or an
         // lfo when its button is pressed
         assert!([pr, eu, merge].iter().all(|c| c.rows.is_none()));
-        for c in l.cards.iter().filter(|c| c.rows.is_some()) {
-            assert_eq!(l.hit(c.rows.unwrap().center()), PatchHit::Rows(c.module));
+        // (on a canvas with room for the whole patch)
+        let wide = layout(&d.doc, grid, Rect::new(4.0, 44.0, 9000.0, 3000.0), &PatchView::default()).unwrap();
+        let with: Vec<_> = wide.cards.iter().filter(|c| c.rows.is_some()).collect();
+        assert!(!with.is_empty());
+        for c in with {
+            assert_eq!(wide.hit(c.rows.unwrap().center()), PatchHit::Rows(c.module));
             assert!(c.power.is_none_or(|w| c.rows.unwrap().x1 <= w.x0));
         }
-        assert!(l.cards.iter().any(|c| c.rows.is_some()));
         let out = pr.outs[0].1;
         assert_eq!(l.hit(out), PatchHit::Out(pr.module, "pitch"));
         assert_eq!(l.hit(Point::new(out.x + 4.0, out.y + 3.0)), PatchHit::Out(pr.module, "pitch"));
@@ -824,10 +824,7 @@ mod patch {
         assert_eq!(l.hit(l.percent.center()), PatchHit::Zoom);
         assert!(l.place.x1 < l.tidy.x0 && l.tidy.x1 <= l.percent.x0);
         let ins = l.cards.iter().find(|c| c.kind == sat_doc::ZoneKind::Instrument).unwrap();
-        assert_eq!(
-            l.zone_at(&d.doc, Point::new(ins.rect.x0, ins.rect.y1 + 4.0)).map(|z| z.0),
-            Some(sat_doc::ZoneKind::Instrument)
-        );
+        assert_eq!(l.zone_at(&d.doc, ins.rect.center()).map(|z| z.0), Some(sat_doc::ZoneKind::Instrument));
     }
 
     #[test]
@@ -914,9 +911,8 @@ mod patch {
         let d = fixture();
         let track = d.doc.clips[&d.selected].track;
         let grid = d.doc.tracks[&track].instrument_zone.unwrap();
-        // the view jumps to the instrument region
-        let span = sat_ui::patch::spans(&d.doc, track).into_iter().find(|s| s.zone == grid).unwrap();
-        let view = PatchView { scroll: Vec2::new(span.x, span.y), ..Default::default() };
+        // the view jumps to the instrument
+        let view = PatchView { scroll: sat_ui::patch::jump(&d.doc, grid), ..Default::default() };
         let l = layout(&d.doc, grid, area(), &view).unwrap();
         assert_eq!(l.kind, sat_doc::ZoneKind::Instrument);
         assert_eq!(l.canvas.x1, area().x1, "the canvas takes the full width");
@@ -952,10 +948,9 @@ mod patch {
         let graph = filter.face.iter().find(|c| matches!(c.ctl, Ctl::Graph(_))).unwrap();
         assert_eq!(l.hit(graph.rect.center()), PatchHit::Graph(filter.module));
         assert_eq!(l.hit(filter.outs[0].1), PatchHit::Out(filter.module, "out"));
-        // a new module goes right of the patch, along the top
-        let (x, y) = free_pos(&d.doc, grid);
-        let at = l.canvas.with_origin((l.canvas.x0 + span.x, l.canvas.y0 + span.y));
-        assert!(y == 0.0 && l.cards.iter().all(|c| to_screen(at, view.scroll, (x, y)).x > c.rect.x1));
+        // a new module goes under the others
+        let at = to_screen(l.canvas, view.scroll, free_pos(&d.doc, grid));
+        assert!(l.cards.iter().all(|c| at.y > c.rect.y1) && l.cards.iter().any(|c| at.x == c.rect.x0));
         // cards in the default patch do not overlap
         for (i, a) in l.cards.iter().enumerate() {
             for b in &l.cards[i + 1..] {
@@ -972,8 +967,7 @@ mod patch {
         let grid = d.doc.tracks[&track].instrument_zone.unwrap();
         let of = |doc: &sat_doc::Document, k: &str| doc.modules_on(grid).find(|m| m.kind == k).unwrap().id;
         let (filter, vca) = (of(&d.doc, ins::FILTER), of(&d.doc, ins::VCA));
-        let span = sat_ui::patch::spans(&d.doc, track).into_iter().find(|s| s.zone == grid).unwrap();
-        let view = PatchView { scroll: Vec2::new(span.x, span.y), ..Default::default() };
+        let view = PatchView { scroll: sat_ui::patch::jump(&d.doc, grid), ..Default::default() };
         let before = layout(&d.doc, grid, area(), &view).unwrap();
         let id = sat_doc::GroupId::new();
         let group = sat_doc::Group::new(id, "tone", [filter, vca]);
@@ -1204,22 +1198,38 @@ fn chords_sit_on_the_wheel_the_pads_and_their_own_time() {
 }
 
 #[test]
-fn overlapping_cards_part_and_the_rest_stay() {
+fn a_patch_is_one_row_of_modules_in_the_order_they_are_cabled() {
     use sat_ui::patch;
     let mut d = sat_ui::demo::demo();
     for t in d.doc.tracks.keys() {
-        assert!(patch::part(&d.doc, *t).is_empty(), "the demo's cards lie clear");
+        assert!(!patch::overlap(&d.doc, *t) && patch::tidy(&d.doc, *t).is_empty(), "the demo's patches are tidy");
     }
+    // the effects come right after what feeds them
+    let right = |m: &sat_doc::Module| m.pos.0 as f64 + patch::card_w(m);
     let track = d.doc.clips[&d.selected].track;
-    let zone = d.doc.tracks[&track].instrument_zone.unwrap();
-    let first = d.doc.modules_on(zone).next().unwrap().clone();
-    let pos = (first.pos.0 + 10.0, first.pos.1 + 5.0);
-    let (id, op) = sat_modules::add_module(&d.doc, zone, sat_modules::instrument::LFO, pos);
-    sat_doc::apply(&mut d.doc, op).unwrap();
-    assert!(!patch::part(&d.doc, track).is_empty());
-    patch::part_all(&mut d.doc);
-    assert!(patch::part(&d.doc, track).is_empty(), "once is enough");
-    assert_ne!(d.doc.modules[&id].pos, d.doc.modules[&first.id].pos);
+    let t = d.doc.tracks[&track].clone();
+    let (ins, fx) = (t.instrument_zone.unwrap(), t.fx_zones[0]);
+    let entry = d.doc.modules_on(fx).find(|m| m.kind == sat_modules::fx::FX_IN).unwrap();
+    assert!(d.doc.modules_on(ins).all(|m| right(m) < entry.pos.0 as f64));
+    // a module that comes in takes its place in the row, and the row stays tidy
+    let (id, mut ops) = sat_modules::fx::insert(&d.doc, fx, sat_modules::fx::CRUSH);
+    patch::keep_tidy(&d.doc, track, &mut ops);
+    for op in ops {
+        sat_doc::apply(&mut d.doc, op).unwrap();
+    }
+    assert!(!patch::overlap(&d.doc, track) && patch::tidy(&d.doc, track).is_empty());
+    let out = d.doc.modules_on(fx).find(|m| m.kind == sat_modules::fx::FX_OUT).unwrap();
+    assert!(right(&d.doc.modules[&id]) < out.pos.0 as f64);
+    // in one set out by hand, nothing moves
+    sat_doc::apply(&mut d.doc, sat_doc::Op::MoveModule { id, pos: (900.0, 900.0) }).unwrap();
+    let before = d.doc.modules.clone();
+    let (_, op) = sat_modules::add_module(&d.doc, ins, sat_modules::instrument::LFO, patch::free_pos(&d.doc, ins));
+    let mut ops = vec![op];
+    patch::keep_tidy(&d.doc, track, &mut ops);
+    for op in ops {
+        sat_doc::apply(&mut d.doc, op).unwrap();
+    }
+    assert!(before.iter().all(|(id, m)| d.doc.modules[id].pos == m.pos));
 }
 
 #[test]
@@ -1242,7 +1252,7 @@ fn a_card_goes_anywhere_and_no_other_card_moves() {
     let left = before[&d.doc.modules_on(source).next().unwrap().id];
     // into the effects, then back up over the sources, in one drag
     for to in [onto, left] {
-        for op in patch::drag_ops(&d.doc, track, &start, to - before[&held.id]) {
+        for op in patch::drag_ops(&d.doc, &start, to - before[&held.id]) {
             sat_doc::apply(&mut d.doc, op).unwrap();
         }
         let now = at(&d.doc);
@@ -1252,7 +1262,7 @@ fn a_card_goes_anywhere_and_no_other_card_moves() {
         }
     }
     // it stops at the canvas's corner
-    for op in patch::drag_ops(&d.doc, track, &start, Vec2::new(-1e5, -1e5)) {
+    for op in patch::drag_ops(&d.doc, &start, Vec2::new(-1e5, -1e5)) {
         sat_doc::apply(&mut d.doc, op).unwrap();
     }
     assert_eq!(at(&d.doc)[&held.id], area.origin() + Vec2::new(patch::MARGIN, patch::MARGIN));
@@ -1275,11 +1285,6 @@ fn a_card_goes_anywhere_and_no_other_card_moves() {
         let o = c.rect.intersect(card);
         assert!(o.width() <= 0.0 || o.height() <= 0.0);
     }
-    // tidying lets the zones lay themselves out again
-    for op in patch::tidy(&d.doc, track) {
-        sat_doc::apply(&mut d.doc, op).unwrap();
-    }
-    assert!(!patch::by_hand(&d.doc, track));
 }
 
 #[test]

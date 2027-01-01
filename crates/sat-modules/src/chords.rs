@@ -779,46 +779,6 @@ pub fn write(module: sat_doc::ModuleId, clip: sat_doc::ClipId, chords: Vec<Chord
     sat_doc::Op::WriteChords { module, clip, chords: Vector::from(chords) }
 }
 
-/// Ops that write what a source (the chord builder, a euclid, a turing)
-/// plays for `clip` into a piano roll
-/// on the same grid as notes to edit by hand, and feed the clip from it: the
-/// grid's first piano roll when it holds nothing for the clip yet, otherwise
-/// a new one beside the chord builder. Returns the piano roll too.
-pub fn to_piano_roll(
-    doc: &Document,
-    module: sat_doc::ModuleId,
-    clip: sat_doc::ClipId,
-) -> Option<(sat_doc::ModuleId, Vec<sat_doc::Op>)> {
-    let m = doc.modules.get(&module)?;
-    doc.clips.get(&clip)?;
-    // behind a processor, what it plays is what comes out of the last one
-    let sources = crate::clip_sources(doc, clip);
-    let heard = sources.iter().copied().find(|s| crate::chain(doc, *s).contains(&module)).unwrap_or(module);
-    let notes = crate::effective_notes(doc, heard, clip);
-    let free = doc
-        .modules_on(m.zone)
-        .filter(|r| r.kind == crate::PIANO_ROLL)
-        .find(|r| doc.pattern(r.id, clip).is_none_or(|p| p.notes.is_empty()))
-        .map(|r| r.id);
-    let mut ops = Vec::new();
-    let roll = match free {
-        Some(r) => r,
-        None => {
-            let (id, op) = crate::add_module(doc, m.zone, crate::PIANO_ROLL, (m.pos.0, m.pos.1 + 220.0));
-            ops.push(op);
-            id
-        }
-    };
-    ops.push(sat_doc::Op::WritePattern { module: roll, clip, notes: Vector::from(notes) });
-    // the roll plays the clip in place of what played it
-    let mut next = doc.clone();
-    for op in &ops {
-        sat_doc::apply(&mut next, op.clone()).ok()?;
-    }
-    ops.extend(crate::wire(&next, roll, clip));
-    Some((roll, crate::wires::once(ops)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1039,19 +999,16 @@ mod tests {
         assert_eq!(pitches(&h), [62, 66, 69]);
         assert!(crate::shapes_notes(h.doc(), &ParamTarget::Module { module: cb, param: "voicing".into() }));
         assert_eq!(crate::editor_of(CHORD_BUILDER), crate::Editor::Chords);
-        // drop into a piano roll: the clip now plays the roll with the same notes
+        // copied to a piano roll, which plays the same notes here instead
+        let track = h.doc().clips[&clip].track;
+        h.apply("play", crate::play_ops(h.doc(), track, cb, clip)).unwrap();
         let before = crate::effective_notes(h.doc(), cb, clip);
-        let (roll, ops) = to_piano_roll(h.doc(), cb, clip).unwrap();
-        h.apply("drop", ops).unwrap();
+        let (roll, ops) = crate::written::to_roll(h.doc(), cb, clip, 0).unwrap();
+        h.apply("copy", ops).unwrap();
         assert_eq!(crate::editing_source(h.doc(), clip), Some(roll));
         assert_eq!(crate::effective_notes(h.doc(), roll, clip), before);
-        assert_eq!(h.doc().modules[&roll].kind, crate::PIANO_ROLL);
-        // the progression stays with the chord builder; a second drop makes a new roll
+        // the progression stays with the chord builder
         assert_eq!(progression(h.doc(), cb, clip).len(), 4);
-        h.apply("w", crate::wire(h.doc(), cb, clip)).unwrap();
-        let (roll2, ops) = to_piano_roll(h.doc(), cb, clip).unwrap();
-        h.apply("drop", ops).unwrap();
-        assert_ne!(roll, roll2);
         // the project file keeps progressions
         let back = sat_doc::file::from_bytes(&sat_doc::file::to_bytes(h.doc()).unwrap()).unwrap();
         assert_eq!(progression(&back, cb, clip).len(), 4);

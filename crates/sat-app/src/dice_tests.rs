@@ -1,7 +1,7 @@
 //! Each play and each loop of the song rolls its dice anew, and the launcher
 //! goes on through a clip's passes.
 
-use sat_ui::session::{ColKey, Due};
+use sat_ui::session::Due;
 
 use super::*;
 
@@ -42,12 +42,12 @@ fn a_clip_launched_again_goes_on_where_it_left_off() {
     let (app, _, clip) = app();
     let doc = app.history.doc();
     let c = &doc.clips[&clip];
-    let (k, len) = (ColKey::Track(c.track), c.length.0);
+    let (k, len) = (c.track, c.length.0);
     let mut s = SessionView::default();
     let launch = |s: &mut SessionView, clip, at: i64| {
         let due = Due::new(clip, Ticks(at));
-        let pass = s.pass_at(doc, &k, due);
-        s.queue(k.clone(), due);
+        let pass = s.pass_at(doc, k, due);
+        s.queue(k, due);
         s.advance(doc, Ticks(at));
         pass
     };

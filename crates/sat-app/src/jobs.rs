@@ -180,7 +180,6 @@ impl Heard {
         d.root.clear();
         d.scenes.clear();
         d.slots.clear();
-        d.auto_slots.clear();
         d.midi_map.clear();
         d.groups.clear();
         d.sections.clear();

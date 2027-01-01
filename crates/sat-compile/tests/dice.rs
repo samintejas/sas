@@ -187,3 +187,26 @@ fn a_take_is_no_edit() {
     h.undo();
     assert_eq!(h.doc().take.play, 8, "undo goes back in the project, not to an old take");
 }
+
+#[test]
+fn a_region_with_its_dice_held_plays_the_same_in_every_take() {
+    let (mut s, _) = turing();
+    let p = *s.h.doc().placements.values().find(|p| p.clip == s.bass_clip).unwrap();
+    let take = |play, lap| Performance { play, lap };
+    let notes = |s: &mut Song, t| {
+        s.h.set_take(t);
+        sat_compile::placement_notes(s.h.doc(), &p).iter().map(|n| (n.start, n.pitch)).collect::<Vec<_>>()
+    };
+    let heard = notes(&mut s, take(5, 2));
+    assert_ne!(notes(&mut s, take(6, 0)), heard);
+    // what was heard is what stays, launched too
+    s.h.apply("hold", [Op::SetClipHold { clip: s.bass_clip, hold: Some(take(5, 2)) }]).unwrap();
+    for t in [take(6, 0), take(7, 3), take(5, 2)] {
+        assert_eq!(notes(&mut s, t), heard);
+    }
+    let bars = launched(&s, 0, 4);
+    s.h.set_take(take(9, 1));
+    assert_eq!(launched(&s, 0, 4), bars);
+    s.h.apply("roll", [Op::SetClipHold { clip: s.bass_clip, hold: None }]).unwrap();
+    assert_ne!(notes(&mut s, take(8, 0)), heard);
+}
