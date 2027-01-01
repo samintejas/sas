@@ -234,12 +234,13 @@ pub fn graph_of(kind: &str) -> Option<Graph> {
 }
 
 /// The parameters a card shows, in order: the generators keep the rest for
-/// their editors. A note split shows the ranges of its `n` outputs.
+/// their editors. A note split shows the ranges of its `n` outputs, a mix the
+/// levels of its `n` inputs.
 fn shown(kind: &str, n: usize) -> Vec<&'static str> {
     match kind {
-        sat_modules::instrument::NOTE_SPLIT => {
+        sat_modules::instrument::NOTE_SPLIT | sat_modules::fx::MERGE => {
             let all = sat_modules::params_of(kind).iter().map(|s| s.key);
-            all.filter(|k| sat_modules::instrument::split_knob(k).is_none_or(|i| i < n)).collect()
+            all.filter(|k| sat_modules::row_knob(kind, k).is_none_or(|i| i < n)).collect()
         }
         sat_modules::EUCLID => vec!["steps", "hits", "rot", "acc", "note"],
         sat_modules::TURING => vec!["change", "steps", "low", "range", "dens", "gate"],
@@ -459,13 +460,9 @@ pub fn width(m: &Module) -> f64 {
     width_of(&m.kind, count(m))
 }
 
-/// How many plugin knobs or note split outputs `m` has.
+/// How many plugin knobs, note split outputs or mix inputs `m` has.
 fn count(m: &Module) -> usize {
-    if m.kind == sat_modules::instrument::NOTE_SPLIT {
-        sat_modules::instrument::split_outs(m)
-    } else {
-        m.plugin_knobs.len()
-    }
+    sat_modules::counted(m).unwrap_or(m.plugin_knobs.len())
 }
 
 fn width_of(kind: &str, n: usize) -> f64 {
@@ -1076,7 +1073,7 @@ mod tests {
             ]
             .contains(k);
             for s in sat_modules::params_of(k).iter().filter(|_| whole) {
-                let hidden = instrument::split_knob(s.key).is_some_and(|i| i >= 7);
+                let hidden = sat_modules::row_knob(k, s.key).is_some_and(|i| i >= 7);
                 let shared = hidden
                     || share(k, Rect::new(0.0, 0.0, 156.0, 24.0)).is_some_and(|c| c.key == s.key)
                     || s.key == LEN && sat_modules::timed(k).is_some()

@@ -350,7 +350,7 @@ fn removing_a_module_cleans_up() {
 fn bundle_round_trip() {
     let f = fixture();
     let dir = tempfile::tempdir().unwrap();
-    let bundle = dir.path().join("song.sat");
+    let bundle = dir.path().join("song.signals");
     file::save_bundle(&bundle, f.h.doc()).unwrap();
     for sub in file::BUNDLE_DIRS {
         assert!(bundle.join(sub).is_dir());
@@ -364,7 +364,7 @@ fn bundle_round_trip() {
 
 #[test]
 fn rejects_newer_schema_and_foreign_files() {
-    let newer = serde_json::json!({"format": "sat-project", "schema": 999, "doc": {}});
+    let newer = serde_json::json!({"format": "signals-project", "schema": 999, "doc": {}});
     let bytes = zstd_bytes(&newer);
     assert!(matches!(file::from_bytes(&bytes), Err(file::FileError::TooNew(999))));
     let other = serde_json::json!({"format": "nope", "schema": 1, "doc": {}});

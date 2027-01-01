@@ -2271,3 +2271,79 @@ fn signals_on_a_note_knob_add_up_and_show_where_it_is() {
     modulate(&mut s.h, bi, tr, "semis", 0.25, None);
     assert!(render(s.h.doc(), 96_000) != clocked);
 }
+
+#[test]
+fn sounds_meet_in_a_mix_on_the_way_into_the_effects() {
+    use sat_modules::{fx, instrument as ins};
+    let mut s = song();
+    let (bass, g) = (s.bass, s.h.doc().tracks[&s.bass].instrument_zone.unwrap());
+    let fxz = s.h.doc().tracks[&bass].fx_zones[0];
+    s.h.apply("fx", fx::chain(fxz, &[])).unwrap();
+    let fin = s.h.doc().modules_on(fxz).find(|m| m.kind == fx::FX_IN).unwrap().id;
+    let play = |h: &History| match sat_compile::render_track(h.doc(), &Default::default(), SR, bass) {
+        Err(sat_compile::CompileError::Silent) => (vec![0.0], vec![0.0]),
+        x => x.unwrap(),
+    };
+    let set = |h: &mut History, module, param: &str, value| {
+        h.apply("set", [Op::SetValue { target: ParamTarget::Module { module, param: param.into() }, value }]).unwrap();
+    };
+    let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
+    let sum = |a: &[f32], b: &[f32]| -> Vec<f32> {
+        let at = |v: &[f32], i| v.get(i).copied().unwrap_or(0.0);
+        (0..a.len().max(b.len())).map(|i| at(a, i) + at(b, i)).collect()
+    };
+    // a synth panned to one side, then an 808 beside it
+    let (ops, ids) = ins::default_patch_ops(g, &[]);
+    s.h.apply("patch", ops).unwrap();
+    let voice = s.h.doc().modules_on(g).find(|m| m.kind == ins::VOICE_OUT).unwrap().id;
+    set(&mut s.h, voice, "pan", -0.8);
+    let synth = play(&s.h);
+    let low = plugged(&mut s.h, g, ins::BASS_808, (0.0, 600.0));
+    let into = |h: &History, m| {
+        h.doc().cables.values().filter(|k| matches!(&k.to, Endpoint::Port(p) if p.module == m)).count()
+    };
+    let mix = s.h.doc().modules_on(fxz).find(|m| m.kind == fx::MERGE).expect("a mix").id;
+    assert_eq!((into(&s.h, fin), into(&s.h, mix)), (1, 2));
+    let both = play(&s.h);
+    // each level turns its own sound
+    set(&mut s.h, mix, "g1", -60.0);
+    let quiet = play(&s.h);
+    set(&mut s.h, mix, "g1", 0.0);
+    unplug(&mut s.h, voice);
+    let bassline = play(&s.h);
+    assert!(rms(&bassline.0) > 0.001 && rms(&synth.0) > 1.5 * rms(&synth.1), "the synth is on the left");
+    assert!(near(&both.0, &sum(&synth.0, &bassline.0)) && near(&both.1, &sum(&synth.1, &bassline.1)));
+    assert!((rms(&quiet.1) / rms(&bassline.1) - 1.0).abs() < 0.02);
+    // a module of the patch goes in like a voice out does, and a third sound
+    // opens an input
+    cabled(&mut s.h, ids[3], "out", fin, "in");
+    assert_eq!((into(&s.h, fin), into(&s.h, mix)), (1, 2));
+    let rack = plugged(&mut s.h, g, ins::DRUM_RACK, (0.0, 900.0));
+    assert_eq!((into(&s.h, fin), into(&s.h, mix)), (1, 3));
+    assert_eq!(fx::mix_ins(&s.h.doc().modules[&mix]), 3);
+    assert!(play(&s.h) != both);
+    unplug(&mut s.h, rack);
+    unplug(&mut s.h, low);
+    set(&mut s.h, voice, "level", 0.0);
+    set(&mut s.h, voice, "pan", 0.0);
+    let straight = play(&s.h);
+    unplug(&mut s.h, ids[3]);
+    cabled(&mut s.h, ids[3], "out", voice, "in");
+    cabled(&mut s.h, voice, "out", mix, "1");
+    let through = play(&s.h);
+    assert!(rms(&straight.0) > 0.001 && near(&straight.0, &through.0) && near(&straight.1, &through.1));
+    // an effect that looks ahead before the way in holds the rest back too
+    let c = compile(s.h.doc(), SR, BLOCK).unwrap();
+    let before = c.schedule.latency();
+    let (lim, op) = sat_modules::add_module(s.h.doc(), fxz, fx::LIMITER, (0.0, 300.0));
+    s.h.apply("limiter", [op]).unwrap();
+    unplug(&mut s.h, mix);
+    cabled(&mut s.h, mix, "out", lim, "in");
+    cabled(&mut s.h, lim, "out", fin, "in");
+    let c = compile(s.h.doc(), SR, BLOCK).unwrap();
+    assert!(c.schedule.latency() > before);
+    assert!((rms(&play(&s.h).0) / rms(&through.0) - 1.0).abs() < 0.2);
+    // pulled out of the way in, nothing is heard
+    unplug(&mut s.h, lim);
+    assert_eq!(rms(&play(&s.h).0), 0.0);
+}

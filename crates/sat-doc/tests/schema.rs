@@ -66,7 +66,7 @@ fn a_schema_1_project_with_grids_loads_as_zones() {
     as_schema_1(&mut v);
     let text = serde_json::to_string(&v).unwrap();
     assert!(text.contains("\"grids\"") && text.contains("\"source_grid\"") && !text.contains("\"zone"));
-    let env = serde_json::json!({ "format": "sat-project", "schema": 1, "doc": v });
+    let env = serde_json::json!({ "format": "signals-project", "schema": 1, "doc": v });
     let bytes = zstd::encode_all(&serde_json::to_vec(&env).unwrap()[..], 3).unwrap();
     let mut back = file::from_bytes(&bytes).unwrap();
     // left for sat-modules, which knows who shared the scale and groove
@@ -110,7 +110,7 @@ fn places_on_knobs_that_go_further_keep_their_values() {
         let id = LaneId::new();
         doc.lanes.insert(id, Lane { id, target, points: [point(1.0)].into_iter().collect() });
     }
-    let env = serde_json::json!({ "format": "sat-project", "schema": 4, "doc": doc });
+    let env = serde_json::json!({ "format": "signals-project", "schema": 4, "doc": doc });
     let bytes = zstd::encode_all(&serde_json::to_vec(&env).unwrap()[..], 3).unwrap();
     let back = file::from_bytes(&bytes).unwrap();
     let now = 15.0 / 127.0;

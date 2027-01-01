@@ -1,4 +1,4 @@
-//! The sat desktop app.
+//! The Signals desktop app.
 //!
 //! Opens a window with the arrange view and bottom panel, plays the project
 //! through the default audio device, and lets you mix it:
@@ -30,7 +30,7 @@
 //!   off an inlet to rewire or unplug it; + module, + clip; delete removes the
 //!   selected module
 //! - m / s: mute / solo the selected track; ctrl+z / ctrl+shift+z: undo / redo
-//! - ctrl+o open (or drop a .sat folder on the window), ctrl+s save, ctrl+shift+s save as,
+//! - ctrl+o open (or drop a .signals folder on the window), ctrl+s save, ctrl+shift+s save as,
 //!   ctrl+n new, ctrl+q quit
 //! - the top bar's "file" button: new, open, open recent, save, save as, export
 //! - delete (or the right-click menu on a track header or mixer strip
@@ -38,8 +38,8 @@
 //! - ctrl+r export the song to WAV (with its tail); ctrl+shift+r export the loop range
 //! - wheel: scroll; shift+wheel: scroll time; ctrl+wheel: zoom
 //!
-//! `sat [project.sat]` opens a project bundle; without one it opens a demo.
-//! `sat --export out.wav [--loop] [--rate hz] [project.sat]` renders the song
+//! `signals [project.signals]` opens a project bundle; without one it opens a demo.
+//! `signals --export out.wav [--loop] [--rate hz] [project.signals]` renders the song
 //! (or the loop) to a WAV file without opening a window.
 
 mod audio;
@@ -1615,7 +1615,7 @@ impl App {
     fn update_title(&self) {
         if let Some(g) = &self.gfx {
             let dot = if self.project.edited(self.history.version()) { " •" } else { "" };
-            g.window.set_title(&format!("sat · {}{dot}", self.project.name));
+            g.window.set_title(&format!("Signals · {}{dot}", self.project.name));
         }
     }
 
@@ -1937,7 +1937,7 @@ impl App {
     }
 
     fn open(&mut self) {
-        let mut dialog = places::Dialog::new().set_title("Open a sat project (.sat folder)");
+        let mut dialog = places::Dialog::new().set_title("Open a Signals project (.signals folder)");
         if let Some(dir) = self.project.path.as_ref().and_then(|p| p.parent()) {
             dialog = dialog.set_directory(dir);
         }
@@ -2082,7 +2082,7 @@ impl App {
         let res = if self.project.path.is_some() && !choose {
             self.project.save(self.history.doc(), self.playback.pool.sounds(), v)
         } else {
-            let mut dialog = places::Dialog::new().set_title("Save sat project").set_file_name(format!(
+            let mut dialog = places::Dialog::new().set_title("Save Signals project").set_file_name(format!(
                 "{}.{}",
                 self.project.name,
                 project::EXT
@@ -2505,7 +2505,7 @@ impl App {
         }
         match input::Input::open() {
             Ok(mut i) => {
-                eprintln!("sat: input {} @ {} Hz", i.name, i.rate);
+                eprintln!("signals: input {} @ {} Hz", i.name, i.rate);
                 if let (Some(o), Some(m)) = (&mut self.playback.output, i.take_monitor()) {
                     o.monitor(m);
                 }
@@ -8843,7 +8843,7 @@ impl ApplicationHandler for App {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title(format!("sat · {}", self.project.name))
+            .with_title(format!("Signals · {}", self.project.name))
             .with_inner_size(LogicalSize::new(1440.0, 900.0))
             .with_min_inner_size(LogicalSize::new(900.0, 560.0));
         let window = Arc::new(el.create_window(attrs).expect("window"));
@@ -8862,7 +8862,7 @@ impl ApplicationHandler for App {
         )
         .expect("renderer");
         eprintln!(
-            "sat: {} · audio: {}",
+            "signals: {} · audio: {}",
             self.ctx.devices[surface.dev_id].adapter().get_info().name,
             self.playback.status
         );
@@ -9268,7 +9268,7 @@ fn main() {
     recover::log_panics();
     let args = parse_args().unwrap_or_else(|e| {
         eprintln!(
-            "sat: {e}\nusage: sat [--export out.wav] [--stems folder [--tracks]] [--loop] [--rate hz] [project.sat]"
+            "signals: {e}\nusage: signals [--export out.wav] [--stems folder [--tracks]] [--loop] [--rate hz] [project.signals]"
         );
         std::process::exit(2);
     });
@@ -9299,7 +9299,7 @@ fn main() {
         let done = |r: Result<String, String>| match r {
             Ok(what) => eprintln!("exported {what} at {rate} Hz)"),
             Err(e) => {
-                eprintln!("sat: export failed: {e}");
+                eprintln!("signals: export failed: {e}");
                 std::process::exit(1);
             }
         };

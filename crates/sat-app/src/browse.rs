@@ -630,9 +630,9 @@ impl App {
         match track {
             Some(t) => {
                 let shown = patch::shown_clip(doc, t, self.arrange.selected_clip);
-                if let Some((id, mut ops)) = module_ops(doc, t, kind, setting, after, at, shown) {
+                if let Some((id, mut ops)) = module_ops(doc, t, kind, setting, after, at, shown, |id| room(doc, t, id))
+                {
                     made = Some(id);
-                    ops.extend(room(doc, t, id));
                     if let Some(p) = &plug {
                         ops.extend(hosting::plug_ops(id, p));
                     }
@@ -642,10 +642,11 @@ impl App {
             None => {
                 let near = self.arrange.selected_track;
                 self.add_track_with(TrackKind::Track, near, |doc, t| {
-                    let Some((id, mut ops)) = module_ops(doc, t, kind, setting, None, None, None) else {
+                    let Some((id, mut ops)) =
+                        module_ops(doc, t, kind, setting, None, None, None, |id| room(doc, t, id))
+                    else {
                         return Vec::new();
                     };
-                    ops.extend(room(doc, t, id));
                     if let Some(p) = &plug {
                         ops.extend(hosting::plug_ops(id, p));
                         ops.push(Op::RenameTrack { id: t, name: p.name.to_lowercase() });
@@ -712,7 +713,7 @@ impl App {
             }
             Place::Canvas(t, pos) => {
                 let doc = self.history.doc();
-                if let Some((id, mut ops)) = module_ops(doc, t, SAMPLER, None, None, Some(pos), None) {
+                if let Some((id, mut ops)) = module_ops(doc, t, SAMPLER, None, None, Some(pos), None, |_| Vec::new()) {
                     let zone = doc.tracks[&t].instrument_zone;
                     if !doc.audio.contains_key(&file.id) {
                         ops.push(Op::AddAudio { file: file.clone() });
@@ -1022,7 +1023,9 @@ fn follows(doc: &Document, after: ModuleId, kind: &str) -> bool {
 }
 
 /// Ops that add a module of `kind` to `t`, with ready-made settings if any:
-/// wired in behind `after`, at `at`, or at the end of its zone.
+/// wired in behind `after`, at `at`, or at the end of its zone. `room` has
+/// the ops that make room for it.
+#[allow(clippy::too_many_arguments)]
 fn module_ops(
     doc: &Document,
     t: TrackId,
@@ -1031,6 +1034,7 @@ fn module_ops(
     after: Option<ModuleId>,
     at: Option<(f32, f32)>,
     clip: Option<ClipId>,
+    room: impl FnOnce(ModuleId) -> Vec<Op>,
 ) -> Option<(ModuleId, Vec<Op>)> {
     let zone = patch::module_zone(kind);
     let (_, g) = patch::grid_kinds(doc, t).into_iter().find(|(k, _)| *k == zone)?;
@@ -1060,6 +1064,7 @@ fn module_ops(
     if let Some(s) = setting {
         ops.extend(SETTINGS[s].load_ops(id));
     }
+    ops.extend(room(id));
     sat_modules::instrument::plug_in(doc, &mut ops);
     Some((id, ops))
 }
@@ -1131,7 +1136,8 @@ mod tests {
         let (mut doc, t) = demo();
         let fx = doc.tracks[&t].fx_zones[0];
         let first = doc.modules_on(fx).find(|m| m.kind == sat_modules::fx::FX_IN).unwrap().id;
-        let (id, ops) = module_ops(&doc, t, sat_modules::fx::CRUSH, None, Some(first), None, None).unwrap();
+        let (id, ops) =
+            module_ops(&doc, t, sat_modules::fx::CRUSH, None, Some(first), None, None, |_| Vec::new()).unwrap();
         run(&mut doc, ops);
         let feeds = |doc: &Document, to: ModuleId| {
             doc.cables.values().any(|k| k.from.module == first && matches!(&k.to, Endpoint::Port(p) if p.module == to))
@@ -1141,7 +1147,8 @@ mod tests {
         assert!(patch::part(&doc, t).is_empty());
         // settings come with it
         let s = SETTINGS.iter().position(|s| !s.knobs.is_empty()).unwrap();
-        let (id, ops) = module_ops(&doc, t, SETTINGS[s].kind, Some(s), None, Some((40.0, 60.0)), None).unwrap();
+        let (id, ops) =
+            module_ops(&doc, t, SETTINGS[s].kind, Some(s), None, Some((40.0, 60.0)), None, |_| Vec::new()).unwrap();
         run(&mut doc, ops);
         let (k, v) = SETTINGS[s].knobs[0];
         assert_eq!(doc.modules[&id].params.get(k), Some(&v));

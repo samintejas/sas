@@ -952,18 +952,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for (i, name) in ["low", "high"].into_iter().enumerate() {
             let id = sat_doc::ModuleId::new();
             let pos = (x0, y0 + 420.0 * (i + 1) as f32);
-            h.apply(
-                "sampler",
-                [Op::AddModule {
-                    id,
-                    grid: zone,
-                    kind: ins::SAMPLER.into(),
-                    name: name.into(),
-                    params: first.params.clone(),
-                    pos,
-                }],
-            )
-            .unwrap();
+            let (kind, params) = (ins::SAMPLER.into(), first.params.clone());
+            let mut ops = vec![Op::AddModule { id, grid: zone, kind, name: name.into(), params, pos }];
+            ins::plug_in(h.doc(), &mut ops);
+            h.apply("sampler", ops).unwrap();
             if let Some(a) = first.audio {
                 h.apply("sound", [Op::SetModuleAudio { module: id, audio: Some(a) }]).unwrap();
             }

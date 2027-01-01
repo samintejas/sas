@@ -8,7 +8,7 @@ pub fn config() -> Option<PathBuf> {
     #[cfg(test)]
     return Some(tests_own());
     #[cfg(not(test))]
-    Some(dirs::config_dir()?.join("sat"))
+    Some(dirs::config_dir()?.join("signals"))
 }
 
 /// The folder for what must outlive the app but belongs to no project.
@@ -16,7 +16,7 @@ pub fn data() -> PathBuf {
     #[cfg(test)]
     return tests_own();
     #[cfg(not(test))]
-    dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("sat")
+    dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("signals")
 }
 
 #[cfg(test)]

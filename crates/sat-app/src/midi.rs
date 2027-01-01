@@ -409,7 +409,7 @@ pub struct Midi {
 impl Midi {
     /// Opens the system's MIDI and every input, keeping `choices`.
     pub fn new(choices: BTreeMap<String, bool>) -> Midi {
-        let (scanner, error) = match midir::MidiInput::new("sat") {
+        let (scanner, error) = match midir::MidiInput::new("Signals") {
             Ok(m) => (Some(m), None),
             Err(e) => (None, Some(format!("no MIDI system ({e})"))),
         };
@@ -581,7 +581,7 @@ impl Midi {
     }
 
     fn open_device(&self, name: &str, count: Arc<AtomicU32>) -> Result<Conn, String> {
-        let mut input = midir::MidiInput::new("sat").map_err(|e| e.to_string())?;
+        let mut input = midir::MidiInput::new("Signals").map_err(|e| e.to_string())?;
         input.ignore(midir::Ignore::All);
         let port = input
             .ports()
@@ -593,7 +593,7 @@ impl Midi {
         let conn = input
             .connect(
                 &port,
-                "sat in",
+                "Signals in",
                 move |_, bytes, _| {
                     if reader.read(bytes, &mut |msg| send(&tx, &waker, epoch, msg)) {
                         count.fetch_add(1, Ordering::Relaxed);

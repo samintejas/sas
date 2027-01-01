@@ -463,7 +463,10 @@ fn a_samplers_cable_is_pulled_out_and_put_in_with_the_mouse() {
         v.pop()
     };
     let port = |m, k: &str| Some(Endpoint::Port(PortRef::new(m, k)));
-    assert_eq!((from(&app, a), from(&app, b)), (port(entry, "in"), port(entry, "in")));
+    // the second one brought a mix for both
+    let mix = app.history.doc().modules_on(fxz).find(|m| m.kind == fx::MERGE).unwrap().id;
+    assert_eq!((from(&app, a), from(&app, b)), (port(mix, "1"), port(mix, "2")));
+    assert_eq!(from(&app, mix), port(entry, "in"));
     app.view = MainView::Grid(z);
     app.dock.panel_open = false;
     app.grid_fit = true;
@@ -493,10 +496,10 @@ fn a_samplers_cable_is_pulled_out_and_put_in_with_the_mouse() {
     let offered = |r: &ctx::Row| matches!(r, ctx::Row::Item(x) if matches!(x.act, Some(Act::Unplug(n)) if n == i));
     assert!(menu.rows.iter().any(|(r, _)| offered(r)));
     app.run_act(Act::Unplug(i), target);
-    assert_eq!((from(&app, a), from(&app, b)), (port(entry, "in"), None));
+    assert_eq!((from(&app, a), from(&app, b)), (port(mix, "1"), None));
     app.lay_out(1800.0, 1100.0);
     // pulled off the input onto nothing
-    let (p, nothing) = (at(&app, entry, "in"), Point::new(bounds.x1 - 30.0, bounds.y0 + 200.0));
+    let (p, nothing) = (at(&app, mix, "1"), Point::new(bounds.x1 - 30.0, bounds.y0 + 200.0));
     drag(&mut app, p, nothing);
     assert_eq!(from(&app, a), None);
     // from the sampler into the filter, and from there into the effects
@@ -505,7 +508,7 @@ fn a_samplers_cable_is_pulled_out_and_put_in_with_the_mouse() {
     assert_eq!(from(&app, a), port(filter, "in"));
     let (p, q) = (at(&app, filter, "out"), at(&app, entry, "in"));
     drag(&mut app, p, q);
-    assert_eq!(from(&app, filter), port(entry, "in"));
+    assert_eq!(from(&app, filter), port(mix, "1"), "the way in is taken, by the mix");
 }
 
 #[test]
