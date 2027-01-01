@@ -251,7 +251,7 @@ fn length_secs(doc: &Document, m: &Module) -> f64 {
 }
 
 /// A module's rate in Hz.
-fn rate(doc: &Document, m: &Module) -> f64 {
+pub(crate) fn rate(doc: &Document, m: &Module) -> f64 {
     if sat_modules::synced(m) { 1.0 / length_secs(doc, m) } else { value(doc, m, "rate") as f64 }
 }
 

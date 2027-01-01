@@ -7,6 +7,7 @@ use sat_doc::*;
 use sat_theme::{Rgba, Theme};
 use vello::kurbo::{Point, Rect};
 
+use crate::blockrow::{BlockAt, BlockBox, RegionBox};
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Painter, TextStyle};
 use crate::session::{Col, SessionHit, SessionView};
@@ -66,6 +67,11 @@ pub struct ArrangeState {
     pub active_point: Option<(LaneId, usize)>,
     /// Selected breakpoints: a lane and point indices.
     pub auto_sel: Option<(LaneId, Vec<usize>)>,
+    /// Selected blocks in the module rows.
+    pub blocks: Vec<BlockAt>,
+    /// Where a click in an empty stretch of a module's row was: what is
+    /// pasted lands there.
+    pub block_point: Option<(ModuleId, Ticks)>,
     /// The box being dragged to select breakpoints.
     pub auto_box: Option<Rect>,
     /// Vertical zoom: height of a track's clip row, in px.
@@ -95,6 +101,8 @@ pub enum RowSize {
     Track(TrackId),
     /// An automation lane.
     Lane(LaneId),
+    /// A module's row.
+    Module(ModuleId),
 }
 
 /// What a name being typed in the arrangement belongs to.
@@ -121,6 +129,7 @@ impl ArrangeState {
         let (lo, hi) = size_range(kind);
         let key = match kind {
             RowKind::Lane(id) => RowSize::Lane(id),
+            RowKind::Module(id) => RowSize::Module(id),
             _ => RowSize::Track(track),
         };
         let default = if kind == RowKind::Track { self.track_h } else { row_height(kind) };
@@ -198,6 +207,7 @@ pub fn size_range(kind: RowKind) -> (f64, f64) {
         RowKind::Track => TRACK_H_RANGE,
         RowKind::Group => (MIN_ROW_H, TRACK_H_RANGE.1),
         RowKind::Return | RowKind::Vca | RowKind::Master | RowKind::Lane(_) => (MIN_ROW_H, TRACK_H_RANGE.1),
+        RowKind::Module(_) => (20.0, TRACK_H_RANGE.1),
     }
 }
 
@@ -267,6 +277,8 @@ impl Default for ArrangeState {
             hidden_lanes: BTreeSet::new(),
             active_point: None,
             auto_sel: None,
+            blocks: Vec::new(),
+            block_point: None,
             auto_box: None,
             track_h: TRACK_H,
             launcher: true,
@@ -319,6 +331,8 @@ pub enum RowKind {
     Master,
     /// An automation lane under a track.
     Lane(LaneId),
+    /// The blocks a module of the track works in.
+    Module(ModuleId),
 }
 
 /// One laid-out row.
@@ -358,6 +372,7 @@ impl Row {
     pub fn size(&self) -> RowSize {
         match self.kind {
             RowKind::Lane(id) => RowSize::Lane(id),
+            RowKind::Module(id) => RowSize::Module(id),
             _ => RowSize::Track(self.track),
         }
     }
@@ -491,6 +506,19 @@ pub enum Hit {
         /// Its index in the lane.
         index: usize,
     },
+    /// A block in a module's row.
+    Block(BlockAt),
+    /// The left or right edge of a block: drag to make it longer or shorter.
+    BlockEdge {
+        /// The block.
+        at: BlockAt,
+        /// The right edge (else the left).
+        right: bool,
+    },
+    /// A module's row without a block there, at a tick.
+    BlockRow(ModuleId, Ticks),
+    /// A module row header's ×: no row, so that it is always on.
+    RowRemove(ModuleId),
     /// Empty space in an automation lane (a return's or master's row may
     /// have no lane yet: it drives the track's gain).
     AutoLane {
@@ -557,6 +585,10 @@ pub struct ArrangeLayout {
     pub add_track: Rect,
     /// Width of a scene's column.
     pub slot_w: f64,
+    /// The regions behind the module rows.
+    pub regions: Vec<RegionBox>,
+    /// Visible blocks in the module rows.
+    pub blocks: Vec<BlockBox>,
     /// Visible automation lanes.
     pub autos: Vec<AutoBox>,
     /// The clip launcher beside the timeline, when shown (below the ruler).
@@ -679,6 +711,7 @@ fn row_height(kind: RowKind) -> f64 {
         RowKind::Group => 30.0,
         RowKind::Return | RowKind::Vca | RowKind::Master => 30.0,
         RowKind::Lane(_) => 42.0,
+        RowKind::Module(_) => 26.0,
     }
 }
 
@@ -754,6 +787,12 @@ impl ArrangeLayout {
             rows.push(Row { track: t, kind, y, h, depth: depth(t), clip_h });
             y += h;
             if matches!(kind, RowKind::Track | RowKind::Group) && !st.hidden_lanes.contains(&t) {
+                for m in crate::blockrow::rows(doc, t) {
+                    let k = RowKind::Module(m);
+                    let h = st.height(t, k);
+                    rows.push(Row { track: t, kind: k, y, h, depth: depth(t), clip_h: h });
+                    y += h;
+                }
                 for l in crate::automation::track_lanes(doc, t) {
                     {
                         let k = RowKind::Lane(l.id);
@@ -777,6 +816,8 @@ impl ArrangeLayout {
             back_all: Rect::new(gutter.x0, top, gutter.x1, top + RULER_H),
             add_track: Rect::new(bounds.x0, top, hx, top + RULER_H),
             slot_w,
+            regions: Vec::new(),
+            blocks: Vec::new(),
             autos: Vec::new(),
             launcher,
             section_lane: Rect::new(ruler.x0, ruler.y0, ruler.x1, ruler.y0 + SECTION_H),
@@ -845,6 +886,13 @@ impl ArrangeLayout {
                     });
                 }
             }
+        }
+        for r in layout.rows.iter().filter(|_| st.timeline) {
+            let RowKind::Module(m) = r.kind else { continue };
+            let rect = Rect::new(timeline.x0, r.y, timeline.x1, r.y + r.h - 1.0);
+            let (regions, blocks) = crate::blockrow::boxes(doc, &layout, r.track, m, rect);
+            layout.regions.extend(regions);
+            layout.blocks.extend(blocks);
         }
         layout.autos = layout
             .rows
@@ -1078,6 +1126,12 @@ impl ArrangeLayout {
         if let Some(k) = self.takes.iter().rev().find(|k| k.rect.contains(pt)) {
             return Hit::Take { placement: k.placement, clip: k.clip, take: k.take, at: self.tick_at(pt.x) - k.origin };
         }
+        if let Some(b) = self.blocks.iter().rev().find(|b| b.rect.contains(pt)) {
+            return match crate::blockrow::edge_at(b, pt.x) {
+                Some(right) => Hit::BlockEdge { at: b.at, right },
+                None => Hit::Block(b.at),
+            };
+        }
         if let Some(a) = self.autos.iter().find(|a| a.rect.contains(pt)) {
             if let Some(lane) = a.lane
                 && let Some(index) = a.points.iter().position(|q| (*q - pt).hypot() <= POINT_GRAB)
@@ -1111,10 +1165,15 @@ impl ArrangeLayout {
                     return hit;
                 }
             }
-            if let (true, RowKind::Lane(id)) = (inside(hc.lane_remove), row.kind) {
-                return Hit::LaneRemove(id);
+            match row.kind {
+                RowKind::Lane(id) if inside(hc.lane_remove) => return Hit::LaneRemove(id),
+                RowKind::Module(id) if inside(hc.lane_remove) => return Hit::RowRemove(id),
+                _ => {}
             }
             return Hit::Header(t);
+        }
+        if let (true, RowKind::Module(m)) = (self.timeline.contains(pt), row.kind) {
+            return Hit::BlockRow(m, self.tick_at(pt.x));
         }
         if self.timeline.contains(pt) {
             return Hit::Lane(row.track, self.tick_at(pt.x));
@@ -1206,6 +1265,7 @@ pub fn header_controls(row: &Row, headers: Rect) -> HeaderControls {
             hc.lane_add = icon(2.0, y0 + row.h / 2.0);
             hc.lane_remove = icon(3.0, y0 + row.h / 2.0);
         }
+        RowKind::Module(_) => hc.lane_remove = icon(3.0, y0 + row.h / 2.0),
     }
     hc
 }
@@ -1564,14 +1624,14 @@ fn draw_row(
     let tc = th.track(t.color.0);
     let hr = Rect::new(l.headers.x0, row.y, l.headers.x1, row.y + row.h);
     let lane = Rect::new(l.gutter.x1, row.y, l.timeline.x1, row.y + row.h);
-    let selected = st.selected_track == Some(row.track) && !matches!(row.kind, RowKind::Lane(_));
+    let selected = st.selected_track == Some(row.track) && !matches!(row.kind, RowKind::Lane(_) | RowKind::Module(_));
     let hc = header_controls(row, l.headers);
     let (one, two) = row.lines();
     let rails = rails(th, doc, row.track);
     // past the rails: a number or a chevron, then the name
     let mark = hr.x0 + 4.0 + RAIL_W * rails.len().saturating_sub(1) as f64;
     let name_x = mark + 22.0;
-    let is_lane = matches!(row.kind, RowKind::Lane(_));
+    let is_lane = matches!(row.kind, RowKind::Lane(_) | RowKind::Module(_));
     p.rect(hr, if selected { c.text_max.mix(c.bg_surface, 0.07) } else { c.bg_surface });
 
     let name = st.typing(Rename::Track(t.id)).unwrap_or_else(|| t.name.clone());
@@ -1625,6 +1685,7 @@ fn draw_row(
             let name = if row.kind == RowKind::Master { "master" } else { &name };
             p.text_fit(name_x, one, name, &style, name_w(hc.mute.or(hc.volume)));
         }
+        RowKind::Module(_) => {}
         RowKind::Lane(id) => {
             let name = doc.lanes.get(&id).map_or_else(String::new, |x| crate::automation::lane_name(doc, &x.target));
             let st = TextStyle::mono(10.5, c.text_secondary);
@@ -1642,6 +1703,14 @@ fn draw_row(
         }
     }
 
+    if let RowKind::Module(id) = row.kind {
+        let name = doc.modules.get(&id).map_or("", |m| m.name.as_str());
+        p.text_fit(name_x, hr.center().y, name, &TextStyle::sans(11.5, c.text_primary), name_w(hc.lane_remove));
+        if let Some(r) = hc.lane_remove.filter(|_| crate::blockrow::can_close(doc, id)) {
+            icons::draw(p, Icon::Close, Rect::from_center_size(r.center(), (10.0, 10.0)), c.text_secondary);
+        }
+    }
+
     // what every kind of track shares: its icons, numbers and level
     if !is_lane {
         let muted = t.mixer.mute;
@@ -1649,7 +1718,8 @@ fn draw_row(
         icon_button(p, th, hc.mute, speaker, muted.then_some(c.accent_danger));
         icon_button(p, th, hc.solo, Icon::Headphones, t.mixer.solo.then_some(th.source));
         icon_button(p, th, hc.arm, if t.armed { Icon::Record } else { Icon::Ring }, t.armed.then_some(c.accent_danger));
-        let lanes = crate::automation::has_lanes(doc, t.id) && !st.hidden_lanes.contains(&t.id);
+        let lanes = (crate::automation::has_lanes(doc, t.id) || !crate::blockrow::rows(doc, t.id).is_empty())
+            && !st.hidden_lanes.contains(&t.id);
         icon_button(p, th, hc.auto, Icon::Pulse, lanes.then_some(c.accent_primary));
         number(p, th, hc.volume, &crate::controls::fmt_db(t.mixer.gain_db), true);
         number(p, th, hc.pan, &fmt_pan(t.mixer.pan), t.mixer.pan != 0.0);
@@ -1681,6 +1751,14 @@ fn draw_row(
             });
         }
         RowKind::Track => {}
+        RowKind::Module(m) => {
+            p.clip(lane.intersect(l.timeline), |p| {
+                crate::blockrow::draw(p, th, doc, st, l, m);
+                if let Some((_, t)) = st.block_point.filter(|x| x.0 == m) {
+                    p.vline(l.x_of(t), row.y, row.y + row.h, c.accent_primary);
+                }
+            });
+        }
         _ => {
             if let Some(a) = l.autos.iter().find(|a| (a.rect.y0 - row.y).abs() < 0.5) {
                 p.clip(lane.intersect(l.timeline), |p| draw_automation(p, th, doc, st, a));
@@ -1821,6 +1899,23 @@ fn draw_launcher(
                             p.clip(env, |p| {
                                 draw_envelopes(p, doc, clip, env, |ct| env.x0 + ct / len * env.width(), 0.0, len, ink)
                             });
+                        }
+                    }
+                }
+                RowKind::Module(m) => {
+                    // where the module works in each slot's region
+                    for (i, (scene, _)) in l.scene_heads.iter().enumerate() {
+                        let Some(cell) = l.slot_rect(row, i) else { continue };
+                        let Some(clip) = doc.slots.get(&(*scene, row.track)).and_then(|id| doc.clips.get(id)) else {
+                            continue;
+                        };
+                        let on = session.plays(Col::Track(row.track), Some(*scene), clip.id);
+                        let col = th.track(clip.color.0).mix(c.bg_base, if on { 1.0 } else { 0.5 });
+                        let k = cell.width() / clip.length.0.max(1) as f64;
+                        for b in clip.blocks.get(&m).into_iter().flatten() {
+                            let (x0, x1) = (b.start.0 as f64 * k, b.end().0 as f64 * k - 1.0);
+                            let y = cell.center().y;
+                            p.rect(Rect::new(cell.x0 + x0, y - 4.0, cell.x0 + x1.max(x0 + 1.0), y + 4.0), col);
                         }
                     }
                 }
