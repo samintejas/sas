@@ -319,11 +319,6 @@ impl Document {
         }
     }
 
-    /// The cable feeding a clip's dock inlet, if it is wired.
-    pub fn inlet_cable(&self, clip: ClipId) -> Option<&Cable> {
-        self.cables.values().find(|c| c.to == Endpoint::Inlet(clip))
-    }
-
     /// The modules of `track`'s source zone whose notes feed its instrument:
     /// cabled into a `notes` input of its instrument zone, in cable order.
     pub fn note_feeds(&self, track: TrackId) -> Vec<ModuleId> {
@@ -331,8 +326,7 @@ impl Document {
         let (Some(src), Some(ins)) = (t.source_zone, t.instrument_zone) else { return Vec::new() };
         let mut out: Vec<ModuleId> = Vec::new();
         for k in self.cables_on(ins) {
-            if let Endpoint::Port(p) = &k.to
-                && p.port == "notes"
+            if k.to.port == "notes"
                 && self.modules.get(&k.from.module).is_some_and(|m| m.zone == src)
                 && !out.contains(&k.from.module)
             {

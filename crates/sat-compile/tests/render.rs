@@ -1260,7 +1260,7 @@ fn cables_back_in_a_voice_patch_feed_back_a_sample_late() {
     cable(&mut s.h, vca, "out", mix, "2");
     let back = sat_modules::feedback_cables(s.h.doc(), g);
     assert_eq!(back.len(), 1);
-    assert_eq!(s.h.doc().cables[&back[0]].to, Endpoint::Port(PortRef::new(mix, "2")));
+    assert_eq!(s.h.doc().cables[&back[0]].to, PortRef::new(mix, "2"));
     let (patch, _) = sat_compile::build_patch(s.h.doc(), g).unwrap();
     assert_eq!(patch.feedback.len(), 1);
     assert!(patch.mods.len() >= 7, "nothing in the cycle is left out");
@@ -1402,7 +1402,7 @@ fn oscillators_play_built_in_and_own_wavetables() {
     let (ops, ids) = ins::default_patch_ops(grid, &[]);
     s.h.apply("patch", ops).unwrap();
     let (osc, op) = sat_modules::add_module(s.h.doc(), grid, ins::WAVETABLE, (196.0, 300.0));
-    let from = Endpoint::Port(PortRef::new(ids[2], "in"));
+    let from = PortRef::new(ids[2], "in");
     let old = s.h.doc().cables.values().find(|k| k.to == from).unwrap().id;
     let link = Op::Connect { id: CableId::new(), from: PortRef::new(osc, "out"), to: from };
     s.h.apply("wavetable", [op, Op::Disconnect { id: old }, link]).unwrap();
@@ -1832,7 +1832,7 @@ fn forty_clips_each_play_a_euclid_of_their_own() {
     };
     for i in 0..40 {
         let new = ClipId::new();
-        s.h.apply("copy", [Op::DuplicateClip { src: s.bass_clip, id: new, cable: None }, place(new, i)]).unwrap();
+        s.h.apply("copy", [Op::DuplicateClip { src: s.bass_clip, id: new }, place(new, i)]).unwrap();
         let own = sat_modules::clip_sources(s.h.doc(), new)[0];
         // every other one is silent: its own knob, not the others'
         if i % 2 == 1 {
@@ -1894,7 +1894,7 @@ fn a_track_has_as_many_clocks_and_modules_as_it_is_given() {
     // the voice through a hundred more modules, each as it comes
     let before = render(s.h.doc(), 24_000);
     let out = ids.iter().copied().find(|m| s.h.doc().modules[m].kind == ins::VOICE_OUT).unwrap();
-    let from = s.h.doc().cables_on(g).find(|k| k.to == Endpoint::Port(PortRef::new(out, "in"))).unwrap().from.clone();
+    let from = s.h.doc().cables_on(g).find(|k| k.to == PortRef::new(out, "in")).unwrap().from.clone();
     let mut at = from;
     for i in 0..100 {
         let (m, op) = sat_modules::add_module(s.h.doc(), g, ins::ATTEN, (300.0 + i as f32, 0.0));
@@ -1927,14 +1927,14 @@ fn an_input_reads_the_cable_of_the_clip_that_plays() {
         let ops = sat_modules::patch(h.doc(), &a, &b, None).unwrap();
         h.apply("cable", ops).unwrap();
     };
-    let into = Endpoint::Port(PortRef::new(out, "in"));
+    let into = PortRef::new(out, "in");
     let from = s.h.doc().cables_on(g).find(|k| k.to == into).unwrap().from.clone();
     cable(&mut s.h, from, PortRef::new(vca, "in"));
     cable(&mut s.h, PortRef::new(vca, "out"), PortRef::new(out, "in"));
     // two clips, a bar each: one sends its euclid's gate there, the other
     // its velocity
     let second = ClipId::new();
-    s.h.apply("copy", [Op::DuplicateClip { src: s.bass_clip, id: second, cable: None }]).unwrap();
+    s.h.apply("copy", [Op::DuplicateClip { src: s.bass_clip, id: second }]).unwrap();
     for (i, (clip, port)) in [(s.bass_clip, "gate"), (second, "vel")].into_iter().enumerate() {
         let (eu, op) = sat_modules::add_module(s.h.doc(), src, EUCLID, (0.0, 400.0));
         let on = [set(eu, "steps", 16.0), set(eu, "hits", 16.0), set(eu, "gate", 1.0), set(eu, "vel", 0.0)];
@@ -1949,7 +1949,7 @@ fn an_input_reads_the_cable_of_the_clip_that_plays() {
         };
         s.h.apply("place", [place]).unwrap();
     }
-    let to = Endpoint::Port(PortRef::new(vca, "cv"));
+    let to = PortRef::new(vca, "cv");
     assert_eq!(s.h.doc().cables_on(g).filter(|k| k.to == to).count(), 2);
     // the gate opens it; a velocity of nothing shuts it
     let bar = 4 * 24_000;
@@ -2144,9 +2144,7 @@ fn sounds_meet_in_a_mix_on_the_way_into_the_effects() {
     set(&mut s.h, voice, "pan", -0.8);
     let synth = play(&s.h);
     let low = plugged(&mut s.h, g, ins::BASS_808, (0.0, 600.0));
-    let into = |h: &History, m| {
-        h.doc().cables.values().filter(|k| matches!(&k.to, Endpoint::Port(p) if p.module == m)).count()
-    };
+    let into = |h: &History, m| h.doc().cables.values().filter(|k| k.to.module == m).count();
     let mix = s.h.doc().modules_on(fxz).find(|m| m.kind == fx::MERGE).expect("a mix").id;
     assert_eq!((into(&s.h, fin), into(&s.h, mix)), (1, 2));
     let both = play(&s.h);

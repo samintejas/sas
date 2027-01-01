@@ -88,12 +88,11 @@ pub fn trimmed(doc: &Document, from: Span, clip: &Clip, right: bool, delta: i64,
 pub fn copy_ops(doc: &Document, p: &Placement, span: Span) -> Option<(ClipId, PlacementId, Vec<Op>)> {
     doc.clips.get(&p.clip)?;
     let id = ClipId::new();
-    let cable = doc.inlet_cable(p.clip).map(|_| sat_doc::CableId::new());
     let pid = PlacementId::new();
     // the copy keeps the clip's name, as in other DAWs
     let name = doc.clips[&p.clip].name.clone();
     let ops = vec![
-        Op::DuplicateClip { src: p.clip, id, cable },
+        Op::DuplicateClip { src: p.clip, id },
         Op::UpdateClip { id, props: sat_doc::ClipProps { name: Some(name), ..Default::default() } },
         Op::AddPlacement { id: pid, clip: id, start: span.start, offset: span.offset, length: span.length },
     ];
@@ -862,7 +861,7 @@ mod tests {
         for l in &lanes {
             let clip = d.auto_clips(&l.target).next().expect("a clip per lane");
             assert!(d.auto_slots.values().any(|x| *x == clip.id), "in its lane's slot");
-            assert!(d.inlet_cable(clip.id).is_none(), "plays no notes");
+            assert!(sat_modules::clip_sources(d, clip.id).is_empty(), "plays no notes");
             assert!(!d.clips_on(track).any(|x| x.id == clip.id), "not one of the track's note clips");
         }
         let pts = d.auto_clips(&lane.target).next().unwrap().auto_points().unwrap();

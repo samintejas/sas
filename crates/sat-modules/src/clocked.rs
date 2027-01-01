@@ -7,7 +7,7 @@
 //! processors after them reshape the steps as they do on the grid.
 
 use sat_doc::sat_time::Ticks;
-use sat_doc::{ClipId, Document, Endpoint, ModuleId, Note, PortRef};
+use sat_doc::{ClipId, Document, ModuleId, Note, PortRef};
 
 use crate::{EUCLID, PortKind, PortSpec, TURING, macros, notefx, spec};
 
@@ -26,7 +26,7 @@ pub fn takes_clock(kind: &str) -> bool {
 
 /// What is cabled into input `port` ([`CLOCK`], [`RESET`]) of `module`.
 pub fn pulses(doc: &Document, module: ModuleId, port: &str) -> Option<PortRef> {
-    let to = Endpoint::Port(PortRef::new(module, port));
+    let to = PortRef::new(module, port);
     doc.cables.values().find(|k| k.to == to).map(|k| k.from.clone())
 }
 

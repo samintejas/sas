@@ -27,9 +27,6 @@ pub enum OpError {
     /// Moving a group into itself.
     #[error("a group cannot contain itself")]
     Cycle,
-    /// A dock inlet already has a path wired to it.
-    #[error("clip inlet already wired")]
-    InletTaken,
     /// The tempo or meter lane would be invalid.
     #[error(transparent)]
     Time(#[from] sat_time::TimeError),
@@ -128,8 +125,8 @@ pub enum Op {
     MoveModule { id: ModuleId, pos: (f32, f32) },
     /// Sets where a zone's positions count from (see [`Zone::at`]).
     PlaceZone { id: ZoneId, at: Option<(f32, f32)> },
-    /// Wires an output port to a port or a dock inlet on the same grid.
-    Connect { id: CableId, from: PortRef, to: Endpoint },
+    /// Wires an output port to an input port.
+    Connect { id: CableId, from: PortRef, to: PortRef },
     /// Removes a cable.
     Disconnect { id: CableId },
     /// Adds a sound file to the audio pool.
@@ -173,13 +170,13 @@ pub enum Op {
     SetCurves { id: CurveId, curves: NoteCurves },
     /// Adds a clip (a dock slot) to a track.
     AddClip { id: ClipId, track: TrackId, name: String, color: Color, length: Ticks, looped: bool, seed: u64 },
-    /// Removes a clip, its inlet cable, patterns, placements and slots.
+    /// Removes a clip, its patterns, placements and slots.
     RemoveClip { id: ClipId },
     /// Changes a clip's properties.
     UpdateClip { id: ClipId, props: ClipProps },
     /// Copies a clip, with its own copy of its note modules, their patterns
     /// and cables. It plays the same phrase (see [`crate::Clip::dice`]).
-    DuplicateClip { src: ClipId, id: ClipId, cable: Option<CableId> },
+    DuplicateClip { src: ClipId, id: ClipId },
     /// Turns a source module on or off in a clip (see [`crate::Clip::sources`]).
     SetClipSource { clip: ClipId, module: ModuleId, on: bool },
     /// Gives a note module nobody owns to a clip (see [`Module::clip`]), or
@@ -401,7 +398,7 @@ fn drop_module(d: &mut Document, m: ModuleId) {
     d.groups.retain(|_, g| !g.members.is_empty());
     d.mod_routes.retain(|_, r| r.from.module != m && r.module != m);
     d.mod_routes.update_where(|r| r.via.as_ref().is_some_and(|v| v.module == m), |r| r.via = None);
-    d.cables.retain(|_, c| c.from.module != m && !matches!(&c.to, Endpoint::Port(p) if p.module == m));
+    d.cables.retain(|_, c| c.from.module != m && c.to.module != m);
     d.patterns.retain(|(pm, _), _| *pm != m);
     d.lanes.retain(|_, l| !matches!(&l.target, ParamTarget::Module { module, .. } if *module == m));
     d.midi_map.retain(|_, t| !matches!(t, ParamTarget::Module { module, .. } if *module == m));
@@ -431,7 +428,6 @@ fn drop_module(d: &mut Document, m: ModuleId) {
 }
 
 fn drop_clip(d: &mut Document, c: ClipId) {
-    d.cables.retain(|_, k| k.to != Endpoint::Inlet(c));
     d.patterns.retain(|(_, pc), _| *pc != c);
     // the notes go with the clip
     let own: Vec<ModuleId> = d.notes_of(c).map(|m| m.id).collect();
@@ -881,47 +877,27 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                 return Err(exists("cable", id));
             }
             let grid = d.modules.get(&from.module).ok_or_else(|| nf("module", from.module))?.zone;
-            match &to {
-                Endpoint::Port(p) => {
-                    let g2 = d.modules.get(&p.module).ok_or_else(|| nf("module", p.module))?.zone;
-                    if !d.route_reaches(grid, g2) && !d.backward(grid, g2) {
-                        return Err(OpError::NotAllowed(
-                            "a cable runs within a zone, forward to the track's fx or back from it",
-                        ));
-                    }
-                    let clip = |m: ModuleId| d.modules[&m].clip;
-                    if let (Some(a), Some(b)) = (clip(from.module), clip(p.module))
-                        && a != b
-                    {
-                        return Err(OpError::NotAllowed("a clip's note modules are its own"));
-                    }
-                    // in a voice patch it can: the cable feeds back a sample late
-                    let patch = d.zones.get(&grid).is_some_and(|z| z.kind == ZoneKind::Instrument);
-                    if p.module == from.module && (!patch || p.port == "notes") {
-                        return Err(OpError::NotAllowed("a module cannot feed itself"));
-                    }
-                }
-                Endpoint::Inlet(c) => {
-                    let clip = d.clips.get(c).ok_or_else(|| nf("clip", c))?;
-                    if d.tracks[&clip.track].source_zone != Some(grid) {
-                        return Err(OpError::NotAllowed("inlets are on the clip's own source grid"));
-                    }
-                    if d.inlet_cable(*c).is_some() {
-                        return Err(OpError::InletTaken);
-                    }
-                    if clip.is_auto() {
-                        return Err(OpError::NotAllowed("an automation clip has no inlet"));
-                    }
-                }
+            // a cable across zones belongs to the zone it feeds
+            let zone = d.modules.get(&to.module).ok_or_else(|| nf("module", to.module))?.zone;
+            if !d.route_reaches(grid, zone) && !d.backward(grid, zone) {
+                return Err(OpError::NotAllowed(
+                    "a cable runs within a zone, forward to the track's fx or back from it",
+                ));
+            }
+            let clip = |m: ModuleId| d.modules[&m].clip;
+            if let (Some(a), Some(b)) = (clip(from.module), clip(to.module))
+                && a != b
+            {
+                return Err(OpError::NotAllowed("a clip's note modules are its own"));
+            }
+            // in a voice patch it can: the cable feeds back a sample late
+            let patch = d.zones.get(&grid).is_some_and(|z| z.kind == ZoneKind::Instrument);
+            if to.module == from.module && (!patch || to.port == "notes") {
+                return Err(OpError::NotAllowed("a module cannot feed itself"));
             }
             if d.cables.values().any(|c| c.from == from && c.to == to) {
                 return Err(OpError::NotAllowed("already connected"));
             }
-            // a cable across zones belongs to the zone it feeds
-            let zone = match &to {
-                Endpoint::Port(p) => d.modules[&p.module].zone,
-                Endpoint::Inlet(_) => grid,
-            };
             d.cables.insert(id, Cable { id, zone, from, to });
             Structure
         }
@@ -1119,24 +1095,13 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             }
             if structural { Structure } else { Cosmetic }
         }
-        Op::DuplicateClip { src, id, cable } => {
+        Op::DuplicateClip { src, id } => {
             if d.clips.contains_key(&id) {
                 return Err(exists("clip", id));
             }
             let mut c = d.clips.get(&src).ok_or_else(|| nf("clip", src))?.clone();
             c.id = id;
             c.name = format!("{} copy", c.name);
-            let feed = d.inlet_cable(src).cloned();
-            match (feed, cable) {
-                (Some(f), Some(cid)) => {
-                    if d.cables.contains_key(&cid) {
-                        return Err(exists("cable", cid));
-                    }
-                    d.cables.insert(cid, Cable { id: cid, zone: f.zone, from: f.from, to: Endpoint::Inlet(id) });
-                }
-                (Some(_), None) => return Err(OpError::NotAllowed("a wired clip's copy needs a cable id")),
-                (None, _) => {}
-            }
             let pats: Vec<(ModuleId, crate::model::Pattern)> =
                 d.patterns.iter().filter(|((_, pc), _)| *pc == src).map(|((m, _), p)| (*m, p.clone())).collect();
             for (m, p) in pats {
@@ -1470,7 +1435,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                         "an automation clip drives its own track's gain, pan, a send, a macro or a module parameter",
                     ));
                 }
-                if c.audio.is_some() || d.inlet_cable(clip).is_some() || !c.sources.is_empty() {
+                if c.audio.is_some() || !c.sources.is_empty() {
                     return Err(OpError::NotAllowed("an automation clip plays no notes or audio"));
                 }
             }
