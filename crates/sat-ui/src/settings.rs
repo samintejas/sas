@@ -390,7 +390,7 @@ pub const KEYS: [(&str, &str); 29] = [
     ("b", "draw or select notes"),
     ("ctrl e", "split regions"),
     ("ctrl j", "consolidate into one region"),
-    ("ctrl c  x  v", "copy, cut, paste regions"),
+    ("ctrl c  x  v", "copy, cut, paste"),
     ("ctrl d", "duplicate (shift: time)"),
     ("alt d", "duplicate linked"),
     ("m  s", "mute / solo the track"),

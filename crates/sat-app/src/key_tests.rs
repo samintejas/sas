@@ -240,3 +240,39 @@ fn the_piano_roll_follows_small_trackpad_steps() {
     wheel(&mut app, CTRL, 0.0, 200.0);
     assert!(app.roll_geom.as_ref().unwrap().layout.px_per_tick > px);
 }
+
+#[test]
+fn notes_are_copied_cut_pasted_and_duplicated() {
+    let mut app = app();
+    let zone = app.history.doc().modules.values().find(|m| m.kind == sat_modules::PIANO_ROLL).unwrap().zone;
+    let t = app.track_of_zone(zone).unwrap();
+    app.select_track(t);
+    app.open_editor();
+    app.lay_out(SIZE.0, SIZE.1);
+    app.panel_focus = true;
+    let grid = app.roll.snap.unwrap();
+    let one = Note { start: Ticks::ZERO, len: grid, pitch: 60, velocity: 0.8, chance: 1.0, expr: Default::default() };
+    app.write_notes("one note", Edited { notes: vec![one], selected: vec![0] });
+    app.lay_out(SIZE.0, SIZE.1);
+    let starts = |app: &App| app.roll_target().unwrap().2.iter().map(|n| n.start.0 / grid.0).collect::<Vec<_>>();
+    app.cursor = Point::ZERO;
+    ch(&mut app, CTRL, "d");
+    ch(&mut app, CTRL, "d");
+    assert_eq!(starts(&app), [0, 1, 2]);
+    // the last one is selected: cut it, and paste it by the pointer
+    ch(&mut app, CTRL, "x");
+    assert_eq!(starts(&app), [0, 1]);
+    let l = app.roll_geom.as_ref().unwrap().layout.clone();
+    app.cursor = Point::new(l.x_of(Ticks(grid.0 * 5)) + 1.0, l.grid.center().y);
+    // also right after a click elsewhere
+    app.panel_focus = false;
+    ch(&mut app, CTRL, "v");
+    assert_eq!(starts(&app), [0, 1, 5]);
+    // with the pointer elsewhere, behind what is selected
+    app.panel_focus = true;
+    app.cursor = Point::ZERO;
+    ch(&mut app, CTRL, "v");
+    assert_eq!(starts(&app), [0, 1, 5, 6]);
+    app.undo(false);
+    assert_eq!(starts(&app), [0, 1, 5]);
+}

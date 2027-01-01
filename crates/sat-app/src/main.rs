@@ -1255,6 +1255,8 @@ struct App {
     context: Option<(ContextMenu, Target)>,
     /// Placements copied or cut in the arrangement.
     clipboard: arrange_edit::Clipboard,
+    /// Notes copied or cut in the piano roll.
+    note_clipboard: roll_edit::Copied,
     /// Copied blocks.
     block_clipboard: sat_ui::blockrow::BlockClipboard,
     /// A breakpoint being dragged: its lane, index, and the lane's points when the drag began.
@@ -1424,6 +1426,7 @@ impl App {
             scene_drag: None,
             context: None,
             clipboard: Default::default(),
+            note_clipboard: Default::default(),
             block_clipboard: Default::default(),
             auto_drag: None,
             panel_focus: false,
@@ -1550,6 +1553,8 @@ impl App {
         }
         self.track_focus = false;
         self.slot_focus = None;
+        // (their curves are the old song's)
+        self.note_clipboard = Default::default();
         self.mixer_scroll = 0.0;
         self.levels = Levels::new();
         self.roll = RollView {
@@ -3577,6 +3582,45 @@ impl App {
         }
     }
 
+    /// Ctrl+V pastes the copied notes: at the grid line by the pointer when
+    /// that is over the notes (also when the keys go elsewhere), else behind
+    /// the selected notes, or where they came from.
+    fn paste_notes(&mut self, key: &Key) -> bool {
+        let ctrl = self.mods.control_key() || self.mods.super_key();
+        if !ctrl
+            || self.mods.shift_key()
+            || self.mods.alt_key()
+            || !matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("v"))
+            || self.panel != PanelView::Clip
+            || self.roll_drag.is_some()
+            || self.note_clipboard.is_empty()
+        {
+            return false;
+        }
+        let Some(g) = self.roll_geom.as_ref() else { return false };
+        let over = g.layout.grid.contains(self.cursor).then(|| g.layout.tick_at(self.cursor.x));
+        if over.is_none() && !self.panel_focus {
+            return false;
+        }
+        let Some((_, _, notes, len)) = self.roll_target() else { return false };
+        let at = match over {
+            Some(t) => roll_edit::snap_floor(t, self.roll.snap),
+            None if self.roll.selected.is_empty() => self.note_clipboard.from,
+            None => roll_edit::Copied::of(&notes, &self.roll.selected, self.roll.snap).behind(),
+        };
+        let e = self.note_clipboard.paste(&notes, at, len);
+        self.add_notes("paste notes", e);
+        true
+    }
+
+    /// Writes notes that were copied in, or says that there was no room.
+    fn add_notes(&mut self, label: &str, e: Option<Edited>) {
+        match e {
+            Some(e) => self.write_notes(label, e),
+            None => self.say("no room for the notes there: make the region longer".into()),
+        }
+    }
+
     /// Keys for the piano roll; returns whether the key was used.
     fn roll_key(&mut self, key: &Key) -> bool {
         if self.panel != PanelView::Clip || self.roll_drag.is_some() || self.mods.alt_key() || !self.panel_focus {
@@ -3609,6 +3653,18 @@ impl App {
                 self.write_notes("move notes", roll_edit::move_by(&notes, &sel, step, 0, len));
             }
             Key::Named(NamedKey::Escape) => self.roll.selected.clear(),
+            Key::Character(c)
+                if ctrl && !sel.is_empty() && (c.eq_ignore_ascii_case("c") || c.eq_ignore_ascii_case("x")) =>
+            {
+                self.note_clipboard = roll_edit::Copied::of(&notes, &sel, self.roll.snap);
+                if c.eq_ignore_ascii_case("x") {
+                    self.write_notes("cut notes", roll_edit::delete(&notes, &sel));
+                }
+            }
+            Key::Character(c) if ctrl && !self.mods.shift_key() && !sel.is_empty() && c.eq_ignore_ascii_case("d") => {
+                let copy = roll_edit::Copied::of(&notes, &sel, self.roll.snap);
+                self.add_notes("duplicate notes", copy.paste(&notes, copy.behind(), len));
+            }
             Key::Character(c) if !ctrl && c.eq_ignore_ascii_case("q") => self.quantize_roll(),
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("a") => self.roll.selected = (0..notes.len()).collect(),
             _ => return false,
@@ -8562,7 +8618,8 @@ impl App {
             self.delete_track(t);
             return self.update_title();
         }
-        if self.section_key(key)
+        if self.paste_notes(key)
+            || self.section_key(key)
             || self.time_key(key)
             || self.zoom_key(key)
             || self.block_key(key)

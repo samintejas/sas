@@ -172,6 +172,8 @@ and loop with it.
 | click empty space (draw tool) | draw a note; keep dragging to set its length |
 | drag a note, its right edge, the velocity lane | move it (time and pitch), resize it, set velocity; the selection moves together |
 | double-click a note, Delete, arrows, Ctrl+A, Esc | delete, delete the selection, nudge by the grid or transpose (Shift: octave), select all, clear |
+| Ctrl+C, Ctrl+X, Ctrl+V | copy or cut the selected notes, paste them at the grid line by the pointer (with the pointer elsewhere: behind the selected notes), in any region |
+| Ctrl+D | duplicate the selected notes right behind themselves |
 | B | switch between the draw and the select tool |
 | select tool, shift-click, the grid button | box-select, add to the selection, change the grid (Alt drags off it) |
 | the quantise button, Q, the quantize page | quantize the selection (all notes when none is selected) to 1/32–1/4 or 1/16 and 1/8 triplets, by a strength, with swing on the off-beats, starts and/or ends, and an optional humanize that loosens timing and velocity afterwards |
