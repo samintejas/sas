@@ -1,31 +1,31 @@
-//! The demo song: a modern rock take on the traditional "House of the
-//! Rising Sun", in A minor at 165 bpm, its tune played by expressive lead
-//! synths, and built from the DAW's own document ops so it opens, plays and
-//! exports like any project. Drop-tuned guitars (plucked strings into two drives and a
-//! cabinet filter) and a big kit in half time trade with a chopped
-//! breakbeat, an 808 and vapor pads. It shows off song sections,
-//! arrangement automation with curves, clip CC lanes, per-note
-//! randomisation, the chord builder, sliced samplers, per-note bends and
-//! pressure, the string, unison and fm oscillators and the wavefolder. The screenshot
-//! tool, the tests and the app all open it.
+//! The demo song: generative modern electronic music in D major at 124 bpm,
+//! built from the DAW's own document ops so it opens, plays and exports like
+//! any project. Little of it is written down: a chord builder holds the
+//! progression, and the pads, the arps and the glassy bells all play from
+//! their own copy of it through arps, chance and velocity modules. A turing
+//! machine scatters sparks over the top, and euclids play the drums, a ring
+//! to each sampler, with the percussion's rings of odd lengths drifting
+//! against the bar. Only the bass, the lead and the builds' rolls are drawn.
+//! The screenshot tool, the tests and the app all open it.
 
 use im::{OrdMap, Vector};
 use sat_doc::sat_time::{PPQ, Ticks};
 use sat_doc::*;
-use sat_modules::chords::{self, Step};
+use sat_modules::chords::{self, CHORD_BUILDER, Step};
 use sat_modules::fx::{
-    CHORUS, COMP, CRUSH, DRIVE, EQ, FILTER_DELAY, FX_FILTER, FX_RECEIVE, FX_SEND, HALL, LIMITER, PHASER, REVERB,
-    TREMOLO, UTILITY,
+    CHORUS, COMP, DRIVE, EQ, FILTER_DELAY, FX_FILTER, FX_RECEIVE, FX_SEND, HALL, LIMITER, PHASER, REVERB, UTILITY,
 };
 use sat_modules::instrument::{
-    ADSR, ATTEN, BASS_808, CV_MIX, FILTER, FM_OP, FOLD, LFO, MIXER, NOTE_IN, SAMPLER, SLEW, STRING, UNISON, VCA, VCO,
-    VOICE_OUT,
+    ADSR, ATTEN, CV_MIX, FILTER, FM_OP, LADDER, LFO, MATH, MIXER, NOTE_IN, NOTE_SPLIT, OUTPUTS, RANDOM, SAMPLER, SLEW,
+    STRING, UNISON, VCA, VCO, VOICE_OUT, WAVETABLE,
 };
+use sat_modules::notefx::{ARP, CHANCE, TRANSPOSE, VELOCITY};
+use sat_modules::{EUCLID, PIANO_ROLL, TURING};
 
-use crate::demo_sounds::{self, pad};
+use crate::demo_sounds;
 
 /// The demo's tempo.
-pub const BPM: f32 = 165.0;
+pub const BPM: f32 = 124.0;
 
 /// Bars → ticks in 4/4.
 pub fn bars(n: i64) -> Ticks {
@@ -52,6 +52,15 @@ fn rnd(note: Note, chance: f32, vel_range: f32, pan_range: f32, gain_range: f32)
 /// A modular patch: modules (kind, position, parameter tweaks) and cables
 /// (from module index, port, to module index, port).
 type Patch<'a> = (&'a [(&'a str, (f32, f32), &'a [(&'a str, f32)])], &'a [(usize, &'a str, usize, &'a str)]);
+
+/// Where a track's clips go: the track, the grid its note modules sit on and
+/// the module of its instrument that takes their notes.
+#[derive(Clone, Copy)]
+struct Seat {
+    track: TrackId,
+    notes: ZoneId,
+    entry: ModuleId,
+}
 
 struct B {
     ops: Vec<Op>,
@@ -81,33 +90,82 @@ impl B {
         id
     }
 
-    /// A track with a source module of `kind` named `src` (none for a track
-    /// of audio clips only). Returns the track, the source and the
-    /// instrument grid.
-    fn track(
-        &mut self,
-        name: &str,
-        color: u8,
-        parent: Option<TrackId>,
-        src: Option<(&str, &str)>,
-    ) -> (TrackId, ModuleId, ZoneId) {
+    /// A track; returns it, its source grid and its instrument grid.
+    fn track(&mut self, name: &str, color: u8, parent: Option<TrackId>) -> (TrackId, ZoneId, ZoneId) {
         let (id, op) = Op::add_track(name, parent, 99);
         let Op::AddTrack { grids, .. } = &op else { unreachable!() };
-        let (sgrid, ins) = (grids.source.unwrap(), grids.instrument.unwrap());
+        let (src, ins) = (grids.source.unwrap(), grids.instrument.unwrap());
         self.ops.push(op);
         self.ops.push(Op::SetTrackColor { id, color: Color(color) });
-        let seq = ModuleId::from_u128(self.fixed_id());
-        if let Some((kind, label)) = src {
-            self.ops.push(Op::AddModule {
-                id: seq,
-                grid: sgrid,
-                kind: kind.into(),
-                name: label.into(),
-                params: sat_modules::default_params(kind),
-                pos: (0.0, 0.0),
-            });
+        (id, src, ins)
+    }
+
+    /// Note modules on `grid`, each feeding the next; returns their ids.
+    fn notes(&mut self, grid: ZoneId, chain: Chain) -> Vec<ModuleId> {
+        let ids: Vec<ModuleId> = chain
+            .iter()
+            .enumerate()
+            .map(|(i, (kind, tweaks))| {
+                let id = ModuleId::from_u128(self.fixed_id());
+                let params = sat_modules::params_with(kind, tweaks);
+                let name = sat_modules::label_of(kind).to_string();
+                let pos = (220.0 * i as f32, 0.0);
+                self.ops.push(Op::AddModule { id, grid, kind: kind.to_string(), name, params, pos });
+                id
+            })
+            .collect();
+        for w in ids.windows(2) {
+            self.cable(w[0], "notes", w[1], "in");
         }
-        (id, seq, ins)
+        ids
+    }
+
+    /// A euclid with a ring for each of `rings`: note, steps, hits, turn,
+    /// velocity and accents.
+    fn rings(&mut self, grid: ZoneId, rings: &[(u8, u8, u8, u8, f32, u8)], swing: f32, then: Chain) -> Vec<ModuleId> {
+        let mut params: Vec<(String, f32)> = vec![(sat_modules::euclid::LANES.into(), rings.len() as f32)];
+        for (i, (note, steps, hits, turn, vel, acc)) in rings.iter().enumerate() {
+            let set = [
+                ("note", *note as f32),
+                ("steps", *steps as f32),
+                ("hits", *hits as f32),
+                ("rot", *turn as f32),
+                ("vel", *vel),
+                ("acc", *acc as f32),
+                ("swing", swing),
+            ];
+            params.extend(set.map(|(k, v)| (sat_modules::euclid::key(i, k), v)));
+        }
+        let params: Vec<(&str, f32)> = params.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        let chain: Vec<(&str, &[(&str, f32)])> =
+            std::iter::once((EUCLID, &params[..])).chain(then.iter().copied()).collect();
+        self.notes(grid, &chain)
+    }
+
+    /// A note split with a sampler behind each output: note, sound, level.
+    /// Returns the split.
+    fn samplers(&mut self, grid: ZoneId, pads: &[(u8, AudioId, f32)]) -> ModuleId {
+        let mut params: Vec<(String, f32)> = vec![(OUTPUTS.into(), pads.len() as f32)];
+        for (i, (note, ..)) in pads.iter().enumerate() {
+            params.extend([(format!("lo{}", i + 1), *note as f32), (format!("hi{}", i + 1), *note as f32)]);
+        }
+        let params: Vec<(&str, f32)> = params.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        let split = self.module(grid, NOTE_SPLIT, (0.0, 0.0), &params);
+        for (i, (note, sound, level)) in pads.iter().enumerate() {
+            let pos = (220.0 + 240.0 * (i / 2) as f32, 300.0 * (i % 2) as f32);
+            let tweaks = [
+                ("root", *note as f32),
+                ("mode", 1.0),
+                ("attack", 0.0005),
+                ("release", 0.05),
+                ("vel", 0.8),
+                ("level", *level),
+            ];
+            let id = self.module(grid, SAMPLER, pos, &tweaks);
+            self.ops.push(Op::SetModuleAudio { module: id, audio: Some(*sound) });
+            self.cable(split, &(i + 1).to_string(), id, "notes");
+        }
+        split
     }
 
     /// Adds a module of `kind` with `tweaks` to `grid`.
@@ -133,11 +191,6 @@ impl B {
             });
         }
         ids
-    }
-
-    /// Sets a source module's parameter.
-    fn set(&mut self, module: ModuleId, param: &str, value: f32) {
-        self.ops.push(Op::SetValue { target: ParamTarget::Module { module, param: param.into() }, value });
     }
 
     /// The fx grid of a track added by these ops.
@@ -230,35 +283,62 @@ impl B {
         self.ops.push(Op::SetValue { target: ParamTarget::Macro { zone: grid, index }, value });
     }
 
-    /// A clip of `len_bars` fed by `seq` playing `notes`, placed at each
-    /// (start bar, bars) of `at` (looping); no places: a launcher clip.
-    #[allow(clippy::too_many_arguments)]
+    /// A clip of `len_bars` with the note modules `chain`, the last of them
+    /// cabled into the instrument, placed at each (start bar, bars) of `at`
+    /// (looping); no places: a launcher clip.
     fn clip(
         &mut self,
-        track: TrackId,
-        seq: ModuleId,
+        on: Seat,
+        chain: &[ModuleId],
         name: &str,
         color: u8,
         len_bars: i64,
-        notes: Vec<Note>,
         at: &[(i64, i64)],
     ) -> ClipId {
         let id = ClipId::from_u128(self.fixed_id());
-        self.ops.extend([
-            Op::AddClip {
-                id,
-                track,
-                name: name.into(),
-                color: Color(color),
-                length: bars(len_bars),
-                looped: true,
-                seed: 1,
-            },
-            Op::Connect { id: CableId::new(), from: PortRef::new(seq, "notes"), to: Endpoint::Inlet(id) },
-            Op::WritePattern { module: seq, clip: id, notes: Vector::from(notes) },
-        ]);
+        self.ops.push(Op::AddClip {
+            id,
+            track: on.track,
+            name: name.into(),
+            color: Color(color),
+            length: bars(len_bars),
+            looped: true,
+            seed: 1,
+        });
+        self.ops.extend(chain.iter().map(|m| Op::SetModuleClip { module: *m, clip: Some(id) }));
+        self.cable(*chain.last().expect("a note module"), "notes", on.entry, "notes");
         self.place(id, at);
         id
+    }
+
+    /// A clip of chords: a chord builder holding `changes`, through `then`.
+    #[allow(clippy::too_many_arguments)]
+    fn chords(
+        &mut self,
+        on: Seat,
+        name: &str,
+        color: u8,
+        changes: &[Change],
+        builder: &[(&str, f32)],
+        then: Chain,
+        at: &[(i64, i64)],
+    ) -> ClipId {
+        let chain: Vec<(&str, &[(&str, f32)])> =
+            std::iter::once((CHORD_BUILDER, builder)).chain(then.iter().copied()).collect();
+        let ids = self.notes(on.notes, &chain);
+        let len = changes.iter().map(|c| c.0 + c.1).max().unwrap_or(1);
+        let clip = self.clip(on, &ids, name, color, len, at);
+        let slots = changes.iter().map(|(s, l, c)| c.slot(bars(*s), bars(*l))).collect();
+        self.ops.push(chords::write(ids[0], clip, slots));
+        clip
+    }
+
+    /// A clip of drawn notes.
+    fn drawn(&mut self, on: Seat, name: &str, color: u8, len_bars: i64, notes: Vec<Note>, at: &[(i64, i64)]) -> ClipId {
+        let roll = self.notes(on.notes, &[(PIANO_ROLL, &[])]);
+        let clip = self.clip(on, &roll, name, color, len_bars, at);
+        self.ops.push(Op::WritePattern { module: roll[0], clip, notes: Vector::from(notes) });
+        clip
     }
 
     fn place(&mut self, clip: ClipId, at: &[(i64, i64)]) {
@@ -324,80 +404,133 @@ pub struct Demo {
     pub sounds: sat_disk::Pool,
 }
 
-/// Detuned saws and a triangle an octave up through a slowly breathing
-/// low-pass, all of it drifting in pitch like a worn tape: vapor pads.
+/// Note modules in a row, from where the notes start: kind and parameter tweaks.
+type Chain<'a> = &'a [(&'a str, &'a [(&'a str, f32)])];
+
+/// A chord and when it sounds: start and length in bars.
+type Change = (i64, i64, Step);
+
+/// Lush pads: wide stacked saws with a choir-like wavetable that slowly
+/// changes its vowel, each side through a filter that breathes over eight
+/// bars, all of it drifting a little in pitch.
 const PADS: Patch = (
     &[
-        (NOTE_IN, (0.0, 0.0), &[("voices", 8.0)]),
-        (LFO, (0.0, 330.0), &[("rate", 0.35), ("depth", 0.12)]),
+        (NOTE_IN, (0.0, 0.0), &[("voices", 12.0)]),
+        (LFO, (0.0, 330.0), &[("rate", 0.27), ("depth", 0.05)]),
         (CV_MIX, (196.0, 0.0), &[("g1", 1.0), ("g2", 1.0)]),
-        (UNISON, (392.0, 0.0), &[("voices", 5.0), ("detune", 18.0), ("level", 0.6)]),
-        (VCO, (392.0, 330.0), &[("wave", 1.0), ("tune", 12.0), ("level", 0.35)]),
-        (MIXER, (588.0, 0.0), &[("g1", 0.0), ("g2", -3.0), ("g3", -60.0)]),
-        (FILTER, (784.0, 0.0), &[("cutoff", 1400.0), ("res", 0.15), ("amount", 0.35), ("track", 0.3)]),
+        (UNISON, (392.0, 0.0), &[("voices", 5.0), ("detune", 17.0), ("level", 0.55)]),
+        (LFO, (196.0, 330.0), &[("depth", 0.5), ("sync", 2.0), ("len", 17.0)]),
+        (WAVETABLE, (392.0, 400.0), &[("table", 2.0), ("pos", 0.35), ("voices", 2.0), ("detune", 9.0), ("level", 0.4)]),
+        (ADSR, (588.0, 600.0), &[("a", 0.9), ("d", 2.0), ("s", 0.8), ("r", 2.4)]),
+        (CV_MIX, (784.0, 600.0), &[("g1", 0.6), ("g2", 0.35)]),
+        (MIXER, (588.0, 0.0), &[("g1", 0.0), ("g2", -2.0), ("g3", -60.0)]),
+        (MIXER, (588.0, 300.0), &[("g1", 0.0), ("g2", -2.0), ("g3", -60.0)]),
+        (FILTER, (784.0, 0.0), &[("cutoff", 1100.0), ("res", 0.12), ("amount", 0.4), ("track", 0.35)]),
+        (FILTER, (784.0, 300.0), &[("cutoff", 1250.0), ("res", 0.12), ("amount", 0.4), ("track", 0.35)]),
         (VCA, (980.0, 0.0), &[]),
-        (VOICE_OUT, (1176.0, 0.0), &[("level", -14.0)]),
-        (ADSR, (588.0, 330.0), &[("a", 0.7), ("d", 1.6), ("s", 0.75), ("r", 1.6)]),
+        (VCA, (980.0, 300.0), &[]),
+        (VOICE_OUT, (1176.0, 0.0), &[("level", -12.0)]),
     ],
     &[
         (0, "pitch", 2, "1"),
         (1, "out", 2, "2"),
         (2, "out", 3, "pitch"),
-        (2, "out", 4, "pitch"),
-        (3, "out", 5, "1"),
-        (4, "out", 5, "2"),
-        (5, "out", 6, "in"),
-        (6, "out", 7, "in"),
-        (7, "out", 8, "in"),
-        (0, "gate", 9, "gate"),
-        (9, "env", 7, "cv"),
-        (9, "env", 6, "cutoff"),
+        (2, "out", 5, "pitch"),
+        (4, "out", 5, "pos"),
+        (0, "gate", 6, "gate"),
+        (6, "env", 7, "1"),
+        (4, "out", 7, "2"),
+        (3, "left", 8, "1"),
+        (5, "left", 8, "2"),
+        (3, "right", 9, "1"),
+        (5, "right", 9, "2"),
+        (8, "out", 10, "in"),
+        (9, "out", 11, "in"),
+        (7, "out", 10, "cutoff"),
+        (7, "out", 11, "cutoff"),
+        (10, "out", 12, "in"),
+        (11, "out", 13, "in"),
+        (6, "env", 12, "cv"),
+        (6, "env", 13, "cv"),
+        (12, "out", 14, "in"),
+        (13, "out", 14, "right"),
     ],
 );
 
-/// A mono lead: a hard-synced saw over a square, with glide and vibrato.
-const LEAD: Patch = (
-    &[
-        (NOTE_IN, (0.0, 0.0), &[("voices", 1.0)]),
-        (SLEW, (196.0, 0.0), &[("rise", 0.035), ("fall", 0.035)]),
-        (LFO, (196.0, 230.0), &[("rate", 5.4), ("depth", 0.2)]),
-        (CV_MIX, (392.0, 0.0), &[("g1", 1.0), ("g2", 1.0)]),
-        (VCO, (588.0, 0.0), &[("wave", 2.0), ("level", 0.6)]),
-        (VCO, (588.0, 300.0), &[("wave", 3.0), ("fine", 8.0), ("level", 0.35), ("pw", 0.3)]),
-        (MIXER, (784.0, 0.0), &[("g1", 0.0), ("g2", -2.0), ("g3", -60.0)]),
-        (FILTER, (980.0, 0.0), &[("cutoff", 4500.0), ("res", 0.3), ("amount", 0.35), ("track", 0.5)]),
-        (VCA, (1176.0, 0.0), &[]),
-        (VOICE_OUT, (1372.0, 0.0), &[("level", -2.0)]),
-        (ADSR, (784.0, 300.0), &[("a", 0.008), ("d", 0.4), ("s", 0.65), ("r", 0.25)]),
-    ],
-    &[
-        (0, "pitch", 1, "in"),
-        (1, "out", 3, "1"),
-        (2, "out", 3, "2"),
-        (3, "out", 4, "pitch"),
-        (3, "out", 5, "pitch"),
-        (4, "out", 6, "1"),
-        (5, "out", 6, "2"),
-        (6, "out", 7, "in"),
-        (7, "out", 8, "in"),
-        (8, "out", 9, "in"),
-        (0, "gate", 10, "gate"),
-        (10, "env", 8, "cv"),
-        (10, "env", 7, "cutoff"),
-    ],
-);
-
-/// An electric guitar before its amp: a plucked string whose highs open up
-/// with velocity, so soft notes are palm mutes. The amp is in the fx.
-const GUITAR: Patch = (
+/// The sci-fi arp: a saw and a narrow pulse an octave up through a ringing
+/// ladder filter, plucked by its envelope while a smooth random walk in time
+/// with the song opens and closes it.
+const PULSAR: Patch = (
     &[
         (NOTE_IN, (0.0, 0.0), &[("voices", 8.0)]),
-        (STRING, (196.0, 0.0), &[("decay", 7.0), ("bright", 0.8), ("pick", 0.13), ("pluck", 1.0)]),
-        (ATTEN, (196.0, 330.0), &[("amount", 1.0), ("offset", -0.6)]),
-        (FILTER, (392.0, 0.0), &[("cutoff", 1500.0), ("res", 0.1), ("amount", 1.0), ("track", 0.2)]),
+        (VCO, (196.0, 0.0), &[("wave", 2.0), ("level", 0.55)]),
+        (VCO, (196.0, 330.0), &[("wave", 3.0), ("tune", 12.0), ("fine", 6.0), ("level", 0.3), ("pw", 0.28)]),
+        (MIXER, (392.0, 0.0), &[("g1", 0.0), ("g2", 0.0), ("g3", -60.0)]),
+        (RANDOM, (196.0, 640.0), &[("depth", 1.0), ("sync", 2.0), ("len", 12.0)]),
+        (ADSR, (392.0, 300.0), &[("a", 0.001), ("d", 0.24), ("s", 0.06), ("r", 0.22)]),
+        (CV_MIX, (588.0, 300.0), &[("g1", 1.0), ("g2", 0.22)]),
+        (LADDER, (588.0, 0.0), &[("cutoff", 700.0), ("res", 0.42), ("amount", 0.55), ("track", 0.5), ("drive", 4.0)]),
+        (VCA, (784.0, 0.0), &[]),
+        (VOICE_OUT, (980.0, 0.0), &[("level", 4.0)]),
+        (MATH, (784.0, 300.0), &[("mode", 2.0)]),
+    ],
+    &[
+        (0, "pitch", 1, "pitch"),
+        (0, "pitch", 2, "pitch"),
+        (1, "out", 3, "1"),
+        (2, "out", 3, "2"),
+        (0, "gate", 5, "gate"),
+        (5, "env", 6, "1"),
+        (4, "smooth", 6, "2"),
+        (3, "out", 7, "in"),
+        (6, "out", 7, "cutoff"),
+        (7, "out", 8, "in"),
+        (5, "env", 10, "a"),
+        (0, "vel", 10, "b"),
+        (10, "out", 8, "cv"),
+        (8, "out", 9, "in"),
+    ],
+);
+
+/// Glass: one fm operator strikes another, far brighter when the key is hit
+/// harder, and dies away before it: a bell with a soft body.
+const GLASS: Patch = (
+    &[
+        (NOTE_IN, (0.0, 0.0), &[("voices", 10.0)]),
+        (ADSR, (0.0, 330.0), &[("a", 0.001), ("d", 0.35), ("s", 0.0), ("r", 0.3)]),
+        (FM_OP, (196.0, 330.0), &[("ratio", 15.0), ("level", 0.5)]),
+        (FM_OP, (392.0, 0.0), &[("ratio", 3.0), ("fm", 0.3), ("level", 0.8)]),
+        (VCA, (588.0, 0.0), &[]),
+        (VOICE_OUT, (784.0, 0.0), &[("level", -6.0)]),
+        (ADSR, (392.0, 400.0), &[("a", 0.002), ("d", 1.3), ("s", 0.0), ("r", 1.1)]),
+        (MATH, (588.0, 400.0), &[("mode", 2.0)]),
+    ],
+    &[
+        (0, "pitch", 2, "pitch"),
+        (0, "pitch", 3, "pitch"),
+        (0, "gate", 1, "gate"),
+        (1, "env", 2, "amp"),
+        (2, "out", 3, "fm"),
+        (3, "out", 4, "in"),
+        (4, "out", 5, "in"),
+        (0, "gate", 6, "gate"),
+        (6, "env", 7, "a"),
+        (0, "vel", 7, "b"),
+        (7, "out", 4, "cv"),
+    ],
+);
+
+/// Sparks: short, bright plucked strings, as if struck with a pin.
+const SPARKS: Patch = (
+    &[
+        (NOTE_IN, (0.0, 0.0), &[("voices", 8.0)]),
+        (STRING, (196.0, 0.0), &[("decay", 2.2), ("bright", 0.75), ("pick", 0.09), ("pluck", 0.9)]),
+        (ATTEN, (196.0, 330.0), &[("amount", 0.9), ("offset", -0.3)]),
+        (FILTER, (392.0, 0.0), &[("cutoff", 2600.0), ("res", 0.15), ("amount", 0.7), ("track", 0.4)]),
         (VCA, (588.0, 0.0), &[]),
         (VOICE_OUT, (784.0, 0.0), &[("level", 0.0)]),
-        (ADSR, (392.0, 330.0), &[("a", 0.001), ("d", 0.1), ("s", 1.0), ("r", 0.035)]),
+        (ADSR, (392.0, 330.0), &[("a", 0.001), ("d", 0.8), ("s", 0.4), ("r", 0.9)]),
+        (MATH, (588.0, 330.0), &[("mode", 2.0)]),
     ],
     &[
         (0, "pitch", 1, "pitch"),
@@ -408,100 +541,95 @@ const GUITAR: Patch = (
         (3, "out", 4, "in"),
         (4, "out", 5, "in"),
         (0, "gate", 6, "gate"),
-        (6, "env", 4, "cv"),
+        (6, "env", 7, "a"),
+        (0, "vel", 7, "b"),
+        (7, "out", 4, "cv"),
     ],
 );
 
-/// A reese bass: a stack of detuned saws, folded and filtered.
-const REESE: Patch = (
+/// The bass: a saw and a square over a pure sine an octave down, driven into
+/// a ladder filter that snaps shut, gliding between notes that touch.
+const BASS: Patch = (
     &[
         (NOTE_IN, (0.0, 0.0), &[("voices", 1.0)]),
-        (UNISON, (196.0, 0.0), &[("voices", 4.0), ("detune", 22.0), ("width", 0.4), ("level", 0.8)]),
-        (LFO, (196.0, 400.0), &[("rate", 1.375), ("depth", 0.35)]),
-        (FOLD, (392.0, 0.0), &[("fold", 0.18), ("amount", 0.3)]),
-        (FILTER, (588.0, 0.0), &[("cutoff", 900.0), ("res", 0.25), ("amount", 0.3), ("track", 0.3)]),
-        (VCA, (784.0, 0.0), &[]),
-        (VOICE_OUT, (980.0, 0.0), &[("level", -4.0)]),
-        (ADSR, (392.0, 330.0), &[("a", 0.003), ("d", 0.25), ("s", 0.8), ("r", 0.06)]),
+        (SLEW, (196.0, 0.0), &[("rise", 0.018), ("fall", 0.018)]),
+        (VCO, (392.0, 0.0), &[("wave", 2.0), ("level", 0.5)]),
+        (VCO, (392.0, 330.0), &[("wave", 3.0), ("fine", 5.0), ("level", 0.3), ("pw", 0.4)]),
+        (VCO, (392.0, 660.0), &[("wave", 0.0), ("level", 0.9)]),
+        (MIXER, (588.0, 0.0), &[("g1", 0.0), ("g2", 0.0), ("g3", -60.0)]),
+        (LADDER, (784.0, 0.0), &[("cutoff", 420.0), ("res", 0.25), ("amount", 0.45), ("track", 0.4), ("drive", 9.0)]),
+        (MIXER, (980.0, 0.0), &[("g1", 2.0), ("g2", 0.0), ("g3", -60.0)]),
+        (VCA, (1176.0, 0.0), &[]),
+        (VOICE_OUT, (1372.0, 0.0), &[("level", -4.0)]),
+        (ADSR, (588.0, 330.0), &[("a", 0.002), ("d", 0.22), ("s", 0.25), ("r", 0.06)]),
+        (ADSR, (980.0, 330.0), &[("a", 0.003), ("d", 0.3), ("s", 0.8), ("r", 0.05)]),
+        (MATH, (1176.0, 330.0), &[("mode", 2.0)]),
     ],
     &[
-        (0, "pitch", 1, "pitch"),
-        (1, "out", 3, "in"),
-        (2, "out", 3, "fold"),
-        (3, "out", 4, "in"),
-        (4, "out", 5, "in"),
+        (0, "pitch", 1, "in"),
+        (1, "out", 2, "pitch"),
+        (1, "out", 3, "pitch"),
+        (1, "out", 4, "pitch"),
+        (2, "out", 5, "1"),
+        (3, "out", 5, "2"),
         (5, "out", 6, "in"),
-        (0, "gate", 7, "gate"),
-        (7, "env", 5, "cv"),
-        (7, "env", 4, "cutoff"),
+        (0, "gate", 10, "gate"),
+        (10, "env", 6, "cutoff"),
+        (6, "out", 7, "1"),
+        (4, "out", 7, "2"),
+        (7, "out", 8, "in"),
+        (0, "gate", 11, "gate"),
+        (11, "env", 12, "a"),
+        (0, "vel", 12, "b"),
+        (12, "out", 8, "cv"),
+        (8, "out", 9, "in"),
     ],
 );
 
-/// Two fm operators, one modulating the other as hard as the key is struck:
-/// a glassy electric piano.
-const KEYS: Patch = (
+/// The drops' wall of chords: seven saws to a note, spread from side to side.
+const WALL: Patch = (
     &[
         (NOTE_IN, (0.0, 0.0), &[("voices", 10.0)]),
-        (FM_OP, (196.0, 330.0), &[("ratio", 3.0), ("level", 0.55)]),
-        (FM_OP, (392.0, 0.0), &[("ratio", 3.0), ("fm", 0.22), ("level", 0.8)]),
+        (UNISON, (196.0, 0.0), &[("voices", 7.0), ("detune", 24.0), ("level", 0.6)]),
+        (ADSR, (196.0, 400.0), &[("a", 0.006), ("d", 0.5), ("s", 0.8), ("r", 0.25)]),
+        (FILTER, (392.0, 0.0), &[("cutoff", 5200.0), ("res", 0.15), ("amount", 0.25), ("track", 0.3)]),
+        (FILTER, (392.0, 300.0), &[("cutoff", 5200.0), ("res", 0.15), ("amount", 0.25), ("track", 0.3)]),
         (VCA, (588.0, 0.0), &[]),
-        (VOICE_OUT, (784.0, 0.0), &[("level", -8.0)]),
-        (ADSR, (392.0, 400.0), &[("a", 0.002), ("d", 1.6), ("s", 0.12), ("r", 0.7)]),
+        (VCA, (588.0, 300.0), &[]),
+        (VOICE_OUT, (784.0, 0.0), &[("level", -10.0)]),
     ],
     &[
         (0, "pitch", 1, "pitch"),
-        (0, "pitch", 2, "pitch"),
-        (1, "out", 2, "fm"),
-        (2, "out", 3, "in"),
-        (3, "out", 4, "in"),
-        (0, "gate", 5, "gate"),
-        (5, "env", 3, "cv"),
+        (0, "gate", 2, "gate"),
+        (1, "left", 3, "in"),
+        (1, "right", 4, "in"),
+        (2, "env", 3, "cutoff"),
+        (2, "env", 4, "cutoff"),
+        (3, "out", 5, "in"),
+        (4, "out", 6, "in"),
+        (2, "env", 5, "cv"),
+        (2, "env", 6, "cv"),
+        (5, "out", 7, "in"),
+        (6, "out", 7, "right"),
     ],
 );
 
-/// A narrow pulse and a saw an octave up, plucked by a snappy filter
-/// envelope: the trance-gated arp.
-const PLUCK: Patch = (
-    &[
-        (NOTE_IN, (0.0, 0.0), &[("voices", 8.0)]),
-        (VCO, (196.0, 0.0), &[("wave", 3.0), ("level", 0.5), ("pw", 0.25)]),
-        (VCO, (196.0, 300.0), &[("wave", 2.0), ("tune", 12.0), ("level", 0.3)]),
-        (MIXER, (392.0, 0.0), &[("g1", 0.0), ("g2", 0.0), ("g3", -60.0)]),
-        (FILTER, (588.0, 0.0), &[("cutoff", 900.0), ("res", 0.35), ("amount", 0.65), ("track", 0.4)]),
-        (VCA, (784.0, 0.0), &[]),
-        (VOICE_OUT, (980.0, 0.0), &[("level", -4.0)]),
-        (ADSR, (392.0, 300.0), &[("a", 0.001), ("d", 0.2), ("s", 0.0), ("r", 0.2)]),
-    ],
-    &[
-        (0, "pitch", 1, "pitch"),
-        (0, "pitch", 2, "pitch"),
-        (1, "out", 3, "1"),
-        (2, "out", 3, "2"),
-        (3, "out", 4, "in"),
-        (4, "out", 5, "in"),
-        (5, "out", 6, "in"),
-        (0, "gate", 7, "gate"),
-        (7, "env", 5, "cv"),
-        (7, "env", 4, "cutoff"),
-    ],
-);
-
-/// The verse's lead, played like a voice: stacked saws and a narrow pulse that
-/// glide from note to note. A note's pressure brings in the vibrato and opens
-/// the filter.
-const VOICE: Patch = (
+/// The lead, played like a voice: stacked saws and a narrow pulse that glide
+/// from note to note. A note's pressure brings in the vibrato and opens the
+/// filter.
+const LEAD: Patch = (
     &[
         (NOTE_IN, (0.0, 0.0), &[("voices", 1.0)]),
-        (SLEW, (196.0, 0.0), &[("rise", 0.03), ("fall", 0.03)]),
-        (LFO, (0.0, 330.0), &[("rate", 5.6), ("depth", 0.35)]),
+        (SLEW, (196.0, 0.0), &[("rise", 0.04), ("fall", 0.04)]),
+        (LFO, (0.0, 330.0), &[("rate", 5.2), ("depth", 0.3)]),
         (ATTEN, (196.0, 230.0), &[("amount", 1.0)]),
         (CV_MIX, (392.0, 0.0), &[("g1", 1.0), ("g2", 1.0)]),
-        (UNISON, (588.0, 0.0), &[("voices", 3.0), ("detune", 9.0), ("width", 0.5), ("level", 0.6)]),
-        (VCO, (588.0, 300.0), &[("wave", 3.0), ("fine", -7.0), ("level", 0.35), ("pw", 0.22)]),
+        (UNISON, (588.0, 0.0), &[("voices", 5.0), ("detune", 14.0), ("width", 0.5), ("level", 0.65)]),
+        (VCO, (588.0, 300.0), &[("wave", 3.0), ("fine", -7.0), ("level", 0.35), ("pw", 0.24)]),
         (MIXER, (784.0, 0.0), &[("g1", 0.0), ("g2", -3.0), ("g3", -60.0)]),
-        (ADSR, (392.0, 300.0), &[("a", 0.02), ("d", 0.5), ("s", 0.75), ("r", 0.22)]),
+        (ADSR, (392.0, 300.0), &[("a", 0.015), ("d", 0.5), ("s", 0.75), ("r", 0.3)]),
         (CV_MIX, (784.0, 300.0), &[("g1", 0.6), ("g2", 0.5)]),
-        (FILTER, (980.0, 0.0), &[("cutoff", 3200.0), ("res", 0.28), ("amount", 0.45), ("track", 0.6)]),
+        (FILTER, (980.0, 0.0), &[("cutoff", 3200.0), ("res", 0.22), ("amount", 0.45), ("track", 0.6)]),
         (VCA, (1176.0, 0.0), &[]),
         (VOICE_OUT, (1372.0, 0.0), &[("level", -3.0)]),
     ],
@@ -526,174 +654,70 @@ const VOICE: Patch = (
     ],
 );
 
-/// The drops' lead: seven wide saws over a square an octave down, bright.
-const ANTHEM: Patch = (
-    &[
-        (NOTE_IN, (0.0, 0.0), &[("voices", 6.0)]),
-        (UNISON, (196.0, 0.0), &[("voices", 7.0), ("detune", 17.0), ("width", 0.9), ("level", 0.6)]),
-        (VCO, (196.0, 400.0), &[("wave", 3.0), ("tune", -12.0), ("level", 0.3), ("pw", 0.4)]),
-        (MIXER, (392.0, 0.0), &[("g1", 0.0), ("g2", -4.0), ("g3", -60.0)]),
-        (FILTER, (588.0, 0.0), &[("cutoff", 7500.0), ("res", 0.15), ("amount", 0.3), ("track", 0.4)]),
-        (VCA, (784.0, 0.0), &[]),
-        (VOICE_OUT, (980.0, 0.0), &[("level", -8.0)]),
-        (ADSR, (392.0, 330.0), &[("a", 0.006), ("d", 0.5), ("s", 0.75), ("r", 0.18)]),
-    ],
-    &[
-        (0, "pitch", 1, "pitch"),
-        (0, "pitch", 2, "pitch"),
-        (1, "out", 3, "1"),
-        (2, "out", 3, "2"),
-        (3, "out", 4, "in"),
-        (4, "out", 5, "in"),
-        (5, "out", 6, "in"),
-        (0, "gate", 7, "gate"),
-        (7, "env", 5, "cv"),
-        (7, "env", 4, "cutoff"),
-    ],
-);
-
-/// A soft triangle and an fm bell that wander in pitch: a tune off a worn tape.
-const TAPE: Patch = (
-    &[
-        (NOTE_IN, (0.0, 0.0), &[("voices", 4.0)]),
-        (LFO, (0.0, 330.0), &[("rate", 0.8), ("depth", 0.22)]),
-        (CV_MIX, (196.0, 0.0), &[("g1", 1.0), ("g2", 1.0)]),
-        (VCO, (392.0, 0.0), &[("wave", 1.0), ("level", 0.6)]),
-        (FM_OP, (392.0, 330.0), &[("ratio", 3.0), ("feedback", 0.1), ("level", 0.25)]),
-        (MIXER, (588.0, 0.0), &[("g1", 0.0), ("g2", -4.0), ("g3", -60.0)]),
-        (VCA, (784.0, 0.0), &[]),
-        (VOICE_OUT, (980.0, 0.0), &[("level", -4.0)]),
-        (ADSR, (588.0, 330.0), &[("a", 0.03), ("d", 1.4), ("s", 0.5), ("r", 1.2)]),
-    ],
-    &[
-        (0, "pitch", 2, "1"),
-        (1, "out", 2, "2"),
-        (2, "out", 3, "pitch"),
-        (2, "out", 4, "pitch"),
-        (3, "out", 5, "1"),
-        (4, "out", 5, "2"),
-        (5, "out", 6, "in"),
-        (6, "out", 7, "in"),
-        (0, "gate", 8, "gate"),
-        (8, "env", 6, "cv"),
-    ],
-);
-
-/// Short saw chords through a resonant filter, for gated stabs.
-const STAB: Patch = (
-    &[
-        (NOTE_IN, (0.0, 0.0), &[("voices", 8.0)]),
-        (UNISON, (196.0, 0.0), &[("voices", 5.0), ("detune", 24.0), ("width", 1.0), ("level", 0.6)]),
-        (FILTER, (392.0, 0.0), &[("cutoff", 1100.0), ("res", 0.35), ("amount", 0.6), ("track", 0.2)]),
-        (VCA, (588.0, 0.0), &[]),
-        (VOICE_OUT, (784.0, 0.0), &[("level", -6.0)]),
-        (ADSR, (392.0, 330.0), &[("a", 0.001), ("d", 0.16), ("s", 0.35), ("r", 0.05)]),
-    ],
-    &[
-        (0, "pitch", 1, "pitch"),
-        (1, "out", 2, "in"),
-        (2, "out", 3, "in"),
-        (3, "out", 4, "in"),
-        (0, "gate", 5, "gate"),
-        (5, "env", 3, "cv"),
-        (5, "env", 2, "cutoff"),
-    ],
-);
-
-/// The guitars' riff in drop a, over four bars: (start, length) in
-/// sixteenths, root, and struck open (loud and bright) or palm muted.
-const RIFF: [(i64, i64, u8, bool); 26] = [
-    (0, 3, 33, true),
-    (3, 1, 33, false),
-    (4, 1, 33, false),
-    (6, 1, 33, false),
-    (7, 1, 33, false),
-    (8, 2, 36, true),
-    (10, 1, 33, false),
-    (11, 1, 33, false),
-    (12, 4, 38, true),
-    (16, 3, 33, true),
-    (19, 1, 33, false),
-    (20, 1, 33, false),
-    (22, 1, 33, false),
-    (23, 1, 33, false),
-    (24, 2, 36, true),
-    (26, 2, 33, false),
-    (28, 4, 43, true),
-    (32, 3, 33, true),
-    (35, 1, 33, false),
-    (36, 1, 33, false),
-    (38, 1, 33, false),
-    (39, 1, 33, false),
-    (40, 4, 36, true),
-    (44, 4, 38, true),
-    (48, 8, 41, true),
-    (56, 8, 40, true),
+/// The song's chords over eight bars: gmaj9, dmaj9, bm9, and asus4 opening
+/// into a.
+const LIFT: [Change; 5] = [
+    (0, 2, Step::Degree(3, 5)),
+    (2, 2, Step::Degree(0, 5)),
+    (4, 2, Step::Degree(5, 5)),
+    (6, 1, Step::Fixed(7, chords::quality::SUS4)),
+    (7, 1, Step::Degree(4, 3)),
 ];
 
-/// A power chord: the root, its fifth and the octave.
-fn power(start: i64, len: i64, root: u8, open: bool) -> impl Iterator<Item = Note> {
-    let vel = if open { 1.0 } else { 0.42 };
-    let tones: &[u8] = if open { &[0, 7, 12] } else { &[0, 7] };
-    tones.iter().map(move |t| rnd(n(start, len, root + t, vel), 1.0, 0.06, 0.0, 0.0))
-}
+/// The same chords bare, for the wall: ninths that thick would only blur.
+const BARE: [Change; 5] = [
+    (0, 2, Step::Degree(3, 3)),
+    (2, 2, Step::Degree(0, 3)),
+    (4, 2, Step::Degree(5, 3)),
+    (6, 1, Step::Fixed(7, chords::quality::SUS4)),
+    (7, 1, Step::Degree(4, 3)),
+];
 
-/// The song's chords, a bar each over the sixteen bars of a verse:
-/// (chord, its root in the guitars). The classic changes, with an e major
-/// where the tune has its g sharp.
-const CHANGES: [(Step, u8); 16] = {
-    const AM: (Step, u8) = (Step::Degree(0, 3), 33);
-    const C: (Step, u8) = (Step::Degree(2, 3), 36);
-    const DM: (Step, u8) = (Step::Degree(3, 4), 38);
-    const F: (Step, u8) = (Step::Degree(5, 4), 41);
-    const E: (Step, u8) = (Step::Fixed(7, chords::quality::MAJ), 40);
-    [AM, C, DM, F, AM, C, E, E, AM, C, F, E, E, AM, AM, E]
-};
+/// The break's: em9 first, so the way home is longer.
+const DRIFT: [Change; 5] = [
+    (0, 2, Step::Degree(1, 5)),
+    (2, 2, Step::Degree(3, 5)),
+    (4, 2, Step::Degree(5, 5)),
+    (6, 1, Step::Fixed(7, chords::quality::SUS4)),
+    (7, 1, Step::Degree(4, 3)),
+];
 
-/// The tune over the sixteen bars of [`CHANGES`]: (start, length) in
-/// sixteenths, and pitch. The gaps between its lines are for answers.
-const TUNE: [(i64, i64, u8); 32] = [
-    (0, 6, 69),
-    (6, 2, 69),
-    (8, 4, 71),
-    (12, 4, 72),
-    (16, 8, 76),
-    (24, 4, 74),
-    (28, 4, 72),
-    (32, 18, 69),
-    (60, 4, 81),
-    (64, 6, 81),
-    (70, 2, 81),
-    (72, 8, 79),
-    (80, 8, 76),
-    (88, 4, 72),
+/// The builds': two chords that want to go somewhere.
+const RISE: [Change; 2] = [(0, 2, Step::Degree(1, 5)), (2, 2, Step::Fixed(7, chords::quality::SUS4))];
+
+/// The bass notes under [`LIFT`], two bars each.
+const ROOTS: [u8; 4] = [31, 38, 35, 33];
+
+/// The lead's tune over [`LIFT`] twice: (start, length) in sixteenths, pitch.
+const TUNE: [(i64, i64, u8); 27] = [
+    (0, 12, 71),
+    (12, 4, 74),
+    (16, 12, 78),
+    (28, 4, 76),
+    (32, 16, 81),
+    (48, 8, 78),
+    (56, 8, 76),
+    (64, 12, 74),
+    (76, 4, 76),
+    (80, 12, 78),
     (92, 4, 74),
-    (96, 8, 76),
-    (124, 2, 81),
-    (126, 2, 81),
-    (128, 6, 81),
-    (134, 2, 81),
-    (136, 4, 79),
-    (140, 4, 76),
-    (144, 8, 76),
-    (152, 4, 74),
-    (156, 4, 72),
-    (160, 8, 69),
-    (168, 8, 72),
-    (176, 14, 71),
-    (190, 2, 69),
-    (192, 8, 68),
-    (200, 8, 64),
-    (208, 14, 69),
+    (96, 20, 76),
+    (116, 4, 73),
+    (120, 8, 69),
+    (128, 12, 83),
+    (140, 4, 81),
+    (144, 12, 78),
+    (156, 4, 76),
+    (160, 14, 78),
+    (174, 2, 79),
+    (176, 16, 81),
+    (192, 12, 83),
+    (204, 4, 85),
+    (208, 12, 86),
+    (220, 4, 85),
+    (224, 20, 81),
+    (244, 12, 76),
 ];
-
-/// The nearest tone of the chord on `root` (as in [`CHANGES`]) that is at
-/// least a third below `pitch`: the second voice.
-fn below(pitch: u8, root: u8) -> u8 {
-    let third = if matches!(root, 33 | 38) { 3 } else { 4 };
-    let tones = [root % 12, (root + third) % 12, (root + 7) % 12];
-    (0..pitch - 2).rev().find(|p| tones.contains(&(p % 12))).expect("a tone below")
-}
 
 /// Ticks a sound of `secs` lasts at the demo tempo, rounded up to a sixteenth.
 fn ticks_of(secs: f32) -> Ticks {
@@ -717,333 +741,186 @@ pub fn demo() -> Demo {
         b.ops.push(Op::AddAudio { file: f.clone() });
         f.id
     };
-    let hits = |p: u8, steps: &[i64], vel: f32| -> Vec<Note> { steps.iter().map(|s| n(*s, 1, p, vel)).collect() };
-    let human = |v: Vec<Note>, chance: f32, vel: f32| v.into_iter().map(move |x| rnd(x, chance, vel, 0.0, 0.0));
+    let club: Vec<(&str, AudioId)> =
+        snd.club.iter().enumerate().map(|(i, (name, s))| (*name, pool(&mut b, 0xa0 + i as u128, name, s))).collect();
+    let drum = |name: &str| club.iter().find(|c| c.0 == name).expect("a drum").1;
 
-    // ---- drums: a big rock kit in half time, a chopped breakbeat at full speed
+    // ---- drums: a euclid's rings, a sampler to each
     let drums = b.group("drums", 0, None);
-    let (kit, kseq, kins) = b.track("kit", 0, Some(drums), Some((sat_modules::DRUM_SEQ, "drum seq")));
-    let kit_snd = pool(&mut b, 0xa0, "rock kit", &snd.rock);
-    let sampler = b.module(
-        kins,
-        SAMPLER,
-        (0.0, 0.0),
-        &[("mode", 1.0), ("attack", 0.0005), ("release", 0.08), ("vel", 0.6), ("level", -3.0)],
+    let (kick, src, ins) = b.track("kick", 0, Some(drums));
+    let entry = b.samplers(ins, &[(36, drum("club kick"), -1.0)]);
+    let on = Seat { track: kick, notes: src, entry };
+    let four = b.rings(src, &[(36, 16, 4, 0, 1.0, 0)], 0.0, &[]);
+    let k_main = b.clip(on, &four, "four", 0, 1, &[(24, 16), (44, 16), (80, 16)]);
+    // the builds' kick runs out of breath, then stops for a bar
+    let pushes: Vec<Note> =
+        (0..8).map(|q| q * 4).chain((32..48).step_by(2)).map(|s| n(s, 1, 36, 0.85 - 0.005 * s as f32)).collect();
+    let k_rise = b.drawn(on, "kick build", 0, 4, pushes, &[(40, 4), (76, 4)]);
+
+    let (kit, src, ins) = b.track("kit", 0, Some(drums));
+    let entry = b.samplers(
+        ins,
+        &[
+            (38, drum("club clap"), -5.0),
+            (42, drum("tight hat"), -11.0),
+            (46, drum("airy hat"), -12.0),
+            (70, drum("shaker"), -12.0),
+            (40, drum("club snare"), -7.0),
+        ],
     );
-    b.ops.push(Op::SetModuleAudio { module: sampler, audio: Some(kit_snd) });
-    b.ops.push(Op::SetModuleSlices { module: sampler, slices: snd.rock_slices.iter().copied().collect() });
-    let (kick, snare, ghost, ohat, crash, ride) =
-        (pad("kick"), pad("snare"), pad("ghost"), pad("op hat"), pad("crash"), pad("ride"));
-    let fill = |at: i64| -> Vec<Note> {
-        [snare, snare, pad("hi tom"), pad("hi tom"), pad("mid tom"), pad("low tom"), pad("floor tom"), pad("floor tom")]
-            .into_iter()
-            .enumerate()
-            .map(|(i, p)| n(at + i as i64, 1, p, 0.7 + 0.04 * i as f32))
-            .collect()
-    };
-    // the riff: kicks locked to the guitars' open chords, snare on three
-    let mut riff = vec![n(0, 1, crash, 1.0)];
-    riff.extend(hits(kick, &[0, 3, 6, 12, 16, 19, 22, 28, 32, 35, 38, 44, 48, 50, 54], 1.0));
-    riff.extend(hits(snare, &[8, 24, 40], 1.0));
-    riff.extend(hits(ohat, &(1..14).map(|q| q * 4).collect::<Vec<_>>(), 0.75));
-    riff.extend(fill(56));
-    let k_riff = b.clip(kit, kseq, "kit riff", 0, 4, riff, &[(8, 8), (52, 8)]);
-    // the drop: crashes riding, a kick that pushes, toms at the turn
-    let mut drop: Vec<Note> = [0, 32, 64, 96].iter().map(|s| n(*s, 1, crash, 1.0)).collect();
-    for bar in 0..8 {
-        let s = bar * 16;
-        drop.extend(
-            hits(kick, if bar % 2 == 0 { &[0, 6, 10] } else { &[0, 3, 6, 14] }, 1.0)
-                .into_iter()
-                .map(|x| Note { start: x.start + bars(bar), ..x }),
-        );
-        if bar < 7 {
-            drop.push(n(s + 8, 1, snare, 1.0));
-        }
-        for q in (0..if bar == 7 { 8 } else { 16 }).step_by(4) {
-            if !(q == 0 && bar % 2 == 0) {
-                drop.push(rnd(n(s + q, 1, ride, if q % 8 == 0 { 0.95 } else { 0.75 }), 1.0, 0.1, 0.1, 0.0));
+    let on = Seat { track: kit, notes: src, entry };
+    let human: Chain = &[(VELOCITY, &[("random", 0.22)])];
+    let hats = b.rings(src, &[(42, 16, 11, 2, 0.7, 4), (70, 16, 16, 0, 0.6, 4)], 0.12, human);
+    let t_light = b.clip(on, &hats, "hats", 0, 1, &[(16, 8)]);
+    let all: &[(u8, u8, u8, u8, f32, u8)] =
+        &[(38, 16, 2, 4, 0.95, 0), (42, 16, 11, 2, 0.75, 4), (46, 16, 4, 2, 0.85, 0), (70, 16, 16, 0, 0.6, 4)];
+    let full = b.rings(src, all, 0.12, human);
+    let t_main = b.clip(on, &full, "kit", 0, 1, &[(24, 16), (44, 16), (80, 16)]);
+    let roll: Vec<i64> = (0..32).step_by(4).chain((32..48).step_by(2)).chain(48..62).collect();
+    let roll = roll.into_iter().map(|s| n(s, 1, 40, 0.25 + 0.7 * s as f32 / 62.0)).collect();
+    let t_rise = b.drawn(on, "snare roll", 0, 4, roll, &[(40, 4), (76, 4)]);
+
+    // rings of 7, 11, 13 and 23 steps that meet again only after weeks, each
+    // hit with a chance to stay away
+    let (perc, src, ins) = b.track("percussion", 2, Some(drums));
+    let entry = b.samplers(
+        ins,
+        &[(37, drum("click"), -9.0), (60, drum("blip"), -11.0), (45, drum("fm tom"), -7.0), (75, drum("zap"), -14.0)],
+    );
+    let on = Seat { track: perc, notes: src, entry };
+    let odd: &[(u8, u8, u8, u8, f32, u8)] =
+        &[(37, 7, 3, 0, 0.7, 1), (60, 11, 4, 3, 0.65, 1), (45, 13, 3, 6, 0.75, 0), (75, 23, 1, 14, 0.6, 0)];
+    let maybe = |keep: f32| [("chance", keep)];
+    let (often, rarely) = (maybe(0.85), maybe(0.5));
+    let drifting = b.rings(src, odd, 0.12, &[(CHANCE, &often), (VELOCITY, &[("random", 0.35)])]);
+    let p_main = b.clip(on, &drifting, "odd rings", 2, 8, &[(24, 16), (44, 16), (80, 16)]);
+    let thin = b.rings(src, odd, 0.12, &[(CHANCE, &rarely), (VELOCITY, &[("random", 0.35)])]);
+    let p_thin = b.clip(on, &thin, "odd rings thin", 2, 8, &[(16, 8), (68, 8), (96, 4)]);
+
+    // ---- bass, drawn: rolling between the kicks
+    let (bass, src, ins) = b.track("bass", 1, None);
+    let bass_mods = b.patch(ins, BASS);
+    let on = Seat { track: bass, notes: src, entry: bass_mods[0] };
+    let rolling = |busy: bool| -> Vec<Note> {
+        let mut out = Vec::new();
+        for (i, root) in (0..8).map(|bar| (bar, ROOTS[bar / 2])) {
+            let o = i as i64 * 16;
+            for s in 0..16 {
+                let (beat, last) = (s % 4, i % 2 == 1 && s >= 14);
+                if beat == 0 || (!busy && beat != 2) {
+                    continue;
+                }
+                let up = if last || (busy && s == 7) { 12 } else { 0 };
+                out.push(rnd(n(o + s, 1, root + up, if beat == 2 { 0.95 } else { 0.72 }), 1.0, 0.08, 0.0, 0.0));
             }
         }
-        drop.extend(human(hits(ghost, &[s + 5, s + 13], 0.35), 0.45, 0.15));
-    }
-    drop.extend(fill(120));
-    let k_drop = b.clip(kit, kseq, "kit drop", 0, 8, drop, &[(36, 16), (72, 16)]);
-    // builds: a snare roll that doubles up and swells
-    let mut build = hits(kick, &(0..14).map(|q| q * 4).collect::<Vec<_>>(), 0.85);
-    let roll: Vec<i64> = (0..32).step_by(4).chain((32..48).step_by(2)).chain(48..60).collect();
-    build.extend(roll.into_iter().map(|s| n(s, 1, snare, 0.3 + 0.7 * s as f32 / 60.0)));
-    let k_build = b.clip(kit, kseq, "kit build", 0, 4, build, &[(32, 4), (68, 4)]);
-    let k_end = b.clip(kit, kseq, "kit end", 0, 1, vec![n(0, 1, crash, 1.0), n(0, 1, kick, 1.0)], &[(88, 1)]);
-
-    let (brk, xseq, xins) = b.track("breakbeat", 2, Some(drums), Some((sat_modules::DRUM_SEQ, "drum seq")));
-    let break_snd = pool(&mut b, 0xa1, "break kit", &snd.kit);
-    let breaker = b.module(
-        xins,
-        SAMPLER,
-        (0.0, 0.0),
-        &[("mode", 1.0), ("tune", 2.0), ("attack", 0.0005), ("release", 0.03), ("vel", 0.8), ("level", -3.0)],
-    );
-    b.ops.push(Op::SetModuleAudio { module: breaker, audio: Some(break_snd) });
-    b.ops.push(Op::SetModuleSlices { module: breaker, slices: snd.slices.iter().copied().collect() });
-    // two bars of breakbeat, then the same with the snare displaced and rolled
-    let mut amen = Vec::new();
-    for half in 0..2 {
-        let o = half * 32;
-        let at = |v: &[i64]| v.iter().map(|s| s + o).collect::<Vec<_>>();
-        amen.extend(hits(
-            kick,
-            &at(if half == 0 { &[0, 2, 10, 11, 16, 18, 26] } else { &[0, 2, 10, 18, 26, 27] }),
-            0.95,
-        ));
-        amen.extend(human(
-            hits(snare, &at(if half == 0 { &[4, 12, 20, 28] } else { &[4, 14, 20, 30] }), 0.95),
-            1.0,
-            0.06,
-        ));
-        amen.extend(human(hits(ghost, &at(&[7, 9, 15, 23, 25]), 0.45), 0.8, 0.2));
-        for s in (0..32).step_by(2) {
-            amen.push(rnd(n(o + s, 1, ride, if s % 4 == 0 { 0.6 } else { 0.42 }), 1.0, 0.15, 0.2, 0.0));
-        }
-    }
-    let roll: Vec<Note> = (0..6).map(|i| n(58 + i, 1, ghost, 0.45 + 0.09 * i as f32)).collect();
-    amen.extend(roll);
-    let x_main = b.clip(brk, xseq, "breakbeat", 2, 4, amen.clone(), &[(16, 16), (52, 8), (80, 8)]);
-    let x_thin = b.clip(brk, xseq, "break thin", 2, 4, amen, &[(4, 4), (64, 4)]);
-
-    // ---- low end: the 808 under the verses, a reese under the guitars
-    let low = b.group("low end", 1, None);
-    let (sub, bseq, bins) = b.track("808", 1, Some(low), Some((sat_modules::PIANO_ROLL, "piano roll")));
-    let bass = b.module(
-        bins,
-        BASS_808,
-        (0.0, 0.0),
-        &[("level", -5.0), ("decay", 1.6), ("glide", 0.06), ("punch", 9.0), ("drive", 0.35), ("tone", 1600.0)],
-    );
-    // the 808 stays off the sub-bass cellar: roots below g go up an octave
-    let low_root = |r: u8| if r > 38 { r - 12 } else { r };
-    let mut sv = Vec::new();
-    for (i, (_, r)) in CHANGES.iter().enumerate() {
-        let o = i as i64 * 16;
-        let r = low_root(*r);
-        let hits: &[(i64, i64, u8, f32)] = if i % 2 == 0 {
-            &[(0, 7, 0, 0.95), (10, 5, 0, 0.8)]
-        } else {
-            &[(0, 6, 0, 0.9), (6, 3, 12, 0.75), (10, 6, 0, 0.9)]
-        };
-        sv.extend(hits.iter().map(|(s, l, up, v)| n(o + s, *l, r + up, *v)));
-    }
-    let s_verse = b.clip(sub, bseq, "808 verse", 1, 16, sv, &[(16, 16)]);
-    let long = |vel: f32| -> Vec<Note> {
-        CHANGES.iter().enumerate().map(|(i, (_, r))| n(i as i64 * 16, 15, low_root(*r), vel)).collect()
+        out
     };
-    let s_break = b.clip(sub, bseq, "808 break", 1, 16, long(0.75), &[(60, 8)]);
-    let s_drop = b.clip(sub, bseq, "808 drop", 1, 16, long(0.9), &[(36, 16), (72, 16)]);
-
-    // under the riff it holds the open chords' roots
-    let under = RIFF.iter().filter(|r| r.3).map(|(s, l, r, _)| n(*s, *l, low_root(*r), 0.75)).collect();
-    let s_riff = b.clip(sub, bseq, "808 riff", 1, 4, under, &[(8, 8), (52, 8)]);
-
-    let (reese, rseq, rins) = b.track("reese", 1, Some(low), Some((sat_modules::PIANO_ROLL, "piano roll")));
-    let reese_mods = b.patch(rins, REESE);
-    let riff_bass: Vec<Note> = RIFF
-        .iter()
-        .map(|(s, l, r, open)| n(*s, *l, if *r > 38 { r - 12 } else { *r }, if *open { 0.95 } else { 0.7 }))
-        .collect();
-    let r_riff = b.clip(reese, rseq, "reese riff", 1, 4, riff_bass, &[(8, 8), (52, 8)]);
-    let mut rd = Vec::new();
-    for (i, (_, r)) in CHANGES.iter().enumerate() {
-        for e in 0..8 {
-            let s = i as i64 * 16 + e * 2;
-            let r = low_root(*r);
-            rd.push(n(s, 2, if e == 7 { r + 12 } else { r }, if e % 4 == 0 { 0.95 } else { 0.8 }));
-        }
-    }
-    let r_drop = b.clip(reese, rseq, "reese drop", 1, 16, rd, &[(36, 16), (72, 16)]);
-    b.cc(
-        r_drop,
-        reese_mods[3],
-        "fold",
-        &[(0.0, 0.12, Curve::Bend(0.3)), (12.0, 0.3, Curve::Linear), (16.0, 0.5, Curve::Linear)],
-    );
-
-    // ---- guitars: the riff played twice, once each side
-    let guitars = b.group("guitars", 4, None);
-    let riff_notes: Vec<Note> = RIFF.iter().flat_map(|(s, l, r, o)| power(*s, *l, *r, *o)).collect();
-    let mut wall = Vec::new();
-    let mut chug = Vec::new();
-    for (i, (_, r)) in CHANGES.iter().enumerate() {
-        let o = i as i64 * 16;
-        let strums: &[(i64, i64)] =
-            if i % 2 == 0 { &[(0, 6), (6, 4), (10, 6)] } else { &[(0, 6), (6, 2), (8, 4), (12, 4)] };
-        for (s, l) in strums {
-            wall.extend(power(o + s, *l, *r, true));
-        }
-        for s in [0, 3, 6, 8, 11, 14] {
-            chug.extend(power(o + s, 1, *r, false));
-        }
-    }
-    // the second take is a hair late here and early there, as a player is
-    let loose = |v: &[Note], by: i64| -> Vec<Note> {
-        v.iter()
-            .map(|x| {
-                let k = x.start.0 / Ticks::sixteenths(1).0;
-                Note { start: Ticks((x.start.0 + (k * 7 % 5 - 1) * by).max(0)), ..*x }
-            })
-            .collect()
-    };
-    let mut gtrs = Vec::new();
-    for (i, (name, pick, tone, pan)) in
-        [("guitar l", 0.12, 0.8, -0.9), ("guitar r", 0.17, 0.74, 0.9)].into_iter().enumerate()
-    {
-        let (g, gseq, gins) = b.track(name, 4, Some(guitars), Some((sat_modules::PIANO_ROLL, "piano roll")));
-        let m = b.patch(gins, GUITAR);
-        b.set(m[1], "pick", pick);
-        b.set(m[1], "bright", tone);
-        let by = i as i64 * 5;
-        let c_riff = b.clip(g, gseq, "riff", 4, 4, loose(&riff_notes, by), &[(8, 8), (52, 8)]);
-        let c_wall = b.clip(g, gseq, "wall", 4, 16, loose(&wall, by), &[(36, 16), (72, 16)]);
-        let c_chug = b.clip(g, gseq, "chug", 4, 16, loose(&chug, by), &[(16, 16)]);
-        let c_end = b.clip(g, gseq, "last chord", 4, 4, power(0, 60, 33, true).collect(), &[(88, 4)]);
-        b.ops.push(Op::SetValue { target: ParamTarget::Pan(g), value: pan });
-        gtrs.push((g, c_riff, c_wall, c_chug, c_end));
+    let b_groove = b.drawn(on, "offbeats", 1, 8, rolling(false), &[(24, 16)]);
+    let b_drop = b.drawn(on, "rolling", 1, 8, rolling(true), &[(44, 16), (80, 16)]);
+    let long = [28, 31, 35, 33].iter().enumerate().map(|(i, r)| n(i as i64 * 32, 31, *r, 0.2)).collect();
+    let b_break = b.drawn(on, "long notes", 1, 8, long, &[(68, 8)]);
+    for clip in [b_groove, b_drop] {
+        let (lo, hi) = if clip == b_groove { (260.0, 650.0) } else { (450.0, 1100.0) };
+        b.cc(
+            clip,
+            bass_mods[6],
+            "cutoff",
+            &[(0.0, lo, Curve::Bend(0.3)), (7.0, hi, Curve::Linear), (8.0, lo, Curve::Hold)],
+        );
     }
 
-    // ---- synths: vapor pads from the chord builder, glassy keys, an arp, the lead
+    // ---- synths: everything here grows out of the chords
     let music = b.group("synths", 6, None);
-    let (pads, cb, pins) = b.track("pads", 6, Some(music), Some((chords::CHORD_BUILDER, "chord builder")));
-    for (k, v) in [("octave", 3.0), ("voicing", 3.0), ("rhythm", 0.0), ("gate", 1.0), ("vel", 0.6)] {
-        b.set(cb, k, v);
-    }
-    b.patch(pins, PADS);
-    let changes: Vec<ChordSlot> =
-        CHANGES.iter().enumerate().map(|(i, (c, _))| c.slot(bars(i as i64), bars(1))).collect();
-    let c_pads = b.clip(pads, cb, "chords", 6, 16, Vec::new(), &[(0, 8), (16, 16), (36, 16), (60, 8), (72, 16)]);
-    b.ops.push(chords::write(cb, c_pads, changes));
-    let c_rise = b.clip(pads, cb, "chords build", 6, 4, Vec::new(), &[(32, 4), (68, 4)]);
-    b.ops.push(chords::write(
-        cb,
-        c_rise,
-        vec![CHANGES[3].0.slot(bars(0), bars(2)), CHANGES[7].0.slot(bars(2), bars(2))],
-    ));
-    let c_out = b.clip(pads, cb, "last chord", 6, 8, Vec::new(), &[(88, 8)]);
-    b.ops.push(chords::write(cb, c_out, vec![Step::Degree(0, 5).slot(bars(0), bars(8))]));
+    let (pads, src, ins) = b.track("pads", 6, Some(music));
+    let pad_ins = ins;
+    let entry = b.patch(ins, PADS)[0];
+    let held = [("octave", 3.0), ("voicing", 3.0), ("gate", 1.0), ("vel", 0.7), ("bass", 1.0)];
+    let on = Seat { track: pads, notes: src, entry };
+    let c_lift = b.chords(on, "lift", 6, &LIFT, &held, &[], &[(0, 40), (44, 16), (80, 16)]);
+    let c_drift = b.chords(on, "drift", 6, &DRIFT, &held, &[], &[(60, 16)]);
+    let c_rise = b.chords(on, "rise", 6, &RISE, &held, &[], &[(40, 4), (76, 4)]);
+    let c_home = b.chords(on, "home", 6, &[(0, 8, Step::Degree(0, 5))], &held, &[], &[(96, 8)]);
 
-    // the keys' figure: a broken chord a bar, thinned by chance
-    let (keys, yseq, yins) = b.track("keys", 6, Some(music), Some((sat_modules::PIANO_ROLL, "piano roll")));
-    b.patch(yins, KEYS);
-    // the tones of each chord, close to one another
-    let tones = |root: u8| -> [u8; 4] {
-        match root {
-            33 => [57, 64, 69, 72],
-            36 => [60, 64, 67, 72],
-            38 => [57, 62, 65, 69],
-            41 => [57, 60, 65, 69],
-            _ => [56, 59, 64, 71],
-        }
-    };
-    let mut figure = Vec::new();
-    for (i, (_, r)) in CHANGES.iter().enumerate() {
-        let (o, t) = (i as i64 * 16, tones(*r));
-        for (s, l, k, v) in [(0, 8, 0, 0.7), (4, 6, 1, 0.5), (6, 6, 3, 0.65), (10, 4, 2, 0.5), (14, 3, 1, 0.45)] {
-            figure.push(rnd(n(o + s, l, t[k], v), 1.0, 0.1, 0.25, 0.0));
-        }
-    }
-    let y_main = b.clip(keys, yseq, "keys", 6, 16, figure, &[(0, 8), (16, 16), (60, 8), (88, 1)]);
+    // the arp runs up five chord tones over two octaves: ten steps, so it
+    // never lands the same way in two bars running
+    let (arp, src, ins) = b.track("arp", 5, Some(music));
+    let arp_ins = ins;
+    let arp_mods = b.patch(ins, PULSAR);
+    let close = [("octave", 4.0), ("gate", 1.0), ("vel", 0.75)];
+    let on = Seat { track: arp, notes: src, entry: arp_mods[0] };
+    let up2 = [("octaves", 2.0), ("gate", 0.45)];
+    let (most, nearly, drift) = (maybe(0.72), maybe(0.93), [("random", 0.4)]);
+    let wander: Chain = &[(ARP, &up2), (CHANCE, &most), (VELOCITY, &drift)];
+    let selected = b.chords(on, "arp wanders", 5, &LIFT, &close, wander, &[(8, 16)]);
+    let run: Chain = &[(ARP, &up2), (CHANCE, &nearly), (VELOCITY, &drift)];
+    let a_main = b.chords(on, "arp runs", 5, &LIFT, &close, run, &[(24, 16), (44, 16), (80, 16)]);
+    let up3 = [("octaves", 3.0), ("gate", 0.4)];
+    let climb: Chain = &[(ARP, &up3), (VELOCITY, &drift)];
+    let a_rise = b.chords(on, "arp climbs", 5, &RISE, &close, climb, &[(40, 4), (76, 4)]);
+    let a_drift = b.chords(on, "arp drifts", 5, &DRIFT, &close, wander, &[(68, 8)]);
+    let a_home = b.chords(on, "arp leaves", 5, &[(0, 4, Step::Degree(0, 5))], &close, wander, &[(96, 4)]);
+    b.cc(a_rise, arp_mods[7], "cutoff", &[(0.0, 500.0, Curve::Bend(0.5)), (4.0, 3800.0, Curve::Linear)]);
 
-    let (arp, aseq, ains) = b.track("arp", 5, Some(music), Some((sat_modules::PIANO_ROLL, "piano roll")));
-    let pluck = b.patch(ains, PLUCK);
-    let order = [0usize, 2, 1, 3, 2, 1, 3, 2, 0, 3, 1, 2, 3, 1, 2, 3];
-    let run = |chords: &[(Step, u8)], up: u8| -> Vec<Note> {
-        (0..chords.len() as i64 * 16)
-            .map(|s| {
-                let pitch = tones(chords[(s / 16) as usize].1)[order[(s % 16) as usize]] + up;
-                let note = n(s, 1, pitch, if s % 4 == 0 { 0.7 } else { 0.5 });
-                rnd(note, if s % 2 == 1 { 0.7 } else { 1.0 }, 0.2, 0.4, 0.0)
-            })
-            .collect()
-    };
-    let rise = [CHANGES[3], CHANGES[3], CHANGES[7], CHANGES[7]];
-    let a_main = b.clip(arp, aseq, "arp", 5, 16, run(&CHANGES, 0), &[(16, 16)]);
-    let a_drop = b.clip(arp, aseq, "arp drop", 5, 16, run(&CHANGES, 12), &[(36, 16), (72, 16)]);
-    let a_rise = b.clip(arp, aseq, "arp build", 5, 4, run(&rise, 12), &[(32, 4), (68, 4)]);
-    b.cc(a_main, pluck[4], "cutoff", &[(0.0, 350.0, Curve::Bend(0.4)), (16.0, 3200.0, Curve::Linear)]);
+    // bells pick chord tones at random, every other one left out
+    let (glass, src, ins) = b.track("glass", 3, Some(music));
+    let on = Seat { track: glass, notes: src, entry: b.patch(ins, GLASS)[0] };
+    let pick = [("rate", 2.0), ("mode", 3.0), ("octaves", 1.0), ("gate", 0.9)];
+    let (half, soft) = (maybe(0.5), [("random", 0.5)]);
+    let scatter: Chain = &[(TRANSPOSE, &[("octave", 1.0)]), (ARP, &pick), (CHANCE, &half), (VELOCITY, &soft)];
+    let g_lift = b.chords(on, "bells", 3, &LIFT, &close, scatter, &[(16, 24), (44, 16), (80, 16)]);
+    let g_drift = b.chords(on, "bells drift", 3, &DRIFT, &close, scatter, &[(60, 16)]);
 
-    let (lead, lseq, lins) = b.track("lead", 3, Some(music), Some((sat_modules::PIANO_ROLL, "piano roll")));
-    let lead_mods = b.patch(lins, LEAD);
-    let hook_notes: [(i64, i64, u8); 27] = [
-        (0, 6, 69),
-        (6, 4, 72),
-        (10, 6, 76),
-        (16, 6, 74),
-        (22, 4, 72),
-        (26, 6, 71),
-        (32, 6, 69),
-        (38, 4, 72),
-        (42, 6, 81),
-        (48, 8, 77),
-        (56, 4, 76),
-        (60, 4, 80),
-        (64, 6, 81),
-        (70, 4, 79),
-        (74, 6, 76),
-        (80, 6, 79),
-        (86, 4, 77),
-        (90, 6, 74),
-        (96, 6, 76),
-        (102, 4, 81),
-        (106, 6, 84),
-        (112, 6, 84),
-        (118, 2, 83),
-        (120, 2, 80),
-        (122, 2, 76),
-        (124, 2, 71),
-        (126, 2, 68),
+    // a turing machine on the pentatonic scale, which fits every chord; a new
+    // phrase each time round
+    let (sparks, src, ins) = b.track("sparks", 7, Some(music));
+    let on = Seat { track: sparks, notes: src, entry: b.patch(ins, SPARKS)[0] };
+    let machine = [
+        ("steps", 16.0),
+        ("change", 0.25),
+        ("low", 74.0),
+        ("range", 24.0),
+        ("key", 1.0),
+        ("root", 2.0),
+        ("scale", 10.0),
+        ("dens", 0.34),
+        ("rate", 1.0),
+        ("gate", 0.9),
+        ("vel", 0.7),
+        ("reseed", 1.0),
     ];
-    let hook: Vec<Note> = hook_notes.iter().map(|(s, l, p)| rnd(n(*s, *l, *p, 0.8), 1.0, 0.08, 0.0, 0.0)).collect();
-    let selected = b.clip(lead, lseq, "hook", 3, 8, hook, &[(8, 8), (52, 8)]);
-    // in the drops it answers the tune, in the gaps between its lines
-    let gaps = [
-        (52, 4, 81),
-        (56, 4, 84),
-        (104, 4, 80),
-        (108, 4, 83),
-        (112, 6, 88),
-        (118, 6, 86),
-        (222, 4, 76),
-        (226, 6, 81),
-        (232, 4, 84),
-        (236, 4, 86),
-        (240, 8, 88),
-        (248, 4, 83),
-        (252, 4, 80),
-    ];
-    let answer = gaps.iter().map(|(s, l, p)| n(*s, *l, *p, 0.75)).collect();
-    let l_answer = b.clip(lead, lseq, "answers", 3, 16, answer, &[(36, 16), (72, 16)]);
-    b.cc(
-        selected,
-        lead_mods[2],
-        "depth",
-        &[(0.0, 0.12, Curve::Hold), (6.5, 0.12, Curve::Bend(0.5)), (8.0, 0.5, Curve::Linear)],
-    );
+    let turing = b.notes(src, &[(TURING, &machine), (VELOCITY, &soft)]);
+    let s_main = b.clip(on, &turing, "sparks", 7, 4, &[(0, 16), (52, 24), (88, 16)]);
 
-    // ---- the tune: a singing lead, a wide one for the drops, a worn tape, stabs
-    let tune = b.group("melody", 7, None);
-    let (voice, vseq, vins) = b.track("voice", 7, Some(tune), Some((sat_modules::PIANO_ROLL, "piano roll")));
-    let voice_mods = b.patch(vins, VOICE);
-    // phrased as a singer would: long notes are scooped into from below, then
-    // swell, and the vibrato comes in with the swell
+    let (wall, src, ins) = b.track("wall", 4, Some(music));
+    let wall_ins = ins;
+    let wall_mods = b.patch(ins, WALL);
+    let on = Seat { track: wall, notes: src, entry: wall_mods[0] };
+    let big = [("octave", 3.0), ("voicing", 4.0), ("gate", 0.97), ("vel", 0.85)];
+    let w_drop = b.chords(on, "wall", 4, &BARE, &big, &[], &[(44, 16), (80, 16)]);
+    let pumping = [("octave", 4.0), ("rhythm", 3.0), ("gate", 0.55), ("vel", 0.8)];
+    let w_rise = b.chords(on, "wall build", 4, &RISE, &pumping, &[], &[(40, 4), (76, 4)]);
+    for f in [3, 4] {
+        b.cc(w_rise, wall_mods[f], "cutoff", &[(0.0, 300.0, Curve::Bend(0.5)), (4.0, 7000.0, Curve::Linear)]);
+    }
+
+    // ---- the lead, drawn and phrased as a singer would: long notes are
+    // scooped into from below, then swell, and the vibrato comes with the swell
+    let (lead, src, ins) = b.track("lead", 7, Some(music));
+    let lead_ins = ins;
+    let lead_mods = b.patch(ins, LEAD);
+    let on = Seat { track: lead, notes: src, entry: lead_mods[0] };
     let mut sung = Vec::new();
     for (s, l, p) in TUNE {
-        let mut note = n(s, l, p, if l >= 6 { 0.85 } else { 0.75 });
-        if l >= 6 {
+        let mut note = n(s, l, p, if l >= 8 { 0.9 } else { 0.78 });
+        if l >= 8 {
             let (id, end) = (CurveId::from_u128(b.fixed_id()), l as f64 / 16.0);
             let curves = NoteCurves {
-                bend: [bp(0.0, -1.0, Curve::Bend(-0.4)), bp(0.045, 0.0, Curve::Linear)].into_iter().collect(),
+                bend: [bp(0.0, -1.0, Curve::Bend(-0.4)), bp(0.05, 0.0, Curve::Linear)].into_iter().collect(),
                 pressure: [
                     bp(0.0, 0.1, Curve::Hold),
-                    bp(end * 0.3, 0.1, Curve::Bend(0.3)),
-                    bp(end * 0.75, 0.8, Curve::Linear),
+                    bp(end * 0.35, 0.1, Curve::Bend(0.3)),
+                    bp(end * 0.8, 0.8, Curve::Linear),
                     bp(end, 0.3, Curve::Linear),
                 ]
                 .into_iter()
@@ -1055,57 +932,13 @@ pub fn demo() -> Demo {
         }
         sung.push(note);
     }
-    let v_verse = b.clip(voice, vseq, "verse", 7, 16, sung, &[(16, 16)]);
-    b.cc(v_verse, voice_mods[10], "cutoff", &[(0.0, 2600.0, Curve::Bend(0.3)), (16.0, 5500.0, Curve::Linear)]);
+    let first: Vec<Note> = sung.iter().filter(|x| x.start < bars(8)).copied().collect();
+    let l_half = b.drawn(on, "first line", 7, 8, first, &[(52, 8)]);
+    let l_full = b.drawn(on, "tune", 7, 16, sung, &[(80, 16)]);
 
-    // the drops: the tune in octaves, the second time with a voice under it
-    let (anthem, nseq, nins) = b.track("anthem", 7, Some(tune), Some((sat_modules::PIANO_ROLL, "piano roll")));
-    b.patch(nins, ANTHEM);
-    let octaves: Vec<Note> = TUNE.iter().flat_map(|(s, l, p)| [n(*s, *l, *p, 0.95), n(*s, *l, *p - 12, 0.7)]).collect();
-    let second =
-        TUNE.iter().filter(|t| t.1 >= 4).map(|(s, l, p)| n(*s, *l, below(*p, CHANGES[(*s / 16) as usize].1), 0.75));
-    let both: Vec<Note> = octaves.iter().copied().chain(second).collect();
-    let n_drop = b.clip(anthem, nseq, "anthem", 7, 16, octaves, &[(36, 16)]);
-    b.clip(anthem, nseq, "anthem 2", 7, 16, both, &[(72, 16)]);
-
-    // the tape: its first line in the intro, half of it in the break, its end at the end
-    let (tape, tseq, tins) = b.track("tape", 7, Some(tune), Some((sat_modules::PIANO_ROLL, "piano roll")));
-    b.patch(tins, TAPE);
-    let worn = |lo: i64, hi: i64| -> Vec<Note> {
-        TUNE.iter().filter(|t| (lo..hi).contains(&t.0)).map(|(s, l, p)| n(*s, *l, *p, 0.7)).collect()
-    };
-    b.clip(tape, tseq, "first line", 7, 8, worn(0, 60), &[(0, 8)]);
-    let t_break = b.clip(tape, tseq, "half the tune", 7, 8, worn(0, 124), &[(60, 8)]);
-    let end = [(16, 8, 76), (24, 8, 72), (32, 8, 71), (40, 32, 69)].map(|(s, l, p)| n(s, l, p, 0.6)).to_vec();
-    b.clip(tape, tseq, "last line", 7, 8, end, &[(88, 8)]);
-
-    let (chops, cseq, cins) = b.track("stabs", 7, Some(tune), Some((sat_modules::PIANO_ROLL, "piano roll")));
-    let stab_mods = b.patch(cins, STAB);
-    let chord = |at: i64, len: i64, root: u8, vel: f32| {
-        [24, 31, 36].map(|up| rnd(n(at, len, root + up, vel), 1.0, 0.08, 0.3, 0.0))
-    };
-    // on the riff's open chords, the long ones gated
-    let mut stabs: Vec<Note> = Vec::new();
-    for (s, l, r, _) in RIFF.iter().filter(|r| r.3) {
-        for k in (0..*l).step_by(2) {
-            stabs.extend(chord(s + k, 1, *r, 0.9 - 0.08 * k as f32));
-        }
-    }
-    let c_chops = b.clip(chops, cseq, "stabs", 7, 4, stabs, &[(52, 8)]);
-    // the builds stutter a chord faster and faster as the filter opens
-    let stutter: Vec<Note> = [0, 4, 8, 12, 16, 20, 24, 28]
-        .into_iter()
-        .chain((32..48).step_by(2))
-        .chain(48..60)
-        .flat_map(|s| chord(s, if s < 32 { 2 } else { 1 }, if s < 32 { 38 } else { 40 }, 0.4 + 0.5 * s as f32 / 60.0))
-        .collect();
-    let c_stutter = b.clip(chops, cseq, "stutter", 7, 4, stutter, &[(32, 4), (68, 4)]);
-    b.cc(c_stutter, stab_mods[2], "cutoff", &[(0.0, 400.0, Curve::Bend(0.4)), (4.0, 4000.0, Curve::Linear)]);
-
-    // ---- ear candy: vinyl, risers, impacts, a reversed crash
-    let (fx, _, _) = b.track("fx", 5, None, None);
+    // ---- ear candy: risers, impacts, a downlifter, a reversed crash
+    let (fx, _, _) = b.track("fx", 5, None);
     let ids = [
-        pool(&mut b, 0xc0, "vinyl", &snd.vinyl),
         pool(&mut b, 0xc1, "riser", &snd.riser),
         pool(&mut b, 0xc2, "impact", &snd.impact),
         pool(&mut b, 0xc3, "downlifter", &snd.downlifter),
@@ -1113,73 +946,61 @@ pub fn demo() -> Demo {
     ];
     let one = |i: usize, name: &str| AudioClip::single(Take { audio: ids[i], name: name.into(), offset: 0 });
     let secs = |s: &sat_disk::Sample| s.l.len() as f32 / s.rate;
-    let vinyl_len = ticks_of(secs(&snd.vinyl)).min(bars(4));
-    for (at, fade_in, fade_out) in
-        [(0, 1, 0), (4, 0, 1), (16, 1, 0), (20, 0, 1), (60, 1, 0), (64, 0, 1), (88, 1, 0), (92, 0, 3)]
-    {
-        let clip = AudioClip { fade_in: bars(fade_in), fade_out: bars(fade_out), ..one(0, "vinyl") };
-        b.audio_clip(fx, "vinyl", 5, bars(at), vinyl_len, clip);
+    for at in [40, 76] {
+        b.audio_clip(fx, "riser", 5, bars(at), ticks_of(secs(&snd.riser)).min(bars(4)), one(0, "riser"));
     }
-    for at in [32, 68] {
-        b.audio_clip(fx, "riser", 5, bars(at), ticks_of(secs(&snd.riser)).min(bars(4)), one(1, "riser"));
+    for at in [24, 44, 80, 96] {
+        b.audio_clip(fx, "impact", 5, bars(at), ticks_of(secs(&snd.impact)), one(1, "impact"));
     }
-    let hit = ticks_of(secs(&snd.impact));
-    for at in [8, 36, 72, 88] {
-        b.audio_clip(fx, "impact", 5, bars(at), hit, one(2, "impact"));
-    }
-    b.audio_clip(fx, "downlifter", 5, bars(60), ticks_of(secs(&snd.downlifter)), one(3, "downlifter"));
+    b.audio_clip(fx, "downlifter", 5, bars(60), ticks_of(secs(&snd.downlifter)), one(2, "downlifter"));
     let rev = ticks_of(secs(&snd.reverse));
-    for end in [8, 16, 52, 60] {
-        b.audio_clip(fx, "reverse crash", 5, bars(end) - rev, rev, one(4, "reverse crash"));
+    for end in [8, 16, 24, 52, 60, 88] {
+        b.audio_clip(fx, "reverse crash", 5, bars(end) - rev, rev, one(3, "reverse crash"));
     }
 
     // ---- the launcher: the same clips as scenes
-    let (gl, gr) = (gtrs[0], gtrs[1]);
-    let scenes: [(&str, Vec<(TrackId, ClipId)>); 7] = [
-        ("intro", vec![(brk, x_thin), (pads, c_pads), (keys, y_main)]),
+    let scenes: [(&str, Vec<(TrackId, ClipId)>); 8] = [
+        ("intro", vec![(pads, c_lift), (sparks, s_main)]),
+        ("arps", vec![(kit, t_light), (perc, p_thin), (pads, c_lift), (arp, selected), (glass, g_lift)]),
         (
-            "riff",
-            vec![
-                (kit, k_riff),
-                (sub, s_riff),
-                (reese, r_riff),
-                (gl.0, gl.1),
-                (gr.0, gr.1),
-                (lead, selected),
-                (chops, c_chops),
-            ],
+            "groove",
+            vec![(kick, k_main), (kit, t_main), (perc, p_main), (bass, b_groove), (pads, c_lift), (arp, a_main)],
         ),
-        (
-            "verse",
-            vec![
-                (brk, x_main),
-                (sub, s_verse),
-                (gl.0, gl.3),
-                (gr.0, gr.3),
-                (pads, c_pads),
-                (keys, y_main),
-                (arp, a_main),
-                (voice, v_verse),
-            ],
-        ),
-        ("build", vec![(kit, k_build), (pads, c_rise), (arp, a_rise), (chops, c_stutter)]),
+        ("build", vec![(kick, k_rise), (kit, t_rise), (pads, c_rise), (arp, a_rise), (wall, w_rise)]),
         (
             "drop",
             vec![
-                (kit, k_drop),
-                (brk, x_main),
-                (sub, s_drop),
-                (reese, r_drop),
-                (gl.0, gl.2),
-                (gr.0, gr.2),
-                (pads, c_pads),
-                (arp, a_drop),
-                (lead, l_answer),
-                (anthem, n_drop),
+                (kick, k_main),
+                (kit, t_main),
+                (perc, p_main),
+                (bass, b_drop),
+                (pads, c_lift),
+                (arp, a_main),
+                (glass, g_lift),
+                (wall, w_drop),
+                (lead, l_half),
             ],
         ),
-        ("break", vec![(brk, x_thin), (sub, s_break), (pads, c_pads), (keys, y_main), (arp, a_main), (tape, t_break)]),
-        ("outro", vec![(kit, k_end), (gl.0, gl.4), (gr.0, gr.4), (pads, c_out)]),
+        (
+            "break",
+            vec![(perc, p_thin), (bass, b_break), (pads, c_drift), (arp, a_drift), (glass, g_drift), (sparks, s_main)],
+        ),
+        (
+            "drop 2",
+            vec![
+                (kick, k_main),
+                (kit, t_main),
+                (perc, p_main),
+                (bass, b_drop),
+                (pads, c_lift),
+                (arp, a_main),
+                (glass, g_lift),
+                (sparks, s_main),
+                (wall, w_drop),
+                (lead, l_full),
+            ],
+        ),
+        ("outro", vec![(pads, c_home), (arp, a_home), (sparks, s_main)]),
     ];
     for (i, (name, slots)) in scenes.into_iter().enumerate() {
         let id = SceneId::new();
@@ -1194,254 +1015,177 @@ pub fn demo() -> Demo {
     let echo = b.ret("echo", 3);
     let room = b.ret("room", 0);
     for (t, target, db) in [
-        (pads, hall, -8.0),
-        (keys, hall, -8.0),
-        (keys, echo, -12.0),
-        (lead, hall, -15.0),
-        (lead, echo, -12.0),
-        (arp, echo, -12.0),
+        (pads, hall, -7.0),
         (arp, hall, -14.0),
-        (gl.0, room, -20.0),
-        (gr.0, room, -20.0),
-        (chops, hall, -9.0),
-        (chops, echo, -10.0),
-        (voice, hall, -13.0),
-        (voice, echo, -12.0),
-        (anthem, hall, -17.0),
-        (anthem, echo, -18.0),
-        (tape, hall, -4.0),
-        (tape, echo, -8.0),
-        (kit, room, -13.0),
+        (arp, echo, -9.0),
+        (glass, hall, -7.0),
+        (glass, echo, -8.0),
+        (sparks, hall, -6.0),
+        (sparks, echo, -5.0),
+        (wall, hall, -14.0),
+        (lead, hall, -11.0),
+        (lead, echo, -11.0),
+        (kit, room, -14.0),
         (kit, hall, -24.0),
-        (brk, room, -14.0),
+        (perc, room, -12.0),
+        (perc, echo, -16.0),
         (fx, hall, -10.0),
     ] {
         b.ops.push(Op::AddSend { track: t, target, level_db: db, pre_fader: false });
     }
-    for (t, db) in [
-        (drums, -2.0),
-        (kit, -0.5),
-        (brk, -3.5),
-        (low, -2.0),
-        (sub, -5.5),
-        (reese, -6.0),
-        (guitars, -1.5),
-        (gl.0, -3.0),
-        (gr.0, -3.0),
-        (music, -3.0),
-        (pads, -4.0),
-        (keys, -5.0),
-        (arp, -9.0),
-        (lead, 0.0),
-        (tune, 0.0),
-        (voice, -0.5),
-        (anthem, -0.5),
-        (tape, -5.0),
-        (chops, -8.0),
-        (fx, -9.0),
-        (hall, -6.0),
-        (echo, -9.0),
-        (room, -9.0),
-        (doc.master, 0.0),
-    ] {
-        b.ops.push(Op::SetValue { target: ParamTarget::Gain(t), value: db });
+    for (t, db) in LEVELS {
+        let track = match *t {
+            "drums" => drums,
+            "kick" => kick,
+            "kit" => kit,
+            "percussion" => perc,
+            "bass" => bass,
+            "synths" => music,
+            "pads" => pads,
+            "arp" => arp,
+            "glass" => glass,
+            "sparks" => sparks,
+            "wall" => wall,
+            "lead" => lead,
+            "fx" => fx,
+            "hall" => hall,
+            "echo" => echo,
+            _ => room,
+        };
+        b.ops.push(Op::SetValue { target: ParamTarget::Gain(track), value: *db });
     }
-    b.ops.push(Op::SetValue { target: ParamTarget::Pan(arp), value: 0.15 });
+    b.ops.push(Op::SetValue { target: ParamTarget::Pan(glass), value: -0.2 });
+    b.ops.push(Op::SetValue { target: ParamTarget::Pan(sparks), value: 0.25 });
+    b.ops.push(Op::SetValue { target: ParamTarget::Pan(perc), value: 0.12 });
 
-    // ---- fx
-    // the mix makes room by ducking: the kick (bus a) pushes the low end
-    // down, the whole kit (b) the guitars and pads, the leads (c) what is
-    // behind them
+    // ---- fx: the kick (bus a) pushes everything that holds out of its way,
+    // and the lead (bus b) what is behind it
     const KICK: usize = 0;
-    const DRUMS: usize = 1;
-    const LEADS: usize = 2;
-    let kit_fx = b.fx(
+    const TUNES: usize = 1;
+    let kick_fx = b.fx(
+        &doc,
+        kick,
+        &[
+            (EQ, &[("mid", -2.0), ("high", 2.0), ("freq", 350.0)]),
+            (DRIVE, &[("drive", 4.0), ("level", -2.0), ("mix", 0.4)]),
+        ],
+    );
+    b.key(&doc, kick, kick_fx[1], KICK, None);
+    b.fx(
         &doc,
         kit,
         &[
-            (COMP, &[("thresh", -16.0), ("ratio", 3.0), ("attack", 0.02), ("release", 0.07), ("makeup", 3.0)]),
-            (EQ, &[("low", 1.0), ("mid", -5.0), ("high", 4.0), ("freq", 420.0)]),
-            (DRIVE, &[("drive", 7.0), ("tone", 14_000.0), ("level", -2.0), ("mix", 0.35)]),
+            (FX_FILTER, &[("mode", 2.0), ("cutoff", 180.0), ("res", 0.1)]),
+            (COMP, &[("thresh", -18.0), ("ratio", 2.5), ("attack", 0.012), ("release", 0.08), ("makeup", 2.0)]),
         ],
     );
-    b.key(&doc, kit, kit_fx[2], KICK, Some(110.0));
-    b.key(&doc, kit, kit_fx[2], DRUMS, None);
-    // the break: crunched and squashed, as if off an old sampler
-    let brk_fx = b.fx(
-        &doc,
-        brk,
-        &[
-            (FX_FILTER, &[("mode", 2.0), ("cutoff", 60.0), ("res", 0.1)]),
-            (CRUSH, &[("bits", 12.0), ("rate", 22_000.0), ("mix", 0.6)]),
-            (COMP, &[("thresh", -24.0), ("ratio", 6.0), ("attack", 0.004), ("release", 0.07), ("makeup", 7.0)]),
-            (DRIVE, &[("drive", 8.0), ("tone", 10_000.0), ("level", -3.0), ("mix", 0.5)]),
-        ],
-    );
+    b.fx(&doc, perc, &[(FX_FILTER, &[("mode", 2.0), ("cutoff", 150.0), ("res", 0.1)]), (UTILITY, &[("width", 1.4)])]);
     let drum_bus = b.fx(
         &doc,
         drums,
         &[
             (FX_FILTER, &[("mode", 2.0), ("cutoff", 20.0), ("res", 0.2)]),
-            (COMP, &[("thresh", -12.0), ("ratio", 2.0), ("attack", 0.015), ("release", 0.15), ("makeup", 1.5)]),
+            (COMP, &[("thresh", -12.0), ("ratio", 2.0), ("attack", 0.02), ("release", 0.12), ("makeup", 1.0)]),
         ],
     );
-    // the sub: mono, alone down there, and out of the kick's way
-    let sub_fx = b.fx(
+    let pump =
+        |ratio: f32, release: f32| [("thresh", -30.0), ("ratio", ratio), ("attack", 0.001), ("release", release)];
+    let (hard, easy, some) = (pump(3.5, 0.12), pump(2.2, 0.16), pump(1.7, 0.1));
+    let bass_fx = b.fx(
         &doc,
-        sub,
+        bass,
         &[
-            (COMP, &[("thresh", -14.0), ("ratio", 5.0), ("attack", 0.001), ("release", 0.05)]),
-            (FX_FILTER, &[("mode", 0.0), ("cutoff", 1800.0), ("res", 0.0)]),
+            (DRIVE, &[("drive", 8.0), ("tone", 6000.0), ("level", -2.0), ("mix", 0.4)]),
+            (COMP, &[("thresh", -16.0), ("ratio", 3.0), ("attack", 0.008), ("release", 0.08), ("makeup", 2.0)]),
+            (COMP, &hard),
             (UTILITY, &[("width", 0.0)]),
         ],
     );
-    b.ducked_by(&doc, sub, sub_fx[0], KICK);
-    let reese_fx = b.fx(
-        &doc,
-        reese,
-        &[
-            (DRIVE, &[("drive", 14.0), ("bias", 0.2), ("tone", 5000.0), ("level", -2.0), ("mix", 0.7)]),
-            (FX_FILTER, &[("mode", 2.0), ("cutoff", 120.0), ("res", 0.1)]),
-            (EQ, &[("mid", 3.0), ("freq", 900.0)]),
-            (COMP, &[("thresh", -18.0), ("ratio", 4.0), ("attack", 0.01), ("release", 0.1), ("makeup", 3.0)]),
-            (COMP, &[("thresh", -16.0), ("ratio", 3.0), ("attack", 0.001), ("release", 0.05)]),
-        ],
-    );
-    b.ducked_by(&doc, reese, reese_fx[4], KICK);
-    // each guitar's rig: a tight low end into two gain stages and a cabinet
-    for (g, mid) in [(gl.0, 2200.0), (gr.0, 1700.0)] {
-        b.fx(
-            &doc,
-            g,
-            &[
-                (FX_FILTER, &[("mode", 2.0), ("cutoff", 130.0), ("res", 0.1)]),
-                (EQ, &[("low", -2.0), ("mid", 3.0), ("freq", 800.0)]),
-                (DRIVE, &[("drive", 26.0), ("bias", 0.15), ("tone", 7000.0), ("level", -3.0)]),
-                (DRIVE, &[("drive", 14.0), ("bias", -0.1), ("tone", 5200.0), ("level", -4.0)]),
-                (FX_FILTER, &[("mode", 0.0), ("cutoff", 5000.0), ("res", 0.25)]),
-                (EQ, &[("low", 2.0), ("mid", 1.0), ("freq", mid)]),
-                (FX_FILTER, &[("mode", 2.0), ("cutoff", 120.0), ("res", 0.1)]),
-            ],
-        );
-    }
-    let gtr_bus = b.fx(
-        &doc,
-        guitars,
-        &[
-            (FX_FILTER, &[("mode", 0.0), ("cutoff", 20_000.0), ("res", 0.2)]),
-            (COMP, &[("thresh", -16.0), ("ratio", 2.0), ("attack", 0.02), ("release", 0.12), ("makeup", 1.0)]),
-            (EQ, &[("mid", -4.0), ("high", 1.5), ("freq", 380.0)]),
-            (COMP, &[("thresh", -10.0), ("ratio", 1.8), ("attack", 0.001), ("release", 0.05)]),
-            (COMP, &[("thresh", -16.0), ("ratio", 1.3), ("attack", 0.005), ("release", 0.12)]),
-        ],
-    );
-    b.ducked_by(&doc, guitars, gtr_bus[3], DRUMS);
-    b.ducked_by(&doc, guitars, gtr_bus[4], LEADS);
+    b.ducked_by(&doc, bass, bass_fx[2], KICK);
+    let behind = [("thresh", -26.0), ("ratio", 1.3), ("attack", 0.008), ("release", 0.2)];
     let pad_fx = b.fx(
         &doc,
         pads,
         &[
-            (CHORUS, &[("rate", 0.4), ("depth", 0.6), ("delay", 0.015), ("mix", 0.5)]),
-            (FX_FILTER, &[("mode", 0.0), ("cutoff", 600.0), ("res", 0.15)]),
-            (FX_FILTER, &[("mode", 2.0), ("cutoff", 260.0), ("res", 0.0)]),
-            (EQ, &[("low", -3.0), ("high", 2.0), ("freq", 1200.0)]),
-            (COMP, &[("thresh", -16.0), ("ratio", 1.6), ("attack", 0.002), ("release", 0.1)]),
-            (COMP, &[("thresh", -18.0), ("ratio", 1.4), ("attack", 0.005), ("release", 0.15)]),
+            (CHORUS, &[("rate", 0.35), ("depth", 0.55), ("delay", 0.016), ("mix", 0.4)]),
+            (FX_FILTER, &[("mode", 0.0), ("cutoff", 900.0), ("res", 0.1)]),
+            (FX_FILTER, &[("mode", 2.0), ("cutoff", 130.0), ("res", 0.0)]),
+            (EQ, &[("mid", -2.5), ("high", 2.5), ("freq", 450.0)]),
+            (COMP, &hard),
+            (COMP, &behind),
         ],
     );
-    b.ducked_by(&doc, pads, pad_fx[4], DRUMS);
-    b.ducked_by(&doc, pads, pad_fx[5], LEADS);
-    b.fx(
-        &doc,
-        keys,
-        &[
-            (CHORUS, &[("rate", 0.7), ("depth", 0.4), ("mix", 0.4)]),
-            (TREMOLO, &[("rate", 2.75), ("depth", 0.35), ("stereo", 1.0)]),
-            (CRUSH, &[("bits", 11.0), ("rate", 15_000.0), ("mix", 0.35)]),
-            (EQ, &[("low", -4.0), ("high", 2.0)]),
-        ],
-    );
-    b.fx(
+    b.ducked_by(&doc, pads, pad_fx[4], KICK);
+    b.ducked_by(&doc, pads, pad_fx[5], TUNES);
+    let arp_fx = b.fx(
         &doc,
         arp,
         &[
+            (PHASER, &[("sync", 1.0), ("len", 17.0), ("depth", 0.6), ("feedback", 0.35), ("mix", 0.35)]),
             (
                 FILTER_DELAY,
-                &[
-                    ("time", 60.0 / BPM * 0.75),
-                    ("feedback", 0.35),
-                    ("mode", 2.0),
-                    ("cutoff", 900.0),
-                    ("res", 0.2),
-                    ("mix", 0.22),
-                ],
+                &[("sync", 1.0), ("len", 8.0), ("feedback", 0.45), ("mode", 2.0), ("cutoff", 700.0), ("mix", 0.28)],
             ),
-            (PHASER, &[("rate", 0.15), ("depth", 0.6), ("mix", 0.35)]),
+            (FX_FILTER, &[("mode", 2.0), ("cutoff", 180.0), ("res", 0.1)]),
+            (COMP, &easy),
         ],
     );
+    b.ducked_by(&doc, arp, arp_fx[3], KICK);
+    b.fx(
+        &doc,
+        glass,
+        &[
+            (CHORUS, &[("rate", 0.5), ("depth", 0.35), ("mix", 0.35)]),
+            (FX_FILTER, &[("mode", 2.0), ("cutoff", 350.0), ("res", 0.0)]),
+        ],
+    );
+    b.fx(
+        &doc,
+        sparks,
+        &[(
+            FILTER_DELAY,
+            &[("sync", 1.0), ("len", 11.0), ("feedback", 0.55), ("mode", 1.0), ("cutoff", 2400.0), ("mix", 0.35)],
+        )],
+    );
+    let wall_fx = b.fx(
+        &doc,
+        wall,
+        &[
+            (FX_FILTER, &[("mode", 2.0), ("cutoff", 170.0), ("res", 0.1)]),
+            (DRIVE, &[("drive", 6.0), ("tone", 14_000.0), ("level", -2.0), ("mix", 0.4)]),
+            (EQ, &[("mid", -2.0), ("high", 2.0), ("freq", 500.0)]),
+            (COMP, &hard),
+            (COMP, &behind),
+        ],
+    );
+    b.ducked_by(&doc, wall, wall_fx[3], KICK);
+    b.ducked_by(&doc, wall, wall_fx[4], TUNES);
     let lead_fx = b.fx(
         &doc,
         lead,
         &[
-            (DRIVE, &[("drive", 18.0), ("tone", 9500.0), ("level", -4.0), ("mix", 0.8)]),
-            (CHORUS, &[("rate", 0.6), ("depth", 0.3), ("mix", 0.25)]),
-            (EQ, &[("low", -5.0), ("high", 2.0)]),
+            (DRIVE, &[("drive", 14.0), ("tone", 10_000.0), ("level", -3.0), ("mix", 0.6)]),
+            (COMP, &[("thresh", -20.0), ("ratio", 3.0), ("attack", 0.01), ("release", 0.12), ("makeup", 3.0)]),
+            (CHORUS, &[("rate", 0.5), ("depth", 0.3), ("mix", 0.35)]),
+            (EQ, &[("low", -5.0), ("mid", 2.5), ("high", 2.5), ("freq", 2400.0)]),
+            (COMP, &some),
             (sat_modules::fx::SCOPE, &[]),
             (sat_modules::fx::SPECTRUM, &[]),
         ],
     );
-    b.key(&doc, lead, lead_fx[2], LEADS, None);
-    b.fx(
-        &doc,
-        chops,
-        &[(EQ, &[("low", -8.0), ("high", 2.0)]), (CRUSH, &[("bits", 10.0), ("rate", 16_000.0), ("mix", 0.3)])],
-    );
-    let voice_fx = b.fx(
-        &doc,
-        voice,
-        &[
-            (DRIVE, &[("drive", 20.0), ("tone", 9500.0), ("level", -4.0), ("mix", 0.8)]),
-            (COMP, &[("thresh", -20.0), ("ratio", 3.0), ("attack", 0.01), ("release", 0.12), ("makeup", 3.0)]),
-            (CHORUS, &[("rate", 0.5), ("depth", 0.25), ("mix", 0.3)]),
-            (EQ, &[("low", -4.0), ("mid", 3.0), ("high", 3.0), ("freq", 2400.0)]),
-        ],
-    );
-    b.key(&doc, voice, voice_fx[3], LEADS, None);
-    let anthem_fx = b.fx(
-        &doc,
-        anthem,
-        &[
-            (FX_FILTER, &[("mode", 2.0), ("cutoff", 260.0), ("res", 0.1)]),
-            (DRIVE, &[("drive", 14.0), ("tone", 11_000.0), ("level", -3.0), ("mix", 0.65)]),
-            (COMP, &[("thresh", -18.0), ("ratio", 3.0), ("attack", 0.008), ("release", 0.1), ("makeup", 3.0)]),
-            (EQ, &[("mid", 2.0), ("high", 2.0), ("freq", 2500.0)]),
-        ],
-    );
-    b.key(&doc, anthem, anthem_fx[3], LEADS, None);
-    b.fx(
-        &doc,
-        tape,
-        &[
-            (CRUSH, &[("bits", 12.0), ("rate", 14_000.0), ("mix", 0.5)]),
-            (CHORUS, &[("rate", 0.3), ("depth", 0.7), ("mix", 0.5)]),
-            (FX_FILTER, &[("mode", 0.0), ("cutoff", 3800.0), ("res", 0.1)]),
-        ],
-    );
+    b.ducked_by(&doc, lead, lead_fx[4], KICK);
+    b.key(&doc, lead, lead_fx[3], TUNES, None);
     b.fx(&doc, fx, &[(EQ, &[("low", -2.0)])]);
-    b.fx(
-        &doc,
-        music,
-        &[(COMP, &[("thresh", -16.0), ("ratio", 1.8), ("attack", 0.02), ("release", 0.3), ("makeup", 1.0)])],
-    );
     let hall_fx = b.fx(
         &doc,
         hall,
         &[
-            (HALL, &[("size", 0.6), ("decay", 1.6), ("pre", 0.035), ("damp", 8000.0), ("mod", 0.4), ("mix", 1.0)]),
-            // no reverb below the leads
-            (FX_FILTER, &[("mode", 2.0), ("cutoff", 450.0), ("res", 0.0)]),
+            (HALL, &[("size", 0.85), ("decay", 4.5), ("pre", 0.03), ("damp", 9000.0), ("mod", 0.5), ("mix", 1.0)]),
+            (FX_FILTER, &[("mode", 2.0), ("cutoff", 380.0), ("res", 0.0)]),
+            (COMP, &easy),
         ],
     );
+    b.ducked_by(&doc, hall, hall_fx[2], KICK);
     let echo_fx = b.fx(
         &doc,
         echo,
@@ -1449,133 +1193,138 @@ pub fn demo() -> Demo {
             (
                 FILTER_DELAY,
                 &[
-                    ("time", 60.0 / BPM * 1.5),
-                    ("feedback", 0.4),
+                    ("sync", 1.0),
+                    ("len", 8.0),
+                    ("feedback", 0.5),
                     ("mode", 1.0),
-                    ("cutoff", 1600.0),
-                    ("res", 0.3),
+                    ("cutoff", 1900.0),
+                    ("res", 0.15),
                     ("mix", 1.0),
                 ],
             ),
             (UTILITY, &[("width", 1.3)]),
         ],
     );
-    b.fx(&doc, room, &[(REVERB, &[("size", 0.25), ("decay", 0.5), ("pre", 0.012), ("lowcut", 350.0), ("mix", 1.0)])]);
+    b.fx(&doc, room, &[(REVERB, &[("size", 0.25), ("decay", 0.6), ("pre", 0.01), ("lowcut", 400.0), ("mix", 1.0)])]);
     b.fx(
         &doc,
         doc.master,
         &[
-            (EQ, &[("high", 1.5)]),
-            (COMP, &[("thresh", -12.0), ("ratio", 1.6), ("attack", 0.03), ("release", 0.12), ("makeup", 1.0)]),
+            (EQ, &[("high", 1.0)]),
+            (COMP, &[("thresh", -12.0), ("ratio", 1.6), ("attack", 0.03), ("release", 0.15), ("makeup", 1.0)]),
             (UTILITY, &[("gain", 3.0)]),
-            (LIMITER, &[("ceiling", -2.5), ("release", 0.1)]),
+            (LIMITER, &[("ceiling", -1.5), ("release", 0.1)]),
         ],
     );
 
     // ---- macros
-    b.macro_slot(bins, 0, "drive", &[(BASS_808, "drive", 0.0, 1.0)]);
-    b.macro_slot(bins, 1, "decay", &[(BASS_808, "decay", 0.05, 0.6)]);
-    b.macro_slot(bins, 2, "glide", &[(BASS_808, "glide", 0.0, 0.5)]);
-    b.macro_slot(rins, 0, "growl", &[(FOLD, "fold", 0.0, 0.8), (FILTER, "cutoff", 0.4, 0.8)]);
-    b.macro_slot(rins, 1, "spread", &[(UNISON, "detune", 0.0, 0.6)]);
-    b.macro_slot(pins, 0, "tone", &[(FILTER, "cutoff", 0.3, 0.8)]);
-    b.macro_slot(pins, 1, "swell", &[(ADSR, "a", 0.0, 0.6), (ADSR, "r", 0.2, 0.7)]);
-    b.macro_slot(pins, 2, "tape wow", &[(LFO, "depth", 0.0, 0.6)]);
-    b.macro_slot(lins, 0, "tone", &[(FILTER, "cutoff", 0.3, 1.0)]);
-    b.macro_slot(lins, 1, "bite", &[(FILTER, "res", 0.0, 0.8), (FILTER, "amount", 0.6, 0.8)]);
-    b.macro_slot(lins, 2, "soft", &[(ADSR, "a", 0.0, 0.7)]);
+    b.macro_slot(pad_ins, 0, "tone", &[(FILTER, "cutoff", 0.3, 0.8)]);
+    b.macro_slot(pad_ins, 1, "swell", &[(ADSR, "a", 0.0, 0.8), (ADSR, "r", 0.2, 0.8)]);
+    b.macro_slot(pad_ins, 2, "choir", &[(WAVETABLE, "level", 0.0, 0.9)]);
+    b.macro_slot(arp_ins, 0, "open", &[(LADDER, "cutoff", 0.3, 0.9)]);
+    b.macro_slot(arp_ins, 1, "ring", &[(LADDER, "res", 0.0, 0.85)]);
+    b.macro_slot(arp_ins, 2, "tail", &[(ADSR, "d", 0.4, 0.8), (ADSR, "r", 0.4, 0.8)]);
+    b.macro_slot(wall_ins, 0, "wide", &[(UNISON, "detune", 0.0, 0.6)]);
+    b.macro_slot(lead_ins, 0, "tone", &[(FILTER, "cutoff", 0.3, 1.0)]);
+    b.macro_slot(lead_ins, 1, "glide", &[(SLEW, "rise", 0.0, 0.7), (SLEW, "fall", 0.0, 0.7)]);
 
     // ---- arrangement automation, with curves
     let m = |module: ModuleId, param: &str| ParamTarget::Module { module, param: param.into() };
-    // the pads start under water and surface into the riff, sink in the break
+    // the pads surface slowly, and sink again in the break
     b.lane(
         m(pad_fx[1], "cutoff"),
         &[
-            (0.0, 350.0, Curve::Bend(0.5)),
-            (8.0, 9000.0, Curve::Hold),
-            (16.0, 2500.0, Curve::Bend(0.4)),
-            (32.0, 16_000.0, Curve::Hold),
-            (60.0, 1200.0, Curve::Bend(0.5)),
-            (72.0, 16_000.0, Curve::Hold),
-            (88.0, 9000.0, Curve::Bend(-0.3)),
-            (96.0, 250.0, Curve::Linear),
+            (0.0, 400.0, Curve::Bend(0.3)),
+            (24.0, 7000.0, Curve::Hold),
+            (40.0, 7000.0, Curve::Bend(-0.3)),
+            (43.9, 900.0, Curve::Hold),
+            (44.0, 16_000.0, Curve::Hold),
+            (60.0, 1100.0, Curve::Bend(0.4)),
+            (76.0, 9000.0, Curve::Bend(-0.3)),
+            (79.9, 900.0, Curve::Hold),
+            (80.0, 16_000.0, Curve::Hold),
+            (96.0, 12_000.0, Curve::Bend(-0.3)),
+            (104.0, 300.0, Curve::Linear),
         ],
     );
-    // the intro's break comes from the room next door
+    // the arp's filter opens over each half of the song
     b.lane(
-        m(brk_fx[0], "cutoff"),
+        m(arp_mods[7], "res"),
         &[
-            (0.0, 900.0, Curve::Hold),
-            (4.0, 1400.0, Curve::Bend(-0.3)),
-            (7.9, 300.0, Curve::Hold),
-            (8.0, 60.0, Curve::Hold),
-            (64.0, 1600.0, Curve::Bend(-0.3)),
-            (67.9, 200.0, Curve::Hold),
-            (68.0, 60.0, Curve::Hold),
+            (0.0, 0.3, Curve::Hold),
+            (24.0, 0.3, Curve::Linear),
+            (44.0, 0.5, Curve::Hold),
+            (60.0, 0.35, Curve::Linear),
+            (80.0, 0.5, Curve::Hold),
+        ],
+    );
+    b.lane(
+        m(arp_mods[7], "cutoff"),
+        &[
+            (0.0, 300.0, Curve::Hold),
+            (8.0, 300.0, Curve::Bend(0.3)),
+            (24.0, 1000.0, Curve::Hold),
+            (32.0, 1000.0, Curve::Bend(0.3)),
+            (40.0, 1500.0, Curve::Hold),
+            (44.0, 1000.0, Curve::Bend(0.3)),
+            (60.0, 2200.0, Curve::Hold),
+            (68.0, 350.0, Curve::Bend(0.3)),
+            (76.0, 1200.0, Curve::Hold),
+            (80.0, 1300.0, Curve::Bend(0.3)),
+            (96.0, 2800.0, Curve::Bend(-0.3)),
+            (100.0, 400.0, Curve::Linear),
         ],
     );
     // the builds thin the drums out with a rising high-pass, the drops snap back
     b.lane(
         m(drum_bus[0], "cutoff"),
         &[
-            (32.0, 20.0, Curve::Bend(0.6)),
-            (35.95, 900.0, Curve::Hold),
-            (36.0, 20.0, Curve::Hold),
-            (68.0, 20.0, Curve::Bend(0.6)),
-            (71.95, 1200.0, Curve::Hold),
-            (72.0, 20.0, Curve::Hold),
+            (40.0, 20.0, Curve::Bend(0.6)),
+            (43.95, 700.0, Curve::Hold),
+            (44.0, 20.0, Curve::Hold),
+            (76.0, 20.0, Curve::Bend(0.6)),
+            (79.95, 900.0, Curve::Hold),
+            (80.0, 20.0, Curve::Hold),
         ],
     );
-    // the chugs under the verse open up from behind a closed door
-    b.lane(
-        m(gtr_bus[0], "cutoff"),
-        &[
-            (0.0, 20_000.0, Curve::Hold),
-            (16.0, 350.0, Curve::Bend(0.6)),
-            (31.9, 6000.0, Curve::Hold),
-            (36.0, 20_000.0, Curve::Hold),
-            (88.5, 20_000.0, Curve::Bend(-0.3)),
-            (92.0, 400.0, Curve::Linear),
-        ],
-    );
-    // dub throws: the echo feeds back hard going into the break and at the end
-    b.lane(
-        m(echo_fx[0], "feedback"),
-        &[
-            (0.0, 0.4, Curve::Hold),
-            (59.0, 0.85, Curve::Hold),
-            (61.0, 0.5, Curve::Hold),
-            (72.0, 0.4, Curve::Hold),
-            (87.5, 0.88, Curve::Bend(0.4)),
-            (94.0, 0.4, Curve::Linear),
-        ],
-    );
-    // the hall blooms through the break
+    // the hall blooms through the break, and at the end
     b.lane(
         m(hall_fx[0], "decay"),
         &[
-            (0.0, 3.2, Curve::Hold),
-            (8.0, 1.6, Curve::Hold),
-            (60.0, 3.2, Curve::Bend(0.4)),
-            (67.0, 8.0, Curve::Hold),
-            (72.0, 1.6, Curve::Hold),
-            (88.0, 5.0, Curve::Linear),
+            (0.0, 6.0, Curve::Hold),
+            (24.0, 3.0, Curve::Hold),
+            (60.0, 4.0, Curve::Bend(0.4)),
+            (76.0, 11.0, Curve::Hold),
+            (80.0, 3.0, Curve::Hold),
+            (96.0, 9.0, Curve::Linear),
         ],
     );
-    // the 808 gets dirtier in the drops
+    // dub throws: the echo feeds back hard into the break and at the end
     b.lane(
-        m(bass, "drive"),
-        &[(0.0, 0.3, Curve::Hold), (36.0, 0.5, Curve::Hold), (52.0, 0.3, Curve::Hold), (72.0, 0.6, Curve::Hold)],
+        m(echo_fx[0], "feedback"),
+        &[
+            (0.0, 0.5, Curve::Hold),
+            (59.0, 0.82, Curve::Hold),
+            (61.0, 0.6, Curve::Hold),
+            (80.0, 0.45, Curve::Hold),
+            (95.0, 0.82, Curve::Bend(0.4)),
+            (102.0, 0.4, Curve::Linear),
+        ],
+    );
+    // the lead leans in on the last time round
+    b.lane(
+        m(lead_mods[10], "cutoff"),
+        &[(0.0, 2600.0, Curve::Hold), (80.0, 3000.0, Curve::Bend(0.3)), (96.0, 6000.0, Curve::Linear)],
     );
 
-    // ---- song settings: key, tempo, sections, loop over the drop
-    b.ops.push(Op::SetKey { key: Key { root: 9, scale: 2 } });
+    // ---- song settings: key, tempo, sections, loop over the first drop
+    b.ops.push(Op::SetKey { key: Key { root: 2, scale: 1 } });
     let tempo = doc.tempo_lane;
     b.ops.push(Op::SetLanePoints {
         id: tempo,
         points: Vector::unit(Breakpoint { tick: Ticks::ZERO, value: BPM, curve: Curve::Hold }),
     });
-    b.ops.push(Op::SetLoop { range: LoopRange { start: bars(36), end: bars(44), enabled: true } });
+    b.ops.push(Op::SetLoop { range: LoopRange { start: bars(44), end: bars(52), enabled: true } });
     let section = |name: &str, start: i64, len: i64, color: u8| sat_doc::Section {
         id: sat_doc::SectionId::new(),
         name: name.into(),
@@ -1586,15 +1335,14 @@ pub fn demo() -> Demo {
     b.ops.push(Op::SetSections {
         sections: [
             section("intro", 0, 8, 6),
-            section("riff", 8, 8, 4),
-            section("verse", 16, 16, 1),
-            section("build", 32, 4, 5),
-            section("drop", 36, 16, 3),
-            section("riff 2", 52, 8, 4),
-            section("break", 60, 8, 6),
-            section("build 2", 68, 4, 5),
-            section("drop 2", 72, 16, 3),
-            section("outro", 88, 8, 6),
+            section("arps", 8, 16, 5),
+            section("groove", 24, 16, 1),
+            section("build", 40, 4, 4),
+            section("drop", 44, 16, 3),
+            section("break", 60, 16, 6),
+            section("build 2", 76, 4, 4),
+            section("drop 2", 80, 16, 3),
+            section("outro", 96, 8, 6),
         ]
         .into_iter()
         .collect(),
@@ -1603,11 +1351,29 @@ pub fn demo() -> Demo {
     for op in b.ops {
         apply(&mut doc, op).expect("demo ops are valid");
     }
-    // built with the old drum sequencer: converted like an old project
-    sat_modules::upgrade::upgrade(&mut doc);
     crate::patch::part_all(&mut doc);
     Demo { doc, selected, sounds }
 }
+
+/// The faders, in db.
+const LEVELS: &[(&str, f32)] = &[
+    ("drums", 0.0),
+    ("kick", -3.5),
+    ("kit", 1.5),
+    ("percussion", -2.5),
+    ("bass", -3.0),
+    ("synths", 0.0),
+    ("pads", 0.0),
+    ("arp", -1.5),
+    ("glass", -6.0),
+    ("sparks", -3.0),
+    ("wall", 0.0),
+    ("lead", -1.0),
+    ("fx", -9.0),
+    ("hall", -5.0),
+    ("echo", -8.0),
+    ("room", -9.0),
+];
 
 /// The demo's sung phrase: (start, length) in sixteenths at 124 bpm, and pitch.
 pub const PHRASE: [(f32, f32, f32); 8] = [
