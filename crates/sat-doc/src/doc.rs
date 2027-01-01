@@ -31,7 +31,6 @@ pub struct Document {
     /// All track nodes.
     pub tracks: OrdMap<TrackId, Track>,
     /// All zones (a track patch's source, instrument and fx parts).
-    #[serde(alias = "grids")]
     pub zones: OrdMap<ZoneId, Zone>,
     /// All modules.
     pub modules: Shelf<ModuleId, Module>,
@@ -54,11 +53,8 @@ pub struct Document {
     /// Loop range.
     pub loop_range: LoopRange,
     /// The audio pool: sound files the project uses.
-    #[serde(default)]
     pub audio: OrdMap<AudioId, AudioFile>,
-    /// The song's scale (C major in projects saved before it existed). It
-    /// changes no note by itself: modules pick it.
-    #[serde(default)]
+    /// The song's scale. It changes no note by itself: modules pick it.
     pub key: Key,
     /// The song's groove, for modules to pick.
     #[serde(default, skip_serializing_if = "Groove::is_default")]
@@ -69,20 +65,10 @@ pub struct Document {
     /// The grooves saved under a name, by slot, for modules to pick.
     #[serde(default, skip_serializing_if = "OrdMap::is_empty")]
     pub grooves: OrdMap<u8, NamedGroove>,
-    /// Saved by a build that shared the project's scale and groove in the
-    /// old way; converting the project as it loads clears it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub old_sharing: bool,
-    /// Set while loading a project from before instruments were heard
-    /// through their cables only, until `sat_modules::upgrade` plugs them in.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub old_outs: bool,
     /// Song sections, sorted by start and never overlapping.
     #[serde(default, skip_serializing_if = "Vector::is_empty")]
     pub sections: Vector<Section>,
-    /// How long launches in the clip launcher wait (a bar in projects saved
-    /// before it existed).
-    #[serde(default)]
+    /// How long launches in the clip launcher wait.
     pub launch_quant: LaunchQuant,
     /// Automation clips in the launcher, keyed by (scene, parameter): each
     /// automated parameter has a row of slots under its track.
@@ -158,8 +144,6 @@ impl Document {
             groove: Groove::default(),
             scales: OrdMap::new(),
             grooves: OrdMap::new(),
-            old_sharing: false,
-            old_outs: false,
             sections: Vector::new(),
             launch_quant: LaunchQuant::Bar,
             auto_slots: OrdMap::new(),
@@ -356,13 +340,6 @@ impl Document {
             }
         }
         out
-    }
-
-    /// The sources a clip plays: those feeding its track's instrument that
-    /// are on in the clip.
-    pub fn clip_sources(&self, clip: ClipId) -> Vec<ModuleId> {
-        let Some(c) = self.clips.get(&clip) else { return Vec::new() };
-        self.note_feeds(c.track).into_iter().filter(|m| c.sources.contains(m)).collect()
     }
 
     /// The pattern a source module plays for a clip.

@@ -418,7 +418,7 @@ mod tests {
         let mut h = History::new(doc, 5);
         h.apply("add", ops).unwrap();
         let m = rack::of_track(h.doc(), track).unwrap();
-        let pads = rack::pads(h.doc(), m);
+        let pads = rack::pads(m);
         assert!(pads.iter().any(|p| p.note == 51 && rack::SOUNDS[p.sound] == "cymbal"));
         assert!(pads.iter().any(|p| p.note == 36 && rack::SOUNDS[p.sound] == "kick"));
     }

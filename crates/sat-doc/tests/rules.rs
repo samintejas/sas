@@ -366,7 +366,7 @@ fn bundle_round_trip() {
 fn rejects_newer_schema_and_foreign_files() {
     let newer = serde_json::json!({"format": "sat-project", "schema": 999, "doc": {}});
     let bytes = zstd_bytes(&newer);
-    assert!(matches!(file::from_bytes(&bytes), Err(file::FileError::TooNew(999))));
+    assert!(matches!(file::from_bytes(&bytes), Err(file::FileError::OtherVersion(999))));
     let other = serde_json::json!({"format": "nope", "schema": 1, "doc": {}});
     assert!(matches!(file::from_bytes(&zstd_bytes(&other)), Err(file::FileError::NotAProject)));
 }
@@ -461,20 +461,6 @@ fn automation_clips_drive_one_parameter_and_sit_in_its_lane_slots() {
     assert!(h3.doc().auto_slots.is_empty());
     f.h.apply("rm", [Op::RemoveClip { id: auto }]).unwrap();
     assert!(f.h.doc().auto_slots.is_empty());
-}
-
-#[test]
-fn projects_saved_before_automation_clips_still_load() {
-    let f = fixture();
-    let mut v = serde_json::to_value(f.h.doc()).unwrap();
-    // an older file has neither field
-    v.as_object_mut().unwrap().remove("auto_slots");
-    for c in v["clips"].as_object_mut().unwrap().values_mut() {
-        c.as_object_mut().unwrap().remove("auto");
-    }
-    let d: Document = serde_json::from_value(v).unwrap();
-    assert_eq!(&d, f.h.doc());
-    assert!(d.clips.values().all(|c| !c.is_auto()));
 }
 
 #[test]

@@ -146,16 +146,6 @@ fn save_all(
     file::save_bundle(path, doc)
 }
 
-/// Brings a document loaded from `bundle` up to what this build edits.
-fn ready(bundle: &Path, mut doc: Document) -> Document {
-    states::open(bundle, &mut doc);
-    // what this build no longer edits (the drum sequencer) is converted
-    sat_modules::upgrade::upgrade(&mut doc);
-    // and cards placed when they were narrower make room
-    sat_ui::patch::part_all(&mut doc);
-    doc
-}
-
 /// The open project's place on disk and its save state.
 pub struct Project {
     /// The bundle, once saved or opened.
@@ -209,7 +199,8 @@ impl Project {
         // no version is the saved one
         self.saved = u64::MAX;
         self.autosaved = (0, Instant::now());
-        Ok(ready(&f.dir, doc))
+        states::open(&f.dir, &doc);
+        Ok(doc)
     }
 
     /// Opens the bundle at `path`.
@@ -220,7 +211,8 @@ impl Project {
         self.kept = false;
         self.saved = version;
         self.autosaved = (version, Instant::now());
-        Ok(ready(path, doc))
+        states::open(path, &doc);
+        Ok(doc)
     }
 
     /// Saves to the current bundle. Errors if the project has none yet.

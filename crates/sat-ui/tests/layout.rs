@@ -607,11 +607,11 @@ mod steps {
     }
 
     #[test]
-    fn converted_drum_lanes_hit_where_laid_out() {
+    fn drum_lanes_hit_where_laid_out() {
         let d = fixture();
         let groove = clip(&d.doc, "groove");
         let g = geometry(&d.doc, Some(groove), None, panel(), &StepView::default()).unwrap();
-        // the old drum sequencer is now a euclid: a lane per pad of the rack
+        // a lane per pad of the rack
         assert_eq!(g.editor, Editor::Euclid);
         assert_eq!(g.pages.len(), 2, "a page per bar");
         let m = &d.doc.modules[&g.module];

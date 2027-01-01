@@ -137,7 +137,6 @@ pub struct ParamInfo {
     /// Default, 0–1 across its range.
     pub default: f64,
     /// What it was when this was asked.
-    #[serde(default)]
     pub now: f64,
     /// Worth a knob: not hidden, read-only or a bypass switch.
     pub shown: bool,

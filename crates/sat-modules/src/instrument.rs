@@ -34,8 +34,7 @@ pub const BUS_SEND: &str = "bus_send";
 /// Hears a bus, a block late, as a control signal.
 pub const BUS_RECEIVE: &str = "bus_receive";
 /// The drum rack: each note it maps plays a drum sound (see [`crate::rack`]).
-/// The key is the drum synth's it grew out of, so older projects open.
-pub const DRUM_RACK: &str = "drum_synth";
+pub const DRUM_RACK: &str = "drum_rack";
 /// A self-contained 808 bass: punchy sine, long tail, glide, drive.
 pub const BASS_808: &str = "bass_808";
 /// A self-contained sampler: plays its module's sound (see `Module::audio`).

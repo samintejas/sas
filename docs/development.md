@@ -79,7 +79,7 @@ the budget the demo set takes, per callback size:
 | Crate | What it does | State |
 |---|---|---|
 | `sat-time` | ticks (960 PPQ), tempo map with step and linear ramps, meter map, quantisation | done |
-| `sat-doc` | entities, `Op` reducer, transactions, undo with gestures, project bundle with migrations | done |
+| `sat-doc` | entities, `Op` reducer, transactions, undo with gestures, project bundle | done |
 | `sat-dsp` | oscillators (polyBLEP), state-variable filter, ADSR, noise, drum voices, gain and pan laws, biquads, eq, compressor, delay, reverb, saturation, limiter, time stretching and pitch shifting, notes from audio | in progress |
 | `sat-engine` | flat schedule, mixer strips, test synth, patchable voice instrument, drum synth, sampler, audio clip playback with fades and crossfades, session clip launching, fx chains, automation, loop, lock-free commands, schedule swap with state carry-over, offline render | done (single-threaded) |
 | `sat-compile` | document → schedule: track tree, solo, sends, placements and looping clips, audio clip comps, instrument patches, samplers and fx chains from their grids, live parameter mapping, offline render with tail, stems | done |
@@ -97,7 +97,7 @@ Phase 1 (headless core) is done; its gate passes single-threaded (see below).
 Phase 2 (shell + arrange) is done: the app opens, plays, mixes and saves a
 project file end to end. Phase 3 (source grid) is done: notes are edited
 in the piano roll or the euclid sequencer (any number of lanes, with hand
-edits over them; it replaced the drum sequencer) and heard while the set plays, and each track's source grid shows its
+edits over them) and heard while the set plays, and each track's source grid shows its
 modules. Every clip owns its note modules: a new clip or a copy gets its own to
 change, while the instrument and the effects belong to the track.
 Note processors (transpose, scale, chord, arp, chance, velocity, merge) chain
@@ -329,7 +329,7 @@ Each phase ends with a gate you can run.
 1. **Core model + engine** (headless): `sat-doc`, `sat-time`, `sat-engine`, golden-render tests.
    Gate: 64 test tracks inside budget, zero allocations.
 2. **Shell + arrange**: app shell, timeline, mixer, groups, loop, autosave. Gate: open, play and mix a project file end to end.
-3. **Source grid**: modules, clip dock, patterns, piano roll, drum seq, euclid. Gate: edit a clip in the bottom panel and hear it change.
+3. **Source grid**: modules, clip dock, patterns, piano roll, euclid. Gate: edit a clip in the bottom panel and hear it change.
 4. **Instrument + fx grids**: built-in synth, sampler and fx modules, macros. Gate: a full song made with built-in modules only.
 5. **Session + recording**: scenes, recorder module, takes, comps, fades, crossfades. Gate: record, comp and crossfade a vocal.
 6. **Generative + export**: seeded generators, hand-edit layer, freeze, offline render. Gate: export matches the last playback sample for sample.

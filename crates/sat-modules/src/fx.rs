@@ -7,7 +7,7 @@
 
 use sat_doc::{CableId, Document, Endpoint, ModuleId, Op, PortRef, ZoneId};
 
-use crate::spec::{FX_SYNCS, ParamSpec, Unit, len, p, sync};
+use crate::spec::{FX_SYNCS, ParamSpec, Unit, len, p, sync, synced};
 use crate::{PortKind, PortSpec};
 
 /// Where the track's audio enters.
@@ -221,7 +221,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("feedback", "feedback", 0.0, 0.95, 0.35, Unit::Percent),
         p("tone", "tone", 500.0, 20_000.0, 6000.0, Unit::Hz),
         p("mix", "mix", 0.0, 1.0, 0.3, Unit::Percent),
-        sync(FX_SYNCS),
+        synced(FX_SYNCS),
         len("1/8."),
     ];
     const REVERB_P: [ParamSpec; 5] = [
@@ -248,7 +248,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("res", "res", 0.0, 0.95, 0.3, Unit::Percent),
         p("ping", "ping-pong", 0.0, 1.0, 1.0, Unit::Percent),
         p("mix", "mix", 0.0, 1.0, 0.3, Unit::Percent),
-        sync(FX_SYNCS),
+        synced(FX_SYNCS),
         len("1/8."),
     ];
     const DRIVE_P: [ParamSpec; 5] = [

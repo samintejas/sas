@@ -39,7 +39,6 @@ pub struct Installed {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Known {
     /// Files the user pointed at, in no folder for plugins.
-    #[serde(default)]
     extra: Vec<PathBuf>,
     files: BTreeMap<PathBuf, (u64, Vec<Found>)>,
 }

@@ -13,7 +13,6 @@
 pub mod bus;
 pub mod chords;
 pub mod clocked;
-pub mod drum;
 pub mod euclid;
 pub mod fx;
 pub mod groove;
@@ -29,7 +28,6 @@ pub mod shared;
 pub mod signals;
 pub mod spec;
 pub mod turing;
-pub mod upgrade;
 
 pub use spec::{ParamSpec, Unit};
 
@@ -39,9 +37,6 @@ use sat_doc::*;
 
 /// Module kind of the piano roll.
 pub const PIANO_ROLL: &str = "piano_roll";
-/// Module kind of the old drum sequencer, replaced by the euclid's lanes:
-/// projects that have one are converted when they load (see [`upgrade`]).
-pub const DRUM_SEQ: &str = "drum_seq";
 /// Module kind of the euclidean generator.
 pub const EUCLID: &str = "euclid";
 /// Module kind of the turing (shift register) generator.
@@ -129,14 +124,14 @@ const CLOCKED_PORTS: [PortSpec; 7] = [
 
 /// Whether a module kind is a source whose notes also go out as CV.
 pub fn sends_cv(kind: &str) -> bool {
-    matches!(kind, PIANO_ROLL | DRUM_SEQ | EUCLID | TURING | chords::CHORD_BUILDER)
+    matches!(kind, PIANO_ROLL | EUCLID | TURING | chords::CHORD_BUILDER)
 }
 
 /// The ports of a module kind.
 pub fn ports(kind: &str) -> &'static [PortSpec] {
     match kind {
         EUCLID | TURING => &CLOCKED_PORTS,
-        PIANO_ROLL | DRUM_SEQ | chords::CHORD_BUILDER => &SOURCE_PORTS,
+        PIANO_ROLL | chords::CHORD_BUILDER => &SOURCE_PORTS,
         RECORDER => &[AUDIO_OUT],
         k if notefx::is_processor(k) => notefx::ports(k),
         k if fx::is_fx(k) => fx::ports(k),
@@ -645,10 +640,10 @@ pub fn editing_source(doc: &Document, clip: ClipId) -> Option<ModuleId> {
     None
 }
 
-/// Is `kind` a note source with its own clip editor (piano roll, drum seq,
+/// Is `kind` a note source with its own clip editor (piano roll,
 /// euclid, turing, chord builder)?
 pub fn edits_notes(kind: &str) -> bool {
-    matches!(kind, PIANO_ROLL | DRUM_SEQ | EUCLID | TURING) || kind == chords::CHORD_BUILDER
+    matches!(kind, PIANO_ROLL | EUCLID | TURING) || kind == chords::CHORD_BUILDER
 }
 
 /// Every source a clip's editor can switch to, in tab order, each with
@@ -748,11 +743,6 @@ pub fn default_params(kind: &str) -> im::OrdMap<String, f32> {
     if kind == instrument::DRUM_RACK {
         v.extend(rack::default_pads());
     }
-    // a new delay follows the song (one saved without the switch has a time
-    // of its own)
-    if kind == fx::DELAY || kind == fx::FILTER_DELAY {
-        v.insert(spec::SYNC.into(), 1.0);
-    }
     v
 }
 
@@ -781,7 +771,8 @@ pub fn timed(kind: &str) -> Option<&'static str> {
 
 /// Does `m` run on a length rather than its own rate or time?
 pub fn synced(m: &Module) -> bool {
-    timed(&m.kind).is_some() && m.params.get(spec::SYNC).is_some_and(|v| *v >= 0.5)
+    let follows = |s: &ParamSpec| m.params.get(spec::SYNC).copied().unwrap_or(s.default) >= 0.5;
+    timed(&m.kind).is_some() && spec(&m.kind, spec::SYNC).is_some_and(follows)
 }
 
 fn sort(v: &mut [Note]) {
@@ -1295,7 +1286,6 @@ mod tests {
         assert_eq!(starts(&effective_notes(h.doc(), m, c)), vec![0]);
         assert_eq!(edit_counts(h.doc(), m, c), (0, 0));
         assert!(!shapes_notes(h.doc(), &ParamTarget::Module { module: m, param: "x".into() }));
-        assert_eq!(editor_of(DRUM_SEQ), Editor::PianoRoll, "converted on load");
         assert_eq!(editor_of("anything"), Editor::PianoRoll);
         assert_eq!(shared::Uses::of_value(default_params(PIANO_ROLL)["key"]), shared::Uses::Off);
     }
@@ -1361,11 +1351,9 @@ mod tests {
     }
 
     #[test]
-    fn new_delays_follow_the_song_and_old_ones_keep_their_time() {
+    fn new_delays_follow_the_song() {
         for k in [fx::DELAY, fx::FILTER_DELAY] {
             assert_eq!(default_params(k)[spec::SYNC], 1.0);
-            // one saved before the switch has no value for it
-            assert_eq!(spec(k, spec::SYNC).unwrap().default, 0.0);
             assert_eq!(params_with(k, &[("time", 0.2)])[spec::SYNC], 0.0);
             assert_eq!(params_with(k, &[("mix", 0.2)])[spec::SYNC], 1.0);
             assert_eq!(timed(k), Some("time"));
@@ -1376,7 +1364,7 @@ mod tests {
     }
 
     #[test]
-    fn a_quantizer_follows_the_song_scale_and_old_ones_keep_theirs() {
+    fn a_quantizer_follows_the_song_scale_or_has_its_own() {
         let mut h = History::new(Document::new(1), 100);
         let (t, op) = Op::add_track("t", None, 0);
         h.apply("t", [op, Op::SetKey { key: sat_doc::Key { root: 9, scale: 2 } }]).unwrap();
@@ -1391,12 +1379,5 @@ mod tests {
         h.apply("own", ops).unwrap();
         assert_eq!(root(&h), 4.0);
         assert_eq!(h.doc().key.root, 9);
-        // saved without the switch: its own scale
-        let mut doc = h.doc().clone();
-        let mut m = doc.modules[&q].clone();
-        m.params.remove(shared::SHARE);
-        doc.modules.insert(q, m);
-        upgrade::upgrade(&mut doc);
-        assert_eq!(macros::resolved(&doc, &doc.modules[&q]).params["root"], 4.0);
     }
 }
