@@ -728,7 +728,7 @@ mod patch {
                 assert!((l.to_world(head) - c.header.center()).hypot() < 1e-9);
                 for (k, at) in &c.ins {
                     if l.canvas.contains(l.to_view(*at)) {
-                        assert_eq!(l.input_near(&d.doc, l.to_view(*at), None), Some((c.module, *k)));
+                        assert_eq!(l.input_near(l.to_view(*at)), Some((c.module, *k)));
                     }
                 }
                 // zoomed out, cards are just a name and ports
@@ -789,16 +789,19 @@ mod patch {
         let cards: Vec<_> = l.cards.iter().filter(|c| c.kind == sat_doc::ZoneKind::Source).collect();
         assert_eq!(cards.len(), 2, "piano roll and an unwired euclid");
         let pr = cards[0];
-        // the clip's piano roll feeds the instrument's note in
-        let note_in =
-            l.cards.iter().find(|c| d.doc.modules[&c.module].kind == sat_modules::instrument::NOTE_IN).unwrap();
-        let wires: Vec<_> = l.wires.iter().filter(|w| w.from == pr.outs[0].1).collect();
-        assert_eq!(wires.len(), 1);
-        assert_eq!(wires[0].to, note_in.ins.iter().find(|(k, _)| *k == "notes").unwrap().1);
+        // the clip's piano roll plays the instrument by its pitch and gate
+        let card = |kind: &str| l.cards.iter().find(|c| d.doc.modules[&c.module].kind == kind).unwrap();
+        let wire = |out: &str, kind: &str, port: &str| {
+            let from = pr.outs.iter().find(|(k, _)| *k == out).unwrap().1;
+            let to = card(kind).ins.iter().find(|(k, _)| *k == port).unwrap().1;
+            l.wires.iter().any(|w| w.from == from && w.to == to)
+        };
+        assert!(wire("pitch", sat_modules::instrument::VCO, "pitch"));
+        assert!(wire("gate", sat_modules::instrument::ADSR, "gate"));
         assert!(cards.iter().all(|c| c.plays.is_none()), "a clip's modules play by their cables");
         let out = pr.outs[0].1;
-        assert_eq!(l.hit(out), PatchHit::Out(pr.module, "notes"));
-        assert_eq!(l.hit(Point::new(out.x + 4.0, out.y + 3.0)), PatchHit::Out(pr.module, "notes"));
+        assert_eq!(l.hit(out), PatchHit::Out(pr.module, "pitch"));
+        assert_eq!(l.hit(Point::new(out.x + 4.0, out.y + 3.0)), PatchHit::Out(pr.module, "pitch"));
         assert_eq!(l.hit(pr.header.center()), PatchHit::Header(pr.module));
         let eu = cards[1];
         let hits = eu.face.iter().find(|k| k.key == "hits").unwrap();
@@ -934,8 +937,8 @@ mod patch {
         assert_eq!(key, "cutoff");
         assert_eq!(at.x, filter.rect.x0, "inputs on the left");
         assert_eq!(l.hit(at), PatchHit::In(filter.module, "cutoff"));
-        assert_eq!(l.input_near(&d.doc, Point::new(at.x - 10.0, at.y + 4.0), None), Some((filter.module, "cutoff")));
-        assert_eq!(l.input_near(&d.doc, l.canvas.center() + Vec2::new(0.0, 200.0), None), None);
+        assert_eq!(l.input_near(Point::new(at.x - 10.0, at.y + 4.0)), Some((filter.module, "cutoff")));
+        assert_eq!(l.input_near(l.canvas.center() + Vec2::new(0.0, 200.0)), None);
         assert_eq!(l.hit(ctl("cutoff").center()), PatchHit::Param(filter.module, "cutoff"));
         assert_eq!(l.hit(ctl("mode").rect.center()), PatchHit::Choice(filter.module, "mode"));
         let graph = filter.face.iter().find(|c| matches!(c.ctl, Ctl::Graph(_))).unwrap();
@@ -1001,7 +1004,7 @@ mod patch {
         assert!(l2.is_knob(filter, "cutoff") && l2.is_knob(vca, "level"));
         let port = c2.gports.iter().find(|g| g.module == filter && g.key == "cutoff").expect("the shown port");
         assert!(port.input);
-        assert_eq!(l2.input_near(&d.doc, l2.to_view(port.at), None), Some((filter, "cutoff")));
+        assert_eq!(l2.input_near(l2.to_view(port.at)), Some((filter, "cutoff")));
         // opened: every module again, with a name tab that closes it
         h.apply("open", [sat_doc::Op::SetGroup { id, group: Some(sat_doc::Group { open: true, ..group }) }]).unwrap();
         let l = layout(h.doc(), grid, area(), &view).unwrap();
@@ -1272,7 +1275,7 @@ fn a_card_goes_anywhere_and_no_other_card_moves() {
 }
 
 #[test]
-fn what_works_on_notes_has_the_colour_of_the_note_modules() {
+fn what_splits_notes_has_the_colour_of_the_note_modules() {
     use sat_doc::ZoneKind;
     use sat_modules::instrument as ins;
     use sat_ui::patch::{PatchView, layout};
@@ -1281,7 +1284,6 @@ fn what_works_on_notes_has_the_colour_of_the_note_modules() {
     let zone = d.doc.tracks[&track].instrument_zone.unwrap();
     let kinds = [
         (ins::NOTE_SPLIT, ZoneKind::Source),
-        (ins::CV_TO_NOTES, ZoneKind::Source),
         (ins::SAMPLER, ZoneKind::Instrument),
         (ins::LFO, ZoneKind::Instrument),
     ];

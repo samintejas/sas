@@ -7798,16 +7798,15 @@ impl App {
             | PatchDrag::Handle { .. }
             | PatchDrag::Depth { .. } => self.history.end_gesture(),
             // patching between ports (on a source grid: into a note processor's input)
-            PatchDrag::Wire { from, kind, detach, .. }
+            PatchDrag::Wire { from, detach, .. }
                 if self.grid_layout.as_ref().is_some_and(|l| {
                     let doc = self.history.doc();
                     let zone = doc.modules.get(&from.module).and_then(|m| doc.zones.get(&m.zone));
-                    zone.is_some_and(|z| z.kind != ZoneKind::Source) || l.input_near(doc, self.cursor, None).is_some()
+                    zone.is_some_and(|z| z.kind != ZoneKind::Source) || l.input_near(self.cursor).is_some()
                 }) =>
             {
                 let doc = self.history.doc();
-                let near = |kind| self.grid_layout.as_ref().and_then(|l| l.input_near(doc, self.cursor, kind));
-                let target = near(Some(kind));
+                let target = self.grid_layout.as_ref().and_then(|l| l.input_near(self.cursor));
                 let ops = match target {
                     Some((m, key)) => {
                         let clip = self.shown_clip();
@@ -7826,9 +7825,6 @@ impl App {
                                 });
                             }
                         }
-                    }
-                    None if near(None).is_some() => {
-                        return self.say("that input takes another kind of signal".into());
                     }
                     None => detach.map(|id| Op::Disconnect { id }).into_iter().collect(),
                 };

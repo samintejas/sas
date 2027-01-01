@@ -69,6 +69,8 @@ pub(crate) fn play(doc: &mut Document, plays: Vec<(ClipId, ModuleId)>) {
     }
     for (clip, module) in plays {
         let mut ops = sat_modules::feed_ops(doc, doc.clips[&clip].track, module);
+        // (beside the modules of the other clips, which are not theirs yet)
+        ops.retain(|op| !matches!(op, Op::Disconnect { .. }));
         ops.push(Op::SetClipSource { clip, module, on: true });
         done(doc, ops);
     }

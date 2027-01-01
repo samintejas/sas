@@ -1189,8 +1189,8 @@ fn draw_curves(p: &mut Painter<'_>, th: &Theme, doc: &Document, rl: &RollLayout,
     let hint = match (any, cl.dim) {
         (true, _) => "drag points · double-click removes · alt: off the grid",
         (false, Dim::Bend) => "click under a note to bend it while it sounds",
-        (false, Dim::Pressure) => "click under a note to draw its pressure (note in's pressure out)",
-        (false, Dim::Slide) => "click under a note to draw its slide (note in's slide out)",
+        (false, Dim::Pressure) => "click under a note to draw its pressure (its pressure out)",
+        (false, Dim::Slide) => "click under a note to draw its slide (its slide out)",
     };
     let right = cl.range.map_or(r.x1 - 8.0, |q| q.x0 - 8.0);
     p.text(right, r.y0 + 11.0, hint, &TextStyle::mono(9.5, c.text_secondary.alpha(0.7)), Align::Right);
