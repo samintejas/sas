@@ -251,7 +251,7 @@ mod tests {
             app.panel = PanelView::Quick;
         }
         // an empty launcher slot is its track's too
-        let other = doc.tracks.values().find(|t| t.name == "808").unwrap().id;
+        let other = doc.tracks.values().find(|t| t.name == "bass").unwrap().id;
         let scene = doc.scenes[0].id;
         app.session_hit(sat_ui::session::SessionHit::Stop(other, scene), false, Point::ZERO);
         assert_eq!(app.arrange.selected_track, Some(other));

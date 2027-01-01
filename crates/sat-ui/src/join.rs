@@ -659,6 +659,12 @@ mod tests {
             if ids.len() < 2 || ids.iter().any(|p| doc.clips[&doc.placements[p].clip].audio.is_some()) {
                 continue;
             }
+            // (and so is what the random modules play)
+            let dice = [sat_modules::notefx::CHANCE, sat_modules::notefx::VELOCITY, sat_modules::TURING];
+            let source = doc.tracks[&t].source_zone.unwrap();
+            if doc.modules_on(source).any(|m| dice.contains(&m.kind.as_str())) {
+                continue;
+            }
             let (d, clip, _) = joined(&doc, &ids);
             let (a, b) = (sounds(&d, t), sounds(&doc, t));
             let first = a.iter().zip(&b).find(|(x, y)| x != y);

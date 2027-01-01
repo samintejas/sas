@@ -259,7 +259,8 @@ mod tests {
     fn a_clips_card_stays_in_the_window_and_has_its_settings() {
         let demo = crate::demo::demo();
         let window = Rect::new(0.0, 0.0, 1440.0, 900.0);
-        let v = PopView { what: Pop::Clip(demo.selected), at: Point::new(1400.0, 580.0) };
+        let drawn = demo.doc.clips.values().find(|c| c.name == "first line").unwrap().id;
+        let v = PopView { what: Pop::Clip(drawn), at: Point::new(1400.0, 580.0) };
         let l = layout(&demo.doc, &v, None, window).unwrap();
         assert!(l.rect.x1 <= 1440.0 && l.rect.y1 <= 900.0 && l.rect.y0 >= 0.0);
         let (_, less, more) = l.length.unwrap();
@@ -271,7 +272,7 @@ mod tests {
         assert_eq!(l.hit(Point::new(10.0, 10.0)), None);
         // a piano roll has nothing to capture; a generator does
         assert!(l.capture.is_none());
-        let chords = demo.doc.clips.values().find(|c| c.name == "chords").unwrap().id;
+        let chords = demo.doc.clips.values().find(|c| c.name == "lift").unwrap().id;
         let l = layout(&demo.doc, &PopView { what: Pop::Clip(chords), ..v }, None, window).unwrap();
         let (m, r) = l.capture.unwrap();
         assert_eq!(l.hit(r.center()), Some(PopHit::Capture(m)));

@@ -1152,7 +1152,7 @@ fn chords_sit_on_the_wheel_the_pads_and_their_own_time() {
     use sat_modules::chords::{self, Step};
     use sat_ui::chords::{ChordHit, ChordView, geometry};
     let d = sat_ui::demo::demo();
-    let clip = d.doc.clips.values().find(|c| c.name == "chords").unwrap().id;
+    let clip = d.doc.clips.values().find(|c| c.name == "lift").unwrap().id;
     let r = Rect::new(0.0, 0.0, 1200.0, 300.0);
     let view = ChordView { selected: Some(0), ..Default::default() };
     let g = geometry(&d.doc, Some(clip), None, r, &view).unwrap();
@@ -1327,7 +1327,7 @@ fn look_at_a_patch() {
     use sat_ui::patch::{self, PatchHit, PatchView};
     let demo = sat_ui::demo::demo();
     let mut h = History::new(demo.doc, 8);
-    let track = h.doc().clips[&demo.selected].track;
+    let track = h.doc().tracks.values().find(|t| t.name == "lead").unwrap().id;
     let zone = h.doc().tracks[&track].instrument_zone.unwrap();
     let filter = h.doc().modules_on(zone).find(|m| m.kind == ins::FILTER).unwrap().id;
     let room = Rect::new(0.0, 0.0, 1200.0, 600.0);

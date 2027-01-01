@@ -341,8 +341,9 @@ mod tests {
     #[test]
     fn cards_are_sized_folded_and_scrolled_with_the_mouse() {
         let d = sat_ui::demo::demo();
+        let drawn = d.doc.clips.values().find(|c| c.name == "first line").unwrap().id;
         let project = crate::project::Project::new(None, "cards".into(), 0);
-        let mut app = App::new(d.doc, project, Some(d.selected), d.sounds);
+        let mut app = App::new(d.doc, project, Some(drawn), d.sounds);
         let t = app.arrange.selected_track.unwrap();
         app.add_card(t, 0);
         app.add_card(t, 1);

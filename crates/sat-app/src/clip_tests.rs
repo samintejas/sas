@@ -46,13 +46,15 @@ fn delete(app: &mut App) {
     app.lay_out(1800.0, 1100.0);
 }
 
-/// A notes clip on screen in the arrangement: its place and where to grab it.
+/// A clip of drawn notes on screen in the arrangement: its place and where to
+/// grab it.
 fn a_place(app: &App) -> (PlacementId, Point) {
     let doc = app.history.doc();
     let l = app.layout.as_ref().unwrap();
     let c = l.clips.iter().find(|c| {
         let clip = &doc.clips[&c.clip];
-        clip.audio.is_none() && !clip.is_auto() && c.rect.width() > 40.0 && l.timeline.contains(c.rect.center())
+        let drawn = doc.notes_of(clip.id).any(|m| m.kind == sat_modules::PIANO_ROLL);
+        drawn && c.rect.width() > 40.0 && l.timeline.contains(c.rect.center())
     });
     c.map(|c| (c.placement, c.rect.center())).unwrap()
 }

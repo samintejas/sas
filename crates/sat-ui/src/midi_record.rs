@@ -635,7 +635,7 @@ mod tests {
         let d = crate::demo::demo();
         let named = |n: &str| d.doc.tracks.values().find(|t| t.name == n).unwrap().id;
         assert!(!records_notes(&d.doc, named("fx")));
-        assert!(records_notes(&d.doc, named("lead")) && records_notes(&d.doc, named("voice")));
+        assert!(records_notes(&d.doc, named("lead")) && records_notes(&d.doc, named("arp")));
     }
 
     #[test]

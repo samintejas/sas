@@ -540,7 +540,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // `tall`: the 808 track and the first automation lane made taller on their own
         if arrange_words.contains("tall") {
             use sat_ui::arrange::RowSize;
-            if let Some(t) = demo.doc.tracks.values().find(|t| t.name == "808") {
+            if let Some(t) = demo.doc.tracks.values().find(|t| t.name == "bass") {
                 state.sizes.insert(RowSize::Track(t.id), 150.0);
             }
             if let Some(l) = demo.doc.lanes.values().find(|l| matches!(l.target, sat_doc::ParamTarget::Module { .. })) {
@@ -1088,7 +1088,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // SAT_ARRANGE=stopq: the 808 track has a stop queued for bar 9, and launches wait 4 bars
     if launcher && arrange_words.contains("stopq") {
         demo.doc.launch_quant = sat_doc::LaunchQuant::Bars4;
-        if let Some(t) = demo.doc.tracks.values().find(|t| t.name == "808") {
+        if let Some(t) = demo.doc.tracks.values().find(|t| t.name == "bass") {
             session.queued.insert(t.id, Due::new(None, sat_ui::demo::bars(8)));
         }
     }

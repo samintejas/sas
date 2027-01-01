@@ -1121,7 +1121,7 @@ pub fn demo() -> Demo {
         &doc,
         arp,
         &[
-            (PHASER, &[("sync", 1.0), ("len", 17.0), ("depth", 0.6), ("feedback", 0.35), ("mix", 0.35)]),
+            (PHASER, &[("rate", 0.13), ("depth", 0.6), ("feedback", 0.35), ("mix", 0.35)]),
             (
                 FILTER_DELAY,
                 &[("sync", 1.0), ("len", 8.0), ("feedback", 0.45), ("mode", 2.0), ("cutoff", 700.0), ("mix", 0.28)],
@@ -1455,7 +1455,7 @@ pub fn levels(doc: &Document) -> crate::mixer::Levels {
         .map(|t| {
             let peak = 10f32.powf((t.mixer.gain_db - 3.0) / 20.0);
             // the 808 has gone over
-            let hot = if t.name == "808" { 5.6 } else { 1.0 };
+            let hot = if t.name == "bass" { 5.6 } else { 1.0 };
             (t.id, crate::mixer::Level::at(peak * hot, peak * hot * 0.84))
         })
         .collect();
