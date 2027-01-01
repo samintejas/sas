@@ -300,6 +300,12 @@ pub fn generate_lanes(lanes: &[Params], edits: &[Step], len: Ticks) -> Vec<Note>
 use im::Vector;
 use sat_doc::{ClipId, Document, ModuleId, Op, ParamTarget};
 
+/// The ring a note of `pitch` nobody's hit made belongs to: the first that
+/// plays that pitch, else the first.
+pub fn ring_at(m: &Module, pitch: u8) -> usize {
+    (0..lane_count(m)).find(|i| Params::lane(m, *i).note == pitch).unwrap_or(0)
+}
+
 /// A clip's step edits on `module`.
 pub fn edits(doc: &Document, module: ModuleId, clip: ClipId) -> Vec<Step> {
     doc.pattern(module, clip).map(|p| p.steps.iter().copied().collect()).unwrap_or_default()

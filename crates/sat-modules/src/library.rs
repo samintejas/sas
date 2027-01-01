@@ -3,9 +3,7 @@
 //! All of it is made from the modules, so anything added can be changed.
 
 use sat_doc::sat_time::{PPQ, Ticks};
-use sat_doc::{
-    CableId, ClipId, Document, Expr, Key, Module, ModuleId, Note, Op, PortRef, TrackId, TrackKind, ZoneId, ZoneKind,
-};
+use sat_doc::{CableId, ClipId, Document, Expr, Key, Module, ModuleId, Note, Op, PortRef, TrackId, TrackKind, ZoneId};
 use sat_dsp::scale;
 
 use crate::{chords, euclid, fx, instrument as ins, notefx};
@@ -327,7 +325,7 @@ fn cable(ops: &mut Vec<Op>, from: (ModuleId, &str), to: (ModuleId, &str)) {
 impl Sound {
     /// Is it played by one module that takes notes itself (a drum rack, an 808)?
     fn native(&self) -> bool {
-        self.osc.first().is_some_and(|(k, _)| ins::native(k))
+        self.osc.first().is_some_and(|(k, _)| ins::plays(k))
     }
 
     /// Ops that make this the sound of `track`: its instrument and first
@@ -339,24 +337,15 @@ impl Sound {
             return Vec::new();
         };
         let old: Vec<ModuleId> = doc.modules_on(zone).chain(doc.modules_on(fx_zone)).map(|m| m.id).collect();
-        // the note cables that came into the old instrument
-        let mut played_by: Vec<PortRef> = Vec::new();
-        for k in doc.cables.values() {
-            if k.to.port == "notes"
-                && old.contains(&k.to.module)
-                && !old.contains(&k.from.module)
-                && !played_by.contains(&k.from)
-            {
-                played_by.push(k.from.clone());
-            }
-        }
+        // what played the old instrument
+        let played_by = crate::feeds(doc, track);
         let mut ops: Vec<Op> = old.into_iter().map(|id| Op::RemoveModule { id }).collect();
-        let entry = if self.native() {
+        if self.native() {
             let (kind, knobs) = self.osc[0];
-            add(&mut ops, zone, kind, knobs, (0.0, 0.0))
+            add(&mut ops, zone, kind, knobs, (0.0, 0.0));
         } else {
-            self.voice(&mut ops, zone)
-        };
+            self.voice(&mut ops, zone);
+        }
         for mut op in fx::chain(fx_zone, self.fx) {
             if let Op::AddModule { kind, params, .. } = &mut op
                 && kind == fx::FX_OUT
@@ -365,29 +354,23 @@ impl Sound {
             }
             ops.push(op);
         }
-        for from in played_by {
-            let to = PortRef::new(entry, "notes");
-            ops.push(Op::Connect { id: CableId::new(), from, to });
+        // plays this one
+        let mut after = doc.clone();
+        if ops.iter().all(|op| sat_doc::apply(&mut after, op.clone()).is_ok()) {
+            let feeds = played_by.into_iter().flat_map(|m| crate::feed_ops(&after, track, m));
+            ops.extend(feeds.collect::<Vec<_>>());
         }
         ins::plug_in(doc, &mut ops);
         ops
     }
 
-    /// Adds its voice patch to `zone`; the module that takes the notes.
-    fn voice(&self, ops: &mut Vec<Op>, zone: ZoneId) -> ModuleId {
+    /// Adds its voice patch to `zone`.
+    fn voice(&self, ops: &mut Vec<Op>, zone: ZoneId) {
         let at = |x: f32, y: f32| (x * STEP, y);
-        let input = add(ops, zone, ins::NOTE_IN, &[], at(0.0, 0.0));
         let osc: Vec<ModuleId> = (self.osc.iter().enumerate())
-            .map(|(i, (kind, knobs))| {
-                let id = add(ops, zone, kind, knobs, at(1.0, i as f32 * 300.0));
-                cable(ops, (input, "pitch"), (id, "pitch"));
-                if *kind == ins::STRING {
-                    cable(ops, (input, "gate"), (id, "gate"));
-                }
-                id
-            })
+            .map(|(i, (kind, knobs))| add(ops, zone, kind, knobs, at(0.0, i as f32 * 300.0)))
             .collect();
-        let mut x = 2.0;
+        let mut x = 1.0;
         let source = if osc.len() > 1 {
             let mix = add(ops, zone, ins::MIXER, &[("g2", 0.0)], at(x, 0.0));
             for (o, port) in osc.iter().zip(["1", "2", "3"]) {
@@ -416,10 +399,8 @@ impl Sound {
         cable(ops, (source, "out"), (filter, "in"));
         cable(ops, (filter, "out"), (vca, "in"));
         cable(ops, (vca, "out"), (out, "in"));
-        cable(ops, (input, "gate"), (env, "gate"));
         cable(ops, (env, "env"), (vca, "cv"));
         cable(ops, (env, "env"), (filter, "cutoff"));
-        input
     }
 
     /// One cycle or so of what it sounds like, -1 to 1, for a picture:
@@ -716,8 +697,8 @@ pub fn next_after(kind: &str) -> &'static [&'static str] {
     }
 }
 
-/// The ports a signal goes through `kind` by: the first input and output of
-/// the same sort, notes or audio.
+/// The ports a signal goes through `kind` by: the first audio input and
+/// output.
 fn through(kind: &str) -> Option<(&'static str, &'static str)> {
     // what is split into bands needs putting together again, and a voice out
     // is the end of the patch
@@ -725,7 +706,7 @@ fn through(kind: &str) -> Option<(&'static str, &'static str)> {
         return None;
     }
     let ports = crate::ports(kind);
-    let input = ports.iter().find(|p| p.input && p.kind != crate::PortKind::Mod)?;
+    let input = ports.iter().find(|p| p.input && p.kind == crate::PortKind::Audio)?;
     let output = ports.iter().find(|p| !p.input && p.kind == input.kind)?;
     Some((input.key, output.key))
 }
@@ -735,13 +716,15 @@ fn through(kind: &str) -> Option<(&'static str, &'static str)> {
 /// out, and feeds whatever that fed in the zone. `None` when the signal
 /// can't go through it.
 pub fn insert_after(doc: &Document, after: &Module, new: ModuleId, kind: &str) -> Option<Vec<Op>> {
+    if notefx::is_processor(kind) {
+        return notes_after(doc, after, new, kind);
+    }
     let (input, output) = through(kind)?;
     let sort = crate::ports(kind).iter().find(|p| p.key == input)?.kind;
     if after.kind == ins::VOICE_OUT {
         return None;
     }
     let from = crate::ports(&after.kind).iter().find(|p| !p.input && p.kind == sort)?;
-    let zone = doc.zones.get(&after.zone)?;
     let out = PortRef::new(after.id, from.key);
     let mut ops = Vec::new();
     if after.clip.is_some() {
@@ -753,19 +736,37 @@ pub fn insert_after(doc: &Document, after: &Module, new: ModuleId, kind: &str) -
         let Some(m) = doc.modules.get(&to.module) else { continue };
         // audio on its way to an effect of its own keeps its cable; on its way
         // into the effects (straight, or through a mix there) it goes through
-        // the new module, as notes on their way to the instrument do
+        // the new module
         let kind_to = crate::ports(&m.kind).iter().find(|p| p.key == to.port).map(|p| p.kind);
-        if kind_to == Some(sort) && (m.zone == after.zone || zone.kind == ZoneKind::Source || ins::enters(doc, m)) {
+        if kind_to == Some(sort) && (m.zone == after.zone || ins::enters(doc, m)) {
             ops.push(Op::Disconnect { id: k.id });
             ops.push(Op::Connect { id: CableId::new(), from: new_out.clone(), to: k.to.clone() });
         }
     }
     ops.push(Op::Connect { id: CableId::new(), from: out, to: PortRef::new(new, input) });
-    // clips that play `after` play it through the new module
-    let fed = zone.kind == ZoneKind::Source && crate::feeds(doc, zone.track).contains(&after.id);
-    for c in doc.clips_on(zone.track).filter(|c| fed && c.sources.contains(&after.id)) {
-        ops.push(Op::SetClipSource { clip: c.id, module: after.id, on: false });
-        ops.push(Op::SetClipSource { clip: c.id, module: new, on: true });
+    Some(ops)
+}
+
+/// [`insert_after`] for a note processor: it takes the notes of `after`, and
+/// its signals go wherever those of `after` went (a ring's gate stays).
+fn notes_after(doc: &Document, after: &Module, new: ModuleId, kind: &str) -> Option<Vec<Op>> {
+    let side = notefx::sides(kind).first()?;
+    let links = crate::wires::links(&after.kind, kind, side);
+    if links.is_empty() || !crate::gives_notes(&after.kind) {
+        return None;
+    }
+    let mut ops = Vec::new();
+    if after.clip.is_some() {
+        ops.push(Op::SetModuleClip { module: new, clip: after.clip });
+    }
+    let connect = |from: PortRef, to: PortRef| Op::Connect { id: CableId::new(), from, to };
+    for (out, input) in links {
+        let from = PortRef::new(after.id, out);
+        for k in doc.cables.values().filter(|k| k.from == from) {
+            ops.push(Op::Disconnect { id: k.id });
+            ops.push(connect(PortRef::new(new, out), k.to.clone()));
+        }
+        ops.push(connect(from, PortRef::new(new, input)));
     }
     Some(ops)
 }
@@ -821,7 +822,7 @@ mod tests {
             assert_eq!(crate::clip_notes(&doc, clip), before, "{}", s.name);
             assert_eq!(doc.note_feeds(t).len(), 1, "{}: still cabled in", s.name);
             let n = doc.modules_on(doc.tracks[&t].instrument_zone.unwrap()).count();
-            assert_eq!(n, if s.native() { 1 } else { 5 + s.osc.len() + usize::from(s.osc.len() > 1) });
+            assert_eq!(n, if s.native() { 1 } else { 4 + s.osc.len() + usize::from(s.osc.len() > 1) });
             assert!(s.picture(64).iter().all(|v| v.abs() <= 1.0));
         }
     }
@@ -877,8 +878,8 @@ mod tests {
         // notes: the clip now plays the arp, which plays the roll
         let arp = put(&mut doc, crate::PIANO_ROLL, notefx::ARP);
         assert_eq!(crate::clip_sources(&doc, clip), vec![arp]);
-        assert_eq!(into(&doc, find(&doc, crate::PIANO_ROLL).id), vec![arp]);
-        assert_eq!(into(&doc, arp), vec![find(&doc, ins::NOTE_IN).id]);
+        assert_eq!(into(&doc, find(&doc, crate::PIANO_ROLL).id), vec![arp; 3]);
+        assert!(into(&doc, arp).contains(&find(&doc, ins::ADSR).id));
         assert!(!crate::clip_notes(&doc, clip).is_empty());
         // audio in a voice patch, and in the effects
         let fold = put(&mut doc, ins::VCO, ins::FOLD);

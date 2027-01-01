@@ -1,4 +1,4 @@
-//! Instrument-grid modules: a voice patch (note in, oscillators, noise, mixer,
+//! Instrument-grid modules: a voice patch (oscillators, noise, mixer,
 //! filter, envelope, vca, lfo, voice out, wavetable, unison, fm and string
 //! oscillators, plus audio shapers and control
 //! utilities: ring mod, folder, cv mix, attenuverter, quantizer, sample and
@@ -11,8 +11,6 @@
 use crate::spec::{FX_SYNCS, ParamSpec, SYNCS, Unit, len, p, sync};
 use crate::{PortKind, PortSpec};
 
-/// Note in: pitch, gate and velocity of the voice.
-pub const NOTE_IN: &str = "note_in";
 /// Oscillator.
 pub const VCO: &str = "vco";
 /// Noise source.
@@ -98,9 +96,6 @@ pub const FOLD: &str = "fold";
 /// Voice spread: offsets a signal by each voice's place in the chord,
 /// from -amount on the lowest voice to +amount on the highest.
 pub const SPREAD: &str = "spread";
-/// Turns a pitch and a gate into notes for the drum rack, the 808 or the
-/// sampler: a note starts each time the gate goes high.
-pub const CV_TO_NOTES: &str = "cv_to_notes";
 /// Wavetable oscillator: morphs through the cycles of a built-in table or
 /// of a WAV file (its module's sound), alone or as a unison stack.
 pub const WAVETABLE: &str = "wavetable";
@@ -115,12 +110,12 @@ pub const UNISON: &str = "unison";
 pub const FM_OP: &str = "fm_op";
 /// Plucked string, or a tuned resonator for whatever is cabled in.
 pub const STRING: &str = "string";
-/// Splits notes by key: one notes input, [`SPLIT_OUTS`] notes outputs,
-/// each passing the notes in its own key range (parameters `lo1`/`hi1`
-/// to `lo4`/`hi4`), to send each part to its own sampler or 808.
-/// (Stored as `key_split`, its first name, so saved sets keep loading.)
-pub const NOTE_SPLIT: &str = "key_split";
-/// A note in's parameter: how many notes sound at once.
+/// Splits notes by key: a pitch and a gate in, [`SPLIT_OUTS`] gates out,
+/// each high with the gate while the pitch is in its own range (parameters
+/// `lo1`/`hi1` to `lo16`/`hi16`), to play each part on a sampler or 808 of
+/// its own.
+pub const NOTE_SPLIT: &str = "note_split";
+/// A voice out's parameter: how many notes sound at once.
 pub const VOICES: &str = "voices";
 /// Outputs of a note split.
 pub const SPLIT_OUTS: usize = 16;
@@ -131,7 +126,7 @@ pub const MAX_VOICES: f32 = 128.0;
 
 /// Does [`VOICES`] say how many notes `kind` plays at once?
 pub fn has_voices(kind: &str) -> bool {
-    matches!(kind, NOTE_IN | SAMPLER | DRUM_RACK)
+    matches!(kind, VOICE_OUT | SAMPLER | DRUM_RACK)
 }
 
 /// How many outputs the note split `m` has.
@@ -156,14 +151,8 @@ pub fn takes_sound(kind: &str) -> bool {
     kind == SAMPLER || kind == WAVETABLE
 }
 
-/// Is `kind` an instrument of its own (drum rack, sampler, 808) or a note
-/// router, rather than a module of the voice patch?
-pub fn native(kind: &str) -> bool {
-    ranged(kind) || kind == DRUM_RACK || kind == NOTE_SPLIT
-}
-
 /// Is `kind` an instrument with an audio output of its own (rather than a
-/// module of the voice patch or a note router)?
+/// module of the voice patch)?
 pub fn plays(kind: &str) -> bool {
     ranged(kind) || kind == DRUM_RACK
 }
@@ -176,9 +165,10 @@ pub fn plays_inside(kind: &str) -> bool {
 }
 
 /// Does instrument `m` play inside its zone's voice patch: is its sound
-/// cabled into a module there?
+/// cabled into a module there, or does a signal made there play it?
 pub fn inside(doc: &sat_doc::Document, m: &sat_doc::Module) -> bool {
-    plays_inside(&m.kind) && doc.cables_on(m.zone).any(|k| k.from.module == m.id)
+    plays_inside(&m.kind)
+        && (doc.cables_on(m.zone).any(|k| k.from.module == m.id) || crate::wires::route(doc, m).is_none())
 }
 
 /// Does cable `k` run from a track's instrument straight into the fx `in`,
@@ -391,53 +381,6 @@ pub fn pitch_mask(lo: u8, hi: u8) -> u128 {
     top & !((1u128 << lo) - 1)
 }
 
-/// The notes that reach module `m`'s notes input: (where they come from,
-/// pitches), where `None` means any of the track's sources. A source or a
-/// CV to Notes cabled in passes all its notes, a note split its range of
-/// what reaches it; nothing cabled hears everything.
-pub fn heard(doc: &sat_doc::Document, m: &sat_doc::Module) -> Vec<(Option<sat_doc::ModuleId>, u128)> {
-    heard_at(doc, m, &mut Vec::new())
-}
-
-/// [`heard`], inside the splits `path` (a cable back into one is no source).
-fn heard_at(
-    doc: &sat_doc::Document,
-    m: &sat_doc::Module,
-    path: &mut Vec<sat_doc::ModuleId>,
-) -> Vec<(Option<sat_doc::ModuleId>, u128)> {
-    path.push(m.id);
-    let mut out = Vec::new();
-    let mut cabled = false;
-    for k in doc.cables_on(m.zone) {
-        if !(k.to.module == m.id && k.to.port == "notes") {
-            continue;
-        }
-        cabled = true;
-        match doc.modules.get(&k.from.module) {
-            Some(f) if f.kind == NOTE_SPLIT => {
-                if path.contains(&f.id) {
-                    continue;
-                }
-                let Some((lo, hi)) = split_range(f, &k.from.port) else { continue };
-                let range = pitch_mask(lo, hi);
-                out.extend(heard_at(doc, f, path).into_iter().map(|(s, p)| (s, p & range)));
-            }
-            Some(f) => out.push((Some(f.id), u128::MAX)),
-            None => {}
-        }
-    }
-    if !cabled {
-        out.push((None, u128::MAX));
-    }
-    path.pop();
-    out
-}
-
-/// The pitches of `source`'s notes that `m` plays (see [`heard`]).
-pub fn plays_from(doc: &sat_doc::Document, m: &sat_doc::Module, source: sat_doc::ModuleId) -> u128 {
-    heard(doc, m).into_iter().filter(|(s, _)| s.is_none_or(|s| s == source)).fold(0, |a, (_, p)| a | p)
-}
-
 /// The key range of output `out` ("1" and up) of a note split.
 pub fn split_range(m: &sat_doc::Module, out: &str) -> Option<(u8, u8)> {
     let i: usize = out.parse().ok().filter(|i| (1..=split_outs(m)).contains(i))?;
@@ -464,8 +407,7 @@ const fn output(key: &'static str, kind: PortKind) -> PortSpec {
 const WAVES: &[&str] = &["sine", "tri", "saw", "square"];
 
 /// Instrument modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 48] = [
-    (NOTE_IN, "note in"),
+pub const MODULES: [(&str, &str); 46] = [
     (VCO, "vco"),
     (WAVETABLE, "wavetable"),
     (UNISON, "unison"),
@@ -505,7 +447,6 @@ pub const MODULES: [(&str, &str); 48] = [
     (MATH, "math"),
     (SWITCH, "switch"),
     (FOLLOWER, "follower"),
-    (CV_TO_NOTES, "cv to notes"),
     (BUS_SEND, "send"),
     (BUS_RECEIVE, "receive"),
     (NOTE_SPLIT, "note split"),
@@ -553,18 +494,8 @@ pub const PULSES: &[&str] = &["length", "delay", "repeat", "quantize"];
 /// Ports of an instrument module kind.
 pub fn ports(kind: &str) -> &'static [PortSpec] {
     use PortKind::*;
-    const NOTE_IN_PORTS: [PortSpec; 8] = [
-        output("pitch", Mod),
-        output("gate", Mod),
-        output("vel", Mod),
-        output("pan", Mod),
-        output("gain", Mod),
-        output("pressure", Mod),
-        output("slide", Mod),
-        input("notes", Notes),
-    ];
-    // instruments that play the track's notes themselves
-    const OWN_OUT: [PortSpec; 2] = [input("notes", Notes), output("out", Audio)];
+    // instruments that play notes themselves
+    const OWN_OUT: [PortSpec; 4] = [input("pitch", Mod), input("gate", Mod), input("vel", Mod), output("out", Audio)];
     const VCO_PORTS: [PortSpec; 4] =
         [input("pitch", Mod), input("fm", Mod), input("sync", Audio), output("out", Audio)];
     const WAVETABLE_PORTS: [PortSpec; 6] = [
@@ -582,7 +513,8 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         [input("in", Audio), input("pitch", Mod), input("gate", Mod), output("out", Audio)];
     const OUT_ONLY: [PortSpec; 1] = [output("out", Audio)];
     const MIXER_PORTS: [PortSpec; 4] = [input("1", Audio), input("2", Audio), input("3", Audio), output("out", Audio)];
-    const FILTER_PORTS: [PortSpec; 3] = [input("in", Audio), input("cutoff", Mod), output("out", Audio)];
+    const FILTER_PORTS: [PortSpec; 4] =
+        [input("in", Audio), input("cutoff", Mod), input("pitch", Mod), output("out", Audio)];
     const ADSR_PORTS: [PortSpec; 2] = [input("gate", Mod), output("env", Mod)];
     const VCA_PORTS: [PortSpec; 3] = [input("in", Audio), input("cv", Mod), output("out", Audio)];
     const LFO_PORTS: [PortSpec; 5] =
@@ -631,30 +563,29 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
     const RING_PORTS: [PortSpec; 3] = [input("in", Audio), input("carrier", Audio), output("out", Audio)];
     const FOLD_PORTS: [PortSpec; 3] = [input("in", Audio), input("fold", Mod), output("out", Audio)];
     const SPREAD_PORTS: [PortSpec; 3] = [input("in", Mod), output("out", Mod), output("place", Mod)];
-    const CV_NOTES_PORTS: [PortSpec; 3] = [input("pitch", Mod), input("gate", Mod), output("notes", Notes)];
-    const SPLIT_PORTS: [PortSpec; SPLIT_OUTS + 1] = [
-        input("notes", Notes),
-        output("1", Notes),
-        output("2", Notes),
-        output("3", Notes),
-        output("4", Notes),
-        output("5", Notes),
-        output("6", Notes),
-        output("7", Notes),
-        output("8", Notes),
-        output("9", Notes),
-        output("10", Notes),
-        output("11", Notes),
-        output("12", Notes),
-        output("13", Notes),
-        output("14", Notes),
-        output("15", Notes),
-        output("16", Notes),
+    const SPLIT_PORTS: [PortSpec; SPLIT_OUTS + 2] = [
+        input("pitch", Mod),
+        input("gate", Mod),
+        output("1", Mod),
+        output("2", Mod),
+        output("3", Mod),
+        output("4", Mod),
+        output("5", Mod),
+        output("6", Mod),
+        output("7", Mod),
+        output("8", Mod),
+        output("9", Mod),
+        output("10", Mod),
+        output("11", Mod),
+        output("12", Mod),
+        output("13", Mod),
+        output("14", Mod),
+        output("15", Mod),
+        output("16", Mod),
     ];
     const SEND_PORTS: [PortSpec; 1] = [input("in", Mod)];
     const RECEIVE_PORTS: [PortSpec; 1] = [output("out", Mod)];
     match kind {
-        NOTE_IN => &NOTE_IN_PORTS,
         VCO => &VCO_PORTS,
         WAVETABLE => &WAVETABLE_PORTS,
         UNISON => &UNISON_PORTS,
@@ -694,7 +625,6 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         RING => &RING_PORTS,
         FOLD => &FOLD_PORTS,
         SPREAD => &SPREAD_PORTS,
-        CV_TO_NOTES => &CV_NOTES_PORTS,
         NOTE_SPLIT => &SPLIT_PORTS,
         DRUM_RACK | BASS_808 | SAMPLER | PLUGIN_SYNTH => &OWN_OUT,
         BUS_SEND => &SEND_PORTS,
@@ -731,8 +661,6 @@ pub fn plugin_knob(param: &str) -> Option<usize> {
 
 /// Parameters of an instrument module kind, in engine order.
 pub fn params(kind: &str) -> &'static [ParamSpec] {
-    const NOTE_IN_P: [ParamSpec; 2] =
-        [p(VOICES, "voices", 1.0, MAX_VOICES, 8.0, Unit::Int), p("bend", "transpose", -24.0, 24.0, 0.0, Unit::Semis)];
     const VCO_P: [ParamSpec; 6] = [
         p("wave", "wave", 0.0, 3.0, 2.0, Unit::Choice(WAVES)),
         p("tune", "tune", -24.0, 24.0, 0.0, Unit::Semis),
@@ -950,10 +878,11 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("hi16", "16 to", 0.0, 127.0, 127.0, Unit::Note),
         p(OUTPUTS, "outputs", 1.0, SPLIT_OUTS as f32, 4.0, Unit::Int),
     ];
-    const CV_NOTES_P: [ParamSpec; 2] =
-        [p("velocity", "velocity", 0.0, 1.0, 0.8, Unit::Percent), p("note", "note", 0.0, 127.0, 36.0, Unit::Note)];
-    const VOICE_OUT_P: [ParamSpec; 2] =
-        [p("level", "level", -60.0, 6.0, -6.0, Unit::Db), p("pan", "pan", -1.0, 1.0, 0.0, Unit::Pan)];
+    const VOICE_OUT_P: [ParamSpec; 3] = [
+        p("level", "level", -60.0, 6.0, -6.0, Unit::Db),
+        p("pan", "pan", -1.0, 1.0, 0.0, Unit::Pan),
+        p(VOICES, "voices", 1.0, MAX_VOICES, 8.0, Unit::Int),
+    ];
     const DRUM_P: [ParamSpec; 4] = [
         p("level", "level", -60.0, 6.0, -3.0, Unit::Db),
         p("tune", "tune", -12.0, 12.0, 0.0, Unit::Semis),
@@ -982,7 +911,6 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p(VOICES, "voices", 1.0, MAX_VOICES, 16.0, Unit::Int),
     ];
     match kind {
-        NOTE_IN => &NOTE_IN_P,
         VCO => &VCO_P,
         WAVETABLE => &WAVETABLE_P,
         UNISON => &UNISON_P,
@@ -1025,7 +953,6 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         RING => &RING_P,
         FOLD => &FOLD_P,
         SPREAD => &SPREAD_P,
-        CV_TO_NOTES => &CV_NOTES_P,
         NOTE_SPLIT => &SPLIT_P,
         BUS_SEND | BUS_RECEIVE => &crate::bus::BUS_P,
         _ => &[],
@@ -1064,21 +991,18 @@ pub fn sound_name<'a>(doc: &'a sat_doc::Document, m: &sat_doc::Module) -> Option
 #[allow(clippy::type_complexity)]
 pub fn default_patch() -> (Vec<(&'static str, (f32, f32))>, Vec<(usize, &'static str, usize, &'static str)>) {
     let mods = vec![
-        (NOTE_IN, (0.0, 0.0)),
-        (VCO, (196.0, 0.0)),
-        (FILTER, (392.0, 0.0)),
-        (VCA, (588.0, 0.0)),
-        (VOICE_OUT, (784.0, 0.0)),
-        (ADSR, (196.0, 270.0)),
+        (VCO, (0.0, 0.0)),
+        (FILTER, (196.0, 0.0)),
+        (VCA, (392.0, 0.0)),
+        (VOICE_OUT, (588.0, 0.0)),
+        (ADSR, (0.0, 270.0)),
     ];
     let cables = vec![
-        (0, "pitch", 1, "pitch"),
+        (0, "out", 1, "in"),
         (1, "out", 2, "in"),
         (2, "out", 3, "in"),
-        (3, "out", 4, "in"),
-        (0, "gate", 5, "gate"),
-        (5, "env", 3, "cv"),
-        (5, "env", 2, "cutoff"),
+        (4, "env", 2, "cv"),
+        (4, "env", 1, "cutoff"),
     ];
     (mods, cables)
 }
@@ -1128,7 +1052,7 @@ pub fn bipolar_out(kind: &str, port: &str) -> bool {
             (kind, port),
             (ADSR, _)
                 | (LFO, "uni")
-                | (NOTE_IN, "gate" | "vel" | "gain" | "pressure" | "slide")
+                | (NOTE_SPLIT, _)
                 | (COMPARE, _)
                 | (LOGIC, _)
                 | (CURVE, "out")

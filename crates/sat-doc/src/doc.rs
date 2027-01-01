@@ -113,6 +113,12 @@ impl PartialEq for Performance {
     }
 }
 
+/// Is output `port` of a note module a gate: that of all its notes, or of a
+/// numbered part of them?
+pub fn is_gate(port: &str) -> bool {
+    port == "gate" || port.parse::<u16>().is_ok()
+}
+
 impl Document {
     /// An empty project: master with one fx grid, a tempo lane at 120 bpm, 4/4.
     pub fn new(seed: u64) -> Document {
@@ -344,14 +350,14 @@ impl Document {
         }
     }
 
-    /// The modules of `track`'s source zone whose notes feed its instrument:
-    /// cabled into a `notes` input of its instrument zone, in cable order.
+    /// The modules of `track`'s source zone that play its instrument: those
+    /// with a gate cabled into its instrument zone, in cable order.
     pub fn note_feeds(&self, track: TrackId) -> Vec<ModuleId> {
         let Some(t) = self.tracks.get(&track) else { return Vec::new() };
         let (Some(src), Some(ins)) = (t.source_zone, t.instrument_zone) else { return Vec::new() };
         let mut out: Vec<ModuleId> = Vec::new();
         for k in self.cables_on(ins) {
-            if k.to.port == "notes"
+            if is_gate(&k.from.port)
                 && self.modules.get(&k.from.module).is_some_and(|m| m.zone == src)
                 && !out.contains(&k.from.module)
             {

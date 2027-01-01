@@ -1,5 +1,5 @@
-//! Note processors: source modules with a notes input that reshape the notes
-//! of whatever feeds them before they reach a clip (or another processor).
+//! Note processors: source modules that take the pitch, gate and velocity of
+//! notes and reshape them before they reach a clip (or another processor).
 //!
 //! A clip fed through a chain of processors plays the chain's output, while
 //! its editor edits the notes at the head of the chain, the way a clip runs
@@ -47,16 +47,39 @@ pub fn is_processor(kind: &str) -> bool {
     MODULES.iter().any(|(k, _)| *k == kind)
 }
 
-const fn notes_in(key: &'static str) -> PortSpec {
-    PortSpec { key, kind: PortKind::Notes, input: true }
+const fn into(key: &'static str) -> PortSpec {
+    PortSpec { key, kind: PortKind::Mod, input: true }
 }
 
-/// The ports of a processor.
+/// Ports of a merge before those its [`crate::MORE`] switch shows.
+pub(crate) const MERGE_FIRST: usize = 9;
+
+/// The ports of a processor: pitch, gate and velocity in and out.
 pub fn ports(kind: &str) -> &'static [PortSpec] {
-    const ONE: [PortSpec; 2] = [notes_in("in"), crate::NOTES_OUT];
-    const TWO: [PortSpec; 3] = [notes_in("a"), notes_in("b"), crate::NOTES_OUT];
-    const CLOCKED: [PortSpec; 4] =
-        [notes_in("in"), crate::clocked::CLOCK_IN, crate::clocked::RESET_IN, crate::NOTES_OUT];
+    use crate::out;
+    const ONE: [PortSpec; 6] = [into("pitch"), into("gate"), into("vel"), out("pitch"), out("gate"), out("vel")];
+    const TWO: [PortSpec; 18] = [
+        into("pitch 1"),
+        into("gate 1"),
+        into("vel 1"),
+        into("pitch 2"),
+        into("gate 2"),
+        into("vel 2"),
+        out("pitch"),
+        out("gate"),
+        out("vel"),
+        into("pan 1"),
+        into("pressure 1"),
+        into("slide 1"),
+        into("pan 2"),
+        into("pressure 2"),
+        into("slide 2"),
+        out("pan"),
+        out("pressure"),
+        out("slide"),
+    ];
+    const CLOCKED: [PortSpec; 8] =
+        [ONE[0], ONE[1], ONE[2], crate::clocked::CLOCK_IN, crate::clocked::RESET_IN, ONE[3], ONE[4], ONE[5]];
     match kind {
         MERGE_NOTES => &TWO,
         ARP => &CLOCKED,
@@ -65,9 +88,24 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
     }
 }
 
-/// The inputs of a processor that take notes, in order.
+/// The rows of notes a processor takes, each by what its ports' keys end in.
+pub fn sides(kind: &str) -> &'static [&'static str] {
+    match kind {
+        MERGE_NOTES => &[" 1", " 2"],
+        k if is_processor(k) => &[""],
+        _ => &[],
+    }
+}
+
+/// The inputs of a processor that take notes, in order: of each side the
+/// gate, then the pitch and the velocity.
 pub fn note_ins(kind: &str) -> impl Iterator<Item = &'static PortSpec> {
-    ports(kind).iter().filter(|p| p.input && p.kind == PortKind::Notes)
+    let ports = ports(kind);
+    let of = move |side: &'static str, sig: &str| {
+        let key = format!("{sig}{side}");
+        ports.iter().find(move |p| p.input && p.key == key)
+    };
+    sides(kind).iter().flat_map(move |s| ["gate", "pitch", "vel"].into_iter().filter_map(move |k| of(s, k)))
 }
 
 /// Chord shapes, in choice order.
@@ -136,6 +174,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         ARP => &ARP_P,
         CHANCE => &CHANCE_P,
         VELOCITY => &VELOCITY_P,
+        MERGE_NOTES => &[crate::MORE_P],
         _ => &[],
     }
 }

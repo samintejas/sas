@@ -892,7 +892,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             }
             // in a voice patch it can: the cable feeds back a sample late
             let patch = d.zones.get(&grid).is_some_and(|z| z.kind == ZoneKind::Instrument);
-            if to.module == from.module && (!patch || to.port == "notes") {
+            if to.module == from.module && !patch {
                 return Err(OpError::NotAllowed("a module cannot feed itself"));
             }
             if d.cables.values().any(|c| c.from == from && c.to == to) {

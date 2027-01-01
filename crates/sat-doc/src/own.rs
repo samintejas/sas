@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use im::{OrdMap, OrdSet, Vector};
 use serde::{Deserialize, Serialize};
 
-use crate::doc::Document;
+use crate::doc::{Document, is_gate};
 use crate::id::*;
 use crate::model::*;
 
@@ -97,7 +97,7 @@ impl Wiring {
         let port = |d: &Document, p: &PortRef| Some(PortRef { module: end(d, &p.module)?, port: p.port.clone() });
         for k in &self.cables {
             let to = &k.to;
-            if to.port == "notes" && !names.contains_key(&to.module) && !plays(&k.from.module) {
+            if is_gate(&k.from.port) && !names.contains_key(&to.module) && !plays(&k.from.module) {
                 continue;
             }
             let (Some(from), Some(to)) = (port(d, &k.from), port(d, to)) else { continue };
