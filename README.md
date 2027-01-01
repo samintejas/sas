@@ -1,6 +1,6 @@
-# sat
+# Signals
 
-sat is a music app for making whole songs on your computer. You sketch ideas as
+Signals is a music app for making whole songs on your computer. You sketch ideas as
 clips, shape the sound of every track by connecting modules with cables, and
 arrange it all on a timeline.
 
@@ -38,7 +38,7 @@ arrange it all on a timeline.
 
 ## Get it running
 
-There is no ready-made download yet, so for now you build sat yourself. It takes
+There is no ready-made download yet, so for now you build Signals yourself. It takes
 a few commands, and the first build takes several minutes.
 
 1. Install [Rust](https://rustup.rs) and [Git](https://git-scm.com/downloads).
@@ -50,7 +50,7 @@ a few commands, and the first build takes several minutes.
    sudo apt install build-essential pkg-config libasound2-dev libxkbcommon-dev
    ```
 
-3. Download sat and start it:
+3. Download Signals and start it:
 
    ```sh
    git clone https://github.com/samintejas/sas.git
@@ -58,15 +58,15 @@ a few commands, and the first build takes several minutes.
    cargo run --release -p sat-app
    ```
 
-Run the last command again, from the same folder, whenever you want to open sat.
+Run the last command again, from the same folder, whenever you want to open Signals.
 To update, run `git pull` there first.
 
-sat is tested on Linux and Windows. It is meant to run on a Mac too, but that
+Signals is tested on Linux and Windows. It is meant to run on a Mac too, but that
 hasn't been tested yet.
 
 ## Your first few minutes
 
-sat opens with a demo song. Press **Space** to hear it, click around, and change
+Signals opens with a demo song. Press **Space** to hear it, click around, and change
 anything you like. To start your own:
 
 1. Choose **file › new project**.
@@ -104,18 +104,18 @@ The full list, with everything you can click and drag, is in
 
 ## Good to know
 
-- **Your work is looked after.** sat saves a backup every two minutes. If it or
+- **Your work is looked after.** Signals saves a backup every two minutes. If it or
   your computer crashes, it offers your unsaved work the next time you open it.
 - **Hearing crackles?** Open settings › audio and choose a bigger audio buffer.
 - **Running slowly?** Freeze a heavy track with **Ctrl+Shift+F**. It sounds the
   same, and you can unfreeze it at any time.
 - **Prefer it dark?** Pick another theme in settings › interface.
 
-sat is still young. For now:
+Signals is still young. For now:
 
 - It uses your system's default speakers and microphone. To use another audio
   interface, make it the default in your system's sound settings before you open
-  sat.
+  Signals.
 - It opens WAV and MIDI files, but not MP3, FLAC or AIFF.
 
 If something goes wrong, please
@@ -124,5 +124,5 @@ doing.
 
 ## For developers
 
-How sat is built and tested is in [docs/development.md](docs/development.md).
-sat is licensed under MIT or Apache 2.0, whichever you prefer.
+How Signals is built and tested is in [docs/development.md](docs/development.md).
+Signals is licensed under MIT or Apache 2.0, whichever you prefer.

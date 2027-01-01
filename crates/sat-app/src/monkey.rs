@@ -96,7 +96,7 @@ impl Monkey {
         app.browser.plugins = crate::hosting::test_plugs();
         let mut m = Monkey { app, dice: Dice(seed), log: VecDeque::new(), size: (1600.0, 1000.0), home };
         // saves have somewhere to go
-        let path = m.home.0.join("song.sat");
+        let path = m.home.0.join("song.signals");
         let v = m.app.history.version();
         m.app.project.save_as(&path, m.app.history.doc(), m.app.playback.pool.sounds(), v).expect("saves");
         m
@@ -266,7 +266,7 @@ impl Monkey {
             }
             9 => {
                 self.note("save and open again".into());
-                let path = self.home.0.join("song.sat");
+                let path = self.home.0.join("song.signals");
                 self.app.released();
                 self.app.save(false);
                 self.app.open_path(&path);

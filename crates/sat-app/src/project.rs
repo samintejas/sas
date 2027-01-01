@@ -19,7 +19,7 @@ pub const AUTOSAVE_EVERY: Duration = Duration::from_secs(120);
 /// Autosaves kept per project.
 pub const BACKUPS_KEPT: usize = 10;
 /// The bundle extension.
-pub const EXT: &str = "sat";
+pub const EXT: &str = "signals";
 
 /// Adds the bundle extension if `p` lacks it.
 pub fn bundle_path(p: &Path) -> PathBuf {
@@ -189,7 +189,7 @@ impl Project {
     /// project they were made in, or somewhere new.
     pub fn recover(&mut self, f: &recover::Found) -> Result<Document, file::FileError> {
         let doc = file::from_bytes(&std::fs::read(&f.backup)?)?;
-        let project = f.dir.join("project.sat").exists();
+        let project = f.dir.join("project.signals").exists();
         self.path = project.then(|| f.dir.clone());
         self.name = f.name();
         if !project {
@@ -318,7 +318,7 @@ mod tests {
         assert!(p.edited(h.version()));
         assert!(p.save(h.doc(), &sat_disk::Sounds::new(), h.version()).is_err(), "nowhere to save yet");
         let path = p.save_as(&dir.join("song"), h.doc(), &sat_disk::Sounds::new(), h.version()).unwrap();
-        assert_eq!(path.extension().unwrap(), "sat");
+        assert_eq!(path.extension().unwrap(), "signals");
         assert_eq!(p.name, "song");
         assert!(!p.edited(h.version()));
         let mut q = Project::new(None, "x".into(), 0);

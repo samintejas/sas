@@ -1,7 +1,9 @@
-# Developing sat
+# Developing Signals
 
-How sat is built, tested and rendered. If you only want to make music with it,
+How Signals is built, tested and rendered. If you only want to make music with it,
 start with the [readme](../README.md) and the [shortcuts](shortcuts.md).
+
+Signals is a code name; the crates are named `sat-*`.
 
 The design lives in two documents: the architecture doc (*sat — architecture
 (Rust)*) and the clickable prototype canvas (*DAW – first design*). This
@@ -55,10 +57,10 @@ renders the reference song that the golden tests null-test against.
 
 ```sh
 cargo run --release -p sat-app            # opens the demo set
-cargo run --release -p sat-app -- my.sat  # opens a project bundle
-cargo run --release -p sat-app -- --export song.wav my.sat          # renders it without a window
+cargo run --release -p sat-app -- my.signals  # opens a project bundle
+cargo run --release -p sat-app -- --export song.wav my.signals          # renders it without a window
 cargo run --release -p sat-app -- --export loop.wav --loop --rate 44100  # the demo's loop range
-cargo run --release -p sat-app -- --stems out my.sat                # a WAV for each group, track and return (--tracks: every track)
+cargo run --release -p sat-app -- --stems out my.signals                # a WAV for each group, track and return (--tracks: every track)
 ```
 
 Exports are 32-bit float WAV at 48 kHz unless `--rate` says otherwise (from
@@ -89,7 +91,7 @@ the budget the demo set takes, per callback size:
 | `sat-ui` | vello + parley painter, top bar, arrange view, source grid, piano roll, step editors, mixer, shared controls (faders, knobs, meters), hit-testing, headless GPU rendering | in progress |
 | `sat-plug` | CLAP hosting: host processes, the shared-memory block exchange with a time budget, notes and song position, plugin windows, crash and hang detection, finding installed plugins, the test plugins | in progress |
 | `sat-testplug` | the test plugins as a `.clap` library | done |
-| `sat-app` | the `sat` binary: winit window, vello surface, cpal output running the engine, mixing gestures with undo, open / save / autosave, WAV and stem export (also headless), MIDI file import and export | in progress |
+| `sat-app` | the `signals` binary: winit window, vello surface, cpal output running the engine, mixing gestures with undo, open / save / autosave, WAV and stem export (also headless), MIDI file import and export | in progress |
 
 ## How each part works
 
@@ -167,7 +169,7 @@ recording. Recording adds a recorder module to the track's source grid
 (its `input` picks both input channels or one) and wires new clips to it;
 takes are shifted by the input and output latency the device reports, so
 they line up with what was heard. Phase 5 is done. Phase 6 (generative +
-export) has started with export: Ctrl+R (or `sat --export`) renders the song
+export) has started with export: Ctrl+R (or `signals --export`) renders the song
 offline to a WAV file, running on past the last clip until reverb and delay
 tails fall silent, and Ctrl+Shift+E renders the loop range. The render runs
 the engine exactly as playback does, so it matches what was heard sample for
@@ -204,7 +206,7 @@ last moved in the window, or any other. The knobs can be automated and
 modulated like the rest. What is done in a window can be undone, and is in
 saves, autosaves and presets.
 Plugins never load in the app. Each runs in a host process (`sat-plughost`,
-or the app re-run as `sat --plughost`) and swaps audio with the engine
+or the app re-run as `signals --plughost`) and swaps audio with the engine
 through shared memory in the same block, so hosting adds no latency. If the
 host has not answered within half a block, that block is silent (a dropout)
 and the set carries on. A plugin that crashes or hangs leaves its module
@@ -290,7 +292,7 @@ its own without its group's fx. Silent parts get no file.
 
 Edits are autosaved every two minutes, and on quit or before opening another
 project, into the bundle's `backups/` folder (the last 10 are kept); a project
-that was never saved autosaves under your data folder (`sat/autosave/`). Work
+that was never saved autosaves under your data folder (`signals/autosave/`). Work
 left unsaved by a crash, a power cut or a quit is offered when the app next
 starts, and stays in the File menu until it is saved. If something goes wrong
 inside while you work, the action it happened in is dropped, the work is
@@ -302,7 +304,7 @@ again. A track whose sound runs away (endless feedback, a broken number, a bug
 in an effect) is silenced on its own, started again, and named in the status
 bar; the other tracks play on.
 
-Audio is written to disk as it is recorded (`sat/takes/` in your data folder).
+Audio is written to disk as it is recorded (`signals/takes/` in your data folder).
 A recording cut off by a crash or a power cut is offered when the app next
 starts, and goes back to where it was made. Notes being recorded are not kept
 this way.
@@ -342,5 +344,5 @@ clone is free and undo just keeps earlier versions. Every change is an `Op`
 that carries the ids it creates, so op lists replay exactly. `History::apply`
 runs a list of ops as one all-or-nothing transaction and reports a `Change`
 per op: value changes go to the engine as parameter events, structural ones
-trigger a recompile. Projects save as a `name.sat/` bundle whose
-`project.sat` is versioned, zstd-compressed JSON.
+trigger a recompile. Projects save as a `name.signals/` bundle whose
+`project.signals` is versioned, zstd-compressed JSON.

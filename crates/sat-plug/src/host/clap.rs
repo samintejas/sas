@@ -422,8 +422,8 @@ pub(crate) unsafe fn load(spec: &str, rate: f64, max_block: usize) -> Result<Hal
         let host = Box::new(clap_host {
             clap_version: CLAP_VERSION,
             host_data: Arc::as_ptr(&asked) as *mut c_void,
-            name: c"sat".as_ptr(),
-            vendor: c"sat".as_ptr(),
+            name: c"Signals".as_ptr(),
+            vendor: c"Signals".as_ptr(),
             url: c"https://github.com/samintejas/sas".as_ptr(),
             version: c"0.1.0".as_ptr(),
             get_extension: Some(host_extension),

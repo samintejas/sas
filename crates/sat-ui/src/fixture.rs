@@ -436,14 +436,8 @@ pub fn fixture() -> Demo {
     }
     let eclip = b.clip(perc, eseq, "euclid", 2, 1, Vec::new(), 4, 8);
     // hand edits over the generator: one hit taken out, one added
-    b.ops.push(Op::SetOverrides {
-        module: eseq,
-        clip: eclip,
-        overrides: Overrides {
-            added: Vector::unit(Note { len: Ticks(72), ..n(3, 1, 72, 0.55) }),
-            removed: [(Ticks::sixteenths(9), 72u8)].into_iter().collect(),
-        },
-    });
+    let steps = [Step { force: 1, ..Step::at(0, 3) }, Step { force: -1, ..Step::at(0, 9) }];
+    b.ops.push(Op::SetSteps { module: eseq, clip: eclip, steps: steps.into_iter().collect() });
 
     let tops = b.group("tops", 6, 1);
     let (keys, kseq) = b.track("keys", 6, Some(tops), Ins::Patch(PADS));

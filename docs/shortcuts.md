@@ -1,6 +1,6 @@
 # Keys and mouse
 
-Everything you can press, click and drag in sat, by area. Shift makes most
+Everything you can press, click and drag in Signals, by area. Shift makes most
 drags finer, and double-clicking a knob or fader resets it. On a Mac, use Cmd
 where this says Ctrl. Back to the [readme](../README.md).
 
@@ -27,7 +27,7 @@ where this says Ctrl. Back to the [readme](../README.md).
 | Ctrl+O, Ctrl+S, Ctrl+Shift+S, Ctrl+N, Ctrl+Q | open, save, save as, new, quit (Cmd on macOS) |
 | Ctrl+R, Ctrl+Shift+R | export the song (with its tail) or the loop range to WAV |
 | file: export stems…, export every track…, export midi… | write a folder of WAVs with groups as one, or with every track; write the arrangement's notes as a MIDI file |
-| drop a `.sat` folder on the window | open it |
+| drop a `.signals` folder on the window | open it |
 | drop a `.wav` on the window, or file: import audio or midi… | place it as an audio clip at the insert point (else the playhead), warped if its name gives a tempo; several go one after another. Dropped on a patch it loads into the track's sampler instead, adding one if there is none |
 | drop a `.mid` on the window | lay it out on new tracks from the insert point, one for each channel |
 | right-click a clip: export as midi…, audio to midi… | write a notes clip as a MIDI file; write down what an audio clip plays on a new track |

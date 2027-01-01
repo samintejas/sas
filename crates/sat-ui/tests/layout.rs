@@ -688,7 +688,7 @@ mod steps {
         assert_eq!(g.hit(g.clear.unwrap().center()), StepHit::Clear);
         assert_eq!(g.hit(g.mode.unwrap().center()), StepHit::Mode);
         assert_eq!(g.hit(g.steps_at[9].1.center()), StepHit::LaneCell { lane: 0, step: 9 });
-        // the fixture's hand edits (step 3 added, step 9 removed) became step edits
+        // the fixture's hand edits: step 3 on, step 9 off
         let on: Vec<i64> = sat_modules::effective_notes(&d.doc, g.module, eu).iter().map(|n| n.start.0 / 240).collect();
         assert_eq!(on, vec![0, 2, 3, 5, 7, 12, 14]);
         let p = d.doc.pattern(g.module, eu).unwrap();
@@ -1269,6 +1269,32 @@ fn a_card_goes_anywhere_and_no_other_card_moves() {
         sat_doc::apply(&mut d.doc, op).unwrap();
     }
     assert!(!patch::by_hand(&d.doc, track));
+}
+
+#[test]
+fn what_works_on_notes_has_the_colour_of_the_note_modules() {
+    use sat_doc::ZoneKind;
+    use sat_modules::instrument as ins;
+    use sat_ui::patch::{PatchView, layout};
+    let mut d = sat_ui::demo::demo();
+    let track = d.doc.clips[&d.selected].track;
+    let zone = d.doc.tracks[&track].instrument_zone.unwrap();
+    let kinds = [
+        (ins::NOTE_SPLIT, ZoneKind::Source),
+        (ins::CV_TO_NOTES, ZoneKind::Source),
+        (ins::SAMPLER, ZoneKind::Instrument),
+        (ins::LFO, ZoneKind::Instrument),
+    ];
+    let ids = kinds.map(|(kind, _)| {
+        let (id, op) = sat_modules::add_module(&d.doc, zone, kind, (0.0, 0.0));
+        sat_doc::apply(&mut d.doc, op).unwrap();
+        id
+    });
+    let l = layout(&d.doc, zone, Rect::new(0.0, 0.0, 9000.0, 3000.0), &PatchView::default(), None).unwrap();
+    for (id, (kind, color)) in ids.iter().zip(kinds) {
+        let card = l.card(*id).unwrap();
+        assert_eq!((card.kind, card.color), (ZoneKind::Instrument, color), "{kind}");
+    }
 }
 
 #[test]
