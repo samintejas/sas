@@ -9,16 +9,17 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use sat_dsp::{Adsr, AdsrParams, Mode, Osc, Shape, Svf, db_gain, midi_hz, pan_gains};
-use sat_engine::{Instrument, NONE, NodeId, NodeKind, NoteEvent, NoteExpr, Patch, ScheduleBuilder, VKind, VModule};
+use sat_engine::{
+    Instrument, NONE, Node, NodeId, NodeKind, NoteEvent, NoteExpr, Patch, ScheduleBuilder, VKind, VModule,
+};
 
 const SR: f32 = 48_000.0;
 const BLOCK: usize = 64;
 const VOICES: usize = 8;
 
 fn old_patch() -> Patch {
-    let mut note = VModule::new(VKind::NoteIn);
+    let mut note = VModule::new(VKind::Source);
     note.outs = [0, 1, 2, NONE, NONE, NONE, NONE];
-    note.params[0] = VOICES as f32;
     let mut vco1 = VModule::new(VKind::Vco);
     vco1.ins[0] = 0;
     vco1.outs[0] = 3;
@@ -35,7 +36,7 @@ fn old_patch() -> Patch {
     env.outs[0] = 6;
     env.params[..4].copy_from_slice(&[0.005, 0.3, 0.6, 0.2]);
     let mut filt = VModule::new(VKind::Filter);
-    filt.ins = [5, 6, NONE, NONE];
+    filt.ins = [5, 6, 0, NONE];
     filt.outs[0] = 7;
     filt.params[..5].copy_from_slice(&[0.0, 800.0, 0.3, 0.5, 0.5]);
     let mut vca = VModule::new(VKind::Vca);
@@ -44,7 +45,10 @@ fn old_patch() -> Patch {
     vca.params[0] = -6.0;
     let mut out = VModule::new(VKind::VoiceOut);
     out.ins[0] = 8;
-    Patch { mods: vec![note, vco1, vco2, mix, env, filt, vca, out], ..Patch::default() }
+    out.params[2] = VOICES as f32;
+    let all = Node { feeds: (0, 1), lane: 0, starts: true, with: false, out: None };
+    let mods = vec![note, vco1, vco2, mix, env, filt, vca, out];
+    Patch { mods, sources: vec![vec![all]], ..Patch::default() }
 }
 
 fn notes(n: usize, frames: usize) -> Vec<NoteEvent> {

@@ -49,9 +49,9 @@ pub use automation::{AutoCurve, AutoPoint, Automation};
 pub use bus::{BUS_DELAY, Buses};
 pub use fx::{External, FX_INS, FX_PARAMS, Fx, FxKind, FxModule, OWN_SIGNAL};
 pub use instrument::{
-    ANY_FEED, ASIDE, BACK_DELAY, BESIDE, BUS_SIGNAL, CV_FEED, ClockIn, FEEDBACK_DELAY, Instrument, Keys, LiveKnob,
-    MAX_OUTS, MAX_PARAMS, MAX_VOICES, MOD_TICK, ModTap, NONE, Patch, Pick, Player, Pull, Pulse, Reg, Returns, Route,
-    Taps, VKind, VModule, pad_slot, pitch_range,
+    ANY_FEED, ASIDE, BACK_DELAY, BESIDE, BUS_SIGNAL, ClockIn, FEEDBACK_DELAY, Instrument, Keys, LiveKnob, MAX_OUTS,
+    MAX_PARAMS, MAX_VOICES, MOD_TICK, ModTap, NONE, Node, Patch, Player, Pull, Pulse, Reg, Returns, Route, Taps, VKind,
+    VModule, pad_slot, pitch_range,
 };
 pub use metronome::ClickGrid;
 pub use midi_in::{LiveTargets, MAX_LIVE_TARGETS, MidiIn};

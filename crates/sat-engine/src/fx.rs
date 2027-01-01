@@ -869,7 +869,7 @@ impl Fx {
                             _ => {
                                 // the louder side
                                 let x = if a.l[k].abs() > a.r[k].abs() { a.l[k] } else { a.r[k] };
-                                let y = control::step(kind, st, &mut [], p, |_, _| x, |_| true, &self.now, k, 60.0, sr);
+                                let y = control::step(kind, st, &mut [], p, |_, _| x, |_| true, &self.now, k, sr);
                                 (y[0], y[1], y[2])
                             }
                         };
