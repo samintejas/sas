@@ -1446,11 +1446,9 @@ impl App {
     fn edit(&mut self, label: &str, ops: Vec<Op>) {
         // a setting shared with the whole project is changed there
         let mut ops = sat_modules::shared::route(self.history.doc(), ops);
-        // a knob turns in all the selected clips
-        ops.extend(sat_modules::own::mirror(self.history.doc(), &ops, &self.clips_together()));
-        // a new note module is the selected clip's
+        // a new note maker plays in the region in view
         let shown = self.shown_clip();
-        ops.extend(sat_modules::own::follow(self.history.doc(), &ops, shown));
+        ops.extend(sat_modules::blocks::follow(self.history.doc(), &ops, shown));
         ops.extend(patch::part_new(self.history.doc(), &ops));
         // a clip goes with its last copy
         let homes = sat_ui::homes::settle(self.history.doc(), &ops);
@@ -1468,21 +1466,6 @@ impl App {
                 self.say(format!("{label}: that is not possible here"));
             }
         }
-    }
-
-    /// The clips of the selected clip's track that are selected with it: a
-    /// knob of its note modules turns in all of them.
-    fn clips_together(&self) -> Vec<ClipId> {
-        let doc = self.history.doc();
-        let Some(one) = self.arrange.selected_clip.and_then(|c| doc.clips.get(&c)) else { return Vec::new() };
-        let mut out = vec![one.id];
-        for p in self.arrange.selection.iter().filter_map(|p| doc.placements.get(p)) {
-            let with = doc.clips.get(&p.clip).is_some_and(|c| c.track == one.track && sat_modules::own::plays_notes(c));
-            if with && !out.contains(&p.clip) {
-                out.push(p.clip);
-            }
-        }
-        out
     }
 
     /// The clip whose notes the patch of the selected track shows (see
@@ -1728,7 +1711,7 @@ impl App {
                 self.edit("audio to midi", ops);
                 self.select_clip(new);
             }
-            None => self.say(format!("no {} heard in this clip", what.label().0)),
+            None => self.say(format!("no {} heard in this region", what.label().0)),
         }
     }
 
@@ -1849,7 +1832,7 @@ impl App {
         let module = match module {
             Some(m) => m,
             None => {
-                let pos = patch::free_pos(doc, grid, None);
+                let pos = patch::free_pos(doc, grid);
                 let (id, op) = sat_modules::add_module(doc, grid, sat_modules::instrument::SAMPLER, pos);
                 ops.push(op);
                 sat_modules::instrument::plug_in(doc, &mut ops);
@@ -2207,7 +2190,6 @@ impl App {
     }
 
     fn redraw(&mut self) {
-        self.grid.together = self.clips_together().len().saturating_sub(1);
         let Some(g) = &self.gfx else { return };
         let size = g.window.inner_size();
         if size.width == 0 || size.height == 0 {
@@ -2249,7 +2231,7 @@ impl App {
             && let Some(z) = self.history.doc().zones.get(&z)
         {
             let canvas = ShellLayout::new(w, h, &self.dock).arrange;
-            let (zoom, scroll) = patch::fit(self.history.doc(), z.track, self.arrange.selected_clip, canvas.size());
+            let (zoom, scroll) = patch::fit(self.history.doc(), z.track, canvas.size());
             // f goes to full size, at the zone it was opened for
             self.grid_back = (zoom < 1.0).then_some((1.0, self.grid.scroll));
             self.grid.zoom = zoom;
@@ -2732,8 +2714,8 @@ impl App {
                 self.rec = None;
                 return;
             };
-            self.history.begin_gesture("record clip");
-            self.edit("record clip", ops);
+            self.history.begin_gesture("record region");
+            self.edit("record region", ops);
             // it plays from the end, on the line
             let here = self.run_session();
             let lin_here = self.rec.as_mut().map_or(here, |r| {
@@ -2776,7 +2758,7 @@ impl App {
                     let (notes, mut ops) = notes;
                     if now != notes {
                         ops.push(Op::WritePattern { module: m, clip, notes: notes.into_iter().collect() });
-                        self.edit("record clip", ops);
+                        self.edit("record region", ops);
                     }
                 }
                 self.history.end_gesture();
@@ -2785,7 +2767,7 @@ impl App {
                 if let Some((clip, ops)) =
                     sat_ui::midi_record::slot_clip_ops(doc, slot.track, slot.scene, notes, end - slot.start)
                 {
-                    self.edit("record clip", ops);
+                    self.edit("record region", ops);
                     self.select_clip(clip);
                 }
             }
@@ -3025,20 +3007,6 @@ impl App {
             self.roll.x0 = Ticks::ZERO;
         }
         self.arrange.selected_clip = clip;
-        // the patch and the panel show this clip's note modules now: the
-        // ones like those that were picked
-        let shown = self.shown_clip();
-        let doc = self.history.doc();
-        let hidden = |m: &ModuleId| doc.modules.get(m).is_some_and(|m| !patch::seen(m, shown));
-        let twin = |m: ModuleId| match doc.modules.get(&m) {
-            Some(x) if hidden(&m) => sat_modules::own::like(doc, x, shown?),
-            _ => Some(m),
-        };
-        self.grid.selected = self.grid.selected.and_then(twin);
-        self.arrange.panel_source = self.arrange.panel_source.and_then(twin);
-        self.grid.picked.retain(|m| !hidden(m));
-        self.grid.knob = self.grid.knob.filter(|(m, _)| !hidden(m));
-        self.grid.mapping = self.grid.mapping.take().filter(|p| !hidden(&p.module));
         // placements of another clip stay selected only alongside one of this clip
         let doc = self.history.doc();
         let of_clip = |p: &PlacementId| doc.placements.get(p).is_some_and(|p| Some(p.clip) == clip);
@@ -4156,8 +4124,8 @@ impl App {
                     ctx::Row::Line,
                     ctx::item("rename", "", Act::RenameClip),
                     ctx::item("colour", "", Act::ColorClip),
-                    ctx::item("loop clip on / off", "", Act::ToggleClipLoop),
-                    ctx::item("clip settings", "", Act::ClipSettings),
+                    ctx::item("loop region on / off", "", Act::ToggleClipLoop),
+                    ctx::item("region settings", "", Act::ClipSettings),
                     ctx::item("edit in the patch", "double-click", Act::OpenClip),
                     if doc.clips.get(&clip).is_some_and(|c| c.audio.is_some()) {
                         ctx::item("audio to midi…", "", Act::ClipToMidi)
@@ -4189,9 +4157,9 @@ impl App {
                 let rows = vec![
                     paste(),
                     if is_track {
-                        ctx::item("new clip here", "double-click", Act::NewClip)
+                        ctx::item("new region here", "double-click", Act::NewClip)
                     } else {
-                        ctx::off("new clip here", "")
+                        ctx::off("new region here", "")
                     },
                     time("consolidate", "ctrl j", Act::Consolidate),
                     ctx::Row::Line,
@@ -4201,7 +4169,7 @@ impl App {
                     time("loop selection", "ctrl l", Act::LoopSelection),
                     ctx::Row::Line,
                     ctx::item("add a section here", "", Act::AddSection),
-                    ctx::item("select all clips", "ctrl a", Act::SelectAll),
+                    ctx::item("select all regions", "ctrl a", Act::SelectAll),
                 ];
                 let range = self.arrange.time_sel.as_ref().filter(|_| in_range && is_track).map(|r| (r.start, r.end));
                 if let Some((start, end)) = range {
@@ -4351,7 +4319,7 @@ impl App {
                 let scene = layout.scene_heads.iter().find(|(_, h)| (h.x0..h.x1).contains(&pt.x)).map(|(s, _)| *s);
                 let (start, end) = loop_or_song(&doc);
                 let rows = vec![
-                    ctx::item("new clip", "double-click", Act::NewClip),
+                    ctx::item("new region", "double-click", Act::NewClip),
                     ctx::item("new automation clip", "from the loop", Act::AutomationClip),
                 ];
                 (rows, Target::Capture { track: t, start, end, scene })
@@ -4611,7 +4579,7 @@ impl App {
                         props: sat_doc::ClipProps { looped: Some(!c.looped), ..Default::default() },
                     })
                     .collect();
-                self.edit("loop clip", ops);
+                self.edit("loop region", ops);
             }
             Act::ColorClip => {
                 let ops = clips
@@ -4625,7 +4593,7 @@ impl App {
                         },
                     })
                     .collect();
-                self.edit("clip colour", ops);
+                self.edit("region colour", ops);
             }
             Act::RenameClip => {
                 if let Some(c) = self.arrange.selected_clip {
@@ -4718,8 +4686,7 @@ impl App {
             }
             Act::SavePatchPreset => {
                 if let Target::PatchModule(_, track) = target {
-                    let clip = patch::shown_clip(&doc, track, self.arrange.selected_clip);
-                    self.name_preset(sat_modules::preset::track_modules(&doc, track, clip));
+                    self.name_preset(sat_modules::preset::track_modules(&doc, track));
                 }
             }
             Act::NewProject => self.new_project(),
@@ -5548,14 +5515,14 @@ impl App {
         let from = Span::of(&p);
         let x = self.cursor.x;
         if let Some(right) = edge {
-            self.history.begin_gesture("trim clip");
+            self.history.begin_gesture("trim region");
             self.clip_drag = Some(ClipDrag::Trim { placement, from, x, right });
             return;
         }
         let items: Vec<(PlacementId, Span)> =
             self.arrange.selection.iter().filter_map(|id| doc.placements.get(id).map(|q| (*id, Span::of(q)))).collect();
         let copy = self.mods.alt_key();
-        self.history.begin_gesture(if copy { "copy clip" } else { "move clip" });
+        self.history.begin_gesture(if copy { "copy region" } else { "move region" });
         self.clip_drag = Some(ClipDrag::Move {
             anchor: placement,
             items,
@@ -5587,7 +5554,7 @@ impl App {
                     copies.push((pid, *span));
                 }
             }
-            self.edit("copy clip", batch.ops);
+            self.edit("copy region", batch.ops);
             self.arrange.selection = copies.iter().map(|(id, _)| *id).collect();
             if let Some(c) = self.history.doc().placements.get(&new_anchor).map(|p| p.clip) {
                 self.select_clip(c);
@@ -5615,7 +5582,7 @@ impl App {
                     .map(|(id, s)| Span { start: Ticks(s.start.0 + shift), ..*s }.op(*id))
                     .collect();
                 if !ops.is_empty() {
-                    self.edit("clip", ops);
+                    self.edit("region", ops);
                 }
                 self.arrange.drag_rows = if away { 0 } else { self.drag_rows(&items, press) };
             }
@@ -5624,7 +5591,7 @@ impl App {
                 let delta = l.tick_at(self.cursor.x).0 - l.tick_at(x).0;
                 let span = arrange_edit::trimmed(doc, from, clip, right, delta, snap);
                 if doc.placements.get(&placement).is_some_and(|p| Span::of(p) != span) {
-                    self.edit("clip", vec![span.op(placement)]);
+                    self.edit("region", vec![span.op(placement)]);
                 }
             }
         }
@@ -5687,7 +5654,7 @@ impl App {
                 // the copies made for the drag went to the launcher
                 ops.extend(ids.iter().map(|id| Op::RemovePlacement { id: *id }));
             }
-            self.edit("clip to launcher", ops);
+            self.edit("region to launcher", ops);
             if let Some(c) = made.first() {
                 self.select_clip(*c);
                 let k = self.history.doc().clips.get(c).map(ColKey::of);
@@ -5702,7 +5669,7 @@ impl App {
                 let doc = self.history.doc();
                 let ops = arrange_edit::with_room(doc, Vec::new(), &[placement].into());
                 if !ops.is_empty() {
-                    self.edit("trim clip", ops);
+                    self.edit("trim region", ops);
                 }
                 return;
             }
@@ -5717,7 +5684,7 @@ impl App {
             let placed: std::collections::BTreeSet<PlacementId> = items.iter().map(|(id, _)| *id).collect();
             let ops = arrange_edit::with_room(self.history.doc(), Vec::new(), &placed);
             if !ops.is_empty() {
-                self.edit("move clip", ops);
+                self.edit("move region", ops);
             }
             return;
         }
@@ -5741,7 +5708,7 @@ impl App {
             }
         }
         let ops = arrange_edit::with_room(&doc, batch.ops, &moved);
-        self.edit("move clip", ops);
+        self.edit("move region", ops);
         self.arrange.selection = moved;
         if let Some(c) = focus.and_then(|f| self.history.doc().placements.get(&f)).map(|p| p.clip) {
             self.select_clip(c);
@@ -5758,7 +5725,7 @@ impl App {
         let Some((id, mut ops)) = self.new_clip_ops(track, length) else { return };
         let pid = PlacementId::new();
         ops.push(Op::AddPlacement { id: pid, clip: id, start, offset: Ticks::ZERO, length });
-        self.edit("draw clip", ops);
+        self.edit("draw region", ops);
         self.select_clip(id);
         self.arrange.selection = [pid].into();
     }
@@ -5773,19 +5740,14 @@ impl App {
         let mut ops = vec![Op::AddClip {
             id,
             track,
-            name: format!("clip {}", n + 1),
+            name: format!("region {}", n + 1),
             color: tr.color,
             length,
             looped: true,
             seed: 1,
         }];
-        // it starts with a copy of the selected clip's note modules (or the
-        // first clip's), empty of notes
-        let like = patch::shown_clip(doc, track, self.arrange.selected_clip);
-        match like.filter(|c| doc.notes_of(*c).next().is_some()) {
-            Some(from) => ops.push(Op::CopyNotes { from, to: id, patterns: false }),
-            None => ops.extend(sat_ui::midi_record::first_source(doc, track, id)),
-        }
+        // (what the region in view enables it does too: see `follow`)
+        ops.extend(sat_ui::midi_record::first_source(doc, track, id));
         Some((id, ops))
     }
 
@@ -5794,7 +5756,7 @@ impl App {
         let Some(length) = self.history.doc().clips.get(&clip).map(|c| c.length) else { return };
         let id = PlacementId::new();
         self.edit(
-            "place clip",
+            "place region",
             vec![Op::AddPlacement { id, clip, start: start.max(Ticks::ZERO), offset: Ticks::ZERO, length }],
         );
         self.select_clip(clip);
@@ -5864,7 +5826,7 @@ impl App {
                 // the same clip, linked; with alt a copy of its own
                 let copy = if self.mods.alt_key() { sat_ui::links::copy_to_slot(doc, &k, scene, clip) } else { None };
                 let (clip, ops) = copy.unwrap_or_else(|| (clip, vec![k.set_slot(scene, Some(clip))]));
-                self.edit("slot clip", ops);
+                self.edit("slot region", ops);
                 self.select_clip(clip);
             }
             _ => {}
@@ -6078,7 +6040,7 @@ impl App {
                 if d != 0 {
                     let ops = sel.iter().map(|p| Span { start: p.start + Ticks(d), ..Span::of(p) }.op(p.id)).collect();
                     let placed = sel.iter().map(|p| p.id).collect();
-                    self.edit("nudge clip", arrange_edit::with_room(&doc, ops, &placed));
+                    self.edit("nudge region", arrange_edit::with_room(&doc, ops, &placed));
                 }
             }
             Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) if !alt && !ctrl && !sel.is_empty() => {
@@ -6100,7 +6062,7 @@ impl App {
                         moved.insert(pid);
                     }
                 }
-                self.edit("move clip", arrange_edit::with_room(&doc, batch.ops, &moved));
+                self.edit("move region", arrange_edit::with_room(&doc, batch.ops, &moved));
                 self.arrange.selection = moved;
             }
             Key::Named(NamedKey::Escape) => {
@@ -6117,7 +6079,7 @@ impl App {
     fn consolidate(&mut self, at: Vec<sat_ui::join::Stretch>) {
         use sat_ui::join::{self, Join};
         if at.is_empty() {
-            return self.say("no clips to consolidate there".into());
+            return self.say("no regions to consolidate there".into());
         }
         let mut batch = arrange_edit::Batch::new(self.history.doc());
         let mut made = std::collections::BTreeSet::new();
@@ -6139,7 +6101,7 @@ impl App {
             self.select_placed(made);
         }
         if mixed {
-            self.say("audio and notes on one track do not go into one clip: consolidate them separately".into());
+            self.say("audio and notes on one track do not go into one region: consolidate them separately".into());
         }
         for j in renders {
             let (_, sounds, stretches, rate) = self.render_copy();
@@ -6179,7 +6141,7 @@ impl App {
                     ops.insert(0, Op::SetClipEnvelope { clip, target, points: kept });
                 }
             }
-            self.edit("clip length", ops);
+            self.edit("region length", ops);
         }
     }
 
@@ -6342,7 +6304,7 @@ impl App {
                     return;
                 }
                 let start = ae::value(doc, clip, field).unwrap_or(0.0);
-                self.history.begin_gesture("audio clip");
+                self.history.begin_gesture("audio region");
                 self.audio_drag = Some(AudioDrag::Field { clip, field, from: pt.y, start });
                 return;
             }
@@ -7055,10 +7017,8 @@ impl App {
             }
             ModHit::Via(id) => {
                 let Some(r) = doc.mod_routes.get(&id) else { return };
-                let outs: Vec<PortRef> = patch::mod_sources(doc, r.zone, Some(r.module), self.arrange.selected_clip)
-                    .into_iter()
-                    .filter(|o| *o != r.from)
-                    .collect();
+                let outs: Vec<PortRef> =
+                    patch::mod_sources(doc, r.zone, Some(r.module)).into_iter().filter(|o| *o != r.from).collect();
                 let mut rows = vec![ctx::Row::Heading("scale by".into())];
                 rows.push(ctx::item(if r.via.is_none() { "nothing  \u{2713}" } else { "nothing" }, "", Act::Pick(0)));
                 for (i, o) in outs.iter().enumerate() {
@@ -7090,7 +7050,7 @@ impl App {
             Some(m) => self.pick_mod_source_for(zone, m, None, at),
             None => {
                 let doc = self.history.doc();
-                let sources = patch::mod_sources(doc, zone, None, self.arrange.selected_clip);
+                let sources = patch::mod_sources(doc, zone, None);
                 let mut rows = vec![ctx::Row::Heading("modulate from".into())];
                 for (i, s) in sources.iter().enumerate() {
                     rows.push(ctx::item(patch::source_name(doc, s), "", ctx::Act::Pick(i as u16)));
@@ -7104,7 +7064,7 @@ impl App {
     fn pick_mod_source_for(&mut self, zone: sat_doc::ZoneId, m: ModuleId, knob: Option<&'static str>, at: Point) {
         let module = Some(m);
         let doc = self.history.doc();
-        let sources = patch::mod_sources(doc, zone, module, self.arrange.selected_clip);
+        let sources = patch::mod_sources(doc, zone, module);
         let mut rows = vec![ctx::Row::Heading("modulate from".into())];
         if sources.is_empty() {
             rows.push(ctx::off("no lfo, envelope or other source here", ""));
@@ -7119,7 +7079,6 @@ impl App {
     /// module's on `zone`.
     fn pick_mod_knob(&mut self, zone: sat_doc::ZoneId, module: Option<ModuleId>, source: PortRef) {
         let doc = self.history.doc();
-        let clip = doc.modules.get(&source.module).and_then(|m| m.clip).or(self.shown_clip());
         let mut knobs = Vec::new();
         let mut rows = vec![ctx::Row::Heading(format!("{} moves", patch::source_name(doc, &source)))];
         let zones: Vec<_> = doc
@@ -7132,7 +7091,6 @@ impl App {
             .iter()
             .flat_map(|z| doc.modules_on(*z))
             .filter(|m| module.is_none_or(|t| t == m.id))
-            .filter(|m| patch::seen(m, clip))
             .filter(|m| sat_modules::route_zone(doc, &source, m.id).is_some())
         {
             if m.kind == sat_modules::instrument::VOICE_OUT {
@@ -7174,7 +7132,7 @@ impl App {
             self.grid.scroll = s;
             return;
         }
-        let (z, s) = patch::fit(self.history.doc(), l.track, self.arrange.selected_clip, l.canvas.size());
+        let (z, s) = patch::fit(self.history.doc(), l.track, l.canvas.size());
         self.grid_back = Some((self.grid.zoom(), self.grid.scroll));
         self.grid.zoom = z;
         self.grid.scroll = s;
@@ -7492,16 +7450,9 @@ impl App {
             PatchHit::Bypass(id) => self.toggle_bypass(id),
             PatchHit::Plays(m) => {
                 let doc = self.history.doc();
-                if let Some(c) =
-                    patch::shown_clip(doc, l.track, self.arrange.selected_clip).and_then(|c| doc.clips.get(&c))
-                {
-                    let clip = c.id;
-                    let processor = doc.modules.get(&m).is_some_and(|m| sat_modules::notefx::is_processor(&m.kind));
-                    if processor && (c.thru.contains(&m) || sat_modules::processes(doc, m, clip)) {
-                        // the clip's notes go through it as they are, or not
-                        let thru = !c.thru.contains(&m);
-                        self.edit("clip module", vec![Op::SetClipThru { clip, module: m, thru }]);
-                    }
+                if let Some(clip) = patch::shown_clip(doc, l.track, self.arrange.selected_clip) {
+                    let on = !sat_modules::blocks::enabled(doc, m, clip);
+                    self.edit("enable module", sat_modules::blocks::switch(doc, m, clip, on));
                 }
             }
             PatchHit::Group(g) if double => self.toggle_group(g),
@@ -7565,7 +7516,7 @@ impl App {
                 if let Some(a) = sat_ui::audio_edit::with_value(doc, clip, field, v)
                     && doc.clips.get(&clip).and_then(|c| c.audio.as_ref()) != Some(&a)
                 {
-                    self.edit("audio clip", vec![Op::SetClipAudio { clip, audio: Some(a) }]);
+                    self.edit("audio region", vec![Op::SetClipAudio { clip, audio: Some(a) }]);
                 }
             }
             AudioDrag::Pin { clip, index, len, wave } => {
@@ -7809,8 +7760,7 @@ impl App {
                 let target = self.grid_layout.as_ref().and_then(|l| l.input_near(self.cursor));
                 let ops = match target {
                     Some((m, key)) => {
-                        let clip = self.shown_clip();
-                        match sat_modules::patch_in(doc, &from, &PortRef::new(m, key), detach, clip) {
+                        match sat_modules::patch(doc, &from, &PortRef::new(m, key), detach) {
                             Some(ops) => ops,
                             // no fit: everything stays as it was
                             None => {
@@ -8229,8 +8179,7 @@ impl App {
         let Some(p) = self.presets.get(n).cloned() else { return };
         presets::ready(&p);
         let doc = self.history.doc();
-        let shown = patch::shown_clip(doc, t, self.arrange.selected_clip);
-        let (made, ops) = sat_modules::preset::place(doc, t, &p, |zone| patch::free_pos(doc, zone, shown));
+        let (made, ops) = sat_modules::preset::place(doc, t, &p, |zone| patch::free_pos(doc, zone));
         let Some(first) = made.first().copied() else { return };
         let zone = doc.modules.get(&first).map(|m| m.zone);
         self.edit("add preset", ops);

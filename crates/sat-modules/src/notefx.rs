@@ -189,7 +189,7 @@ fn pitch(p: i32) -> u8 {
 }
 
 /// Sorts by start then pitch and keeps one note per (start, pitch).
-fn tidy(mut v: Vec<Note>) -> Vec<Note> {
+pub(crate) fn tidy(mut v: Vec<Note>) -> Vec<Note> {
     v.sort_by(|a, b| a.start.cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
     v.dedup_by(|b, a| a.start == b.start && a.pitch == b.pitch);
     v
@@ -361,7 +361,7 @@ mod tests {
             slices: Default::default(),
             text: String::new(),
             watch: None,
-            clip: None,
+            row: false,
         }
     }
 

@@ -229,11 +229,9 @@ fn roll_of(doc: &Document, clip: ClipId) -> Option<ModuleId> {
     (doc.modules.get(&m)?.kind == sat_modules::PIANO_ROLL).then_some(m)
 }
 
-/// The piano roll on a track's source grid that waits for its first clip,
-/// if it has one.
+/// The piano roll in a track's patch, if it has one.
 fn track_roll(doc: &Document, track: TrackId) -> Option<ModuleId> {
-    let g = doc.tracks.get(&track)?.source_zone?;
-    doc.modules_on(g).find(|m| m.kind == sat_modules::PIANO_ROLL && m.clip.is_none()).map(|m| m.id)
+    sat_modules::blocks::makers(doc, track).into_iter().find(|m| doc.modules[m].kind == sat_modules::PIANO_ROLL)
 }
 
 /// Whether `track` records notes rather than audio: a track with an
@@ -384,26 +382,23 @@ pub fn slot_notes(played: &[Played], start: Ticks, end: Ticks, quantize: Option<
     (out, curves)
 }
 
-/// A piano roll for a new clip on `track`, and the op that adds it unless
-/// one is there waiting for a clip.
+/// The piano roll of `track`, and the op that adds it if there is none.
 fn roll_for(doc: &Document, track: TrackId) -> Option<(ModuleId, Option<Op>)> {
     if let Some(m) = track_roll(doc, track) {
         return Some((m, None));
     }
     let g = doc.tracks.get(&track)?.source_zone?;
-    // (nothing else of the new clip's is there to number it after)
-    let (id, op) = sat_modules::add_module_in(doc, g, sat_modules::PIANO_ROLL, (40.0, 40.0), Some(ClipId::new()));
+    let (id, op) = sat_modules::add_module(doc, g, sat_modules::PIANO_ROLL, crate::patch::free_pos(doc, g));
     Some((id, Some(op)))
 }
 
-/// Ops that give `clip`, new on `track`, something to play: the first note
-/// module there that waits for a clip, else a piano roll of its own. None
+/// Ops that give `clip`, new on `track`, something to play: the piano roll
+/// there, else the first note maker, else a piano roll that is added. None
 /// on a track without an instrument, or on an audio track.
 pub fn first_source(doc: &Document, track: TrackId, clip: ClipId) -> Vec<Op> {
-    let zone = doc.tracks.get(&track).and_then(|t| t.source_zone);
-    let mut waits = zone.into_iter().flat_map(|z| doc.modules_on(z));
-    if let Some(m) = waits.find(|m| m.clip.is_none() && sat_modules::gives_notes(&m.kind)) {
-        return sat_modules::play_ops(doc, track, m.id, clip);
+    let first = || sat_modules::blocks::makers(doc, track).first().copied();
+    if let Some(m) = track_roll(doc, track).or_else(first) {
+        return sat_modules::play_ops(doc, track, m, clip);
     }
     if !records_notes(doc, track) {
         return Vec::new();
@@ -620,12 +615,12 @@ mod tests {
             &take(vec![on(BAR + 100, 60), off(BAR + 400, 60), on(BAR * 2 + 10, 64)], BAR, BAR * 2 + 500),
         );
         run(&mut doc, ops);
-        let c = c.expect("a clip");
+        let c = c.expect("a region");
         let p = doc.placements.values().find(|p| p.clip == c).unwrap();
         assert_eq!((p.start.0, p.length.0), (BAR, BAR * 2), "bars 2 and 3");
         assert_eq!(clip_notes(&doc, c), vec![(100, 60), (BAR + 10, 64)]);
         let roll = roll_of(&doc, c).expect("a piano roll");
-        assert_eq!(doc.modules[&roll].clip, Some(c), "of its own");
+        assert_eq!(track_roll(&doc, t), Some(roll));
         // nothing played: nothing changes
         assert_eq!(record_ops(&doc, t, &take(vec![], 0, BAR)), (None, vec![]));
     }
@@ -648,7 +643,7 @@ mod tests {
         let mut od = take(vec![on(BAR + 50, 67), off(BAR + 90, 67)], BAR, BAR * 2);
         od.overdub = true;
         let (none, ops) = record_ops(&doc, t, &od);
-        assert_eq!(none, None, "no new clip");
+        assert_eq!(none, None, "no new region");
         run(&mut doc, ops);
         assert_eq!(clip_notes(&doc, c1), vec![(0, 60), (BAR + 50, 67)]);
         // overdub past the clip: only those notes get a clip

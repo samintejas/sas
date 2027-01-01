@@ -253,7 +253,7 @@ mod tests {
         assert_eq!(
             e.notes[e.selected[1]].start,
             Ticks::sixteenths(15),
-            "stops where the last note ends at the clip end"
+            "stops where the last note ends at the region end"
         );
         // moving left past zero stops at zero
         let e = move_by(&sorted, &[0], -1000, 0, BAR);
@@ -273,7 +273,7 @@ mod tests {
         let notes = [n(0, 4, 60), n(14, 1, 62)];
         let e = resize_by(&notes, &[0, 1], Ticks::sixteenths(4).0, Ticks::sixteenths(1), BAR);
         assert_eq!(e.notes[0].len, Ticks::sixteenths(8));
-        assert_eq!(e.notes[1].len, Ticks::sixteenths(2), "kept inside the clip");
+        assert_eq!(e.notes[1].len, Ticks::sixteenths(2), "kept inside the region");
         let e = resize_by(&notes, &[0], -100_000, Ticks::sixteenths(1), BAR);
         assert_eq!(e.notes[0].len, Ticks::sixteenths(1));
         let e = set_velocity(&notes, &[1], 1.5);

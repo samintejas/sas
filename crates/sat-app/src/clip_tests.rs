@@ -301,37 +301,33 @@ fn turn(app: &mut App, module: ModuleId, param: &str, value: f32) {
 }
 
 #[test]
-fn a_euclid_is_its_clips_own() {
+fn a_euclid_plays_every_region_of_its_track() {
     let (mut app, _, a, b) = euclids();
-    let of = |app: &App, c| sat_modules::clip_sources(app.history.doc(), c)[0];
-    let hits = |app: &App, c| app.history.doc().modules[&of(app, c)].params["hits"];
-    let (ea, eb) = (of(&app, a), of(&app, b));
-    assert_ne!(ea, eb, "a new clip has a euclid like the last one's");
-    let was = hits(&app, b);
-    turn(&mut app, ea, "hits", 7.0);
-    assert_eq!((hits(&app, a), hits(&app, b)), (7.0, was));
-    // with both selected, one turn sets both
-    app.arrange.selection = app.history.doc().placements.keys().copied().collect();
-    turn(&mut app, ea, "hits", 5.0);
-    assert_eq!((hits(&app, a), hits(&app, b)), (5.0, 5.0));
-    // the other clip's stands in for the one that was picked
-    app.grid.selected = Some(ea);
-    app.arrange.panel_source = Some(ea);
+    let of = |app: &App, c| sat_modules::clip_sources(app.history.doc(), c);
+    let e = of(&app, a)[0];
+    assert_eq!(of(&app, b), [e], "a new region is played by the same one");
+    turn(&mut app, e, "hits", 7.0);
+    let heard = |app: &App, c| sat_modules::clip_notes(app.history.doc(), c).len();
+    assert!(heard(&app, a) > 0);
+    assert_eq!(heard(&app, a), heard(&app, b));
+    // what was picked in the patch stays picked
+    app.grid.selected = Some(e);
     app.select_clip(b);
-    assert_eq!((app.grid.selected, app.arrange.panel_source), (Some(eb), Some(eb)));
+    assert_eq!(app.grid.selected, Some(e));
 }
 
 #[test]
-fn a_module_added_in_the_patch_goes_to_the_selected_clip() {
+fn a_second_note_maker_is_enabled_in_the_region_in_view() {
     let (mut app, t, a, b) = euclids();
+    let e = sat_modules::clip_sources(app.history.doc(), a)[0];
     app.select_clip(b);
     let src = app.history.doc().tracks[&t].source_zone.unwrap();
     let (m, op) = sat_modules::add_module(app.history.doc(), src, sat_modules::PIANO_ROLL, (0.0, 200.0));
     app.edit("add module", vec![op]);
     let doc = app.history.doc();
-    assert_eq!(doc.modules[&m].clip, Some(b));
-    assert!(!sat_modules::clip_sources(doc, b).contains(&m), "the euclid plays on alone");
-    assert_eq!(doc.notes_of(a).count(), 1);
+    let on = |m, c| sat_modules::blocks::enabled(doc, m, c);
+    assert_eq!([on(e, a), on(e, b), on(m, a), on(m, b)], [true, true, false, true]);
+    assert!(!sat_modules::clip_sources(doc, b).contains(&m), "the euclid plays on alone until it is cabled");
 }
 
 #[test]
@@ -352,14 +348,14 @@ fn another_instrument_plays_every_clip() {
         app.edit("instrument", ops);
         let doc = app.history.doc();
         assert_eq!([a, b].map(|c| sat_modules::clip_sources(doc, c)), played);
-        assert_eq!(doc.note_feeds(t).len(), 2, "both cabled into {s}");
+        assert_eq!(doc.note_feeds(t).len(), 1, "cabled into {s}");
     }
 }
 
 /// Patches `from` into `to`, as a dragged cable does.
 fn cable(app: &mut App, from: (ModuleId, &str), to: (ModuleId, &str)) {
     let (from, to) = (PortRef::new(from.0, from.1), PortRef::new(to.0, to.1));
-    let ops = sat_modules::patch_in(app.history.doc(), &from, &to, None, app.shown_clip()).unwrap();
+    let ops = sat_modules::patch(app.history.doc(), &from, &to, None).unwrap();
     app.edit("patch", ops);
 }
 

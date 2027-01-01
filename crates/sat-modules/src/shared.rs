@@ -606,11 +606,7 @@ mod tests {
             seed: 1,
         };
         h.apply("cables", cables).unwrap();
-        h.apply(
-            "clip",
-            [add, Op::WritePattern { module: roll, clip, notes }, Op::SetClipSource { clip, module: fx, on: true }],
-        )
-        .unwrap();
+        h.apply("clip", [add, Op::WritePattern { module: roll, clip, notes }]).unwrap();
         Track { roll, fx, clip }
     }
 
@@ -687,7 +683,7 @@ mod tests {
         let s = scale_after(h.doc(), a.roll, Some(a.clip)).unwrap();
         assert_eq!((s.id, heard(h.doc(), s, 64), heard(h.doc(), s, 60)), (a.fx, 63, 60));
         // not in a clip that leaves the module out
-        edit(&mut h, vec![Op::SetClipThru { clip: a.clip, module: a.fx, thru: true }]);
+        edit(&mut h, vec![Op::SetRow { module: a.fx, on: true }]);
         assert!(scale_after(h.doc(), a.roll, Some(a.clip)).is_none());
     }
 

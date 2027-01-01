@@ -756,7 +756,7 @@ mod patch {
         assert!(right.x > 0.0);
         assert_eq!(m.scroll_at(Point::new(m.rect.x0, m.rect.y0)), Vec2::ZERO);
         // when everything fits there's none
-        let (zoom, scroll) = sat_ui::patch::fit(&d.doc, track, None, l.canvas.size());
+        let (zoom, scroll) = sat_ui::patch::fit(&d.doc, track, l.canvas.size());
         let fitted = layout(&d.doc, grid, area(), &PatchView { zoom, scroll, ..PatchView::default() }).unwrap();
         assert!(fitted.minimap.is_none());
     }
@@ -767,7 +767,7 @@ mod patch {
         let track = d.doc.clips[&d.selected].track;
         let grid = d.doc.tracks[&track].instrument_zone.unwrap();
         let l = layout(&d.doc, grid, area(), &PatchView::default()).unwrap();
-        let (zoom, scroll) = sat_ui::patch::fit(&d.doc, track, None, l.canvas.size());
+        let (zoom, scroll) = sat_ui::patch::fit(&d.doc, track, l.canvas.size());
         assert!((sat_ui::patch::ZOOM_MIN..=1.0).contains(&zoom));
         let l = layout(&d.doc, grid, area(), &PatchView { zoom, scroll, ..PatchView::default() }).unwrap();
         assert!(!l.cards.is_empty());
@@ -787,23 +787,28 @@ mod patch {
         let grid = d.doc.tracks[&track].source_zone.unwrap();
         let l = layout(&d.doc, grid, area(), &PatchView::default()).unwrap();
         let cards: Vec<_> = l.cards.iter().filter(|c| c.kind == sat_doc::ZoneKind::Source).collect();
-        assert_eq!(cards.len(), 2, "piano roll and an unwired euclid");
-        let pr = cards[0];
-        // the clip's piano roll plays the instrument by its pitch and gate
+        assert_eq!(cards.len(), 3, "a piano roll and a euclid for other regions, joined by a merge");
         let card = |kind: &str| l.cards.iter().find(|c| d.doc.modules[&c.module].kind == kind).unwrap();
-        let wire = |out: &str, kind: &str, port: &str| {
-            let from = pr.outs.iter().find(|(k, _)| *k == out).unwrap().1;
+        let [pr, eu, merge] =
+            [sat_modules::PIANO_ROLL, sat_modules::EUCLID, sat_modules::notefx::MERGE_NOTES].map(card);
+        let wire = |a: &sat_ui::patch::Card, out: &str, kind: &str, port: &str| {
+            let from = a.outs.iter().find(|(k, _)| *k == out).unwrap().1;
             let to = card(kind).ins.iter().find(|(k, _)| *k == port).unwrap().1;
             l.wires.iter().any(|w| w.from == from && w.to == to)
         };
-        assert!(wire("pitch", sat_modules::instrument::VCO, "pitch"));
-        assert!(wire("gate", sat_modules::instrument::ADSR, "gate"));
-        assert!(cards.iter().all(|c| c.plays.is_none()), "a clip's modules play by their cables");
+        assert!(wire(merge, "pitch", sat_modules::instrument::VCO, "pitch"));
+        assert!(wire(merge, "gate", sat_modules::instrument::ADSR, "gate"));
+        let into = |a: &sat_ui::patch::Card| l.wires.iter().any(|w| w.from == a.outs[0].1);
+        assert!(into(pr) && into(eu));
+        // each is switched on and off in the region
+        assert!(merge.plays.is_none());
+        for c in [pr, eu] {
+            assert_eq!(l.hit(c.plays.unwrap().center()), PatchHit::Plays(c.module));
+        }
         let out = pr.outs[0].1;
         assert_eq!(l.hit(out), PatchHit::Out(pr.module, "pitch"));
         assert_eq!(l.hit(Point::new(out.x + 4.0, out.y + 3.0)), PatchHit::Out(pr.module, "pitch"));
         assert_eq!(l.hit(pr.header.center()), PatchHit::Header(pr.module));
-        let eu = cards[1];
         let hits = eu.face.iter().find(|k| k.key == "hits").unwrap();
         assert_eq!(l.hit(hits.center()), PatchHit::Param(eu.module, "hits"));
         assert_eq!(l.hit(eu.preview.unwrap().center()), PatchHit::Module(eu.module));
@@ -870,7 +875,7 @@ mod patch {
         assert_eq!(a.cards[0].rect.origin() - b.cards[0].rect.origin(), Vec2::new(30.0, 10.0));
         let pt = to_screen(b.canvas, v.scroll, (120.0, 64.0));
         assert_eq!(to_pos(b.canvas, v.scroll, pt), (120.0, 64.0));
-        let (x, y) = free_pos(&d.doc, grid, sat_ui::patch::shown_clip(&d.doc, track, None));
+        let (x, y) = free_pos(&d.doc, grid);
         let low = d.doc.modules_on(grid).map(|m| m.pos.1 + sat_ui::patch::card_h(&d.doc, m) as f32).fold(0.0, f32::max);
         assert!(x == 0.0 && y > low, "below the lowest card");
         // an unknown grid has no grid view
@@ -945,7 +950,7 @@ mod patch {
         assert_eq!(l.hit(graph.rect.center()), PatchHit::Graph(filter.module));
         assert_eq!(l.hit(filter.outs[0].1), PatchHit::Out(filter.module, "out"));
         // a new module goes right of the patch, along the top
-        let (x, y) = free_pos(&d.doc, grid, sat_ui::patch::shown_clip(&d.doc, track, None));
+        let (x, y) = free_pos(&d.doc, grid);
         let at = l.canvas.with_origin((l.canvas.x0 + span.x, l.canvas.y0 + span.y));
         assert!(y == 0.0 && l.cards.iter().all(|c| to_screen(at, view.scroll, (x, y)).x > c.rect.x1));
         // cards in the default patch do not overlap
@@ -1302,7 +1307,7 @@ fn zoomed_out_every_port_can_still_be_picked() {
     let mut d = sat_ui::demo::demo();
     let track = d.doc.clips[&d.selected].track;
     let ins = d.doc.tracks[&track].instrument_zone.unwrap();
-    let pos = patch::free_pos(&d.doc, ins, None);
+    let pos = patch::free_pos(&d.doc, ins);
     let (split, op) = sat_modules::add_module(&d.doc, ins, sat_modules::instrument::NOTE_SPLIT, pos);
     sat_doc::apply(&mut d.doc, op).unwrap();
     let area = Rect::new(0.0, 0.0, 9000.0, 3000.0);
@@ -1330,7 +1335,7 @@ fn look_at_a_patch() {
     let zone = h.doc().tracks[&track].instrument_zone.unwrap();
     let filter = h.doc().modules_on(zone).find(|m| m.kind == ins::FILTER).unwrap().id;
     let room = Rect::new(0.0, 0.0, 1200.0, 600.0);
-    let (zoom, scroll) = patch::fit(h.doc(), track, None, room.size());
+    let (zoom, scroll) = patch::fit(h.doc(), track, room.size());
     let mut view = PatchView { zoom, scroll, ..Default::default() };
     let lay = |doc: &Document, view: &PatchView| patch::layout(doc, zone, room, view, None).unwrap();
     // nothing is looked at until something is clicked
@@ -1370,7 +1375,7 @@ fn look_at_a_patch() {
     assert!(sat_ui::quick::order(h.doc(), track).contains(&Some(pin)));
     assert_eq!(signals::Look::of(&h.doc().modules[&pin]), look, "it keeps the look it had");
     assert!(lay(h.doc(), &view).card(pin).is_none());
-    assert_eq!(patch::fit(h.doc(), track, None, room.size()), (zoom, scroll));
+    assert_eq!(patch::fit(h.doc(), track, room.size()), (zoom, scroll));
     // a copy of the track watches its own filter
     let (copy, ops) = sat_ui::tracks::duplicate_track(h.doc(), track).unwrap();
     h.apply("copy", ops).unwrap();

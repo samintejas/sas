@@ -170,8 +170,11 @@ impl LiveNotes for Live {
     }
 
     fn pulse(&mut self, knob: &dyn Fn(usize) -> f32, cycle: u64, n: u32, when: i64, out: &mut dyn FnMut(NoteEvent)) {
-        self.turn(knob);
         let now = self.time.tick(when);
+        if !self.runner.on_at(now - self.start + self.offset) {
+            return;
+        }
+        self.turn(knob);
         let Live { runner, time, cycle: first, start, offset, step, steps, lane, feed, curves, .. } = self;
         let base = time.at(*start);
         let samples = |t: i64| time.at(*start + t) - base;

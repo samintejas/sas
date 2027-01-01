@@ -62,10 +62,10 @@ pub fn knobs(doc: &Document, clip: ClipId, source: ModuleId) -> Vec<LiveKnob> {
         return Vec::new();
     }
     let live = |m: &ModuleId| {
-        doc.in_clip(*m, clip)
+        crate::blocks::enabled(doc, *m, clip)
             && doc.modules.get(m).is_some_and(|x| match crate::is_generator(&x.kind) {
                 true => crate::generating(x),
-                false => crate::notefx::is_processor(&x.kind) && crate::processes(doc, *m, clip),
+                false => crate::notefx::is_processor(&x.kind),
             })
     };
     let chain: Vec<ModuleId> = crate::chain(doc, source).into_iter().filter(live).collect();

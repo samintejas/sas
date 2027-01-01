@@ -101,7 +101,10 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
         for m in doc.modules_on(*g) {
             let n = ModuleId::new();
             ids.modules.insert(m.id, n);
-            ops.extend(sat_modules::own::add_again(m, n, ids.grids[g]));
+            ops.extend(sat_modules::blocks::add_again(m, n, ids.grids[g]));
+            if m.row {
+                ops.push(Op::SetRow { module: n, on: true });
+            }
         }
     }
     for g in &grids {
@@ -118,7 +121,7 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
         let sizes = tr.panel_sizes.iter().filter_map(|(m, s)| Some((of(m)?, *s))).collect();
         ops.push(Op::SetPanelSizes { track: id, sizes });
     }
-    // clips, before the cables of their note modules
+    // clips
     for c in doc.all_clips_on(t) {
         let n = ClipId::new();
         ids.clips.insert(c.id, n);
@@ -140,9 +143,6 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
         if let Some(target) = c.auto.as_ref().and_then(|x| ids.target(x)) {
             ops.push(Op::SetClipAuto { clip: n, target: Some(target) });
         }
-    }
-    for (m, c) in ids.modules.iter().filter_map(|(m, n)| Some((*n, doc.modules[m].clip?))) {
-        ops.push(Op::SetModuleClip { module: m, clip: Some(*ids.clips.get(&c)?) });
     }
     for g in &grids {
         for k in doc.cables_on(*g) {
@@ -180,18 +180,9 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
         }
     }
     // patterns, clip envelopes and snapshots
-    for ((m, c), pat) in doc.patterns.iter() {
+    for (m, c) in doc.patterns.keys() {
         let (Some(nm), Some(nc)) = (ids.modules.get(m), ids.clips.get(c)) else { continue };
-        ops.push(Op::WritePattern { module: *nm, clip: *nc, notes: pat.notes.clone() });
-        if !pat.overrides.is_empty() {
-            ops.push(Op::SetOverrides { module: *nm, clip: *nc, overrides: pat.overrides.clone() });
-        }
-        if !pat.chords.is_empty() {
-            ops.push(Op::WriteChords { module: *nm, clip: *nc, chords: pat.chords.clone() });
-        }
-        if !pat.steps.is_empty() {
-            ops.push(Op::SetSteps { module: *nm, clip: *nc, steps: pat.steps.clone() });
-        }
+        ops.extend(crate::join::pattern_ops(doc, (*m, *c), (*nm, *nc)));
     }
     for c in doc.all_clips_on(t) {
         let n = ids.clips[&c.id];
@@ -205,11 +196,10 @@ pub fn duplicate_track(doc: &Document, t: TrackId) -> Option<(TrackId, Vec<Op>)>
                 ops.push(Op::SetSnapshot { clip: n, target, value: Some(*v) });
             }
         }
-        for m in c.sources.iter().filter_map(|m| ids.modules.get(m)) {
-            ops.push(Op::SetClipSource { clip: n, module: *m, on: true });
-        }
-        for m in c.thru.iter().filter_map(|m| ids.modules.get(m)) {
-            ops.push(Op::SetClipThru { clip: n, module: *m, thru: true });
+        for (m, v) in &c.blocks {
+            if let Some(m) = ids.modules.get(m) {
+                ops.push(Op::SetBlocks { clip: n, module: *m, blocks: v.clone() });
+            }
         }
     }
     // the arrangement and the session

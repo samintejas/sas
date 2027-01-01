@@ -97,16 +97,10 @@ pub fn record(
     for &t in tracks {
         let Some(track) = doc.tracks.get(&t).filter(|tr| tr.kind == TrackKind::Track) else { continue };
         // the track's recorder, added to its source grid if it has none
-        let recorder = match (sat_modules::recorder(doc, t), track.source_zone) {
-            (Some(m), _) => Some(m.id),
-            (None, Some(g)) => {
-                let y = doc.modules_on(g).map(|m| m.pos.1 + 160.0).fold(40.0f32, f32::max);
-                let (id, op) = sat_modules::add_module(doc, g, sat_modules::RECORDER, (40.0, y));
-                ops.push(op);
-                Some(id)
-            }
-            (None, None) => None,
-        };
+        if let (None, Some(g)) = (sat_modules::recorder(doc, t), track.source_zone) {
+            let at = crate::patch::free_pos(doc, g);
+            ops.push(sat_modules::add_module(doc, g, sat_modules::RECORDER, at).1);
+        }
         // clips this recording has touched: their audio so far, origin and length
         let mut touched: HashMap<ClipId, (AudioClip, Ticks, Ticks)> = HashMap::new();
         for p in passes(start, len, looping) {
@@ -146,9 +140,6 @@ pub fn record(
                         offset: Ticks::ZERO,
                         length: e - o,
                     });
-                    if let Some(m) = recorder {
-                        ops.push(Op::SetClipSource { clip: id, module: m, on: true });
-                    }
                     (id, o, e - o)
                 }
             };
@@ -260,9 +251,8 @@ mod record_tests {
         let a = c.audio.clone().unwrap();
         assert_eq!(a.takes[0].name, "take 1");
         assert_eq!(pool.get(a.takes[0].audio).unwrap().frames(), 24_000);
-        // a recorder was added to the track's source grid, feeding the new clip
-        let rec_mod = sat_modules::recorder(h.doc(), t).expect("a recorder").id;
-        assert!(h.doc().clips[&c.id].sources.contains(&rec_mod));
+        // a recorder was added to the track's source grid
+        assert!(sat_modules::recorder(h.doc(), t).is_some());
         // a second pass over its middle second is take 2, comped in just there
         let mid = sat_disk::Sample { rate: 8_000.0, l: rec.l[..8_000].to_vec(), r: rec.r[..8_000].to_vec() };
         let ops = record(h.doc(), &mut pool, &[t], &mid, 2.0, None);
@@ -289,7 +279,7 @@ mod record_tests {
         let ops = record(h.doc(), &mut pool, &[t], &rec, 3.0, Some((2.0, 6.0)));
         apply(&mut h, ops);
         let clips: Vec<_> = h.doc().clips_on(t).collect();
-        assert_eq!(clips.len(), 1, "one clip over the loop");
+        assert_eq!(clips.len(), 1, "one region over the loop");
         assert_eq!(clips[0].length, Ticks::quarters(8));
         let a = clips[0].audio.clone().unwrap();
         assert_eq!(a.takes.len(), 3);

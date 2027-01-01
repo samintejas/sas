@@ -362,12 +362,12 @@ pub fn write_song(doc: &Document, name: &str) -> Result<Vec<u8>, String> {
 
 /// One time round clip `clip` as a MIDI file.
 pub fn write_clip(doc: &Document, clip: ClipId) -> Result<Vec<u8>, String> {
-    let c = doc.clips.get(&clip).ok_or("no such clip")?;
+    let c = doc.clips.get(&clip).ok_or("no such region")?;
     let id = PlacementId::from_u128(0);
     let p = Placement { id, clip, start: Ticks::ZERO, offset: Ticks::ZERO, length: c.length };
     let notes = heard(doc, &p);
     if notes.is_empty() {
-        return Err("the clip has no notes".into());
+        return Err("the region has no notes".into());
     }
     let ch = if is_drums(doc, c.track) { DRUMS } else { 0 };
     let bpm = doc.tempo_map().map_err(|e| e.to_string())?.bpm_at(Ticks::ZERO);

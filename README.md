@@ -1,16 +1,16 @@
 # Signals
 
 Signals is a music app for making whole songs on your computer. You sketch ideas as
-clips, shape the sound of every track by connecting modules with cables, and
+regions, shape the sound of every track by connecting modules with cables, and
 arrange it all on a timeline.
 
 ![The song view: clips to launch on the left, the timeline on the right, the selected track's macros and scopes below](docs/images/song.png)
 
 ## What you can do with it
 
-- **Jam, then arrange.** Launch clips and scenes in time with the music, then
+- **Jam, then arrange.** Launch regions and scenes in time with the music, then
   drag them onto the timeline to build the song. Split, move, loop and join
-  clips there, and mark out the intro, verse and chorus.
+  regions there, and mark out the intro, verse and chorus.
 - **Write notes your way.** Draw them in the piano roll, build beats on the
   euclid rings, pick chords that fit the key, or let a generator surprise you
   and keep what you like.
@@ -71,12 +71,12 @@ anything you like. To start your own:
 
 1. Choose **file › new project**.
 2. Click **+ track** and pick drums, bass, chords or melody. Each comes with a
-   sound and a first clip.
-3. Click the triangle on a clip to play it. Add more tracks and play their clips
+   sound and a first region.
+3. Click the triangle on a region to play it. Add more tracks and play their regions
    together.
 4. Double-click a track's name to open its patch. Turn some knobs while it
    plays, or add a module from the browser on the left.
-5. When a row of clips sounds good, drag the scene's name onto the timeline. It
+5. When a row of regions sounds good, drag the scene's name onto the timeline. It
    becomes a section of your song.
 6. Press **Ctrl+S** to save and **Ctrl+R** to export a WAV.
 
@@ -90,12 +90,12 @@ On a Mac, use Cmd instead of Ctrl.
 | R | record |
 | C | metronome |
 | L | loop on or off |
-| 1, 2, 3 | clip editor, panel, mixer |
+| 1, 2, 3 | region editor, panel, mixer |
 | 4 | open the track's patch, or go back to the song |
 | Ctrl+K | find any track, view or command by typing |
 | Ctrl+F | search sounds, modules and samples |
-| Ctrl+E | split a clip |
-| Ctrl+J | join clips into one |
+| Ctrl+E | split a region |
+| Ctrl+J | join regions into one |
 | Ctrl+D | duplicate |
 | Ctrl+Z | undo |
 
