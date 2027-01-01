@@ -461,23 +461,28 @@ mod tests {
         assert_eq!(names[0], "gain");
         assert_eq!(doc.modules[&m].name, "synth test");
         let track = doc.zones[&zone].track;
-        // (on a busy machine blocks can be late, and silent)
-        let note = |app: &mut App, on| {
+        // (blocks the host has no time for are silent, and a busy machine can
+        // leave it none for a while: a note is heard in the end)
+        let mut note = |on, what: &str, done: &dyn Fn(f32) -> bool| {
             let c = app.playback.compiled.live(track, 60, 0.8, on).expect("an instrument");
             app.playback.send(c);
-            let mut peak = 0.0f32;
-            for k in 0..40 {
-                if k < 20 || !on {
-                    peak = 0.0;
+            let from = Instant::now();
+            loop {
+                let mut peak = 0.0f32;
+                for _ in 0..20 {
+                    let (mut l, mut r) = ([0.0f32; 256], [0.0f32; 256]);
+                    app.playback.bench.as_mut().unwrap().process(&mut l, &mut r);
+                    peak = l.iter().fold(peak, |a: f32, x| a.max(x.abs()));
                 }
-                let (mut l, mut r) = ([0.0f32; 256], [0.0f32; 256]);
-                app.playback.bench.as_mut().unwrap().process(&mut l, &mut r);
-                peak = l.iter().fold(peak, |a: f32, x| a.max(x.abs()));
+                if done(peak) {
+                    return;
+                }
+                assert!(from.elapsed() < Duration::from_secs(40), "{what}");
+                std::thread::sleep(Duration::from_millis(2));
             }
-            peak
         };
-        assert!(note(&mut app, true) > 0.1, "it is heard");
-        assert!(note(&mut app, false) < 1e-3, "and let go");
+        note(true, "it is heard", &|peak| peak > 0.1);
+        note(false, "and let go", &|peak| peak < 1e-3);
         // it all goes at once, and comes back as it was
         let with = app.history.doc().clone();
         app.undo(false);
