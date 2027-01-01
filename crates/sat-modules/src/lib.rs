@@ -25,6 +25,7 @@ pub mod notefx;
 pub mod own;
 pub mod preset;
 pub mod rack;
+pub mod run;
 pub mod shared;
 pub mod signals;
 pub mod spec;
@@ -824,9 +825,14 @@ fn sort(v: &mut [Note]) {
 /// clip (its id and own seed), and the module, plus the loop count when it
 /// reseeds each time round.
 pub fn seed_for(doc: &Document, module: ModuleId, clip: ClipId, cycle: u64) -> u64 {
+    turing::mix(dice_for(doc, module, clip) ^ turing::mix(cycle.wrapping_add(0x5eed)))
+}
+
+/// [`seed_for`] before the loop count is rolled in.
+pub(crate) fn dice_for(doc: &Document, module: ModuleId, clip: ClipId) -> u64 {
     let c = doc.clips.get(&clip).map_or(0, |c| c.seed);
     let ids = (doc.dice_of(clip).0.as_u128() as u64) ^ ((module.0.as_u128() >> 64) as u64).rotate_left(17);
-    turing::mix(doc.seed ^ turing::mix(c ^ ids) ^ turing::mix(cycle.wrapping_add(0x5eed)))
+    doc.seed ^ turing::mix(c ^ ids)
 }
 
 /// Does `module` play a new phrase each time round a looping clip? A note
@@ -1105,7 +1111,7 @@ pub fn step_note(start: Ticks, len: Ticks, pitch: u8, velocity: f32) -> Note {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1160,7 +1166,7 @@ mod tests {
 
     /// A document with one track, a source module of `kind` and a one-bar clip
     /// wired to it.
-    fn setup(kind: &str) -> (History, ModuleId, ClipId) {
+    pub(crate) fn setup(kind: &str) -> (History, ModuleId, ClipId) {
         let mut h = History::new(Document::new(1), 50);
         let (track, op) = Op::add_track("t", None, 0);
         let Op::AddTrack { grids, .. } = &op else { unreachable!() };

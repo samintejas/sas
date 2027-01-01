@@ -22,6 +22,7 @@
 
 #![warn(missing_docs)]
 
+mod live;
 mod progress;
 mod share;
 mod stretches;
@@ -41,12 +42,12 @@ use sat_dsp::stretch::Kind;
 use sat_engine::{
     ASIDE, AudioClipSegs, AudioPlayer, AudioSeg, AutoClips, AutoCurve, AutoPoint, AutoSpan, Automation, BESIDE, Buses,
     ClipAuto, ClipEnvelope, ClockIn, Clocked, Command, FX_INS, FX_PARAMS, Fx, FxKind, FxModule, GRAIN, InputChannel,
-    Instrument, Keys, LaunchAt, Live, MAX_OUTS, MAX_PARAMS, Meter, ModCurve, ModTap, Monitor, MonitorMode, NONE,
+    Instrument, Keys, LaunchAt, LivePart, MAX_OUTS, MAX_PARAMS, Meter, ModCurve, ModTap, Monitor, MonitorMode, NONE,
     NodeId, NodeKind, NoteEvent, OWN_SIGNAL, Param, ParamAuto, ParamMod, Patch, Pick, Player, Pulse, Reg, Returns,
-    Route, Sample, Schedule, ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, Taps, VKind, VModule, WarpMap,
-    Watch, Wave, db_to_gain, pad_slot,
+    Route, Running, Sample, Schedule, ScheduleBuilder, SessionClip, Strip, Synth, SynthParam, Taps, VKind, VModule,
+    WarpMap, Watch, Wave, db_to_gain, pad_slot,
 };
-use sat_modules::clocked::{CLOCK, Held, RESET};
+use sat_modules::clocked::{CLOCK, RESET};
 use sat_modules::instrument as ins;
 use sat_modules::{bus, rack};
 
@@ -351,9 +352,6 @@ pub struct TimelineNote {
     pub expr: sat_doc::Expr,
     /// The source module that made it.
     pub source: ModuleId,
-    /// For a live source's note, the settings of the track's live knobs it
-    /// plays at (see [`sat_engine::LiveKnob`]); 0 plays always.
-    pub live: Live,
 }
 
 /// The engine's form of a note's expressions.
@@ -370,7 +368,7 @@ fn note_expr(e: &sat_doc::Expr) -> sat_engine::NoteExpr {
 /// The curves a track's notes follow, each worked out once.
 struct CurveBook<'a> {
     doc: &'a Document,
-    tempo: &'a TempoMap,
+    tempo: Arc<TempoMap>,
     sr: f64,
     /// By the curves and where in the song they start (0 while the tempo
     /// never changes: they are then the same everywhere).
@@ -379,7 +377,7 @@ struct CurveBook<'a> {
 }
 
 impl<'a> CurveBook<'a> {
-    fn new(doc: &'a Document, tempo: &'a TempoMap, sr: f64) -> CurveBook<'a> {
+    fn new(doc: &'a Document, tempo: Arc<TempoMap>, sr: f64) -> CurveBook<'a> {
         CurveBook { doc, tempo, sr, seen: HashMap::new(), out: Vec::new() }
     }
 
@@ -436,19 +434,8 @@ pub fn placement_notes(doc: &Document, p: &Placement) -> Vec<TimelineNote> {
 /// need not feed it): what a source sends out as CV.
 pub fn placement_notes_of(doc: &Document, p: &Placement, module: ModuleId) -> Vec<TimelineNote> {
     let Some(clip) = doc.clips.get(&p.clip) else { return Vec::new() };
-    let space = sat_modules::live::space(doc, clip.id, module);
-    let live = space.is_live();
-    let reseeds = sat_modules::reseeds(doc, module) || space.rolls();
-    let notes_at = |cycle: u64| -> Vec<(Note, Live)> {
-        if live {
-            live_notes(doc, &space, module, clip.id, cycle)
-        } else {
-            sat_modules::effective_notes_at(doc, module, clip.id, cycle)
-                .into_iter()
-                .map(|n| (n, Live::default()))
-                .collect()
-        }
-    };
+    let reseeds = sat_modules::reseeds(doc, module);
+    let notes_at = |cycle: u64| sat_modules::effective_notes_at(doc, module, clip.id, cycle);
     let mut notes = notes_at(0);
     let len = clip.length.0;
     let win_end = p.offset.0 + p.length.0;
@@ -459,7 +446,7 @@ pub fn placement_notes_of(doc: &Document, p: &Placement, module: ModuleId) -> Ve
         if reseeds && k > 0 {
             notes = notes_at(k as u64);
         }
-        for (i, (n, mask)) in notes.iter().enumerate() {
+        for (i, n) in notes.iter().enumerate() {
             let Some(h) = sat_modules::in_window(n, clip.length, k, p.offset, p.length) else { continue };
             if n.chance < 1.0 {
                 let dice = mix(clip_salt ^ mix(k as u64) ^ (i as u64).wrapping_mul(0x1000_0001));
@@ -474,45 +461,9 @@ pub fn placement_notes_of(doc: &Document, p: &Placement, module: ModuleId) -> Ve
                 velocity: n.velocity,
                 expr: h.note.expr,
                 source: module,
-                live: *mask,
             });
         }
     }
-    out
-}
-
-/// Every note `module` plays in `clip` at any setting of the live
-/// knobs behind it, each with the settings it plays at (none when it plays at all).
-fn live_notes(
-    doc: &Document,
-    space: &sat_modules::live::Space,
-    module: ModuleId,
-    clip: ClipId,
-    cycle: u64,
-) -> Vec<(Note, Live)> {
-    let mut out: Vec<(Note, Live)> = Vec::new();
-    let mut index: HashMap<(i64, i64, u8, u32, u32), usize> = HashMap::new();
-    for i in 0..space.total.min(Live::SETTINGS) {
-        let d = space.at(doc, i);
-        for n in sat_modules::effective_notes_at(&d, module, clip, cycle) {
-            let key = (n.start.0, n.len.0, n.pitch, n.velocity.to_bits(), n.chance.to_bits());
-            match index.get(&key) {
-                Some(&j) if out[j].0 == n => out[j].1.add(i),
-                _ => {
-                    index.insert(key, out.len());
-                    let mut at = Live::default();
-                    at.add(i);
-                    out.push((n, at));
-                }
-            }
-        }
-    }
-    for (_, m) in &mut out {
-        if m.count() >= space.total {
-            *m = Live::default();
-        }
-    }
-    out.sort_by(|a, b| a.0.start.cmp(&b.0.start).then(a.0.pitch.cmp(&b.0.pitch)));
     out
 }
 
@@ -1777,12 +1728,13 @@ fn control(
     shares: &Shares,
     max_block: usize,
 ) -> Instrument {
+    let i = i.with_live(shares.running.clone());
     let wires: Vec<[Option<PortRef>; 2]> =
         shares.clocks.iter().map(|m| [CLOCK, RESET].map(|port| sat_modules::clocked::pulses(doc, *m, port))).collect();
     // a source's notes are heard as they start, the rest in a register
     let lane = |p: &PortRef| link.lane(p.module).map(|l| Pulse::Lane(l as u16));
     let is_source = |p: &PortRef| doc.modules.get(&p.module).is_none_or(|m| m.zone != grid);
-    let knobs = || shares.spaces.iter().flat_map(|s| &s.knobs);
+    let knobs = || shares.knobs.iter().flatten();
     let on_reg: Vec<PortRef> = wires.iter().flatten().flatten().filter(|p| !is_source(p)).cloned().collect();
     let heard = |patch: Option<(&Patch, &[ModuleId])>| -> Vec<ClockIn> {
         let of = |p: &Option<PortRef>| match (p, patch) {
@@ -1820,9 +1772,8 @@ fn control(
     if voiced(doc, grid) {
         patch.ports.clear();
     }
-    let sets = shares.spaces.iter().enumerate().flat_map(|(i, s)| s.knobs.iter().map(move |k| (i, k)));
-    let knobs = sets
-        .map(|(set, k)| sat_engine::LiveKnob {
+    let knobs = knobs()
+        .map(|k| sat_engine::LiveKnob {
             pulls: k
                 .pulls
                 .iter()
@@ -1836,13 +1787,53 @@ fn control(
                 .filter(|p: &sat_engine::Pull| p.reg != NONE)
                 .collect(),
             base: k.base,
-            edges: k.edges.clone(),
-            stride: k.stride as u16,
-            set: set as u16,
         })
         .collect();
     let hears = heard(Some((&patch, &slots)));
     i.with_knobs(knobs, shares.tap.clone()).with_clocks(hears, shares.parts.clone()).with_control(patch, max_block)
+}
+
+/// What works out the notes of `source` in placement `p` as they play, if
+/// signals move the knobs behind it. `step` is its clock's step on the
+/// song's grid, if it has one.
+fn live_notes(
+    doc: &Document,
+    p: &Placement,
+    source: ModuleId,
+    lane: u16,
+    shares: &Shares,
+    step: Option<i64>,
+    book: &mut CurveBook,
+) -> Option<Running> {
+    let (knobs, first) = shares.live(p.clip, source)?;
+    let wired = live::Wired { knobs, first, lane, feed: shares.feed(source).unwrap_or(0) };
+    live::Live::of(doc, p, source, &wired, step, book)
+}
+
+/// Every source whose notes are worked out as placement `p` plays, those a
+/// clock steps through aside.
+fn live_parts(
+    doc: &Document,
+    p: &Placement,
+    shares: &Shares,
+    link: &Link,
+    at: &impl Fn(Ticks) -> i64,
+    book: &mut CurveBook,
+) -> Vec<LivePart> {
+    sources_of(doc, p.clip, link)
+        .filter(|(m, _)| !shares.steps(doc, *m))
+        .filter_map(|(m, lane)| {
+            let notes = live_notes(doc, p, m, lane, shares, None, book)?;
+            Some(LivePart { from: at(p.start), until: at(p.start + p.length), notes })
+        })
+        .collect()
+}
+
+/// The sources `clip` plays, each with its control lane (0 for what the
+/// instrument plays).
+fn sources_of(doc: &Document, clip: ClipId, link: &Link) -> impl Iterator<Item = (ModuleId, u16)> {
+    let lanes = (0..link.lanes.len()).filter_map(move |i| Some((link.lane_in(doc, i, clip)?, i as u16 + 1)));
+    sat_modules::clip_sources(doc, clip).into_iter().map(|m| (m, 0)).chain(lanes)
 }
 
 /// What the clocks play in placement `p`: a part for each clocked source,
@@ -1857,14 +1848,19 @@ fn clocked_parts(
 ) -> Vec<Clocked> {
     let mut out = Vec::new();
     let Some(clip) = doc.clips.get(&p.clip).filter(|_| !shares.clocks.is_empty()) else { return out };
-    let sources = sat_modules::clip_sources(doc, p.clip).into_iter().map(|m| (m, 0));
     let len = clip.length.0.max(1);
-    let lanes = (0..link.lanes.len()).filter_map(|i| Some((link.lane_in(doc, i, p.clip)?, i as u16 + 1)));
-    for (source, lane) in sources.chain(lanes) {
+    for (source, lane) in sources_of(doc, p.clip, link) {
         let Some(m) = sat_modules::clocked::clocked_by(doc, source) else { continue };
         let Some(clock) = shares.clock(m) else { continue };
         let step = sat_modules::clocked::step_len(doc, m).0;
-        let (feed, set) = (shares.feed(source).unwrap_or(0), shares.set(p.clip, source));
+        let feed = shares.feed(source).unwrap_or(0);
+        if let Some(live) = live_notes(doc, p, source, lane, shares, Some(step), book) {
+            let (from, until) = (at(p.start), at(p.start + p.length));
+            let long = at(p.start + Ticks(step)) - from;
+            let live = Some(live);
+            out.push(Clocked { from, until, clock, restart: true, count: 1, step: long as f32, notes: vec![], live });
+            continue;
+        }
         // a part from `from` to `until` on the timeline, its notes from 0
         let mut part = |from: i64, until: i64, restart: bool, count: i64, notes: Vec<TimelineNote>| {
             let base = at(Ticks(from));
@@ -1881,8 +1877,6 @@ fn clocked_parts(
                     expr: note_expr(&n.expr),
                     lane,
                     feed,
-                    live: n.live,
-                    set,
                     curves,
                     into,
                 };
@@ -1896,6 +1890,7 @@ fn clocked_parts(
                 count: count.max(1) as u32,
                 step: samples(step) as f32,
                 notes: notes.collect(),
+                live: None,
             });
         };
         let (start, end) = (p.start.0, p.start.0 + p.length.0);
@@ -1913,35 +1908,14 @@ fn clocked_parts(
         }
         let reseeds = sat_modules::reseeds(doc, source);
         let cycles = if clip.looped { ((p.offset.0 + p.length.0 + len - 1) / len).max(1) } else { 1 };
-        // at each setting of the live knobs
-        let space = sat_modules::live::space(doc, p.clip, source);
-        let reseeds = reseeds || space.rolls();
-        let at_cycle = |k: i64| -> Vec<(Held, Live)> {
-            let mut out: Vec<(Held, Live)> = Vec::new();
-            for i in 0..space.total.min(Live::SETTINGS) {
-                let d = space.is_live().then(|| space.at(doc, i));
-                for h in sat_modules::clocked::held(d.as_ref().unwrap_or(doc), source, m, p.clip, k as u64) {
-                    let j = out.iter().position(|(o, _)| *o == h).unwrap_or_else(|| {
-                        out.push((h, Live::default()));
-                        out.len() - 1
-                    });
-                    out[j].1.add(i);
-                }
-            }
-            for (_, l) in &mut out {
-                if l.count() >= space.total {
-                    *l = Live::default();
-                }
-            }
-            out
-        };
+        let at_cycle = |k: i64| sat_modules::clocked::held(doc, source, m, p.clip, k as u64);
         let mut runs = at_cycle(0);
         for k in p.offset.0 / len..cycles {
             if reseeds && k > 0 {
                 runs = at_cycle(k);
             }
             let zero = start - p.offset.0 + k * len;
-            for (i, (h, live)) in runs.iter().enumerate() {
+            for (i, h) in runs.iter().enumerate() {
                 let (from, until) = ((zero + h.from.0).max(start), (zero + h.until.0).min(end));
                 if from >= until {
                     continue;
@@ -1957,7 +1931,6 @@ fn clocked_parts(
                         velocity: n.velocity,
                         expr: n.expr,
                         source,
-                        live: *live,
                     })
                 };
                 let notes = h.notes.iter().enumerate().filter_map(plays).collect();
@@ -2007,7 +1980,7 @@ fn session_clips(
             let lane_notes = lane_notes(doc, &p, link);
             let mut events = Vec::new();
             for (lane, notes) in std::iter::once(placement_notes(doc, &p)).chain(lane_notes).enumerate() {
-                for n in notes.into_iter().filter(|n| !shares.steps(doc, n.source)) {
+                for n in notes.into_iter().filter(|n| shares.ahead(doc, c.id, n.source)) {
                     let (curves, into) = book.of(&n.expr, n.start);
                     events.push(NoteEvent {
                         at: at(n.start),
@@ -2017,15 +1990,14 @@ fn session_clips(
                         expr: note_expr(&n.expr),
                         lane: lane as u16,
                         feed: shares.feed(n.source).unwrap_or(0),
-                        live: n.live,
-                        set: shares.set(c.id, n.source),
                         curves,
                         into,
                     });
                 }
             }
             let clocked = clocked_parts(doc, &p, shares, link, &at, book);
-            SessionClip { key: clip_key(c.id), events, len: at(c.length).max(1), looped: c.looped, clocked }
+            let live = live_parts(doc, &p, shares, link, &at, book);
+            SessionClip { key: clip_key(c.id), events, len: at(c.length).max(1), looped: c.looped, clocked, live }
         })
         .collect()
 }
@@ -2600,7 +2572,7 @@ fn compile_inner(
 ) -> Result<(Compiled, Vec<Passage>), CompileError> {
     stretches.begin();
     let mut heard = Audio { sounds, stretches, missing: Vec::new() };
-    let tempo = doc.tempo_map().map_err(CompileError::Tempo)?;
+    let tempo = Arc::new(doc.tempo_map().map_err(CompileError::Tempo)?);
     let audible = solo_audible(doc);
     let mut b = ScheduleBuilder::new(sample_rate, max_block);
     if tap.is_none() {
@@ -2642,15 +2614,17 @@ fn compile_inner(
                 Some(id)
             }
             TrackKind::Track => {
-                let mut book = CurveBook::new(doc, &tempo, sample_rate);
+                let mut book = CurveBook::new(doc, tempo.clone(), sample_rate);
                 let mut events = Vec::new();
                 let mut shares = Shares::of(doc, tr, &link);
                 for p in doc.placements.values().filter(|p| doc.clips.get(&p.clip).is_some_and(|c| c.track == t)) {
                     let parts = clocked_parts(doc, p, &shares, &link, &tick_to_sample, &mut book);
                     shares.parts.extend(parts);
+                    let live = live_parts(doc, p, &shares, &link, &tick_to_sample, &mut book);
+                    shares.running.extend(live);
                     let lanes = lane_notes(doc, p, &link);
                     for (lane, notes) in std::iter::once(placement_notes(doc, p)).chain(lanes).enumerate() {
-                        for n in notes.into_iter().filter(|n| !shares.steps(doc, n.source)) {
+                        for n in notes.into_iter().filter(|n| shares.ahead(doc, p.clip, n.source)) {
                             let at = tick_to_sample(n.start);
                             let len = (tick_to_sample(n.end) - at).max(1);
                             let (curves, into) = book.of(&n.expr, n.start);
@@ -2662,17 +2636,15 @@ fn compile_inner(
                                 expr: note_expr(&n.expr),
                                 lane: lane as u16,
                                 feed: shares.feed(n.source).unwrap_or(0),
-                                live: n.live,
-                                set: shares.set(p.clip, n.source),
                                 curves,
                                 into,
                             });
                         }
                     }
                 }
-                for (clip, source, set) in shares.sets() {
-                    let first: usize = shares.spaces[..set].iter().map(|s| s.knobs.len()).sum();
-                    for (i, k) in sat_modules::live::space(doc, clip, source).knobs.into_iter().enumerate() {
+                for (clip, source) in shares.sets() {
+                    let Some((_, first)) = shares.live(clip, source) else { continue };
+                    for (i, k) in sat_modules::live::knobs(doc, clip, source).into_iter().enumerate() {
                         taps.insert((k.module, k.param), (shares.tap.clone(), first + i));
                     }
                 }
@@ -2902,7 +2874,7 @@ fn compile_inner(
     let compiled = Compiled {
         schedule,
         output,
-        tempo,
+        tempo: TempoMap::clone(&tempo),
         params,
         macros,
         mod_slots,

@@ -207,7 +207,7 @@ fn instrument_patches_drums_and_samplers_do_not_allocate() {
         ops.push(Op::SetModRoute { id, route: Some(route) });
     }
     s.h.apply("modulate", ops).unwrap();
-    assert!(sat_modules::live::space(s.h.doc(), s.bass_clip, arp).total > 1);
+    assert_eq!(sat_modules::live::knobs(s.h.doc(), s.bass_clip, arp).len(), 2);
     let c = sat_compile::compile_with(s.h.doc(), SR, BLOCK, &sounds).unwrap();
     let c_nodes = (c.player(s.bass).unwrap(), c.player(s.lead).unwrap());
     let cutoff = c.param_command(&ParamTarget::Module { module: ids[2], param: "cutoff".into() }, 300.0).unwrap();

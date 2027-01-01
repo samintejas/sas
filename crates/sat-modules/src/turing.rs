@@ -74,6 +74,13 @@ pub struct Step {
     pub on: bool,
 }
 
+/// The shift register, between two steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Register {
+    rng: u64,
+    bits: u32,
+}
+
 /// splitmix64: the generator's random numbers.
 pub(crate) fn mix(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -117,40 +124,62 @@ impl Params {
 
     /// The pitches the register can pick, low to high.
     pub fn pitches(&self) -> Vec<u8> {
-        let fits = |p: &i32| scale::contains(*p, self.root as i32, self.scale);
-        let low = self.low as i32;
-        let v: Vec<u8> = (low..=low + self.range as i32).filter(fits).map(|p| p.min(127) as u8).collect();
-        // a narrow range can miss the scale: then the nearest note of it
-        if v.is_empty() {
-            vec![scale::quantize(low as f32, self.root as i32, self.scale).clamp(0.0, 127.0) as u8]
-        } else {
-            v
-        }
+        let v: Vec<u8> = self.in_scale().collect();
+        if v.is_empty() { vec![self.nearest()] } else { v }
+    }
+
+    fn in_scale(&self) -> impl Iterator<Item = u8> {
+        let (low, root, scale) = (self.low as i32, self.root as i32, self.scale);
+        (low..=low + self.range as i32).filter(move |p| scale::contains(*p, root, scale)).map(|p| p.min(127) as u8)
+    }
+
+    /// The note of the scale nearest the lowest pitch.
+    fn nearest(&self) -> u8 {
+        scale::quantize(self.low as f32, self.root as i32, self.scale).clamp(0.0, 127.0) as u8
     }
 
     /// `n` steps of the phrase that `seed` starts.
     pub fn sequence(&self, n: usize, seed: u64) -> Vec<Step> {
-        let len = self.steps.clamp(2, 32);
-        let mask = if len == 32 { u32::MAX } else { (1u32 << len) - 1 };
-        let mut rng = mix(seed);
-        let mut reg = (rng as u32) & mask;
-        let pitches = self.pitches();
-        let dens = (self.density.clamp(0.0, 1.0) * 256.0).round() as u32;
+        let mut reg = self.register(seed);
         (0..n)
             .map(|_| {
-                // the low eight bits, wrapping round a short register
-                let v = (0..8).fold(0u32, |v, j| v | (((reg >> (j % len)) & 1) << j));
-                let pitch = pitches[(v as usize * pitches.len()) >> 8];
-                // a scrambled copy decides the gate, so it does not follow pitch
-                let on = (v.wrapping_mul(167).wrapping_add(91) & 0xff) < dens;
-                // turn the register, maybe flipping the bit that comes round
-                let top = (reg >> (len - 1)) & 1;
-                rng = mix(rng);
-                let flip = ((rng >> 40) as f32 / (1u64 << 24) as f32) < self.change;
-                reg = ((reg << 1) | (top ^ flip as u32)) & mask;
-                Step { pitch, on }
+                let s = self.read(&reg);
+                self.turn(&mut reg);
+                s
             })
             .collect()
+    }
+
+    /// The register `seed` starts with.
+    pub(crate) fn register(&self, seed: u64) -> Register {
+        let rng = mix(seed);
+        Register { rng, bits: rng as u32 & self.mask() }
+    }
+
+    fn mask(&self) -> u32 {
+        let len = self.steps.clamp(2, 32);
+        if len == 32 { u32::MAX } else { (1u32 << len) - 1 }
+    }
+
+    /// The step the register gives.
+    pub(crate) fn read(&self, r: &Register) -> Step {
+        // the low eight bits, wrapping round a short register
+        let len = self.steps.clamp(2, 32);
+        let v = (0..8).fold(0u32, |v, j| v | (((r.bits >> (j % len)) & 1) << j));
+        let n = self.in_scale().count();
+        // a narrow range can miss the scale: then the nearest note of it
+        let pitch = self.in_scale().nth((v as usize * n) >> 8).unwrap_or_else(|| self.nearest());
+        // a scrambled copy decides the gate, so it does not follow pitch
+        let dens = (self.density.clamp(0.0, 1.0) * 256.0).round() as u32;
+        Step { pitch, on: (v.wrapping_mul(167).wrapping_add(91) & 0xff) < dens }
+    }
+
+    /// Turns the register, maybe flipping the bit that comes round.
+    pub(crate) fn turn(&self, r: &mut Register) {
+        let top = (r.bits >> (self.steps.clamp(2, 32) - 1)) & 1;
+        r.rng = mix(r.rng);
+        let flip = ((r.rng >> 40) as f32 / (1u64 << 24) as f32) < self.change;
+        r.bits = ((r.bits << 1) | (top ^ flip as u32)) & self.mask();
     }
 
     /// The notes for a clip of length `len` from `seed`.

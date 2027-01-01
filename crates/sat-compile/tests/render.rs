@@ -1165,32 +1165,24 @@ fn an_lfo_on_euclid_pulses_plays_the_clip_live() {
     // at no depth nothing changes
     s.h.apply("route", [route(0.0)]).unwrap();
     assert_eq!(render(s.h.doc(), 96_000), plain);
-    assert!(
-        !sat_modules::live::clip_is_live(s.h.doc(), s.bass_clip) || {
-            let p = s.h.doc().placements.values().find(|p| p.clip == s.bass_clip).unwrap();
-            placement_notes(s.h.doc(), p).iter().all(|n| n.live.is_none())
-        }
-    );
     // a quarter turn: 4 to 20 pulses, picked as each note starts
     s.h.apply("depth", [route(0.25)]).unwrap();
     assert!(sat_modules::live::clip_is_live(s.h.doc(), s.bass_clip));
-    let space = sat_modules::live::space(s.h.doc(), s.bass_clip, euclid);
-    assert_eq!(space.knobs[0].values.len(), 17);
-    let p = *s.h.doc().placements.values().find(|p| p.clip == s.bass_clip).unwrap();
-    let notes = placement_notes(s.h.doc(), &p);
-    assert!(notes.iter().any(|n| !n.live.is_none()), "notes only some settings play");
     let live = render(s.h.doc(), 96_000);
     assert_ne!(live, plain, "the lfo moves the pulses");
     assert_eq!(live, render(s.h.doc(), 96_000), "deterministic");
-    // five knobs at once, each with levels to go to
-    for key in ["rot", "note", "gate", "vel"] {
+    // every other knob it has too: each one counts, however many there are
+    let mut was = live;
+    for key in ["rot", "note", "acc", "gate", "vel", "swing", "steps", "rate"] {
         let id = ModRouteId::new();
-        let route = ModRoute::new(id, src, from.clone(), euclid, key, 0.2);
+        let route = ModRoute::new(id, src, from.clone(), euclid, key, if key == "rate" { 1.0 } else { 0.3 });
         s.h.apply("route", [Op::SetModRoute { id, route: Some(route) }]).unwrap();
+        let now = render(s.h.doc(), 96_000);
+        // (the 808 plays as long as it likes, and swing needs odd hits)
+        assert!(now != was || ["gate", "swing", "acc"].contains(&key), "{key}");
+        was = now;
     }
-    let space = sat_modules::live::space(s.h.doc(), s.bass_clip, euclid);
-    assert_eq!(space.knobs.iter().map(|k| k.values.len()).collect::<Vec<_>>(), [3; 5]);
-    assert_ne!(render(s.h.doc(), 96_000), live, "the other knobs move too");
+    assert_eq!(sat_modules::live::knobs(s.h.doc(), s.bass_clip, euclid).len(), 9);
 }
 
 #[test]
@@ -2190,14 +2182,32 @@ fn a_signal_moves_any_knob_of_any_note_module() {
         (arp, "octaves", 0.7),
     ] {
         let id = modulate(&mut s.h, uni.clone(), m, key, depth, None);
-        let space = live::space(s.h.doc(), s.bass_clip, arp);
-        assert_eq!(space.knobs.len(), 1, "{key}");
+        assert_eq!(live::knobs(s.h.doc(), s.bass_clip, arp).len(), 1, "{key}");
         let moved = render(s.h.doc(), 96_000);
         assert!(moved != plain, "{key}");
         assert!(moved == render(s.h.doc(), 96_000), "{key}: deterministic");
         s.h.apply("off", [Op::SetModRoute { id, route: None }]).unwrap();
     }
     assert!(render(s.h.doc(), 96_000) == plain);
+    // launched, a clip that a signal hardly moves plays as it does at rest
+    let launched = |doc: &Document| {
+        let c = compile(doc, SR, BLOCK).unwrap();
+        let cmd = c.launch(s.bass, Some(s.bass_clip), 4800).expect("a clip to launch");
+        let (mut e, mut h) = engine(c.schedule, 4);
+        h.send(cmd).unwrap();
+        h.send(Command::Play).unwrap();
+        let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+        let mut out = Vec::new();
+        for _ in 0..192_000 / BLOCK {
+            e.process(&mut l, &mut r);
+            out.extend_from_slice(&l);
+        }
+        out
+    };
+    let still = launched(s.h.doc());
+    let id = modulate(&mut s.h, uni.clone(), tr, "semis", 0.0, None);
+    assert!(launched(s.h.doc()) == still, "launched");
+    s.h.apply("off", [Op::SetModRoute { id, route: None }]).unwrap();
     // the ones that come between a source and what it plays
     for (kind, key, depth) in [
         (notefx::CHORD, "chord", 0.5),
@@ -2216,12 +2226,13 @@ fn a_signal_moves_any_knob_of_any_note_module() {
             h.apply("cable", ops).unwrap();
         }
         assert!(live::takes_live(kind, key), "{kind} {key}");
+        // (an arp plays by its own chances and times: heard without it)
+        let thru = [notefx::CHANCE, notefx::GROOVE].contains(&kind);
+        h.apply("thru", [Op::SetClipThru { clip: s.bass_clip, module: arp, thru }]).unwrap();
+        let still = render(h.doc(), 96_000);
         modulate(&mut h, uni.clone(), m, key, depth, None);
-        assert_eq!(live::space(h.doc(), s.bass_clip, arp).knobs.len(), 1, "{kind}");
-        let p = *h.doc().placements.values().find(|p| p.clip == s.bass_clip).unwrap();
-        // (a groove that is straight and a full-on arp may hide it, the notes before don't)
-        let notes = sat_compile::placement_notes_of(h.doc(), &p, m);
-        assert!(kind == notefx::GROOVE || notes.iter().any(|n| !n.live.is_none()), "{kind}");
+        assert_eq!(live::knobs(h.doc(), s.bass_clip, arp).len(), 1, "{kind}");
+        assert!(render(h.doc(), 96_000) != still, "{kind}");
     }
 }
 

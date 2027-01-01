@@ -1,0 +1,881 @@
+//! Note modules running as the song plays.
+//!
+//! A clip's notes are worked out ahead ([`crate::effective_notes`]) as long
+//! as nothing moves the knobs of its note modules. When a signal does, the
+//! modules run with the song instead: a [`Runner`] holds the chain behind
+//! one source and works out, a moment at a time, which notes start, with the
+//! knobs where they are then. There are as many knobs as there are, and
+//! each moves as finely as the signal does.
+//!
+//! Nothing here allocates once a runner is built: it runs on the audio
+//! thread. With the knobs at rest it plays what is worked out ahead.
+
+use sat_doc::sat_time::{PPQ, Ticks};
+use sat_doc::{ChordSlot, ClipId, Document, Module, ModuleId, Note, Step};
+
+use crate::live::LiveKnob;
+use crate::spec::ParamSpec;
+use crate::{EUCLID, TURING, chords, clocked, euclid, macros, notefx, turing};
+
+/// A module of the chain.
+#[derive(Debug, Clone)]
+struct Node {
+    kind: Kind,
+    /// The module, its knobs as they are now.
+    module: Module,
+    /// What feeds it, by node.
+    inputs: Vec<usize>,
+    /// Its dice, before the time round is rolled in.
+    dice: u64,
+    /// The notes taken out of it and put in by hand.
+    removed: Vec<(Ticks, u8)>,
+    added: Vec<Note>,
+}
+
+#[derive(Debug, Clone)]
+enum Kind {
+    /// Notes as they are written, by start, and the longest one's length.
+    Notes(Vec<Note>, i64),
+    Euclid(Vec<euclid::Params>, Vec<Step>),
+    Turing(turing::Params, Turning),
+    /// The progression, and what each chord plays.
+    Chords(chords::Params, Vec<ChordSlot>, Vec<chords::Voiced>),
+    /// Takes notes one by one.
+    Each,
+    Arp(Trail),
+    /// Lets its notes through as they are.
+    Thru,
+}
+
+/// The register of a turing at step `at` of the phrase of `seed`.
+#[derive(Debug, Clone, Default)]
+struct Turning {
+    now: Option<(u64, usize, turing::Register)>,
+}
+
+/// The steps an arp has just played: when, and the how manieth since notes
+/// were held (`None` when none were).
+#[derive(Debug, Clone)]
+struct Trail {
+    steps: Box<[(i64, Option<usize>)]>,
+    next: usize,
+    cycle: u64,
+}
+
+/// Steps an arp remembers.
+const TRAIL: usize = 128;
+/// No step.
+const NEVER: i64 = i64::MIN;
+
+impl Trail {
+    fn new() -> Trail {
+        Trail { steps: vec![(NEVER, None); TRAIL].into(), next: 0, cycle: 0 }
+    }
+
+    fn clear(&mut self) {
+        self.steps.fill((NEVER, None));
+    }
+
+    fn put(&mut self, t: i64, i: Option<usize>) {
+        self.steps[self.next] = (t, i);
+        self.next = (self.next + 1) % self.steps.len();
+    }
+
+    fn at(&self, t: i64) -> Option<Option<usize>> {
+        self.steps.iter().find(|s| s.0 == t).map(|s| s.1)
+    }
+
+    /// The last step before `t`, if it is at most a beat ago.
+    fn before(&self, t: i64) -> Option<Option<usize>> {
+        self.steps.iter().filter(|s| s.0 < t && s.0 >= t - PPQ).max_by_key(|s| s.0).map(|s| s.1)
+    }
+}
+
+/// A clock stepping through an arp: the notes held at `at` in the clip play,
+/// and the arp's own time counts steps.
+#[derive(Debug, Clone, Copy)]
+struct Stepped {
+    arp: usize,
+    at: i64,
+}
+
+/// What a run of the chain is asked about.
+#[derive(Debug, Clone, Copy)]
+struct Ask {
+    len: i64,
+    cycle: u64,
+    stepped: Option<Stepped>,
+    /// The clip's own length, before a clocked arp.
+    clip: i64,
+}
+
+/// A knob of the chain.
+#[derive(Debug, Clone)]
+struct Knob {
+    node: usize,
+    /// The lane of a euclid, and its parameter there.
+    lane: usize,
+    key: String,
+    spec: &'static ParamSpec,
+    value: f32,
+}
+
+/// The modules behind one source of a clip, running.
+#[derive(Debug)]
+pub struct Runner {
+    /// Each after what feeds it: the last is the source.
+    nodes: Vec<Node>,
+    knobs: Vec<Knob>,
+    len: i64,
+    looped: bool,
+    /// The dice of the notes' chances.
+    dice: u64,
+    /// The arp a clock steps through, and where its count started.
+    arp: Option<usize>,
+    from: u32,
+    room: Vec<Note>,
+}
+
+impl Clone for Runner {
+    /// One with room and knobs of its own, so that running it allocates
+    /// nothing.
+    fn clone(&self) -> Runner {
+        let mut nodes = self.nodes.clone();
+        nodes.iter_mut().for_each(Node::part);
+        let (knobs, room) = (self.knobs.clone(), Vec::with_capacity(self.room.capacity()));
+        Runner { nodes, knobs, room, ..*self }
+    }
+}
+
+fn push(out: &mut Vec<Note>, n: Note) {
+    // (the room is made for the most there can be)
+    debug_assert!(out.len() < out.capacity(), "no room for a note");
+    if out.len() < out.capacity() {
+        out.push(n);
+    }
+}
+
+/// Does `n` sound in the window?
+fn sounds(n: &Note, a: i64, b: i64) -> bool {
+    n.start.0 < b && n.start.0 + n.len.0 > a
+}
+
+/// Sorts by start then pitch and keeps the first of each, without room of
+/// its own (there are only ever a few).
+fn tidy(out: &mut Vec<Note>, from: usize) {
+    let key = |n: &Note| (n.start.0, n.pitch);
+    for i in from + 1..out.len() {
+        let mut j = i;
+        while j > from && key(&out[j - 1]) > key(&out[j]) {
+            out.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    let mut kept = from;
+    for i in from..out.len() {
+        if kept == from || key(&out[kept - 1]) != key(&out[i]) {
+            out.swap(kept, i);
+            kept += 1;
+        }
+    }
+    out.truncate(kept);
+}
+
+/// Keeps the notes from `from` on that `keep` says to.
+fn retain(out: &mut Vec<Note>, from: usize, keep: impl Fn(&Note) -> bool) {
+    let mut kept = from;
+    for i in from..out.len() {
+        if keep(&out[i]) {
+            out.swap(kept, i);
+            kept += 1;
+        }
+    }
+    out.truncate(kept);
+}
+
+/// The most notes of `v` that sound within any two bars.
+fn most(v: &[Note]) -> usize {
+    let long = v.iter().map(|n| n.len.0).max().unwrap_or(0) + 8 * PPQ;
+    let mut first = 0;
+    let mut most = 0;
+    for (i, n) in v.iter().enumerate() {
+        while v[first].start.0 + long < n.start.0 {
+            first += 1;
+        }
+        most = most.max(i + 1 - first);
+    }
+    most
+}
+
+impl Runner {
+    /// The chain behind what `source` plays in `clip`, its `knobs` moved by
+    /// signals. `None` if there is no such clip or source.
+    pub fn new(doc: &Document, clip: ClipId, source: ModuleId, knobs: &[LiveKnob]) -> Option<Runner> {
+        let c = doc.clips.get(&clip)?;
+        doc.modules.get(&source)?;
+        let mut ids: Vec<ModuleId> = Vec::new();
+        let mut nodes: Vec<Node> = Vec::new();
+        add(doc, clip, source, &mut ids, &mut nodes, 0);
+        // the knobs a signal moves are all there to be set
+        let mut moved = Vec::new();
+        for k in knobs {
+            let node = ids.iter().position(|m| *m == k.module);
+            let Some((node, spec)) = node.zip(crate::spec(&doc.modules[&k.module].kind, &k.param)) else {
+                continue;
+            };
+            let m = &mut nodes[node].module;
+            let value = m.params.get(&k.param).copied().unwrap_or(spec.default);
+            m.params.insert(k.param.clone(), value);
+            let (lane, key) = match m.kind.as_str() {
+                EUCLID => euclid::parse(&k.param).map_or((0, ""), |(l, k)| (l, k)),
+                _ => (0, k.param.as_str()),
+            };
+            moved.push(Knob { node, lane, key: key.into(), spec, value: f32::NAN });
+        }
+        nodes.iter_mut().for_each(Node::part);
+        let arp = clocked::clocked_by(doc, source)
+            .filter(|m| doc.modules[m].kind == notefx::ARP && crate::processes(doc, *m, clip))
+            .and_then(|m| ids.iter().position(|i| *i == m));
+        let room = nodes.iter().map(|n| 2 * n.most()).sum::<usize>();
+        // (what a chord makes of what it is given)
+        let chords = nodes.iter().filter(|n| n.module.kind == notefx::CHORD).count() as u32;
+        let room = (room + 64).saturating_mul(4usize.saturating_pow(chords)).min(1 << 16);
+        Some(Runner {
+            nodes,
+            knobs: moved,
+            len: c.length.0.max(1),
+            looped: c.looped,
+            dice: turing::mix(doc.dice_of(clip).0.as_u128() as u64 ^ c.seed ^ doc.seed),
+            arp,
+            from: 0,
+            room: Vec::with_capacity(room),
+        })
+    }
+
+    /// The curves its notes may follow.
+    pub fn curves(&self) -> impl Iterator<Item = sat_doc::CurveId> + '_ {
+        let written = self.nodes.iter().flat_map(|n| match &n.kind {
+            Kind::Notes(v, _) => v.as_slice(),
+            _ => &[],
+        });
+        let steps = self.nodes.iter().flat_map(|n| match &n.kind {
+            Kind::Euclid(_, s) => s.as_slice(),
+            _ => &[],
+        });
+        let added = self.nodes.iter().flat_map(|n| &n.added);
+        written.chain(added).map(|n| n.expr).chain(steps.map(|s| s.expr)).filter_map(|e| e.curves)
+    }
+
+    /// Turns the `i`th knob to position `pos` (0–1).
+    pub fn turn(&mut self, i: usize, pos: f32) {
+        let Some(k) = self.knobs.get_mut(i) else { return };
+        let v = if k.spec.whole() {
+            k.spec.at(pos as f64)
+        } else {
+            k.spec.min + (k.spec.max - k.spec.min) * pos.clamp(0.0, 1.0)
+        };
+        if v == k.value {
+            return;
+        }
+        k.value = v;
+        let Node { kind, module, .. } = &mut self.nodes[k.node];
+        if let Kind::Euclid(lanes, _) = kind {
+            if let Some(l) = lanes.get_mut(k.lane) {
+                l.set(&k.key, v);
+            }
+            return;
+        }
+        if let Some(x) = module.params.get_mut(k.key.as_str()) {
+            *x = v;
+        }
+        match kind {
+            Kind::Turing(p, now) => {
+                let was = p.steps;
+                *p = turing::Params::of(module);
+                // (a new chance of change changes what comes, not what was)
+                if was != p.steps {
+                    now.now = None;
+                }
+            }
+            Kind::Chords(p, slots, voices) => {
+                *p = chords::Params::of(module);
+                for (v, x) in voices.iter_mut().zip(chords::voicings(p, slots)) {
+                    *v = x;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Forgets what it has played: the song is somewhere else now.
+    pub fn restart(&mut self) {
+        self.from = 0;
+        for n in &mut self.nodes {
+            if let Kind::Arp(trail) = &mut n.kind {
+                trail.clear();
+            }
+        }
+    }
+
+    /// The most notes it may play at once.
+    pub fn most(&self) -> usize {
+        self.room.capacity()
+    }
+
+    /// Calls `out` with the notes that start at clip ticks `a..b`, counted
+    /// on from the clip's first time round (`cycle` more times round are
+    /// behind it). With `begun`, those already sounding at `a` start there.
+    /// A note stops where the clip comes round.
+    pub fn play(&mut self, cycle: u64, a: i64, b: i64, begun: bool, mut out: impl FnMut(Note)) {
+        let len = self.len;
+        let (first, last) = (a.div_euclid(len), (b - 1).div_euclid(len));
+        for k in first.max(0)..=last {
+            if k > 0 && !self.looped {
+                break;
+            }
+            let zero = k * len;
+            let (from, to) = ((a - zero).max(0), (b - zero).min(len));
+            let cycle = cycle + k as u64;
+            let ask = Ask { len, cycle, stepped: None, clip: len };
+            let mut room = std::mem::take(&mut self.room);
+            room.clear();
+            self.ask(self.nodes.len() - 1, from, to, &ask, &mut room);
+            for n in &room {
+                let end = (n.start.0 + n.len.0).min(len);
+                let late = from - n.start.0;
+                if late > 0 && !(begun && k == first && end - from >= crate::CHASE_MIN) || !self.rolls(n, cycle) {
+                    continue;
+                }
+                let (start, expr) = if late > 0 { (from, n.expr.from(Ticks(late))) } else { (n.start.0, n.expr) };
+                out(Note { start: Ticks(zero + start), len: Ticks((end - start).max(1)), expr, ..*n });
+            }
+            self.room = room;
+        }
+    }
+
+    /// Does a clock step through an arp here, rather than through what the
+    /// modules play on the song's grid?
+    pub fn steps_arp(&self) -> bool {
+        self.arp.is_some()
+    }
+
+    /// What step `n` of a clock plays when it steps through an arp, at tick
+    /// `at` of the clip: notes from 0, a step being `step` long.
+    pub fn step(&mut self, cycle: u64, at: i64, n: u32, step: i64, mut out: impl FnMut(Note)) {
+        let Some(arp) = self.arp else { return };
+        if at >= self.len && !self.looped {
+            return;
+        }
+        let (cycle, at) = (cycle + at.div_euclid(self.len).max(0) as u64, at.rem_euclid(self.len));
+        let mut room = std::mem::take(&mut self.room);
+        room.clear();
+        // with nothing held the arp waits at its first step
+        let before = Ask { len: self.len, cycle, stepped: None, clip: self.len };
+        for i in 0..self.nodes[arp].inputs.len() {
+            self.ask(self.nodes[arp].inputs[i], at, at + 1, &before, &mut room);
+        }
+        if room.is_empty() || n < self.from {
+            self.from = n + room.is_empty() as u32;
+        }
+        if !room.is_empty() {
+            room.clear();
+            let k = (n - self.from) as i64;
+            let ask = Ask { len: i64::MAX / 4, stepped: Some(Stepped { arp, at }), ..before };
+            self.ask(self.nodes.len() - 1, k * step, (k + 1) * step, &ask, &mut room);
+            for n in room.iter().filter(|n| n.start.0 >= k * step) {
+                if self.rolls(n, turing::mix(cycle) ^ at as u64) {
+                    out(Note { start: Ticks(n.start.0 - k * step), ..*n });
+                }
+            }
+        }
+        self.room = room;
+    }
+
+    /// Does a note play this time, by its chance?
+    fn rolls(&self, n: &Note, cycle: u64) -> bool {
+        n.chance >= 1.0
+            || notefx::unit(self.dice ^ turing::mix(cycle), (n.start.0 as u64) << 7 | n.pitch as u64) < n.chance
+    }
+
+    /// Adds the notes of node `i` that sound in ticks `a..b` to `out`, by
+    /// start and pitch.
+    fn ask(&mut self, i: usize, a: i64, b: i64, ask: &Ask, out: &mut Vec<Note>) {
+        let base = out.len();
+        // what feeds an arp a clock steps through is heard where the clip is
+        let seed = turing::mix(self.nodes[i].dice ^ turing::mix(ask.cycle.wrapping_add(0x5eed)));
+        let inputs = self.nodes[i].inputs.len();
+        match &self.nodes[i].kind {
+            Kind::Thru | Kind::Each => {
+                let m = &self.nodes[i].module;
+                let (early, late) =
+                    if matches!(self.nodes[i].kind, Kind::Each) { notefx::reach(&m.kind) } else { (0, 0) };
+                for j in 0..inputs {
+                    self.ask(self.nodes[i].inputs[j], a - late, b + early, ask, out);
+                }
+                let Node { kind: Kind::Each, module, .. } = &self.nodes[i] else {
+                    return self.edit(i, a, b, base, out);
+                };
+                // what it makes goes after what it is given, then in its place
+                let given = out.len();
+                for j in base..given {
+                    let n = out[j];
+                    notefx::each(module, n, Ticks(ask.len), seed, &mut |n| {
+                        if sounds(&n, a, b) {
+                            push(out, n);
+                        }
+                    });
+                }
+                out.drain(base..given);
+            }
+            Kind::Arp(_) => self.arp(i, a, b, ask, seed, out),
+            Kind::Notes(..) | Kind::Euclid(..) | Kind::Turing(..) | Kind::Chords(..) => {
+                self.nodes[i].generate(a, b, ask, seed, out)
+            }
+        }
+        self.edit(i, a, b, base, out);
+    }
+
+    /// Takes out and puts in what was by hand, and puts the notes of node
+    /// `i` from `base` on in order.
+    fn edit(&self, i: usize, a: i64, b: i64, base: usize, out: &mut Vec<Note>) {
+        let Node { removed, added, .. } = &self.nodes[i];
+        let same = |n: &Note, x: &Note| (x.start, x.pitch) == (n.start, n.pitch);
+        if !removed.is_empty() || !added.is_empty() {
+            retain(out, base, |n| !removed.contains(&(n.start, n.pitch)) && !added.iter().any(|x| same(n, x)));
+            for n in added.iter().filter(|n| sounds(n, a, b)) {
+                push(out, *n);
+            }
+        }
+        tidy(out, base);
+    }
+
+    fn arp(&mut self, i: usize, a: i64, b: i64, ask: &Ask, seed: u64, out: &mut Vec<Note>) {
+        let stepped = ask.stepped.filter(|s| s.arp == i);
+        let base = out.len();
+        let rate = crate::spec::rate_ticks(self.nodes[i].module.params.get("rate").copied().unwrap_or(1.0));
+        let (long, upto) = (notefx::arp_len(&self.nodes[i].module).0, b.min(ask.len));
+        let mut t = (a - long + 1).max(0);
+        t += (rate - t % rate) % rate;
+        while t < upto {
+            let from = out.len();
+            let step = match stepped {
+                Some(s) => {
+                    let ask = Ask { len: ask.clip, stepped: None, ..*ask };
+                    self.held(i, s.at, &ask, out);
+                    Some((t / rate) as usize)
+                }
+                None => {
+                    let step = self.count(i, t, rate, ask, out);
+                    self.held(i, t, ask, out);
+                    step
+                }
+            };
+            let note = step.and_then(|n| notefx::arp_step(&self.nodes[i].module, &mut out[from..], t, n, seed));
+            out.truncate(from);
+            if let Some(n) = note.filter(|n| sounds(n, a, b)) {
+                push(out, n);
+            }
+            t += rate;
+        }
+        debug_assert!(out.len() >= base);
+    }
+
+    /// Adds what arp `i` has held at `t` to `out`.
+    fn held(&mut self, i: usize, t: i64, ask: &Ask, out: &mut Vec<Note>) {
+        for j in 0..self.nodes[i].inputs.len() {
+            self.ask(self.nodes[i].inputs[j], t, t + 1, ask, out);
+        }
+    }
+
+    /// The how manieth step since notes were held arp `i` plays at `t`:
+    /// one on from the step before, or counted back where it comes in.
+    fn count(&mut self, i: usize, t: i64, rate: i64, ask: &Ask, out: &mut Vec<Note>) -> Option<usize> {
+        /// Steps counted back at most: a whole number of most rounds.
+        const BACK: usize = 240;
+        let base = out.len();
+        let Kind::Arp(trail) = &mut self.nodes[i].kind else { return None };
+        if trail.cycle != ask.cycle {
+            trail.cycle = ask.cycle;
+            trail.clear();
+        }
+        if let Some(n) = trail.at(t) {
+            return n;
+        }
+        let before = trail.before(t);
+        let mut holds = |me: &mut Runner, t: i64| {
+            me.held(i, t, ask, out);
+            let any = out.len() > base;
+            out.truncate(base);
+            any
+        };
+        let n = if !holds(self, t) {
+            None
+        } else if let Some(n) = before {
+            Some(n.map_or(0, |n| n + 1))
+        } else {
+            let mut n = 0;
+            while n < BACK && t - (n as i64 + 1) * rate >= 0 && holds(self, t - (n as i64 + 1) * rate) {
+                n += 1;
+            }
+            Some(n)
+        };
+        if let Kind::Arp(trail) = &mut self.nodes[i].kind {
+            trail.put(t, n);
+        }
+        n
+    }
+}
+
+impl Node {
+    /// Gives it knobs that nothing else shares, so that setting one copies
+    /// nothing.
+    fn part(&mut self) {
+        self.module.params = self.module.params.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    }
+
+    /// The most notes it adds at once.
+    fn most(&self) -> usize {
+        let own = match &self.kind {
+            Kind::Notes(v, _) => most(v),
+            // (a step, its neighbours, and all they are cut into)
+            Kind::Euclid(l, _) => l.len() * 8 * (Step::MAX_RATCHET as usize + 1),
+            Kind::Turing(..) => 64,
+            Kind::Chords(..) => 1024,
+            Kind::Arp(_) => 64,
+            Kind::Each | Kind::Thru => 0,
+        };
+        own + most(&self.added)
+    }
+
+    /// The notes a generator plays in ticks `a..b`, in no order.
+    fn generate(&mut self, a: i64, b: i64, ask: &Ask, seed: u64, out: &mut Vec<Note>) {
+        let len = ask.len;
+        match &mut self.kind {
+            Kind::Notes(v, long) => {
+                let first = v.partition_point(|n| n.start.0 + *long <= a);
+                for n in v[first..].iter().take_while(|n| n.start.0 < b).filter(|n| sounds(n, a, b)) {
+                    push(out, *n);
+                }
+            }
+            Kind::Euclid(lanes, edits) => {
+                let base = out.len();
+                for (l, p) in lanes.iter().enumerate().filter(|(_, p)| !p.mute && p.rate.0 > 0) {
+                    let (l, rate) = (l as u16, p.rate.0);
+                    // (a step may start half a step early, with a grace
+                    // note before it, or a whole one late, and last one)
+                    let first = (a.div_euclid(rate) - 3).max(0) as usize;
+                    let last = ((b + euclid::FLAM.0).div_euclid(rate) + 1).max(0) as usize;
+                    for k in first..(last + 1).min(p.count(Ticks(len))) {
+                        let e = edits.binary_search_by_key(&(l, k as u32), |e| (e.lane, e.step)).ok();
+                        let st = p.step_state(p.hit(k), l, k, e.map(|i| &edits[i]));
+                        if st.on {
+                            p.step_notes(k, &st, Ticks(len), &mut |n| {
+                                if sounds(&n, a, b) {
+                                    push(out, n);
+                                }
+                            });
+                        }
+                    }
+                }
+                // the louder of two on the same pitch is first
+                out[base..].sort_unstable_by(|x, y| y.velocity.total_cmp(&x.velocity));
+            }
+            Kind::Turing(p, now) => {
+                let (rate, long) = (p.rate.0, p.note_len().0);
+                let seed = if p.reseed { seed } else { turing::mix(self.dice ^ turing::mix(0x5eed)) };
+                let first = ((a - long).div_euclid(rate) + 1).max(0) as usize;
+                for k in first.. {
+                    let start = k as i64 * rate;
+                    if start >= b.min(len) {
+                        break;
+                    }
+                    let s = p.read(&now.to(p, seed, k));
+                    let n = Note {
+                        start: Ticks(start),
+                        len: Ticks(long.min(len - start).max(1)),
+                        pitch: s.pitch,
+                        velocity: p.vel,
+                        chance: 1.0,
+                        expr: sat_doc::Expr::NONE,
+                    };
+                    if s.on && sounds(&n, a, b) {
+                        push(out, n);
+                    }
+                }
+            }
+            Kind::Chords(p, slots, voices) => {
+                chords::play(p, slots, voices, Ticks(len), (a, b), &mut |n| push(out, n));
+            }
+            Kind::Each | Kind::Arp(_) | Kind::Thru => {}
+        }
+    }
+}
+
+impl Turning {
+    /// The register at step `k`.
+    fn to(&mut self, p: &turing::Params, seed: u64, k: usize) -> turing::Register {
+        let (_, mut at, mut r) =
+            self.now.filter(|(s, at, _)| *s == seed && *at <= k).unwrap_or((seed, 0, p.register(seed)));
+        // (two bars of steps behind, as what comes after asks for them again)
+        let keep = k.saturating_sub(32);
+        while at < keep {
+            p.turn(&mut r);
+            at += 1;
+        }
+        self.now = Some((seed, at, r));
+        for _ in at..k {
+            p.turn(&mut r);
+        }
+        r
+    }
+}
+
+/// Adds `id` and what feeds it, and says which node it is.
+fn add(
+    doc: &Document,
+    clip: ClipId,
+    id: ModuleId,
+    ids: &mut Vec<ModuleId>,
+    nodes: &mut Vec<Node>,
+    depth: usize,
+) -> Option<usize> {
+    if let Some(i) = ids.iter().position(|m| *m == id) {
+        return Some(i);
+    }
+    let m = doc.modules.get(&id)?;
+    let module = macros::resolved(doc, m);
+    let pattern = doc.pattern(id, clip);
+    let mut inputs = Vec::new();
+    let kind = if notefx::is_processor(&m.kind) {
+        if depth >= crate::MAX_CHAIN {
+            return None;
+        }
+        for p in notefx::note_ins(&m.kind) {
+            let up = crate::upstream(doc, id, p.key);
+            inputs.extend(up.and_then(|u| add(doc, clip, u, ids, nodes, depth + 1)));
+        }
+        match m.kind.as_str() {
+            _ if doc.clips[&clip].thru.contains(&id) => Kind::Thru,
+            notefx::ARP => Kind::Arp(Trail::new()),
+            _ => Kind::Each,
+        }
+    } else if crate::generating(m) {
+        match m.kind.as_str() {
+            EUCLID => {
+                let mut steps: Vec<Step> = pattern.map(|p| p.steps.iter().copied().collect()).unwrap_or_default();
+                steps.sort_by_key(|s| (s.lane, s.step));
+                steps.dedup_by_key(|s| (s.lane, s.step));
+                Kind::Euclid(euclid::lanes(&module), steps)
+            }
+            TURING => Kind::Turing(turing::Params::of(&module), Turning::default()),
+            _ => {
+                let (p, slots) = (chords::Params::of(&module), chords::progression(doc, id, clip));
+                let voices = chords::voiced(&p, &slots);
+                Kind::Chords(p, slots, voices)
+            }
+        }
+    } else {
+        let mut v: Vec<Note> = pattern.map(|p| p.notes.iter().copied().collect()).unwrap_or_default();
+        crate::sort(&mut v);
+        let long = v.iter().map(|n| n.len.0).max().unwrap_or(0);
+        Kind::Notes(v, long)
+    };
+    let edits = pattern.map(|p| &p.overrides);
+    let mut added: Vec<Note> = edits.map(|o| o.added.iter().copied().collect()).unwrap_or_default();
+    crate::sort(&mut added);
+    nodes.push(Node {
+        kind,
+        module,
+        inputs,
+        dice: crate::dice_for(doc, id, clip),
+        removed: edits.map(|o| o.removed.iter().copied().collect()).unwrap_or_default(),
+        added,
+    });
+    ids.push(id);
+    Some(nodes.len() - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{add_module, euclid, live, patch};
+    use sat_doc::{Endpoint, History, ModRoute, ModRouteId, Op, Overrides, ParamTarget, PortRef};
+
+    /// A module's kind and what its knobs are at.
+    type Set<'a> = (&'a str, &'a [(&'a str, f32)]);
+
+    /// A clip of two bars fed by `kinds` in a row (the first a source).
+    fn chained(kinds: &[Set]) -> (History, Vec<ModuleId>, ClipId) {
+        let (mut h, first, clip) = crate::tests::setup(kinds[0].0);
+        let zone = h.doc().modules[&first].zone;
+        let mut ids = vec![first];
+        for (i, (kind, set)) in kinds.iter().enumerate() {
+            if i > 0 {
+                let (m, op) = add_module(h.doc(), zone, kind, (300.0 * i as f32, 0.0));
+                h.apply("add", [op]).unwrap();
+                let to = notefx::note_ins(kind).next().unwrap().key;
+                let ops = patch(h.doc(), &PortRef::new(ids[i - 1], "notes"), &PortRef::new(m, to), None).unwrap();
+                h.apply("cable", ops).unwrap();
+                ids.push(m);
+            }
+            let set = set.iter().map(|(k, v)| Op::SetValue {
+                target: ParamTarget::Module { module: ids[i], param: (*k).into() },
+                value: *v,
+            });
+            h.apply("set", set.collect::<Vec<_>>()).unwrap();
+        }
+        h.apply(
+            "long",
+            [Op::UpdateClip {
+                id: clip,
+                props: sat_doc::ClipProps { length: Some(Ticks(8 * PPQ)), ..Default::default() },
+            }],
+        )
+        .unwrap();
+        let track = h.doc().clips[&clip].track;
+        let ops = crate::play_ops(h.doc(), track, *ids.last().unwrap(), clip);
+        h.apply("play", ops).unwrap();
+        (h, ids, clip)
+    }
+
+    /// What it plays over the clip, asked about `step` ticks at a time.
+    fn ran(r: &mut Runner, cycle: u64, step: i64) -> Vec<Note> {
+        let mut out = Vec::new();
+        let mut a = 0;
+        while a < r.len {
+            r.play(cycle, a, (a + step).min(r.len), false, |n| out.push(n));
+            a += step;
+        }
+        out.sort_by_key(|n| (n.start, n.pitch));
+        out
+    }
+
+    #[test]
+    fn at_rest_it_plays_what_is_worked_out_ahead() {
+        let n = |at: i64, len: i64, pitch| Note {
+            start: Ticks(at),
+            len: Ticks(len),
+            pitch,
+            velocity: 0.6,
+            chance: 1.0,
+            expr: sat_doc::Expr::NONE,
+        };
+        let written = [n(0, 4000, 60), n(0, 900, 64), n(500, 3000, 67), n(3840, 3840, 62), n(7000, 700, 72)];
+        let gen_sets: [Set; 6] = [
+            (crate::PIANO_ROLL, &[]),
+            (EUCLID, &[("steps", 7.0), ("hits", 5.0), ("rot", 2.0), ("acc", 2.0), ("swing", 0.8), ("gate", 1.0)]),
+            (TURING, &[("change", 0.5), ("gate", 0.9), ("reseed", 1.0)]),
+            (chords::CHORD_BUILDER, &[("rhythm", 6.0), ("strum", 2.0), ("swing", 0.4), ("bass", 1.0)]),
+            (chords::CHORD_BUILDER, &[("rhythm", 9.0), ("gate", 1.0), ("swing", 0.6)]),
+            (chords::CHORD_BUILDER, &[("rhythm", 0.0)]),
+        ];
+        let tails: [&[Set]; 5] = [
+            &[],
+            &[(notefx::TRANSPOSE, &[("semis", 5.0)]), (notefx::SCALE, &[("shift", 2.0)])],
+            &[(notefx::CHORD, &[("strum", 3.0), ("inversion", 1.0)]), (notefx::VELOCITY, &[("random", 0.5)])],
+            &[(notefx::ARP, &[("mode", 2.0), ("octaves", 2.0), ("gate", 1.0)]), (notefx::GROOVE, &[("random", 0.5)])],
+            &[
+                (notefx::GROOVE, &[("quantize", 0.5)]),
+                (notefx::ARP, &[("mode", 3.0), ("rate", 0.0)]),
+                (notefx::CHORD, &[]),
+                (notefx::ARP, &[("mode", 1.0), ("rate", 2.0)]),
+            ],
+        ];
+        for head in gen_sets {
+            for tail in tails {
+                let all: Vec<_> = std::iter::once(head).chain(tail.iter().copied()).collect();
+                let (mut h, ids, clip) = chained(&all);
+                match head.0 {
+                    crate::PIANO_ROLL => {
+                        let notes = written.into_iter().collect();
+                        h.apply("notes", [Op::WritePattern { module: ids[0], clip, notes }]).unwrap();
+                    }
+                    EUCLID => {
+                        h.apply("ring", euclid::add_lane(h.doc(), ids[0], 55, 5).unwrap()).unwrap();
+                        let edit = Step { force: 1, ratchet: 3, flam: true, nudge: -0.4, ..Step::at(1, 4) };
+                        h.apply("step", euclid::set_step(h.doc(), ids[0], clip, edit)).unwrap();
+                    }
+                    chords::CHORD_BUILDER => {
+                        let chords = chords::lay_out(chords::preset(5), Ticks(8 * PPQ));
+                        h.apply("chords", [Op::WriteChords { module: ids[0], clip, chords }]).unwrap();
+                    }
+                    _ => {}
+                }
+                let source = *ids.last().unwrap();
+                let mut r = Runner::new(h.doc(), clip, source, &[]).unwrap();
+                for cycle in [0, 1] {
+                    let want: Vec<(i64, i64, u8, f32)> = crate::effective_notes_at(h.doc(), source, clip, cycle)
+                        .iter()
+                        .map(|n| (n.start.0, n.len.0.min(8 * PPQ - n.start.0).max(1), n.pitch, n.velocity))
+                        .collect();
+                    assert!(!want.is_empty(), "{all:?}");
+                    for step in [23, 960] {
+                        let got = ran(&mut r, cycle, step);
+                        let got: Vec<_> = got.iter().map(|n| (n.start.0, n.len.0, n.pitch, n.velocity)).collect();
+                        assert!(got == want, "{all:?} at {step}:\n{got:?}\n{want:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_knob_moves_as_finely_as_it_is_turned_and_there_are_as_many_as_there_are() {
+        let (mut h, ids, clip) = chained(&[(EUCLID, &[]), (notefx::ARP, &[("rate", 0.0)])]);
+        h.apply("ring", euclid::add_lane(h.doc(), ids[0], 55, 5).unwrap()).unwrap();
+        let track = h.doc().clips[&clip].track;
+        let ig = h.doc().tracks[&track].instrument_zone.unwrap();
+        let (lfo, op) = add_module(h.doc(), ig, crate::instrument::LFO, (0.0, 0.0));
+        h.apply("lfo", [op]).unwrap();
+        let zone = h.doc().modules[&ids[0]].zone;
+        let moved: Vec<(usize, &str)> =
+            ["note", "hits", "gate", "vel", "rot", "l1.note", "l1.hits", "l1.gate", "l1.vel"]
+                .into_iter()
+                .map(|k| (0, k))
+                .chain([(1, "gate"), (1, "mode"), (1, "octaves")])
+                .collect();
+        for (m, k) in &moved {
+            let id = ModRouteId::new();
+            let route = ModRoute::new(id, zone, PortRef::new(lfo, "out"), ids[*m], *k, 0.5);
+            h.apply("route", [Op::SetModRoute { id, route: Some(route) }]).unwrap();
+        }
+        let knobs = live::knobs(h.doc(), clip, ids[1]);
+        assert_eq!(knobs.len(), moved.len());
+        let mut r = Runner::new(h.doc(), clip, ids[1], &knobs).unwrap();
+        for (i, k) in knobs.iter().enumerate() {
+            r.turn(i, k.base);
+        }
+        let rest = ran(&mut r, 0, 30);
+        let gate = knobs.iter().position(|k| k.module == ids[1] && k.param == "gate").unwrap();
+        let mut lens: Vec<i64> = (0..60)
+            .map(|i| {
+                r.turn(gate, 0.1 + i as f32 / 100.0);
+                ran(&mut r, 0, 960)[0].len.0
+            })
+            .collect();
+        lens.dedup();
+        assert!(lens.len() > 50, "every position is its own length");
+        r.turn(gate, knobs[gate].base);
+        let last = knobs.iter().position(|k| k.param == "l1.note").unwrap();
+        r.turn(last, 1.0);
+        assert_ne!(ran(&mut r, 0, 30), rest);
+    }
+
+    #[test]
+    fn notes_edited_by_hand_and_ones_under_way_are_heard() {
+        let (mut h, ids, clip) = chained(&[(EUCLID, &[("hits", 4.0), ("gate", 1.0)])]);
+        let first = crate::effective_notes(h.doc(), ids[0], clip)[0];
+        let add = Note { start: Ticks(100), len: Ticks(2000), pitch: 90, ..first };
+        let overrides = Overrides { removed: im::ordset![(first.start, first.pitch)], added: im::vector![add] };
+        h.apply("none", [Op::WritePattern { module: ids[0], clip, notes: im::vector![] }]).unwrap();
+        h.apply("edit", [Op::SetOverrides { module: ids[0], clip, overrides }]).unwrap();
+        let mut r = Runner::new(h.doc(), clip, ids[0], &[]).unwrap();
+        let all = ran(&mut r, 0, 50);
+        assert_eq!((all[0].start, all[0].pitch), (add.start, 90));
+        let mut begun = Vec::new();
+        r.play(0, 600, 610, true, |n| begun.push((n.start.0, n.len.0, n.pitch)));
+        assert_eq!(begun, [(600, 1500, 90)]);
+        r.play(0, 600, 610, false, |_| panic!("nothing starts here"));
+        assert!(!h.doc().cables.values().any(|k| k.to == Endpoint::Port(PortRef::new(ids[0], "in"))));
+    }
+}

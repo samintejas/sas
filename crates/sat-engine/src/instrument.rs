@@ -26,8 +26,9 @@ use crate::bits::Bits;
 use crate::control::{self, is_control};
 use crate::latency::Line;
 use crate::plugged::{Late, Plugged};
+use crate::running::LivePart;
 use crate::sampler::{Sample, Sampler};
-use crate::sequencer::{Clocked, Cue, Sequencer, SessionClip};
+use crate::sequencer::{Clocked, Cue, LOOK, Sequencer, SessionClip};
 use crate::synth::NoteEvent;
 use crate::touch::{Touch, TouchCurves};
 use crate::transport::Transport;
@@ -902,9 +903,6 @@ pub struct Instrument {
     knob_tap: Option<Arc<ModTap>>,
     /// What the clock inputs of the track's sources hear.
     clocks: Box<[ClockIn]>,
-    /// The setting of each set of them (see [`LiveKnob::set`]), as last
-    /// read: a live note plays if its bit is set.
-    settings: Box<[u8]>,
     /// Where the song is, running on while it is stopped.
     song: Transport,
     /// Layers playing next to a patch (see [`Instrument::with_beside`]).
@@ -929,25 +927,13 @@ pub struct Pull {
 }
 
 /// A knob of the track's note modules moved by signals of its control
-/// patch. The compiler works out each note the
-/// modules could play, at each setting the knob can reach, and marks the
-/// note with the settings that play it ([`NoteEvent::live`]); the
-/// instrument reads the knob when a note starts and plays the note only at
-/// a setting that plays it.
+/// patch: [`LiveNotes`](crate::LiveNotes) read it as their notes start.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveKnob {
     /// What moves it, added together.
     pub pulls: Vec<Pull>,
     /// The knob's own position, 0–1.
     pub base: f32,
-    /// Knob positions between its levels, rising: the level is how many
-    /// are at or below the position.
-    pub edges: Vec<f32>,
-    /// Setting = Σ level × stride.
-    pub stride: u16,
-    /// The knobs that make one setting together: those behind one source
-    /// (and its like in other clips). A note names its own ([`NoteEvent::set`]).
-    pub set: u16,
 }
 
 impl LiveKnob {
@@ -957,33 +943,57 @@ impl LiveKnob {
         let pull = |p: &Pull| p.depth * (read(p.reg, 0.0) * p.scale + p.offset) * read(p.via, 1.0);
         (self.base + self.pulls.iter().map(pull).sum::<f32>()).clamp(0.0, 1.0)
     }
+}
 
-    /// Its level at position `pos`.
-    pub fn level(&self, pos: f32) -> usize {
-        self.edges.iter().take_while(|e| pos >= **e).count()
+/// What the registers that move live knobs held over a block, every
+/// [`LOOK`] samples.
+#[derive(Debug, Clone, Default)]
+struct Track {
+    regs: Vec<Reg>,
+    /// A row of them for each time.
+    was: Vec<f32>,
+    /// How far into its [`LOOK`] samples the block started.
+    into: usize,
+}
+
+impl Track {
+    fn new(knobs: &[LiveKnob], max_block: usize) -> Track {
+        let pulls = knobs.iter().flat_map(|k| &k.pulls);
+        let mut regs: Vec<Reg> = pulls.flat_map(|p| [p.reg, p.via]).filter(|r| *r != NONE).collect();
+        regs.sort_unstable();
+        regs.dedup();
+        let was = vec![0.0; regs.len() * (max_block / LOOK as usize + 2)];
+        Track { regs, was, into: 0 }
+    }
+
+    /// Notes what they hold in samples `k0..k0 + n` of a block.
+    fn note(&mut self, sc: &Scratch, k0: usize, n: usize) {
+        if self.regs.is_empty() {
+            return;
+        }
+        const EACH: usize = LOOK as usize;
+        let first = (EACH - self.into) % EACH;
+        let on = (k0..k0 + n).filter(|k| *k == 0 || (*k >= first && (*k - first) % EACH == 0));
+        for k in on {
+            let row = (k + self.into) / EACH;
+            let to = self.was.chunks_exact_mut(self.regs.len()).nth(row);
+            for (x, r) in to.into_iter().flatten().zip(&self.regs) {
+                *x = reg_at(sc, *r, k - k0, 0.0);
+            }
+        }
+    }
+
+    /// What register `r` held at sample `k` of the block.
+    fn at(&self, r: Reg, k: usize, none: f32) -> f32 {
+        let Ok(i) = self.regs.binary_search(&r) else { return none };
+        self.was.get((k + self.into) / LOOK as usize * self.regs.len() + i).copied().unwrap_or(none)
     }
 }
 
-/// The setting of each set of `knobs`, with control registers read from
-/// `ctl`, into `out`; `tap` shows where the knobs are.
-fn read_settings(knobs: &[LiveKnob], ctl: Option<&Control>, tap: Option<&ModTap>, out: &mut [u8]) {
-    out.fill(0);
-    let Some(c) = ctl else { return };
-    for (i, k) in knobs.iter().enumerate() {
-        let pos = k.pos(|r, none| reg_at(&c.sc, r, c.last, none));
-        if let Some(t) = tap {
-            t.set(i, 0, pos);
-        }
-        if let Some(s) = out.get_mut(k.set as usize) {
-            let level = k.level(pos) * k.stride as usize;
-            *s = (*s as usize + level).min(crate::Live::SETTINGS - 1) as u8;
-        }
-    }
-}
-
-/// Does a live note play at these settings?
-fn plays(e: &NoteEvent, settings: &[u8]) -> bool {
-    e.live.is_none() || e.live.has(settings.get(e.set as usize).copied().unwrap_or(0) as usize)
+/// Where live knob `i` is at sample `k` of the block.
+fn knob_at(knobs: &[LiveKnob], ctl: Option<&Control>, i: usize, k: usize) -> f32 {
+    let Some(knob) = knobs.get(i) else { return 0.0 };
+    ctl.map_or(knob.base, |c| knob.pos(|r, none| c.track.at(r, k, none)))
 }
 
 /// What a source's clock (or reset) input hears.
@@ -1079,7 +1089,7 @@ pub struct Control {
     pulses: Box<[(u32, u16, u8)]>,
     np: usize,
     /// The last sample of the last stretch run (where registers are read).
-    last: usize,
+    track: Track,
 }
 
 impl Control {
@@ -1111,7 +1121,7 @@ impl Control {
             clocks,
             pulses: vec![(0, 0, 0); inputs * (max_block / 2 + 1)].into(),
             np: 0,
-            last: 0,
+            track: Track::default(),
         }
     }
 
@@ -1135,7 +1145,7 @@ impl Control {
                 }
             }
             self.voice.active = true;
-            self.last = n - 1;
+            self.track.note(&self.sc, k0, n);
             for (k, c) in (0..n).flat_map(|k| (0..self.clocks.len()).map(move |c| (k, c))) {
                 for input in [1, 0] {
                     let Some(r) = self.clocks[c].reg(input) else { continue };
@@ -1302,7 +1312,6 @@ impl Instrument {
             knobs: Box::default(),
             knob_tap: None,
             clocks: Box::default(),
-            settings: Box::default(),
             song: Transport::default(),
             beside: None,
             hold: None,
@@ -1355,7 +1364,8 @@ impl Instrument {
         sanitize(&mut patch);
         let on_reg = |c: &ClockIn| c.reg(0).is_some() || c.reg(1).is_some();
         let clocks = if self.clocks.iter().any(on_reg) { self.clocks.to_vec() } else { Vec::new() };
-        let c = Control::new(patch, clocks, max_block);
+        let mut c = Control::new(patch, clocks, max_block);
+        c.track = Track::new(&self.knobs, max_block);
         self.ctl = (c.gate != NONE || !self.knobs.is_empty() || !c.clocks.is_empty()).then(|| Box::new(c));
         self
     }
@@ -1369,13 +1379,18 @@ impl Instrument {
         self.with_lanes()
     }
 
+    /// The same instrument with what is worked out as the arrangement plays
+    /// (session clips bring their own).
+    pub fn with_live(mut self, parts: Vec<LivePart>) -> Instrument {
+        self.seq.set_live(parts);
+        self.with_lanes()
+    }
+
     /// The same instrument with live knobs, moved by the control patch
     /// given after (see [`Instrument::with_control`]), which show where they
     /// are in `tap`.
     pub fn with_knobs(mut self, knobs: Vec<LiveKnob>, tap: Arc<ModTap>) -> Instrument {
         self.knob_tap = (!knobs.is_empty()).then_some(tap);
-        let sets = knobs.iter().map(|k| k.set as usize + 1).max().unwrap_or(0);
-        self.settings = vec![0; sets].into();
         self.knobs = knobs.into_boxed_slice();
         self
     }
@@ -1646,9 +1661,6 @@ impl Instrument {
 
     pub(crate) fn adopt(&mut self, old: &mut Instrument) {
         self.clock = old.clock;
-        for (s, was) in self.settings.iter_mut().zip(&old.settings) {
-            *s = *was;
-        }
         self.song = old.song;
         self.seq.adopt(&old.seq);
         if let (Some(c), Some(o)) = (self.ctl.as_deref_mut(), old.ctl.as_deref_mut()) {
@@ -2162,14 +2174,17 @@ impl Instrument {
         }
         // a patch runs a block at a time between the notes that start in
         // it (and the control lane notes that end in it)
-        // live knobs are read where the last block left them
-        read_settings(&self.knobs, self.ctl.as_deref(), self.knob_tap.as_deref(), &mut self.settings);
+        if let Some(c) = self.ctl.as_deref_mut() {
+            c.track.into = pos.unwrap_or(0).rem_euclid(LOOK) as usize;
+        }
+        if let Some(tap) = &self.knob_tap {
+            (0..self.knobs.len()).for_each(|i| tap.set(i, 0, knob_at(&self.knobs, self.ctl.as_deref(), i, 0)));
+        }
         if let Engine::Patch(voices) = &self.engine
             && voices.0.blockwise()
         {
-            let Instrument { seq, clock, engine, curves, lanes, ctl, settings, clocks, beside, hold, .. } = self;
+            let Instrument { seq, clock, engine, curves, lanes, ctl, knobs, clocks, beside, hold, .. } = self;
             let curves = &**curves;
-            let settings = &**settings;
             if let (Some(c), Some(_)) = (ctl.as_deref_mut(), pos) {
                 c.run(sr, len, &lanes.now, &now);
             }
@@ -2218,7 +2233,7 @@ impl Instrument {
                 }
                 let mut touched = false;
                 clock_ticks(seq, ctl.as_deref(), &mut pulse, k);
-                seq.step(t, |c| {
+                seq.step(t, &|i| knob_at(knobs, ctl.as_deref(), i, k), |c| {
                     if from < k {
                         run(beside, from, k);
                         from = k;
@@ -2231,7 +2246,6 @@ impl Instrument {
                             bank.set_cv(&lanes.now);
                             touched = true;
                         }
-                        Cue::Start(ev) if !plays(ev, settings) => {}
                         Cue::Start(ev) if ev.lane > 0 => {
                             lanes.start(ev, t);
                             bank.set_cv(&lanes.now);
@@ -2267,9 +2281,8 @@ impl Instrument {
         // the drum rack, the sampler, the 808 and a patch with feedback run
         // a stretch at a time too, between the notes that start in it (and
         // those its control patch plays)
-        let Instrument { seq, clock, engine, curves, lanes, ctl, settings, clocks, .. } = self;
+        let Instrument { seq, clock, engine, curves, lanes, ctl, knobs, clocks, .. } = self;
         let curves = &**curves;
-        let settings = &**settings;
         if let (Some(c), Some(_)) = (ctl.as_deref_mut(), pos) {
             c.run(sr, len, &lanes.now, &now);
         }
@@ -2300,7 +2313,7 @@ impl Instrument {
             }
             let mut touched = false;
             clock_ticks(seq, ctl.as_deref(), &mut pulse, k);
-            seq.step(t, |c| {
+            seq.step(t, &|i| knob_at(knobs, ctl.as_deref(), i, k), |c| {
                 if from < k {
                     run_native(engine, curves, sr, out, off + from, k - from);
                     from = k;
@@ -2312,7 +2325,6 @@ impl Instrument {
                         set_cv(engine, &lanes.now);
                         touched = true;
                     }
-                    Cue::Start(e) if !plays(e, settings) => {}
                     Cue::Start(e) if e.lane > 0 => {
                         lanes.start(e, t);
                         set_cv(engine, &lanes.now);
@@ -4306,8 +4318,6 @@ mod tests {
                 },
                 lane: 0,
                 feed: 0,
-                live: Default::default(),
-                set: 0,
                 curves: 0,
                 into: 0,
             })
@@ -4744,8 +4754,6 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed: 0,
-            live: Default::default(),
-            set: 0,
             curves: 0,
             into: 0,
         }];
@@ -4774,8 +4782,6 @@ mod tests {
                 expr: crate::NoteExpr::NONE,
                 lane: 0,
                 feed: 0,
-                live: Default::default(),
-                set: 0,
                 curves: 0,
                 into: 0,
             })
@@ -4804,8 +4810,6 @@ mod tests {
                 expr: crate::NoteExpr::NONE,
                 lane: 0,
                 feed: 0,
-                live: Default::default(),
-                set: 0,
                 curves: 0,
                 into: 0,
             }]
@@ -4861,8 +4865,6 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed: 0,
-            live: Default::default(),
-            set: 0,
             curves: 0,
             into: 0,
         }];
@@ -5016,8 +5018,6 @@ mod tests {
                 expr: crate::NoteExpr::NONE,
                 lane: 0,
                 feed: 0,
-                live: Default::default(),
-                set: 0,
                 curves: 0,
                 into: 0,
             },
@@ -5029,8 +5029,6 @@ mod tests {
                 expr: crate::NoteExpr::NONE,
                 lane: 0,
                 feed: 0,
-                live: Default::default(),
-                set: 0,
                 curves: 0,
                 into: 0,
             },
@@ -5042,8 +5040,6 @@ mod tests {
                 expr: crate::NoteExpr::NONE,
                 lane: 0,
                 feed: 0,
-                live: Default::default(),
-                set: 0,
                 curves: 0,
                 into: 0,
             },
@@ -5088,33 +5084,17 @@ mod tests {
     }
 
     #[test]
-    fn live_notes_play_at_their_settings_only() {
-        let edges = vec![0.25, 0.75];
+    fn signals_on_a_live_knob_add_up() {
         let pull = |depth, via| Pull { reg: 0, depth, scale: 1.0, offset: 0.0, via };
-        let knob = |pulls| LiveKnob { pulls, base: 0.0, edges: edges.clone(), stride: 1, set: 1 };
-        let k = knob(vec![pull(1.0, NONE)]);
-        assert_eq!((k.level(0.0), k.level(0.5), k.level(0.9)), (0, 1, 2));
-        // two signals add up, one of them scaled by a third
+        let knob = |pulls| LiveKnob { pulls, base: 0.0 };
+        // (the second scales the first)
         let regs = [0.5f32, 0.25];
         let read = |r: Reg, none: f32| regs.get(r as usize).copied().unwrap_or(none);
-        assert_eq!(k.pos(read), 0.5);
+        assert_eq!(knob(vec![pull(1.0, NONE)]).pos(read), 0.5);
         assert_eq!(knob(vec![pull(1.0, NONE), pull(0.4, 1)]).pos(read), 0.55);
         assert_eq!(knob(vec![pull(-1.0, NONE)]).pos(read), 0.0);
-        let e = |at: &[usize]| {
-            let mut live = crate::Live::default();
-            at.iter().for_each(|i| live.add(*i));
-            NoteEvent { live, ..NoteEvent::new(0, 10, 60, 1.0) }
-        };
-        assert!(plays(&e(&[]), &[5]), "an ordinary note always plays");
-        assert!(plays(&e(&[1]), &[1]) && !plays(&e(&[1]), &[0]) && !plays(&e(&[1]), &[2]));
-        assert!(plays(&e(&[1, 200]), &[200]) && !plays(&e(&[1, 200]), &[72]));
-        // each clip's knobs have a setting of their own
-        let of = |set| NoteEvent { set, ..e(&[1]) };
-        assert!(!plays(&of(0), &[0, 1]) && plays(&of(1), &[0, 1]));
-        // no control patch: the knobs sit at their own setting
-        let mut set = [7, 7];
-        read_settings(&[k], None, None, &mut set);
-        assert_eq!(set, [0, 0]);
+        // no control patch: a knob sits where it is set
+        assert_eq!(knob_at(&[LiveKnob { pulls: vec![pull(1.0, NONE)], base: 0.3 }], None, 0, 0), 0.3);
     }
 
     #[test]
@@ -5128,8 +5108,6 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed,
-            live: Default::default(),
-            set: 0,
             curves: 0,
             into: 0,
         };
@@ -5167,8 +5145,6 @@ mod tests {
                 expr: crate::NoteExpr::NONE,
                 lane: 0,
                 feed: 0,
-                live: Default::default(),
-                set: 0,
                 curves: 0,
                 into: 0,
             }]
@@ -5204,8 +5180,6 @@ mod tests {
                 expr: wide,
                 lane: 0,
                 feed: 0,
-                live: Default::default(),
-                set: 0,
                 curves: 0,
                 into: 0,
             })
@@ -5226,8 +5200,6 @@ mod tests {
                 expr: wide,
                 lane: 0,
                 feed: 0,
-                live: Default::default(),
-                set: 0,
                 curves: 0,
                 into: 0,
             })
@@ -5244,8 +5216,6 @@ mod tests {
                 expr: left,
                 lane: 0,
                 feed: 0,
-                live: Default::default(),
-                set: 0,
                 curves: 0,
                 into: 0,
             }],

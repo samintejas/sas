@@ -287,7 +287,7 @@ fn is_drums(doc: &Document, t: TrackId) -> bool {
 
 /// The notes `p` plays, as they are with the track's live knobs at rest.
 fn heard(doc: &Document, p: &Placement) -> Vec<TimelineNote> {
-    sat_compile::placement_notes(doc, p).into_iter().filter(|n| n.live.is_none() || n.live.has(0)).collect()
+    sat_compile::placement_notes(doc, p)
 }
 
 fn file(tracks: Vec<Track<'_>>) -> Result<Vec<u8>, String> {

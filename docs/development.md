@@ -121,13 +121,12 @@ swing. A chord plays live while held (and with write on, is added or replaces
 the selected chord); keys 1 to 7 play the triads, with shift the sevenths,
 with alt the borrowed chords and with both the ninths. The clip's settings
 write its chords down in a piano roll as notes.
-Any signal moves any knob or choice of a note module (`sat_modules::live`).
-Notes are still worked out ahead of time: the compiler works them out at each
-setting the modulated knobs can take, and the engine reads the signals as each
-note starts and plays the notes of the setting they are at. One source and what
-it feeds has up to 8 such knobs and 256 settings, shared between them, so many
-modulated knobs take coarser steps. Pattern shapes such as rings, steps and
-progressions are not knobs and stay fixed.
+Any signal moves any knob or choice of a note module. Notes are worked out
+ahead of time as long as nothing does. Once a signal moves a knob behind a
+source, the modules behind it run with the song instead (`sat_modules::run`,
+called by the engine through its `LiveNotes`): every 32 samples they work out
+which notes start, with each knob where its signals have it then, however many
+knobs there are. With the knobs at rest they play what is worked out ahead.
 Phase 4 (instrument + fx grids) is done: each track's instrument grid is a
 patchable voice (note in, vco, noise, mixer, filter, adsr, vca, lfo, voice out,
 ring mod, wavefolder, and control utilities: cv mix, attenuverter, quantizer,
