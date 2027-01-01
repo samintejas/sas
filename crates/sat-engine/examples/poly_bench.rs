@@ -61,8 +61,6 @@ fn notes(n: usize, frames: usize) -> Vec<NoteEvent> {
             expr: NoteExpr::NONE,
             lane: 0,
             feed: 0,
-            live: Default::default(),
-            set: 0,
             curves: 0,
             into: 0,
         })

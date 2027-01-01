@@ -8,6 +8,7 @@
 //! clip has been launched the track follows the session, even after the
 //! clip stops, until [`crate::Command::BackToArrangement`].
 
+use crate::running::{LivePart, Running};
 use crate::synth::NoteEvent;
 
 /// When a launch takes effect, and where the clip then is.
@@ -39,7 +40,7 @@ impl LaunchAt {
 }
 
 /// A clip a track can launch: its notes relative to the clip start.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct SessionClip {
     /// Stable key (from the document's clip id), so launches survive recompiles.
     pub key: u64,
@@ -56,6 +57,8 @@ pub struct SessionClip {
     /// What a clock plays while the clip does, counted from its start,
     /// through all the passes.
     pub clocked: Vec<Clocked>,
+    /// What is worked out as it plays, from its start.
+    pub live: Vec<LivePart>,
 }
 
 impl SessionClip {
@@ -69,6 +72,12 @@ impl SessionClip {
             return Some((rel + first).rem_euclid(all));
         }
         (0..self.len).contains(&rel).then(|| first.rem_euclid(all) + rel)
+    }
+
+    /// Which pass through it sample `t` is in, launched as `p`.
+    fn pass(&self, t: i64, p: Playing) -> u64 {
+        let round = if self.looped { (t - p.start).div_euclid(self.len) } else { 0 };
+        (p.pass as i64 + round).max(0) as u64
     }
 }
 
@@ -85,7 +94,7 @@ struct Playing {
 
 /// Notes a clock plays rather than the song: a row of steps, one for each
 /// pulse, round and round, while the position is in `from..until`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Clocked {
     /// Where it plays, in samples.
     pub from: i64,
@@ -102,7 +111,12 @@ pub struct Clocked {
     pub step: f32,
     /// The notes by step, each starting `at` samples into its step.
     pub notes: Vec<(u32, NoteEvent)>,
+    /// What works the steps out as they come, in place of `notes`.
+    pub live: Option<Running>,
 }
+
+/// Samples of live notes worked out at a time.
+pub(crate) const LOOK: i64 = 32;
 
 /// Room for notes waiting for their place inside a step, on top of
 /// [`STEPS_AHEAD`] times what the clocks' fullest steps have.
@@ -166,6 +180,12 @@ pub(crate) struct Sequencer {
     waiting: Box<[Option<(i64, NoteEvent)>]>,
     /// The first sample a waiting note is due.
     due: Option<i64>,
+    /// What is worked out as the arrangement plays.
+    live: Vec<LivePart>,
+    /// Live notes are worked out up to here.
+    told: Option<i64>,
+    /// A clip was just launched.
+    fresh: bool,
     /// The node was just replaced: the counts carry on over the gap.
     carry: bool,
 }
@@ -179,7 +199,16 @@ fn tidy(parts: &mut Vec<Clocked>) {
 }
 
 fn sort(events: &mut [NoteEvent]) {
-    events.sort_by(|a, b| a.at.cmp(&b.at).then(a.pitch.cmp(&b.pitch)));
+    // (control lanes first: what a note reads is there when it starts)
+    events.sort_by_key(|e| (e.at, e.lane == 0, e.pitch));
+}
+
+/// Has `e` wait for sample `at`.
+fn wait(waiting: &mut [Option<(i64, NoteEvent)>], due: &mut Option<i64>, at: i64, e: NoteEvent) {
+    if let Some(slot) = waiting.iter_mut().find(|s| s.is_none()) {
+        *slot = Some((at, e));
+        *due = Some(due.map_or(at, |n| n.min(at)));
+    }
 }
 
 impl Sequencer {
@@ -211,15 +240,35 @@ impl Sequencer {
             }
         }
         self.counts = vec![Count::default(); clocks].into();
-        self.waiting =
-            vec![None; if clocks == 0 { 0 } else { WAITING + STEPS_AHEAD * full.iter().sum::<usize>() }].into();
+        let live = self.clips.iter().flat_map(|c| &c.live).chain(&self.live).map(|l| &l.notes);
+        let live = live.chain(parts().filter_map(|p| p.live.as_ref())).map(|r| r.0.most()).max();
+        let steps = STEPS_AHEAD * full.iter().sum::<usize>();
+        let room = if clocks == 0 && live.is_none() { 0 } else { WAITING + steps + STEPS_AHEAD * live.unwrap_or(0) };
+        self.waiting = vec![None; room].into();
     }
 
     /// Control lanes its notes play on.
     pub(crate) fn lanes(&self) -> usize {
         let clocked = self.clips.iter().flat_map(|c| &c.clocked).chain(&self.clocked);
+        let live = self.clips.iter().flat_map(|c| &c.live).chain(&self.live).map(|l| &l.notes);
+        let live = live.chain(clocked.clone().filter_map(|p| p.live.as_ref())).map(|r| r.0.lane());
         let notes = self.events.iter().chain(self.clips.iter().flat_map(|c| &c.events));
-        notes.chain(clocked.flat_map(|p| p.notes.iter().map(|(_, e)| e))).map(|e| e.lane as usize).max().unwrap_or(0)
+        let notes = notes.chain(clocked.flat_map(|p| p.notes.iter().map(|(_, e)| e))).map(|e| e.lane);
+        notes.chain(live).max().unwrap_or(0) as usize
+    }
+
+    /// What is worked out as the arrangement plays.
+    pub(crate) fn set_live(&mut self, parts: Vec<LivePart>) {
+        self.live = parts;
+        self.make_room();
+    }
+
+    /// Everything that is worked out as it plays.
+    fn running(&mut self) -> impl Iterator<Item = &mut Running> {
+        let clips = self.clips.iter_mut().map(|c| (&mut c.live, &mut c.clocked));
+        clips.chain([(&mut self.live, &mut self.clocked)]).flat_map(|(live, clocked)| {
+            live.iter_mut().map(|l| &mut l.notes).chain(clocked.iter_mut().filter_map(|p| p.live.as_mut()))
+        })
     }
 
     /// What the clocks play in the arrangement.
@@ -274,6 +323,7 @@ impl Sequencer {
             *slot = *o;
             self.due = o.map(|(d, _)| self.due.map_or(d, |n| n.min(d)));
         }
+        (self.told, self.fresh) = (old.told, old.fresh);
         self.carry = true;
     }
 
@@ -313,6 +363,7 @@ impl Sequencer {
                 *t -= by;
             }
             self.due = self.due.map(|t| t - by);
+            self.told = self.told.map(|t| t - by);
         }
     }
 
@@ -360,6 +411,8 @@ impl Sequencer {
         if self.starts(pos) {
             self.counts.fill(Count::default());
             self.drop_waiting();
+            self.told = None;
+            self.running().for_each(|r| r.0.jump());
         }
         self.carry = false;
         if let Some(t0) = pos
@@ -374,38 +427,84 @@ impl Sequencer {
     }
 
     /// Calls `cue` with what happens at sample `t`: a cut when a launch or
-    /// stop takes effect, then every note that starts.
-    pub(crate) fn step(&mut self, t: i64, mut cue: impl FnMut(Cue<'_>)) {
+    /// stop takes effect, then every note that starts. `knob` says where the
+    /// live knobs are.
+    pub(crate) fn step(&mut self, t: i64, knob: &dyn Fn(usize) -> f32, mut cue: impl FnMut(Cue<'_>)) {
+        self.on_launch(t, &mut cue);
+        if self.told.is_none_or(|u| u <= t) {
+            self.look(t, knob);
+        }
+        self.on_time(t, true, &mut cue);
         self.on_grid(t, &mut cue);
         if self.ticked {
             self.ticked = false;
-            self.on_pulse(t, &mut cue);
+            self.on_pulse(t, knob, &mut cue);
         }
-        if self.due.is_some_and(|d| d <= t) {
-            let mut next: Option<i64> = None;
-            for slot in &mut self.waiting {
-                match slot {
-                    Some((d, e)) if *d <= t => {
-                        cue(Cue::Start(e));
-                        *slot = None;
-                    }
-                    Some((d, _)) => next = Some(next.map_or(*d, |n| n.min(*d))),
-                    None => {}
+        self.on_time(t, false, &mut cue);
+    }
+
+    /// The waiting notes that are due, those of the control lanes only with
+    /// `lanes`.
+    fn on_time(&mut self, t: i64, lanes: bool, cue: &mut impl FnMut(Cue<'_>)) {
+        if self.due.is_none_or(|d| d > t) {
+            return;
+        }
+        let mut next: Option<i64> = None;
+        for slot in &mut self.waiting {
+            match slot {
+                Some((d, e)) if *d <= t && (!lanes || e.lane > 0) => {
+                    cue(Cue::Start(e));
+                    *slot = None;
+                }
+                Some((d, _)) => next = Some(next.map_or(*d, |n| n.min(*d))),
+                None => {}
+            }
+        }
+        self.due = next;
+    }
+
+    /// Works out the live notes that start from sample `t` on, up to where
+    /// it looks next, and has them wait for their time.
+    fn look(&mut self, t: i64, knob: &dyn Fn(usize) -> f32) {
+        let mut to = t - t.rem_euclid(LOOK) + LOOK;
+        let fresh = std::mem::take(&mut self.fresh);
+        let (waiting, due) = (&mut self.waiting, &mut self.due);
+        match (self.session, self.playing) {
+            (false, _) => {
+                for p in self.live.iter_mut().filter(|p| p.from < to && p.until > t) {
+                    let from = p.from.max(t);
+                    let mut out = |e: NoteEvent| wait(waiting, due, e.at, e);
+                    p.notes.0.play(knob, 0, from, to.min(p.until), from == p.from, &mut out);
                 }
             }
-            self.due = next;
+            (true, Some(p)) => {
+                let c = &mut self.clips[p.clip];
+                let rel = if c.looped { (t - p.start).rem_euclid(c.len) } else { t - p.start };
+                let cycle = c.pass(t, p);
+                if (0..c.len).contains(&rel) {
+                    to = to.min(t + c.len - rel);
+                    for p in &mut c.live {
+                        let mut out = |e: NoteEvent| wait(waiting, due, t + e.at - rel, e);
+                        p.notes.0.play(knob, cycle, rel, rel + to - t, fresh || rel == 0, &mut out);
+                    }
+                }
+            }
+            (true, None) => {}
         }
+        self.told = Some(to);
     }
 
     /// The steps the clocks with a pulse this sample play.
-    fn on_pulse(&mut self, t: i64, cue: &mut impl FnMut(Cue<'_>)) {
+    fn on_pulse(&mut self, t: i64, knob: &dyn Fn(usize) -> f32, cue: &mut impl FnMut(Cue<'_>)) {
         // where the parts are counted from: the song, or the playing clip
-        let (parts, at, first) = match (self.session, self.playing) {
-            (false, _) => (&self.clocked, t, 0),
+        let (parts, at, first, cycle) = match (self.session, self.playing) {
+            (false, _) => (&mut self.clocked, t, 0, 0),
             (true, Some(p)) => {
-                let c = &self.clips[p.clip];
+                let c = &mut self.clips[p.clip];
                 let Some(at) = c.at(t, p) else { return self.quiet() };
-                (&c.clocked, at, c.len * (p.pass % c.passes) as i64)
+                // (the passes of whole rounds are behind `at`)
+                let cycle = c.pass(t, p) - (at / c.len) as u64;
+                (&mut c.clocked, at, c.len * (p.pass % c.passes) as i64, cycle)
             }
             (true, None) => return self.quiet(),
         };
@@ -419,7 +518,11 @@ impl Sequencer {
             let gap = c.last.map(|l| t - l).filter(|g| (1..SLOWEST).contains(g));
             c.last = Some(t);
             let mut counted = false;
-            for p in parts.iter().filter(|p| p.clock as usize == k && (p.from..p.until).contains(&at)) {
+            for i in 0..parts.len() {
+                let p = &parts[i];
+                if p.clock as usize != k || !(p.from..p.until).contains(&at) {
+                    continue;
+                }
                 // the start of its run: the last part to restart, up to it
                 if !counted {
                     let run = parts
@@ -435,20 +538,25 @@ impl Sequencer {
                     }
                     counted = true;
                 }
-                let step = c.n % p.count;
+                let (waiting, due) = (&mut self.waiting, &mut self.due);
                 let pace = gap.map_or(1.0, |g| g as f32 / p.step.max(1.0));
-                let first = p.notes.partition_point(|(s, _)| *s < step);
-                for (_, e) in p.notes[first..].iter().take_while(|(s, _)| *s == step) {
+                let mut play = |e: &NoteEvent| {
                     let scaled = |x: i64| (x as f32 * pace).round() as i64;
                     let e = NoteEvent { at: scaled(e.at), len: scaled(e.len).max(1), ..*e };
                     if e.at <= 0 {
                         cue(Cue::Start(&e));
-                    } else if let Some(slot) = self.waiting.iter_mut().find(|s| s.is_none()) {
-                        let d = t + e.at;
-                        *slot = Some((d, e));
-                        self.due = Some(self.due.map_or(d, |n| n.min(d)));
+                    } else {
+                        wait(waiting, due, t + e.at, e);
                     }
+                };
+                if let Some(live) = &mut parts[i].live {
+                    live.0.pulse(knob, cycle, c.n, at, &mut |e| play(&e));
+                    continue;
                 }
+                let p = &parts[i];
+                let step = c.n % p.count;
+                let first = p.notes.partition_point(|(s, _)| *s < step);
+                p.notes[first..].iter().take_while(|(s, _)| *s == step).for_each(|(_, e)| play(e));
             }
             if counted {
                 c.n = c.n.wrapping_add(1);
@@ -463,8 +571,8 @@ impl Sequencer {
         }
     }
 
-    /// The launches and the notes on the song's grid at sample `t`.
-    fn on_grid(&mut self, t: i64, cue: &mut impl FnMut(Cue<'_>)) {
+    /// The launch or stop that takes effect at sample `t`.
+    fn on_launch(&mut self, t: i64, cue: &mut impl FnMut(Cue<'_>)) {
         if let Some((l, at)) = self.pending
             && t >= at.at
         {
@@ -472,6 +580,8 @@ impl Sequencer {
             self.session = true;
             cue(Cue::Cut);
             self.drop_waiting();
+            (self.told, self.fresh) = (None, true);
+            self.running().for_each(|r| r.0.jump());
             for c in &mut self.counts {
                 (c.n, c.from) = (0, None);
             }
@@ -499,6 +609,10 @@ impl Sequencer {
                 }
             }
         }
+    }
+
+    /// The notes on the song's grid at sample `t`.
+    fn on_grid(&mut self, t: i64, cue: &mut impl FnMut(Cue<'_>)) {
         if !self.session {
             while let Some(e) = self.events.get(self.cursor) {
                 if e.at > t {
@@ -549,8 +663,6 @@ mod tests {
             expr: crate::NoteExpr::NONE,
             lane: 0,
             feed: 0,
-            live: Default::default(),
-            set: 0,
             curves: 0,
             into: 0,
         }
@@ -564,7 +676,7 @@ mod tests {
             let n = 7.min(to - t) as usize;
             s.begin(Some(t), n);
             for k in 0..n as i64 {
-                s.step(t + k, |c| {
+                s.step(t + k, &|_| 0.0, |c| {
                     if let Cue::Start(e) = c {
                         out.push((t + k, e.pitch))
                     }
@@ -586,8 +698,17 @@ mod tests {
                 looped: true,
                 passes: 1,
                 clocked: vec![],
+                live: vec![],
             },
-            SessionClip { key: 2, events: vec![ev(3, 80)], len: 30, looped: false, passes: 1, clocked: vec![] },
+            SessionClip {
+                key: 2,
+                events: vec![ev(3, 80)],
+                len: 30,
+                looped: false,
+                passes: 1,
+                clocked: vec![],
+                live: vec![],
+            },
         ]);
         assert_eq!(run(&mut s, 0, 40), vec![(5, 60)], "the arrangement plays");
         assert!(s.launch(Some(1), 45));
@@ -608,13 +729,21 @@ mod tests {
     #[test]
     fn launches_survive_recompiles_and_jumps() {
         let mut s = Sequencer::new(vec![]);
-        let clip = SessionClip { key: 7, events: vec![ev(0, 70)], len: 16, looped: true, passes: 1, clocked: vec![] };
+        let clip = SessionClip {
+            key: 7,
+            events: vec![ev(0, 70)],
+            len: 16,
+            looped: true,
+            passes: 1,
+            clocked: vec![],
+            live: vec![],
+        };
         s.set_clips(vec![clip.clone()]);
         s.launch(Some(7), 0);
         run(&mut s, 0, 20);
         let mut next = Sequencer::new(vec![]);
         next.set_clips(vec![
-            SessionClip { key: 3, events: vec![], len: 4, looped: true, passes: 1, clocked: vec![] },
+            SessionClip { key: 3, events: vec![], len: 4, looped: true, passes: 1, clocked: vec![], live: vec![] },
             clip,
         ]);
         next.adopt(&s);
@@ -634,6 +763,7 @@ mod tests {
             looped: true,
             passes: 1,
             clocked: vec![],
+            live: vec![],
         };
         let mut s = Sequencer::new(vec![ev(3, 60)]);
         s.set_clips(vec![clip(1, 70), clip(2, 80)]);
@@ -661,7 +791,15 @@ mod tests {
         let mut s = Sequencer::new(vec![]);
         let long = NoteEvent { len: 30, ..ev(0, 71) };
         s.set_clips(vec![
-            SessionClip { key: 1, events: vec![ev(0, 70)], len: 40, looped: true, passes: 1, clocked: vec![] },
+            SessionClip {
+                key: 1,
+                events: vec![ev(0, 70)],
+                len: 40,
+                looped: true,
+                passes: 1,
+                clocked: vec![],
+                live: vec![],
+            },
             SessionClip {
                 key: 2,
                 events: vec![long, ev(2, 72), ev(20, 73)],
@@ -669,6 +807,7 @@ mod tests {
                 looped: true,
                 passes: 1,
                 clocked: vec![],
+                live: vec![],
             },
         ]);
         s.launch(Some(1), 0);
@@ -677,7 +816,7 @@ mod tests {
         let mut got = Vec::new();
         s.begin(Some(10), 40);
         for t in 10..50 {
-            s.step(t, |c| {
+            s.step(t, &|_| 0.0, |c| {
                 if let Cue::Start(e) = c {
                     got.push((t, e.pitch, e.len))
                 }
@@ -695,8 +834,15 @@ mod tests {
     #[test]
     fn a_clip_plays_its_passes_one_after_the_other_from_the_one_it_is_told() {
         let events: Vec<NoteEvent> = (0..3).map(|k| ev(k * 20, 70 + k as u8)).collect();
-        let clip =
-            |key, looped| SessionClip { key, events: events.clone(), len: 20, looped, passes: 3, clocked: vec![] };
+        let clip = |key, looped| SessionClip {
+            key,
+            events: events.clone(),
+            len: 20,
+            looped,
+            passes: 3,
+            clocked: vec![],
+            live: vec![],
+        };
         let mut s = Sequencer::new(vec![]);
         s.set_clips(vec![clip(1, true), clip(2, false)]);
         s.launch(Some(1), 5);
@@ -727,7 +873,7 @@ mod tests {
     /// Four steps of 10 samples, a note on each, the third half way in.
     fn steps(from: i64, until: i64, pitch: u8, restart: bool) -> Clocked {
         let notes = (0..4).map(|k| (k, NoteEvent { at: if k == 2 { 5 } else { 0 }, ..ev(0, pitch + k as u8) }));
-        Clocked { from, until, clock: 0, restart, count: 4, step: 10.0, notes: notes.collect() }
+        Clocked { from, until, clock: 0, restart, count: 4, step: 10.0, notes: notes.collect(), live: None }
     }
 
     /// Runs `from..to` with pulses (and resets) at the given samples.
@@ -741,7 +887,7 @@ mod tests {
             if ticks.contains(&t) {
                 s.tick(0);
             }
-            s.step(t, |c| {
+            s.step(t, &|_| 0.0, |c| {
                 if let Cue::Start(e) = c {
                     out.push((t, e.pitch, e.len))
                 }
@@ -785,6 +931,7 @@ mod tests {
             looped: true,
             passes: 1,
             clocked: vec![steps(0, 30, 90, true)],
+            live: vec![],
         };
         next.set_clips(vec![clip]);
         next.launch(Some(1), 260);

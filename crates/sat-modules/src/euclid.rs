@@ -178,7 +178,12 @@ impl Params {
     /// Step `k` of the clip with its `edit` (if any) applied, given the
     /// lane's `cycle`.
     pub fn state(&self, cycle: &[(bool, bool)], lane: u16, k: usize, edit: Option<&Step>) -> StepState {
-        let (generated, accent) = if cycle.is_empty() { (false, false) } else { cycle[k % cycle.len()] };
+        self.step_state(if cycle.is_empty() { (false, false) } else { cycle[k % cycle.len()] }, lane, k, edit)
+    }
+
+    /// [`Params::state`], given whether the step is a hit and an accent.
+    pub(crate) fn step_state(&self, hit: (bool, bool), lane: u16, k: usize, edit: Option<&Step>) -> StepState {
+        let (generated, accent) = hit;
         let edit = edit.copied().unwrap_or(Step::at(lane, k as u32));
         let on = match edit.force {
             1 => true,
@@ -197,19 +202,41 @@ impl Params {
 
     /// One cycle: (hit, accent) per step.
     pub fn cycle(&self) -> Vec<(bool, bool)> {
-        let hits = rotated(self.steps, self.hits, self.rot);
-        let n = hits.iter().filter(|h| **h).count();
-        let acc = rhythm(n, self.acc);
-        let mut k = 0;
-        hits.into_iter()
-            .map(|h| {
-                if !h {
-                    return (false, false);
-                }
-                k += 1;
-                (true, acc[k - 1])
-            })
-            .collect()
+        (0..self.steps).map(|i| self.hit(i)).collect()
+    }
+
+    /// Whether step `k` is a hit, and an accent.
+    pub(crate) fn hit(&self, k: usize) -> (bool, bool) {
+        let (steps, hits) = (self.steps, self.hits.min(self.steps));
+        if hits == 0 {
+            return (false, false);
+        }
+        let on = |i: usize| ((i + steps - self.rot % steps) % steps * hits) % steps < hits;
+        let k = k % steps;
+        if !on(k) {
+            return (false, false);
+        }
+        let nth = (0..k).filter(|i| on(*i)).count();
+        let acc = self.acc.min(hits);
+        (true, acc > 0 && (nth * acc) % hits < acc)
+    }
+
+    /// Sets lane parameter `k` (as in [`PARAMS`]) to `v`.
+    pub(crate) fn set(&mut self, k: &str, v: f32) {
+        let Some(s) = PARAMS.iter().find(|s| s.key == k) else { return };
+        let v = s.clamp(v);
+        match k {
+            "steps" => self.steps = v as usize,
+            "hits" => self.hits = v as usize,
+            "rot" => self.rot = v as usize,
+            "acc" => self.acc = v as usize,
+            "note" => self.note = v as u8,
+            "rate" => self.rate = Ticks(rate_ticks(v)),
+            "gate" => self.gate = v,
+            "vel" => self.vel = v,
+            "swing" => self.swing = v,
+            _ => self.mute = v >= 0.5,
+        }
     }
 
     /// Note length.
@@ -235,7 +262,7 @@ impl Params {
             let edit = edits.iter().find(|e| e.lane == lane && e.step as usize == k);
             let st = self.state(&cycle, lane, k, edit);
             if st.on {
-                self.step_notes(k, &st, len, &mut out);
+                self.step_notes(k, &st, len, &mut |n| out.push(n));
             }
         }
         out
@@ -243,7 +270,7 @@ impl Params {
 
     /// The notes step `k` plays in state `st` (on or not), over a clip of
     /// length `len`: its hit, ratchets and flam, swung and nudged.
-    pub fn step_notes(&self, k: usize, st: &StepState, len: Ticks, out: &mut Vec<Note>) {
+    pub fn step_notes(&self, k: usize, st: &StepState, len: Ticks, out: &mut impl FnMut(Note)) {
         if len.0 <= 0 {
             return;
         }
@@ -265,16 +292,16 @@ impl Params {
             // the grace note goes just before; at the clip start the hit moves
             let grace = start - FLAM.0;
             if grace >= 0 {
-                out.push(note(grace, st.velocity * FLAM_VEL));
+                out(note(grace, st.velocity * FLAM_VEL));
             } else {
-                out.push(note(start, st.velocity * FLAM_VEL));
+                out(note(start, st.velocity * FLAM_VEL));
                 first = (start + FLAM.0).min(len.0 - 1);
             }
         }
         for j in 0..n {
             let at = first + j * sub;
             if at < len.0 {
-                out.push(note(at, st.velocity));
+                out(note(at, st.velocity));
             }
         }
     }
@@ -501,7 +528,7 @@ pub fn fit_notes(lanes: &[Params], notes: &[Note], len: Ticks) -> (Vec<Step>, Ve
             };
             let st = l.state(&cycles[i], i as u16, k, Some(&edit));
             buf.clear();
-            l.step_notes(k, &st, len, &mut buf);
+            l.step_notes(k, &st, len, &mut |n| buf.push(n));
             (buf.len() == 1 && buf[0] == *n).then_some(edit)
         });
         match hit {

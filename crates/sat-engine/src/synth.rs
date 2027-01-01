@@ -22,11 +22,6 @@ pub struct NoteEvent {
     /// Which of the track's note sources played it, for layers
     /// that listen to some sources only; see [`crate::ANY_FEED`].
     pub feed: u16,
-    /// For a live source's note: the settings of the track's live knobs at
-    /// which it plays, one bit each (see [`crate::LiveKnob`]); 0 plays always.
-    pub live: crate::Live,
-    /// Which live knobs those are (see [`crate::LiveKnob::set`]).
-    pub set: u16,
     /// How it moves while it sounds: its curves in the instrument's list
     /// (see [`crate::Instrument::with_curves`]), counted from 1; 0 for none.
     pub curves: u32,
@@ -37,19 +32,7 @@ pub struct NoteEvent {
 impl NoteEvent {
     /// A plain note.
     pub fn new(at: i64, len: i64, pitch: u8, velocity: f32) -> NoteEvent {
-        NoteEvent {
-            at,
-            len,
-            pitch,
-            velocity,
-            expr: NoteExpr::NONE,
-            lane: 0,
-            feed: 0,
-            live: Default::default(),
-            set: 0,
-            curves: 0,
-            into: 0,
-        }
+        NoteEvent { at, len, pitch, velocity, expr: NoteExpr::NONE, lane: 0, feed: 0, curves: 0, into: 0 }
     }
 }
 
@@ -250,8 +233,6 @@ impl Synth {
                 expr: NoteExpr::NONE,
                 lane: 0,
                 feed: crate::ANY_FEED,
-                live: Default::default(),
-                set: 0,
                 curves: 0,
                 into: 0,
             };
@@ -285,7 +266,7 @@ impl Synth {
             if let Some(t0) = pos {
                 let t = t0 + k as i64;
                 let (voices, clock) = (&mut self.voices, &mut self.clock);
-                self.seq.step(t, |c| match c {
+                self.seq.step(t, &|_| 0.0, |c| match c {
                     crate::sequencer::Cue::Cut => release(voices),
                     crate::sequencer::Cue::Start(e) if e.lane == 0 => start(voices, clock, e, sr),
                     crate::sequencer::Cue::Start(_) => {}

@@ -7,22 +7,35 @@
 //! through the clip it is, and the clip itself.
 
 use sat_doc::sat_time::{PPQ, Ticks};
-use sat_doc::{Clip, ClipId, Document, Module, Placement};
+use sat_doc::{Clip, ClipId, Document, Module, Note, Placement};
 
 use crate::{TURING, live, notefx, turing};
 
 /// Most times round a launched clip's notes are worked out ahead.
 const MAX_PASSES: usize = 64;
-/// Fewest, however long the clip is or however many knobs are live.
+/// Fewest, however long the clip is.
 const MIN_PASSES: usize = 8;
 /// As much music as is worked out ahead, where that is more passes.
 const AHEAD: i64 = PPQ * 4 * 128;
-/// Most times a live clip's notes are worked out, all settings together.
-const LIVE_WORK: usize = 1024;
 
 /// What this take adds to every seed: nothing in take 0.
 pub fn salt(doc: &Document) -> u64 {
     if doc.take.play == 0 { 0 } else { turing::mix(doc.take.play) }
+}
+
+/// What the notes of `clip` with a chance draw from.
+pub fn clip_salt(doc: &Document, clip: &Clip) -> u64 {
+    turing::mix(doc.dice_of(clip.id).0.as_u128() as u64 ^ clip.seed ^ doc.seed) ^ salt(doc)
+}
+
+/// Does note `i` of `row` (by start, then pitch) play the `cycle`th time, by
+/// its chance, with `dice` for the clip? The same draw for what is made of
+/// one note, whichever signal of it: it goes by where the note is among
+/// those that start with it, not by its pitch.
+pub fn plays(dice: u64, cycle: u64, row: &[Note], i: usize) -> bool {
+    let n = &row[i];
+    let rank = row[..i].iter().rev().take_while(|m| m.start == n.start).count();
+    notefx::unit(dice ^ turing::mix(cycle), (n.start.0 as u64) << 7 | rank as u64) < n.chance
 }
 
 /// Which pass through its clip `p` starts with: later ones each time the
@@ -40,17 +53,15 @@ pub fn first_pass(doc: &Document, p: &Placement) -> u64 {
 /// round after that. 1 when every pass is the same.
 pub fn passes(doc: &Document, clip: ClipId) -> u32 {
     let Some(c) = doc.clips.get(&clip).filter(|c| varies(doc, c)) else { return 1 };
-    let n = ((AHEAD / c.length.0.max(1)) as usize).clamp(MIN_PASSES, MAX_PASSES);
-    let settings = |m| live::space(doc, clip, m).total;
-    let total = crate::clip_sources(doc, clip).into_iter().map(settings).max().unwrap_or(1);
-    n.min((LIVE_WORK / total.max(1)).max(4)) as u32
+    ((AHEAD / c.length.0.max(1)) as usize).clamp(MIN_PASSES, MAX_PASSES) as u32
 }
 
-/// Does a note source of `clip` play something else each time round?
+/// Does a note source of `clip` that is worked out ahead play something else
+/// each time round?
 fn varies(doc: &Document, clip: &Clip) -> bool {
     let Some(zone) = doc.tracks.get(&clip.track).and_then(|t| t.source_zone) else { return false };
     doc.modules_on(zone)
-        .filter(|m| doc.in_clip(m.id, clip.id))
+        .filter(|m| doc.in_clip(m.id, clip.id) && live::knobs(doc, clip.id, m.id).is_empty())
         .any(|m| crate::reseeds(doc, m.id) || crate::effective_notes(doc, m.id, clip.id).iter().any(|n| n.chance < 1.0))
 }
 

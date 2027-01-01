@@ -327,16 +327,12 @@ pub fn tie(gate: &mut [Note], other: &[Note], put: impl Fn(&mut Note, Option<&No
     while i < gate.len() {
         let at = gate[i].start;
         let n = gate[i..].iter().take_while(|g| g.start == at).count();
-        let with: Vec<&Note> = other.iter().filter(|o| o.start == at).collect();
+        let with = || other.iter().filter(|o| o.start == at);
+        let last = with().count().saturating_sub(1);
         for (k, g) in gate[i..i + n].iter_mut().enumerate() {
-            let o = match with.get(k.min(with.len().saturating_sub(1))) {
-                Some(o) => Some(*o),
-                None => {
-                    let held = other.iter().find(|o| o.start <= at && at < o.start + o.len);
-                    held.or_else(|| other.iter().rev().find(|o| o.start <= at))
-                }
-            };
-            put(g, o);
+            let held = || other.iter().find(|o| o.start <= at && at < o.start + o.len);
+            let before = || other.iter().rev().find(|o| o.start <= at);
+            put(g, with().nth(k.min(last)).or_else(held).or_else(before));
         }
         i += n;
     }

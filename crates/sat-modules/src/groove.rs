@@ -195,37 +195,27 @@ pub fn step(m: &Module, i: usize) -> (f32, f32) {
     (late, loud)
 }
 
-/// The notes groove `m` (with its values resolved) makes of `input` in a
-/// clip `len` long. `seed` picks the random part.
-pub fn play(m: &Module, input: Vec<Note>, len: Ticks, seed: u64) -> Vec<Note> {
+/// How groove `m` (with its values resolved) plays note `n` in a clip `len`
+/// long. `seed` picks the random part.
+pub(crate) fn played(m: &Module, n: Note, len: Ticks, seed: u64) -> Note {
     const SIXTEENTH: i64 = PPQ / 4;
     let (quantize, random, amount) = (value(m, "quantize"), value(m, "random"), value(m, "amount"));
-    let steps: Vec<(f32, f32)> = (0..STEPS).map(|i| step(m, i)).collect();
-    let mut out: Vec<Note> = input
-        .into_iter()
-        .map(|n| {
-            // the step the note is nearest to, and how far off it is
-            let i = (n.start.0 + SIXTEENTH / 2).div_euclid(SIXTEENTH);
-            let off = n.start.0 - i * SIXTEENTH;
-            let (late, loud) = steps[i.rem_euclid(STEPS as i64) as usize];
-            // notes on one step move together
-            let dice = crate::notefx::unit(seed, i as u64) - 0.5;
-            let late = (late + dice * random * amount).clamp(SHIFT.0, SHIFT.1);
-            let start = i * SIXTEENTH
-                + (off as f32 * (1.0 - quantize)).round() as i64
-                + (late * SIXTEENTH as f32).round() as i64;
-            let start = start.clamp(0, (len.0 - 1).max(0));
-            Note {
-                start: Ticks(start),
-                len: Ticks(n.len.0.min(len.0 - start).max(1)),
-                velocity: (n.velocity * loud).clamp(0.01, 1.0),
-                ..n
-            }
-        })
-        .collect();
-    out.sort_by(|a, b| a.start.cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
-    out.dedup_by(|b, a| a.start == b.start && a.pitch == b.pitch);
-    out
+    // the step the note is nearest to, and how far off it is
+    let i = (n.start.0 + SIXTEENTH / 2).div_euclid(SIXTEENTH);
+    let off = n.start.0 - i * SIXTEENTH;
+    let (late, loud) = step(m, i.rem_euclid(STEPS as i64) as usize);
+    // notes on one step move together
+    let dice = crate::notefx::unit(seed, i as u64) - 0.5;
+    let late = (late + dice * random * amount).clamp(SHIFT.0, SHIFT.1);
+    let start =
+        i * SIXTEENTH + (off as f32 * (1.0 - quantize)).round() as i64 + (late * SIXTEENTH as f32).round() as i64;
+    let start = start.clamp(0, (len.0 - 1).max(0));
+    Note {
+        start: Ticks(start),
+        len: Ticks(n.len.0.min(len.0 - start).max(1)),
+        velocity: (n.velocity * loud).clamp(0.01, 1.0),
+        ..n
+    }
 }
 
 /// Ops that make module `m` play `groove`, as its own.
@@ -297,7 +287,12 @@ pub fn commit(doc: &Document, clip: ClipId) -> Option<Vec<Op>> {
     let mut ops = Vec::new();
     for (g, notes) in committable(doc, clip) {
         let m = crate::macros::resolved(doc, &doc.modules[&g]);
-        let played = play(&m, crate::effective_notes(doc, notes, clip), len, crate::seed_for(doc, g, clip, 0));
+        let played = crate::notefx::process(
+            &m,
+            &[crate::effective_notes(doc, notes, clip)],
+            len,
+            crate::seed_for(doc, g, clip, 0),
+        );
         ops.push(Op::WritePattern { module: notes, clip, notes: played.into_iter().collect() });
         ops.push(Op::SetClipThru { clip, module: g, thru: true });
     }
@@ -307,6 +302,10 @@ pub fn commit(doc: &Document, clip: ClipId) -> Option<Vec<Op>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn play(m: &Module, input: Vec<Note>, len: Ticks, seed: u64) -> Vec<Note> {
+        crate::notefx::process(m, &[input], len, seed)
+    }
 
     fn note(start: i64, velocity: f32) -> Note {
         Note { start: Ticks(start), len: Ticks(200), pitch: 60, velocity, chance: 1.0, expr: sat_doc::Expr::NONE }

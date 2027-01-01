@@ -200,74 +200,79 @@ pub(crate) fn unit(seed: u64, i: u64) -> f32 {
     (crate::turing::mix(seed ^ crate::turing::mix(i)) >> 40) as f32 / (1u64 << 24) as f32
 }
 
-/// The notes processor `m` (with macros resolved) makes from `inputs` (one
-/// list per input port, in port order) for a clip of length `len`. `seed`
-/// is the clip's seed for this cycle.
-pub fn process(m: &Module, inputs: &[Vec<Note>], len: Ticks, seed: u64) -> Vec<Note> {
-    let input = inputs.first().cloned().unwrap_or_default();
+/// Calls `out` with what processor `m` (with macros resolved) makes of note
+/// `n` in a clip of length `len`: for those that take one note at a time.
+/// Nothing here allocates.
+pub(crate) fn each(m: &Module, n: Note, len: Ticks, seed: u64, out: &mut impl FnMut(Note)) {
     match m.kind.as_str() {
         TRANSPOSE => {
             let d = get(m, "semis") as i32 + 12 * get(m, "octave") as i32;
-            tidy(input.into_iter().map(|n| Note { pitch: pitch(n.pitch as i32 + d), ..n }).collect())
+            out(Note { pitch: pitch(n.pitch as i32 + d), ..n });
         }
         SCALE => {
             let (root, sc, shift) = (get(m, "root") as i32, get(m, "scale") as usize, get(m, "shift") as i32);
-            tidy(
-                input
-                    .into_iter()
-                    .map(|n| Note { pitch: pitch(scale::step(n.pitch as i32, shift, root, sc)), ..n })
-                    .collect(),
-            )
+            out(Note { pitch: pitch(scale::step(n.pitch as i32, shift, root, sc)), ..n });
         }
         CHORD => {
             let shape = get(m, "chord") as usize;
             let strum = [0, PPQ / 16, PPQ / 8, PPQ / 4][get(m, "strum") as usize];
             let (root, sc) = (get(m, "root") as i32, get(m, "scale") as usize);
             let inv = get(m, "inversion") as usize;
-            let mut out = Vec::new();
-            for n in input {
-                let mut iv: Vec<i32> = if shape < SHAPES.len() {
-                    SHAPES[shape].to_vec()
-                } else {
+            let (mut iv, size) = ([0; 4], SHAPES.get(shape).map_or(3, |s| s.len()));
+            for (k, d) in iv[..size].iter_mut().enumerate() {
+                *d = match SHAPES.get(shape) {
+                    Some(s) => s[k],
                     // a triad built from the key: root, third and fifth degrees
-                    [0, 2, 4].iter().map(|s| scale::step(n.pitch as i32, *s, root, sc) - n.pitch as i32).collect()
+                    None => scale::step(n.pitch as i32, 2 * k as i32, root, sc) - n.pitch as i32,
                 };
-                // each inversion lifts the lowest note an octave
-                for _ in 0..inv.min(iv.len() - 1) {
-                    iv[0] += 12;
-                    iv.sort();
-                }
-                // an inverted chord drops an octave, so it stays around the played note
-                let drop = if inv > 0 { 12 } else { 0 };
-                for (k, d) in iv.iter().enumerate() {
-                    let start = Ticks((n.start.0 + strum * k as i64).min(len.0 - 1).max(0));
-                    let len_k = Ticks((n.len.0 - (start.0 - n.start.0)).max(1));
-                    let p = n.pitch as i32 + d - drop;
-                    out.push(Note { start, len: len_k, pitch: pitch(p), ..n });
-                }
             }
-            tidy(out)
+            let iv = &mut iv[..size];
+            // each inversion lifts the lowest note an octave
+            for _ in 0..inv.min(iv.len() - 1) {
+                iv[0] += 12;
+                iv.sort_unstable();
+            }
+            // an inverted chord drops an octave, so it stays around the played note
+            let drop = if inv > 0 { 12 } else { 0 };
+            for (k, d) in iv.iter().enumerate() {
+                let start = Ticks((n.start.0 + strum * k as i64).min(len.0 - 1).max(0));
+                let len_k = Ticks((n.len.0 - (start.0 - n.start.0)).max(1));
+                out(Note { start, len: len_k, pitch: pitch(n.pitch as i32 + d - drop), ..n });
+            }
         }
-        GROOVE => crate::groove::play(m, input, len, seed),
-        ARP => arp(m, &input, len, seed),
-        CHANCE => {
-            let c = get(m, "chance");
-            input.into_iter().map(|n| Note { chance: n.chance * c, ..n }).collect()
-        }
+        GROOVE => out(crate::groove::played(m, n, len, seed)),
+        CHANCE => out(Note { chance: n.chance * get(m, "chance"), ..n }),
         VELOCITY => {
             let (k, off, rnd) = (get(m, "scale"), get(m, "offset"), get(m, "random"));
-            input
-                .into_iter()
-                .enumerate()
-                .map(|(i, n)| {
-                    let jitter = (unit(seed, i as u64) * 2.0 - 1.0) * rnd;
-                    Note { velocity: (n.velocity * k + off + jitter).clamp(0.01, 1.0), ..n }
-                })
-                .collect()
+            let jitter = (unit(seed, (n.start.0 as u64) << 7 | n.pitch as u64) * 2.0 - 1.0) * rnd;
+            out(Note { velocity: (n.velocity * k + off + jitter).clamp(0.01, 1.0), ..n });
         }
-        MERGE_NOTES => tidy(inputs.iter().flatten().copied().collect()),
-        _ => input,
+        _ => out(n),
     }
+}
+
+/// How far from a note what [`each`] makes of it may start: earlier, later.
+pub(crate) fn reach(kind: &str) -> (i64, i64) {
+    match kind {
+        // (half a sixteenth to the step it is on, and the most that shifts)
+        GROOVE => (PPQ / 4, PPQ / 2),
+        CHORD => (0, 3 * PPQ / 4),
+        _ => (0, 0),
+    }
+}
+
+/// The notes processor `m` (with macros resolved) makes from `inputs` (one
+/// list per input port, in port order) for a clip of length `len`. `seed`
+/// is the clip's seed for this cycle.
+pub fn process(m: &Module, inputs: &[Vec<Note>], len: Ticks, seed: u64) -> Vec<Note> {
+    if m.kind == ARP {
+        return inputs.first().map(|n| arp(m, n, len, seed)).unwrap_or_default();
+    }
+    let mut out = Vec::new();
+    for n in inputs.iter().flatten() {
+        each(m, *n, len, seed, &mut |n| out.push(n));
+    }
+    tidy(out)
 }
 
 /// Steps before an arp plays `held` notes over again; `None` when it never
@@ -283,45 +288,53 @@ pub(crate) fn arp_round(m: &Module, held: usize) -> Option<usize> {
 
 fn arp(m: &Module, input: &[Note], len: Ticks, seed: u64) -> Vec<Note> {
     let rate = rate_ticks(get(m, "rate"));
-    let mode = get(m, "mode") as usize;
-    let octaves = get(m, "octaves") as i32;
-    let note_len = Ticks(((rate as f32 * get(m, "gate")).round() as i64).max(1));
     let mut out = Vec::new();
     let mut i = 0usize;
     let mut t = 0;
     while t < len.0 {
-        let held: Vec<&Note> = input.iter().filter(|n| n.start.0 <= t && t < n.start.0 + n.len.0).collect();
-        if held.is_empty() {
-            i = 0;
-            t += rate;
-            continue;
-        }
-        // as played: by start; otherwise low to high, then repeated up the octaves
-        let mut base: Vec<&Note> = held.clone();
-        if mode != 4 {
-            base.sort_by_key(|n| n.pitch);
-        }
-        // each step keeps its held note's velocity and expressions
-        let seq: Vec<(i32, f32, sat_doc::Expr)> = (0..octaves)
-            .flat_map(|o| base.iter().map(move |n| (n.pitch as i32 + 12 * o, n.velocity, n.expr)))
-            .collect();
-        let n = seq.len();
-        let k = match mode {
-            1 => n - 1 - i % n,
-            2 if n > 1 => {
-                let period = 2 * n - 2;
-                let j = i % period;
-                if j < n { j } else { period - j }
+        let mut held: Vec<Note> = input.iter().filter(|n| n.start.0 <= t && t < n.start.0 + n.len.0).copied().collect();
+        match arp_step(m, &mut held, t, i, seed) {
+            Some(n) => {
+                out.push(n);
+                i += 1;
             }
-            3 => (unit(seed, t as u64) * n as f32) as usize % n,
-            _ => i % n,
-        };
-        let (p, vel, expr) = seq[k];
-        out.push(Note { start: Ticks(t), len: note_len, pitch: pitch(p), velocity: vel, chance: 1.0, expr });
-        i += 1;
+            None => i = 0,
+        }
         t += rate;
     }
     out
+}
+
+/// What an arp plays at `t`, its `i`th step since notes were `held`.
+pub(crate) fn arp_step(m: &Module, held: &mut [Note], t: i64, i: usize, seed: u64) -> Option<Note> {
+    let mode = get(m, "mode") as usize;
+    // as played: by start; otherwise low to high, then repeated up the octaves
+    if mode != 4 {
+        held.sort_unstable_by_key(|n| (n.pitch, n.start.0));
+    }
+    let n = held.len() * get(m, "octaves") as usize;
+    if n == 0 {
+        return None;
+    }
+    let k = match mode {
+        1 => n - 1 - i % n,
+        2 if n > 1 => {
+            let period = 2 * n - 2;
+            let j = i % period;
+            if j < n { j } else { period - j }
+        }
+        3 => (unit(seed, t as u64) * n as f32) as usize % n,
+        _ => i % n,
+    };
+    // each step keeps its held note's velocity and expressions
+    let from = held[k % held.len()];
+    let up = 12 * (k / held.len()) as i32;
+    Some(Note { start: Ticks(t), len: arp_len(m), pitch: pitch(from.pitch as i32 + up), chance: 1.0, ..from })
+}
+
+/// How long an arp's notes are.
+pub(crate) fn arp_len(m: &Module) -> Ticks {
+    Ticks(((rate_ticks(get(m, "rate")) as f32 * get(m, "gate")).round() as i64).max(1))
 }
 
 #[cfg(test)]

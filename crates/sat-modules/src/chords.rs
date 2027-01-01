@@ -308,12 +308,12 @@ pub fn diatonic(key: Key, degree: usize, size: usize) -> Chord {
     let d = degree % n;
     let at = |i: usize| deg[(d + i) % n] as i32 + 12 * ((d + i) / n) as i32;
     let root = at(0);
-    let mut iv: Vec<i32> = (0..size.clamp(2, 5)).map(|k| at(2 * k) - root).collect();
+    let mut iv: Voices = (0..size.clamp(2, 5)).map(|k| at(2 * k) - root).collect();
     loop {
         if let Some(qi) = quality_of(&iv) {
             return Chord { root: root.rem_euclid(12) as u8, quality: qi };
         }
-        iv.pop();
+        iv.n -= 1;
         if iv.len() < 3 {
             return Chord { root: root.rem_euclid(12) as u8, quality: quality::MAJ };
         }
@@ -402,12 +402,48 @@ pub fn roman(key: Key, c: Chord) -> String {
     s
 }
 
+/// The voices of a chord, low to high.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Voices {
+    n: usize,
+    v: [i32; Voices::MOST],
+}
+
+impl Voices {
+    /// More than any of [`QUALITIES`] has.
+    const MOST: usize = 8;
+}
+
+impl std::ops::Deref for Voices {
+    type Target = [i32];
+    fn deref(&self) -> &[i32] {
+        &self.v[..self.n]
+    }
+}
+
+impl std::ops::DerefMut for Voices {
+    fn deref_mut(&mut self) -> &mut [i32] {
+        &mut self.v[..self.n]
+    }
+}
+
+impl FromIterator<i32> for Voices {
+    fn from_iter<T: IntoIterator<Item = i32>>(from: T) -> Voices {
+        let mut out = Voices::default();
+        for (slot, x) in out.v.iter_mut().zip(from) {
+            *slot = x;
+            out.n += 1;
+        }
+        out
+    }
+}
+
 /// The pitches of `c` played at `octave`, inverted `inversion` times and
 /// spread by `voicing` (an index into [`VOICINGS`]), low to high.
-pub fn voice(key: Key, c: Chord, octave: i32, inversion: u8, voicing: usize) -> Vec<i32> {
+pub fn voice(key: Key, c: Chord, octave: i32, inversion: u8, voicing: usize) -> Voices {
     let q = QUALITIES[(c.quality as usize).min(QUALITIES.len() - 1)];
     let base = 12 * (octave + 1) + key.root as i32 + c.root as i32;
-    let mut v: Vec<i32> = q.intervals.iter().map(|i| base + i).collect();
+    let mut v: Voices = q.intervals.iter().map(|i| base + i).collect();
     for _ in 0..inversion as usize % v.len().max(1) {
         v[0] += 12;
         v.sort_unstable();
@@ -448,10 +484,10 @@ fn distance(a: &[i32], b: &[i32]) -> i32 {
 
 /// The voicing of `c` nearest `prev` over every inversion and the octaves
 /// around `octave`, as voice leading picks it.
-pub fn lead_from(prev: &[i32], key: Key, c: Chord, octave: i32, voicing: usize) -> Vec<i32> {
+pub fn lead_from(prev: &[i32], key: Key, c: Chord, octave: i32, voicing: usize) -> Voices {
     let n = QUALITIES[(c.quality as usize).min(QUALITIES.len() - 1)].intervals.len();
     let centre = 12 * (octave + 1) + key.root as i32 + 6;
-    let mut best: Option<(i32, Vec<i32>)> = None;
+    let mut best: Option<(i32, Voices)> = None;
     for oct in [octave - 1, octave, octave + 1] {
         for inv in 0..n as u8 {
             let v = voice(key, c, oct, inv, voicing);
@@ -468,22 +504,26 @@ pub fn lead_from(prev: &[i32], key: Key, c: Chord, octave: i32, voicing: usize) 
 
 /// The pitches each slot of a progression plays, in order, with voice
 /// leading applied when it is on, and the bass note when there is one.
-pub fn voiced(p: &Params, chords: &[ChordSlot]) -> Vec<(Vec<i32>, Option<i32>)> {
-    let mut prev: Option<Vec<i32>> = None;
-    chords
-        .iter()
-        .map(|s| {
-            let c = Step::of(s).resolve(p.key);
-            let oct = p.octave + s.octave as i32;
-            let v = match (&prev, p.lead) {
-                (Some(pv), true) => lead_from(pv, p.key, c, oct, p.voicing),
-                _ => voice(p.key, c, oct, s.inversion, p.voicing),
-            };
-            prev = Some(v.clone());
-            let bass = (p.bass > 0).then(|| 12 * (oct + 1) + p.key.root as i32 + c.root as i32 - 12 * p.bass as i32);
-            (v, bass)
-        })
-        .collect()
+pub fn voiced(p: &Params, chords: &[ChordSlot]) -> Vec<Voiced> {
+    voicings(p, chords).collect()
+}
+
+/// What a slot plays: its voices, and the bass note when there is one.
+pub type Voiced = (Voices, Option<i32>);
+
+pub(crate) fn voicings(p: &Params, chords: &[ChordSlot]) -> impl Iterator<Item = Voiced> {
+    let mut prev: Option<Voices> = None;
+    chords.iter().map(move |s| {
+        let c = Step::of(s).resolve(p.key);
+        let oct = p.octave + s.octave as i32;
+        let v = match (&prev, p.lead) {
+            (Some(pv), true) => lead_from(pv, p.key, c, oct, p.voicing),
+            _ => voice(p.key, c, oct, s.inversion, p.voicing),
+        };
+        prev = Some(v);
+        let bass = (p.bass > 0).then(|| 12 * (oct + 1) + p.key.root as i32 + c.root as i32 - 12 * p.bass as i32);
+        (v, bass)
+    })
 }
 
 /// The pitches a chord plays live (for auditioning), voiced like the first
@@ -492,7 +532,7 @@ pub fn live_pitches(p: &Params, c: Chord, inversion: u8) -> Vec<u8> {
     let mut slot = Step::Fixed(c.root, c.quality).slot(Ticks::ZERO, Ticks(PPQ));
     slot.inversion = inversion;
     let (v, bass) = voiced(&Params { lead: false, ..*p }, &[slot]).remove(0);
-    bass.into_iter().chain(v).map(|x| x.clamp(0, 127) as u8).collect()
+    bass.into_iter().chain(v.iter().copied()).map(|x| x.clamp(0, 127) as u8).collect()
 }
 
 const SIXTEENTH: i64 = PPQ / 4;
@@ -515,9 +555,22 @@ fn hits(rhythm: usize) -> Option<&'static [(i64, i64)]> {
 /// the clip end are dropped and the last one stops at it.
 pub fn generate(p: &Params, chords: &[ChordSlot], len: Ticks) -> Vec<Note> {
     let mut out = Vec::new();
-    if len.0 <= 0 {
-        return out;
-    }
+    play(p, chords, &voiced(p, chords), len, (0, len.0), &mut |n| out.push(n));
+    out.sort_by(|a, b| a.start.cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
+    out.dedup_by(|a, b| a.start == b.start && a.pitch == b.pitch);
+    out
+}
+
+/// The notes of [`generate`] that sound in the `window` (ticks, the end
+/// left out), in no order, given what the `chords` play.
+pub(crate) fn play(
+    p: &Params,
+    chords: &[ChordSlot],
+    voices: &[Voiced],
+    len: Ticks,
+    window: (i64, i64),
+    out: &mut impl FnMut(Note),
+) {
     let vel = p.vel.clamp(0.0, 1.0);
     let swing = |t: i64| if (t / SIXTEENTH) % 2 == 1 { (p.swing * SIXTEENTH as f32) as i64 } else { 0 };
     let mut push = |start: i64, dur: i64, pitch: i32, end: i64| {
@@ -525,7 +578,10 @@ pub fn generate(p: &Params, chords: &[ChordSlot], len: Ticks) -> Vec<Note> {
             return;
         }
         let l = dur.min(end - start).min(len.0 - start).max(1);
-        out.push(Note {
+        if start >= window.1 || start + l <= window.0 {
+            return;
+        }
+        out(Note {
             start: Ticks(start),
             len: Ticks(l),
             pitch: pitch as u8,
@@ -534,69 +590,66 @@ pub fn generate(p: &Params, chords: &[ChordSlot], len: Ticks) -> Vec<Note> {
             expr: sat_doc::Expr::NONE,
         });
     };
-    let voices = voiced(p, chords);
     for (s, (v, bass)) in chords.iter().zip(voices) {
         let (c0, c1) = (s.start.0, (s.start.0 + s.len.0).min(len.0));
-        if c0 >= c1 {
+        if c0 >= c1 || c0 >= window.1 || c1 <= window.0 {
             continue;
         }
         let gate = |d: i64| ((d as f32 * p.gate).round() as i64).max(1);
         match p.rhythm {
             7..=9 => {
                 // arps: sixteenths through the voices; the bass holds
-                let mut order: Vec<i32> = v.clone();
-                if p.rhythm == 8 {
-                    order.reverse();
-                }
-                if p.rhythm == 9 && order.len() > 2 {
-                    let down: Vec<i32> = order[1..order.len() - 1].iter().rev().copied().collect();
-                    order.extend(down);
-                }
-                let mut t = c0;
-                let mut i = 0;
-                while t < c1 {
-                    push(t + swing(t - c0), gate(SIXTEENTH), order[i % order.len()], c1);
-                    t += SIXTEENTH;
-                    i += 1;
+                let n = v.len();
+                let voice = |i: usize| match p.rhythm {
+                    8 => v[n - 1 - i % n],
+                    9 if n > 2 => {
+                        let j = i % (2 * n - 2);
+                        v[if j < n { j } else { 2 * n - 2 - j }]
+                    }
+                    _ => v[i % n],
+                };
+                // (a step starts at most one late)
+                let first = (window.0 - c0).div_euclid(SIXTEENTH).saturating_sub(2).max(0);
+                for i in first.. {
+                    let t = c0 + i * SIXTEENTH;
+                    if t >= c1.min(window.1) {
+                        break;
+                    }
+                    push(t + swing(t - c0), gate(SIXTEENTH), voice(i as usize), c1);
                 }
                 if let Some(b) = bass {
-                    push(c0, gate(c1 - c0), b, c1);
+                    push(c0, gate(c1 - c0), *b, c1);
                 }
             }
             r => {
-                let starts: Vec<(i64, i64)> = match hits(r) {
-                    None => vec![(c0, c1 - c0)],
-                    Some(bar) => {
-                        let bar_len = 16 * SIXTEENTH;
-                        let mut v = Vec::new();
-                        let mut b = c0;
-                        while b < c1 {
-                            for (at, d) in bar {
-                                let t = b + at * SIXTEENTH;
-                                if t < c1 {
-                                    v.push((t + swing(t - c0), d * SIXTEENTH));
-                                }
-                            }
-                            b += bar_len;
-                        }
-                        v
-                    }
-                };
-                for (t, d) in starts {
+                let mut hit = |t: i64, d: i64| {
                     for (i, pitch) in v.iter().enumerate() {
                         let off = i as i64 * p.strum;
                         push(t + off, gate(d) - off.min(gate(d) - 1), *pitch, c1);
                     }
                     if let Some(b) = bass {
-                        push(t, gate(d), b, c1);
+                        push(t, gate(d), *b, c1);
                     }
+                };
+                let Some(bar) = hits(r) else {
+                    hit(c0, c1 - c0);
+                    continue;
+                };
+                // (the last hit of a bar may ring into the next)
+                let bar_len = 16 * SIXTEENTH;
+                let mut b = c0 + ((window.0 - c0).div_euclid(bar_len) - 1).max(0) * bar_len;
+                while b < c1.min(window.1) {
+                    for (at, d) in bar {
+                        let t = b + at * SIXTEENTH;
+                        if t < c1 {
+                            hit(t + swing(t - c0), d * SIXTEENTH);
+                        }
+                    }
+                    b += bar_len;
                 }
             }
         }
     }
-    out.sort_by(|a, b| a.start.cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
-    out.dedup_by(|a, b| a.start == b.start && a.pitch == b.pitch);
-    out
 }
 
 use Step::{Degree as D, Fixed as F};
@@ -815,12 +868,12 @@ mod tests {
     #[test]
     fn voicings_and_inversions() {
         let am7 = diatonic(C_MAJ, 5, 4);
-        assert_eq!(voice(C_MAJ, am7, 4, 0, 0), [69, 72, 76, 79]);
-        assert_eq!(voice(C_MAJ, am7, 4, 1, 0), [72, 76, 79, 81]);
-        assert_eq!(voice(C_MAJ, am7, 4, 0, 1), [64, 69, 72, 79], "drop 2");
-        assert_eq!(voice(C_MAJ, am7, 4, 0, 2), [60, 69, 76, 79], "drop 3");
-        assert_eq!(voice(C_MAJ, am7, 4, 0, 3), [69, 76, 84, 91], "spread");
-        assert_eq!(voice(C_MAJ, am7, 4, 0, 4), [57, 72, 76, 79], "open");
+        assert_eq!(*voice(C_MAJ, am7, 4, 0, 0), [69, 72, 76, 79]);
+        assert_eq!(*voice(C_MAJ, am7, 4, 1, 0), [72, 76, 79, 81]);
+        assert_eq!(*voice(C_MAJ, am7, 4, 0, 1), [64, 69, 72, 79], "drop 2");
+        assert_eq!(*voice(C_MAJ, am7, 4, 0, 2), [60, 69, 76, 79], "drop 3");
+        assert_eq!(*voice(C_MAJ, am7, 4, 0, 3), [69, 76, 84, 91], "spread");
+        assert_eq!(*voice(C_MAJ, am7, 4, 0, 4), [57, 72, 76, 79], "open");
     }
 
     #[test]
@@ -840,15 +893,15 @@ mod tests {
         let slots = lay_out(preset(0), Ticks(BAR * 4));
         let v = voiced(&p, &slots.iter().copied().collect::<Vec<_>>());
         // C (60 64 67) then G led: b d g (59 62 67) instead of g b d up a fifth
-        assert_eq!(v[0].0, [60, 64, 67]);
-        assert_eq!(v[1].0, [59, 62, 67]);
+        assert_eq!(*v[0].0, [60, 64, 67]);
+        assert_eq!(*v[1].0, [59, 62, 67]);
         for w in v.windows(2) {
             assert!(distance(&w[0].0, &w[1].0) <= 5, "{w:?}");
         }
         // bass is the root an octave under the chord's octave
         assert_eq!(v[1].1, Some(55));
         let off = voiced(&Params { lead: false, ..p }, &slots.iter().copied().collect::<Vec<_>>());
-        assert_eq!(off[1].0, [67, 71, 74]);
+        assert_eq!(*off[1].0, [67, 71, 74]);
     }
 
     fn params() -> Params {
