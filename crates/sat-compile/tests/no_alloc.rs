@@ -18,6 +18,15 @@ static A: AllocDisabler = AllocDisabler;
 #[test]
 fn engine_process_does_not_allocate() {
     let mut s = song();
+    // effects that turn on and off on the way
+    let fx = s.h.doc().tracks[&s.lead].fx_zones[0];
+    let clip = s.h.doc().clips_on(s.lead).next().unwrap().id;
+    for kind in [sat_modules::fx::DELAY, sat_modules::fx::CHORUS, sat_modules::fx::LIMITER] {
+        let (module, mut ops) = sat_modules::fx::insert(s.h.doc(), fx, kind);
+        let blocks = im::Vector::unit(Block::over(Ticks::quarters(1), Ticks::quarters(2)));
+        ops.extend([Op::SetRow { module, on: true }, Op::SetBlocks { clip, module, blocks }]);
+        s.h.apply("row", ops).unwrap();
+    }
     let c = sat_compile::compile(s.h.doc(), SR, BLOCK).unwrap();
     let gain = c.param_command(&ParamTarget::Gain(s.bass), -6.0).unwrap();
     let send = c.param_command(&ParamTarget::SendLevel { track: s.lead, target: s.ret }, -3.0).unwrap();

@@ -122,6 +122,26 @@ where this says Ctrl. Back to the [readme](../README.md).
 | drag the ruler's bar numbers up or down (sideways scrolls), = / - | zoom time around the grabbed bar; zoom in or out around the playhead |
 | Z, Shift+Z, X | zoom to the time selection or selected regions, fit the whole song, back to the view before |
 
+## Blocks
+
+A module with a row under its track works only inside its blocks. An effect
+outside one lets the sound through as it is, an lfo sends nothing, and a note
+maker plays nothing. An lfo starts at its block's left edge, echoes and reverb
+ring out after theirs. Blocks belong to the region they are in and move, cut
+and loop with it.
+
+| Do this | What happens |
+|---|---|
+| drag in an empty stretch of a module's row, double-click it | draw a block; fill the stretch up to the next block or the end of the region |
+| drag a block, drag its edge | move it with what it plays; make it longer or shorter (Alt: off the grid). What it covers gives way |
+| Alt+drag a block, Ctrl+D | copy it there, copy it right behind |
+| click, Shift+click, Esc | pick a block, one more, none |
+| Ctrl+C, Ctrl+X, Ctrl+V | copy, cut, paste where you last clicked in a row, else at the playhead |
+| Ctrl+E, Left / Right, Del, Ctrl+L | split at the playhead, move by the grid, delete, loop |
+| double-click a block | open its module |
+| the × in the row's header | no row: the module is always on |
+| the pulse icon in the track's header | hide or show the track's rows and lanes |
+
 ## Automation
 
 | Do this | What happens |
@@ -157,7 +177,7 @@ where this says Ctrl. Back to the [readme](../README.md).
 | drag from an out to an in that takes it, drag a cable off an in | connect them, reconnect or unplug it |
 | Delete, Ctrl+G, Esc | remove the selected module, group the picked ones into one card, deselect |
 | the power icon on an effect | switch it off or on |
-| the dot on a note module | enable it in the picked region or switch it off there: a note effect that is off lets the notes through as they are. Note makers have the dot where a track has several of them, and a second one starts enabled only in the region in view |
+| the rows icon on an effect, an lfo or another modulator, or a note module | give it a row under its track on the timeline, with blocks that say where it works (see [blocks](#blocks)); again: no row, so it is always on. Where a track has several note makers, each has its row. While the track plays, modules are pale while they are off; else those that are off in the picked region |
 | a module's display: drag its handles | shape it where you see it: a filter's cutoff and resonance, an envelope's stages, an eq's bands, a delay's time and feedback, and so on. Click a sampler's or wavetable's sound name to load a file |
 | sampler: click its waveform | load a WAV (white line: where notes start; amber: where the loop starts) |
 | right-click a knob or a choice: modulation… (note modules too, and the knobs and rings in the euclid, turing and chord editors); right-click a source of modulation: what it moves… | a card with what moves the knob and how far, or every knob the source moves |

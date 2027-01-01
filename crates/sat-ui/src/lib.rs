@@ -13,6 +13,7 @@ pub mod arrange_edit;
 pub mod audio_edit;
 pub mod auto_edit;
 pub mod automation;
+pub mod blockrow;
 pub mod browser;
 pub mod chords;
 pub mod clip_card;

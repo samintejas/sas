@@ -3,7 +3,9 @@
 //! ([`Module::row`]), which are enabled only there.
 //!
 //! Note makers (piano roll, euclid, turing, chords) have a row as soon as a
-//! track has two of them; a single one plays the whole region.
+//! track has two of them; a single one plays the whole region. Note effects,
+//! effects and modulators get one when one is made ([`can_row`]). What makes
+//! the sound has none: where it is silent is up to the notes.
 
 use im::Vector;
 use sat_doc::sat_time::Ticks;
@@ -23,6 +25,34 @@ pub fn is_note_module(doc: &Document, m: &Module) -> bool {
 /// Does `kind` make notes of its own?
 pub fn is_maker(kind: &str) -> bool {
     gives_notes(kind) && !notefx::is_processor(kind)
+}
+
+/// Can `module` have a row: is it a note module, an effect or a modulator
+/// of a track with regions? Not what merges or splits signals, shows them,
+/// or is part of the sound itself.
+pub fn can_row(doc: &Document, module: ModuleId) -> bool {
+    let Some(m) = doc.modules.get(&module) else { return false };
+    let Some(z) = doc.zones.get(&m.zone) else { return false };
+    doc.tracks.get(&z.track).is_some_and(|t| t.kind.has_clips()) && may_row(&m.kind, z.kind)
+}
+
+/// [`can_row`], for any module of `kind` in a zone of `zone`.
+pub fn may_row(kind: &str, zone: ZoneKind) -> bool {
+    match zone {
+        ZoneKind::Source => gives_notes(kind) && kind != notefx::MERGE_NOTES && kind != crate::RECORDER,
+        ZoneKind::Instrument => is_modulator(kind),
+        ZoneKind::Fx => {
+            crate::fx::bypassable(kind)
+                && !crate::fx::shows_audio(kind)
+                && ![crate::fx::MERGE, crate::fx::SPLIT].contains(&kind)
+        }
+    }
+}
+
+/// Is `kind`, of an instrument, a modulator with a time of its own?
+fn is_modulator(kind: &str) -> bool {
+    use crate::instrument::{CLOCK, FOLLOWER, LFO, RANDOM, STEPS};
+    [LFO, RANDOM, CLOCK, STEPS, FOLLOWER].contains(&kind)
 }
 
 /// Does `c` play notes (it is not an audio or an automation clip)?
@@ -57,19 +87,21 @@ pub fn sounds(doc: &Document, module: ModuleId, clip: ClipId) -> bool {
             .any(|m| doc.modules.get(&m).is_some_and(|x| is_maker(&x.kind)) && enabled(doc, m, clip))
 }
 
-/// The note regions on `track`.
-fn regions(doc: &Document, track: TrackId) -> Vec<ClipId> {
-    doc.clips_on(track).filter(|c| plays_notes(c)).map(|c| c.id).collect()
+/// The regions on `track` that can hold blocks for `module`: for a note
+/// module, those that play notes.
+fn regions(doc: &Document, track: TrackId, module: ModuleId) -> Vec<ClipId> {
+    let notes = doc.modules.get(&module).is_some_and(|m| is_note_module(doc, m));
+    doc.clips_on(track).filter(|c| !c.is_auto() && (!notes || plays_notes(c))).map(|c| c.id).collect()
 }
 
 /// Ops that give `module` a row if it has none, with a block over every
 /// region, so that nothing sounds different.
-fn row_ops(doc: &Document, track: TrackId, module: ModuleId) -> Vec<Op> {
+pub fn row_ops(doc: &Document, track: TrackId, module: ModuleId) -> Vec<Op> {
     if doc.modules.get(&module).is_none_or(|m| m.row) {
         return Vec::new();
     }
     let fill = |clip| Op::SetBlocks { clip, module, blocks: Vector::unit(WHOLE) };
-    std::iter::once(Op::SetRow { module, on: true }).chain(regions(doc, track).into_iter().map(fill)).collect()
+    std::iter::once(Op::SetRow { module, on: true }).chain(regions(doc, track, module).into_iter().map(fill)).collect()
 }
 
 /// Ops that enable `module` in all of `clip`, or nowhere in it. Nothing
@@ -136,6 +168,26 @@ pub(crate) fn cut(blocks: &[Block], len: Ticks, cycle: u64, mut notes_at: impl F
             let notes = had.as_ref().map(|h| h.1.as_slice()).unwrap_or_default();
             let heard = notes.iter().filter_map(|n| crate::in_window(n, len, k, Ticks(from), b.len));
             out.extend(heard.map(|h| Note { start: Ticks(h.note.start.0 + b.start.0), ..h.note }));
+        }
+    }
+    out
+}
+
+/// The blocks of `module` as placement `p` of region `c` plays them, round
+/// after round, on the timeline (where [`Block::start`] then is).
+pub fn placed(c: &Clip, module: ModuleId, p: &Placement) -> Vec<Block> {
+    let Some(blocks) = c.blocks.get(&module) else { return Vec::new() };
+    let len = c.length.0.max(1);
+    let (from, to) = (p.start.0, p.start.0 + p.length.0);
+    let rounds = if c.looped { p.offset.0 / len..=(p.offset.0 + p.length.0) / len } else { 0..=0 };
+    let mut out = Vec::new();
+    for k in rounds {
+        for b in blocks {
+            let start = from - p.offset.0 + k * len + b.start.0;
+            let (a, z) = (start.max(from), (start + b.len.0).min(to));
+            if a < z {
+                out.push(Block { start: Ticks(a), len: Ticks(z - a), from: Ticks(b.from.0 + a - start) });
+            }
         }
     }
     out
@@ -265,12 +317,15 @@ fn rows(before: Option<&Document>, doc: &Document, likely: Option<ClipId>) -> Ve
 }
 
 /// Ops that enable in a new region `clip` what is in `like` (a region of
-/// the same track): without one, its piano roll, else its first maker.
+/// the same track), and if that says nothing of notes, the track's piano
+/// roll, else its first maker.
 fn furnish(doc: &Document, clip: ClipId, like: Option<ClipId>) -> Vec<Op> {
-    let Some(c) = doc.clips.get(&clip).filter(|c| plays_notes(c) && c.blocks.is_empty()) else { return Vec::new() };
-    let like = like.and_then(|l| doc.clips.get(&l)).filter(|l| l.track == c.track && l.id != clip && plays_notes(l));
+    let Some(c) = doc.clips.get(&clip).filter(|c| !c.is_auto() && c.blocks.is_empty()) else { return Vec::new() };
+    let like = like.and_then(|l| doc.clips.get(&l)).filter(|l| l.track == c.track && l.id != clip && !l.is_auto());
+    let note = |m: &ModuleId| doc.modules.get(m).is_some_and(|m| is_note_module(doc, m));
     let mut on: Vec<ModuleId> = like.map(|l| l.blocks.keys().copied().collect()).unwrap_or_default();
-    if on.is_empty() {
+    on.retain(|m| plays_notes(c) || !note(m));
+    if plays_notes(c) && like.is_none_or(|l| !plays_notes(l) || l.blocks.is_empty()) {
         let makers = makers(doc, c.track);
         let roll = makers.iter().find(|m| doc.modules[m].kind == crate::PIANO_ROLL);
         on.extend(roll.or(makers.first()).filter(|m| doc.modules[m].row));

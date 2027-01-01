@@ -137,6 +137,7 @@ fn written(doc: &Document, ps: &[Placement], start: Ticks, end: Ticks) -> Option
         ops.extend(write_notes(doc, ps, start, id)?);
     }
     ops.extend(join_envelopes(doc, ps, start, end, id));
+    ops.extend(join_blocks(doc, ps, start, id));
     Some((id, ops))
 }
 
@@ -425,6 +426,27 @@ pub(crate) fn pattern_ops(doc: &Document, from: (ModuleId, ClipId), to: (ModuleI
     ops
 }
 
+/// Ops that give the new region `clip` the blocks these pieces have for the
+/// effects and modulators (those of note modules go with the notes). A
+/// block cut between two pieces is one again.
+fn join_blocks(doc: &Document, ps: &[Placement], start: Ticks, clip: ClipId) -> Vec<Op> {
+    let ids: BTreeSet<ModuleId> = ps.iter().flat_map(|p| doc.clips[&p.clip].blocks.keys().copied()).collect();
+    let of_notes = |m: &ModuleId| doc.modules.get(m).is_none_or(|m| blocks::is_note_module(doc, m));
+    let mut out = Vec::new();
+    for module in ids.into_iter().filter(|m| !of_notes(m)) {
+        let mut v: Vec<Block> = Vec::new();
+        for b in ps.iter().flat_map(|p| blocks::placed(&doc.clips[&p.clip], module, p)) {
+            let b = Block { start: b.start - start, ..b };
+            match v.last_mut() {
+                Some(a) if a.end() == b.start && a.from + a.len == b.from => a.len += b.len,
+                _ => v.push(b),
+            }
+        }
+        out.push(Op::SetBlocks { clip, module, blocks: v.into_iter().collect() });
+    }
+    out
+}
+
 /// Ops that give the new clip `clip` the envelopes of these pieces, one
 /// after the other. Where a piece has none for a parameter, or nothing
 /// plays, the parameter stays where the arrangement has it.
@@ -551,6 +573,7 @@ impl AudioJoin {
         audio.warp = steady_bpm(doc, start, end).filter(|_| warped).map(Warp::at);
         ops.push(Op::SetClipAudio { clip, audio: Some(audio) });
         ops.extend(join_envelopes(doc, &self.pieces, start, end, clip));
+        ops.extend(join_blocks(doc, &self.pieces, start, clip));
         let (id, ops) = put(doc, &self.at, clip, ops);
         Some((clip, id, ops))
     }
@@ -625,6 +648,7 @@ pub fn piece(doc: &Document, p: &Placement) -> Option<(ClipId, Vec<Op>)> {
     ops.push(Op::UpdateClip { id, props: ClipProps { looped: Some(c.looped), ..Default::default() } });
     ops.push(Op::SetClipAudio { clip: id, audio: Some(audio) });
     ops.extend(join_envelopes(doc, &[p], p.start, p.start + p.length, id));
+    ops.extend(join_blocks(doc, &[p], p.start, id));
     Some((id, ops))
 }
 
@@ -737,6 +761,25 @@ mod tests {
         assert_eq!(all_of(&d, track), [place]);
         assert_eq!(sat_modules::editing_source(&d, clip), Some(roll), "in the roll they came from");
         assert_eq!(d.modules.len(), doc.modules.len());
+    }
+
+    #[test]
+    fn the_blocks_of_effects_stay_where_they_are_when_joined() {
+        let (doc, track, _, id) = pad();
+        let (echo, ops) = sat_modules::fx::insert(&doc, doc.tracks[&track].fx_zones[0], sat_modules::fx::DELAY);
+        let mut doc = run(&doc, ops);
+        let clip = doc.placements[&id].clip;
+        let on = Block { start: Ticks(BAR), len: Ticks(2 * BAR), from: Ticks::ZERO };
+        let set = |clip, v: &[Block]| Op::SetBlocks { clip, module: echo, blocks: v.iter().copied().collect() };
+        doc = run(&doc, vec![Op::SetRow { module: echo, on: true }, set(clip, &[on])]);
+        let (right, ops) = split_ops(&doc, &doc.placements[&id], Ticks(BAR * 3)).unwrap();
+        let cut = run(&doc, ops);
+        let (d, clip, _) = joined(&cut, &[id, right]);
+        assert_eq!(d.blocks_of(echo, clip).unwrap(), [on], "whole again");
+        // the right half alone goes on from its middle
+        let (new, ops) = piece(&cut, &cut.placements[&right]).unwrap();
+        let half = Block { start: Ticks::ZERO, len: Ticks(BAR), from: Ticks(BAR) };
+        assert_eq!(run(&cut, ops).blocks_of(echo, new).unwrap(), [half]);
     }
 
     #[test]

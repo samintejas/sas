@@ -7,6 +7,7 @@ use std::sync::{Arc, PoisonError};
 use crate::automation::Automation;
 use crate::latency::{Behind, Line};
 use crate::parallel::{Graph, Job, MIN_PARALLEL_LEN, Pool};
+use crate::rows::{Seat, TrackRows, Turn};
 use crate::sequencer::LaunchAt;
 use crate::synth::{Synth, SynthParam};
 use crate::transport::Transport;
@@ -765,6 +766,7 @@ struct Pending {
 /// Collects nodes in any order; [`ScheduleBuilder::build`] sorts them.
 pub struct ScheduleBuilder {
     autos: Vec<ParamAuto>,
+    rows: Vec<TrackRows>,
     mods: Vec<ParamMod>,
     sources: Vec<f32>,
     nodes: Vec<Pending>,
@@ -778,6 +780,7 @@ impl ScheduleBuilder {
     pub fn new(sample_rate: f64, max_block: usize) -> ScheduleBuilder {
         ScheduleBuilder {
             autos: Vec::new(),
+            rows: Vec::new(),
             mods: Vec::new(),
             sources: Vec::new(),
             nodes: Vec::new(),
@@ -801,6 +804,12 @@ impl ScheduleBuilder {
     /// Adds a parameter driven by clip lanes.
     pub fn param_auto(&mut self, a: ParamAuto) -> &mut Self {
         self.autos.push(a);
+        self
+    }
+
+    /// Adds a track's rows: where its modules work.
+    pub fn rows(&mut self, r: TrackRows) -> &mut Self {
+        self.rows.push(r);
         self
     }
 
@@ -840,6 +849,9 @@ impl ScheduleBuilder {
         self.nodes.retain(|p| kept.contains(&p.id));
         self.mods.retain(|m| kept.contains(&m.node));
         self.autos.retain(|a| matches!(a.param, Param::ModSource(_)) || kept.contains(&a.node));
+        for r in &mut self.rows {
+            r.rows.retain(|r| r.seats.iter().all(|s| kept.contains(&s.node)));
+        }
         self
     }
 
@@ -953,10 +965,20 @@ impl ScheduleBuilder {
             }
             .unwrap_or(0) as i64;
         }
+        let mut rows = self.rows;
+        for r in rows.iter_mut().flat_map(|t| &mut t.rows) {
+            for (seat, told) in r.seats.iter().zip(&mut r.told) {
+                let Ok(i) = by_id.binary_search_by(|(k, _)| k.cmp(&seat.node)) else { continue };
+                let node = &nodes[by_id[i].1 as usize];
+                let own = if let NodeKind::Fx(f) = &node.kind { f.late(seat.slot as usize) } else { 0 };
+                told.0 = (node.lat + own) as i64;
+            }
+        }
         let latency = late[new_index[out_old]];
         Ok(Schedule {
             alarm,
             autos,
+            rows,
             latency,
             click_line: Line::new(latency),
             wrap: None,
@@ -1193,6 +1215,8 @@ impl ParamMod {
 pub struct Schedule {
     alarm: Arc<Alarm>,
     autos: Vec<ParamAuto>,
+    /// Where the modules with rows work, track by track.
+    rows: Vec<TrackRows>,
     mods: Vec<ParamMod>,
     /// Modulation source values, by index.
     sources: Vec<f32>,
@@ -1220,6 +1244,7 @@ impl Clone for Schedule {
         Schedule {
             alarm: self.alarm.clone(),
             autos: self.autos.clone(),
+            rows: self.rows.clone(),
             mods: self.mods.clone(),
             sources: self.sources.clone(),
             mods_dirty: self.mods_dirty,
@@ -1366,6 +1391,11 @@ impl Schedule {
         self.click_line.adopt(&mut old.click_line);
         self.song = old.song;
         self.wrap = old.wrap;
+        for t in &mut self.rows {
+            if let Some(o) = old.rows.iter().find(|o| o.players == t.players) {
+                t.adopt(o);
+            }
+        }
         let (mut a, mut b) = (0, 0);
         while a < self.by_id.len() && b < old.by_id.len() {
             let (ia, ib) = (self.by_id[a], old.by_id[b]);
@@ -1419,10 +1449,17 @@ impl Schedule {
         }
     }
 
+    /// The rows of the track whose clips node `id` plays.
+    fn rows_of(&mut self, id: NodeId) -> impl Iterator<Item = &mut TrackRows> {
+        self.rows.iter_mut().filter(move |t| t.players.contains(&id))
+    }
+
     /// Queues session clip `clip` (or a stop, with `None`) on node `id` (an
     /// instrument or an audio player) for timeline sample `at`. Returns
     /// false if the node plays no such clip.
     pub fn launch(&mut self, id: NodeId, clip: Option<u64>, at: impl Into<LaunchAt>) -> bool {
+        let at = at.into();
+        self.rows_of(id).for_each(|t| t.launch(clip, at));
         let Some(i) = self.index_of(id) else { return false };
         match &mut self.node_mut(i).kind {
             NodeKind::Synth(s) => s.seq_mut().launch(clip, at),
@@ -1436,6 +1473,7 @@ impl Schedule {
     /// audio player's clip, a strip's clip envelopes, or with `lane` that
     /// automation lane's clip. Returns false if the node launches nothing.
     pub fn cancel_launch(&mut self, id: NodeId, lane: Option<u64>) -> bool {
+        self.rows_of(id).for_each(TrackRows::cancel);
         let Some(i) = self.index_of(id) else { return false };
         match &mut self.node_mut(i).kind {
             NodeKind::Synth(s) => s.seq_mut().cancel(),
@@ -1452,6 +1490,7 @@ impl Schedule {
     pub(crate) fn wrapped(&mut self, range: (i64, i64)) {
         self.wrap = Some(range);
         let by = range.1 - range.0;
+        self.rows.iter_mut().for_each(|t| t.wrapped(by));
         for n in self.nodes_mut() {
             match &mut n.kind {
                 NodeKind::Synth(s) => s.seq_mut().wrapped(by),
@@ -1491,6 +1530,7 @@ impl Schedule {
     /// audio player fades its arrangement audio out, a strip ignores its
     /// arrangement automation. Returns false if the node is not one of those.
     pub fn source(&mut self, id: NodeId, launcher: bool, at: i64) -> bool {
+        self.rows_of(id).for_each(|t| if launcher { t.follow(at.into()) } else { t.back_to_arrangement() });
         let Some(i) = self.index_of(id) else { return false };
         match &mut self.node_mut(i).kind {
             NodeKind::Synth(s) if launcher => {
@@ -1550,6 +1590,7 @@ impl Schedule {
 
     /// Hands every track back to the arrangement.
     pub(crate) fn back_to_arrangement(&mut self) {
+        self.rows.iter_mut().for_each(TrackRows::back_to_arrangement);
         for n in self.nodes_mut() {
             match &mut n.kind {
                 NodeKind::Audio(a) => a.back_to_arrangement(),
@@ -1592,7 +1633,10 @@ impl Schedule {
         let mut song = Transport { playing: 0, ..self.song };
         // workers help only where there are tasks to share
         let mut pool = pool.filter(|p| p.workers() > 0 && self.graph.shares());
-        let Some(p0) = pos.filter(|_| !self.autos.is_empty() || !self.mods.is_empty()) else {
+        let rows = self.rows.iter().any(|t| !t.rows.is_empty());
+        let grid = !self.autos.is_empty() || !self.mods.is_empty();
+        let Some(p0) = pos.filter(|_| grid || rows) else {
+            self.free_rows();
             self.run_mods();
             if !self.graph.back {
                 self.locate(&mut song, pos, recording);
@@ -1611,16 +1655,54 @@ impl Schedule {
             return;
         };
         // lane-driven parameters change on a fixed grid of the timeline, so a
-        // render comes out the same whatever the block sizes
+        // render comes out the same whatever the block sizes; a module with
+        // a row turns on and off at the very sample its blocks start and end
+        let grid = grid || self.graph.back;
         let mut k = 0;
         while k < len {
             let p = p0 + k as i64;
-            let n = ((AUTO_STEP - p.rem_euclid(AUTO_STEP)) as usize).min(len - k);
+            let n = if grid { ((AUTO_STEP - p.rem_euclid(AUTO_STEP)) as usize).min(len - k) } else { len - k };
+            let n = (self.run_rows(p).min(n as i64)) as usize;
             self.run_autos(p);
             self.run_mods();
             self.locate(&mut song, Some(p), recording);
             self.run_nodes(Job { off: off + k, len: n, pos: Some(p), recording, wrap, song }, pool.as_deref_mut());
+            self.rows.iter_mut().for_each(|t| t.advance(n as i64));
             k += n;
+        }
+    }
+
+    /// Tells the modules whose blocks start or end at timeline sample `pos`,
+    /// and gives how many samples later the next one may.
+    fn run_rows(&mut self, pos: i64) -> i64 {
+        let wrap = self.wrap;
+        // taken out so modules can be told while reading them (no allocation)
+        let mut rows = std::mem::take(&mut self.rows);
+        let mut next = i64::MAX;
+        for t in &mut rows {
+            next = next.min(t.run(pos, wrap, &mut |seat, turn| self.turn(seat, turn)));
+            t.settle(pos);
+        }
+        self.rows = rows;
+        next
+    }
+
+    /// The song is stopped: every module works.
+    fn free_rows(&mut self) {
+        let mut rows = std::mem::take(&mut self.rows);
+        rows.iter_mut().for_each(|t| t.free(&mut |seat, turn| self.turn(seat, turn)));
+        self.rows = rows;
+    }
+
+    /// Turns the module at `seat` on or off.
+    fn turn(&mut self, seat: Seat, turn: Turn) {
+        let song = self.song;
+        let sr = self.sample_rate;
+        let Some(i) = self.index_of(seat.node) else { return };
+        match &mut self.node_mut(i).kind {
+            NodeKind::Fx(f) => f.turn(seat.slot as usize, turn, &song),
+            NodeKind::Instrument(i) => i.turn(seat.control, seat.slot as usize, turn, &song, sr as f32),
+            _ => {}
         }
     }
 

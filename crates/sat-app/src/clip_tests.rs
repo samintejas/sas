@@ -541,3 +541,55 @@ fn a_note_modules_knobs_are_modulated_like_any_other() {
     }
     assert!(sat_modules::live::clip_is_live(app.history.doc(), a));
 }
+
+#[test]
+fn blocks_are_drawn_dragged_copied_and_deleted() {
+    use sat_ui::blockrow;
+    let mut app = demo();
+    let (id, at) = a_place(&app);
+    let doc = app.history.doc().clone();
+    let p = doc.placements[&id];
+    let t = doc.clips[&p.clip].track;
+    let of = |m: &&sat_doc::Module| doc.zones[&m.zone].track == t && doc.zones[&m.zone].kind == ZoneKind::Fx;
+    let fx = doc.modules.values().filter(of).find(|m| sat_modules::blocks::can_row(&doc, m.id)).unwrap().id;
+    app.edit("rows", blockrow::toggle(&doc, fx));
+    for c in doc.clips_on(t) {
+        app.edit("off", vec![Op::SetBlocks { clip: c.id, module: fx, blocks: Default::default() }]);
+    }
+    app.lay_out(1800.0, 1100.0);
+    let row = |app: &App| {
+        let l = app.layout.as_ref().unwrap();
+        let r = l.rows.iter().find(|r| r.kind == RowKind::Module(fx)).copied().unwrap();
+        r.y + r.h / 2.0
+    };
+    let pt = |app: &App, bar: f64| {
+        let l = app.layout.as_ref().unwrap();
+        Point::new(l.x_of_f(p.start.0 as f64 + bar * BAR as f64), row(app))
+    };
+    let blocks = |app: &App| -> Vec<(f64, f64)> {
+        let v = app.history.doc().clips[&p.clip].blocks.get(&fx).cloned().unwrap_or_default();
+        v.iter().map(|b| (b.start.0 as f64 / BAR as f64, b.end().0 as f64 / BAR as f64)).collect()
+    };
+    // (the row may be below the fold)
+    app.arrange.scroll_y = at.y - 120.0;
+    app.lay_out(1800.0, 1100.0);
+    let empty = app.history.doc().clone();
+    let (a, z) = (pt(&app, 0.5), pt(&app, 0.6));
+    drag(&mut app, a, z);
+    assert_eq!(blocks(&app), [(0.0, 1.0)]);
+    let (a, z) = (pt(&app, 0.5), pt(&app, 1.5));
+    drag(&mut app, a, z);
+    assert_eq!(blocks(&app), [(1.0, 2.0)]);
+    app.mods = ModifiersState::ALT;
+    let (a, z) = (pt(&app, 1.5), pt(&app, 0.5));
+    drag(&mut app, a, z);
+    app.mods = ModifiersState::empty();
+    assert_eq!(blocks(&app), [(0.0, 1.0), (1.0, 2.0)]);
+    app.press_key(ModifiersState::empty(), Key::Named(NamedKey::Delete));
+    assert_eq!(blocks(&app), [(1.0, 2.0)]);
+    // each was one step
+    for _ in 0..4 {
+        app.undo(false);
+    }
+    assert!(*app.history.doc() == empty);
+}
