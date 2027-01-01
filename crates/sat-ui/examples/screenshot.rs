@@ -20,8 +20,7 @@
 //! ring mod fed by the oscillator (cables across zones), `cv` a euclid in the source zone whose gate moves the
 //! cutoff and whose cv drives the lfo's rate, `notes` a euclid of two rings and an arp on the
 //! clip with the lfo on their knobs and choices
-//! `SAT_CVNOTES=1` adds an lfo and a random into a CV to Notes that plays the selected clip's drum rack (or other
-//! note-taking instrument).
+//! `SAT_CVNOTES=1` lets an lfo and a random play the selected clip's instrument.
 //! `SAT_FEEDBACK=1` cables the selected clip's patch vca back into its mixer (a feedback cable).
 //! `SAT_GROUP=closed|open|knobs` groups the selected clip's patch filter, vca and adsr (shown as one card, opened, or with four knobs and a port on its card).
 //! `SAT_BACK=1` cables a delay in the selected clip's track fx back into its patch mixer (a block late).
@@ -287,8 +286,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var("SAT_ROLL").is_ok_and(|v| v.contains("heard"))
         && let Some(roll) = demo_roll(&demo)
     {
-        let (scale, op) = sat_modules::add_module(&demo.doc, demo.doc.modules[&roll].zone, "scale", (290.0, 200.0));
+        let m = &demo.doc.modules[&roll];
+        let (scale, op) = sat_modules::add_module(&demo.doc, m.zone, "scale", (290.0, 200.0));
+        let own = sat_doc::Op::SetModuleClip { module: scale, clip: m.clip };
         sat_doc::apply(&mut demo.doc, op).expect("a scale module");
+        sat_doc::apply(&mut demo.doc, own).expect("a scale module");
         // between the roll and what it plays
         let was: Vec<sat_doc::Cable> = demo.doc.cables.values().filter(|k| k.from.module == roll).cloned().collect();
         let mut ops: Vec<_> = was.iter().map(|k| sat_doc::Op::Disconnect { id: k.id }).collect();
@@ -938,7 +940,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let zone = demo.doc.tracks[&track].instrument_zone.unwrap();
         let mut h = sat_doc::History::new(demo.doc.clone(), 4);
         let first = h.doc().modules_on(zone).find(|m| m.kind == ins::SAMPLER).expect("a sampler").clone();
-        let src = sat_modules::feeds(h.doc(), track)[0];
+        let src = sat_modules::clip_sources(h.doc(), demo.selected)[0];
         let (x0, y0) = first.pos;
         let mut all = vec![first.id];
         for (i, name) in ["low", "high"].into_iter().enumerate() {

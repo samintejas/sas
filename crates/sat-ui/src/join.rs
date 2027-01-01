@@ -652,6 +652,57 @@ mod tests {
     }
 
     #[test]
+    fn each_ring_of_a_euclid_joins_into_what_it_played() {
+        use sat_modules::{EUCLID, euclid, instrument::BASS_808};
+        let mut doc = Document::new(1);
+        let (track, add) = Op::add_track("drums", None, 0);
+        apply(&mut doc, add).unwrap();
+        let t = doc.tracks[&track].clone();
+        let (eu, op) = sat_modules::add_module(&doc, t.source_zone.unwrap(), EUCLID, (0.0, 0.0));
+        apply(&mut doc, op).unwrap();
+        doc = run(&doc, euclid::add_lane(&doc, eu, 55, 5).unwrap());
+        let (clip, name) = (ClipId::new(), "drums".to_string());
+        let length = Ticks(BAR);
+        let mut ops = vec![
+            Op::AddClip { id: clip, track, name, color: Color(1), length, looped: true, seed: 1 },
+            Op::SetModuleClip { module: eu, clip: Some(clip) },
+        ];
+        for (ring, y) in [("1", 0.0), ("2", 300.0)] {
+            let (m, op) = sat_modules::add_module(&doc, t.instrument_zone.unwrap(), BASS_808, (0.0, y));
+            let cable = |from: &str, to| Op::Connect {
+                id: CableId::new(),
+                from: PortRef::new(eu, from),
+                to: PortRef::new(m, to),
+            };
+            ops.extend([op, cable(ring, "gate"), cable("pitch", "pitch")]);
+        }
+        let ids = [PlacementId::new(), PlacementId::new()];
+        for (i, id) in ids.into_iter().enumerate() {
+            ops.push(Op::AddPlacement { id, clip, start: Ticks(BAR * i as i64), offset: Ticks::ZERO, length });
+        }
+        let doc = run(&doc, ops);
+        // the notes at each input
+        let rows = |d: &Document| {
+            let mut v: BTreeMap<(Sig, PortRef), BTreeSet<(i64, u8)>> = BTreeMap::new();
+            for p in d.placements.values() {
+                for h in wires::heard(d, p.clip) {
+                    let notes = heard(d, &[(*p, h.clone())], Ticks::ZERO);
+                    for to in &h.to {
+                        v.entry(to.clone()).or_default().extend(notes.iter().map(|n| (n.start.0, n.pitch)));
+                    }
+                }
+            }
+            v
+        };
+        let before = rows(&doc);
+        let gates = before.iter().filter(|(k, _)| k.0 == Sig::Gate).map(|(_, v)| v);
+        assert_eq!(gates.collect::<BTreeSet<_>>().len(), 2, "{before:?}");
+        let (d, clip, _) = joined(&doc, &ids);
+        assert_eq!(rows(&d), before);
+        assert!(d.notes_of(clip).all(|m| m.kind == PIANO_ROLL));
+    }
+
+    #[test]
     fn every_track_of_the_demo_sounds_the_same_joined() {
         let mut doc = crate::demo::demo().doc;
         // (which notes with a chance play is drawn anew for a new clip)

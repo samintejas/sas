@@ -4700,7 +4700,7 @@ mod tests {
 
     #[test]
     fn spread_and_note_expressions_run_the_same_both_ways() {
-        // note in's pitch through a spread to the vco, its gain on a second vca
+        // the notes' pitch through a spread to the vco, its gain on a second vca
         let mut p = simple_patch();
         p.mods[0].outs = [0, 1, 2, 6, 7, NONE, NONE];
         let mut spread = VModule::new(VKind::Spread);
