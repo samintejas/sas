@@ -14,7 +14,7 @@ use crate::controls;
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Fonts, Painter, TextStyle};
 use crate::patch::LiveMods;
-use crate::patch::kind_color;
+use crate::patch::{color_zone, kind_color};
 use crate::signals;
 
 /// A card: a module, or the macros.
@@ -561,8 +561,9 @@ fn draw_card(
     let (name, col) = match (module, pinned) {
         // a pinned scope is named and coloured by what it shows
         (_, Some(p)) => {
-            let zone = doc.modules.get(&p.module).and_then(|m| doc.zones.get(&m.zone));
-            (title.as_deref().unwrap_or_default(), kind_color(zone.map_or(ZoneKind::Fx, |z| z.kind)))
+            let of = |m: &sat_doc::Module| Some(color_zone(&m.kind, doc.zones.get(&m.zone)?.kind));
+            let kind = doc.modules.get(&p.module).and_then(of).unwrap_or(ZoneKind::Fx);
+            (title.as_deref().unwrap_or_default(), kind_color(kind))
         }
         (Some(m), _) => (m.name.as_str(), kind_color(ZoneKind::Fx)),
         (None, _) => ("macros", th.track(t.color.0)),
