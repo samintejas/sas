@@ -2255,6 +2255,34 @@ fn a_signal_moves_any_knob_of_any_note_module() {
     }
 }
 
+/// Two note modules a signal moves alike, each playing an instrument of its
+/// own, both follow it.
+#[test]
+fn a_signal_moves_the_same_knob_of_two_note_modules() {
+    use sat_modules::{EUCLID, instrument as ins};
+    let mut s = song();
+    let [bass, eu, _, arp, lfo] = note_chain(&mut s);
+    let (g, src) = (s.h.doc().modules[&bass].zone, s.h.doc().modules[&eu].zone);
+    s.h.apply("unplug", sat_modules::unplug_ops(s.h.doc(), arp)).unwrap();
+    let other = plugged(&mut s.h, g, ins::BASS_808, (0.0, 400.0));
+    let (two, op) = sat_modules::add_module(s.h.doc(), src, EUCLID, (0.0, 500.0));
+    s.h.apply("second", [op]).unwrap();
+    let loose: Vec<Op> = s.h.doc().cables_on(g).map(|k| Op::Disconnect { id: k.id }).collect();
+    s.h.apply("loose", loose).unwrap();
+    for (from, to) in [(eu, bass), (two, other)] {
+        for port in ["pitch", "gate"] {
+            let (from, to) = (PortRef::new(from, port), PortRef::new(to, port));
+            s.h.apply("cable", [Op::Connect { id: CableId::new(), from, to }]).unwrap();
+        }
+    }
+    let uni = PortRef::new(lfo, "uni");
+    modulate(&mut s.h, uni.clone(), eu, "note", 0.2, None);
+    let first = render(s.h.doc(), 96_000);
+    assert!(rms(&first.0) > 0.01);
+    modulate(&mut s.h, uni, two, "note", 0.2, None);
+    assert!(render(s.h.doc(), 96_000) != first, "the second follows too");
+}
+
 #[test]
 fn signals_on_a_note_knob_add_up_and_show_where_it_is() {
     let mut s = song();

@@ -800,11 +800,14 @@ mod patch {
         assert!(wire(merge, "gate", sat_modules::instrument::ADSR, "gate"));
         let into = |a: &sat_ui::patch::Card| l.wires.iter().any(|w| w.from == a.outs[0].1);
         assert!(into(pr) && into(eu));
-        // each is switched on and off in the region
-        assert!(merge.plays.is_none());
-        for c in [pr, eu] {
-            assert_eq!(l.hit(c.plays.unwrap().center()), PatchHit::Plays(c.module));
+        // one of several note makers always has its row, an effect or an
+        // lfo when its button is pressed
+        assert!([pr, eu, merge].iter().all(|c| c.rows.is_none()));
+        for c in l.cards.iter().filter(|c| c.rows.is_some()) {
+            assert_eq!(l.hit(c.rows.unwrap().center()), PatchHit::Rows(c.module));
+            assert!(c.power.is_none_or(|w| c.rows.unwrap().x1 <= w.x0));
         }
+        assert!(l.cards.iter().any(|c| c.rows.is_some()));
         let out = pr.outs[0].1;
         assert_eq!(l.hit(out), PatchHit::Out(pr.module, "pitch"));
         assert_eq!(l.hit(Point::new(out.x + 4.0, out.y + 3.0)), PatchHit::Out(pr.module, "pitch"));

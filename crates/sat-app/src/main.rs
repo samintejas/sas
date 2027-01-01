@@ -43,6 +43,7 @@
 //! (or the loop) to a WAV file without opening a window.
 
 mod audio;
+mod block_rows;
 mod browse;
 #[cfg(test)]
 mod clip_tests;
@@ -104,7 +105,7 @@ use sat_ui::note_curves;
 use sat_ui::paint::{Fonts, color};
 use sat_ui::palette::{self, Action, PaletteLayout, PaletteView};
 use sat_ui::panel::{self, PanelView};
-use sat_ui::patch::{self, PatchHit, PatchLayout, PatchView};
+use sat_ui::patch::{self, Moment, PatchHit, PatchLayout, PatchView};
 use sat_ui::piano_roll::{self, RollGeom, RollHit, RollView, Tool, clip_notes, next_snap};
 use sat_ui::pop::Pop;
 use sat_ui::randomize;
@@ -878,6 +879,8 @@ enum AutoDrag {
 /// What a right-click menu was opened on.
 #[derive(Debug, Clone)]
 enum Target {
+    /// The row of a module, at a tick.
+    BlockRow(ModuleId, Ticks),
     /// Work left unsaved, in this folder.
     Unsaved(PathBuf),
     /// A recording that was cut off.
@@ -1229,6 +1232,8 @@ struct App {
     audio_layout: Option<sat_ui::audio_edit::AudioEditLayout>,
     auto_layout: Option<sat_ui::auto_edit::AutoEditLayout>,
     clip_drag: Option<ClipDrag>,
+    /// A block held in a module's row.
+    block_drag: Option<block_rows::BlockDrag>,
     /// A time selection being drawn in the arrangement.
     sel_drag: Option<SelDrag>,
     /// The loop brace being dragged.
@@ -1245,6 +1250,8 @@ struct App {
     context: Option<(ContextMenu, Target)>,
     /// Placements copied or cut in the arrangement.
     clipboard: arrange_edit::Clipboard,
+    /// Copied blocks.
+    block_clipboard: sat_ui::blockrow::BlockClipboard,
     /// A breakpoint being dragged: its lane, index, and the lane's points when the drag began.
     auto_drag: Option<AutoDrag>,
     /// The last press was in the bottom panel (keys go to its editor), else
@@ -1402,6 +1409,7 @@ impl App {
             audio_layout: None,
             auto_layout: None,
             clip_drag: None,
+            block_drag: None,
             sel_drag: None,
             loop_drag: None,
             view_drag: None,
@@ -1410,6 +1418,7 @@ impl App {
             scene_drag: None,
             context: None,
             clipboard: Default::default(),
+            block_clipboard: Default::default(),
             auto_drag: None,
             panel_focus: false,
             slot_focus: None,
@@ -1556,6 +1565,7 @@ impl App {
         self.grid_drag = None;
         self.audio_drag = None;
         self.clip_drag = None;
+        self.block_drag = None;
         self.sel_drag = None;
         self.loop_drag = None;
         self.view_drag = None;
@@ -2246,6 +2256,13 @@ impl App {
             .and_then(|t| self.sounding(t, self.playback.playhead()))
             .filter(|h| Some(h.0) == self.arrange.selected_clip);
         self.steps.pass = heard.map_or(0, |h| h.2);
+        // modules of the patch on screen are pale while they are off
+        let at = selected.and_then(|t| self.sounding(t, self.playback.playhead()));
+        self.grid.moment = match at {
+            Some((c, t, _)) if self.playback.playing || Some(c) == self.arrange.selected_clip => Moment::At(c, t),
+            None if self.playback.playing => Moment::Rest,
+            _ => Moment::Region,
+        };
         let frame = Frame {
             context: self.context.as_ref().map(|(m, _)| m),
             doc: self.history.doc(),
@@ -2939,6 +2956,7 @@ impl App {
             self.end_clip_drag(d, scene);
             self.history.end_gesture();
         }
+        self.end_block_drag();
         if let Some(d) = self.sel_drag.take()
             && (self.cursor - d.press).hypot() < 3.0
             && !d.add
@@ -3731,7 +3749,13 @@ impl App {
         if !matches!(hit, Hit::AutoPoint { .. } | Hit::AutoLane { .. }) {
             self.arrange.auto_sel = None;
         }
+        if matches!(hit, Hit::Block(_) | Hit::BlockEdge { .. } | Hit::BlockRow(..) | Hit::RowRemove(_)) {
+            return self.press_blocks(hit, double);
+        }
+        self.clear_blocks();
         match hit {
+            // (taken above)
+            Hit::Block(_) | Hit::BlockEdge { .. } | Hit::BlockRow(..) | Hit::RowRemove(_) => {}
             Hit::Session(h) => self.session_hit(h, double, pt),
             Hit::Clip { placement, clip } => {
                 self.arrange.selected_section = None;
@@ -4102,7 +4126,15 @@ impl App {
         let doc = self.history.doc().clone();
         let has_clip = !self.clipboard.items.is_empty();
         let paste = || if has_clip { ctx::item("paste", "ctrl v", Act::Paste) } else { ctx::off("paste", "ctrl v") };
-        let (rows, target) = match layout.hit_with(Some(&doc), pt) {
+        let hit = layout.hit_with(Some(&doc), pt);
+        let module_row = layout.row_at(pt.y).is_some_and(|r| matches!(r.kind, RowKind::Module(_)));
+        if module_row && !matches!(hit, Hit::Session(_) | Hit::Ruler(_)) {
+            if let Some((rows, target)) = self.block_menu(hit, &layout) {
+                self.open_menu(rows, target, pt);
+            }
+            return;
+        }
+        let (rows, target) = match hit {
             Hit::Clip { placement, clip } | Hit::ClipEdge { placement, clip, .. } => {
                 if !self.arrange.selection.contains(&placement) {
                     self.arrange.selection = [placement].into();
@@ -4464,6 +4496,7 @@ impl App {
                 return self.open_pop(Pop::Mods(Focus::Source(*m)), self.cursor);
             }
             (act @ (Act::Pick(_) | Act::Delete), Target::Knob(m, key)) => return self.knob_act(act, *m, key),
+            (Act::Pick(n), Target::BlockRow(m, t)) => return self.block_act(n, *m, *t),
             (Act::Pick(n), Target::Snap) => {
                 if let Some(s) = sat_ui::arrange::SNAPS.get(n as usize) {
                     self.arrange.snap = *s;
@@ -5221,6 +5254,7 @@ impl App {
             ViewDrag::RowEdge { size, h, y } => {
                 let kind = match size {
                     RowSize::Lane(id) => RowKind::Lane(id),
+                    RowSize::Module(id) => RowKind::Module(id),
                     RowSize::Track(t) => match self.history.doc().tracks.get(&t).map(|t| t.kind) {
                         Some(TrackKind::Group) => RowKind::Group,
                         Some(TrackKind::Return) => RowKind::Return,
@@ -5276,7 +5310,7 @@ impl App {
     /// The track's lanes: shown or hidden, or a gain lane started when it has none.
     fn toggle_lanes(&mut self, t: TrackId) {
         let doc = self.history.doc();
-        if automation::has_lanes(doc, t) {
+        if automation::has_lanes(doc, t) || !sat_ui::blockrow::rows(doc, t).is_empty() {
             if !self.arrange.hidden_lanes.remove(&t) {
                 self.arrange.hidden_lanes.insert(t);
             }
@@ -6215,9 +6249,11 @@ impl App {
             None if self.on_card_edge() => CursorIcon::ColResize,
             None if self.view == MainView::Arrange && self.palette.is_none() => {
                 match self.layout.as_ref().map(|l| l.hit_with(Some(self.history.doc()), self.cursor)) {
-                    Some(Hit::ClipEdge { .. } | Hit::LoopStrip(LoopPart::Start | LoopPart::End, _)) => {
-                        CursorIcon::EwResize
-                    }
+                    Some(
+                        Hit::ClipEdge { .. }
+                        | Hit::BlockEdge { .. }
+                        | Hit::LoopStrip(LoopPart::Start | LoopPart::End, _),
+                    ) => CursorIcon::EwResize,
                     _ if matches!(self.view_drag, Some(ViewDrag::RowEdge { .. })) => CursorIcon::RowResize,
                     _ if matches!(self.view_drag, Some(ViewDrag::Ruler { moved: true, .. })) => CursorIcon::ZoomIn,
                     Some(Hit::RowEdge(_)) => CursorIcon::RowResize,
@@ -7450,12 +7486,10 @@ impl App {
                 self.press_plugin(id);
             }
             PatchHit::Bypass(id) => self.toggle_bypass(id),
-            PatchHit::Plays(m) => {
-                let doc = self.history.doc();
-                if let Some(clip) = patch::shown_clip(doc, l.track, self.arrange.selected_clip) {
-                    let on = !sat_modules::blocks::enabled(doc, m, clip);
-                    self.edit("enable module", sat_modules::blocks::switch(doc, m, clip, on));
-                }
+            PatchHit::Rows(m) => {
+                let ops = sat_ui::blockrow::toggle(self.history.doc(), m);
+                self.arrange.hidden_lanes.remove(&l.track);
+                self.edit("rows", ops);
             }
             PatchHit::Group(g) if double => self.toggle_group(g),
             PatchHit::GroupClose(g) => self.toggle_group(g),
@@ -8463,6 +8497,7 @@ impl App {
             || self.section_key(key)
             || self.time_key(key)
             || self.zoom_key(key)
+            || self.block_key(key)
             || self.arrange_key(key)
         {
             return self.update_title();
@@ -8675,6 +8710,7 @@ impl App {
             || self.audio_drag.is_some()
             || self.chance_drag.is_some()
             || self.clip_drag.is_some()
+            || self.block_drag.is_some()
             || self.sel_drag.is_some()
             || self.loop_drag.is_some()
             || self.view_drag.is_some()
@@ -8696,6 +8732,7 @@ impl App {
         self.step_drag_to();
         self.ring_drag_to();
         self.clip_drag_to();
+        self.block_drag_to();
         self.sel_drag_to();
         self.loop_drag_to();
         self.view_drag_to();
@@ -8905,6 +8942,7 @@ impl App {
         self.grid_drag = None;
         self.audio_drag = None;
         self.clip_drag = None;
+        self.block_drag = None;
         self.sel_drag = None;
         self.loop_drag = None;
         self.view_drag = None;

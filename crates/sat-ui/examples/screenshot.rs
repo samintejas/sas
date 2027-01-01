@@ -66,7 +66,8 @@
 //! selection dragged a track down), `loopoff` (the loop brace off), `section` (the verse selected), `rename` (it renamed),
 //! `scrolled` (clips run past the timeline's left edge), `tall` (the 808 track and a lane resized on
 //! their own), `autoclip` (an automation clip of the cutoff lane in the launcher), `stopq` (a stop queued on the
-//! 808 track, launches quantized to 4 bars), `edge` (the resize handle on a clip's left edge).
+//! 808 track, launches quantized to 4 bars), `edge` (the resize handle on a clip's left edge), `blocks` (module rows
+//! with blocks under the selected clip's track).
 
 use sat_doc::sat_time::Ticks;
 use sat_modules::shared::{Place, Sort, Uses};
@@ -520,6 +521,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if arrange_words.contains("drag") {
             state.drag_rows = 1;
+        }
+        // `blocks`: the selected clip's track gets a turing beside its piano
+        // roll and rows for both, an lfo and its effects, with blocks drawn
+        if arrange_words.contains("blocks") {
+            use sat_modules::blocks;
+            use sat_ui::blockrow;
+            let track = demo.doc.clips[&demo.selected].track;
+            let all = ae::placements_in(&demo.doc, &[track].into(), bars(0), bars(96));
+            let first = all.iter().map(|p| p.start).min().unwrap_or_default();
+            state.origin = first - bars(1);
+            let mut h = sat_doc::History::new(demo.doc.clone(), 4);
+            let source = h.doc().tracks[&track].source_zone.unwrap();
+            let (turing, op) = sat_modules::add_module(h.doc(), source, sat_modules::TURING, (0.0, 400.0));
+            let mut ops = vec![op];
+            ops.extend(blocks::follow(h.doc(), &ops, Some(demo.selected)));
+            h.apply("turing", ops).unwrap();
+            if let Some(z) = h.doc().tracks[&track].instrument_zone {
+                let (_, op) = sat_modules::add_module(h.doc(), z, sat_modules::instrument::LFO, (0.0, 600.0));
+                h.apply("lfo", [op]).unwrap();
+            }
+            let d = h.doc();
+            let can: Vec<_> = d.modules.values().filter(|m| d.zones[&m.zone].track == track).map(|m| m.id).collect();
+            for m in can.iter().filter(|m| blocks::can_row(d, **m)).copied().collect::<Vec<_>>() {
+                let ops = blockrow::toggle(h.doc(), m);
+                if !h.doc().modules[&m].row {
+                    h.apply("row", ops).unwrap();
+                    let all: Vec<_> =
+                        h.doc().clips_on(track).map(|c| c.id).filter(|c| blocks::enabled(h.doc(), m, *c)).collect();
+                    for clip in all {
+                        h.apply("off", blocks::switch(h.doc(), m, clip, false)).unwrap();
+                    }
+                    let (ops, made) = blockrow::draw_ops(h.doc(), h.doc(), m, first + bars(2), first + bars(4));
+                    h.apply("draw", ops).unwrap();
+                    state.blocks = made;
+                }
+            }
+            let (ops, _) = blockrow::draw_ops(h.doc(), h.doc(), turing, first + bars(4), first + bars(6));
+            h.apply("draw", ops).unwrap();
+            demo.doc = h.doc().clone();
         }
         if arrange_words.contains("section") {
             state.selected_section = demo.doc.sections.get(1).map(|s| s.id);
