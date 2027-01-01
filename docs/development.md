@@ -131,7 +131,10 @@ start point, a crossfaded loop point and an envelope); every
 track's fx grid (eq, comp with side chain, gate with key input, drive,
 crush, filter, chorus, flanger, phaser, tremolo/auto-pan, ring mod, delay,
 reverb, utility, limiter, split and mix) runs between its sound and its strip, buses and the
-master included. Every grid has 16 macros: each drives one or more of its
+master included. The way into the effects ("in") takes one cable, as every audio
+input does: a second sound cabled or added there brings a mix (up to eight
+inputs, a level each) in front of it, and the next ones open inputs on that
+mix. A voice out is heard without a cable while nothing else goes in. Every grid has 16 macros: each drives one or more of its
 grid's parameters over a range. The bottom panel's quick-tweak row shows the
 selected track's macros next to its scopes, spectrums, level histories,
 stereo images, tuners and notes, which are fx modules that let the sound through as it is. Knobs,

@@ -725,8 +725,9 @@ pub fn next_after(kind: &str) -> &'static [&'static str] {
 /// The ports a signal goes through `kind` by: the first input and output of
 /// the same sort, notes or audio.
 fn through(kind: &str) -> Option<(&'static str, &'static str)> {
-    // what is split into bands needs putting together again
-    if [ins::BANDS, fx::BAND_SPLIT].contains(&kind) {
+    // what is split into bands needs putting together again, and a voice out
+    // is the end of the patch
+    if [ins::BANDS, fx::BAND_SPLIT, ins::VOICE_OUT].contains(&kind) {
         return None;
     }
     let ports = crate::ports(kind);
@@ -742,6 +743,9 @@ fn through(kind: &str) -> Option<(&'static str, &'static str)> {
 pub fn insert_after(doc: &Document, after: &Module, new: ModuleId, kind: &str) -> Option<Vec<Op>> {
     let (input, output) = through(kind)?;
     let sort = crate::ports(kind).iter().find(|p| p.key == input)?.kind;
+    if after.kind == ins::VOICE_OUT {
+        return None;
+    }
     let from = crate::ports(&after.kind).iter().find(|p| !p.input && p.kind == sort)?;
     let zone = doc.zones.get(&after.zone)?;
     let out = PortRef::new(after.id, from.key);
@@ -754,10 +758,10 @@ pub fn insert_after(doc: &Document, after: &Module, new: ModuleId, kind: &str) -
         let Endpoint::Port(to) = &k.to else { continue };
         let Some(m) = doc.modules.get(&to.module) else { continue };
         // audio on its way to an effect of its own keeps its cable; on its way
-        // into the effects it goes through the new module, as notes on their
-        // way to the instrument do
+        // into the effects (straight, or through a mix there) it goes through
+        // the new module, as notes on their way to the instrument do
         let kind_to = crate::ports(&m.kind).iter().find(|p| p.key == to.port).map(|p| p.kind);
-        if kind_to == Some(sort) && (m.zone == after.zone || zone.kind == ZoneKind::Source || m.kind == fx::FX_IN) {
+        if kind_to == Some(sort) && (m.zone == after.zone || zone.kind == ZoneKind::Source || ins::enters(doc, m)) {
             ops.push(Op::Disconnect { id: k.id });
             ops.push(Op::Connect { id: CableId::new(), from: new_out.clone(), to: k.to.clone() });
         }
