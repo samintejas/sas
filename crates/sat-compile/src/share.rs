@@ -232,7 +232,9 @@ pub(crate) struct Shares {
     pub knobs: Vec<Vec<LiveKnob>>,
     /// Where those knobs are, one after the other.
     pub tap: Arc<ModTap>,
-    set_of: BTreeMap<(ClipId, ModuleId), usize>,
+    /// Of each source in each clip: its set, and its own knobs (a set others
+    /// share names the modules of the first).
+    set_of: BTreeMap<(ClipId, ModuleId), (usize, Vec<LiveKnob>)>,
 }
 
 impl Shares {
@@ -256,10 +258,10 @@ impl Shares {
                     continue;
                 }
                 let i = all.iter().position(|x| same_knobs(link, x, &knobs)).unwrap_or_else(|| {
-                    all.push(knobs);
+                    all.push(knobs.clone());
                     all.len() - 1
                 });
-                set_of.insert((c.id, m), i);
+                set_of.insert((c.id, m), (i, knobs));
             }
         }
         let tap = Arc::new(ModTap::new(all.iter().map(Vec::len).sum(), 1));
@@ -279,8 +281,8 @@ impl Shares {
     /// The live knobs the notes of `source` in `clip` play by, if it has
     /// any, and how many of the track's are before them.
     pub fn live(&self, clip: ClipId, source: ModuleId) -> Option<(&[LiveKnob], usize)> {
-        let i = *self.set_of.get(&(clip, source))?;
-        Some((&self.knobs[i], self.knobs[..i].iter().map(Vec::len).sum()))
+        let (i, own) = self.set_of.get(&(clip, source))?;
+        Some((own, self.knobs[..*i].iter().map(Vec::len).sum()))
     }
 
     /// Are the notes of `source` in `clip` worked out ahead, on the song's

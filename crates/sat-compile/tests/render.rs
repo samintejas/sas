@@ -2175,6 +2175,78 @@ fn a_signal_moves_any_knob_of_any_note_module() {
     }
 }
 
+/// A signal sent from one track steps a note module of another through a bus.
+#[test]
+fn a_bus_clocks_a_note_module_on_another_track() {
+    use sat_modules::{EUCLID, bus, instrument as ins};
+    let mut s = song();
+    let set = |m, k: &str, v| Op::SetValue { target: ParamTarget::Module { module: m, param: k.into() }, value: v };
+    let cable = |h: &mut History, a: ModuleId, pa: &str, b: ModuleId, pb: &str| {
+        let ops = sat_modules::patch(h.doc(), &PortRef::new(a, pa), &PortRef::new(b, pb), None).unwrap();
+        h.apply("cable", ops).unwrap();
+    };
+    let doc = s.h.doc();
+    let (lead, bass) = (doc.tracks[&s.lead].instrument_zone.unwrap(), doc.tracks[&s.bass].instrument_zone.unwrap());
+    let src = doc.tracks[&s.bass].source_zone.unwrap();
+    let roll = sat_modules::clip_sources(doc, s.bass_clip)[0];
+    // the lead's envelope goes out on a bus
+    let (ops, lead_ids) = synth(s.h.doc(), lead, &[]);
+    s.h.apply("lead patch", ops).unwrap();
+    let (send, op) = sat_modules::add_module(s.h.doc(), lead, ins::BUS_SEND, (300.0, 400.0));
+    s.h.apply("send", [op, set(send, bus::BUS, 4.0)]).unwrap();
+    cable(&mut s.h, lead_ids[4], "env", send, "in");
+    // the bass plays a note each time the bus it hears goes up
+    let (ops, _) = synth(s.h.doc(), bass, &[]);
+    s.h.apply("bass patch", ops).unwrap();
+    s.h.apply("unplug", sat_modules::unplug_ops(s.h.doc(), roll)).unwrap();
+    let (eu, op) = sat_modules::add_module(s.h.doc(), src, EUCLID, (0.0, 200.0));
+    s.h.apply("euclid", [op, set(eu, "steps", 4.0), set(eu, "hits", 4.0)]).unwrap();
+    s.h.apply("play", sat_modules::play_ops(s.h.doc(), s.bass, eu, s.bass_clip)).unwrap();
+    let (recv, op) = sat_modules::add_module(s.h.doc(), bass, ins::BUS_RECEIVE, (0.0, 400.0));
+    s.h.apply("receive", [op, set(recv, bus::BUS, 5.0)]).unwrap();
+    cable(&mut s.h, recv, "out", eu, "clock");
+    let alone = render(s.h.doc(), 96_000);
+    s.h.apply("same bus", [set(recv, bus::BUS, 4.0)]).unwrap();
+    let heard = render(s.h.doc(), 96_000);
+    // the lead comes in half way
+    assert!(heard.0[..48_000] == alone.0[..48_000]);
+    assert!(heard.0[48_000..] != alone.0[48_000..], "the lead's envelope plays the bass");
+    // a copied schedule has its own buses; other block sizes play the same
+    let c = compile(s.h.doc(), SR, BLOCK).unwrap();
+    assert!(sat_engine::render(c.schedule.clone(), 0, 96_000, BLOCK) == heard);
+    assert!(sat_engine::render(c.schedule, 0, 96_000, BLOCK) == heard);
+    let odd = compile(s.h.doc(), SR, 1000).unwrap();
+    assert!(sat_engine::render(odd.schedule, 0, 96_000, 1000) == heard, "block size changes nothing");
+}
+
+/// Two note modules a signal moves alike, each playing an instrument of its
+/// own, both follow it.
+#[test]
+fn a_signal_moves_the_same_knob_of_two_note_modules() {
+    use sat_modules::{EUCLID, instrument as ins};
+    let mut s = song();
+    let [bass, eu, _, arp, lfo] = note_chain(&mut s);
+    let (g, src) = (s.h.doc().modules[&bass].zone, s.h.doc().modules[&eu].zone);
+    s.h.apply("unplug", sat_modules::unplug_ops(s.h.doc(), arp)).unwrap();
+    let other = plugged(&mut s.h, g, ins::BASS_808, (0.0, 400.0));
+    let (two, op) = sat_modules::add_module(s.h.doc(), src, EUCLID, (0.0, 500.0));
+    s.h.apply("second", [op]).unwrap();
+    let loose: Vec<Op> = s.h.doc().cables_on(g).map(|k| Op::Disconnect { id: k.id }).collect();
+    s.h.apply("loose", loose).unwrap();
+    for (from, to) in [(eu, bass), (two, other)] {
+        for port in ["pitch", "gate"] {
+            let (from, to) = (PortRef::new(from, port), PortRef::new(to, port));
+            s.h.apply("cable", [Op::Connect { id: CableId::new(), from, to }]).unwrap();
+        }
+    }
+    let uni = PortRef::new(lfo, "uni");
+    modulate(&mut s.h, uni.clone(), eu, "note", 0.2, None);
+    let first = render(s.h.doc(), 96_000);
+    assert!(rms(&first.0) > 0.01);
+    modulate(&mut s.h, uni, two, "note", 0.2, None);
+    assert!(render(s.h.doc(), 96_000) != first, "the second follows too");
+}
+
 #[test]
 fn signals_on_a_note_knob_add_up_and_show_where_it_is() {
     let mut s = song();
