@@ -243,6 +243,7 @@ and loop with it.
 | panel: + , drag a card's title, double-click it, its arrow, its dot | add a scope, spectrum, level history, stereo image, tuner or notes to the track; move the card; fold it; show it as wide as the panel (large macros show what each one moves: drag a range's ends); switch it off |
 | panel: + in the title of a spectrum, scope or level history | pick another track to show in it: a send at the end of that track's effects and a receive here are added and cabled, up to eight signals in all (you can also cable anything into the module's numbered inputs in the patch) |
 | click a name over such a picture; right-click it | bring that signal to the front, or let it go; take it out, with the send and receive nothing else uses |
+| panel: EQ in the title of a spectrum | lay the curve of the parametric eq that shapes this sound over the picture, or hide it; where there is none, it puts one right before the spectrum. With another track's name in front it is that track's eq, before its send. The points work as on the eq's own card: drag, Alt+drag, double-click, Delete, right-click |
 | "after faders" / "before faders" beside the names | compare the tracks as loud as they are in the mix (fader, automation, vca and groups, but not mute or solo), or as they come in |
 | the red glow in a spectrum with several signals | where two of them are strong at the same moment (with one in front: where another gets in its way), kept for four bars; the worst place is named |
 | panel: click the notes | write in them; Esc or a click outside ends it |

@@ -490,7 +490,7 @@ pub fn bypassed(m: &sat_doc::Module) -> bool {
 }
 
 /// Card width plus the gap between cards, for laying out chains.
-const STEP: f32 = 196.0;
+pub(crate) const STEP: f32 = 196.0;
 
 /// Ops that add an fx module of `kind` to `grid` and wire it into the chain
 /// just before `out` (a modulator goes beside it). An empty grid first gets its `in` and `out`. Returns

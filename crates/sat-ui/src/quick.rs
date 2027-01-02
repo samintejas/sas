@@ -145,6 +145,10 @@ pub struct Card {
     pub unpin: Option<Rect>,
     /// Shows another track in its picture.
     pub more: Option<Rect>,
+    /// Shows the curve of the eq that shapes a spectrum's sound.
+    pub eq: Option<Rect>,
+    /// That eq and the place of its curve, while it shows.
+    pub curve: Option<(ModuleId, Rect)>,
     /// The signals in its picture, when there are several.
     pub names: Option<Names>,
     /// How a pinned scope shows its signal.
@@ -179,6 +183,10 @@ pub enum QuickHit {
     Look(ModuleId, signals::Part),
     /// Shows another track in a module's picture.
     More(ModuleId),
+    /// Shows or hides the eq's curve in a module's picture, or adds an eq.
+    Eq(ModuleId),
+    /// The curve of an eq over a spectrum, there.
+    Curve(ModuleId, Rect),
     /// The name of one of the signals there: a click brings it to the front.
     Input(ModuleId, usize),
     /// Shows them at their faders, or as they come in.
@@ -368,6 +376,12 @@ impl QuickLayout {
             if c.more.is_some_and(|r| r.contains(pt)) {
                 return QuickHit::More(m);
             }
+            if c.eq.is_some_and(|r| r.contains(pt)) {
+                return QuickHit::Eq(m);
+            }
+            if let Some((eq, r)) = c.curve.filter(|(_, r)| r.contains(pt)) {
+                return QuickHit::Curve(eq, r);
+            }
             if let Some(slot) = c.names.as_ref().and_then(|n| n.hit(pt)) {
                 return QuickHit::Input(m, slot);
             }
@@ -436,6 +450,8 @@ fn card(doc: &Document, id: CardId, mapped: &[MacroRef], rect: Rect, folded: boo
         power: None,
         unpin: None,
         more: None,
+        eq: None,
+        curve: None,
         names: None,
         look: None,
         body: Rect::ZERO,
@@ -465,6 +481,10 @@ fn card(doc: &Document, id: CardId, mapped: &[MacroRef], rect: Rect, folded: boo
     out.fold = (!large).then(&mut button);
     out.learn = module.is_none().then(&mut button);
     out.more = module.filter(|m| fx::compares(&m.kind)).map(|_| button());
+    out.eq = module.filter(|m| m.kind == fx::SPECTRUM).map(|_| {
+        x -= 26.0;
+        Rect::new(x + 2.0, cy - 9.0, x + 26.0, cy + 9.0)
+    });
     if let Some((m, port)) = module.and_then(|m| Some((m, m.watch.as_ref()?))) {
         // its settings, as far as they leave the name some room
         let at = Rect::new(rect.x0 + 90.0, cy - 9.0, x, cy + 9.0);
@@ -475,6 +495,9 @@ fn card(doc: &Document, id: CardId, mapped: &[MacroRef], rect: Rect, folded: boo
     if let Some(m) = module {
         out.writes = m.kind == fx::NOTES;
         out.names = Names::new(doc, m, b);
+        let eq = Some(m).filter(|m| sat_modules::compare::shows_eq(m));
+        let eq = eq.and_then(|m| sat_modules::compare::eq(doc, m.id));
+        out.curve = eq.map(|e| (e, out.names.as_ref().map_or(b, |n| n.picture)));
         return out;
     }
     if large {
@@ -527,6 +550,7 @@ pub fn draw(
     learn: bool,
     live: &LiveMods,
     clip: Option<ClipId>,
+    band: Option<(ModuleId, usize)>,
     pointer: Point,
     r: Rect,
 ) -> QuickLayout {
@@ -545,7 +569,7 @@ pub fn draw(
             if card.rect.x1 < r.x0 || card.rect.x0 > r.x1 {
                 continue;
             }
-            draw_card(p, th, doc, t, view, learn, live, clip, large, card);
+            draw_card(p, th, doc, t, view, learn, live, clip, band, large, card);
         }
         if let Some((id, x)) = view.drag
             && l.moved(id, x).is_some()
@@ -576,6 +600,7 @@ fn draw_card(
     learn: bool,
     live: &LiveMods,
     clip: Option<ClipId>,
+    band: Option<(ModuleId, usize)>,
     large: bool,
     card: &Card,
 ) {
@@ -655,6 +680,10 @@ fn draw_card(
             icons::draw(p, icon, Rect::from_center_size(a.center(), (10.0, 10.0)), ink);
         }
     }
+    if let Some(a) = card.eq {
+        let ink = if card.curve.is_some() { c.accent_primary } else { c.text_secondary };
+        p.text(a.center().x, a.center().y, "EQ", &TextStyle::mono(10.5, ink), Align::Center);
+    }
     let look = module.map(Look::of).unwrap_or_default();
     if let (Some(bar), Some(port)) = (&card.look, pinned) {
         bar.draw(p, th, look, live.is_frozen(port), Point::new(-1.0, -1.0));
@@ -674,6 +703,12 @@ fn draw_card(
         Some(Module { watch: Some(port), .. }) => signals::draw(p, th, doc, port, look, clip, live, card.body),
         Some(m) => {
             crate::compare::draw(p, th, doc, m, live, off, card.body);
+            if let Some((eq, r)) = card.curve.and_then(|(e, r)| Some((doc.modules.get(&e)?, r))) {
+                p.clip(r, |p| {
+                    p.hline(r.x0, r.x1, crate::eq::db_y(r, 0.0).round(), th.tint(40));
+                    crate::eq::curve(p, th, doc, eq, live, band, r);
+                });
+            }
         }
         None => draw_macros(p, th, doc, learn, card),
     });
