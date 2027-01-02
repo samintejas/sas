@@ -797,7 +797,12 @@ mod tests {
         let i = m.ports.iter().position(|p| p.name == TEST_PORT).expect("listed");
         m.ports[i].conn = None;
         m.connect_all();
-        std::thread::sleep(Duration::from_millis(80));
+        // its thread may take a while to start on a busy machine
+        let since = Instant::now();
+        while rx.is_empty() || m.ccs.lock().unwrap().is_empty() {
+            assert!(since.elapsed() < Duration::from_secs(20), "nothing arrived");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let first = rx.pop().expect("a note arrived");
         assert!(matches!(first.msg, MidiIn::Note { on: true, .. }));
         assert_eq!(m.take_ccs().first().map(|c| c.cc), Some(1), "the knob turned");
