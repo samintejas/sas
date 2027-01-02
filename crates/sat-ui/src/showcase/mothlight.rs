@@ -7,6 +7,8 @@ use super::*;
 use sat_modules::chords::quality::{DOM7, SUS4};
 use sat_modules::fx::DELAY;
 
+use sat_dsp::sync::length;
+
 const BPM: f32 = 120.0;
 
 /// The bars where each part starts.
@@ -145,7 +147,7 @@ const MALLET: Patch = (
         (FM_OP, P, &[("ratio", 3.0), ("fm", 0.28), ("level", 0.8)]),
         (VCO, P, &[("wave", 1.0), ("tune", 12.0), ("fine", 4.0), ("level", 0.22)]),
         (MIXER, P, &[("g1", 0.0), ("g2", -2.0), ("g3", -60.0)]),
-        (ADSR, P, &[("a", 0.002), ("d", 0.9), ("s", 0.12), ("r", 0.55)]),
+        (ADSR, P, &[("a", 0.002), ("d", 0.5), ("s", 0.05), ("r", 0.35)]),
         (MATH, P, &[("mode", 2.0), ("b", 1.0)]),
         (VCA, P, &[]),
         (VOICE_OUT, P, &[("voices", 10.0), ("level", -4.0)]),
@@ -577,17 +579,18 @@ pub fn song() -> Demo {
     let hall = b.ret("hall", 6);
     let echo = b.ret("echo", 3);
     let room = b.ret("room", 0);
+    let pluck = b.ret("pluck echo", 7);
     for (track, target, level_db) in [
         (pad, hall, -8.0),
         (arp, hall, -15.0),
         (arp, echo, -14.0),
         (glass, hall, -7.0),
-        (glass, echo, -8.0),
+        (glass, pluck, 0.0),
         (harp, hall, -9.0),
-        (harp, echo, -15.0),
+        (harp, pluck, 0.0),
         (wall, hall, -13.0),
         (mallet, hall, -11.0),
-        (mallet, echo, -13.0),
+        (mallet, pluck, -3.0),
         (saws, hall, -16.0),
         (lead, hall, -9.0),
         (lead, echo, -11.0),
@@ -631,6 +634,7 @@ pub fn song() -> Demo {
         (hall, -5.0),
         (echo, -8.0),
         (room, -9.0),
+        (pluck, 0.0),
     ] {
         b.ops.push(Op::SetValue { target: ParamTarget::Gain(track), value: db });
     }
@@ -639,9 +643,11 @@ pub fn song() -> Demo {
     }
 
     // ---- fx: the kick (bus a) pushes what holds out of its way, the lead and
-    // the mallet (bus b) what is behind them
+    // the mallet (bus b) what is behind them, and the plucks (bus c) their own
+    // echo, which so comes up between the notes
     const KICK: usize = 0;
     const TUNES: usize = 1;
+    const PLUCKS: usize = 2;
     let pumped =
         |ratio: f32, release: f32| [("thresh", -30.0), ("ratio", ratio), ("attack", 0.001), ("release", release)];
     let (hard, easy, some) = (pumped(2.4, 0.2), pumped(1.7, 0.2), pumped(1.3, 0.12));
@@ -739,15 +745,9 @@ pub fn song() -> Demo {
     );
     b.ducked_by(&doc, arp, arp_fx[3], KICK);
     b.ducked_by(&doc, arp, arp_fx[4], TUNES);
-    b.fx(
-        &doc,
-        glass,
-        &[
-            (CHORUS, &[("rate", 0.5), ("depth", 0.35), ("mix", 0.35)]),
-            (FX_FILTER, &above(700.0)),
-            (FILTER_DELAY, &echoing(9.0, 0.5, 3000.0, 0.35)),
-        ],
-    );
+    let glass_fx =
+        b.fx(&doc, glass, &[(CHORUS, &[("rate", 0.5), ("depth", 0.35), ("mix", 0.35)]), (FX_FILTER, &above(700.0))]);
+    b.key(&doc, glass, glass_fx[1], PLUCKS, None);
     let harp_fx = b.fx(
         &doc,
         harp,
@@ -760,12 +760,13 @@ pub fn song() -> Demo {
         ],
     );
     b.ducked_by(&doc, harp, harp_fx[4], TUNES);
+    b.key(&doc, harp, harp_fx[3], PLUCKS, None);
     let wall_fx = b.fx(
         &doc,
         wall,
         &[
             // chops the last half bar of a line, only in the held regions
-            (TREMOLO, &[("sync", 1.0), ("len", 1.0), ("wave", 2.0), ("depth", 0.95)]),
+            (TREMOLO, &[("sync", 1.0), ("len", length("1/16")), ("wave", 2.0), ("depth", 0.95)]),
             (FX_FILTER, &above(230.0)),
             (DRIVE, &[("drive", 6.0), ("tone", 14_000.0), ("level", -2.0), ("mix", 0.4)]),
             (EQ, &[("mid", -3.5), ("high", 1.5), ("freq", 900.0)]),
@@ -782,12 +783,12 @@ pub fn song() -> Demo {
             (FX_FILTER, &above(220.0)),
             (COMP, &[("thresh", -22.0), ("ratio", 3.0), ("attack", 0.006), ("release", 0.12), ("makeup", 5.0)]),
             (EQ, &[("mid", 1.5), ("freq", 2200.0), ("high", 2.0)]),
-            (FILTER_DELAY, &echoing(6.0, 0.35, 2600.0, 0.22)),
             (CHORUS, &[("rate", 0.6), ("depth", 0.25), ("mix", 0.3)]),
             (LIMITER, &[("ceiling", -6.0), ("release", 0.05)]),
         ],
     );
     b.key(&doc, mallet, mal_fx[2], TUNES, None);
+    b.key(&doc, mallet, mal_fx[2], PLUCKS, None);
     let saw_fx = b.fx(
         &doc,
         saws,
@@ -836,6 +837,30 @@ pub fn song() -> Demo {
     b.ducked_by(&doc, hall, hall_fx[2], KICK);
     b.ducked_by(&doc, hall, hall_fx[3], TUNES);
     let echo_fx = b.fx(&doc, echo, &[(FILTER_DELAY, &echoing(6.0, 0.5, 1900.0, 1.0)), (UTILITY, &[("width", 1.3)])]);
+    // dotted eighths from side to side, duller each time, over the sixteenths
+    let pluck_fx = b.fx(
+        &doc,
+        pluck,
+        &[
+            (
+                FILTER_DELAY,
+                &[
+                    ("sync", 1.0),
+                    ("len", length("1/8.")),
+                    ("feedback", 0.66),
+                    ("mode", 0.0),
+                    ("cutoff", 4200.0),
+                    ("res", 0.1),
+                    ("ping", 1.0),
+                    ("mix", 1.0),
+                ],
+            ),
+            (FX_FILTER, &above(450.0)),
+            (CHORUS, &[("rate", 0.3), ("depth", 0.3), ("mix", 0.3)]),
+            (COMP, &[("thresh", -28.0), ("ratio", 1.6), ("attack", 0.004), ("release", 0.14)]),
+        ],
+    );
+    b.ducked_by(&doc, pluck, pluck_fx[3], PLUCKS);
     b.fx(&doc, room, &[(REVERB, &[("size", 0.25), ("decay", 0.6), ("pre", 0.01), ("lowcut", 400.0), ("mix", 1.0)])]);
     b.fx(
         &doc,
@@ -920,11 +945,15 @@ pub fn song() -> Demo {
         &[(0.0, 0.5, hold), (31.0, 0.78, hold), (33.0, 0.5, hold), (63.0, 0.75, Curve::Bend(0.4)), (71.0, 0.4, flat)],
     );
     // the end of a line is thrown into the echo
-    let mut throws = vec![(0.0, -14.0, hold)];
+    // (its echo is louder where there is room for it)
+    let mut throws: Vec<(f64, f32, Curve)> = vec![(0.0, 1.0, hold)];
     for at in [3.5, 11.25, 19.5, 23.5, 31.5, 51.5, 55.5, 63.5, 69.0] {
-        throws.extend([(at, -3.0, hold), (at + 0.4, -14.0, hold)]);
+        let usual = if (16.0..32.0).contains(&at) || (48.0..64.0).contains(&at) { -2.0 } else { 1.0 };
+        throws.extend([(at, 4.0, hold), (at + 0.4, usual, hold)]);
     }
-    b.lane(ParamTarget::SendLevel { track: mallet, target: echo }, &throws);
+    throws.extend([(16.0, -2.0, hold), (32.0, 1.0, hold), (48.0, -2.0, hold), (64.0, 1.0, hold)]);
+    throws.sort_by(|a, b| a.0.total_cmp(&b.0));
+    b.lane(ParamTarget::SendLevel { track: mallet, target: pluck }, &throws);
     // for two beats before each drop all is still
     b.lane(
         ParamTarget::Gain(music),
@@ -961,7 +990,7 @@ pub fn song() -> Demo {
 
     // ---- song settings
     b.ops.push(Op::SetKey { key: Key { root: 4, scale: 1 } });
-    b.ops.push(Op::SetGroove { groove: sat_modules::groove::named("mpc 16-57").expect("a groove") });
+    b.ops.push(Op::SetGroove { groove: sat_modules::groove::named("mpc 16-54").expect("a groove") });
     let tempo = doc.tempo_lane;
     let slowing = [bp(0.0, BPM, hold), bp(68.0, BPM, flat), bp(72.0, 104.0, flat)];
     b.ops.push(Op::SetLanePoints { id: tempo, points: slowing.into_iter().collect() });
