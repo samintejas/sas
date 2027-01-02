@@ -178,7 +178,8 @@ selected track's macros next to its scopes, spectrums, level histories,
 stereo images, tuners and notes, which are fx modules that let the sound through as it is. A scope, spectrum or
 level history takes up to eight signals (`sat_modules::compare`): the first
 goes through, the others are only shown, and other tracks come in through a
-send and a receive. Knobs,
+send and a receive. The curve of the parametric eq that shapes the sound in
+front (`compare::eq`) is drawn and dragged over the spectrum. Knobs,
 macros and bypass switches change the sound live while it plays. The demo song, Ember Tide,
 is made with the app's own modules and the recorded instruments that come with
 it; this is the phase 4 gate. Sounds live in the bundle's `audio/` folder; an

@@ -8490,7 +8490,19 @@ impl App {
             return self.toggle_midi_map();
         }
         // a name being typed takes every key
-        if self.rename_key(key) || self.preset_key(key) || self.grid_key(key) {
+        if self.rename_key(key) || self.preset_key(key) {
+            return self.update_title();
+        }
+        // a point picked on a curve in the panel
+        if self.panel_focus
+            && self.panel == PanelView::Quick
+            && self.quick.typing.is_none()
+            && matches!(key, Key::Named(NamedKey::Delete | NamedKey::Backspace))
+            && self.remove_panel_band()
+        {
+            return self.update_title();
+        }
+        if self.grid_key(key) {
             return self.update_title();
         }
         let ctrl = self.mods.control_key() || self.mods.super_key();

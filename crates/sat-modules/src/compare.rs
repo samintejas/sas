@@ -12,6 +12,9 @@ pub const FOCUS: &str = "focus";
 /// The parameter that shows each signal at its track's fader (the default)
 /// or as it comes in.
 pub const FADER: &str = "fader";
+/// The parameter that lays the curve of [`eq`] over a spectrum (the default)
+/// or leaves it out.
+pub const EQ: &str = "eq";
 
 /// How many inputs `m` shows: one more than it uses, as far as it has them.
 pub fn shown(m: &Module) -> usize {
@@ -70,6 +73,23 @@ fn senders(doc: &Document, bus: usize) -> Vec<TrackId> {
     v
 }
 
+/// The input of `m` its sound comes in by, if that is one sound.
+fn main_in(doc: &Document, m: &Module) -> Option<PortRef> {
+    if m.kind == fx::FX_IN {
+        return None;
+    }
+    if m.kind == fx::MERGE {
+        let mut into = doc.cables.values().filter(|k| k.to.module == m.id);
+        return into.next().filter(|_| into.next().is_none()).map(|k| k.to.clone());
+    }
+    // (what steers a compressor is not heard)
+    crate::ports(&m.kind).iter().find(|p| p.input).map(|p| PortRef::new(m.id, p.key))
+}
+
+fn cable_into<'a>(doc: &'a Document, to: &PortRef) -> Option<&'a Cable> {
+    doc.cables.values().find(|k| k.to == *to)
+}
+
 /// Where the sound of output `from` comes from: back through the effects,
 /// as far as it is one sound.
 fn origin(doc: &Document, from: &PortRef) -> Result<TrackId, usize> {
@@ -84,17 +104,9 @@ fn origin(doc: &Document, from: &PortRef) -> Result<TrackId, usize> {
                 _ => Err(b),
             };
         }
-        // (what steers a compressor is not heard)
-        let main = crate::ports(&m.kind).iter().find(|p| p.input).map(|p| p.key);
-        let mut into = doc.cables.values().filter(|k| k.to.module == at);
-        let next = if m.kind == fx::MERGE {
-            into.next().filter(|_| into.next().is_none())
-        } else {
-            into.find(|k| Some(k.to.port.as_str()) == main)
-        };
-        match next {
-            Some(k) if m.kind != fx::FX_IN => at = k.from.module,
-            _ => break,
+        match main_in(doc, m).and_then(|to| cable_into(doc, &to)) {
+            Some(k) => at = k.from.module,
+            None => break,
         }
     }
     own()
@@ -214,6 +226,72 @@ pub fn remove(doc: &Document, module: ModuleId, slot: usize) -> Vec<Op> {
     ops
 }
 
+/// Does `m` show the curve of its [`eq`]?
+pub fn shows_eq(m: &Module) -> bool {
+    m.kind == fx::SPECTRUM && m.params.get(EQ).is_none_or(|v| *v > 0.5)
+}
+
+/// Back along the sound in front of spectrum `module` (without one, what
+/// goes through it): the last parametric eq it went through, and the input
+/// where another would shape it. On another track that is before its send,
+/// so that the track is heard through it and not just seen.
+fn shaped(doc: &Document, module: ModuleId) -> (Option<ModuleId>, Option<PortRef>) {
+    let Some(m) = doc.modules.get(&module).filter(|m| m.kind == fx::SPECTRUM) else { return (None, None) };
+    let cabled = |j: &usize| cable_into(doc, &PortRef::new(module, port(*j))).is_some();
+    let Some(slot) = focus(m).filter(cabled).or_else(|| Some(0).filter(cabled)) else { return (None, None) };
+    let mut at = PortRef::new(module, port(slot));
+    let (mut last, mut place) = (None, Some(at.clone()));
+    for _ in 0..doc.modules.len() {
+        let Some(m) = cable_into(doc, &at).and_then(|k| doc.modules.get(&k.from.module)) else { break };
+        if bus::is_receive(&m.kind) {
+            if slot > 0 {
+                // what it goes through on this side is only seen
+                (last, place) = (None, None);
+                if let [send] = bus::sends_to(doc, bus::bus_of(m))[..] {
+                    place = main_in(doc, &doc.modules[&send]).filter(|to| cable_into(doc, to).is_some());
+                }
+            }
+            match place.clone().filter(|_| slot > 0) {
+                Some(to) => at = to,
+                None => break,
+            }
+            continue;
+        }
+        if m.kind == fx::PEQ && last.is_none() {
+            last = Some(m.id);
+        }
+        match main_in(doc, m) {
+            Some(to) => at = to,
+            None => break,
+        }
+    }
+    (last, place)
+}
+
+/// The parametric eq that shapes the sound in front of spectrum `module`.
+pub fn eq(doc: &Document, module: ModuleId) -> Option<ModuleId> {
+    shaped(doc, module).0
+}
+
+/// Ops that put a parametric eq where it shapes the sound in front of
+/// spectrum `module`. `None` when that sound has no one place to do so.
+pub fn add_eq(doc: &Document, module: ModuleId) -> Option<(ModuleId, Vec<Op>)> {
+    let to = shaped(doc, module).1?;
+    let cable = cable_into(doc, &to)?;
+    let after = doc.modules.get(&to.module)?;
+    let (id, op) = crate::add_module(doc, after.zone, fx::PEQ, after.pos);
+    // what stands from there on makes room
+    let mut ops: Vec<Op> = doc
+        .modules_on(after.zone)
+        .filter(|m| m.pos.0 >= after.pos.0)
+        .map(|m| Op::MoveModule { id: m.id, pos: (m.pos.0 + fx::STEP, m.pos.1) })
+        .collect();
+    let connect = |from: PortRef, to: PortRef| Op::Connect { id: CableId::new(), from, to };
+    ops.extend([op, Op::Disconnect { id: cable.id }]);
+    ops.extend([connect(cable.from.clone(), PortRef::new(id, "in")), connect(PortRef::new(id, "out"), to)]);
+    Some((id, ops))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,6 +359,35 @@ mod tests {
         }
         // nobody sends there: it goes by the bus
         assert_eq!(inputs(&doc, m)[1].name, "bus 1");
+    }
+
+    #[test]
+    fn the_eq_is_the_one_of_the_sound_in_front() {
+        let (mut doc, [drums, bass], m) = two();
+        let on = |doc: &Document, e: ModuleId| track_of(doc, e);
+        assert_eq!(eq(&doc, m), None);
+        let (own, ops) = add_eq(&doc, m).unwrap();
+        run(&mut doc, ops);
+        assert_eq!((eq(&doc, m), on(&doc, own)), (Some(own), Some(bass)));
+        // it stands in the chain: in, eq, spectrum, out
+        assert_eq!(doc.cables_on(doc.modules[&m].zone).count(), 3);
+        let ops = add(&doc, m, drums).unwrap();
+        run(&mut doc, ops);
+        assert_eq!(eq(&doc, m), Some(own));
+        // the drums in front have none yet: theirs goes on their own track
+        run(&mut doc, vec![set(m, FOCUS, 1.0)]);
+        assert_eq!(eq(&doc, m), None);
+        let (theirs, ops) = add_eq(&doc, m).unwrap();
+        run(&mut doc, ops);
+        assert_eq!((eq(&doc, m), on(&doc, theirs)), (Some(theirs), Some(drums)));
+        // with none in front it is what goes through
+        run(&mut doc, vec![set(m, FOCUS, -1.0)]);
+        assert_eq!(eq(&doc, m), Some(own));
+        // a bus two tracks play on has no one eq
+        let (s, op) = crate::add_module(&doc, doc.modules[&m].zone, fx::FX_SEND, (0.0, 300.0));
+        let b = bus::bus_of(doc.modules.values().find(|m| m.kind == fx::FX_SEND).unwrap());
+        run(&mut doc, vec![op, set(s, bus::BUS, b as f32), set(m, FOCUS, 1.0)]);
+        assert!(eq(&doc, m).is_none() && add_eq(&doc, m).is_none());
     }
 
     #[test]
