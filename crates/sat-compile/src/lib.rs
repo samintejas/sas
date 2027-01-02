@@ -772,7 +772,7 @@ fn vkind(kind: &str) -> Option<VKind> {
         ins::RING => VKind::Ring,
         ins::FOLD => VKind::Fold,
         ins::SPREAD => VKind::Spread,
-        ins::SAMPLER | ins::MULTI | ins::BASS_808 | ins::DRUM_RACK => VKind::Player,
+        ins::SAMPLER | ins::MULTI | ins::BASS_808 | ins::GUITAR | ins::DRUM_RACK => VKind::Player,
         _ => return None,
     })
 }
@@ -1442,6 +1442,8 @@ fn signal_of(port: &str) -> Option<usize> {
     ["pitch", "gate", "vel", "pan", "gain", "pressure", "slide"].iter().position(|p| *p == port)
 }
 
+const _: () = assert!(sat_modules::fx::BYPASS_INDEX as usize == FX_PARAMS - 1);
+
 fn fx_kind(kind: &str) -> Option<FxKind> {
     use sat_modules::fx as f;
     Some(match kind {
@@ -1456,6 +1458,7 @@ fn fx_kind(kind: &str) -> Option<FxKind> {
         f::CONVOLUTION => FxKind::Convolution,
         f::FILTER_DELAY => FxKind::FilterDelay,
         f::DRIVE => FxKind::Drive,
+        f::AMP => FxKind::Amp,
         f::TAPE => FxKind::Tape,
         f::LIMITER => FxKind::Limiter,
         f::FX_FILTER => FxKind::Filter,
@@ -1839,6 +1842,7 @@ fn player(doc: &Document, m: &Module, sounds: &Sounds, plugins: &dyn Plugins) ->
             .with_voices(v[3] as usize, module_voices(doc, m))
             .with_pads(&rack::engine_map(m)),
         ins::PLUGIN_SYNTH => Instrument::plugged(m.id.0.as_u128() as u64, plugins.processor(m.id), v),
+        ins::GUITAR => Instrument::guitar(Vec::new(), v),
         _ => Instrument::bass_808(Vec::new(), v),
     }
 }
@@ -1903,6 +1907,7 @@ fn fixed_note(m: &Module) -> u8 {
     match m.kind.as_str() {
         ins::SAMPLER => m.params.get("root").map_or(60, |r| r.round().clamp(0.0, 127.0) as u8),
         ins::BASS_808 => 36,
+        ins::GUITAR => 52,
         ins::DRUM_RACK => pad().unwrap_or(36),
         _ => 60,
     }

@@ -37,6 +37,8 @@ pub const OWN_SPACE: usize = sat_dsp::spaces::SPACES.len() - 1;
 pub const FILTER_DELAY: &str = "filter_delay";
 /// Saturation.
 pub const DRIVE: &str = "drive";
+/// A guitar amplifier and its cabinet.
+pub const AMP: &str = "amp";
 /// A worn tape machine: wobble, soft saturation, dull highs, dropouts, hiss.
 pub const TAPE: &str = "tape";
 /// Peak limiter.
@@ -138,16 +140,17 @@ pub fn shows_audio(kind: &str) -> bool {
 /// The parameter key of the bypass switch.
 pub const BYPASS: &str = "bypass";
 /// The engine parameter index the bypass switch is sent to.
-pub const BYPASS_INDEX: u8 = 9;
+pub const BYPASS_INDEX: u8 = 15;
 
 /// Fx modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 38] = [
+pub const MODULES: [(&str, &str); 39] = [
     (FX_IN, "in"),
     (EQ, "eq"),
     (PEQ, "parametric eq"),
     (COMP, "comp"),
     (GATE, "gate"),
     (DRIVE, "drive"),
+    (AMP, "amp"),
     (TAPE, "tape"),
     (CRUSH, "crush"),
     (FX_FILTER, "filter"),
@@ -212,9 +215,9 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
     match kind {
         FX_IN => &IN_PORTS,
         FX_OUT => &OUT_PORTS,
-        EQ | PEQ | DELAY | REVERB | HALL | CONVOLUTION | FILTER_DELAY | DRIVE | TAPE | LIMITER | FX_FILTER | CHORUS
-        | FLANGER | PHASER | TREMOLO | CRUSH | PITCH | UTILITY | PLUGIN | FX_SEND | SCOPE | SPECTRUM | HISTORY
-        | STEREO | TUNER => &THROUGH,
+        EQ | PEQ | DELAY | REVERB | HALL | CONVOLUTION | FILTER_DELAY | DRIVE | AMP | TAPE | LIMITER | FX_FILTER
+        | CHORUS | FLANGER | PHASER | TREMOLO | CRUSH | PITCH | UTILITY | PLUGIN | FX_SEND | SCOPE | SPECTRUM
+        | HISTORY | STEREO | TUNER => &THROUGH,
         FX_RECEIVE => &OUT_ONLY,
         COMP | GATE => &COMP_PORTS,
         RING_MOD => &RING_PORTS,
@@ -292,6 +295,18 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("mix", "mix", 0.0, 1.0, 0.3, Unit::Percent),
         synced(FX_SYNCS),
         len("1/8."),
+    ];
+    const AMP_P: [ParamSpec; 10] = [
+        p("type", "type", 0.0, 3.0, 1.0, Unit::Choice(sat_dsp::amp::AMPS)),
+        p("gain", "gain", 0.0, 1.0, 0.5, Unit::Percent),
+        p("bass", "bass", 0.0, 1.0, 0.5, Unit::Percent),
+        p("mid", "mid", 0.0, 1.0, 0.5, Unit::Percent),
+        p("treble", "treble", 0.0, 1.0, 0.5, Unit::Percent),
+        p("presence", "presence", 0.0, 1.0, 0.4, Unit::Percent),
+        p("cab", "cabinet", 0.0, 4.0, 3.0, Unit::Choice(sat_dsp::amp::CABS)),
+        p("mic", "mic", 0.0, 1.0, 0.5, Unit::Percent),
+        p("level", "level", -36.0, 12.0, 0.0, Unit::Db),
+        p("mix", "mix", 0.0, 1.0, 1.0, Unit::Percent),
     ];
     const TAPE_P: [ParamSpec; 7] = [
         p("drive", "drive", 0.0, 24.0, 6.0, Unit::Db),
@@ -417,6 +432,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         CONVOLUTION => &CONVOLUTION_P,
         FILTER_DELAY => &FILTER_DELAY_P,
         DRIVE => &DRIVE_P,
+        AMP => &AMP_P,
         TAPE => &TAPE_P,
         LIMITER => &LIMITER_P,
         FX_FILTER => &FILTER_P,

@@ -14,7 +14,7 @@ use crate::spec::{ParamSpec, Unit, p};
 pub const BANDS: usize = 40;
 /// The engine's number of the first band's first parameter, after an effect's
 /// own; each band has [`PARTS`].
-pub const FIRST: usize = 10;
+pub const FIRST: usize = crate::fx::BYPASS_INDEX as usize + 1;
 
 /// A band's parameter: whether it is there, and on.
 pub const ON: &str = "on";
@@ -229,7 +229,6 @@ mod tests {
             assert_eq!(spec(k), None, "{k}");
         }
         assert!(FIRST + BANDS * PARTS <= u8::MAX as usize + 1);
-        assert_eq!(FIRST, fx::BYPASS_INDEX as usize + 1);
     }
 
     #[test]
