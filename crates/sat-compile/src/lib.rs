@@ -1950,7 +1950,7 @@ fn live_parts(
 ) -> Vec<LivePart> {
     lines
         .iter()
-        .filter(|l| !shares.steps(doc, l.source))
+        .filter(|l| !shares.steps(doc, p.clip, l.source))
         .filter_map(|l| {
             let notes = live_notes(doc, p, passes, l, shares, None, book)?;
             Some(LivePart { from: at(p.start), until: at(p.start + p.length), notes })
@@ -2017,7 +2017,7 @@ fn clocked_parts(
     let (first, looped) = (passes.first, passes.looped);
     for line in lines {
         let source = line.source;
-        let Some(m) = sat_modules::clocked::clocked_by(doc, source) else { continue };
+        let Some(m) = sat_modules::clocked::clocked_in(doc, source, p.clip) else { continue };
         let Some(clock) = shares.clock(m) else { continue };
         let step = sat_modules::clocked::step_len(doc, m).0;
         let steps = live::Steps { len: step, round: passes.session.then_some(len) };

@@ -1675,6 +1675,41 @@ fn a_clock_steps_through_a_euclid_a_turing_and_an_arp() {
     near(&got, &want);
 }
 
+/// A track with two note makers, one of them stepped by a clock: in a region
+/// where only the other is enabled, that one plays in its own time.
+#[test]
+fn a_clock_leaves_alone_the_makers_it_does_not_step() {
+    use sat_modules::{EUCLID, blocks, clocked, instrument as ins};
+    let mut s = song();
+    let doc = s.h.doc();
+    let (g, src) = (doc.tracks[&s.bass].instrument_zone.unwrap(), doc.tracks[&s.bass].source_zone.unwrap());
+    let roll = sat_modules::clip_sources(doc, s.bass_clip)[0];
+    let (ops, _) = synth(doc, g, &[]);
+    s.h.apply("patch", ops).unwrap();
+    s.h.apply("solo", [Op::SetTrackFlag { id: s.bass, flag: TrackFlag::Solo, on: true }]).unwrap();
+    let (eu, op) = sat_modules::add_module(s.h.doc(), src, EUCLID, (0.0, 200.0));
+    s.h.apply("euclid", [op]).unwrap();
+    s.h.apply("both", sat_modules::play_ops(s.h.doc(), s.bass, eu, s.bass_clip)).unwrap();
+    let only = |h: &mut History, on: ModuleId| {
+        for m in [roll, eu] {
+            h.apply("switch", blocks::switch(h.doc(), m, s.bass_clip, m == on)).unwrap();
+        }
+    };
+    only(&mut s.h, roll);
+    let free = render(s.h.doc(), 96_000);
+    assert!(rms(&free.0) > 0.001);
+    // a clock nothing ever pulses
+    let (recv, op) = sat_modules::add_module(s.h.doc(), g, ins::BUS_RECEIVE, (0.0, 400.0));
+    s.h.apply("clock", [op]).unwrap();
+    let ops = sat_modules::patch(s.h.doc(), &PortRef::new(recv, "out"), &PortRef::new(eu, "clock"), None).unwrap();
+    s.h.apply("cable", ops).unwrap();
+    let last = sat_modules::clip_sources(s.h.doc(), s.bass_clip)[0];
+    assert_eq!(clocked::clocked_in(s.h.doc(), last, s.bass_clip), None);
+    assert_eq!(render(s.h.doc(), 96_000), free, "the roll plays on");
+    only(&mut s.h, eu);
+    assert!(rms(&render(s.h.doc(), 96_000).0) < 1e-4, "the euclid waits for its clock");
+}
+
 #[test]
 fn sound_colours_play_in_a_patch_and_among_the_effects() {
     use sat_modules::{fx, instrument as ins};

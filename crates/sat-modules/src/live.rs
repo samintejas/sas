@@ -166,7 +166,7 @@ fn two_way(doc: &Document, r: &ModRoute) -> bool {
 pub fn clip_is_live(doc: &Document, clip: ClipId) -> bool {
     crate::clip_sources(doc, clip)
         .into_iter()
-        .any(|m| !knobs(doc, clip, m).is_empty() || crate::clocked::clocked_by(doc, m).is_some())
+        .any(|m| !knobs(doc, clip, m).is_empty() || crate::clocked::clocked_in(doc, m, clip).is_some())
 }
 
 /// Is `zone` a source zone? (Live knobs only live there.)

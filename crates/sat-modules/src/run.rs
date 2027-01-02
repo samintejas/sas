@@ -303,7 +303,7 @@ impl Runner {
         }
         nodes.iter_mut().for_each(Node::part);
         // (the steps of a clock lie where its pulses are, not on the grid)
-        let clocked = clocked::clocked_by(doc, source);
+        let clocked = clocked::clocked_in(doc, source, clip);
         let mut on = None;
         for i in (0..ids.len()).filter(|i| Some(ids[*i].0) == clocked) {
             on = nodes[i].blocks.take().map(|b| b.0).or(on);
