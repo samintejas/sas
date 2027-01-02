@@ -293,7 +293,7 @@ pub const SOUNDS: &[Sound] = &[
         env: GATE,
         level: 0.0,
         fx: &[
-            (fx::AMP, &[("type", 0.0), ("gain", 0.3), ("cab", 1.0)]),
+            (fx::AMP, &[("type", 0.0), ("gain", 0.4), ("cab", 1.0)]),
             (fx::CHORUS, &[("rate", 0.5), ("mix", 0.2)]),
             (fx::REVERB, &[("mix", 0.2)]),
         ],

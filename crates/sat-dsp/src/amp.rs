@@ -104,15 +104,15 @@ const MARSHALL: [f32; 7] = [220.0, 1000.0, 22.0, 33.0, 470.0, 22.0, 22.0];
 
 const BUILDS: [Build; 4] = [
     Build {
-        gain: (-4.0, 26.0),
+        gain: (-28.0, 12.0),
         tight: 60.0,
         hump: (700.0, 0.0),
         second: 0.0,
         third: 0.0,
-        power: 2.2,
+        power: 3.6,
         sag: 0.25,
         stack: FENDER,
-        level: 0.3,
+        level: 0.85,
     },
     Build {
         gain: (-8.0, 28.0),
@@ -490,6 +490,16 @@ mod tests {
         assert!(grit(0.0, 0.1) < 0.02, "{}", grit(0.0, 0.1));
         assert!(grit(1.0, 0.2) > grit(0.0, 0.2) * 2.0);
         assert!(grit(2.0, 0.6) > 0.15 && grit(0.0, 0.9) > grit(0.0, 0.3));
+    }
+
+    #[test]
+    fn the_clean_one_is_clean() {
+        // two loud notes at once add nothing of their own up to half way
+        let x: Vec<f32> = sine(330.0, 0.12).iter().zip(sine(440.0, 0.12)).map(|(a, b)| a + b).collect();
+        let y = play(&x, &[0.0, 0.4, 0.5, 0.5, 0.5, 0.4, 0.0, 0.5, 0.0, 1.0]);
+        for hz in [110.0, 220.0, 550.0, 770.0, 990.0] {
+            assert!(at(&y, hz) < at(&y, 440.0) * 0.03, "{hz}: {}", at(&y, hz) / at(&y, 440.0));
+        }
     }
 
     #[test]

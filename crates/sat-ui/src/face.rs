@@ -287,6 +287,8 @@ fn parts(kind: &str, n: usize) -> Parts {
     // a note split's ranges stand two to a row
     let row = if kind == sat_modules::instrument::NOTE_SPLIT { 4 } else { 5 };
     let mut out = Parts { segs: Vec::new(), drops: Vec::new(), knobs: Vec::new(), row };
+    // (a guitar has three choices side by side)
+    let room = if kind == sat_modules::instrument::GUITAR { 8.0 } else { 10.0 };
     let longest = |names: &[&str]| names.iter().map(|n| n.chars().count()).max().unwrap_or(0) as f64;
     for key in shown(kind, n) {
         let Some(s) = sat_modules::spec(kind, key) else { continue };
@@ -299,7 +301,7 @@ fn parts(kind: &str, n: usize) -> Parts {
                     out.segs.push((s.key, Glyphs::Filter, 25.0 * n));
                 } else {
                     let label = if named(s.key) { SEG_LABEL_W } else { 0.0 };
-                    out.segs.push((s.key, Glyphs::Text, label + (longest(names) * 5.8 + 10.0) * n));
+                    out.segs.push((s.key, Glyphs::Text, label + (longest(names) * 5.8 + room) * n));
                 }
             }
             Unit::Choice(names) => out.drops.push((s.key, (longest(names) * 6.4 + 24.0).min(104.0))),

@@ -19,6 +19,8 @@ const LINE: usize = 8192;
 const MASK: usize = LINE - 1;
 /// Samples between two looks at where the fingers are.
 const TICK: u32 = 16;
+/// Seconds a finger takes to settle on a string.
+const SOFT: f32 = 0.002;
 /// Body resonances.
 const MODES: usize = 48;
 /// The instruments it can be.
@@ -230,6 +232,9 @@ struct Str {
     taps: [[f32; 6]; WAYS],
     whole: [usize; WAYS],
     loss: [Loss; WAYS],
+    /// What the losses are on their way to: a palm or a finger comes down
+    /// softly, as a sudden change would click.
+    fade: [Loss; WAYS],
     lz: [f32; WAYS],
     /// All-passes that make it stiff.
     stiff: f32,
@@ -265,6 +270,7 @@ const STILL: Str = Str {
     taps: [[0.0; 6]; WAYS],
     whole: [0; WAYS],
     loss: [Loss { gain: 0.0, high: 0.0, c: 0.0 }; WAYS],
+    fade: [Loss { gain: 0.0, high: 0.0, c: 0.0 }; WAYS],
     lz: [0.0; WAYS],
     stiff: 0.0,
     az: [[0.0; 2]; WAYS],
@@ -496,7 +502,7 @@ impl Guitar {
         s.env = s.env.max(level * 0.1);
         s.pluck = Pluck {
             // a string that still rings is touched by the pick first
-            wait: late + if was { (0.004 * sr) as i32 } else { 0 },
+            wait: late + if was { (0.007 * sr) as i32 } else { 0 },
             fresh: true,
             left: period as u32,
             n: (period as u32).max(4),
@@ -653,10 +659,11 @@ impl Guitar {
                 // to and fro it rings longer, and a hair lower
                 let (long, apart) = [(1.0, 1.0), (1.7, 0.9996)][w];
                 let hz = hz * apart;
-                s.loss[w] = Loss::new(hz, [t0, t1, t4].map(|t| t * long), sr);
-                let to = (sr / hz - (s.loss[w].lag(hz, sr) + 2.0 * pass_lag(s.stiff, TAU * hz / sr)))
+                s.fade[w] = Loss::new(hz, [t0, t1, t4].map(|t| t * long), sr);
+                let to = (sr / hz - (s.fade[w].lag(hz, sr) + 2.0 * pass_lag(s.stiff, TAU * hz / sr)))
                     .clamp(4.0, LINE as f32 - 8.0);
                 if fresh {
+                    s.loss[w] = s.fade[w];
                     s.delay[w] = to;
                 }
                 s.step[w] = (to - s.delay[w]) / TICK as f32;
@@ -694,6 +701,7 @@ impl Guitar {
         let hear = 0.25 - 0.19 * p.pickup.clamp(0.0, 1.0);
         let (mut l, mut r) = (0.0, 0.0);
         let mut rub = 0.0;
+        let soft = 1.0 / (SOFT * sr);
         self.at = (self.at + 1) & MASK;
         let at = self.at;
         for i in 0..self.room {
@@ -742,7 +750,8 @@ impl Guitar {
                     v += line[(from + 2 + LINE - j) & MASK] * c;
                 }
                 // losses, then stiffness
-                let loss = s.loss[w];
+                let loss = &mut s.loss[w];
+                loss.near(&s.fade[w], soft);
                 s.lz[w] += loss.c * (v - s.lz[w]);
                 v = loss.gain * (v - loss.high * (v - s.lz[w]));
                 for z in &mut s.az[w] {
@@ -920,6 +929,13 @@ struct Loss {
 }
 
 impl Loss {
+    /// Goes a share `k` of the way to `to`.
+    fn near(&mut self, to: &Loss, k: f32) {
+        self.gain += k * (to.gain - self.gain);
+        self.high += k * (to.high - self.high);
+        self.c += k * (to.c - self.c);
+    }
+
     /// For a string at `hz` whose fundamental falls by 60 dB in the first of
     /// `secs`, its partials at 1 kHz in the second and at 4 kHz in the third.
     fn new(hz: f32, secs: [f32; 3], sr: f32) -> Loss {
@@ -1154,5 +1170,32 @@ mod tests {
             }
             assert!(!g.sounding());
         }
+    }
+
+    /// A strum over strings that still ring stops them without a click.
+    #[test]
+    fn a_pick_lands_softly_on_a_ringing_string() {
+        let p = even(1);
+        let highs = |again: bool| {
+            let mut g = Guitar::new(STRINGS);
+            let chord = [43.0, 47.0, 50.0, 55.0, 59.0, 67.0];
+            for n in chord {
+                g.note(n, 0.85, 200_000, (1.0, 1.0), &p, SR);
+            }
+            for _ in 0..48_000 {
+                g.next(&p, SR);
+            }
+            if again {
+                // as good as silent: only what it does to the strings is left
+                for n in chord {
+                    g.note(n, 0.0005, 200_000, (1.0, 1.0), &p, SR);
+                }
+            }
+            let mut f = [Biquad::default(); 2];
+            f.iter_mut().for_each(|f| f.high_pass(6000.0, SR));
+            let y = (0..4800).map(|_| f.iter_mut().fold(g.next(&p, SR).0, |x, f| f.process(x)));
+            (y.skip(200).map(|y| y * y).sum::<f32>() / 4600.0).sqrt()
+        };
+        assert!(highs(true) < 5e-5, "{} {}", highs(true), highs(false));
     }
 }

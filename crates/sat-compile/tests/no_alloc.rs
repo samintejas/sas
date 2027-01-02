@@ -221,7 +221,7 @@ fn instrument_patches_drums_and_samplers_do_not_allocate() {
         let (_, ops) = fx::insert(s.h.doc(), fx_grid, k);
         s.h.apply("fx", ops).unwrap();
     }
-    assert_eq!(sat_compile::build_fx(s.h.doc(), fx_grid).unwrap().0.len(), 11);
+    assert_eq!(sat_compile::build_fx(s.h.doc(), fx_grid).unwrap().0.len(), 12);
     // an arp on the bass's notes, with an lfo on two of its knobs
     let src = s.h.doc().tracks[&s.bass].source_zone.unwrap();
     let roll = sat_modules::clip_sources(s.h.doc(), s.bass_clip)[0];

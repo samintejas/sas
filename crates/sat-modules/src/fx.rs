@@ -138,7 +138,7 @@ pub fn shows_audio(kind: &str) -> bool {
 /// The parameter key of the bypass switch.
 pub const BYPASS: &str = "bypass";
 /// The engine parameter index the bypass switch is sent to.
-pub const BYPASS_INDEX: u8 = 9;
+pub const BYPASS_INDEX: u8 = 15;
 
 /// Fx modules that can be added: kind and label.
 pub const MODULES: [(&str, &str); 38] = [

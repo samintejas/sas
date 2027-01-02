@@ -1442,6 +1442,8 @@ fn signal_of(port: &str) -> Option<usize> {
     ["pitch", "gate", "vel", "pan", "gain", "pressure", "slide"].iter().position(|p| *p == port)
 }
 
+const _: () = assert!(sat_modules::fx::BYPASS_INDEX as usize == FX_PARAMS - 1);
+
 fn fx_kind(kind: &str) -> Option<FxKind> {
     use sat_modules::fx as f;
     Some(match kind {
