@@ -617,7 +617,9 @@ mod tests {
 
     /// 0 dB, no velocity sensitivity, hard layers, takes by turns.
     fn params() -> [f32; MAX_PARAMS] {
-        [0.0, 0.0, 0.0005, 0.002, 0.0, 0.0, 0.0, 0.0, 0.0, 8.0]
+        let mut p = [0.0; MAX_PARAMS];
+        p[..10].copy_from_slice(&[0.0, 0.0, 0.0005, 0.002, 0.0, 0.0, 0.0, 0.0, 0.0, 8.0]);
+        p
     }
 
     /// What a note of each (start, length, key, velocity) plays.

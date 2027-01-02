@@ -15,6 +15,7 @@
 use sat_dsp::bass808::{self, Bass808};
 use sat_dsp::drums::{self, Kit, Pad};
 use sat_dsp::granular::{self, Cloud};
+use sat_dsp::guitar::{self, Guitar};
 use sat_dsp::osc::{self, StringParams, Unison, Wavetable};
 use sat_dsp::sync::{SongAt, random_at};
 use sat_dsp::{Adsr, AdsrParams, Mode, Noise, NoiseColor, Osc, Shape, Svf, db_gain, pan_gains, scale};
@@ -40,7 +41,7 @@ use crate::transport::Transport;
 /// needs; every buffer is made to its size when it is built.
 pub type Reg = u16;
 /// Most parameters per module.
-pub const MAX_PARAMS: usize = 10;
+pub const MAX_PARAMS: usize = 16;
 /// Voices a drum rack or a sampler has, and the fewest a patch has room for
 /// (see [`Patch::room`]).
 pub const MAX_VOICES: usize = 16;
@@ -734,6 +735,7 @@ impl Player {
                 *lr = vec![(1.0, 1.0)].into();
                 *count = 1;
             }
+            Engine::Guitar { guitar, .. } => **guitar = guitar.single(),
             _ => {}
         }
         let voices = match &engine {
@@ -782,7 +784,7 @@ fn tune(engine: &mut Engine, p: &[f32; MAX_PARAMS], sr: f32) {
             *level = db_gain(p[0]);
             (kit.tune, kit.decay) = (p[1], p[2]);
         }
-        Engine::Bass { params, .. } => *params = *p,
+        Engine::Bass { params, .. } | Engine::Guitar { params, .. } => *params = *p,
         _ => {}
     }
 }
@@ -802,6 +804,11 @@ fn sound(engine: &mut Engine, curves: &[TouchCurves], sr: f32) -> (f32, f32) {
             let y = voice.next(&bass_params(params), sr) * db_gain(params[0]);
             (y * lr.0, y * lr.1)
         }
+        Engine::Guitar { guitar, params, touch } => {
+            let g = db_gain(params[0]);
+            let (l, r) = strum(guitar, &guitar_params(params), touch, curves, sr);
+            (l * g, r * g)
+        }
         _ => (0.0, 0.0),
     }
 }
@@ -813,6 +820,7 @@ fn sounding(engine: &Engine) -> bool {
         Engine::Multi(s) => s.sounding(),
         Engine::Drums { on, .. } => on.contains(&true),
         Engine::Bass { voice, .. } => voice.sounding(),
+        Engine::Guitar { guitar, .. } => guitar.sounding(),
         _ => false,
     }
 }
@@ -824,12 +832,48 @@ fn silence(engine: &mut Engine) {
         Engine::Multi(s) => s.voices.fill(Default::default()),
         Engine::Drums { on, .. } => on.fill(false),
         Engine::Bass { voice, .. } => *voice = Bass808::default(),
+        Engine::Guitar { guitar, .. } => guitar.silence(),
         _ => {}
     }
 }
 
 fn bass_params(p: &[f32; MAX_PARAMS]) -> bass808::Params {
     bass808::Params { tune: p[1], decay: p[2], glide: p[3], punch: p[4], drive: p[5], tone: p[6] }
+}
+
+fn guitar_params(p: &[f32; MAX_PARAMS]) -> guitar::Params {
+    let choice = |v: f32| v.round().max(0.0) as usize;
+    guitar::Params {
+        kind: choice(p[1]),
+        lead: p[2] > 0.5,
+        legato: choice(p[3]),
+        glide: p[4],
+        pickup: p[5],
+        pos: p[6],
+        pick: p[7],
+        ring: p[8],
+        mute: p[9],
+        vibrato: p[10],
+        rate: p[11],
+        strum: p[12],
+        human: p[13],
+        noise: p[14],
+        tune: p[15],
+    }
+}
+
+/// The next sample of a guitar, each string bent by its own note.
+fn strum(
+    guitar: &mut Guitar,
+    p: &guitar::Params,
+    touch: &mut [Touch; guitar::STRINGS],
+    curves: &[TouchCurves],
+    sr: f32,
+) -> (f32, f32) {
+    for (i, t) in touch.iter_mut().enumerate().filter(|(_, t)| t.on) {
+        guitar.touch(i, t.next(curves));
+    }
+    guitar.next(p, sr)
 }
 
 impl Patch {
@@ -899,6 +943,12 @@ enum Engine {
         /// Gain from the playing note's gain expression and pan.
         lr: (f32, f32),
         touch: Touch,
+    },
+    Guitar {
+        guitar: Box<Guitar>,
+        params: [f32; MAX_PARAMS],
+        /// What the note on each string moves.
+        touch: Box<[Touch; guitar::STRINGS]>,
     },
     /// A hosted plugin (only ever as a layer, see [`Instrument::plugged`]).
     Plugged(Plugged),
@@ -1635,6 +1685,15 @@ impl Instrument {
         )
     }
 
+    /// The guitar. Parameters: level (dB), type, play, legato, glide (s),
+    /// pickup, pick position, pick, ring, mute, vibrato (cents), its rate
+    /// (Hz), strum (s), human, noise, tune (semitones); see
+    /// [`guitar::Params`].
+    pub fn guitar(events: Vec<NoteEvent>, params: [f32; MAX_PARAMS]) -> Instrument {
+        let guitar = Box::new(Guitar::new(guitar::STRINGS));
+        Instrument::with(events, Engine::Guitar { guitar, params, touch: Default::default() })
+    }
+
     /// The instruments of `layers` side by side, each playing the notes
     /// its [`Keys`] let through (their own note events are dropped).
     /// Parameters of layer `i` are slot `i` (see [`Instrument::set_param`]).
@@ -1942,6 +2001,13 @@ fn set_param(engine: &mut Engine, slot: u16, index: u8, v: f32) -> bool {
             }
             _ => false,
         },
+        Engine::Guitar { params, .. } => match (slot, params.get_mut(index as usize)) {
+            (0, Some(x)) => {
+                *x = v;
+                true
+            }
+            _ => false,
+        },
         Engine::Plugged(p) => match p.params.get_mut(index as usize) {
             Some(x) if slot == 0 => {
                 *x = v;
@@ -2018,6 +2084,10 @@ fn adopt(engine: &mut Engine, old: &mut Engine) {
             *lr = *l2;
             *touch = *t2;
         }
+        (Engine::Guitar { guitar, touch, .. }, Engine::Guitar { guitar: g2, touch: t2, .. }) => {
+            guitar.adopt(g2);
+            **touch = **t2;
+        }
         (Engine::Layers(a), Engine::Layers(b)) => {
             for (i, x) in a.iter_mut().enumerate() {
                 // a plugin is its own wherever it moved: its notes must end
@@ -2081,6 +2151,7 @@ fn stop_live(engine: &mut Engine, e: &NoteEvent) {
             Engine::Multi(s) => s.release_live(pitch),
             Engine::Plugged(p) => p.release_live(pitch),
             Engine::Bass { voice, .. } => voice.release(),
+            Engine::Guitar { guitar, .. } => guitar.release(Some(pitch as f32)),
             Engine::Drums { .. } => {}
             Engine::Layers(layers) => {
                 for l in layers.iter_mut() {
@@ -2119,6 +2190,11 @@ fn touch_live(engine: &mut Engine, e: &NoteEvent, dim: usize, x: f32) {
                 touch.set(dim, x);
             }
         }
+        Engine::Guitar { guitar, touch, .. } => {
+            if let Some(i) = guitar.playing(e.pitch as f32) {
+                touch[i].set(dim, x);
+            }
+        }
         Engine::Drums { .. } => {}
         Engine::Layers(layers) => {
             for l in layers.iter_mut() {
@@ -2146,6 +2222,7 @@ fn remap(engine: &mut Engine, old: &[TouchCurves], new: &[TouchCurves]) {
         Engine::Multi(s) => s.remap(old, new),
         Engine::Plugged(p) => p.remap(old, new),
         Engine::Bass { touch, .. } => touch.remap(old, new),
+        Engine::Guitar { touch, .. } => touch.iter_mut().for_each(|t| t.remap(old, new)),
         Engine::Drums { .. } => {}
         Engine::Layers(layers) => layers.iter_mut().for_each(|l| remap(&mut l.engine, old, new)),
     }
@@ -2159,6 +2236,7 @@ fn release(engine: &mut Engine) {
         Engine::Multi(s) => s.release_all(),
         Engine::Plugged(p) => p.release_all(),
         Engine::Bass { voice, .. } => voice.release(),
+        Engine::Guitar { guitar, .. } => guitar.release(None),
         Engine::Drums { .. } => {}
         Engine::Layers(layers) => {
             for l in layers.iter_mut() {
@@ -2278,14 +2356,16 @@ fn start_free(engine: &mut Engine, clock: &mut u64, sr: f32) {
     start_voice(&program.patch, &mut voices, *clock, &e, sr);
 }
 
-/// Before voice `to` plays `e` on player `i`: an 808 is one voice, so the
-/// note it is on moves there, to slide from; a closed hat chokes the open
-/// ones.
+/// Before voice `to` plays `e` on player `i`: an 808 is one voice, and so is
+/// a guitar's melody, so the note it is on moves there, to slide from; a
+/// closed hat chokes the open ones.
 fn hand_over(voices: &mut Locked, i: usize, to: usize, e: &NoteEvent) {
     let mut carried = None;
+    let mut string = None;
     for vi in (0..voices.len()).filter(|vi| *vi != to) {
         match &mut voices.split(vi).0.play[i] {
             Engine::Bass { voice, .. } if voice.sounding() => carried = Some(std::mem::take(voice)),
+            Engine::Guitar { guitar, params, .. } if params[2] > 0.5 && guitar.holding() => string = Some(vi),
             Engine::Drums { pads, voices, on, .. } => {
                 let pad = &pads[(e.pitch as usize).min(127)];
                 if pad.on && pad.kind == drums::Kind::ClosedHat && voices[0].kind == drums::Kind::OpenHat {
@@ -2297,6 +2377,13 @@ fn hand_over(voices: &mut Locked, i: usize, to: usize, e: &NoteEvent) {
     }
     if let (Some(from), Engine::Bass { voice, .. }) = (carried, &mut voices.split(to).0.play[i]) {
         *voice = from;
+    }
+    // the two guitars change places (nothing is made: an empty set of layers
+    // stands in for the one on its way)
+    if let Some(from) = string {
+        let moving = std::mem::replace(&mut voices.split(from).0.play[i], Engine::Layers(Box::default()));
+        let idle = std::mem::replace(&mut voices.split(to).0.play[i], moving);
+        voices.split(from).0.play[i] = idle;
     }
 }
 
@@ -2348,6 +2435,13 @@ fn start_rolled(engine: &mut Engine, clock: u64, e: &NoteEvent, rolled: crate::R
             let (gl, gr) = sat_dsp::pan_gains(rolled.pan);
             *lr = (gl * rolled.gain, gr * rolled.gain);
             voice.note(e.pitch as f32, rolled.velocity, e.len);
+        }
+        Engine::Guitar { guitar, params, touch } => {
+            let (gl, gr) = sat_dsp::pan_gains(rolled.pan);
+            let lr = (gl * rolled.gain, gr * rolled.gain);
+            let p = guitar_params(params);
+            let i = guitar.note(e.pitch as f32, rolled.velocity, e.len, lr, &p, sr);
+            touch[i] = Touch::start(e);
         }
         Engine::Layers(layers) => {
             for l in layers.iter_mut() {
@@ -2668,6 +2762,15 @@ fn run_native(engine: &mut Engine, curves: &[TouchCurves], sr: f32, out: &mut cr
                 let y = voice.next(&p, sr) * g;
                 *a += y * lr.0;
                 *b += y * lr.1;
+            }
+        }
+        Engine::Guitar { guitar, params, touch } => {
+            let p = guitar_params(params);
+            let g = db_gain(params[0]);
+            for (a, b) in ol.iter_mut().zip(or.iter_mut()) {
+                let (l, r) = strum(guitar, &p, touch, curves, sr);
+                *a += l * g;
+                *b += r * g;
             }
         }
         // plays at the end of the block
@@ -4983,7 +5086,8 @@ mod tests {
         let sound = Arc::new(Sample::from_interleaved(48_000.0, 1, &sine));
         let mut params = [0.0; MAX_PARAMS];
         (params[1], params[4], params[6]) = (60.0, 2.0, 0.1);
-        let bass = [0.0, 0.0, 8.0, 0.0, 0.0, 0.0, 20_000.0, 0.0, 0.0, 0.0];
+        let mut bass = [0.0; MAX_PARAMS];
+        (bass[2], bass[6]) = (8.0, 20_000.0);
         let make: [&dyn Fn(Vec<NoteEvent>) -> Instrument; 3] = [
             &|e| Instrument::patch(e, simple_patch()),
             &|e| Instrument::sampler(e, Some(sound.clone()), params),
@@ -5537,7 +5641,8 @@ mod tests {
 
     #[test]
     fn layers_play_their_keys_and_feeds() {
-        let p = [-4.0, 0.0, 1.6, 0.06, 7.0, 0.3, 2400.0, 0.0, 0.0, 0.0];
+        let mut p = [0.0; MAX_PARAMS];
+        p[..10].copy_from_slice(&[-4.0, 0.0, 1.6, 0.06, 7.0, 0.3, 2400.0, 0.0, 0.0, 0.0]);
         let note = |at, pitch, feed| NoteEvent {
             at,
             len: 4800,

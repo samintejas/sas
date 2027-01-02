@@ -84,6 +84,28 @@ impl Biquad {
         self.set((1.0 - c) / 2.0, 1.0 - c, (1.0 - c) / 2.0, 1.0 + alpha, -2.0 * c, 1.0 - alpha);
     }
 
+    /// A low-pass at `hz` with quality `q`.
+    pub fn low_pass_q(&mut self, hz: f32, q: f32, sr: f32) {
+        let (c, s) = Biquad::w(hz, sr);
+        let alpha = s / (2.0 * q);
+        self.set((1.0 - c) / 2.0, 1.0 - c, (1.0 - c) / 2.0, 1.0 + alpha, -2.0 * c, 1.0 - alpha);
+    }
+
+    /// A band-pass at `hz` with quality `q`, 0 dB at its peak.
+    pub fn band_pass(&mut self, hz: f32, q: f32, sr: f32) {
+        let (c, s) = Biquad::w(hz, sr);
+        let alpha = s / (2.0 * q);
+        self.set(alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * c, 1.0 - alpha);
+    }
+
+    /// How loud it lets `hz` through, as a gain.
+    pub fn gain(&self, hz: f32, sr: f32) -> f32 {
+        let (c, s) = Biquad::w(hz, sr);
+        let (c2, s2) = (2.0 * c * c - 1.0, 2.0 * s * c);
+        let size = |a: f32, b: f32, d: f32| (a + b * c + d * c2).hypot(b * s + d * s2);
+        size(self.b[0], self.b[1], self.b[2]) / size(1.0, self.a[0], self.a[1]).max(1e-9)
+    }
+
     /// Filters one sample.
     pub fn process(&mut self, x: f32) -> f32 {
         let y = self.b[0] * x + self.z[0];

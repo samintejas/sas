@@ -35,6 +35,9 @@ pub const BUS_RECEIVE: &str = "bus_receive";
 pub const DRUM_RACK: &str = "drum_rack";
 /// A self-contained 808 bass: punchy sine, long tail, glide, drive.
 pub const BASS_808: &str = "bass_808";
+/// A modelled guitar: strings picked, slid and bent, heard through a pickup
+/// or a wooden body.
+pub const GUITAR: &str = "guitar";
 /// A self-contained sampler: plays its module's sound (see `Module::audio`).
 pub const SAMPLER: &str = "sampler";
 /// A multisampler: an instrument recorded note by note (see `Module::map`).
@@ -147,7 +150,7 @@ pub fn split_knob(key: &str) -> Option<usize> {
 /// Can `kind` be one of several instruments layered on a track (a
 /// sampler, an 808 or a plugin)?
 pub fn ranged(kind: &str) -> bool {
-    matches!(kind, SAMPLER | MULTI | BASS_808 | PLUGIN_SYNTH)
+    matches!(kind, SAMPLER | MULTI | BASS_808 | GUITAR | PLUGIN_SYNTH)
 }
 
 /// Does `kind` play a sound from the audio pool (see `Module::audio`)?
@@ -423,7 +426,7 @@ const fn output(key: &'static str, kind: PortKind) -> PortSpec {
 const WAVES: &[&str] = &["sine", "tri", "saw", "square"];
 
 /// Instrument modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 48] = [
+pub const MODULES: [(&str, &str); 49] = [
     (VCO, "vco"),
     (WAVETABLE, "wavetable"),
     (GRANULAR, "granular"),
@@ -469,6 +472,7 @@ pub const MODULES: [(&str, &str); 48] = [
     (NOTE_SPLIT, "note split"),
     (DRUM_RACK, "drum rack"),
     (BASS_808, "808"),
+    (GUITAR, "guitar"),
     (SAMPLER, "sampler"),
     (MULTI, "multisampler"),
     (PLUGIN_SYNTH, "plugin instrument"),
@@ -653,7 +657,7 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         FOLD => &FOLD_PORTS,
         SPREAD => &SPREAD_PORTS,
         NOTE_SPLIT => &SPLIT_PORTS,
-        DRUM_RACK | BASS_808 | SAMPLER | MULTI | PLUGIN_SYNTH => &OWN_OUT,
+        DRUM_RACK | BASS_808 | GUITAR | SAMPLER | MULTI | PLUGIN_SYNTH => &OWN_OUT,
         BUS_SEND => &SEND_PORTS,
         BUS_RECEIVE => &RECEIVE_PORTS,
         _ => &[],
@@ -937,6 +941,24 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("drive", "drive", 0.0, 1.0, 0.3, Unit::Percent),
         p("tone", "tone", 80.0, 16_000.0, 2400.0, Unit::Hz),
     ];
+    const GUITAR_P: [ParamSpec; 16] = [
+        p("level", "level", -60.0, 12.0, 0.0, Unit::Db),
+        p("type", "type", 0.0, 3.0, 0.0, Unit::Choice(sat_dsp::guitar::TYPES)),
+        p("play", "play", 0.0, 1.0, 0.0, Unit::Choice(sat_dsp::guitar::PLAYS)),
+        p("legato", "legato", 0.0, 2.0, 0.0, Unit::Choice(sat_dsp::guitar::LEGATOS)),
+        p("glide", "glide", 0.01, 0.6, 0.09, Unit::Seconds),
+        p("pickup", "pickup", 0.0, 1.0, 0.7, Unit::Percent),
+        p("pos", "pick at", 0.03, 0.5, 0.13, Unit::Percent),
+        p("pick", "pick", 0.0, 1.0, 0.6, Unit::Percent),
+        p("ring", "ring", 0.1, 3.0, 1.0, Unit::Percent),
+        p("mute", "mute", 0.0, 1.0, 0.0, Unit::Percent),
+        p("vib", "vibrato", 0.0, 100.0, 25.0, Unit::Cents),
+        p("rate", "vib rate", 2.0, 9.0, 5.4, Unit::Hz),
+        p("strum", "strum", 0.0, 0.08, 0.012, Unit::Seconds),
+        p("human", "human", 0.0, 1.0, 0.5, Unit::Percent),
+        p("noise", "noise", 0.0, 1.0, 0.4, Unit::Percent),
+        p("tune", "tune", -24.0, 24.0, 0.0, Unit::Semis),
+    ];
     const SAMPLER_P: [ParamSpec; 10] = [
         p("level", "level", -60.0, 6.0, -6.0, Unit::Db),
         p("root", "root", 0.0, 127.0, 60.0, Unit::Note),
@@ -977,6 +999,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         VOICE_OUT => &VOICE_OUT_P,
         DRUM_RACK => &DRUM_P,
         BASS_808 => &BASS_808_P,
+        GUITAR => &GUITAR_P,
         SAMPLER => &SAMPLER_P,
         MULTI => &MULTI_P,
         PLUGIN_SYNTH => &PLUGIN_P,
@@ -1025,7 +1048,9 @@ pub fn label(doc: &sat_doc::Document, grid: sat_doc::ZoneId) -> Option<String> {
     if mods.iter().any(|m| m.kind == VOICE_OUT) {
         return Some("synth patch".into());
     }
-    if let Some(m) = mods.iter().find(|m| matches!(m.kind.as_str(), DRUM_RACK | BASS_808 | MULTI | PLUGIN_SYNTH)) {
+    if let Some(m) =
+        mods.iter().find(|m| matches!(m.kind.as_str(), DRUM_RACK | BASS_808 | GUITAR | MULTI | PLUGIN_SYNTH))
+    {
         return Some(m.name.clone());
     }
     if let Some(m) = mods.iter().find(|m| m.kind == SAMPLER) {
