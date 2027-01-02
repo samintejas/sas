@@ -278,13 +278,13 @@ mod tests {
 
     #[test]
     fn every_shape_sounds_as_its_curve_says() {
-        for shape in 0..SHAPES.len() {
+        for (shape, name) in SHAPES.iter().enumerate() {
             for (db, q, slope) in [(9.0, 0.7, 0.0), (-12.0, 3.0, 1.0), (6.0, 1.0, 3.0)] {
                 let p = [2.0, shape as f32, 1000.0, db, q, slope];
                 for hz in [200.0, 800.0, 1300.0, 5000.0] {
                     let (a, b) = (heard(&p, hz), gain(&p, hz, SR));
                     if b > -40.0 {
-                        assert!((a - b).abs() < 0.1, "{} {db} {q} {slope} at {hz}: {a} not {b}", SHAPES[shape]);
+                        assert!((a - b).abs() < 0.1, "{name} {db} {q} {slope} at {hz}: {a} not {b}");
                     }
                 }
             }
