@@ -1,2 +1,4 @@
 /target
 *.signals/backups/
+/website/dist
+__pycache__/

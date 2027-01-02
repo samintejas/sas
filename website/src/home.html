@@ -1,0 +1,87 @@
+<section class="hero">
+  <div class="say">
+    <h1>Make whole songs, and watch every sound take shape.</h1>
+    <div>
+      <p>Signals is a music app where every sound is something you can open, rewire and see. This is a small patch running in your browser. Turn its knobs, pull out its cables.</p>
+      <p class="do"><button class="go" id="run" type="button" aria-pressed="false"><svg viewBox="0 0 16 16" aria-hidden="true"><path class="tri" d="M4 2.5v11l9-5.5z"/><path class="sq" d="M3.5 3.5h9v9h-9z"/></svg><span>Play the patch</span></button><a href="#resources">Get Signals running</a></p>
+    </div>
+  </div>
+  <div class="rig" id="rig" role="group" aria-label="A small patch you can play"></div>
+</section>
+
+<section class="song">
+  <div class="text"><h2>A whole song, open in front of you</h2>
+  <p>Ember Tide is the demo song that opens with the app. It is made only with what comes in Signals, so you can take it apart and see how every part was made.</p></div>
+  <div class="player" id="player">
+    <button type="button" class="go" aria-label="Play Ember Tide"><svg viewBox="0 0 16 16" aria-hidden="true"><path class="tri" d="M4 2.5v11l9-5.5z"/><path class="sq" d="M3.5 3.5h9v9h-9z"/></svg></button>
+    <canvas tabindex="0" role="slider" aria-label="Position in the song" aria-valuemin="0" aria-valuemax="130" aria-valuenow="0"></canvas>
+    <output>0:00 / 2:10</output>
+  </div>
+  <!-- VIDEO: when the showcase video is final, put it here in place of the picture. -->
+  {{pic song|The demo song on the timeline: coloured regions in named sections, with automation curves and the mixer below}}
+</section>
+
+<div class="flow">
+<section class="stop z-source">
+  <div class="text"><h2>It starts with notes, or with a rule that makes them</h2>
+  <p>Draw them, play them, or spin them on a ring. A euclid spreads hits around a circle. A turing machine loops a phrase and lets it drift. When one plays something you love, copy it to the piano roll and make it yours.</p>
+  <p><a href="#guide-notes">How notes work</a></p></div>
+  {{pic euclid|The euclid editor: two rings of hits, with the steps of the picked ring beside them}}
+  {{pic chords|The chord builder: a circle of fifths, pads of chords that fit the key, and a progression}}
+  {{pic roll|The piano roll with a bend drawn across some of the notes}}
+</section>
+
+<section class="stop z-instrument">
+  <div class="text"><h2>Notes are signals, and signals go anywhere</h2>
+  <p>A melody leaves the piano roll as pitch and gate, down cables you can follow with your eyes. Send them to an oscillator, a filter, another track. Let a slow wave bend a rhythm, or feed an effect back into the synth it came from.</p>
+  <p><a href="#guide-patch">How the patch works</a></p></div>
+  {{pic whole|A bass patch from the demo song, from the piano roll to the voice out}}
+  <div class="pair">
+    <figure>{{pic guitar|The modelled guitar with its strings and pick, cabled into an amp and a delay}}<figcaption><strong>A guitar with no recordings in it.</strong> Strings and hands are modelled, so notes hammer on, slide and bend as they do on a real neck. <a href="#module-guitar">The guitar</a></figcaption></figure>
+    <figure>{{pic piano|The grand piano with its 120 recordings laid out over the keys}}<figcaption><strong>And real ones, note by note.</strong> Piano, strings, horn, harp, flute, erhu, drums and more come with the app. Or open an SFZ of your own. <a href="#module-multi-sampler">The multisampler</a></figcaption></figure>
+  </div>
+</section>
+
+<section class="stop z-view">
+  <div class="text"><h2>When you wonder what you are hearing, look</h2>
+  <p>Click a module and live scopes open on everything going in and out of it. Point at a cable to see what it carries. The pictures keep time with the song, so they hold still while it plays.</p>
+  <p><a href="#guide-signals">How to see a signal</a></p></div>
+  {{pic signals|A ladder filter with live scopes on its input, cutoff, pitch and output}}
+</section>
+
+<section class="stop z-fx">
+  <div class="text"><h2>Find the clash, then drag it away</h2>
+  <p>Put your bass and your drums in one spectrum. Where they fight over the same space it glows red and names the track in the way. Lay an EQ over the picture and pull the point down.</p>
+  <p><a href="#guide-mixing">How to mix</a></p></div>
+  {{pic compare|One spectrum with the sub bass, the kick and the kit, glowing red where the kick and the bass clash at 49 Hz}}
+  <figure class="beside">{{pic eq|The parametric EQ: numbered points on a curve, drawn over the spectrum of a harp}}<figcaption><strong>Any band can move.</strong> Cable the drums to a band and they push a dip into the bass every time they hit, and only there. <a href="#module-parametric-eq">The parametric EQ</a></figcaption></figure>
+</section>
+
+<section class="stop z-song">
+  <div class="text"><h2>Play it until it is a song</h2>
+  <p>Launch regions and scenes in time with the music. Record what you launch, or drag a scene onto the timeline and it becomes a section. Then cut, stretch and automate until it is done.</p>
+  <p><a href="#guide-launcher">From jam to timeline</a></p></div>
+  <div class="pair tall">
+    <figure>{{pic launcher|The launcher with a scene playing}}<figcaption><strong>The launcher.</strong> Regions start in time with each other, can follow on by themselves, and can be told to roll the dice. <a href="#guide-launcher">How it plays</a></figcaption></figure>
+    <figure>{{pic arrange|Regions on the timeline, two of them selected}}<figcaption><strong>The timeline.</strong> Sections carry their music with them, and blocks say exactly where an effect or a generator works. <a href="#guide-arrange">How it is arranged</a></figcaption></figure>
+  </div>
+</section>
+</div>
+
+<section class="index">
+  <div class="text"><h2>{{module-count}} modules, and every one explained</h2>
+  <p>Amber makes notes, blue makes sound, green changes it. The reference says what each knob does and how far it goes.</p>
+  <p><a href="#modules">See them all</a></p></div>
+  <div class="names">{{module-names}}</div>
+</section>
+
+<section class="now">
+  <div><h2>Free, and still young</h2>
+  <p>Signals is open source and runs on Linux and Windows today. It is meant for the Mac too, but hasn't been tested there. There is no ready-made download yet, so for now you build it with a few commands.</p>
+  <p><a class="big" href="#resources">Get it running</a></p></div>
+  <div><h2>Learn it</h2><ul>
+  <li><a href="#guide-start">First steps, with the demo song</a></li>
+  <li><a href="#guide">The whole guide</a></li>
+  <li><a href="#keys">Every key and gesture</a></li>
+  <li><a href="#features">Everything it does, in one list</a></li></ul></div>
+</section>

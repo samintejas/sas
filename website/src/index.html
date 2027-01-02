@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Signals</title>
+<meta name="claude:search" content="Signals, a music app where every sound is an open patch: feature tour, guide, reference for every module, sounds, keys and how to get it running">
+<meta name="description" content="Signals is a music app where every sound is something you can open, rewire and see.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="logo/icon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script>document.documentElement.classList.add('js')</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the page</a>
+<header class="top">
+  <a class="brand" href="#home" aria-label="Signals, home"><img class="only-light" src="logo/signals-on-light.svg" alt="" width="118" height="24"><img class="only-dark" src="logo/signals-on-dark.svg" alt="" width="118" height="24"></a>
+  <nav aria-label="Main">
+    <a href="#features">Features</a>
+    <a href="#guide">Guide</a>
+    <a href="#modules">Modules</a>
+    <a href="#sounds">Sounds</a>
+    <a href="#resources">Resources</a>
+  </nav>
+  <button class="find" type="button" aria-keyshortcuts="Control+K"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.25"/><path d="m10.2 10.2 3.6 3.6"/></svg><span>Search</span><kbd>Ctrl K</kbd></button>
+  <button class="theme" type="button" aria-label="Switch between light and dark"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5a5.5 5.5 0 0 1 0 11z" class="half"/></svg></button>
+</header>
+
+<main id="main" tabindex="-1">
+<div data-page="home">
+{{home}}
+</div>
+
+<div data-page="features" data-title="Features">
+<div class="head"><h1>Features</h1><p class="lead">Everything Signals does today, in one list. Each line leads to the part of the guide that explains it.</p></div>
+<div class="specs">
+<section><h2>The patch</h2><ul>
+<li><a href="#guide-patch">One open canvas for every track, from notes to effects</a></li>
+<li><a href="#guide-patch-cables">Sound and signals run at the same rate and go into each other</a></li>
+<li><a href="#guide-patch-notes-are-signals-too">Notes as plain pitch, gate and velocity signals</a></li>
+<li><a href="#guide-patch-move-a-knob-with-a-signal">Any signal can move any knob, each voice on its own</a></li>
+<li><a href="#guide-patch-cables">Feedback, one sample late</a></li>
+<li><a href="#guide-patch-keep-it-tidy">Groups, presets and a tidy button</a></li>
+<li><a href="#guide-patch-macros">Sixteen macros on each track</a></li>
+<li><a href="#module-bus-send">Ninety-nine buses between tracks</a></li>
+</ul></section>
+<section><h2>Seeing sound</h2><ul>
+<li><a href="#guide-signals-click-a-module">Live scopes on every input and output</a></li>
+<li><a href="#guide-signals-point-at-a-cable">A scope on any cable you point at</a></li>
+<li><a href="#guide-signals-keep-it-in-the-panel">Scopes you can pin next to your macros</a></li>
+<li><a href="#guide-signals-compare-sounds">Up to eight sounds in one spectrum</a></li>
+<li><a href="#guide-signals-compare-sounds">A red glow where tracks clash</a></li>
+<li><a href="#module-stereo-image">Stereo image, tuner and level history</a></li>
+</ul></section>
+<section><h2>Notes</h2><ul>
+<li><a href="#guide-notes-the-piano-roll">Piano roll with bend, pressure and slide on each note</a></li>
+<li><a href="#guide-notes-the-piano-roll">Chance and ranges, rolled fresh every time</a></li>
+<li><a href="#guide-notes-euclid-rhythm-from-a-circle">Euclidean rhythms with a ring for each drum</a></li>
+<li><a href="#guide-notes-turing-a-phrase-that-wanders">Phrases that change as they loop</a></li>
+<li><a href="#guide-notes-chord-builder-progressions-in-key">Chord builder with a circle of fifths</a></li>
+<li><a href="#guide-notes-change-notes-on-the-way">Arpeggiator, chords, scale, groove, chance</a></li>
+<li><a href="#guide-notes-scale-and-groove">One scale and groove for the song, or one for each part</a></li>
+<li><a href="#guide-controllers-expression">MIDI keyboards and MPE controllers</a></li>
+</ul></section>
+<section><h2>Instruments</h2><ul>
+<li><a href="#module-wavetable">Wavetable, FM, unison and classic oscillators</a></li>
+<li><a href="#module-granular">Granular clouds from any recording</a></li>
+<li><a href="#module-guitar">A modelled guitar and amplifier</a></li>
+<li><a href="#module-bass-808">808 bass and synthesised drums</a></li>
+<li><a href="#module-sampler">Sampler with loops and slices</a></li>
+<li><a href="#module-multi-sampler">Multisampler that opens SFZ instruments</a></li>
+<li><a href="#guide-sound-the-instruments-that-come-with-it">Sixteen recorded instruments included</a></li>
+<li><a href="#sounds">{{sound-count}} ready-made sounds and {{setting-count}} module settings</a></li>
+</ul></section>
+<section><h2>Effects</h2><ul>
+<li><a href="#module-parametric-eq">Parametric EQ over the live sound, up to forty bands</a></li>
+<li><a href="#module-comp">Compressor and gate with a side chain</a></li>
+<li><a href="#module-convolution">Convolution with seven spaces, or your own</a></li>
+<li><a href="#module-hall">Hall and room reverbs</a></li>
+<li><a href="#module-filter-delay">Delays in time with the song</a></li>
+<li><a href="#module-tape">Tape, drive, amp and crush</a></li>
+<li><a href="#module-chorus">Chorus, flanger, phaser, tremolo, pitch shift</a></li>
+<li><a href="#module-band-split">Parallel and multiband routing</a></li>
+</ul></section>
+<section><h2>Launcher</h2><ul>
+<li><a href="#guide-launcher">Launch regions, scenes and groups in time</a></li>
+<li><a href="#guide-launcher-how-a-region-behaves">Trigger, gate, toggle, repeat and legato</a></li>
+<li><a href="#guide-launcher-how-a-region-behaves">Follow actions with a chance between two</a></li>
+<li><a href="#guide-launcher-the-same-region-twice">Linked copies</a></li>
+<li><a href="#guide-launcher-from-jam-to-timeline">Record what you launch onto the timeline</a></li>
+</ul></section>
+<section><h2>Timeline</h2><ul>
+<li><a href="#guide-arrange-cut-move-join">Split, join, loop and duplicate regions</a></li>
+<li><a href="#guide-arrange-sections">Sections that move with all their music</a></li>
+<li><a href="#guide-arrange-blocks-modules-on-the-timeline">Blocks that say where a module works</a></li>
+<li><a href="#guide-arrange-automation">Automation with curves, for almost any knob</a></li>
+<li><a href="#guide-arrange-automation">Changes of tempo and metre</a></li>
+</ul></section>
+<section><h2>Audio</h2><ul>
+<li><a href="#guide-audio-record">Loop recording, takes and comping</a></li>
+<li><a href="#guide-audio-fit-it-to-the-song">Four ways to follow the tempo</a></li>
+<li><a href="#guide-audio-fit-it-to-the-song">Pitch shifting up to two octaves</a></li>
+<li><a href="#guide-audio-slice">Slicing to a new track</a></li>
+<li><a href="#guide-audio-turn-it-into-notes">Audio to notes: melodies, chords, drums</a></li>
+</ul></section>
+<section><h2>Mixing</h2><ul>
+<li><a href="#guide-mixing-groups-returns-and-vcas">Groups, returns and VCAs</a></li>
+<li><a href="#guide-mixing-meters">Peak, average and loudness meters</a></li>
+<li><a href="#guide-mixing-everything-stays-in-time">Delay compensation</a></li>
+<li><a href="#guide-mixing-when-it-gets-heavy">Freeze a track</a></li>
+<li><a href="#guide-plugins">CLAP plugins, each in a process of its own</a></li>
+</ul></section>
+<section><h2>Files</h2><ul>
+<li><a href="#guide-files-get-music-in">Opens WAV, FLAC, AIFF, Ogg, MIDI and SFZ</a></li>
+<li><a href="#guide-files-get-music-out">Exports the song, the loop, stems and MIDI</a></li>
+<li><a href="#guide-files-your-work-is-looked-after">Backups every two minutes, and after a crash</a></li>
+<li><a href="#guide-window-looks">Four themes and any interface size</a></li>
+</ul></section>
+<section><h2>Not there yet</h2><ul class="plain">
+<li>A ready-made download</li>
+<li>Choosing an audio interface inside the app</li>
+<li>VST and Audio Unit plugins</li>
+<li>MP3, SF2, Kontakt and Decent Sampler files</li>
+<li>Testing on a Mac</li>
+</ul></section>
+</div>
+</div>
+
+<div data-page="guide" data-title="Guide" class="split">
+<nav class="side" aria-label="Guide"><details open><summary>Guide</summary><ol class="tree">{{guide-toc}}</ol><p><a href="#keys">Keys and mouse</a></p></details></nav>
+<div class="body">
+<article class="front" data-front><h1>Guide</h1><p class="lead">How to work with Signals, from the first region to the finished file. Read it in order, or jump to what you need.</p><ol class="contents">{{guide-contents}}</ol></article>
+{{guide}}
+</div>
+</div>
+
+<div data-page="modules" data-title="Modules" class="split">
+<nav class="side" aria-label="Modules"><details open><summary>Modules</summary><ul class="tree open">{{module-tree}}</ul></details></nav>
+<div class="body">
+<article class="front full" data-front>
+<div class="head"><h1>Modules</h1><p class="lead">All {{module-count}} of them, as they look in the app. Open one for its ports, its knobs and what they do.</p>
+<label class="filter"><span>Filter</span><input type="search" id="module-filter" placeholder="reverb, pitch, random" autocomplete="off"></label></div>
+{{module-wall}}
+<p class="none" hidden>No module matches that. Try a word such as <em>echo</em> or <em>drums</em>.</p>
+</article>
+{{modules}}
+</div>
+</div>
+
+<div data-page="sounds" data-title="Sounds">
+<div class="head"><h1>Sounds</h1><p class="lead">{{sound-count}} sounds come with Signals. Each is an ordinary patch: pick one in the browser, hear it on your track, then open it and change anything.</p></div>
+<div class="wide edge"><table class="list"><thead><tr><th>Sound</th><th>For</th><th>Character</th><th>Made with</th></tr></thead><tbody>{{sounds}}</tbody></table></div>
+<div class="head"><h2>Note patterns</h2><p class="lead">To start a part when nothing comes to mind. They follow the song's scale.</p></div>
+<div class="wide edge"><table class="list"><thead><tr><th>Pattern</th><th>For</th><th>Character</th><th>Plays on</th></tr></thead><tbody>{{patterns}}</tbody></table></div>
+</div>
+
+<div data-page="keys" data-title="Keys and mouse" class="split">
+<nav class="side" aria-label="Keys and mouse"><details open><summary>Keys and mouse</summary><ul class="tree">{{keys-toc}}</ul></details></nav>
+<div class="body"><article class="prose keys"><h1>Keys and mouse</h1><label class="filter"><span>Filter</span><input type="search" id="key-filter" placeholder="ctrl+d, split, zoom" autocomplete="off"></label>{{keys}}</article></div>
+</div>
+
+<div data-page="resources" data-title="Resources">
+{{resources}}
+</div>
+</main>
+
+<footer>
+  <img class="only-light" src="logo/symbol-on-light.svg" alt="" width="40" height="40"><img class="only-dark" src="logo/symbol-on-dark.svg" alt="" width="40" height="40">
+  <ul><li><a href="#features">Features</a></li><li><a href="#guide">Guide</a></li><li><a href="#modules">Modules</a></li><li><a href="#sounds">Sounds</a></li><li><a href="#keys">Keys and mouse</a></li></ul>
+  <ul><li><a href="#resources">Get it running</a></li><li><a href="#credits">Credits</a></li><li><a href="https://github.com/samintejas/sas">Source code</a></li><li><a href="https://github.com/samintejas/sas/issues">Report a problem</a></li></ul>
+  <p>Signals is free and open source, under the MIT or Apache 2.0 licence, whichever you prefer.</p>
+</footer>
+
+<dialog class="palette" aria-label="Search"><form method="dialog"><input type="search" placeholder="Search the guide, modules and sounds" aria-label="Search" autocomplete="off"><ul role="listbox" aria-label="Results"></ul></form></dialog>
+<script src="data.js"></script>
+<script src="patch.js"></script>
+<script src="site.js"></script>
+</body>
+</html>

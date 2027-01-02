@@ -1,0 +1,44 @@
+<div class="head"><h1>Resources</h1><p class="lead">Get Signals running, find help, and see who made what it is built on.</p></div>
+<div class="res">
+<section class="prose"><h2>Get it running</h2>
+<p>There is no ready-made download yet, so for now you build Signals yourself. It takes a few commands, and the first build takes several minutes.</p>
+<ol>
+<li>Install <a href="https://rustup.rs">Rust</a> and <a href="https://git-scm.com/downloads">Git</a>. On Windows, say yes if the Rust installer offers to add Visual Studio's build tools.</li>
+<li>On Ubuntu or Debian, also install these:<pre><button type="button" class="copy">Copy</button><code>sudo apt install build-essential pkg-config libasound2-dev libxkbcommon-dev</code></pre></li>
+<li>Download Signals and start it:<pre><button type="button" class="copy">Copy</button><code>git clone https://github.com/samintejas/sas.git
+cd sas
+cargo run --release -p sat-app</code></pre></li>
+</ol>
+<p>Run the last command again, from the same folder, whenever you want to open it. To update, run <code>git pull</code> there first.</p>
+</section>
+<section><h2>What it runs on</h2><table>
+<tr><th>Linux</th><td>Tested. Plugin windows need X11 or XWayland</td></tr>
+<tr><th>Windows</th><td>Tested</td></tr>
+<tr><th>Mac</th><td>Meant to run, not tested yet</td></tr>
+<tr><th>Sound</th><td>The system's default output and input</td></tr>
+<tr><th>Plugins</th><td>CLAP</td></tr>
+</table>
+<h2>Learn</h2><ul>
+<li><a href="#guide-start">First steps</a></li><li><a href="#guide">The guide</a></li><li><a href="#modules">Module reference</a></li><li><a href="#keys">Keys and mouse</a></li></ul>
+<h2>Get help</h2><ul>
+<li><a href="#guide-files-crackles-and-dropouts">Crackles and dropouts</a></li>
+<li><a href="https://github.com/samintejas/sas/issues">Report a problem</a>, and say what you were doing</li></ul>
+<h2>For developers</h2><ul>
+<li><a href="https://github.com/samintejas/sas">Source code</a></li>
+<li><a href="https://github.com/samintejas/sas/blob/main/docs/development.md">How it is built and tested</a></li></ul>
+</section>
+<section class="prose" id="credits"><h2>Credits</h2>
+<p>The recorded instruments are made from free recordings by generous people.</p>
+<div class="wide"><table><thead><tr><th>Instrument</th><th>From</th><th>Licence</th></tr></thead><tbody>
+<tr><td>Grand piano</td><td><a href="https://archive.org/details/SalamanderGrandPianoV3">Salamander Grand Piano</a> by Alexander Holm, cut and shortened</td><td><a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a></td></tr>
+<tr><td>Electric guitar</td><td><a href="https://github.com/nbrosowsky/tonejs-instruments">tonejs-instruments</a>, tuned and evened out</td><td><a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a></td></tr>
+<tr><td>Drum kit</td><td><a href="https://github.com/sfzinstruments/virtuosity_drums">Virtuosity Drums</a> by Versilian Studios and Karoryfer Samples</td><td>CC0</td></tr>
+<tr><td>Electric bass</td><td><a href="https://github.com/sfzinstruments/karoryfer.black-and-blue-basses">Black And Blue Basses</a> by Karoryfer Samples</td><td>CC0</td></tr>
+<tr><td>Erhu</td><td><a href="https://github.com/sfzinstruments/aliexpress-erhu">AliExpress Erhu</a> by Karoryfer Samples</td><td>CC0</td></tr>
+<tr><td>Classical guitar</td><td><a href="https://github.com/freepats/spanish-classical-guitar">FreePats</a></td><td>CC0</td></tr>
+<tr><td>Zither</td><td><a href="https://github.com/sgossner/VCSL">Versilian Community Sample Library</a></td><td>CC0</td></tr>
+<tr><td>All others</td><td><a href="https://github.com/sgossner/VSCO-2-CE">VSCO 2 Community Edition</a> by Sam Gossner and others</td><td>CC0</td></tr>
+</tbody></table></div>
+<p>Please credit Alexander Holm if you publish the piano recordings themselves. This site and the app are set in <a href="https://github.com/vercel/geist-font">Geist</a>, under the SIL Open Font Licence.</p>
+</section>
+</div>

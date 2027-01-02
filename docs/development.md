@@ -62,6 +62,20 @@ plays phrases on the modelled guitar (`sat_dsp::guitar`) through the amplifier
 (`sat_dsp::amp`) and writes a WAV of each. How long the guitar's partials ring
 and how its lows and highs balance were set from recordings of real guitars.
 
+## The website
+
+`website/` holds the site: pages, guide and module reference. `python3
+website/build.py` puts it together in `website/dist`, as plain files for any
+host, and fails on links that lead nowhere. After adding or changing a module:
+
+```sh
+cargo run --release -p sat-ui --example site_data -- <folder>
+```
+
+writes `modules.json` (copy it to `website/data.json`) and a picture of every
+module (WebP copies go in `website/static/img/modules`). What the site says
+about each module and knob is in `website/words.py`.
+
 ## Running the app
 
 ```sh
