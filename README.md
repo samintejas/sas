@@ -1,43 +1,107 @@
+<!-- LOGO: when it is final, put it here in place of the heading, with "Signals" as its alt text. -->
 # Signals
 
-Signals is a music app for making whole songs on your computer. You sketch ideas as
-regions, shape the sound of every track by connecting modules with cables, and
-arrange it all on a timeline.
+**Make whole songs, and watch every sound take shape.**
 
-![The song view: clips to launch on the left, the timeline on the right, the selected track's macros and scopes below](docs/images/song.png)
+Signals is a music app where every sound is something you can open, rewire and
+see. Launch ideas like an instrument, connect modules with cables, and turn it
+all into a finished song on a timeline.
 
-## What you can do with it
+<!-- VIDEO: when it is final, put it here, above the picture. -->
 
-- **Jam, then arrange.** Launch regions and scenes in time with the music, then
-  drag them onto the timeline to build the song. Split, move, loop and join
-  regions there, and mark out the intro, verse and chorus.
-- **Write notes your way.** Draw them in the piano roll, build beats on the
-  euclid rings, pick chords that fit the key, or let a generator surprise you
-  and keep what you like.
-- **Build your own sounds.** Every track is a patch you can open up: synths,
-  samplers, drums and effects, joined by cables. Almost any knob can be moved by
-  another module, and you can watch the signal in every cable. If you'd rather
-  not start from nothing, pick a ready-made sound in the browser.
-- **Play real instruments.** Pianos, strings, cellos, a french horn, a harp,
-  bells and more, recorded note by note, are in the browser. You can also open
-  an SFZ instrument, or a folder of recordings, as an instrument of your own.
-- **Record.** Play a MIDI keyboard or an MPE controller, or sing into a
-  microphone. Record several takes and choose the best bits of each.
-- **Work with audio.** Drop in a WAV file and it can follow the song's tempo.
-  Change its pitch, slice it up, or turn a melody or a drum loop into notes.
-- **Stay in key and in the groove.** Choose a scale and a groove for the song,
-  and decide which parts follow them.
-- **Mix.** Faders, groups, sends, automation for almost everything, and
-  loudness meters.
-- **Use your plugins.** CLAP instruments and effects work inside the
-  patch. If one crashes, only its own sound stops and the song plays on.
-- **Share it.** Export the song as a WAV, as separate stems, or as MIDI.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/song-dark.png">
+  <img alt="The demo song on the timeline: colourful regions in sections from near to home, with automation curves and the mixer below" src="docs/images/song-light.png">
+</picture>
 
-![A track's patch: notes on the left run through the synth and then its effects, with live scopes on the filter](docs/images/patch.png)
+*This is "Ember Tide", the demo song. It opens with the app, so you can take it
+apart and see how it was made.*
 
-![The euclid editor: each ring is a drum sound, with its steps beside it](docs/images/drums.png)
+## See the sound
 
-![The chord builder: a circle of fifths, chords that fit the key, and the progression](docs/images/chords.png)
+Click a module and live scopes open on everything going in and out of it. Point
+at a cable to see what it carries. The pictures keep time with the song, so they
+hold still while it plays, and you can pin the ones you like next to your knobs.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/signals-dark.png">
+  <img alt="A bass patch: three oscillators run through a ladder filter, with live scopes showing its input, cutoff, pitch and output" src="docs/images/signals-light.png">
+</picture>
+
+## Cable anything into anything
+
+Each track is one open patch. Notes, synths, samplers and effects sit on the same
+canvas, and a melody travels through it as plain pitch and gate signals you can
+follow with your eyes. Let an LFO bend a rhythm, let one track's beat drive
+another's melody, or send an effect back into the synth it came from.
+
+## Beats and melodies that play themselves
+
+Spin rhythms on the euclid rings, let the turing module wander through a scale,
+or roll dice on any note. Put a cable on their knobs and the pattern keeps
+changing. When one plays something you love, copy it to the piano roll and make
+it yours.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/euclid-dark.png">
+  <img alt="The euclid editor: two rings of hits, with the steps of the picked ring beside them" src="docs/images/euclid-light.png">
+</picture>
+
+Pick chords that fit the key from a wheel, lay down a progression, and let an
+arpeggiator run with it.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/chords-dark.png">
+  <img alt="The chord builder: a circle of fifths, pads of chords that fit the key, and a progression" src="docs/images/chords-light.png">
+</picture>
+
+## A guitar with no recordings in it
+
+The guitar is built from vibrating strings, not samples. Play a lead and the notes
+hammer on, slide and bend like they do on a real neck. Switch between electric,
+steel, nylon and bass, then plug it into the amp and turn up the gain.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/guitar-dark.png">
+  <img alt="The modelled guitar with its strings and pick, cabled into an amp and a delay" src="docs/images/guitar-light.png">
+</picture>
+
+## Real instruments too
+
+Grand piano, strings, cellos, french horn, harp, marimba and more, recorded note by
+note and included with the app. Bring your own as well: open an SFZ instrument, or
+turn a folder of recordings into something you can play.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/piano-dark.png">
+  <img alt="The grand piano with its 120 recordings laid out over the keys" src="docs/images/piano-light.png">
+</picture>
+
+## Bend sound out of shape
+
+Turn any recording into a cloud of grains. Put a synth inside a church or a railway
+tunnel. Wear it out on old tape. Sweep through wavetables, or start from a
+ready-made sound in the browser and hear it on your track straight away.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/colours-dark.png">
+  <img alt="Four modules: wavetable, tape, granular and convolution, each drawing its own sound" src="docs/images/colours-light.png">
+</picture>
+
+## From jam to finished song
+
+- **Perform it.** Launch regions and scenes in time with the music, and record what
+  you launch straight onto the timeline.
+- **Shape it.** Split, move, loop and join regions, and choose where on
+  the timeline an effect or a generator works.
+- **Play it in.** Use a MIDI keyboard or an MPE controller, or sing into a microphone
+  and keep the best bits of each take.
+- **Bend audio to your song.** Recordings can follow the tempo, change pitch, be
+  sliced up, or become notes.
+- **Mix it.** Groups, sends, loudness meters, and automation for almost every knob.
+- **Add your plugins.** CLAP instruments and effects work inside the patch. If one
+  crashes, the rest of the song plays on.
+- **Share it.** Export a WAV, separate stems, or MIDI.
 
 ## Get it running
 
