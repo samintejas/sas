@@ -80,6 +80,8 @@ pub enum Graph {
     Fold,
     /// What a saturator makes of a level.
     Drive,
+    /// A wave as a tape plays it back, its wobble drawn larger than it is.
+    Tape,
     /// A sine through a bit crusher.
     Crush,
     /// A chorus's delays swaying, left and right.
@@ -229,6 +231,7 @@ pub fn graph_of(kind: &str) -> Option<Graph> {
         fx::COMP => Graph::Comp,
         fx::GATE => Graph::Gate,
         fx::DRIVE => Graph::Drive,
+        fx::TAPE => Graph::Tape,
         fx::CRUSH => Graph::Crush,
         fx::CHORUS => Graph::Chorus,
         fx::FLANGER => Graph::Comb,

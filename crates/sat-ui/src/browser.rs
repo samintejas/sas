@@ -122,6 +122,7 @@ pub const MODULES: [(&str, &[&str]); 8] = {
                 fx::LIMITER,
                 fx::GATE,
                 fx::DRIVE,
+                fx::TAPE,
                 fx::CRUSH,
                 fx::FX_FILTER,
                 fx::DELAY,

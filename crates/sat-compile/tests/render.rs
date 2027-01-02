@@ -1352,6 +1352,26 @@ fn oscillators_play_built_in_and_own_wavetables() {
 }
 
 #[test]
+fn a_tape_colours_the_track_and_hisses_when_told_to() {
+    use sat_modules::fx;
+    let mut s = song();
+    let grid = s.h.doc().tracks[&s.bass].fx_zones[0];
+    let play = |doc: &Document| {
+        let c = sat_compile::compile(doc, 48_000.0, 512).unwrap();
+        sat_engine::render(c.schedule, 0, 24_000, 512).0
+    };
+    let dry = play(s.h.doc());
+    let (tape, ops) = fx::insert(s.h.doc(), grid, fx::TAPE);
+    s.h.apply("insert", ops).unwrap();
+    let wet = play(s.h.doc());
+    assert_ne!(dry, wet);
+    assert!((0.5..2.0).contains(&(rms(&wet) / rms(&dry))), "{} {}", rms(&wet), rms(&dry));
+    let hiss = ParamTarget::Module { module: tape, param: "hiss".into() };
+    s.h.apply("hiss", [Op::SetValue { target: hiss, value: -20.0 }]).unwrap();
+    assert!(rms(&play(s.h.doc())) > rms(&wet));
+}
+
+#[test]
 fn a_granular_plays_its_sound_at_the_notes_pitch() {
     use sat_modules::instrument as ins;
     let mut s = song();
