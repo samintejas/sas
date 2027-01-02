@@ -580,7 +580,8 @@ pub fn tell(f: &mut Film) {
     f.cam(1090.0, (-10.0, 11.0, -1.0), 0.0, Point::new(800.0, 440.0), 1.5);
     f.until(31.0);
     f.cam(1030.0, (0.0, 5.0, 0.0), 0.0, Point::new(800.0, 450.0), 1.2);
-    f.until(32.6);
+    f.until(32.55);
+    // (the logo is laid over this)
     f.end();
-    f.until(35.3);
+    f.until(36.7);
 }

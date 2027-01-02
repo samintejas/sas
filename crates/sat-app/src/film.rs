@@ -4,7 +4,8 @@
 //!
 //! `cargo test --release -p sat-app film::shoot -- --ignored --nocapture`
 //! with `FILM_OUT=<folder>` (video.mp4, audio.wav), `FILM_SIZE=3840x2160`,
-//! `FILM_STILLS=<secs>,<secs>` for pictures of those moments only.
+//! `FILM_FROM=<secs>` to film only the end, `FILM_STILLS=<secs>,<secs>` for
+//! pictures of those moments only.
 //!
 //! The story is in `story.rs`; the lens is in `lens.rs`.
 
@@ -62,6 +63,7 @@ enum Take {
         poses: Vec<Pose>,
         lens: Box<Lens>,
         out: Out,
+        from: usize,
     },
 }
 
@@ -150,10 +152,13 @@ impl Film {
             end: self.end,
         });
         let i = self.shots.len() - 1;
-        let Take::Film { poses, lens, out } = &mut self.take else { return };
+        let Take::Film { poses, lens, out, from } = &mut self.take else { return };
         if let Out::Stills(at, _) = out
             && !at.contains(&i)
         {
+            return;
+        }
+        if i < *from {
             return;
         }
         let pose = poses[i.min(poses.len() - 1)];
@@ -377,8 +382,9 @@ fn shoot() {
             Out::Video(c.spawn().expect("ffmpeg"))
         }
     };
+    let from = std::env::var("FILM_FROM").map_or(0, |s| (s.parse::<f64>().unwrap() * FPS).round() as usize);
     let lens = Box::new(Lens::new((w, h)));
-    let mut f = Film::new(Take::Film { poses, lens, out: to });
+    let mut f = Film::new(Take::Film { poses, lens, out: to, from });
     story::tell(&mut f);
     if let Take::Film { out: Out::Video(mut ff), .. } = f.take {
         drop(ff.stdin.take());

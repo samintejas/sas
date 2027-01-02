@@ -150,7 +150,7 @@ pub struct Lens {
     pipe: wgpu::RenderPipeline,
     bind: wgpu::BindGroup,
     /// The words drawn last.
-    drawn: Option<(String, i64, i64)>,
+    drawn: Option<(String, i64)>,
 }
 
 impl Lens {
@@ -328,7 +328,7 @@ impl Lens {
 
     /// The word in the corner, and the end card.
     fn write_words(&mut self, shot: &Shot, fonts: &mut Fonts) {
-        let key = (shot.word.0.to_string(), (shot.word.1 * 60.0) as i64, (shot.end * 120.0) as i64);
+        let key = (shot.word.0.to_string(), (shot.word.1 * 60.0) as i64);
         if self.drawn.as_ref() == Some(&key) {
             return;
         }
@@ -345,11 +345,6 @@ impl Lens {
                 let r = Rect::new(80.0, y - 40.0, 80.0 + tw + 56.0, y + 40.0);
                 p.rrect(r, 10.0, Rgba::new(14, 14, 16, (on * 225.0) as u8));
                 p.text(108.0, y, word, &st, Align::Left);
-            }
-            let end = smoothstep((shot.end - 0.35) / 0.65);
-            if end > 0.0 {
-                let st = TextStyle::sans(120.0, white(end)).medium();
-                p.text(960.0, 520.0, "Signals", &st, Align::Center);
             }
         }
         let mut s = Scene::new();
