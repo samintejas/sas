@@ -313,8 +313,8 @@ fn a_scope_hears_its_track_and_changes_nothing() {
     s.h.apply("scope", ops).unwrap();
     assert_eq!(render(s.h.doc(), 48_000), driven);
     let c = compile(s.h.doc(), SR, BLOCK).unwrap();
-    let watch = c.watch(scope).unwrap().clone();
-    assert!(c.watch(drive).is_none());
+    let watch = c.watch(scope, 0).unwrap().clone();
+    assert!(c.watch(drive, 0).is_none());
     let (mut e, mut h) = engine(c.schedule, 16);
     h.send(Command::Play).unwrap();
     let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
@@ -325,7 +325,7 @@ fn a_scope_hears_its_track_and_changes_nothing() {
     assert!(watch.last(4096).iter().any(|x| x.0.abs() > 0.001));
     // what it heard stays when the track is built again
     let c2 = compile(s.h.doc(), SR, BLOCK).unwrap();
-    let again = c2.watch(scope).unwrap().clone();
+    let again = c2.watch(scope, 0).unwrap().clone();
     h.send(Command::Swap(Box::new(c2.schedule))).unwrap();
     run(&mut e, 1);
     assert!(again.written() > heard);
@@ -334,6 +334,41 @@ fn a_scope_hears_its_track_and_changes_nothing() {
     assert_eq!(render(s.h.doc(), 48_000), driven);
     s.h.apply("no drive", fx::take_out(s.h.doc(), drive)).unwrap();
     assert_eq!(render(s.h.doc(), 48_000), before);
+}
+
+#[test]
+fn a_spectrum_hears_another_track_and_changes_nothing() {
+    use sat_modules::{compare, fx};
+    let mut s = song();
+    let before = render(s.h.doc(), 48_000);
+    let zone = s.h.doc().tracks[&s.bass].fx_zones[0];
+    let (spec, ops) = fx::insert(s.h.doc(), zone, fx::SPECTRUM);
+    s.h.apply("spectrum", ops).unwrap();
+    let ops = compare::add(s.h.doc(), spec, s.drums).unwrap();
+    s.h.apply("compare", ops).unwrap();
+    // one that leads nowhere hears as well
+    let (aside, op) = sat_modules::add_module(s.h.doc(), zone, fx::SPECTRUM, (0.0, 600.0));
+    s.h.apply("aside", [op]).unwrap();
+    let ops = compare::add(s.h.doc(), aside, s.drums).unwrap();
+    s.h.apply("compare", ops).unwrap();
+    assert_eq!(render(s.h.doc(), 48_000), before);
+    let gain = Op::SetValue { target: ParamTarget::Gain(s.drums), value: -6.0 };
+    s.h.apply("fader", [gain]).unwrap();
+    let c = compile(s.h.doc(), SR, BLOCK).unwrap();
+    let watch = |m, j| c.watch(m, j).unwrap().clone();
+    let (own, drums, alone) = (watch(spec, 0), watch(spec, 1), watch(aside, 1));
+    assert!(c.watch(spec, 2).is_none());
+    let meter = c.meter(s.drums).unwrap().clone();
+    let (mut e, mut h) = engine(c.schedule, 16);
+    h.send(Command::Play).unwrap();
+    let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+    (0..24_000 / BLOCK).for_each(|_| e.process(&mut l, &mut r));
+    let level = |w: &sat_engine::Watch| w.history(24).iter().fold(0.0f32, |a, v| a.max(v.0));
+    assert!(level(&own) > 0.01 && level(&drums) > 0.01);
+    assert_eq!(level(&drums), level(&alone));
+    // they are written together, and the fader is told beside them
+    assert_eq!(own.written(), drums.written());
+    assert!((meter.fader() - 0.501).abs() < 0.01, "{}", meter.fader());
 }
 
 #[test]
@@ -1666,6 +1701,61 @@ fn an_lfo_among_the_effects_moves_an_effects_knob() {
         assert_eq!(c.live_mod(eq, "low").len(), 1);
         s.h.apply("off", [Op::SetModRoute { id, route: None }]).unwrap();
     }
+}
+
+#[test]
+fn a_parametric_eqs_bands_are_heard_turned_moved_and_shown() {
+    use sat_modules::{fx, peq};
+    let mut s = song();
+    let grid = s.h.doc().tracks[&s.bass].fx_zones[0];
+    let plain = render(s.h.doc(), 24_000);
+    let (eq, ops) = fx::insert(s.h.doc(), grid, fx::PEQ);
+    s.h.apply("eq", ops).unwrap();
+    assert_eq!(render(s.h.doc(), 24_000), plain, "flat it changes nothing");
+    let far = |a: &(Vec<f32>, Vec<f32>), b: &(Vec<f32>, Vec<f32>)| {
+        a.0.iter().zip(&b.0).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()))
+    };
+    // a band more, and one turned
+    let knob = |i: usize, part: &str| ParamTarget::Module { module: eq, param: peq::key(i, part).into() };
+    let (i, ops) = peq::add(&s.h.doc().modules[&eq], 150.0, 9.0).unwrap();
+    s.h.apply("add", ops).unwrap();
+    let more = render(s.h.doc(), 24_000);
+    assert!(far(&more, &plain) > 0.01);
+    assert!(sat_modules::shapes_notes(s.h.doc(), &knob(i, peq::ON)));
+    assert!(!sat_modules::shapes_notes(s.h.doc(), &knob(i, peq::GAIN)));
+    // its knob is live, and the sound after the eq is there to be seen
+    let c = compile(s.h.doc(), SR, BLOCK).unwrap();
+    let (mut e, mut h) = engine(c.schedule.clone(), 64);
+    for cmd in c.param_commands(&knob(i, peq::GAIN), 0.0) {
+        h.send(cmd).unwrap();
+    }
+    h.send(Command::Play).unwrap();
+    let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+    let mut out = Vec::new();
+    for _ in 0..24_000 / BLOCK {
+        e.process(&mut l, &mut r);
+        out.extend_from_slice(&l);
+    }
+    let diff = out.iter().zip(&plain.0).skip(12_000).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+    assert!(diff < 1e-3, "turned down it is flat again: {diff}");
+    let w = c.watch(eq, 0).expect("a picture");
+    assert!(w.last(4096).iter().any(|x| x.0.abs() > 0.01));
+    // an lfo moves one
+    let (lfo, ops) = fx::insert(s.h.doc(), grid, fx::FX_LFO);
+    s.h.apply("lfo", ops).unwrap();
+    let id = ModRouteId::new();
+    let route = ModRoute::new(id, grid, PortRef::new(lfo, "out"), eq, peq::key(i, peq::GAIN), -0.5);
+    s.h.apply("route", [Op::SetModRoute { id, route: Some(route) }]).unwrap();
+    assert!(far(&render(s.h.doc(), 24_000), &more) > 0.01);
+    let c = compile(s.h.doc(), SR, BLOCK).unwrap();
+    let (mut e, mut h) = engine(c.schedule.clone(), 64);
+    h.send(Command::Play).unwrap();
+    e.process(&mut l, &mut r);
+    assert_eq!(c.live_mod(eq, peq::key(i, peq::GAIN)).len(), 1);
+    // and without the band all of it is gone
+    let ops = peq::remove(s.h.doc(), eq, i);
+    s.h.apply("remove", ops).unwrap();
+    assert_eq!(render(s.h.doc(), 24_000), plain);
 }
 
 /// The samples where a sound sets in after `gap` samples of quiet or less.

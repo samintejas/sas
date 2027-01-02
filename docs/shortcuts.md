@@ -198,8 +198,9 @@ and loop with it.
 | the power icon on an effect | switch it off or on |
 | the rows icon on an effect, an lfo or another modulator, or a note module | give it a row under its track on the timeline, with blocks that say where it works (see [blocks](#blocks)); again: no row, so it is always on. Where a track has several note makers, each has its row. While the track plays, modules are pale while they are off; else those that are off in the picked region |
 | a module's display: drag its handles | shape it where you see it: a filter's cutoff and resonance, an envelope's stages, an eq's bands, a delay's time and feedback, and so on. Click a sampler's, granular's or wavetable's sound name to load a file |
+| a parametric eq's curve | drag a point: across for its frequency, up for its gain (a cut's or a notch's q); Alt+drag up for the q. Double-click the curve to add a band, a point to reset it; Delete removes the picked one; right-click for its shape |
 | sampler: click its waveform | load a sound file (white line: where notes start; amber: where the loop starts) |
-| multisampler: press a recording on its map; drag its edges, or all of it; right-click it | hear and pick it; change which keys and how hard a hit it answers, move it along the keys; choose whether it plays when a key is let go, and how long |
+| multisampler: press a recording on its map; drag its edges, or all of it; right-click it | hear and pick it; change which keys and how hard a hit it answers, move it along the keys; choose whether it plays when a key is let go, how long, and its choke group: recordings of one group cut each other off |
 | multisampler: drag a value under the map, double-click it | the picked recording's own note, tuning, gain and side; back to plain |
 | multisampler: click its name; drop files on it | load an SFZ instrument or many recordings (the note, strength and take are read from their names); add them |
 | Delete with a recording picked | take it out of the multisampler |
@@ -240,6 +241,10 @@ and loop with it.
 |---|---|
 | panel: drag a macro, map, right-click a macro | play it; map the next touched knob in the patch to a free macro; clear it |
 | panel: + , drag a card's title, double-click it, its arrow, its dot | add a scope, spectrum, level history, stereo image, tuner or notes to the track; move the card; fold it; show it as wide as the panel (large macros show what each one moves: drag a range's ends); switch it off |
+| panel: + in the title of a spectrum, scope or level history | pick another track to show in it: a send at the end of that track's effects and a receive here are added and cabled, up to eight signals in all (you can also cable anything into the module's numbered inputs in the patch) |
+| click a name over such a picture; right-click it | bring that signal to the front, or let it go; take it out, with the send and receive nothing else uses |
+| "after faders" / "before faders" beside the names | compare the tracks as loud as they are in the mix (fader, automation, vca and groups, but not mute or solo), or as they come in |
+| the red glow in a spectrum with several signals | where two of them are strong at the same moment (with one in front: where another gets in its way), kept for four bars; the worst place is named |
 | panel: click the notes | write in them; Esc or a click outside ends it |
 
 ## Mixer

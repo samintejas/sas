@@ -41,6 +41,13 @@ pub const SETTINGS: &[Setting] = &[
     set(ins::BASS_808, "clean sub", &[("drive", 0.0), ("punch", 4.0), ("decay", 2.2)]),
     set(ins::BASS_808, "knock", &[("punch", 18.0), ("decay", 0.7), ("drive", 0.5)]),
     set(ins::BASS_808, "long glide", &[("glide", 0.22), ("decay", 3.6)]),
+    set(ins::GUITAR, "picked strings", &[]),
+    set(ins::GUITAR, "sliding lead", &[("play", 1.0), ("legato", 1.0), ("glide", 0.12), ("vib", 34.0)]),
+    set(ins::GUITAR, "bending lead", &[("play", 1.0), ("legato", 2.0), ("glide", 0.16), ("vib", 38.0)]),
+    set(ins::GUITAR, "palm mutes", &[("mute", 0.75), ("pickup", 0.95), ("pick", 0.9), ("strum", 0.002)]),
+    set(ins::GUITAR, "slow strum", &[("type", 1.0), ("strum", 0.03), ("pickup", 0.4)]),
+    set(ins::GUITAR, "nylon fingers", &[("type", 2.0), ("pick", 0.25), ("pos", 0.2), ("pickup", 0.3)]),
+    set(ins::GUITAR, "finger bass", &[("type", 3.0), ("play", 1.0), ("pick", 0.3), ("pos", 0.18)]),
     set(ins::SAMPLER, "tight one-shot", &[("mode", 1.0), ("release", 0.02)]),
     set(ins::SAMPLER, "soft pad", &[("attack", 0.6), ("release", 2.4)]),
     set(ins::SAMPLER, "tape loop", &[("mode", 2.0), ("loop", 0.2), ("release", 0.8)]),
@@ -100,6 +107,24 @@ pub const SETTINGS: &[Setting] = &[
     set(fx::EQ, "warm", &[("low", 4.0), ("mid", -1.0), ("freq", 600.0), ("high", -3.0)]),
     set(fx::EQ, "scooped", &[("low", 4.0), ("mid", -7.0), ("freq", 700.0), ("high", 4.0)]),
     set(
+        fx::PEQ,
+        "room for the kick",
+        &[("b1.on", 2.0), ("b1.freq", 35.0), ("b2.freq", 60.0), ("b2.shape", 0.0), ("b2.q", 1.4), ("b2.gain", -5.0)],
+    ),
+    set(fx::PEQ, "clear the mud", &[("b1.on", 2.0), ("b1.freq", 60.0), ("b3.freq", 280.0), ("b3.gain", -4.0)]),
+    set(
+        fx::PEQ,
+        "vocal up front",
+        &[
+            ("b1.on", 2.0),
+            ("b1.freq", 90.0),
+            ("b3.gain", -2.5),
+            ("b4.freq", 3200.0),
+            ("b4.gain", 2.5),
+            ("b5.gain", 2.0),
+        ],
+    ),
+    set(
         fx::COMP,
         "drum glue",
         &[("thresh", -16.0), ("ratio", 2.0), ("attack", 0.03), ("release", 0.12), ("makeup", 2.0)],
@@ -114,6 +139,11 @@ pub const SETTINGS: &[Setting] = &[
         "vocal level",
         &[("thresh", -24.0), ("ratio", 3.5), ("attack", 0.006), ("release", 0.2), ("makeup", 5.0)],
     ),
+    set(fx::AMP, "glassy clean", &[("type", 0.0), ("gain", 0.25), ("treble", 0.6), ("cab", 1.0)]),
+    set(fx::AMP, "edge of breakup", &[("type", 1.0), ("gain", 0.2), ("cab", 2.0)]),
+    set(fx::AMP, "singing lead", &[("type", 2.0), ("gain", 0.55), ("mid", 0.65)]),
+    set(fx::AMP, "tight metal", &[("type", 2.0), ("gain", 0.45), ("bass", 0.6), ("mid", 0.35), ("presence", 0.6)]),
+    set(fx::AMP, "bass stack", &[("type", 3.0), ("gain", 0.4), ("cab", 4.0)]),
     set(fx::DRIVE, "tape warmth", &[("drive", 6.0), ("tone", 7000.0)]),
     set(fx::DRIVE, "fuzz", &[("drive", 30.0), ("bias", 0.3), ("tone", 5000.0), ("level", -6.0)]),
     set(fx::DRIVE, "parallel dirt", &[("drive", 22.0), ("mix", 0.35)]),
@@ -163,13 +193,17 @@ impl Setting {
     /// and anything that is not a knob stay.
     pub fn load_ops(&self, module: ModuleId) -> Vec<Op> {
         let params = self.params();
-        crate::params_of(self.kind)
-            .iter()
-            .map(|p| {
-                let value = params.get(p.key).copied().unwrap_or(p.default);
-                Op::SetValue { target: sat_doc::ParamTarget::Module { module, param: p.key.into() }, value }
-            })
-            .collect()
+        let op = |p: &crate::ParamSpec| {
+            let value = params.get(p.key).copied().unwrap_or(p.default);
+            Op::SetValue { target: sat_doc::ParamTarget::Module { module, param: p.key.into() }, value }
+        };
+        let bands = if self.kind == fx::PEQ { crate::peq::BANDS } else { 0 };
+        // (a band that is not there needs no more than that)
+        let band = |i: usize| {
+            let n = if params.contains_key(crate::peq::key(i, crate::peq::ON)) { crate::peq::BAND.len() } else { 1 };
+            crate::peq::BAND[..n].iter().filter_map(move |s| crate::peq::spec(crate::peq::key(i, s.key)))
+        };
+        crate::params_of(self.kind).iter().chain((0..bands).flat_map(band)).map(op).collect()
     }
 }
 
@@ -252,6 +286,74 @@ pub const SOUNDS: &[Sound] = &[
         env: [0.002, 0.2, 0.1, 0.06],
         level: 5.0,
         fx: &[(fx::DRIVE, &[("drive", 18.0), ("level", -8.0)])],
+    },
+    Sound {
+        name: "picked bass guitar",
+        tags: &["bass", "warm", "real"],
+        osc: &[(ins::GUITAR, &[("type", 3.0), ("play", 1.0), ("pick", 0.5), ("pickup", 0.5), ("vib", 8.0)])],
+        filter: PLAIN,
+        env: GATE,
+        level: 0.0,
+        fx: &[(fx::AMP, &[("type", 3.0), ("gain", 0.4), ("cab", 4.0)])],
+        recorded: None,
+    },
+    Sound {
+        name: "singing lead guitar",
+        tags: &["lead", "bright", "real"],
+        osc: &[(ins::GUITAR, &[("play", 1.0), ("pickup", 0.75), ("pick", 0.7), ("vib", 34.0)])],
+        filter: PLAIN,
+        env: GATE,
+        level: 3.0,
+        fx: &[
+            (fx::AMP, &[("type", 2.0), ("gain", 0.55), ("mid", 0.65), ("cab", 3.0)]),
+            (fx::DELAY, &[("mix", 0.16), ("feedback", 0.3)]),
+            (fx::REVERB, &[("mix", 0.14)]),
+        ],
+        recorded: None,
+    },
+    Sound {
+        name: "heavy rhythm guitar",
+        tags: &["pluck", "dark", "real"],
+        osc: &[(ins::GUITAR, &[("pickup", 0.95), ("pick", 0.9), ("strum", 0.002), ("vib", 0.0)])],
+        filter: PLAIN,
+        env: GATE,
+        level: 0.0,
+        fx: &[(fx::AMP, &[("type", 2.0), ("gain", 0.4), ("bass", 0.6), ("mid", 0.4), ("cab", 3.0)])],
+        recorded: None,
+    },
+    Sound {
+        name: "clean electric guitar",
+        tags: &["pluck", "warm", "real"],
+        osc: &[(ins::GUITAR, &[("pickup", 0.2), ("pick", 0.55), ("vib", 10.0)])],
+        filter: PLAIN,
+        env: GATE,
+        level: 0.0,
+        fx: &[
+            (fx::AMP, &[("type", 0.0), ("gain", 0.4), ("cab", 1.0)]),
+            (fx::CHORUS, &[("rate", 0.5), ("mix", 0.2)]),
+            (fx::REVERB, &[("mix", 0.2)]),
+        ],
+        recorded: None,
+    },
+    Sound {
+        name: "steel acoustic guitar",
+        tags: &["pluck", "bright", "real"],
+        osc: &[(ins::GUITAR, &[("type", 1.0), ("pickup", 0.4), ("vib", 6.0)])],
+        filter: PLAIN,
+        env: GATE,
+        level: 2.0,
+        fx: &[(fx::REVERB, &[("mix", 0.1)])],
+        recorded: None,
+    },
+    Sound {
+        name: "nylon guitar",
+        tags: &["pluck", "warm", "real"],
+        osc: &[(ins::GUITAR, &[("type", 2.0), ("pickup", 0.3), ("pick", 0.35), ("pos", 0.2), ("vib", 10.0)])],
+        filter: PLAIN,
+        env: GATE,
+        level: 4.0,
+        fx: &[(fx::REVERB, &[("mix", 0.14)])],
+        recorded: None,
     },
     Sound {
         name: "glass keys",
@@ -506,6 +608,56 @@ pub const SOUNDS: &[Sound] = &[
         level: 0.0,
         fx: &[(fx::HALL, &[("mix", 0.22)])],
     },
+    Sound {
+        name: "erhu",
+        tags: &["strings", "real", "bright"],
+        recorded: Some("erhu"),
+        osc: &[(ins::MULTI, &[])],
+        filter: PLAIN,
+        env: GATE,
+        level: 0.0,
+        fx: &[(fx::HALL, &[("mix", 0.2)])],
+    },
+    Sound {
+        name: "flute",
+        tags: &["winds", "real", "soft"],
+        recorded: Some("flute"),
+        osc: &[(ins::MULTI, &[])],
+        filter: PLAIN,
+        env: GATE,
+        level: 0.0,
+        fx: &[(fx::HALL, &[("mix", 0.22)])],
+    },
+    Sound {
+        name: "classical guitar",
+        tags: &["pluck", "real", "warm"],
+        recorded: Some("classical guitar"),
+        osc: &[(ins::MULTI, &[])],
+        filter: PLAIN,
+        env: GATE,
+        level: 0.0,
+        fx: &[(fx::REVERB, &[("mix", 0.14)])],
+    },
+    Sound {
+        name: "electric bass",
+        tags: &["bass", "real", "warm"],
+        recorded: Some("electric bass"),
+        osc: &[(ins::MULTI, &[])],
+        filter: PLAIN,
+        env: GATE,
+        level: 2.0,
+        fx: &[(fx::COMP, &[("thresh", -18.0), ("ratio", 3.0), ("makeup", 3.0)])],
+    },
+    Sound {
+        name: "real kit",
+        tags: &["drums", "real", "short"],
+        recorded: Some("drum kit"),
+        osc: &[(ins::MULTI, &[("blend", 0.0)])],
+        filter: PLAIN,
+        env: GATE,
+        level: 4.0,
+        fx: &[(fx::COMP, &[("thresh", -14.0), ("ratio", 2.0), ("makeup", 1.0)]), (fx::REVERB, &[("mix", 0.08)])],
+    },
 ];
 
 /// Card width plus the gap between cards.
@@ -640,8 +792,8 @@ impl Sound {
         };
         // drums and an 808 are hits
         let recorded = self.recorded.is_some();
-        let held = ["strings", "brass", "texture"].contains(&self.tags[0]) && !self.tags.contains(&"short");
-        let hit = self.native() && !recorded;
+        let held = ["strings", "brass", "winds", "texture"].contains(&self.tags[0]) && !self.tags.contains(&"short");
+        let hit = self.native() && (!recorded || self.tags[0] == "drums");
         let fades = hit || recorded && !held || kind == ins::STRING || self.env[2] < 0.3;
         let wave = match kind {
             ins::VCO => get("wave").round() as u32,
@@ -911,12 +1063,14 @@ pub fn next_after(kind: &str) -> &'static [&'static str] {
         ins::CLOCK_DIV | ins::PULSE | ins::CHANCE_GATE => &[ins::ADSR, ins::SAMPLE_HOLD, ins::COUNT],
         ins::COUNT | ins::SAMPLE_HOLD => &[ins::QUANTIZE, ins::MATH],
         ins::MULTI => &[fx::EQ, fx::HALL, fx::DELAY],
-        ins::DRUM_RACK | ins::SAMPLER => &[fx::COMP, fx::EQ, fx::DRIVE],
-        ins::BASS_808 => &[fx::DRIVE, fx::EQ, fx::COMP],
+        ins::DRUM_RACK | ins::SAMPLER => &[fx::COMP, fx::PEQ, fx::DRIVE],
+        ins::BASS_808 => &[fx::DRIVE, fx::PEQ, fx::COMP],
+        ins::GUITAR => &[fx::AMP, fx::DELAY, fx::REVERB],
         ins::VCA | ins::VOICE_OUT => &[fx::EQ, fx::DELAY, fx::REVERB],
-        fx::EQ => &[fx::COMP, fx::REVERB],
+        fx::EQ | fx::PEQ => &[fx::COMP, fx::REVERB],
         fx::COMP | fx::GATE => &[fx::EQ, fx::LIMITER],
         fx::DRIVE | fx::TAPE | fx::CRUSH => &[fx::EQ, fx::FX_FILTER],
+        fx::AMP => &[fx::DELAY, fx::REVERB, fx::EQ],
         fx::DELAY | fx::FILTER_DELAY => &[fx::REVERB, fx::EQ],
         fx::REVERB | fx::HALL | fx::CONVOLUTION => &[fx::EQ, fx::UTILITY],
         fx::FX_IN => &[fx::EQ, fx::COMP],

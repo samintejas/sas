@@ -31,6 +31,8 @@ pub enum Unit {
     Bipolar,
     /// A compression ratio, shown as `4:1`.
     Ratio,
+    /// How narrow a filter is (knob is logarithmic).
+    Quality,
     /// A plain number.
     Number,
     /// A note length: a place in [`sat_dsp::sync::LENGTHS`].
@@ -99,9 +101,9 @@ impl ParamSpec {
         matches!(self.unit, Unit::Int | Unit::Choice(_) | Unit::Note | Unit::Semis | Unit::Length)
     }
 
-    /// The knob maps exponentially (frequencies and times).
+    /// The knob maps exponentially (frequencies, times and widths).
     pub fn log(&self) -> bool {
-        matches!(self.unit, Unit::Hz | Unit::Seconds) && self.min > 0.0
+        matches!(self.unit, Unit::Hz | Unit::Seconds | Unit::Quality) && self.min > 0.0
     }
 
     /// `v` clamped to the range (and rounded, for whole-number parameters).
@@ -156,6 +158,7 @@ impl ParamSpec {
             Unit::Semis => format!("{:+} st", v as i64),
             Unit::Cents => format!("{:+} c", v.round() as i64),
             Unit::Note => note_name(v as u8),
+            Unit::Quality => format!("{v:.2}"),
             Unit::Number => format!("{}", (v * 100.0).round() / 100.0),
             Unit::Length => LENGTHS.get(v as usize).copied().unwrap_or("?").to_string(),
             Unit::Ratio => format!("{}:1", (v * 10.0).round() / 10.0),

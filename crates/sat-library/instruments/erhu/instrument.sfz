@@ -1,0 +1,41 @@
+<global> ampeg_release=0.18 volume=5.2 ampeg_attack=0.01 amp_veltrack=60
+<region> sample=D4.ogg pitch_keycenter=62 lokey=55 hikey=62 loop_mode=loop_continuous loop_start=20162 loop_end=57205 loop_crossfade=0.100 volume=5.2
+<region> sample=Ds4.ogg pitch_keycenter=63 lokey=63 hikey=63 loop_mode=loop_continuous loop_start=39290 loop_end=83389 loop_crossfade=0.100 volume=5.3
+<region> sample=E4.ogg pitch_keycenter=64 lokey=64 hikey=64 seq_length=2 seq_position=1 loop_mode=loop_continuous loop_start=26562 loop_end=77717 loop_crossfade=0.100 volume=5.4
+<region> sample=E4-2.ogg pitch_keycenter=64 lokey=64 hikey=64 seq_length=2 seq_position=2 loop_mode=loop_continuous loop_start=26196 loop_end=80879 loop_crossfade=0.100 volume=5.4
+<region> sample=F4.ogg pitch_keycenter=65 lokey=65 hikey=65 seq_length=2 seq_position=1 loop_mode=loop_continuous loop_start=44024 loop_end=82831 loop_crossfade=0.100 volume=5.3
+<region> sample=F4-2.ogg pitch_keycenter=65 lokey=65 hikey=65 seq_length=2 seq_position=2 loop_mode=loop_continuous loop_start=47751 loop_end=83912 loop_crossfade=0.100 volume=5.3
+<region> sample=Fs4.ogg pitch_keycenter=66 lokey=66 hikey=66 seq_length=2 seq_position=1 loop_mode=loop_continuous loop_start=35892 loop_end=73817 loop_crossfade=0.100 volume=5.3
+<region> sample=Fs4-2.ogg pitch_keycenter=66 lokey=66 hikey=66 seq_length=2 seq_position=2 loop_mode=loop_continuous loop_start=48694 loop_end=84855 loop_crossfade=0.100 volume=5.3
+<region> sample=G4.ogg pitch_keycenter=67 lokey=67 hikey=67 seq_length=2 seq_position=1 loop_mode=loop_continuous loop_start=20983 loop_end=57144 loop_crossfade=0.100 volume=5.6
+<region> sample=G4-2.ogg pitch_keycenter=67 lokey=67 hikey=67 seq_length=2 seq_position=2 loop_mode=loop_continuous loop_start=44734 loop_end=81777 loop_crossfade=0.100 volume=5.3
+<region> sample=Gs4.ogg pitch_keycenter=68 lokey=68 hikey=68 seq_length=2 seq_position=1 loop_mode=loop_continuous loop_start=40150 loop_end=85131 loop_crossfade=0.100 volume=4.9
+<region> sample=Gs4-2.ogg pitch_keycenter=68 lokey=68 hikey=68 seq_length=2 seq_position=2 loop_mode=loop_continuous loop_start=42103 loop_end=85320 loop_crossfade=0.100 volume=4.9
+<region> sample=A4.ogg pitch_keycenter=69 lokey=69 hikey=69 seq_length=2 seq_position=1 loop_mode=loop_continuous loop_start=21007 loop_end=62460 loop_crossfade=0.100 volume=5.3
+<region> sample=A4-2.ogg pitch_keycenter=69 lokey=69 hikey=69 seq_length=2 seq_position=2 loop_mode=loop_continuous loop_start=23870 loop_end=86491 loop_crossfade=0.100 volume=4.7
+<region> sample=As4.ogg pitch_keycenter=70 lokey=70 hikey=70 loop_mode=loop_continuous loop_start=51257 loop_end=87418 loop_crossfade=0.100 volume=5.3
+<region> sample=B4.ogg pitch_keycenter=71 lokey=71 hikey=71 seq_length=2 seq_position=1 loop_mode=loop_continuous loop_start=39181 loop_end=75342 loop_crossfade=0.100 volume=5.3
+<region> sample=B4-2.ogg pitch_keycenter=71 lokey=71 hikey=71 seq_length=2 seq_position=2 loop_mode=loop_continuous loop_start=29454 loop_end=65615 loop_crossfade=0.100 volume=5.2
+<region> sample=C5.ogg pitch_keycenter=72 lokey=72 hikey=72 tune=-4 loop_mode=loop_continuous loop_start=39634 loop_end=81969 loop_crossfade=0.100 volume=5.2
+<region> sample=Cs5.ogg pitch_keycenter=73 lokey=73 hikey=73 seq_length=2 seq_position=1 loop_mode=loop_continuous loop_start=34912 loop_end=86067 loop_crossfade=0.100 volume=5.1
+<region> sample=Cs5-2.ogg pitch_keycenter=73 lokey=73 hikey=73 seq_length=2 seq_position=2 loop_mode=loop_continuous loop_start=44479 loop_end=85932 loop_crossfade=0.100 volume=4.8
+<region> sample=D5.ogg pitch_keycenter=74 lokey=74 hikey=74 seq_length=2 seq_position=1 tune=10 loop_mode=loop_continuous loop_start=42344 loop_end=82915 loop_crossfade=0.100 volume=5.2
+<region> sample=D5-2.ogg pitch_keycenter=74 lokey=74 hikey=74 seq_length=2 seq_position=2 tune=8 loop_mode=loop_continuous loop_start=52852 loop_end=88131 loop_crossfade=0.100 volume=5.3
+<region> sample=Ds5.ogg pitch_keycenter=75 lokey=75 hikey=75 seq_length=2 seq_position=1 tune=6 loop_mode=loop_continuous loop_start=25374 loop_end=65063 loop_crossfade=0.100 volume=5.4
+<region> sample=Ds5-2.ogg pitch_keycenter=75 lokey=75 hikey=75 seq_length=2 seq_position=2 loop_mode=loop_continuous loop_start=18263 loop_end=80002 loop_crossfade=0.100 volume=4.9
+<region> sample=E5.ogg pitch_keycenter=76 lokey=76 hikey=76 loop_mode=loop_continuous loop_start=44329 loop_end=86664 loop_crossfade=0.100 volume=5.2
+<region> sample=F5.ogg pitch_keycenter=77 lokey=77 hikey=77 seq_length=2 seq_position=1 loop_mode=loop_continuous loop_start=21157 loop_end=81132 loop_crossfade=0.100 volume=5.2
+<region> sample=F5-2.ogg pitch_keycenter=77 lokey=77 hikey=77 seq_length=2 seq_position=2 loop_mode=loop_continuous loop_start=19115 loop_end=69388 loop_crossfade=0.100 volume=5.0
+<region> sample=Fs5.ogg pitch_keycenter=78 lokey=78 hikey=78 seq_length=2 seq_position=1 tune=4 loop_mode=loop_continuous loop_start=38747 loop_end=76672 loop_crossfade=0.100 volume=5.3
+<region> sample=Fs5-2.ogg pitch_keycenter=78 lokey=78 hikey=78 seq_length=2 seq_position=2 loop_mode=loop_continuous loop_start=40883 loop_end=76162 loop_crossfade=0.100 volume=5.3
+<region> sample=G5.ogg pitch_keycenter=79 lokey=79 hikey=79 seq_length=2 seq_position=1 loop_mode=loop_continuous loop_start=39510 loop_end=80963 loop_crossfade=0.100 volume=5.0
+<region> sample=G5-2.ogg pitch_keycenter=79 lokey=79 hikey=79 seq_length=2 seq_position=2 loop_mode=loop_continuous loop_start=25663 loop_end=82110 loop_crossfade=0.100 volume=5.0
+<region> sample=Gs5.ogg pitch_keycenter=80 lokey=80 hikey=80 seq_length=2 seq_position=1 loop_mode=loop_continuous loop_start=35037 loop_end=81782 loop_crossfade=0.100 volume=4.9
+<region> sample=Gs5-2.ogg pitch_keycenter=80 lokey=80 hikey=80 seq_length=2 seq_position=2 tune=-8 loop_mode=loop_continuous loop_start=48895 loop_end=84174 loop_crossfade=0.100 volume=4.6
+<region> sample=A5.ogg pitch_keycenter=81 lokey=81 hikey=81 loop_mode=loop_continuous loop_start=22823 loop_end=72214 loop_crossfade=0.100 volume=5.0
+<region> sample=As5.ogg pitch_keycenter=82 lokey=82 hikey=82 seq_length=2 seq_position=1 tune=-4 loop_mode=loop_continuous loop_start=39553 loop_end=79242 loop_crossfade=0.100 volume=5.4
+<region> sample=As5-2.ogg pitch_keycenter=82 lokey=82 hikey=82 seq_length=2 seq_position=2 loop_mode=loop_continuous loop_start=23061 loop_end=58340 loop_crossfade=0.100 volume=5.4
+<region> sample=B5.ogg pitch_keycenter=83 lokey=83 hikey=83 seq_length=2 seq_position=1 loop_mode=loop_continuous loop_start=43739 loop_end=85192 loop_crossfade=0.100 volume=5.4
+<region> sample=B5-2.ogg pitch_keycenter=83 lokey=83 hikey=83 seq_length=2 seq_position=2 loop_mode=loop_continuous loop_start=29490 loop_end=66533 loop_crossfade=0.100 volume=5.5
+<region> sample=C6.ogg pitch_keycenter=84 lokey=84 hikey=85 loop_mode=loop_continuous loop_start=18548 loop_end=61765 loop_crossfade=0.100 volume=5.6
+<region> sample=D6.ogg pitch_keycenter=86 lokey=86 hikey=91 tune=-14 loop_mode=loop_continuous loop_start=21870 loop_end=64205 loop_crossfade=0.100 volume=5.5

@@ -19,13 +19,15 @@ use crate::controls::meter_pos;
 use crate::paint::{Align, Painter, TextStyle};
 
 /// Frames a spectrum is worked out from.
-const FRAMES: usize = 4096;
+pub const FRAMES: usize = 4096;
 /// The quietest a spectrum shows, in dB.
 const FLOOR: f32 = -84.0;
 /// How fast a spectrum falls back, in dB a second.
 const FALL: f32 = 30.0;
 /// How often a standing wave and a number are taken anew, in seconds.
 const PACE: f64 = 0.2;
+/// Bands two spectra are held against each other in.
+const CLASHES: usize = 96;
 /// Bands of the stereo image's widths.
 const BANDS: usize = 30;
 /// Directions its field is cut into.
@@ -77,6 +79,23 @@ impl Seen<'_> {
         v
     }
 
+    /// `n` numbers of picture `what` that stay however long ago they were
+    /// drawn: `next` turns the ones before and the seconds since into the
+    /// new ones (`None`: there is nothing to keep yet).
+    fn hold(&self, what: u8, n: usize, next: impl FnOnce(Option<&[f32]>, f32) -> Option<Vec<f32>>) -> Vec<f32> {
+        let mut m = self.mem.borrow_mut();
+        let old = m.kept.get(&(self.key, what, n));
+        let secs = old.map_or(0.0, |o| self.at.wrapping_sub(o.0) as i64 as f64 / self.rate);
+        if let Some((_, v)) = old
+            && (0.0..0.012).contains(&secs)
+        {
+            return v.clone();
+        }
+        let v = next(old.map(|o| &o.1[..]).filter(|_| secs >= 0.0), secs as f32).unwrap_or_default();
+        m.kept.insert((self.key, what, n), (self.at, v.clone()));
+        v
+    }
+
     /// Words that change a few times a second at most.
     pub fn say(&self, words: impl FnOnce() -> String) -> String {
         let mut m = self.mem.borrow_mut();
@@ -108,6 +127,19 @@ fn ease(old: Option<&[f32]>, new: Vec<f32>, dt: f32, secs: f32) -> Vec<f32> {
     old.iter().zip(new).map(|(a, b)| a + (b - a) * k).collect()
 }
 
+/// One of the signals drawn over each other.
+#[derive(Debug, Clone, Copy)]
+pub struct Line<'a> {
+    /// The sound.
+    pub heard: &'a Watch,
+    /// What it is turned up or down by before it is drawn (linear).
+    pub gain: f32,
+    /// Its colour.
+    pub col: Rgba,
+    /// It is in front.
+    pub front: bool,
+}
+
 /// Draws what a `kind` of module shows of `heard` in `r`; `key` is its
 /// place in `mem`.
 #[allow(clippy::too_many_arguments)]
@@ -126,10 +158,7 @@ pub fn draw(
     let mono = |n: usize| heard.map(|w| w.last(n).into_iter().map(|(l, r)| (l + r) * 0.5).collect::<Vec<f32>>());
     p.clip(r, |p| match kind {
         fx::SCOPE => {
-            for i in 1..4 {
-                p.vline((r.x0 + r.width() * i as f64 / 4.0).round(), r.y0, r.y1, th.c.border_subtle);
-            }
-            p.hline(r.x0, r.x1, r.center().y.round(), th.c.border_default);
+            scope_grid(p, th, r);
             if let Some(x) = mono(FRAMES * 2) {
                 wave(p, seen, &x, th.c.text_strong, r);
             }
@@ -139,6 +168,196 @@ pub fn draw(
         fx::TUNER => tuner(p, th, seen, mono(FRAMES).as_deref(), r),
         _ => history(p, th, heard, rate, r),
     });
+}
+
+fn scope_grid(p: &mut Painter<'_>, th: &Theme, r: Rect) {
+    for i in 1..4 {
+        p.vline((r.x0 + r.width() * i as f64 / 4.0).round(), r.y0, r.y1, th.c.border_subtle);
+    }
+    p.hline(r.x0, r.x1, r.center().y.round(), th.c.border_default);
+}
+
+/// The lines in the order they are drawn: the one in front last.
+fn back_to_front<'a, 'b>(lines: &'b [Line<'a>]) -> impl Iterator<Item = (usize, &'b Line<'a>)> {
+    let of = move |front: bool| lines.iter().enumerate().filter(move |(_, l)| l.front == front);
+    of(false).chain(of(true))
+}
+
+/// How a line is drawn: filled under how much, how wide and how strong.
+fn stroke(lines: &[Line<'_>], l: &Line<'_>) -> (f32, f64, f32) {
+    match (l.front, lines.iter().any(|l| l.front)) {
+        (true, _) => (0.22, 1.8, 1.0),
+        (_, true) => (0.0, 1.1, 0.85),
+        _ => (0.07, 1.4, 1.0),
+    }
+}
+
+/// Draws several signals over each other in `r`, as a `kind` of module that
+/// takes them does. A conflict in a spectrum fades over `hold` seconds;
+/// returns the worst one: the two lines and where, in Hz.
+#[allow(clippy::too_many_arguments)]
+pub fn compare(
+    p: &mut Painter<'_>,
+    th: &Theme,
+    kind: &str,
+    lines: &[Line<'_>],
+    rate: f64,
+    hold: f64,
+    mem: &RefCell<Memory>,
+    key: u64,
+    r: Rect,
+) -> Option<(usize, usize, f64)> {
+    p.rect(r, th.c.bg_well);
+    // (they are written together)
+    let seen = Seen { mem, key, at: lines.first().map_or(0, |l| l.heard.written()), rate };
+    let of = |i: usize| Seen { key: key.wrapping_add(i as u64 + 1), ..seen };
+    let mono = |l: &Line<'_>, n: usize| l.heard.last(n).into_iter().map(|(a, b)| (a + b) * 0.5).collect::<Vec<f32>>();
+    let mut worst = None;
+    p.clip(r, |p| match kind {
+        fx::SCOPE => {
+            scope_grid(p, th, r);
+            let x: Vec<Vec<f32>> = lines.iter().map(|l| mono(l, FRAMES * 2)).collect();
+            let lead = lines.iter().position(|l| l.front).unwrap_or(0);
+            waves(p, seen, &x, lead, lines, r);
+        }
+        fx::SPECTRUM => {
+            let x: Vec<Vec<f32>> = lines.iter().map(|l| mono(l, FRAMES)).collect();
+            worst = clashes(p, th, seen, &x, lines, hold, r);
+            spectrum_grid(p, th, true, r);
+            for (i, l) in back_to_front(lines) {
+                let (fill, wide, ink) = stroke(lines, l);
+                curve(p, of(i), &x[i], l.gain, l.col, (fill, wide, ink), r);
+            }
+        }
+        _ => {
+            history_grid(p, th, rate, r);
+            for (_, l) in back_to_front(lines) {
+                let (fill, wide, ink) = stroke(lines, l);
+                let v = l.heard.history(WATCH_LEVELS);
+                if v.iter().all(|v| v.0 <= 0.0) {
+                    continue;
+                }
+                let x = |i: usize| r.x0 + r.width() * i as f64 / (v.len() - 1) as f64;
+                let at = |(i, v): (usize, &(f32, f32))| Point::new(x(i), history_y(r, v.0 * l.gain));
+                let pts: Vec<Point> = v.iter().enumerate().map(at).collect();
+                area(p, &pts, r, l.col.alpha(fill));
+                p.polyline(&pts, wide, l.col.alpha(ink));
+            }
+        }
+    });
+    worst
+}
+
+/// Draws the same stretch of several sounds over each other, as loud as
+/// they are beside each other: three cycles of sound `lead`.
+fn waves(p: &mut Painter<'_>, seen: Seen<'_>, x: &[Vec<f32>], lead: usize, lines: &[Line<'_>], r: Rect) {
+    let cols = r.width().max(2.0) as usize;
+    let v = seen.keep(0, cols * 2 * x.len(), PACE, |_, _| {
+        let (n, from) = window(&x[lead], seen.rate);
+        x.iter().flat_map(|x| columns(x, from, n, cols)).collect()
+    });
+    let peak = v.chunks(cols * 2).zip(lines).map(|(v, l)| v.iter().fold(0.0f32, |a, v| a.max(v.abs())) * l.gain);
+    let full = full_scale(peak.fold(0.0, f32::max));
+    for (i, l) in back_to_front(lines) {
+        let (_, wide, ink) = stroke(lines, l);
+        trace(p, &v[i * cols * 2..(i + 1) * cols * 2], l.gain / full, wide, l.col.alpha(ink), r);
+    }
+}
+
+/// How much two sounds get in each other's way in each of [`CLASHES`]
+/// bands, 0-1, from their levels there in dB: both loud, by what is loud
+/// here (`top`), and about as loud as each other. High bands count as much
+/// as low ones, which are always louder.
+fn clash(a: &[f32], b: &[f32], top: f32) -> Vec<f32> {
+    let of = |(i, (a, b)): (usize, (&f32, &f32))| {
+        let quiet = a.min(*b) + tilt(i);
+        let loud = ((quiet - (top - 30.0)) / 15.0).clamp(0.0, 1.0);
+        let alike = (1.0 - ((a - b).abs() - 6.0) / 12.0).clamp(0.0, 1.0);
+        // (two that are all but silent are in nobody's way)
+        loud * alike * ((a.min(*b) + 66.0) / 6.0).clamp(0.0, 1.0)
+    };
+    a.iter().zip(b).enumerate().map(of).collect()
+}
+
+/// What band `i` is raised by to count as much as the others: 3 dB an
+/// octave.
+fn tilt(i: usize) -> f32 {
+    3.0 * (i as f32 + 0.5) / CLASHES as f32 * 1000f32.log2()
+}
+
+/// Lights up the bands where two of the lines get in each other's way at
+/// the same moment (with one in front: in its way), and remembers them for
+/// `hold` seconds of sound. Returns the worst.
+fn clashes(
+    p: &mut Painter<'_>,
+    th: &Theme,
+    seen: Seen<'_>,
+    x: &[Vec<f32>],
+    lines: &[Line<'_>],
+    hold: f64,
+    r: Rect,
+) -> Option<(usize, usize, f64)> {
+    let n = lines.len();
+    let pairs: Vec<(usize, usize)> = (0..n).flat_map(|a| (a + 1..n).map(move |b| (a, b))).collect();
+    // each pair's bands, and the loudest there was lately
+    let v = seen.hold(6, pairs.len() * CLASHES + 1, |old, dt| {
+        let now: Vec<Vec<f32>> = (x.iter().zip(lines))
+            .map(|(x, l)| levels(x, seen.rate, CLASHES).into_iter().map(|v| v + db(l.gain)).collect())
+            .collect();
+        let tilted = now.iter().flat_map(|v| v.iter().enumerate().map(|(i, v)| v + tilt(i)));
+        let loudest = tilted.fold(f32::MIN, f32::max);
+        // once it is quiet, what was there can be read at leisure
+        if x.iter().all(|x| x.iter().all(|v| v.abs() < 1e-4)) {
+            return old.map(<[f32]>::to_vec);
+        }
+        let top = old.and_then(|o| o.last()).map_or(loudest, |t| loudest.max(t - dt));
+        let up = 1.0 - (-dt.min(0.1) / 0.04).exp();
+        let fall = dt / hold.max(0.1) as f32;
+        let mut out: Vec<f32> = pairs.iter().flat_map(|(a, b)| clash(&now[*a], &now[*b], top)).collect();
+        if let Some(old) = old {
+            for (new, old) in out.iter_mut().zip(old) {
+                *new = if *new > *old { old + (*new - old) * up } else { new.max(old - fall) };
+            }
+        }
+        out.push(top);
+        Some(out)
+    });
+    let front = lines.iter().position(|l| l.front);
+    let told = |(a, b): &(usize, usize)| front.is_none_or(|f| f == *a || f == *b);
+    let at = |pair: usize, i: usize| v.get(pair * CLASHES + i).copied().unwrap_or(0.0);
+    let mut worst = (0.4, None);
+    let mut glow = [0.0f32; CLASHES];
+    for (i, most) in glow.iter_mut().enumerate() {
+        for (k, (a, b)) in pairs.iter().enumerate().filter(|(_, p)| told(p)) {
+            let g = at(k, i);
+            *most = most.max(g);
+            if g > worst.0 {
+                worst = (g, Some([*a as f32, *b as f32, i as f32]));
+            }
+        }
+    }
+    // the bands run into each other
+    let (x0, strips) = (r.x0.round(), (r.width() / 3.0).ceil() as usize);
+    for s in 0..strips {
+        let x = x0 + 3.0 * s as f64;
+        let at = ((x + 1.5 - r.x0) / r.width() * CLASHES as f64 - 0.5).clamp(0.0, CLASHES as f64 - 1.0);
+        let (i, t) = (at as usize, at.fract() as f32);
+        let g = glow[i] + (glow[(i + 1).min(CLASHES - 1)] - glow[i]) * t;
+        if g > 0.02 {
+            p.rect(Rect::new(x, r.y0, x + 3.0, r.y1), th.c.accent_danger.alpha(0.3 * g));
+            p.rect(Rect::new(x, r.y1 - 3.0, x + 3.0, r.y1), th.c.accent_danger.alpha(g));
+        }
+    }
+    // named for a while, so that it can be read
+    match seen.keep(7, 3 + front.map_or(0, |f| f + 1), 1.0, |_, _| worst.1.map_or(Vec::new(), |w| w.to_vec()))[..] {
+        [a, b, i] => Some((a as usize, b as usize, 20.0 * 1000f64.powf((i as f64 + 0.5) / CLASHES as f64))),
+        _ => None,
+    }
+}
+
+/// A gain in dB, down to what no picture shows.
+fn db(gain: f32) -> f32 {
+    20.0 * gain.max(1e-6).log10()
 }
 
 /// Where a wave starts in `x` so that it stands still: the steepest way up
@@ -160,38 +379,58 @@ fn pitch() -> &'static Pitch {
 /// cycles of it, whatever its pitch.
 pub fn wave(p: &mut Painter<'_>, seen: Seen<'_>, x: &[f32], col: Rgba, r: Rect) {
     let cols = r.width().max(2.0) as usize;
-    // two numbers a pixel: the lowest and the highest there
     let v = seen.keep(0, cols * 2, PACE, |_, _| {
-        let cycle = pitch().period(x, seen.rate);
-        let n = cycle.map_or(FRAMES / 2, |c| (c * 3.0).round() as usize).clamp(16, FRAMES);
-        // one cycle to look for the start in, near the end
-        let look = cycle.map_or(n, |c| c.ceil() as usize + 1);
-        let x = &x[x.len().saturating_sub(n + look + 1)..];
-        let from = trigger(x, n + 1);
-        let at = |t: f64| {
-            let i = (from + t as usize).min(x.len() - 2);
-            x[i] + (x[i + 1] - x[i]) * t.fract() as f32
-        };
-        let step = n as f64 / cols as f64;
-        let mut out = Vec::with_capacity(cols * 2);
-        for c in 0..cols {
-            let (a, b) = (at(c as f64 * step), at((c + 1) as f64 * step));
-            let (mut lo, mut hi) = (a.min(b), a.max(b));
-            for i in (c as f64 * step) as usize + 1..((c + 1) as f64 * step) as usize {
-                let v = x[(from + i).min(x.len() - 1)];
-                (lo, hi) = (lo.min(v), hi.max(v));
-            }
-            // drawn the way it runs
-            out.extend(if b >= a { [lo, hi] } else { [hi, lo] });
-        }
-        out
+        let (n, from) = window(x, seen.rate);
+        columns(x, from, n, cols)
     });
-    // a quiet one is drawn larger, in steps so that its size stands still
     let peak = v.iter().fold(0.0f32, |a, v| a.max(v.abs()));
-    let full = [0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0].into_iter().find(|f| peak <= *f).unwrap_or(peak);
+    trace(p, &v, 1.0 / full_scale(peak), 1.3, col, r);
+}
+
+/// The stretch of `x` that stands still, near its end: how many samples
+/// (three cycles), and where it starts.
+fn window(x: &[f32], rate: f64) -> (usize, usize) {
+    let cycle = pitch().period(x, rate);
+    let n = cycle.map_or(FRAMES / 2, |c| (c * 3.0).round() as usize).clamp(16, FRAMES);
+    // one cycle to look for the start in
+    let look = cycle.map_or(n, |c| c.ceil() as usize + 1);
+    let skip = x.len().saturating_sub(n + look + 1);
+    (n, skip + trigger(&x[skip..], n + 1))
+}
+
+/// The `n` samples of `x` at `from` over `cols` pixels, two numbers each:
+/// the lowest and the highest there.
+fn columns(x: &[f32], from: usize, n: usize, cols: usize) -> Vec<f32> {
+    let at = |t: f64| {
+        let i = (from + t as usize).min(x.len() - 2);
+        x[i] + (x[i + 1] - x[i]) * t.fract() as f32
+    };
+    let step = n as f64 / cols as f64;
+    let mut out = Vec::with_capacity(cols * 2);
+    for c in 0..cols {
+        let (a, b) = (at(c as f64 * step), at((c + 1) as f64 * step));
+        let (mut lo, mut hi) = (a.min(b), a.max(b));
+        for i in (c as f64 * step) as usize + 1..((c + 1) as f64 * step) as usize {
+            let v = x[(from + i).min(x.len() - 1)];
+            (lo, hi) = (lo.min(v), hi.max(v));
+        }
+        // drawn the way it runs
+        out.extend(if b >= a { [lo, hi] } else { [hi, lo] });
+    }
+    out
+}
+
+/// The level at the edge of a wave's picture: a quiet one is drawn larger,
+/// in steps so that its size stands still.
+fn full_scale(peak: f32) -> f32 {
+    [0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0].into_iter().find(|f| peak <= *f).unwrap_or(peak)
+}
+
+/// Draws a wave of [`columns`].
+fn trace(p: &mut Painter<'_>, v: &[f32], gain: f32, wide: f64, col: Rgba, r: Rect) {
     let half = r.height() / 2.0 - 4.0;
-    let at = |(i, v): (usize, &f32)| Point::new(r.x0 + i as f64 / 2.0, r.center().y - (v / full) as f64 * half);
-    p.polyline(&v.iter().enumerate().map(at).collect::<Vec<_>>(), 1.3, col);
+    let at = |(i, v): (usize, &f32)| Point::new(r.x0 + i as f64 / 2.0, r.center().y - (v * gain) as f64 * half);
+    p.polyline(&v.iter().enumerate().map(at).collect::<Vec<_>>(), wide, col);
 }
 
 /// The size of each bin of the last [`FRAMES`] of `x`: a full sine is 1.
@@ -206,6 +445,16 @@ fn bins(x: impl Iterator<Item = f32>) -> Vec<f32> {
     fft.forward(&mut x);
     // half the frames, and the window's half
     x[..FRAMES / 2].iter().map(|v| power(*v).sqrt() * 4.0 / FRAMES as f32).collect()
+}
+
+/// Where `hz` is across a picture from 20 Hz to 20 kHz.
+pub fn hz_x(r: Rect, hz: f64) -> f64 {
+    r.x0 + r.width() * ((hz / 20.0).log10() / 3.0).clamp(0.0, 1.0)
+}
+
+/// The frequency at `x` across it, in Hz.
+pub fn x_hz(r: Rect, x: f64) -> f64 {
+    20.0 * 1000f64.powf(((x - r.x0) / r.width()).clamp(0.0, 1.0))
 }
 
 /// The bin step `i` of `n` from 20 Hz to 20 kHz starts at.
@@ -237,21 +486,37 @@ fn levels(x: &[f32], rate: f64, cols: usize) -> Vec<f32> {
 /// Draws the spectrum of `x`: it rises with the sound and falls back
 /// slowly. `scale` writes its numbers.
 pub fn spectrum(p: &mut Painter<'_>, th: &Theme, seen: Seen<'_>, x: Option<&[f32]>, col: Rgba, scale: bool, r: Rect) {
+    spectrum_grid(p, th, scale, r);
+    if let Some(x) = x {
+        curve(p, seen, x, 1.0, col, (0.16, 1.3, 1.0), r);
+    }
+}
+
+/// Where `db` is up `r` in a spectrum.
+fn spectrum_y(r: Rect, db: f32) -> f64 {
+    r.y0 + 2.0 + (r.height() - 2.0) * (db / FLOOR).clamp(0.0, 1.0) as f64
+}
+
+fn spectrum_grid(p: &mut Painter<'_>, th: &Theme, scale: bool, r: Rect) {
     let c = &th.c;
     let small = TextStyle::mono(9.5, c.text_secondary);
-    let y = |db: f32| r.y0 + 2.0 + (r.height() - 2.0) * (db / FLOOR).clamp(0.0, 1.0) as f64;
+    let y = |db: f32| spectrum_y(r, db);
     for db in [-24.0, -48.0, -72.0].into_iter().filter(|_| scale) {
         p.hline(r.x0, r.x1, y(db).round(), c.border_subtle);
         p.text(r.x0 + 4.0, y(db) - 6.0, &format!("{db}"), &small, Align::Left);
     }
     for (hz, name) in [(100.0, "100"), (1000.0, "1k"), (10_000.0, "10k")] {
-        let x = (r.x0 + r.width() * (hz / 20.0f64).log10() / 3.0).round();
+        let x = hz_x(r, hz).round();
         p.vline(x, r.y0, r.y1, c.border_subtle);
         if scale && x + 24.0 < r.x1 {
             p.text(x + 4.0, r.y0 + 9.0, name, &small, Align::Left);
         }
     }
-    let Some(x) = x else { return };
+}
+
+/// Draws the spectrum of `x` turned up by `gain`; `how` is how much is
+/// filled under it, how wide the line is and how strong.
+fn curve(p: &mut Painter<'_>, seen: Seen<'_>, x: &[f32], gain: f32, col: Rgba, how: (f32, f64, f32), r: Rect) {
     let cols = r.width().max(2.0) as usize;
     let v = seen.keep(1, cols, 0.012, |old, dt| {
         let new = levels(x, seen.rate, cols);
@@ -266,9 +531,11 @@ pub fn spectrum(p: &mut Painter<'_>, th: &Theme, seen: Seen<'_>, x: Option<&[f32
     if v.iter().all(|v| *v <= FLOOR) {
         return;
     }
-    let pts: Vec<Point> = v.iter().enumerate().map(|(i, v)| Point::new(r.x0 + i as f64, y(*v))).collect();
-    area(p, &pts, r, col.alpha(0.16));
-    p.polyline(&pts, 1.3, col);
+    let more = db(gain);
+    let at = |(i, v): (usize, &f32)| Point::new(r.x0 + i as f64, spectrum_y(r, v + more));
+    let pts: Vec<Point> = v.iter().enumerate().map(at).collect();
+    area(p, &pts, r, col.alpha(how.0));
+    p.polyline(&pts, how.1, col.alpha(how.2));
 }
 
 /// The note a pitch is nearest, and how many cents above it is.
@@ -446,7 +713,7 @@ fn stereo(p: &mut Painter<'_>, th: &Theme, seen: Seen<'_>, heard: Option<&Watch>
         p.rect(Rect::new(x + 0.5, y(*v as f64).min(g.y1 - 1.5), x + w - 0.5, g.y1), col.alpha(0.55));
     }
     for (hz, name) in [(100.0, "100"), (1000.0, "1k"), (10_000.0, "10k")] {
-        p.text(g.x0 + g.width() * (hz / 20.0f64).log10() / 3.0, g.y1 + 8.0, name, &small, Align::Center);
+        p.text(hz_x(g, hz), g.y1 + 8.0, name, &small, Align::Center);
     }
 }
 
@@ -463,10 +730,15 @@ pub fn area(p: &mut Painter<'_>, pts: &[Point], r: Rect, col: Rgba) {
     p.path(&path, col);
 }
 
-fn history(p: &mut Painter<'_>, th: &Theme, heard: Option<&Watch>, rate: f64, r: Rect) {
+/// Where level `gain` is up `r` in a level history.
+fn history_y(r: Rect, gain: f32) -> f64 {
+    r.y1 - r.height() * meter_pos(gain)
+}
+
+fn history_grid(p: &mut Painter<'_>, th: &Theme, rate: f64, r: Rect) {
     let c = &th.c;
     let small = TextStyle::mono(9.5, c.text_secondary);
-    let y = |gain: f32| r.y1 - r.height() * meter_pos(gain);
+    let y = |gain: f32| history_y(r, gain);
     for db in [0, -6, -12, -24] {
         let at = y(10f32.powf(db as f32 / 20.0)).round();
         p.hline(r.x0, r.x1, at, if db == 0 { c.border_strong } else { c.border_subtle });
@@ -478,6 +750,11 @@ fn history(p: &mut Painter<'_>, th: &Theme, heard: Option<&Watch>, rate: f64, r:
         p.vline(x, r.y0, r.y1, c.border_subtle);
         p.text(x + 4.0, r.y1 - 8.0, &format!("-{}s", 2 * s), &small, Align::Left);
     }
+}
+
+fn history(p: &mut Painter<'_>, th: &Theme, heard: Option<&Watch>, rate: f64, r: Rect) {
+    let c = &th.c;
+    history_grid(p, th, rate, r);
     let Some(w) = heard else { return };
     let v = w.history(WATCH_LEVELS);
     if v.iter().all(|v| v.0 <= 0.0) {
@@ -485,7 +762,7 @@ fn history(p: &mut Painter<'_>, th: &Theme, heard: Option<&Watch>, rate: f64, r:
     }
     let x = |i: usize| r.x0 + r.width() * i as f64 / (v.len() - 1) as f64;
     let line = |f: fn(&(f32, f32)) -> f32| -> Vec<Point> {
-        v.iter().enumerate().map(|(i, v)| Point::new(x(i), y(f(v)))).collect()
+        v.iter().enumerate().map(|(i, v)| Point::new(x(i), history_y(r, f(v)))).collect()
     };
     area(p, &line(|v| v.1), r, c.accent_success.alpha(0.55));
     p.polyline(&line(|v| v.0), 1.2, c.text_strong);
@@ -552,6 +829,36 @@ mod tests {
         let band = |hz: f64| ((hz / 20.0).log10() / 3.0 * BANDS as f64) as usize;
         assert!((0.0..0.02).contains(&w[band(100.0)]) && w[band(5000.0)] > 0.98, "{w:?}");
         assert!(widths(&of(&|_| (0.0, 0.0)), 48_000.0).iter().all(|w| *w < 0.0));
+    }
+
+    #[test]
+    fn two_sounds_clash_where_both_are_loud_at_once() {
+        let sine = |hz: f32, g: f32| -> Vec<f32> {
+            (0..FRAMES).map(|i| (i as f32 * std::f32::consts::TAU * hz / 48_000.0).sin() * g).collect()
+        };
+        let of = |x: &[f32]| levels(x, 48_000.0, CLASHES);
+        let band = |hz: f64| (hz_x(Rect::new(0.0, 0.0, CLASHES as f64, 1.0), hz)) as usize;
+        let (bass, kick) = (of(&sine(60.0, 0.5)), of(&sine(60.0, 0.4)));
+        let c = clash(&bass, &kick, 0.0);
+        assert!(c[band(60.0)] > 0.5, "{c:?}");
+        assert!(c[band(300.0)..].iter().all(|c| *c == 0.0), "{c:?}");
+        // one far under the other, somewhere else, or not there is no clash
+        for other in [sine(60.0, 0.03), sine(400.0, 0.5), vec![0.0; FRAMES]] {
+            assert!(clash(&bass, &of(&other), 0.0).iter().all(|c| *c < 0.05));
+        }
+        // nor are two silences
+        let none = of(&vec![0.0; FRAMES]);
+        assert!(clash(&none, &none, FLOOR).iter().all(|c| *c == 0.0));
+    }
+
+    #[test]
+    fn what_is_held_outlasts_a_pause() {
+        let mem = RefCell::default();
+        let at = |at: u64| Seen { mem: &mem, key: 1, at, rate: 1000.0 };
+        assert!(at(0).hold(0, 1, |_, _| None).is_empty());
+        assert_eq!(at(100).hold(0, 1, |_, _| Some(vec![1.0])), [1.0]);
+        let later = at(9100).hold(0, 1, |old, dt| Some(vec![old.unwrap()[0] + dt]));
+        assert_eq!(later, [10.0]);
     }
 
     #[test]

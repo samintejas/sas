@@ -2,12 +2,14 @@
 //! over stereo registers, processing the track's audio in place before the
 //! mixer strip. Everything is allocated in [`Fx::new`].
 
+use sat_dsp::amp::Amp;
 use sat_dsp::color::{self, PitchShift};
 use sat_dsp::convolve::{Convolver, Impulse};
 use sat_dsp::fx::{
     Chorus, Comp, Crush, Delay, Drive, Eq, Filter, FilterDelay, Flanger, Gate, Hall, Limiter, Phaser, Reverb, RingMod,
     Tremolo, Utility,
 };
+use sat_dsp::peq::{PARTS, Peq};
 use sat_dsp::sync::SongAt;
 use sat_dsp::tape::Tape;
 use sat_dsp::{Noise, db_gain};
@@ -23,7 +25,7 @@ use crate::transport::{PlugEvent, Transport};
 use crate::watch::Watch;
 
 /// Parameter slots per fx module; the last is the bypass switch.
-pub const FX_PARAMS: usize = 10;
+pub const FX_PARAMS: usize = crate::instrument::MAX_PARAMS;
 /// Most inputs an fx module has (a [`FxKind::Merge`] has them all).
 pub const FX_INS: usize = 8;
 /// Added to a register's number in [`Route::src`] and [`Route::via`] to read
@@ -41,6 +43,8 @@ pub enum FxKind {
     Out,
     /// Three-band eq.
     Eq,
+    /// Parametric eq, its bands' parameters set with [`Fx::set_bands`].
+    Peq,
     /// Compressor (second input: side chain).
     Comp,
     /// Delay.
@@ -56,6 +60,8 @@ pub enum FxKind {
     FilterDelay,
     /// Saturation.
     Drive,
+    /// A guitar amplifier and its cabinet.
+    Amp,
     /// Tape machine.
     Tape,
     /// Peak limiter.
@@ -95,7 +101,8 @@ pub enum FxKind {
     /// A bus, heard [`crate::BUS_DELAY`] samples late. No input. Params:
     /// bus (0-based), level (dB).
     BusRecv,
-    /// Passes audio through and shows it (see [`Fx::watch`]).
+    /// Passes its first input through and shows all of them (see
+    /// [`Fx::watch`]).
     Watch,
     /// A modulator: a [`VKind::Lfo`], [`VKind::Random`] or
     /// [`VKind::Follower`], with its inputs, outputs and parameters (its
@@ -148,6 +155,8 @@ impl FxModule {
 enum State {
     None,
     Eq(Box<Eq>),
+    /// And the sound after it, for its picture.
+    Peq(Peq, Arc<Watch>),
     Comp(Comp),
     Delay(Box<Delay>),
     Reverb(Box<Reverb>),
@@ -155,6 +164,7 @@ enum State {
     Convolution(Box<Convolver>),
     FilterDelay(Box<FilterDelay>),
     Drive(Box<Drive>),
+    Amp(Box<Amp>),
     Tape(Box<Tape>),
     Limiter(Box<Limiter>),
     Filter(Box<Filter>),
@@ -167,7 +177,8 @@ enum State {
     Utility(Utility),
     RingMod(RingMod),
     External(Ext),
-    Watch(Arc<Watch>),
+    /// One for each input with a cable, and always the first.
+    Watch([Option<Arc<Watch>>; FX_INS]),
     Mod(Box<ModState>),
     Bands(Box<[[f32; color::SPLIT]; 2]>),
     Pitch(Box<PitchShift>),
@@ -189,9 +200,10 @@ impl core::fmt::Debug for Ext {
 }
 
 impl State {
-    fn new(kind: FxKind, sr: f32) -> State {
-        match kind {
+    fn new(m: &FxModule, sr: f32) -> State {
+        match m.kind {
             FxKind::Eq => State::Eq(Box::default()),
+            FxKind::Peq => State::Peq(Peq::new(0), Arc::default()),
             FxKind::Comp => State::Comp(Comp::default()),
             FxKind::Delay => State::Delay(Box::new(Delay::new(sr))),
             FxKind::Reverb => State::Reverb(Box::new(Reverb::new(sr))),
@@ -199,6 +211,7 @@ impl State {
             FxKind::Convolution => State::Convolution(Box::new(Convolver::new(sr))),
             FxKind::FilterDelay => State::FilterDelay(Box::new(FilterDelay::new(sr))),
             FxKind::Drive => State::Drive(Box::default()),
+            FxKind::Amp => State::Amp(Box::default()),
             FxKind::Tape => State::Tape(Box::new(Tape::new(sr))),
             FxKind::Limiter => State::Limiter(Box::new(Limiter::new(sr))),
             FxKind::Filter => State::Filter(Box::default()),
@@ -210,7 +223,7 @@ impl State {
             FxKind::Gate => State::Gate(Gate::default()),
             FxKind::Utility => State::Utility(Utility),
             FxKind::RingMod => State::RingMod(RingMod::default()),
-            FxKind::Watch => State::Watch(Arc::default()),
+            FxKind::Watch => State::Watch(std::array::from_fn(|j| (j == 0 || m.ins[j] != NONE).then(Arc::default))),
             FxKind::Mod(_) => State::Mod(Box::default()),
             FxKind::Bands => State::Bands(Box::default()),
             FxKind::Pitch => State::Pitch(Box::new(PitchShift::new(sr))),
@@ -243,6 +256,10 @@ pub struct Fx {
     routes: Vec<Route>,
     /// The modules' own parameter values while routes move them.
     base: Vec<[f32; FX_PARAMS]>,
+    /// The parameters past those, of the bands of an eq, and their own
+    /// values while routes move them.
+    bands: Vec<Vec<f32>>,
+    base_bands: Vec<Vec<f32>>,
     /// What each register held at the last sample run, for its own routes.
     last: Vec<f32>,
     /// Live knob positions of the moved knobs, one row per (module, param).
@@ -311,7 +328,7 @@ impl Fx {
             states: mods
                 .iter()
                 .map(|m| {
-                    let mut s = State::new(m.kind, sr);
+                    let mut s = State::new(m, sr);
                     if let State::Mod(st) = &mut s {
                         // two randoms draw their own numbers
                         st.noise = Noise::new((m.key as u32) ^ (m.key >> 32) as u32);
@@ -321,6 +338,8 @@ impl Fx {
                 .collect(),
             regs: (0..nregs).map(|_| buf()).collect(),
             base: vec![[0.0; FX_PARAMS]; mods.len()],
+            bands: vec![Vec::new(); mods.len()],
+            base_bands: vec![Vec::new(); mods.len()],
             mods,
             input: buf(),
             zero: buf(),
@@ -513,7 +532,10 @@ impl Fx {
     /// [`OWN_SIGNAL`] added to the register in `src` and `via`. Those are
     /// read as the last samples run left them.
     pub fn with_routes(mut self, mut routes: Vec<Route>) -> Fx {
-        routes.retain(|r| (r.module as usize) < self.mods.len() && (r.param as usize) < FX_PARAMS - 1);
+        routes.retain(|r| {
+            let p = r.param as usize;
+            self.bands.get(r.module as usize).is_some_and(|b| p != FX_PARAMS - 1 && p < FX_PARAMS + b.len())
+        });
         routes.sort_by_key(|r| (r.module, r.param));
         self.knobs = (!routes.is_empty()).then(|| Arc::new(ModTap::new(routes.len(), 1)));
         self.routes = routes;
@@ -557,10 +579,23 @@ impl Fx {
         }
     }
 
-    /// What a [`FxKind::Watch`] module in `slot` shows.
-    pub fn watch(&self, slot: usize) -> Option<&Arc<Watch>> {
+    /// Gives an [`FxKind::Peq`] module in `slot` its bands: [`PARTS`]
+    /// parameters each (see [`sat_dsp::peq`]), which are its parameters from
+    /// [`FX_PARAMS`] on. Comes before [`Fx::with_routes`].
+    pub fn set_bands(&mut self, slot: usize, params: Vec<f32>) {
+        if let Some(State::Peq(eq, _)) = self.states.get_mut(slot) {
+            *eq = Peq::new(params.len() / PARTS);
+            self.base_bands[slot] = params.clone();
+            self.bands[slot] = params;
+        }
+    }
+
+    /// What a [`FxKind::Watch`] module in `slot` shows of its input `j`, or
+    /// an eq beside its curve.
+    pub fn watch(&self, slot: usize, j: usize) -> Option<&Arc<Watch>> {
         match self.states.get(slot)? {
-            State::Watch(w) => Some(w),
+            State::Watch(w) => w.get(j)?.as_ref(),
+            State::Peq(_, w) => (j == 0).then_some(w),
             _ => None,
         }
     }
@@ -572,6 +607,13 @@ impl Fx {
                 m.params[index as usize] = v;
                 true
             }
+            Some(_) => match self.bands[slot as usize].get_mut(index as usize - FX_PARAMS) {
+                Some(p) => {
+                    *p = v;
+                    true
+                }
+                None => false,
+            },
             _ => false,
         }
     }
@@ -608,15 +650,22 @@ impl Fx {
                 self.on[i].adopt(&old.on[j]);
                 // an external processor's state lives in its host, not here
                 if let (State::Watch(new), State::Watch(old)) = (&self.states[i], &old.states[j]) {
-                    // the screen already reads the new one
-                    if !Arc::ptr_eq(new, old) {
-                        new.adopt(old);
+                    // the screen already reads the new ones
+                    for (new, old) in new.iter().zip(old).filter_map(|(n, o)| n.as_ref().zip(o.as_ref())) {
+                        if !Arc::ptr_eq(new, old) {
+                            new.adopt(old);
+                        }
                     }
                 } else if let (State::Convolution(new), State::Convolution(old)) =
                     (&mut self.states[i], &mut old.states[j])
                 {
                     // its space may be another one now
                     new.adopt(old);
+                } else if let (State::Peq(new, now), State::Peq(old, was)) = (&mut self.states[i], &mut old.states[j]) {
+                    core::mem::swap(new, old);
+                    if !Arc::ptr_eq(now, was) {
+                        now.adopt(was);
+                    }
                 } else if kind != FxKind::External {
                     core::mem::swap(&mut self.states[i], &mut old.states[j]);
                 }
@@ -742,6 +791,9 @@ impl Fx {
         for (b, m) in self.base.iter_mut().zip(&self.mods) {
             *b = m.params;
         }
+        for (b, p) in self.base_bands.iter_mut().zip(&self.bands) {
+            b.copy_from_slice(p);
+        }
         let mut a = off;
         while a < off + len {
             let n = (MOD_TICK as usize).min(off + len - a);
@@ -754,6 +806,9 @@ impl Fx {
         }
         for (m, b) in self.mods.iter_mut().zip(&self.base) {
             m.params = *b;
+        }
+        for (b, p) in self.base_bands.iter().zip(&mut self.bands) {
+            p.copy_from_slice(b);
         }
     }
 
@@ -770,7 +825,8 @@ impl Fx {
         while j < self.routes.len() {
             let first = self.routes[j];
             let (m, p) = (first.module as usize, first.param as usize);
-            let mut pos = first.curve.pos(self.base[m][p]);
+            let mut pos =
+                first.curve.pos(if p < FX_PARAMS { self.base[m][p] } else { self.base_bands[m][p - FX_PARAMS] });
             while j < self.routes.len() && self.routes[j].module as usize == m && self.routes[j].param as usize == p {
                 let q = &self.routes[j];
                 let x = signal(q.src) * q.scale + q.offset;
@@ -779,7 +835,8 @@ impl Fx {
                 j += 1;
             }
             let pos = pos.clamp(0.0, 1.0);
-            self.mods[m].params[p] = first.curve.raw(pos);
+            let to = if p < FX_PARAMS { &mut self.mods[m].params[p] } else { &mut self.bands[m][p - FX_PARAMS] };
+            *to = first.curve.raw(pos);
             if let Some(t) = &self.knobs {
                 t.set(row, 0, pos);
             }
@@ -959,6 +1016,23 @@ impl Fx {
                         }
                     }
                 }
+                // (heard whether or not its output goes anywhere)
+                FxKind::Watch => {
+                    if !o[0].l.is_empty() {
+                        let src = input(0);
+                        o[0].l[r.clone()].copy_from_slice(&src.l[r.clone()]);
+                        o[0].r[r.clone()].copy_from_slice(&src.r[r.clone()]);
+                    }
+                    if let State::Watch(w) = &self.states[i]
+                        && !bypass
+                        && on.holds() != Some(0.0)
+                    {
+                        for (j, w) in w.iter().enumerate().filter_map(|(j, w)| Some((j, w.as_ref()?))) {
+                            let src = input(j);
+                            w.write(&src.l[r.clone()], &src.r[r.clone()]);
+                        }
+                    }
+                }
                 FxKind::Merge => {
                     if !o[0].l.is_empty() {
                         o[0].l[r.clone()].fill(0.0);
@@ -985,7 +1059,9 @@ impl Fx {
                         // bypassed, a module that looks ahead stays as late,
                         // so switching it moves nothing
                         let (l, rr) = (&mut o[0].l[r.clone()], &mut o[0].r[r.clone()]);
-                        if let State::Limiter(x) = state {
+                        if let State::Peq(_, w) = state {
+                            w.write(l, rr);
+                        } else if let State::Limiter(x) = state {
                             for (l, r) in l.iter().zip(rr.iter()) {
                                 self.dry[i].step(*l, *r);
                             }
@@ -1027,6 +1103,10 @@ impl Fx {
                             State::Limiter(x) if on.holds() == Some(0.0) => x.pass(l, rr),
                             _ if !rings && on.holds() == Some(0.0) => {}
                             State::Eq(e) => e.process(l, rr, p, sr),
+                            State::Peq(e, w) => {
+                                e.process(l, rr, p[0], &self.bands[i], sr);
+                                w.write(l, rr);
+                            }
                             State::Comp(c) => {
                                 let side = side.map(|s| (&s.l[r.clone()], &s.r[r.clone()]));
                                 c.process(l, rr, side, p, sr)
@@ -1037,6 +1117,7 @@ impl Fx {
                             State::Convolution(v) => v.process(l, rr, p, sr),
                             State::FilterDelay(d) => d.process(l, rr, p, sr),
                             State::Drive(d) => d.process(l, rr, p, sr),
+                            State::Amp(a) => a.process(l, rr, p, sr),
                             State::Tape(t) => t.process(l, rr, p, sr),
                             State::Limiter(x) => x.process(l, rr, p, sr),
                             State::Filter(f) => f.process(l, rr, p, sr),
@@ -1055,9 +1136,8 @@ impl Fx {
                                 m.process(l, rr, side, p, sr)
                             }
                             State::External(e) => e.0.process(l, rr, &p[..EXTERNAL_PARAMS], &[], song),
-                            State::Watch(w) => w.write(l, rr),
                             State::Pitch(x) => x.process(l, rr, p, sr),
-                            State::Mod(_) | State::Bands(_) | State::None => {}
+                            State::Watch(_) | State::Mod(_) | State::Bands(_) | State::None => {}
                         }
                         let (spare, out) = (&self.spare, &mut o[0]);
                         if round {

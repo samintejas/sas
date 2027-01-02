@@ -39,6 +39,8 @@
 //! `SAT_DOCK=<words>` sets the docked areas: `noleft`, `browser`, `collapsed`, `max` (panel maximized), `focus`
 //! (main view zoomed), `tall` (a 480 px panel). Every editor shares the panel's
 //! height (`tall`, or `SAT_PANEL_H=<px>`). `SAT_STEPS` sets the euclid editor (see below).
+//! `SAT_COMPARE=<bar>,<track>,..` shows those tracks in the spectrum of the selected one (view `panel`) as they
+//! sound up to that bar; `SAT_QUICK=wide` shows it large, `scope` and `history` add those too.
 //! `SAT_QUICK=<words>` fills the quick-tweak panel (view `panel`): `cards` adds a level history and
 //! notes to the selected clip's track, `fold` folds the scope, `large` shows the macros large (`wide` the
 //! spectrum), `learn` waits for a knob to map, `typing` has the caret in the notes.
@@ -46,6 +48,8 @@
 //! track, its patch fitted (view `grid`): `click=<module kind>` selects that module, `hover=<kind>` puts the pointer
 //! on a cable out of it, `pin=<kind>` pins its first output to the panel.
 //! `SAT_SOUND=<name>` makes that sound of the browser the selected clip's track's, with recording `SAT_RECORDING=<n>` picked.
+//! `SAT_EQ=1` puts a parametric eq after the effects of the selected clip's track, its card in the middle of the
+//! patch (with `SAT_SCOPES=1` over the sound of the song, one band moved by an lfo).
 //! `SAT_TIDY=1` tidies the selected clip's patch after the above.
 //! `SAT_UI_SCALE` sets the interface scale (0.9).
 //! `SAT_LAUNCHER=0` hides the clip launcher beside the arrangement (shown, with the second scene playing, by default),
@@ -1254,7 +1258,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut sizes = None;
         for m in demo.doc.modules_on(zone) {
             if fx::shows_audio(&m.kind) {
-                live_mods.watches.insert(m.id, heard.clone());
+                live_mods.watches.insert((m.id, 0), heard.clone());
             }
             if m.kind == fx::SCOPE && quick_has("fold") {
                 let size = sat_doc::CardSize { folded: true, ..Default::default() };
@@ -1267,6 +1271,72 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Some(s) = sizes {
             demo.doc.tracks.get_mut(&track).unwrap().panel_sizes = s;
+        }
+    }
+    // other tracks in the selected one's spectrum, as the song sounds
+    if let Ok(names) = std::env::var("SAT_COMPARE") {
+        use sat_modules::{compare, fx};
+        let mut words = names.split(',');
+        let bar: f64 = words.next().and_then(|w| w.parse().ok()).unwrap_or(1.0);
+        let track = demo.doc.clips[&demo.selected].track;
+        let zone = demo.doc.tracks[&track].fx_zones[0];
+        let mut hist = sat_doc::History::new(demo.doc.clone(), 16);
+        let has = hist.doc().modules_on(zone).find(|m| m.kind == fx::SPECTRUM).map(|m| m.id);
+        let m = has.unwrap_or_else(|| {
+            let (m, ops) = fx::insert(hist.doc(), zone, fx::SPECTRUM);
+            hist.apply("spectrum", ops).unwrap();
+            m
+        });
+        for word in words {
+            let t = hist.doc().tracks.values().find(|t| t.name == word).unwrap_or_else(|| panic!("no track {word}")).id;
+            let ops = compare::add(hist.doc(), m, t).expect("there is room");
+            hist.apply("compare", ops).unwrap();
+        }
+        let more = [(fx::SCOPE, "scope"), (fx::HISTORY, "history")].into_iter().filter(|(_, w)| quick_has(w));
+        for (kind, _) in more {
+            let (id, ops) = fx::insert(hist.doc(), zone, kind);
+            hist.apply("add", ops).unwrap();
+            let shown: Vec<_> = compare::inputs(hist.doc(), m).iter().skip(1).filter_map(|i| i.track).collect();
+            for t in shown {
+                let ops = compare::add(hist.doc(), id, t).expect("there is room");
+                hist.apply("compare", ops).unwrap();
+            }
+        }
+        let ops = sat_ui::patch::tidy(hist.doc(), track);
+        hist.apply("tidy", ops).unwrap();
+        demo.doc = hist.doc().clone();
+        if quick_has("wide") {
+            quick.large = Some((track, Some(m)));
+        }
+        let c = sat_compile::compile_with(&demo.doc, 48_000.0, 256, demo.sounds.sounds()).unwrap();
+        for x in demo.doc.modules_on(zone) {
+            for j in 0..fx::MIX_INS {
+                if let Some(w) = c.watch(x.id, j) {
+                    live_mods.watches.insert((x.id, j), w.clone());
+                }
+            }
+        }
+        let playhead = Ticks(((bar - 1.0) * 3840.0) as i64);
+        let secs = |t: Ticks| c.tempo.tick_to_secs(t.0 as f64);
+        live_mods.rate = 48_000.0;
+        live_mods.bar = secs(playhead) - secs(playhead - Ticks(3840));
+        let meters: Vec<_> = demo.doc.tracks.keys().filter_map(|t| Some((*t, c.meter(*t)?.clone()))).collect();
+        let end = (secs(playhead) * 48_000.0) as i64;
+        let from = (secs(playhead - Ticks(2 * 3840)) * 48_000.0).max(0.0) as i64;
+        let (mut e, mut handle) = sat_engine::engine(c.schedule, 64);
+        handle.send(sat_engine::Command::Locate(from)).unwrap();
+        handle.send(sat_engine::Command::Play).unwrap();
+        let (mut a, mut b) = ([0.0f32; 256], [0.0f32; 256]);
+        let mut aside = vello::Scene::new();
+        for i in 0..(end - from) / 256 {
+            e.process(&mut a, &mut b);
+            if i % 8 == 0 {
+                live_mods.faders = meters.iter().map(|(t, m)| (*t, m.fader())).collect();
+                aside.reset();
+                let mut p = sat_ui::paint::Painter { scene: &mut aside, fonts: &mut fonts };
+                let r = vello::kurbo::Rect::new(0.0, 0.0, 600.0, 200.0);
+                sat_ui::compare::draw(&mut p, &theme, &demo.doc, &demo.doc.modules[&m], &live_mods, false, r);
+            }
         }
     }
     if quick_has("large") {
@@ -1284,8 +1354,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let n = std::env::var("SAT_RECORDING").ok().and_then(|n| n.parse().ok());
         recording = n.zip(demo.doc.modules.values().find(|m| m.name == name)).map(|(n, m)| (m.id, n));
     }
+    let mut eq = None;
+    if std::env::var_os("SAT_EQ").is_some() {
+        use sat_modules::{fx, peq};
+        let zone = demo.doc.tracks[&demo.doc.clips[&demo.selected].track].fx_zones[0];
+        let mut h = sat_doc::History::new(demo.doc.clone(), 4);
+        let (id, mut ops) = fx::insert(h.doc(), zone, fx::PEQ);
+        ops.extend(sat_ui::patch::part_new(h.doc(), &ops));
+        h.apply("eq", ops).unwrap();
+        let set = |key: &str, value: f32| sat_doc::Op::SetValue {
+            target: sat_doc::ParamTarget::Module { module: id, param: key.into() },
+            value,
+        };
+        let turned = [
+            ("b1.on", 2.0),
+            ("b1.freq", 45.0),
+            ("b2.gain", 4.0),
+            ("b2.freq", 90.0),
+            ("b3.freq", 320.0),
+            ("b3.gain", -7.5),
+            ("b3.q", 2.2),
+            ("b4.gain", 3.0),
+            ("b5.gain", 5.0),
+            ("b5.on", 1.0),
+        ];
+        h.apply("turn", turned.map(|(k, v)| set(k, v))).unwrap();
+        let (lfo, op) = sat_modules::add_module(h.doc(), zone, fx::FX_LFO, (0.0, 560.0));
+        let rate = sat_doc::ParamTarget::Module { module: lfo, param: "rate".into() };
+        h.apply("lfo", [op, sat_doc::Op::SetValue { target: rate, value: 0.6 }]).unwrap();
+        let (r, from) = (sat_doc::ModRouteId::new(), sat_doc::PortRef::new(lfo, "out"));
+        let route = sat_doc::ModRoute::new(r, zone, from, id, peq::key(3, peq::GAIN), -0.5);
+        h.apply("route", [sat_doc::Op::SetModRoute { id: r, route: Some(route) }]).unwrap();
+        demo.doc = h.doc().clone();
+        eq = Some(id);
+    }
     let mut patch_view = sat_ui::patch::PatchView {
         recording,
+        band: eq.map(|m| (m, 2)),
         knob: mod_knob,
         selected: mod_src,
         open_mods: mod_open,
@@ -1370,12 +1475,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         keys.extend(demo.doc.modules.values().filter_map(|m| m.watch.as_ref()).map(signals::port_key));
         probes.show(&keys, &[]);
         let end = (c.tempo.tick_to_secs(playhead.0 as f64) * 48_000.0) as i64;
-        let (mut e, mut handle) = sat_engine::engine(c.schedule, 64);
+        for m in demo.doc.modules.keys() {
+            live_mods.watches.extend(c.watch(*m, 0).map(|w| ((*m, 0), w.clone())));
+        }
+        let (mut e, mut handle) = sat_engine::engine(c.schedule.clone(), 64);
         handle.send(sat_engine::Command::Locate((end - 144_000).max(0))).unwrap();
         handle.send(sat_engine::Command::Play).unwrap();
         let (mut a, mut b) = ([0.0f32; 256], [0.0f32; 256]);
         for _ in 0..144_000 / 256 {
             e.process(&mut a, &mut b);
+        }
+        if let Some(m) = eq {
+            let key = sat_modules::peq::key(3, sat_modules::peq::GAIN);
+            live_mods.knobs.insert((m, key.into()), c.live_mod(m, key));
         }
         live_mods.probes = Some(probes);
         live_mods.rate = 48_000.0;
@@ -1385,6 +1497,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let at = (playhead - p.start + p.offset).0.rem_euclid(clip.length.0);
             live_mods.playing.insert(clip.track, (clip.id, Ticks(at), 0));
         }
+    }
+    if let (Some(id), MainView::Grid(z)) = (eq, view) {
+        let room = shell::ShellLayout::new(w, h, &dock).arrange;
+        (patch_view.zoom, patch_view.selected) = (zoom.unwrap_or(1.0), Some(id));
+        let l = sat_ui::patch::layout(&demo.doc, z, room, &patch_view, Some(demo.selected)).unwrap();
+        let at = l.to_view(l.card(id).unwrap().rect.center());
+        patch_view.scroll += at - room.center();
     }
     let frame = Frame {
         context: None,

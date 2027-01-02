@@ -14,6 +14,7 @@ pub mod blocks;
 pub mod bus;
 pub mod chords;
 pub mod clocked;
+pub mod compare;
 pub mod dice;
 pub mod euclid;
 pub mod fx;
@@ -24,6 +25,7 @@ pub mod library;
 pub mod live;
 pub mod macros;
 pub mod notefx;
+pub mod peq;
 pub mod preset;
 pub mod rack;
 pub mod run;
@@ -168,6 +170,7 @@ pub fn spec(kind: &str, key: &str) -> Option<&'static ParamSpec> {
     params_of(kind).iter().find(|p| p.key == key).or_else(|| match kind {
         instrument::DRUM_RACK => rack::spec(key),
         EUCLID => euclid::spec(key),
+        fx::PEQ => peq::spec(key),
         notefx::GROOVE => groove::step_spec(key),
         _ => None,
     })
@@ -179,18 +182,21 @@ pub fn params_shown(m: &Module) -> impl Iterator<Item = &'static ParamSpec> {
     let plugin = instrument::hosts_plugin(&m.kind);
     let knobs = m.plugin_knobs.len();
     let rows = counted(m).unwrap_or(usize::MAX);
-    params_of(&m.kind).iter().filter(move |s| {
+    let bands = (m.kind == fx::PEQ).then(|| peq::shown(m)).into_iter().flatten();
+    let own = params_of(&m.kind).iter().filter(move |s| {
         (!plugin || instrument::plugin_knob(s.key).is_none_or(|i| i < knobs))
             && (rows == usize::MAX || row_knob(&m.kind, s.key).is_none_or(|i| i < rows))
-    })
+    });
+    own.chain(bands)
 }
 
 /// How many of its numbered ports `m` shows, if a knob of its sets that:
-/// the outputs of a note split, the inputs of a mix.
+/// the outputs of a note split, the inputs of a mix or a scope.
 pub fn counted(m: &Module) -> Option<usize> {
     match m.kind.as_str() {
         instrument::NOTE_SPLIT => Some(instrument::split_outs(m)),
         fx::MERGE => Some(fx::mix_ins(m)),
+        k if fx::compares(k) => Some(compare::shown(m)),
         _ => None,
     }
 }
@@ -214,6 +220,7 @@ pub fn ports_shown(m: &Module) -> &'static [PortSpec] {
     let n = match m.kind.as_str() {
         instrument::NOTE_SPLIT => 2 + instrument::split_outs(m),
         fx::MERGE => 1 + fx::mix_ins(m),
+        k if fx::compares(k) => 1 + compare::shown(m),
         EUCLID => EUCLID_FIRST + euclid::lane_count(m),
         PIANO_ROLL | notefx::MERGE_NOTES if m.params.get(MORE).is_none_or(|v| *v < 0.5) => {
             if m.kind == PIANO_ROLL {
@@ -384,6 +391,7 @@ pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableI
     if entry {
         instrument::join_up(doc, &mut ops);
     }
+    ops.extend(compare::room(b, &to.port));
     Some(ops)
 }
 
@@ -630,6 +638,8 @@ pub fn shapes_notes(doc: &Document, target: &ParamTarget) -> bool {
                 || param == instrument::VOICES && instrument::has_voices(&m.kind)
                 // and the table an oscillator reads
                 || (param == instrument::TABLE && m.kind == instrument::WAVETABLE)
+                // whether an eq has a band is part of the patch
+                || (m.kind == fx::PEQ && peq::parse(param).is_some_and(|(_, k)| k == peq::ON))
                 // and the space a convolution answers as
                 || (m.kind == fx::CONVOLUTION && [fx::SPACE, "size", "dir"].contains(&param.as_str()))
         }),
@@ -643,6 +653,9 @@ pub fn default_params(kind: &str) -> im::OrdMap<String, f32> {
     let mut v: im::OrdMap<String, f32> = params_of(kind).iter().map(|p| (p.key.to_string(), p.default)).collect();
     if kind == instrument::DRUM_RACK {
         v.extend(rack::default_pads());
+    }
+    if kind == fx::PEQ {
+        v.extend(peq::start().map(|(k, x)| (k.to_string(), x)));
     }
     v
 }

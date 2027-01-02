@@ -22,6 +22,7 @@ pub struct Meter {
     l: AtomicU32,
     r: AtomicU32,
     rms: (AtomicU32, AtomicU32),
+    fader: AtomicU32,
 }
 
 /// How long the RMS level looks back (s).
@@ -48,6 +49,17 @@ impl Meter {
     /// The RMS level (left, right), linear, over about the last 300 ms.
     pub fn rms(&self) -> (f32, f32) {
         (f32::from_bits(self.rms.0.load(Ordering::Relaxed)), f32::from_bits(self.rms.1.load(Ordering::Relaxed)))
+    }
+
+    /// Sets what the strip's fader is at now (linear).
+    fn set_fader(&self, g: f32) {
+        self.fader.store(g.to_bits(), Ordering::Relaxed);
+    }
+
+    /// What the strip's fader makes of its track now (linear): its level,
+    /// automation and VCA, but not whether it is muted.
+    pub fn fader(&self) -> f32 {
+        f32::from_bits(self.fader.load(Ordering::Relaxed))
     }
 
     /// The highest peaks (left, right) since the last call, then resets them.
@@ -381,6 +393,7 @@ impl Strip {
 
     /// Attaches a post-fader meter.
     pub fn with_meter(mut self, meter: Arc<Meter>) -> Strip {
+        meter.set_fader(self.levels_at(None).0);
         self.meter = Some(meter);
         self
     }
@@ -395,10 +408,18 @@ impl Strip {
     /// strip behind the playhead still plays the end of the loop. What is
     /// launched has moved with the loop by then, so it is read straight on.
     fn target_gains_at(&self, at: Option<(i64, i64)>) -> (f32, f32) {
-        let pos = at.map(|a| a.0);
         if self.mute {
             return (0.0, 0.0);
         }
+        let (g, pan) = self.levels_at(at);
+        // equal-power pan
+        let a = (pan.clamp(-1.0, 1.0) + 1.0) * core::f32::consts::FRAC_PI_4;
+        (g * a.cos() * core::f32::consts::SQRT_2, g * a.sin() * core::f32::consts::SQRT_2)
+    }
+
+    /// The gain and the pan wanted there, muted or not.
+    fn levels_at(&self, at: Option<(i64, i64)>) -> (f32, f32) {
+        let pos = at.map(|a| a.0);
         let (gain_lane, pan_lane, lane_pos) = match pos {
             Some(_) if self.launcher => match at.and_then(|(_, q)| self.launched(q)) {
                 Some((e, rel)) => (e.gain.as_ref(), e.pan.as_ref(), Some(rel)),
@@ -418,9 +439,7 @@ impl Strip {
             (Some(p), Some(lane)) => lane.value_at(p).unwrap_or(self.pan),
             _ => self.pan,
         };
-        // equal-power pan
-        let a = (pan.clamp(-1.0, 1.0) + 1.0) * core::f32::consts::FRAC_PI_4;
-        (g * a.cos() * core::f32::consts::SQRT_2, g * a.sin() * core::f32::consts::SQRT_2)
+        (g, pan)
     }
 
     /// Processes `b[off..off + len]` with the playhead at `playhead` while
@@ -429,6 +448,9 @@ impl Strip {
         let pos = playhead.map(|p| behind.at(p));
         // where the launcher is (see `target_gains_at`)
         let head = playhead.map(|p| p - behind.lat);
+        if let Some(m) = &self.meter {
+            m.set_fader(self.levels_at(pos.zip(head)).0);
+        }
         // automated gain is read every sample and followed by a per-sample
         // glide (so jumps, at a hold point or a lane's ends, do not click),
         // which makes a render come out the same whatever the block sizes

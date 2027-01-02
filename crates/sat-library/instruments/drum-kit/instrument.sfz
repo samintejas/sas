@@ -1,0 +1,182 @@
+<global> ampeg_release=0.08 amp_veltrack=85 loop_mode=one_shot
+<group>
+<region> sample=C2-31-1.ogg key=35 pitch_keycenter=35 lovel=0 hivel=31 seq_length=4 seq_position=1
+<region> sample=C2-31-1.ogg key=36 pitch_keycenter=36 lovel=0 hivel=31 seq_length=4 seq_position=1
+<region> sample=C2-31-2.ogg key=35 pitch_keycenter=35 lovel=0 hivel=31 seq_length=4 seq_position=2
+<region> sample=C2-31-2.ogg key=36 pitch_keycenter=36 lovel=0 hivel=31 seq_length=4 seq_position=2
+<region> sample=C2-31-3.ogg key=35 pitch_keycenter=35 lovel=0 hivel=31 seq_length=4 seq_position=3
+<region> sample=C2-31-3.ogg key=36 pitch_keycenter=36 lovel=0 hivel=31 seq_length=4 seq_position=3
+<region> sample=C2-31-4.ogg key=35 pitch_keycenter=35 lovel=0 hivel=31 seq_length=4 seq_position=4
+<region> sample=C2-31-4.ogg key=36 pitch_keycenter=36 lovel=0 hivel=31 seq_length=4 seq_position=4
+<region> sample=C2-63-1.ogg key=35 pitch_keycenter=35 lovel=32 hivel=63 seq_length=4 seq_position=1
+<region> sample=C2-63-1.ogg key=36 pitch_keycenter=36 lovel=32 hivel=63 seq_length=4 seq_position=1
+<region> sample=C2-63-2.ogg key=35 pitch_keycenter=35 lovel=32 hivel=63 seq_length=4 seq_position=2
+<region> sample=C2-63-2.ogg key=36 pitch_keycenter=36 lovel=32 hivel=63 seq_length=4 seq_position=2
+<region> sample=C2-63-3.ogg key=35 pitch_keycenter=35 lovel=32 hivel=63 seq_length=4 seq_position=3
+<region> sample=C2-63-3.ogg key=36 pitch_keycenter=36 lovel=32 hivel=63 seq_length=4 seq_position=3
+<region> sample=C2-63-4.ogg key=35 pitch_keycenter=35 lovel=32 hivel=63 seq_length=4 seq_position=4
+<region> sample=C2-63-4.ogg key=36 pitch_keycenter=36 lovel=32 hivel=63 seq_length=4 seq_position=4
+<region> sample=C2-95-1.ogg key=35 pitch_keycenter=35 lovel=64 hivel=95 seq_length=4 seq_position=1
+<region> sample=C2-95-1.ogg key=36 pitch_keycenter=36 lovel=64 hivel=95 seq_length=4 seq_position=1
+<region> sample=C2-95-2.ogg key=35 pitch_keycenter=35 lovel=64 hivel=95 seq_length=4 seq_position=2
+<region> sample=C2-95-2.ogg key=36 pitch_keycenter=36 lovel=64 hivel=95 seq_length=4 seq_position=2
+<region> sample=C2-95-3.ogg key=35 pitch_keycenter=35 lovel=64 hivel=95 seq_length=4 seq_position=3
+<region> sample=C2-95-3.ogg key=36 pitch_keycenter=36 lovel=64 hivel=95 seq_length=4 seq_position=3
+<region> sample=C2-95-4.ogg key=35 pitch_keycenter=35 lovel=64 hivel=95 seq_length=4 seq_position=4
+<region> sample=C2-95-4.ogg key=36 pitch_keycenter=36 lovel=64 hivel=95 seq_length=4 seq_position=4
+<region> sample=C2-127-1.ogg key=35 pitch_keycenter=35 lovel=96 hivel=127 seq_length=4 seq_position=1
+<region> sample=C2-127-1.ogg key=36 pitch_keycenter=36 lovel=96 hivel=127 seq_length=4 seq_position=1
+<region> sample=C2-127-2.ogg key=35 pitch_keycenter=35 lovel=96 hivel=127 seq_length=4 seq_position=2
+<region> sample=C2-127-2.ogg key=36 pitch_keycenter=36 lovel=96 hivel=127 seq_length=4 seq_position=2
+<region> sample=C2-127-3.ogg key=35 pitch_keycenter=35 lovel=96 hivel=127 seq_length=4 seq_position=3
+<region> sample=C2-127-3.ogg key=36 pitch_keycenter=36 lovel=96 hivel=127 seq_length=4 seq_position=3
+<region> sample=C2-127-4.ogg key=35 pitch_keycenter=35 lovel=96 hivel=127 seq_length=4 seq_position=4
+<region> sample=C2-127-4.ogg key=36 pitch_keycenter=36 lovel=96 hivel=127 seq_length=4 seq_position=4
+<group>
+<region> sample=Cs2-31-1.ogg key=37 pitch_keycenter=37 lovel=0 hivel=31 seq_length=2 seq_position=1
+<region> sample=Cs2-31-2.ogg key=37 pitch_keycenter=37 lovel=0 hivel=31 seq_length=2 seq_position=2
+<region> sample=Cs2-63-1.ogg key=37 pitch_keycenter=37 lovel=32 hivel=63 seq_length=2 seq_position=1
+<region> sample=Cs2-63-2.ogg key=37 pitch_keycenter=37 lovel=32 hivel=63 seq_length=2 seq_position=2
+<region> sample=Cs2-95-1.ogg key=37 pitch_keycenter=37 lovel=64 hivel=95 seq_length=2 seq_position=1
+<region> sample=Cs2-95-2.ogg key=37 pitch_keycenter=37 lovel=64 hivel=95 seq_length=2 seq_position=2
+<region> sample=Cs2-127-1.ogg key=37 pitch_keycenter=37 lovel=96 hivel=127 seq_length=2 seq_position=1
+<region> sample=Cs2-127-2.ogg key=37 pitch_keycenter=37 lovel=96 hivel=127 seq_length=2 seq_position=2
+<group>
+<region> sample=D2-17-1.ogg key=40 pitch_keycenter=40 lovel=0 hivel=17 seq_length=2 seq_position=1
+<region> sample=D2-17-1.ogg key=38 pitch_keycenter=38 lovel=0 hivel=17 seq_length=2 seq_position=1
+<region> sample=D2-17-2.ogg key=40 pitch_keycenter=40 lovel=0 hivel=17 seq_length=2 seq_position=2
+<region> sample=D2-17-2.ogg key=38 pitch_keycenter=38 lovel=0 hivel=17 seq_length=2 seq_position=2
+<region> sample=D2-35-1.ogg key=40 pitch_keycenter=40 lovel=18 hivel=35 seq_length=2 seq_position=1
+<region> sample=D2-35-1.ogg key=38 pitch_keycenter=38 lovel=18 hivel=35 seq_length=2 seq_position=1
+<region> sample=D2-35-2.ogg key=40 pitch_keycenter=40 lovel=18 hivel=35 seq_length=2 seq_position=2
+<region> sample=D2-35-2.ogg key=38 pitch_keycenter=38 lovel=18 hivel=35 seq_length=2 seq_position=2
+<region> sample=D2-53-1.ogg key=40 pitch_keycenter=40 lovel=36 hivel=53 seq_length=2 seq_position=1
+<region> sample=D2-53-1.ogg key=38 pitch_keycenter=38 lovel=36 hivel=53 seq_length=2 seq_position=1
+<region> sample=D2-53-2.ogg key=40 pitch_keycenter=40 lovel=36 hivel=53 seq_length=2 seq_position=2
+<region> sample=D2-53-2.ogg key=38 pitch_keycenter=38 lovel=36 hivel=53 seq_length=2 seq_position=2
+<region> sample=D2-69-1.ogg key=40 pitch_keycenter=40 lovel=54 hivel=69 seq_length=2 seq_position=1
+<region> sample=D2-69-1.ogg key=38 pitch_keycenter=38 lovel=54 hivel=69 seq_length=2 seq_position=1
+<region> sample=D2-69-2.ogg key=40 pitch_keycenter=40 lovel=54 hivel=69 seq_length=2 seq_position=2
+<region> sample=D2-69-2.ogg key=38 pitch_keycenter=38 lovel=54 hivel=69 seq_length=2 seq_position=2
+<region> sample=D2-86-1.ogg key=40 pitch_keycenter=40 lovel=70 hivel=86 seq_length=2 seq_position=1
+<region> sample=D2-86-1.ogg key=38 pitch_keycenter=38 lovel=70 hivel=86 seq_length=2 seq_position=1
+<region> sample=D2-86-2.ogg key=40 pitch_keycenter=40 lovel=70 hivel=86 seq_length=2 seq_position=2
+<region> sample=D2-86-2.ogg key=38 pitch_keycenter=38 lovel=70 hivel=86 seq_length=2 seq_position=2
+<region> sample=D2-101-1.ogg key=40 pitch_keycenter=40 lovel=87 hivel=101 seq_length=2 seq_position=1
+<region> sample=D2-101-1.ogg key=38 pitch_keycenter=38 lovel=87 hivel=101 seq_length=2 seq_position=1
+<region> sample=D2-101-2.ogg key=40 pitch_keycenter=40 lovel=87 hivel=101 seq_length=2 seq_position=2
+<region> sample=D2-101-2.ogg key=38 pitch_keycenter=38 lovel=87 hivel=101 seq_length=2 seq_position=2
+<region> sample=D2-114-1.ogg key=40 pitch_keycenter=40 lovel=102 hivel=114 seq_length=2 seq_position=1
+<region> sample=D2-114-1.ogg key=38 pitch_keycenter=38 lovel=102 hivel=114 seq_length=2 seq_position=1
+<region> sample=D2-114-2.ogg key=40 pitch_keycenter=40 lovel=102 hivel=114 seq_length=2 seq_position=2
+<region> sample=D2-114-2.ogg key=38 pitch_keycenter=38 lovel=102 hivel=114 seq_length=2 seq_position=2
+<region> sample=D2-127-1.ogg key=40 pitch_keycenter=40 lovel=115 hivel=127 seq_length=2 seq_position=1
+<region> sample=D2-127-1.ogg key=38 pitch_keycenter=38 lovel=115 hivel=127 seq_length=2 seq_position=1
+<region> sample=D2-127-2.ogg key=40 pitch_keycenter=40 lovel=115 hivel=127 seq_length=2 seq_position=2
+<region> sample=D2-127-2.ogg key=38 pitch_keycenter=38 lovel=115 hivel=127 seq_length=2 seq_position=2
+<group>
+<region> sample=F2-31-1.ogg key=41 pitch_keycenter=41 lovel=0 hivel=31 seq_length=1 seq_position=1
+<region> sample=F2-63-1.ogg key=41 pitch_keycenter=41 lovel=32 hivel=63 seq_length=1 seq_position=1
+<region> sample=F2-95-1.ogg key=41 pitch_keycenter=41 lovel=64 hivel=95 seq_length=1 seq_position=1
+<region> sample=F2-127-1.ogg key=41 pitch_keycenter=41 lovel=96 hivel=127 seq_length=1 seq_position=1
+<group> group=1 off_by=1
+<region> sample=Fs2-31-1.ogg key=42 pitch_keycenter=42 lovel=0 hivel=31 seq_length=4 seq_position=1
+<region> sample=Fs2-31-2.ogg key=42 pitch_keycenter=42 lovel=0 hivel=31 seq_length=4 seq_position=2
+<region> sample=Fs2-31-3.ogg key=42 pitch_keycenter=42 lovel=0 hivel=31 seq_length=4 seq_position=3
+<region> sample=Fs2-31-4.ogg key=42 pitch_keycenter=42 lovel=0 hivel=31 seq_length=4 seq_position=4
+<region> sample=Fs2-63-1.ogg key=42 pitch_keycenter=42 lovel=32 hivel=63 seq_length=4 seq_position=1
+<region> sample=Fs2-63-2.ogg key=42 pitch_keycenter=42 lovel=32 hivel=63 seq_length=4 seq_position=2
+<region> sample=Fs2-63-3.ogg key=42 pitch_keycenter=42 lovel=32 hivel=63 seq_length=4 seq_position=3
+<region> sample=Fs2-63-4.ogg key=42 pitch_keycenter=42 lovel=32 hivel=63 seq_length=4 seq_position=4
+<region> sample=Fs2-95-1.ogg key=42 pitch_keycenter=42 lovel=64 hivel=95 seq_length=4 seq_position=1
+<region> sample=Fs2-95-2.ogg key=42 pitch_keycenter=42 lovel=64 hivel=95 seq_length=4 seq_position=2
+<region> sample=Fs2-95-3.ogg key=42 pitch_keycenter=42 lovel=64 hivel=95 seq_length=4 seq_position=3
+<region> sample=Fs2-95-4.ogg key=42 pitch_keycenter=42 lovel=64 hivel=95 seq_length=4 seq_position=4
+<region> sample=Fs2-127-1.ogg key=42 pitch_keycenter=42 lovel=96 hivel=127 seq_length=4 seq_position=1
+<region> sample=Fs2-127-2.ogg key=42 pitch_keycenter=42 lovel=96 hivel=127 seq_length=4 seq_position=2
+<region> sample=Fs2-127-3.ogg key=42 pitch_keycenter=42 lovel=96 hivel=127 seq_length=4 seq_position=3
+<region> sample=Fs2-127-4.ogg key=42 pitch_keycenter=42 lovel=96 hivel=127 seq_length=4 seq_position=4
+<group>
+<region> sample=G2-31-1.ogg key=43 pitch_keycenter=43 lovel=0 hivel=31 seq_length=1 seq_position=1
+<region> sample=G2-63-1.ogg key=43 pitch_keycenter=43 lovel=32 hivel=63 seq_length=1 seq_position=1
+<region> sample=G2-95-1.ogg key=43 pitch_keycenter=43 lovel=64 hivel=95 seq_length=1 seq_position=1
+<region> sample=G2-127-1.ogg key=43 pitch_keycenter=43 lovel=96 hivel=127 seq_length=1 seq_position=1
+<group> group=1 off_by=1
+<region> sample=Gs2-44-1.ogg key=44 pitch_keycenter=44 lovel=0 hivel=44 seq_length=3 seq_position=1
+<region> sample=Gs2-44-2.ogg key=44 pitch_keycenter=44 lovel=0 hivel=44 seq_length=3 seq_position=2
+<region> sample=Gs2-44-3.ogg key=44 pitch_keycenter=44 lovel=0 hivel=44 seq_length=3 seq_position=3
+<region> sample=Gs2-88-1.ogg key=44 pitch_keycenter=44 lovel=45 hivel=88 seq_length=3 seq_position=1
+<region> sample=Gs2-88-2.ogg key=44 pitch_keycenter=44 lovel=45 hivel=88 seq_length=3 seq_position=2
+<region> sample=Gs2-88-3.ogg key=44 pitch_keycenter=44 lovel=45 hivel=88 seq_length=3 seq_position=3
+<region> sample=Gs2-127-1.ogg key=44 pitch_keycenter=44 lovel=89 hivel=127 seq_length=3 seq_position=1
+<region> sample=Gs2-127-2.ogg key=44 pitch_keycenter=44 lovel=89 hivel=127 seq_length=3 seq_position=2
+<region> sample=Gs2-127-3.ogg key=44 pitch_keycenter=44 lovel=89 hivel=127 seq_length=3 seq_position=3
+<group>
+<region> sample=A2-31-1.ogg key=45 pitch_keycenter=45 lovel=0 hivel=31 seq_length=1 seq_position=1
+<region> sample=A2-63-1.ogg key=45 pitch_keycenter=45 lovel=32 hivel=63 seq_length=1 seq_position=1
+<region> sample=A2-95-1.ogg key=45 pitch_keycenter=45 lovel=64 hivel=95 seq_length=1 seq_position=1
+<region> sample=A2-127-1.ogg key=45 pitch_keycenter=45 lovel=96 hivel=127 seq_length=1 seq_position=1
+<group> group=1 off_by=1
+<region> sample=As2-31-1.ogg key=46 pitch_keycenter=46 lovel=0 hivel=31 seq_length=3 seq_position=1
+<region> sample=As2-31-2.ogg key=46 pitch_keycenter=46 lovel=0 hivel=31 seq_length=3 seq_position=2
+<region> sample=As2-31-3.ogg key=46 pitch_keycenter=46 lovel=0 hivel=31 seq_length=3 seq_position=3
+<region> sample=As2-63-1.ogg key=46 pitch_keycenter=46 lovel=32 hivel=63 seq_length=3 seq_position=1
+<region> sample=As2-63-2.ogg key=46 pitch_keycenter=46 lovel=32 hivel=63 seq_length=3 seq_position=2
+<region> sample=As2-63-3.ogg key=46 pitch_keycenter=46 lovel=32 hivel=63 seq_length=3 seq_position=3
+<region> sample=As2-95-1.ogg key=46 pitch_keycenter=46 lovel=64 hivel=95 seq_length=3 seq_position=1
+<region> sample=As2-95-2.ogg key=46 pitch_keycenter=46 lovel=64 hivel=95 seq_length=3 seq_position=2
+<region> sample=As2-95-3.ogg key=46 pitch_keycenter=46 lovel=64 hivel=95 seq_length=3 seq_position=3
+<region> sample=As2-127-1.ogg key=46 pitch_keycenter=46 lovel=96 hivel=127 seq_length=3 seq_position=1
+<region> sample=As2-127-2.ogg key=46 pitch_keycenter=46 lovel=96 hivel=127 seq_length=3 seq_position=2
+<region> sample=As2-127-3.ogg key=46 pitch_keycenter=46 lovel=96 hivel=127 seq_length=3 seq_position=3
+<group>
+<region> sample=B2-31-1.ogg key=47 pitch_keycenter=47 lovel=0 hivel=31 seq_length=1 seq_position=1
+<region> sample=B2-63-1.ogg key=47 pitch_keycenter=47 lovel=32 hivel=63 seq_length=1 seq_position=1
+<region> sample=B2-95-1.ogg key=47 pitch_keycenter=47 lovel=64 hivel=95 seq_length=1 seq_position=1
+<region> sample=B2-127-1.ogg key=47 pitch_keycenter=47 lovel=96 hivel=127 seq_length=1 seq_position=1
+<group>
+<region> sample=C3-31-1.ogg key=48 pitch_keycenter=48 lovel=0 hivel=31 seq_length=1 seq_position=1
+<region> sample=C3-63-1.ogg key=48 pitch_keycenter=48 lovel=32 hivel=63 seq_length=1 seq_position=1
+<region> sample=C3-95-1.ogg key=48 pitch_keycenter=48 lovel=64 hivel=95 seq_length=1 seq_position=1
+<region> sample=C3-127-1.ogg key=48 pitch_keycenter=48 lovel=96 hivel=127 seq_length=1 seq_position=1
+<group>
+<region> sample=Cs3-57-1.ogg key=49 pitch_keycenter=49 lovel=0 hivel=57 seq_length=2 seq_position=1
+<region> sample=Cs3-57-1.ogg key=57 pitch_keycenter=57 lovel=0 hivel=57 seq_length=2 seq_position=1
+<region> sample=Cs3-57-2.ogg key=49 pitch_keycenter=49 lovel=0 hivel=57 seq_length=2 seq_position=2
+<region> sample=Cs3-57-2.ogg key=57 pitch_keycenter=57 lovel=0 hivel=57 seq_length=2 seq_position=2
+<region> sample=Cs3-95-1.ogg key=49 pitch_keycenter=49 lovel=58 hivel=95 seq_length=2 seq_position=1
+<region> sample=Cs3-95-1.ogg key=57 pitch_keycenter=57 lovel=58 hivel=95 seq_length=2 seq_position=1
+<region> sample=Cs3-95-2.ogg key=49 pitch_keycenter=49 lovel=58 hivel=95 seq_length=2 seq_position=2
+<region> sample=Cs3-95-2.ogg key=57 pitch_keycenter=57 lovel=58 hivel=95 seq_length=2 seq_position=2
+<region> sample=Cs3-127-1.ogg key=49 pitch_keycenter=49 lovel=96 hivel=127 seq_length=2 seq_position=1
+<region> sample=Cs3-127-1.ogg key=57 pitch_keycenter=57 lovel=96 hivel=127 seq_length=2 seq_position=1
+<region> sample=Cs3-127-2.ogg key=49 pitch_keycenter=49 lovel=96 hivel=127 seq_length=2 seq_position=2
+<region> sample=Cs3-127-2.ogg key=57 pitch_keycenter=57 lovel=96 hivel=127 seq_length=2 seq_position=2
+<group>
+<region> sample=D3-31-1.ogg key=50 pitch_keycenter=50 lovel=0 hivel=31 seq_length=1 seq_position=1
+<region> sample=D3-63-1.ogg key=50 pitch_keycenter=50 lovel=32 hivel=63 seq_length=1 seq_position=1
+<region> sample=D3-95-1.ogg key=50 pitch_keycenter=50 lovel=64 hivel=95 seq_length=1 seq_position=1
+<region> sample=D3-127-1.ogg key=50 pitch_keycenter=50 lovel=96 hivel=127 seq_length=1 seq_position=1
+<group>
+<region> sample=Ds3-50-1.ogg key=59 pitch_keycenter=59 lovel=0 hivel=50 seq_length=2 seq_position=1 volume=4
+<region> sample=Ds3-50-1.ogg key=51 pitch_keycenter=51 lovel=0 hivel=50 seq_length=2 seq_position=1 volume=4
+<region> sample=Ds3-50-2.ogg key=59 pitch_keycenter=59 lovel=0 hivel=50 seq_length=2 seq_position=2 volume=4
+<region> sample=Ds3-50-2.ogg key=51 pitch_keycenter=51 lovel=0 hivel=50 seq_length=2 seq_position=2 volume=4
+<region> sample=Ds3-95-1.ogg key=59 pitch_keycenter=59 lovel=51 hivel=95 seq_length=2 seq_position=1 volume=4
+<region> sample=Ds3-95-1.ogg key=51 pitch_keycenter=51 lovel=51 hivel=95 seq_length=2 seq_position=1 volume=4
+<region> sample=Ds3-95-2.ogg key=59 pitch_keycenter=59 lovel=51 hivel=95 seq_length=2 seq_position=2 volume=4
+<region> sample=Ds3-95-2.ogg key=51 pitch_keycenter=51 lovel=51 hivel=95 seq_length=2 seq_position=2 volume=4
+<region> sample=Ds3-127-1.ogg key=59 pitch_keycenter=59 lovel=96 hivel=127 seq_length=2 seq_position=1 volume=4
+<region> sample=Ds3-127-1.ogg key=51 pitch_keycenter=51 lovel=96 hivel=127 seq_length=2 seq_position=1 volume=4
+<region> sample=Ds3-127-2.ogg key=59 pitch_keycenter=59 lovel=96 hivel=127 seq_length=2 seq_position=2 volume=4
+<region> sample=Ds3-127-2.ogg key=51 pitch_keycenter=51 lovel=96 hivel=127 seq_length=2 seq_position=2 volume=4
+<group>
+<region> sample=Fs3-127-1.ogg key=54 pitch_keycenter=54 lovel=0 hivel=127 seq_length=4 seq_position=1
+<region> sample=Fs3-127-2.ogg key=54 pitch_keycenter=54 lovel=0 hivel=127 seq_length=4 seq_position=2
+<region> sample=Fs3-127-3.ogg key=54 pitch_keycenter=54 lovel=0 hivel=127 seq_length=4 seq_position=3
+<region> sample=Fs3-127-4.ogg key=54 pitch_keycenter=54 lovel=0 hivel=127 seq_length=4 seq_position=4
+<group>
+<region> sample=As5-127-1.ogg key=82 pitch_keycenter=82 lovel=0 hivel=127 seq_length=4 seq_position=1
+<region> sample=As5-127-2.ogg key=82 pitch_keycenter=82 lovel=0 hivel=127 seq_length=4 seq_position=2
+<region> sample=As5-127-3.ogg key=82 pitch_keycenter=82 lovel=0 hivel=127 seq_length=4 seq_position=3
+<region> sample=As5-127-4.ogg key=82 pitch_keycenter=82 lovel=0 hivel=127 seq_length=4 seq_position=4

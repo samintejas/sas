@@ -16,6 +16,8 @@ pub const FX_IN: &str = "fx_in";
 pub const FX_OUT: &str = "fx_out";
 /// Three-band eq.
 pub const EQ: &str = "eq";
+/// Parametric eq: as many bands as wanted, see [`crate::peq`].
+pub const PEQ: &str = "parametric_eq";
 /// Compressor with a side-chain input.
 pub const COMP: &str = "comp";
 /// Stereo delay.
@@ -35,6 +37,8 @@ pub const OWN_SPACE: usize = sat_dsp::spaces::SPACES.len() - 1;
 pub const FILTER_DELAY: &str = "filter_delay";
 /// Saturation.
 pub const DRIVE: &str = "drive";
+/// A guitar amplifier and its cabinet.
+pub const AMP: &str = "amp";
 /// A worn tape machine: wobble, soft saturation, dull highs, dropouts, hiss.
 pub const TAPE: &str = "tape";
 /// Peak limiter.
@@ -67,7 +71,7 @@ pub const MIX_INS: usize = 8;
 /// The parameter that says how many of them a mix shows.
 pub const INPUTS: &str = "ins";
 
-/// How many inputs the mix `m` has.
+/// How many inputs the mix `m` shows.
 pub fn mix_ins(m: &sat_doc::Module) -> usize {
     m.params.get(INPUTS).map_or(2, |v| v.round().clamp(1.0, MIX_INS as f32) as usize)
 }
@@ -128,6 +132,11 @@ pub fn for_panel(kind: &str) -> bool {
     shows_audio(kind) || kind == NOTES || kind == SIGNAL
 }
 
+/// Does it show several signals over each other?
+pub fn compares(kind: &str) -> bool {
+    [SCOPE, SPECTRUM, HISTORY].contains(&kind)
+}
+
 /// Does it show the audio passing through?
 pub fn shows_audio(kind: &str) -> bool {
     [SCOPE, SPECTRUM, HISTORY, STEREO, TUNER].contains(&kind)
@@ -136,15 +145,17 @@ pub fn shows_audio(kind: &str) -> bool {
 /// The parameter key of the bypass switch.
 pub const BYPASS: &str = "bypass";
 /// The engine parameter index the bypass switch is sent to.
-pub const BYPASS_INDEX: u8 = 9;
+pub const BYPASS_INDEX: u8 = 15;
 
 /// Fx modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 37] = [
+pub const MODULES: [(&str, &str); 39] = [
     (FX_IN, "in"),
     (EQ, "eq"),
+    (PEQ, "parametric eq"),
     (COMP, "comp"),
     (GATE, "gate"),
     (DRIVE, "drive"),
+    (AMP, "amp"),
     (TAPE, "tape"),
     (CRUSH, "crush"),
     (FX_FILTER, "filter"),
@@ -200,6 +211,18 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         }
         [port("rate", true), port("sync", true), port("out", false), port("uni", false)]
     };
+    // the first goes through, the others are only shown
+    const COMPARE_PORTS: [PortSpec; MIX_INS + 1] = [
+        output("out"),
+        input("in"),
+        input("2"),
+        input("3"),
+        input("4"),
+        input("5"),
+        input("6"),
+        input("7"),
+        input("8"),
+    ];
     const COMP_PORTS: [PortSpec; 3] = [input("in"), input("side"), output("out")];
     const RING_PORTS: [PortSpec; 3] = [input("in"), input("carrier"), output("out")];
     const BAND_PORTS: [PortSpec; 3] = [input("in"), output("low"), output("high")];
@@ -209,9 +232,9 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
     match kind {
         FX_IN => &IN_PORTS,
         FX_OUT => &OUT_PORTS,
-        EQ | DELAY | REVERB | HALL | CONVOLUTION | FILTER_DELAY | DRIVE | TAPE | LIMITER | FX_FILTER | CHORUS
-        | FLANGER | PHASER | TREMOLO | CRUSH | PITCH | UTILITY | PLUGIN | FX_SEND | SCOPE | SPECTRUM | HISTORY
-        | STEREO | TUNER => &THROUGH,
+        EQ | PEQ | DELAY | REVERB | HALL | CONVOLUTION | FILTER_DELAY | DRIVE | AMP | TAPE | LIMITER | FX_FILTER
+        | CHORUS | FLANGER | PHASER | TREMOLO | CRUSH | PITCH | UTILITY | PLUGIN | FX_SEND | STEREO | TUNER => &THROUGH,
+        SCOPE | SPECTRUM | HISTORY => &COMPARE_PORTS,
         FX_RECEIVE => &OUT_ONLY,
         COMP | GATE => &COMP_PORTS,
         RING_MOD => &RING_PORTS,
@@ -236,6 +259,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("high", "high", -15.0, 15.0, 0.0, Unit::Db),
         p("freq", "freq", 200.0, 8000.0, 1000.0, Unit::Hz),
     ];
+    const PEQ_P: [ParamSpec; 1] = [p("level", "level", -24.0, 24.0, 0.0, Unit::Db)];
     const COMP_P: [ParamSpec; 5] = [
         p("thresh", "thresh", -50.0, 0.0, -18.0, Unit::Db),
         p("ratio", "ratio", 1.0, 20.0, 4.0, Unit::Ratio),
@@ -288,6 +312,18 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("mix", "mix", 0.0, 1.0, 0.3, Unit::Percent),
         synced(FX_SYNCS),
         len("1/8."),
+    ];
+    const AMP_P: [ParamSpec; 10] = [
+        p("type", "type", 0.0, 3.0, 1.0, Unit::Choice(sat_dsp::amp::AMPS)),
+        p("gain", "gain", 0.0, 1.0, 0.5, Unit::Percent),
+        p("bass", "bass", 0.0, 1.0, 0.5, Unit::Percent),
+        p("mid", "mid", 0.0, 1.0, 0.5, Unit::Percent),
+        p("treble", "treble", 0.0, 1.0, 0.5, Unit::Percent),
+        p("presence", "presence", 0.0, 1.0, 0.4, Unit::Percent),
+        p("cab", "cabinet", 0.0, 4.0, 3.0, Unit::Choice(sat_dsp::amp::CABS)),
+        p("mic", "mic", 0.0, 1.0, 0.5, Unit::Percent),
+        p("level", "level", -36.0, 12.0, 0.0, Unit::Db),
+        p("mix", "mix", 0.0, 1.0, 1.0, Unit::Percent),
     ];
     const TAPE_P: [ParamSpec; 7] = [
         p("drive", "drive", 0.0, 24.0, 6.0, Unit::Db),
@@ -405,6 +441,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         FX_IN => &IN_P,
         FX_OUT => &OUT_P,
         EQ => &EQ_P,
+        PEQ => &PEQ_P,
         COMP => &COMP_P,
         DELAY => &DELAY_P,
         REVERB => &REVERB_P,
@@ -412,6 +449,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         CONVOLUTION => &CONVOLUTION_P,
         FILTER_DELAY => &FILTER_DELAY_P,
         DRIVE => &DRIVE_P,
+        AMP => &AMP_P,
         TAPE => &TAPE_P,
         LIMITER => &LIMITER_P,
         FX_FILTER => &FILTER_P,

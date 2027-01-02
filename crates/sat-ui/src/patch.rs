@@ -85,6 +85,8 @@ pub struct PatchView {
     pub look: sat_modules::signals::Look,
     /// The recording picked on a multisampler's map, by number.
     pub recording: Option<(ModuleId, usize)>,
+    /// The band picked on a parametric eq, by number.
+    pub band: Option<(ModuleId, usize)>,
 }
 
 /// The canvas zoom range.
@@ -394,8 +396,12 @@ impl Minimap {
 pub struct LiveMods {
     /// Modulated knobs' positions, one per sounding voice.
     pub knobs: std::collections::HashMap<(ModuleId, String), Vec<f32>>,
-    /// What the scopes and their like hear.
-    pub watches: std::collections::HashMap<ModuleId, std::sync::Arc<sat_engine::Watch>>,
+    /// What the scopes and their like hear at each of their inputs.
+    pub watches: std::collections::HashMap<(ModuleId, usize), std::sync::Arc<sat_engine::Watch>>,
+    /// What each track's fader makes of it now (linear).
+    pub faders: HashMap<TrackId, f32>,
+    /// How long a bar is here, in seconds (0: unknown).
+    pub bar: f64,
     /// The rate that sound is at, in Hz (0: unknown).
     pub rate: f64,
     /// The signals looked at (see [`crate::signals`]).
@@ -422,7 +428,7 @@ impl LiveMods {
 
     /// What `module` hears, and at what rate.
     pub fn heard(&self, module: ModuleId) -> (Option<&sat_engine::Watch>, f64) {
-        (self.watches.get(&module).map(|w| &**w), self.heard_rate())
+        (self.watches.get(&(module, 0)).map(|w| &**w), self.heard_rate())
     }
 
     /// The rate the sound is at, in Hz.
@@ -1378,6 +1384,9 @@ pub fn layout(
         for m in modules_on(doc, *zone) {
             let mut c = card(doc, m, world, view.scroll, compact);
             c.kind = *kind;
+            if m.kind == sat_modules::fx::PEQ {
+                crate::eq::show_band(&mut c.face, m, crate::eq::picked(m, view.band));
+            }
             c.color = color_zone(&m.kind, *kind);
             if *kind != ZoneKind::Source && compact.is_none() {
                 mod_list(doc, view, &mut c);
@@ -1742,6 +1751,7 @@ impl PatchLayout {
                     Ctl::Graph(Graph::Notes | Graph::Dial) => PatchHit::Module(c.module),
                     Ctl::Graph(_) => PatchHit::Graph(c.module),
                     Ctl::Load => PatchHit::Sound(c.module),
+                    Ctl::Bands | Ctl::BandOn | Ctl::BandRemove => PatchHit::Graph(c.module),
                     Ctl::Recording => PatchHit::Recording(c.module),
                     Ctl::Uses => PatchHit::Choice(c.module, k.key),
                 };
@@ -2446,23 +2456,21 @@ pub fn draw(
             }
             p.rect(Rect::new(r.x0 + 10.0, hy - 5.0, r.x0 + 20.0, hy + 5.0), zc);
             let name = TextStyle::mono(12.0, c.text_max).medium();
-            if card.plugin {
-                // the maker's name for it can be long
-                p.text_fit(
-                    r.x0 + 28.0,
-                    hy,
-                    &m.name,
-                    &name,
-                    card.rows.or(card.power).map_or(r.x1 - 10.0, |w| w.x0) - r.x0 - 30.0,
-                );
-            } else {
-                p.text(r.x0 + 28.0, hy, &m.name, &name, Align::Left);
-            }
             let kind = sat_modules::label_of(&m.kind);
             let right = card.rows.or(card.map).or(card.power).map_or(r.x1 - 10.0, |pw| pw.x0 - 6.0);
             let shares = card.face.iter().any(|k| k.in_header());
-            if kind != m.name && !shares && !card.plugin {
-                p.text(right, hy, kind, &TextStyle::mono(10.5, c.text_secondary), Align::Right);
+            let from = r.x0 + 28.0;
+            let wide = p.fonts.measure(&m.name, &name) as f64;
+            if shares {
+                p.text(from, hy, &m.name, &name, Align::Left);
+            } else {
+                // its own name can be long
+                p.text_fit(from, hy, &m.name, &name, right + 4.0 - from);
+            }
+            let st = TextStyle::mono(10.5, c.text_secondary);
+            let room = right - from - wide - 8.0;
+            if kind != m.name && !shares && !card.plugin && p.fonts.measure(kind, &st) as f64 <= room {
+                p.text(right, hy, kind, &st, Align::Right);
             }
             let off = sat_modules::fx::bypassed(m);
             if let Some(pw) = card.power {
@@ -2516,17 +2524,7 @@ pub fn draw(
             if let Some(pv) = card.preview.filter(|_| m.kind == sat_modules::fx::NOTES) {
                 p.clip(pv, |p| crate::quick::draw_notes(p, th, m, None, pv));
             } else if let Some(pv) = card.preview.filter(|_| sat_modules::fx::shows_audio(&m.kind)) {
-                let (heard, rate) = live.heard(m.id);
-                crate::visual::draw(
-                    p,
-                    th,
-                    &m.kind,
-                    heard.filter(|_| !off),
-                    rate,
-                    &live.memory,
-                    crate::visual::key(m.id),
-                    pv,
-                );
+                crate::compare::draw(p, th, doc, m, live, off, pv);
             }
             // a plugin's name and state
             if let Some(pv) = card.preview.filter(|_| is_plugin(&m.kind)) {

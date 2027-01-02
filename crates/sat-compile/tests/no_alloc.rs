@@ -151,7 +151,13 @@ fn instrument_patches_drums_and_samplers_do_not_allocate() {
     s.h.apply("cloud", [op, own, cable(cloud, "out", osc[0], "pos")]).unwrap();
     // an 808 beside the bass's voices, and another and a drum rack in them
     let mut ops = Vec::new();
-    for (kind, port) in [(ins::BASS_808, None), (ins::BASS_808, Some("carrier")), (ins::DRUM_RACK, Some("in"))] {
+    for (kind, port) in [
+        (ins::BASS_808, None),
+        (ins::BASS_808, Some("carrier")),
+        (ins::GUITAR, None),
+        (ins::GUITAR, Some("carrier")),
+        (ins::DRUM_RACK, Some("in")),
+    ] {
         let (m, op) = sat_modules::add_module(s.h.doc(), grid, kind, (0.0, 1500.0));
         ops.push(op);
         if let Some(port) = port {
@@ -200,12 +206,23 @@ fn instrument_patches_drums_and_samplers_do_not_allocate() {
     // and a full fx chain on the bass
     let fx_grid = s.h.doc().tracks[&s.bass].fx_zones[0];
     use sat_modules::fx;
-    for k in [fx::EQ, fx::COMP, fx::DRIVE, fx::TAPE, fx::FX_FILTER, fx::DELAY, fx::REVERB, fx::CONVOLUTION, fx::LIMITER]
-    {
+    for k in [
+        fx::EQ,
+        fx::PEQ,
+        fx::COMP,
+        fx::DRIVE,
+        fx::AMP,
+        fx::TAPE,
+        fx::FX_FILTER,
+        fx::DELAY,
+        fx::REVERB,
+        fx::CONVOLUTION,
+        fx::LIMITER,
+    ] {
         let (_, ops) = fx::insert(s.h.doc(), fx_grid, k);
         s.h.apply("fx", ops).unwrap();
     }
-    assert_eq!(sat_compile::build_fx(s.h.doc(), fx_grid).unwrap().0.len(), 11);
+    assert_eq!(sat_compile::build_fx(s.h.doc(), fx_grid).unwrap().0.len(), 13);
     // an arp on the bass's notes, with an lfo on two of its knobs
     let src = s.h.doc().tracks[&s.bass].source_zone.unwrap();
     let roll = sat_modules::clip_sources(s.h.doc(), s.bass_clip)[0];

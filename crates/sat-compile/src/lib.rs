@@ -119,7 +119,7 @@ pub struct Compiled {
     /// Where each modulated knob's live positions show up: the tap and its row.
     taps: HashMap<(ModuleId, String), (Arc<ModTap>, usize)>,
     /// What the scopes and their like show.
-    watches: HashMap<ModuleId, Arc<Watch>>,
+    watches: HashMap<(ModuleId, usize), Arc<Watch>>,
 }
 
 /// What a track takes from the launcher or the arrangement.
@@ -239,9 +239,9 @@ impl Compiled {
         self.meters.get(&track)
     }
 
-    /// What a scope, spectrum or level history shows.
-    pub fn watch(&self, module: ModuleId) -> Option<&Arc<Watch>> {
-        self.watches.get(&module)
+    /// What a scope, spectrum or level history shows of its input `j`.
+    pub fn watch(&self, module: ModuleId, j: usize) -> Option<&Arc<Watch>> {
+        self.watches.get(&(module, j))
     }
 
     /// A modulated knob's live positions (0–1), one per sounding voice.
@@ -772,7 +772,7 @@ fn vkind(kind: &str) -> Option<VKind> {
         ins::RING => VKind::Ring,
         ins::FOLD => VKind::Fold,
         ins::SPREAD => VKind::Spread,
-        ins::SAMPLER | ins::MULTI | ins::BASS_808 | ins::DRUM_RACK => VKind::Player,
+        ins::SAMPLER | ins::MULTI | ins::BASS_808 | ins::GUITAR | ins::DRUM_RACK => VKind::Player,
         _ => return None,
     })
 }
@@ -1442,12 +1442,15 @@ fn signal_of(port: &str) -> Option<usize> {
     ["pitch", "gate", "vel", "pan", "gain", "pressure", "slide"].iter().position(|p| *p == port)
 }
 
+const _: () = assert!(sat_modules::fx::BYPASS_INDEX as usize == FX_PARAMS - 1);
+
 fn fx_kind(kind: &str) -> Option<FxKind> {
     use sat_modules::fx as f;
     Some(match kind {
         f::FX_IN => FxKind::In,
         f::FX_OUT => FxKind::Out,
         f::EQ => FxKind::Eq,
+        f::PEQ => FxKind::Peq,
         f::COMP => FxKind::Comp,
         f::DELAY => FxKind::Delay,
         f::REVERB => FxKind::Reverb,
@@ -1455,6 +1458,7 @@ fn fx_kind(kind: &str) -> Option<FxKind> {
         f::CONVOLUTION => FxKind::Convolution,
         f::FILTER_DELAY => FxKind::FilterDelay,
         f::DRIVE => FxKind::Drive,
+        f::AMP => FxKind::Amp,
         f::TAPE => FxKind::Tape,
         f::LIMITER => FxKind::Limiter,
         f::FX_FILTER => FxKind::Filter,
@@ -1618,13 +1622,13 @@ fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild>
     };
     for r in doc.routes_on(grid) {
         let (Some(src), Some(to)) = (signal(&r.from), slots.iter().position(|m| *m == r.module)) else { continue };
-        let specs = sat_modules::params_of(&doc.modules[&r.module].kind);
-        let Some(param) = specs.iter().take(FX_PARAMS - 1).position(|s| s.key == r.param) else { continue };
-        let spec = &specs[param];
+        let kind = &doc.modules[&r.module].kind;
+        let Some(param) = fx_param(kind, &r.param) else { continue };
+        let Some(spec) = sat_modules::spec(kind, &r.param) else { continue };
         let curve = ModCurve { min: spec.min, max: spec.max, log: spec.log(), whole: spec.whole() };
         let (scale, offset) = polarity(doc, r);
         let via = r.via.as_ref().and_then(signal).unwrap_or(NONE);
-        routes.push(Route { module: to as u16, param: param as u8, src, depth: r.depth, curve, scale, offset, via });
+        routes.push(Route { module: to as u16, param, src, depth: r.depth, curve, scale, offset, via });
     }
     // outputs sent back to the patch
     let sends = link
@@ -1652,6 +1656,18 @@ fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild>
     Some(FxBuild { mods: out, slots, imports, pairs, routes, sends, lanes, bused, out_imports, ports })
 }
 
+/// The engine's number of parameter `key` of an fx module of `kind`.
+fn fx_param(kind: &str, key: &str) -> Option<u8> {
+    let own = sat_modules::params_of(kind).iter().take(FX_PARAMS - 1).position(|s| s.key == key);
+    own.map(|i| i as u8).or_else(|| sat_modules::peq::index(key).filter(|_| kind == sat_modules::fx::PEQ))
+}
+
+/// The parameters of an eq's bands, as its module's macros leave them.
+fn eq_bands(doc: &Document, m: &Module) -> Vec<f32> {
+    let m = sat_modules::macros::resolved(doc, m);
+    sat_modules::peq::values(|k| m.params.get(k).copied())
+}
+
 /// Live parameter targets of the modules in `slots`: every spec parameter,
 /// plus the bypass switch of fx modules.
 fn module_targets(doc: &Document, slots: &[ModuleId]) -> Vec<(ParamTarget, Param)> {
@@ -1668,6 +1684,12 @@ fn module_targets(doc: &Document, slots: &[ModuleId]) -> Vec<(ParamTarget, Param
             }
             let target = ParamTarget::Module { module: *id, param: s.key.into() };
             targets.push((target, Param::Module { slot, index: index as u8 }));
+        }
+        if m.kind == sat_modules::fx::PEQ {
+            for s in sat_modules::peq::params(m) {
+                let target = ParamTarget::Module { module: *id, param: s.key.into() };
+                targets.extend(sat_modules::peq::index(s.key).map(|index| (target, Param::Module { slot, index })));
+            }
         }
         if sat_modules::fx::bypassable(&m.kind) {
             let target = ParamTarget::Module { module: *id, param: sat_modules::fx::BYPASS.into() };
@@ -1820,6 +1842,7 @@ fn player(doc: &Document, m: &Module, sounds: &Sounds, plugins: &dyn Plugins) ->
             .with_voices(v[3] as usize, module_voices(doc, m))
             .with_pads(&rack::engine_map(m)),
         ins::PLUGIN_SYNTH => Instrument::plugged(m.id.0.as_u128() as u64, plugins.processor(m.id), v),
+        ins::GUITAR => Instrument::guitar(Vec::new(), v),
         _ => Instrument::bass_808(Vec::new(), v),
     }
 }
@@ -1843,6 +1866,7 @@ fn key_map(m: &Module, sounds: &Sounds) -> sat_engine::KeyMap {
             }),
             tail: z.tail,
             once: z.once,
+            choke: z.choke,
         })
     };
     sat_engine::KeyMap::new(m.map.iter().filter_map(zone).collect())
@@ -1884,6 +1908,7 @@ fn fixed_note(m: &Module) -> u8 {
     match m.kind.as_str() {
         ins::SAMPLER => m.params.get("root").map_or(60, |r| r.round().clamp(0.0, 127.0) as u8),
         ins::BASS_808 => 36,
+        ins::GUITAR => 52,
         ins::DRUM_RACK => pad().unwrap_or(36),
         _ => 60,
     }
@@ -2955,6 +2980,11 @@ fn compile_inner(
                     params.insert(target, (id, param, Conv::Same));
                 }
                 let mut fx = Fx::new(chain, sample_rate, max_block).with_dice(doc.take.play as u32);
+                for (slot, m) in slots.iter().enumerate() {
+                    if doc.modules[m].kind == sat_modules::fx::PEQ {
+                        fx.set_bands(slot, eq_bands(doc, &doc.modules[m]));
+                    }
+                }
                 if !imports.is_empty() || !pairs.is_empty() || !routes.is_empty() {
                     fx = match &link.taps {
                         Some(t) => fx.with_taps(t.clone(), imports, routes).with_pairs(pairs),
@@ -2965,7 +2995,10 @@ fn compile_inner(
                         keys.dedup();
                         for (row, (m, p)) in keys.into_iter().enumerate() {
                             let id = slots[m as usize];
-                            let key = sat_modules::params_of(&doc.modules[&id].kind)[p as usize].key;
+                            let own = sat_modules::params_of(&doc.modules[&id].kind).get(p as usize);
+                            let Some(key) = own.map(|s| s.key).or_else(|| sat_modules::peq::key_at(p)) else {
+                                continue;
+                            };
                             taps.insert((id, key.to_string()), (tap.clone(), row));
                         }
                     }
@@ -2981,8 +3014,10 @@ fn compile_inner(
                 }
                 fx = fx.with_ports(ports);
                 for (slot, m) in slots.iter().enumerate() {
-                    if let Some(w) = fx.watch(slot) {
-                        watches.insert(*m, w.clone());
+                    for j in 0..FX_INS {
+                        if let Some(w) = fx.watch(slot, j) {
+                            watches.insert((*m, j), w.clone());
+                        }
                     }
                     if let Some(i) = impulse(&doc.modules[m], doc, sounds, sample_rate as f32) {
                         fx.set_impulse(slot, i);
@@ -3011,8 +3046,7 @@ fn compile_inner(
             lane_automation(doc, &ParamTarget::Gain(t), &tempo, sample_rate),
         )
         .with_pan_lane(lane_automation(doc, &ParamTarget::Pan(t), &tempo, sample_rate))
-        .with_envelopes(clip_envelopes(doc, t, &tempo, sample_rate))
-        .with_meter(meter);
+        .with_envelopes(clip_envelopes(doc, t, &tempo, sample_rate));
         let strip = match vca {
             Some(v) => {
                 vcas.entry(v.id).or_default().push(strip_id);
@@ -3020,7 +3054,8 @@ fn compile_inner(
                 strip.with_vca(v.mixer.gain_db, lane)
             }
             None => strip,
-        };
+        }
+        .with_meter(meter);
         strips.insert(t, strip_id);
         b.node(strip_id, NodeKind::Strip(Box::new(strip)), pre.map(|p| vec![(p, 1.0)]).unwrap_or_default());
         params.insert(ParamTarget::Gain(t), (strip_id, Param::GainDb, Conv::Same));
