@@ -1352,6 +1352,38 @@ fn oscillators_play_built_in_and_own_wavetables() {
 }
 
 #[test]
+fn a_granular_plays_its_sound_at_the_notes_pitch() {
+    use sat_modules::instrument as ins;
+    let mut s = song();
+    let grid = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    let (ops, ids) = synth(s.h.doc(), grid, &[]);
+    s.h.apply("patch", ops).unwrap();
+    let (cloud, op) = sat_modules::add_module(s.h.doc(), grid, ins::GRANULAR, (196.0, 300.0));
+    let to = PortRef::new(ids[1], "in");
+    let old = s.h.doc().cables.values().find(|k| k.to == to).unwrap().id;
+    let link = Op::Connect { id: CableId::new(), from: PortRef::new(cloud, "out"), to };
+    s.h.apply("cloud", [op, Op::Disconnect { id: old }, link]).unwrap();
+    let audio = AudioId::new();
+    let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * std::f32::consts::TAU * 110.0 / 48_000.0).sin()).collect();
+    let mut sounds = sat_compile::Sounds::new();
+    sounds.insert(audio, std::sync::Arc::new(sat_engine::Sample::from_interleaved(48_000.0, 1, &tone)));
+    let play = |doc: &Document| {
+        let c = sat_compile::compile_with(doc, 48_000.0, 512, &sounds).unwrap();
+        sat_engine::render(c.schedule, 0, 24_000, 512).0
+    };
+    let silent = play(s.h.doc());
+    let file =
+        AudioFile { id: audio, name: "t".into(), file: "t.wav".into(), rate: 48_000, channels: 1, frames: 48_000 };
+    s.h.apply("wav", [Op::AddAudio { file }, Op::SetModuleAudio { module: cloud, audio: Some(audio) }]).unwrap();
+    let own = play(s.h.doc());
+    assert!(rms(&own) > rms(&silent) + 0.01, "{} {}", rms(&own), rms(&silent));
+    // a root an octave lower plays it an octave higher
+    let root = ParamTarget::Module { module: cloud, param: "root".into() };
+    s.h.apply("root", [Op::SetValue { target: root, value: 48.0 }]).unwrap();
+    assert_ne!(own, play(s.h.doc()));
+}
+
+#[test]
 fn a_convolution_answers_as_its_space_or_its_own_sound() {
     use sat_modules::fx;
     let mut s = song();
