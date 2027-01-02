@@ -136,6 +136,10 @@ The recorded instruments are made from free recordings by generous people:
   by Alexander Holm, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/),
   cut and shortened. Please credit Alexander Holm if you publish the recordings
   themselves.
+- The electric guitar is from
+  [tonejs-instruments](https://github.com/nbrosowsky/tonejs-instruments),
+  [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), tuned and evened
+  out.
 - The zither is from the
   [Versilian Community Sample Library](https://github.com/sgossner/VCSL) and the
   others are from

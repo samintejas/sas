@@ -1,0 +1,4 @@
+[env]
+# a debug build copies whole modules on the stack: tests get as much of it as
+# the app's own thread has
+RUST_MIN_STACK = "8388608"

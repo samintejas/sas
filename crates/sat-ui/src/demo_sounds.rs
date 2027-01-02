@@ -1,5 +1,6 @@
-//! Sounds the demo song plays, synthesised so it needs no files: an
-//! acoustic-style drum kit cut into slices (one per note from 36), and ear
+//! Sounds the app comes with, synthesised so they need no files: an
+//! acoustic-style drum kit cut into slices (one per note from 36), the demo
+//! song's electronic drums (a sound each), and ear
 //! candy for transitions (a riser, a downlifter, an impact, a reversed
 //! cymbal and a vinyl bed). Each is made once per process and cloned.
 
@@ -15,7 +16,7 @@ const RATE: f32 = 44_100.0;
 const FX_RATE: f32 = 32_000.0;
 
 /// The kit's pads, in slice order: note 36 + index plays pad `index`, laid
-/// out on the General MIDI drum notes so the step rows fit.
+/// out on the General MIDI drum notes so the drum sequencer's rows fit.
 pub const KIT: [&str; 16] = [
     "kick",
     "rim",
@@ -197,47 +198,112 @@ fn normalize(l: &mut [f32], r: &mut [f32], peak: f32) {
     }
 }
 
-/// A metal kick: a hard click of the beater over a short, deep thump.
-fn rock_kick(rate: f32) -> Vec<f32> {
+/// A deep kick: a soft sweep into a long, round low f.
+fn deep_kick(rate: f32) -> Vec<f32> {
     let n = secs(0.5, rate);
     let (mut osc, mut noise, mut click) = (Osc::default(), Noise::new(13), Svf::default());
     (0..n)
         .map(|i| {
             let t = i as f32 / rate;
-            let hz = 56.0 + 230.0 * (-t / 0.014).exp();
-            let body = osc.next(Shape::Sine, hz / rate, 0.0) * env(t, 0.22);
-            let beater = click.process(noise.sample(), 4200.0, 0.45, rate, Mode::BandPass) * env(t, 0.02);
-            ((body * 2.2 + beater * 2.6).tanh()) * 0.95
+            let hz = 43.65 + 150.0 * (-t / 0.016).exp() + 40.0 * (-t / 0.06).exp();
+            let body = osc.next(Shape::Sine, hz / rate, 0.0) * env(t, 0.45);
+            let tick = click.process(noise.sample(), 2600.0, 0.2, rate, Mode::BandPass) * env(t, 0.01);
+            let out = ((i as f32 / n as f32 - 0.85) / 0.15).clamp(0.0, 1.0);
+            (body * 1.5 + tick * 0.35).tanh() * (1.0 - out)
         })
         .collect()
 }
 
-/// A big rock snare: a deep shell with a ring to it under long wires.
-fn rock_snare(rate: f32) -> Vec<f32> {
-    let n = secs(0.6, rate);
-    let (mut a, mut b, mut c, mut noise) = (Osc::default(), Osc::default(), Osc::default(), Noise::new(53));
-    let (mut hp, mut crack) = (Svf::default(), Svf::default());
-    (0..n)
+/// Outside: wind that wanders in width and colour, and a little rain.
+fn air(len: f32) -> Sample {
+    use std::f32::consts::TAU;
+    let rate = FX_RATE;
+    let n = secs(len, rate);
+    let mut sides = [(5u32, 0.0f32), (77, 1.9)].map(|(seed, turn)| {
+        let (mut noise, mut low, mut high, mut rain) = (Noise::new(seed), Svf::default(), Svf::default(), 0.0f32);
+        let mut drops = Noise::new(seed + 1);
+        (0..n)
+            .map(|i| {
+                // (whole turns, so it loops)
+                let x = i as f32 / n as f32 * TAU;
+                let gust = 0.5 + 0.25 * (x * 3.0 + turn).sin() + 0.25 * (x * 7.0 + turn * 2.0).sin();
+                let hiss = noise.sample();
+                let wind = low.process(hiss, 260.0 + 900.0 * gust * gust, 0.25, rate, Mode::BandPass) * (0.3 + gust);
+                if drops.sample() > 0.9996 {
+                    rain = drops.sample().abs();
+                }
+                rain *= 0.985;
+                wind + high.process(hiss * rain, 4200.0, 0.3, rate, Mode::BandPass) * 0.35
+            })
+            .collect::<Vec<f32>>()
+    });
+    let [l, r] = &mut sides;
+    normalize(l, r, 0.5);
+    let [l, r] = sides;
+    Sample { rate, l, r }
+}
+
+/// A tight noise hat, `len` seconds long: thin, high and clean.
+fn club_hat(rate: f32, len: f32, seed: u32) -> Vec<f32> {
+    let (mut noise, mut metal) = (Noise::new(seed), Metal::new());
+    let (mut hp, mut soft, mut softer) = (Svf::default(), Svf::default(), Svf::default());
+    (0..secs(len, rate))
         .map(|i| {
             let t = i as f32 / rate;
-            let drop = 1.0 + 0.6 * (-t / 0.007).exp();
-            let shell = a.next(Shape::Sine, 196.0 * drop / rate, 0.0) * env(t, 0.2)
-                + b.next(Shape::Sine, 348.0 * drop / rate, 0.0) * 0.5 * env(t, 0.14)
-                + c.next(Shape::Sine, 811.0 / rate, 0.0) * 0.12 * env(t, 0.22);
-            let x = noise.sample();
-            let wires = hp.process(x, 1100.0, 0.1, rate, Mode::HighPass) * env(t, 0.32);
-            let snap = crack.process(x, 2600.0, 0.4, rate, Mode::BandPass) * env(t, 0.03);
-            ((shell * 1.3 + wires * 0.9 + snap * 1.2) * 1.5).tanh() * (t / 0.0005).min(1.0)
+            let x = hp.process(noise.sample(), 8200.0, 0.25, rate, Mode::HighPass) + metal.next(1.9, 10_500.0, rate);
+            // without its very top, which would only hiss and overshoot
+            let x = soft.process(x, 11_500.0, 0.1, rate, Mode::LowPass);
+            let x = softer.process(x, 13_000.0, 0.1, rate, Mode::LowPass);
+            x * env(t, len * 0.9) * (t / 0.002).min(1.0)
         })
         .collect()
 }
 
-/// A drum kit as one sound and where each pad's slice starts (frames);
-/// `rock` hits harder in a bigger room.
-fn make_kit(rock: bool) -> (Sample, Vec<u64>) {
+/// A note of two sines, one bending the other: `hz` falling by `fall`
+/// octaves as it dies away over `len` seconds.
+fn bleep(rate: f32, hz: f32, ratio: f32, bend: f32, fall: f32, len: f32) -> Vec<f32> {
+    let (mut car, mut bender) = (0.0f32, 0.0f32);
+    (0..secs(len, rate))
+        .map(|i| {
+            let t = i as f32 / rate;
+            let f = hz * 2f32.powf(-fall * (1.0 - (-t / (len * 0.15)).exp()));
+            car = (car + f / rate).fract();
+            bender = (bender + f * ratio / rate).fract();
+            let m = (bender * std::f32::consts::TAU).sin() * bend * env(t, len * 0.5);
+            (car * std::f32::consts::TAU + m).sin() * env(t, len) * (t / 0.0006).min(1.0)
+        })
+        .collect()
+}
+
+/// The demo song's electronic drums, a sound each, the tuned ones `up`
+/// semitones higher.
+fn club(up: f32) -> Vec<(&'static str, Sample)> {
+    let rate = RATE;
+    let bleep = |rate, hz: f32, ratio, bend, fall, len| bleep(rate, hz * 2f32.powf(up / 12.0), ratio, bend, fall, len);
+    let hit = |name, (mut l, mut r): (Vec<f32>, Vec<f32>), peak: f32| {
+        normalize(&mut l, &mut r, peak);
+        (name, Sample { rate, l, r })
+    };
+    vec![
+        // the kick stays dry, so the low end stays clean
+        hit("deep kick", (deep_kick(rate), deep_kick(rate)), 0.95),
+        hit("club clap", roomy(clap(rate), 0.35, 0.9, rate), 0.85),
+        hit("tight hat", roomy(club_hat(rate, 0.06, 37), 0.05, 0.3, rate), 0.7),
+        hit("airy hat", roomy(club_hat(rate, 0.26, 41), 0.12, 0.6, rate), 0.7),
+        hit("click", roomy(bleep(rate, 2093.0, 1.41, 2.0, 0.6, 0.07), 0.25, 0.8, rate), 0.7),
+        hit("blip", roomy(bleep(rate, 698.5, 2.76, 1.6, 0.8, 0.16), 0.25, 0.9, rate), 0.7),
+        hit("fm tom", roomy(bleep(rate, 174.6, 1.5, 1.8, 1.0, 0.32), 0.25, 0.9, rate), 0.8),
+        hit("wood", roomy(bleep(rate, 415.3, 2.4, 0.9, 0.25, 0.09), 0.2, 0.5, rate), 0.7),
+        hit("low wood", roomy(bleep(rate, 261.6, 1.9, 0.8, 0.3, 0.14), 0.2, 0.5, rate), 0.75),
+        hit("club snare", roomy(snare(rate), 0.25, 0.8, rate), 0.8),
+    ]
+}
+
+/// The drum kit as one sound and where each pad's slice starts (frames).
+fn make_kit() -> (Sample, Vec<u64>) {
     let rate = RATE;
     type Hit = ((Vec<f32>, Vec<f32>), f32);
-    let mut hits: Vec<Hit> = vec![
+    let hits: Vec<Hit> = vec![
         (roomy(kick(rate), 0.12, 0.5, rate), 1.0),
         (roomy(rim(rate), 0.2, 0.6, rate), 0.55),
         (roomy(snare(rate), 0.32, 0.9, rate), 0.9),
@@ -255,11 +321,6 @@ fn make_kit(rock: bool) -> (Sample, Vec<u64>) {
         (roomy(tom(rate, 175.0), 0.3, 0.8, rate), 0.78),
         (roomy(cymbal(rate, 1.8, true), 0.1, 1.0, rate), 0.36),
     ];
-    if rock {
-        hits[0].0 = roomy(rock_kick(rate), 0.1, 0.5, rate);
-        hits[2] = (roomy(rock_snare(rate), 0.35, 1.1, rate), 0.95);
-        hits[13].1 = 0.6;
-    }
     let (mut l, mut r, mut slices) = (Vec::new(), Vec::new(), Vec::new());
     for ((mut hl, mut hr), peak) in hits {
         normalize(&mut hl, &mut hr, peak);
@@ -290,7 +351,7 @@ fn sweep(len: f32, up: bool, seed: u32) -> Sample {
         let amp = if up { k.powf(1.6) * (1.0 - ((x - 0.985) / 0.015).clamp(0.0, 1.0)) } else { k.powf(2.2) };
         let a = fl.process(nl.sample(), hz, 0.55, rate, Mode::BandPass);
         let b = fr.process(nr.sample(), hz * 1.06, 0.55, rate, Mode::BandPass);
-        let p = 220.0 * 2f32.powf(k);
+        let p = 174.6 * 2f32.powf(k);
         let t = tone.next(Shape::Saw, p / rate, 0.0) * 0.12 + tone2.next(Shape::Saw, p * 1.007 / rate, 0.0) * 0.12;
         let fade = (i as f32 / (0.02 * rate)).min(1.0);
         l.push((a * 1.2 + t * k) * amp * fade);
@@ -355,17 +416,176 @@ fn vinyl(len: f32) -> Sample {
     Sample { rate, l, r }
 }
 
-/// The demo's generated sounds: (name, sound), plus the kit's slices.
-pub struct Sounds {
+/// Small things that happen once in a song, each panned about and a beat or
+/// so long; `bar` is a bar's length in seconds, `up` how many semitones above f
+/// minor they are.
+fn candy(bar: f32, up: f32) -> Vec<(&'static str, Sample)> {
+    use std::f32::consts::TAU;
+    let rate = FX_RATE;
+    let beat = bar / 4.0;
+    // the sum of `parts`: start and length (s), pan, and what sounds at `t`
+    // seconds into it
+    type Part<'a> = (f32, f32, f32, Box<dyn FnMut(f32) -> f32 + 'a>);
+    let mix = |len: f32, peak: f32, room: f32, parts: Vec<Part>| {
+        let n = secs(len, rate);
+        let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
+        for (at, long, pan, mut f) in parts {
+            let (gl, gr) = (((1.0 - pan) * 0.5).sqrt(), ((1.0 + pan) * 0.5).sqrt());
+            for i in 0..secs(long, rate) {
+                let (t, k) = (i as f32 / rate, secs(at, rate) + i);
+                if k < n {
+                    let x = f(t) * (t / 0.002).min(1.0) * ((long - t) / 0.004).clamp(0.0, 1.0);
+                    l[k] += x * gl;
+                    r[k] += x * gr;
+                }
+            }
+        }
+        let mut verb = Reverb::new(rate);
+        for (cl, cr) in l.chunks_mut(512).zip(r.chunks_mut(512)) {
+            verb.process(cl, cr, &[0.4, 1.0, 0.01, 300.0, room], rate);
+        }
+        normalize(&mut l, &mut r, peak);
+        Sample { rate, l, r }
+    };
+    // a sine that goes from `a` to `b` Hz, getting there fast at first
+    let chirp = |a: f32, b: f32, long: f32, bend: f32| {
+        let (mut p, mut q) = (0.0f32, 0.0f32);
+        move |t: f32| {
+            let hz = a * (b / a).powf((t / long).powf(0.5));
+            p = (p + hz / rate).fract();
+            q = (q + hz * 1.5 / rate).fract();
+            (p * TAU + (q * TAU).sin() * bend).sin() * (1.0 - t / long).max(0.0)
+        }
+    };
+    let hz = |note: f32| 440.0 * 2f32.powf((note + up - 69.0) / 12.0);
+    let mut dice = Noise::new(271);
+    let mut roll = move || dice.sample();
+    let bubbles = (0..9)
+        .map(|i| {
+            let (from, long) = (420.0 * 2f32.powf(roll() * 1.1 + 0.6), 0.05 + 0.03 * roll().abs());
+            let at = i as f32 * beat / 8.0;
+            (at, long, roll() * 0.9, Box::new(chirp(from, from * 2.4, long, 0.0)) as Box<dyn FnMut(f32) -> f32>)
+        })
+        .collect();
+    // slices of a crushed chord, some of them twice as fast
+    let slice = beat / 8.0;
+    let glitch = (0..8)
+        .filter(|i| *i != 3 && *i != 6)
+        .map(|i| {
+            let note = hz([65.0, 77.0, 72.0, 84.0, 68.0, 89.0, 65.0, 80.0][i]);
+            let (mut p, mut held, mut k) = (0.0f32, 0.0f32, 0u32);
+            let skip = 4 + 5 * (i as u32 % 4);
+            let twice = i % 3 == 1;
+            let f = move |t: f32| {
+                p = (p + note / rate).fract();
+                if k % skip == 0 {
+                    held = ((p * TAU * 2.0).sin() + (p * 2.0 - 1.0) * 0.6) * 4.0;
+                    held = held.round() / 4.0;
+                }
+                k += 1;
+                let gate = if twice && (t / slice * 4.0) as i32 % 2 == 1 { 0.0 } else { 1.0 };
+                held * gate * (1.0 - t / slice * 0.6)
+            };
+            (i as f32 * slice, slice, roll(), Box::new(f) as Box<dyn FnMut(f32) -> f32>)
+        })
+        .collect();
+    // a mouth that says "ah" faster and faster
+    let mut stutter: Vec<Part> = Vec::new();
+    let (mut at, mut step) = (0.0, beat / 4.0);
+    while at < beat - 0.005 {
+        let (mut p, mut a, mut o) = (0.0f32, Svf::default(), Svf::default());
+        let long = step * 0.75;
+        let open = at / beat;
+        let f = move |t: f32| {
+            p = (p + hz(65.0) / rate).fract();
+            let x = p * 2.0 - 1.0;
+            let y = a.process(x, 450.0 + 500.0 * open, 0.85, rate, Mode::BandPass)
+                + o.process(x, 1000.0 + 1300.0 * open, 0.85, rate, Mode::BandPass) * 0.7;
+            y * (1.0 - t / long * 0.5)
+        };
+        stutter.push((at, long, if stutter.len() % 2 == 0 { -0.5 } else { 0.5 }, Box::new(f)));
+        at += step;
+        step = (step * 0.75).max(beat / 16.0);
+    }
+    let chimes = [89.0, 92.0, 96.0, 99.0, 96.0, 103.0]
+        .iter()
+        .enumerate()
+        .map(|(i, note)| {
+            let (mut p, mut q, f0) = (0.0f32, 0.0f32, hz(*note - 12.0));
+            let f = move |t: f32| {
+                p = (p + f0 / rate).fract();
+                q = (q + f0 * 2.76 / rate).fract();
+                (p * TAU).sin() * env(t, 0.9) + (q * TAU).sin() * 0.4 * env(t, 0.3)
+            };
+            let pan = if i % 2 == 0 { -0.7 } else { 0.7 };
+            (i as f32 * beat / 4.0, 0.9, pan, Box::new(f) as Box<dyn FnMut(f32) -> f32>)
+        })
+        .collect();
+    // wind from one side to the other
+    let n = secs(bar, rate);
+    let (mut noise, mut bp) = (Noise::new(83), Svf::default());
+    let wind: Vec<(f32, f32)> = (0..n)
+        .map(|i| {
+            let x = i as f32 / n as f32;
+            let hill = (x * std::f32::consts::PI).sin();
+            let y = bp.process(noise.sample(), 500.0 + 4500.0 * hill * hill, 0.5, rate, Mode::BandPass) * hill.powi(2);
+            (y * (1.0 - x).sqrt(), y * x.sqrt())
+        })
+        .collect();
+    let (mut l, mut r): (Vec<f32>, Vec<f32>) = wind.into_iter().unzip();
+    normalize(&mut l, &mut r, 0.6);
+    vec![
+        ("bubbles", mix(beat * 1.5, 0.7, 0.15, bubbles)),
+        ("glitch", mix(beat * 1.1, 0.6, 0.08, glitch)),
+        ("stutter", mix(beat, 0.8, 0.1, stutter)),
+        ("chimes", mix(beat * 3.5, 0.6, 0.3, chimes)),
+        ("whoosh", Sample { rate, l, r }),
+        ("sub drop", mix(bar, 0.85, 0.0, vec![(0.0, bar, 0.0, Box::new(chirp(87.3, 32.0, bar, 0.2)))])),
+    ]
+}
+
+/// The sounds the browser offers, and the kit they come from.
+struct Sounds {
     /// The drum kit (all pads in one sound).
-    pub kit: Sample,
+    kit: Sample,
     /// Where each kit pad starts, in frames.
-    pub slices: Vec<u64>,
-    /// The same pads as a big rock kit.
-    pub rock: Sample,
-    /// Where each of its pads starts, in frames.
-    pub rock_slices: Vec<u64>,
-    /// A 4-bar riser at the demo tempo.
+    slices: Vec<u64>,
+    /// A 4-bar riser.
+    riser: Sample,
+    /// A 2-bar downlifter.
+    downlifter: Sample,
+    /// A drop impact.
+    impact: Sample,
+    /// A reversed crash.
+    reverse: Sample,
+    /// A vinyl bed.
+    vinyl: Sample,
+}
+
+/// The sounds, made on first use.
+fn sounds() -> &'static Sounds {
+    static SOUNDS: OnceLock<Sounds> = OnceLock::new();
+    SOUNDS.get_or_init(|| {
+        let (kit, slices) = make_kit();
+        Sounds {
+            kit,
+            slices,
+            riser: sweep(BAR_SECS * 4.0, true, 3),
+            downlifter: sweep(BAR_SECS * 2.0, false, 9),
+            impact: impact(),
+            reverse: reverse_crash(),
+            vinyl: vinyl(BAR_SECS * 4.0),
+        }
+    })
+}
+
+/// The demo song's own sounds.
+pub struct SongSounds {
+    /// Its electronic drums: name and sound.
+    pub club: Vec<(&'static str, Sample)>,
+    /// Its small one-off sounds: name and sound.
+    pub candy: Vec<(&'static str, Sample)>,
+    /// A 4-bar riser.
     pub riser: Sample,
     /// A 2-bar downlifter.
     pub downlifter: Sample,
@@ -373,25 +593,27 @@ pub struct Sounds {
     pub impact: Sample,
     /// A reversed crash.
     pub reverse: Sample,
-    /// A vinyl bed.
+    /// Wind and rain, 16 bars.
+    pub air: Sample,
+    /// A vinyl bed, 4 bars.
     pub vinyl: Sample,
 }
 
-/// The sounds, made on first use. `bar` is a bar's length in seconds.
-pub fn sounds(bar: f32) -> &'static Sounds {
-    static SOUNDS: OnceLock<Sounds> = OnceLock::new();
+/// The demo song's sounds, made on first use, for its tempo and its key.
+pub fn of_song() -> &'static SongSounds {
+    static SOUNDS: OnceLock<SongSounds> = OnceLock::new();
     SOUNDS.get_or_init(|| {
-        let (kit, slices) = make_kit(false);
-        let (rock, rock_slices) = make_kit(true);
-        Sounds {
-            kit,
-            slices,
-            rock,
-            rock_slices,
+        // (they are written in f minor; the song is four semitones below its
+        // relative major)
+        let (bar, up) = (240.0 / crate::demo::BPM, -4.0);
+        SongSounds {
+            club: club(up),
+            candy: candy(bar, up),
             riser: sweep(bar * 4.0, true, 3),
             downlifter: sweep(bar * 2.0, false, 9),
             impact: impact(),
             reverse: reverse_crash(),
+            air: air(bar * 16.0),
             vinyl: vinyl(bar * 4.0),
         }
     })
@@ -419,22 +641,25 @@ pub const SAMPLES: [(&str, &[&str]); 14] = [
 /// The drum kit in one recording, and where its pads start (note 36 plays
 /// the first). The first call makes the sounds.
 pub fn kit() -> (&'static Sample, &'static [u64]) {
-    let s = sounds(BAR_SECS);
+    let s = sounds();
     (&s.kit, &s.slices)
 }
 
 /// A bar's length for the long sounds, when no song says.
 const BAR_SECS: f32 = 60.0 / 104.0 * 4.0;
 
+/// Pad `name` of the kit on its own.
+pub fn hit(name: &str) -> Sample {
+    let s = sounds();
+    let k = KIT.iter().position(|x| *x == name).expect("kit pad");
+    let from = s.slices[k] as usize;
+    let to = s.slices.get(k + 1).map_or(s.kit.l.len(), |x| *x as usize);
+    Sample { rate: s.kit.rate, l: s.kit.l[from..to].to_vec(), r: s.kit.r[from..to].to_vec() }
+}
+
 /// Sample `i` of [`SAMPLES`] on its own. The first call makes the sounds.
 pub fn sample(i: usize) -> Sample {
-    let s = sounds(BAR_SECS);
-    let hit = |pad: &str| {
-        let k = KIT.iter().position(|x| *x == pad).expect("kit pad");
-        let from = s.slices[k] as usize;
-        let to = s.slices.get(k + 1).map_or(s.kit.l.len(), |x| *x as usize);
-        Sample { rate: s.kit.rate, l: s.kit.l[from..to].to_vec(), r: s.kit.r[from..to].to_vec() }
-    };
+    let s = sounds();
     match SAMPLES[i].0 {
         "closed hat" => hit("ch hat"),
         "open hat" => hit("op hat"),
@@ -468,7 +693,7 @@ mod tests {
 
     #[test]
     fn kit_pads_sound_and_fx_are_finite() {
-        let s = sounds(BAR_SECS);
+        let s = sounds();
         assert_eq!(s.slices.len(), KIT.len());
         assert_eq!((pad("snare"), pad("ch hat"), pad("crash")), (38, 42, 49));
         for (k, w) in s.slices.windows(2).enumerate() {

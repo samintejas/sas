@@ -94,8 +94,9 @@ mod tests {
 
     #[test]
     fn a_clip_goes_with_its_last_copy() {
-        let demo = crate::demo::demo();
-        let (doc, clip) = (demo.doc, demo.selected);
+        let doc = crate::demo::demo().doc;
+        let copies = |c: ClipId| doc.placements.values().filter(|p| p.clip == c).count();
+        let clip = *doc.clips.keys().find(|c| copies(**c) > 1).expect("a clip placed twice");
         let k = doc.clips[&clip].track;
         let mut out: Vec<Op> =
             doc.placements.values().filter(|p| p.clip == clip).map(|p| Op::RemovePlacement { id: p.id }).collect();
