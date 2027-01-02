@@ -1,5 +1,7 @@
 //! Every change to a project is an [`Op`]. [`apply`] is the reducer.
 
+use std::sync::Arc;
+
 use im::{OrdMap, Vector};
 use sat_time::{MeterChange, Ticks};
 use serde::{Deserialize, Serialize};
@@ -729,7 +731,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     plugin_state: None,
                     plugin_knobs: Vector::new(),
                     slices: Vector::new(),
-                    map: Vector::new(),
+                    map: Arc::default(),
                     text: String::new(),
                     watch: None,
                     row: false,
@@ -772,7 +774,10 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                 return Err(nf("audio file", id));
             }
             d.modules.update_where(|m| m.audio == Some(id), |m| m.audio = None);
-            d.modules.update_where(|m| m.map.iter().any(|z| z.audio == id), |m| m.map.retain(|z| z.audio != id));
+            d.modules.update_where(
+                |m| m.map.iter().any(|z| z.audio == id),
+                |m| Arc::make_mut(&mut m.map).retain(|z| z.audio != id),
+            );
             Structure
         }
         Op::SetModuleAudio { module, audio } => {
@@ -798,7 +803,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             if map.iter().any(|z| !z.sound()) {
                 return Err(OpError::BadValue("a recording's keys, velocities and frames go from low to high"));
             }
-            d.modules.get_mut(&module).ok_or_else(|| nf("module", module))?.map = map;
+            d.modules.get_mut(&module).ok_or_else(|| nf("module", module))?.map = Arc::new(map);
             Structure
         }
         Op::SetModulePlugin { module, plugin } => {

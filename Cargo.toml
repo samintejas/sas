@@ -23,7 +23,7 @@ sat-plug = { path = "crates/sat-plug" }
 sat-library = { path = "crates/sat-library" }
 im = { version = "15", features = ["serde"] }
 uuid = { version = "1", features = ["v7", "serde"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 # float_roundtrip: a number must come back from a file as it was, to the last bit
 serde_json = { version = "1", features = ["float_roundtrip"] }
 zstd = "0.13"

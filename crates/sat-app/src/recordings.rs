@@ -237,7 +237,7 @@ impl App {
     }
 
     fn zones(&self, module: ModuleId) -> Vector<KeyZone> {
-        self.history.doc().modules.get(&module).map(|m| m.map.clone()).unwrap_or_default()
+        self.history.doc().modules.get(&module).map(|m| (*m.map).clone()).unwrap_or_default()
     }
 
     /// The recording picked on `module`'s map, if it is still there.
