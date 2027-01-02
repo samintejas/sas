@@ -69,6 +69,7 @@ mod presets;
 mod project;
 mod quick;
 mod recent;
+mod recordings;
 mod recover;
 mod shared;
 mod states;
@@ -170,6 +171,8 @@ struct Playback {
     pool: sat_disk::Pool,
     /// The plugin modules' host processes.
     hosts: plugins::Hosts,
+    /// Sounds of the app being read for the pool.
+    fetch: recordings::Fetch,
     /// Stretched audio, rendered beside playback.
     stretches: sat_compile::Stretches,
     /// When a schedule with newly rendered audio last went in.
@@ -234,6 +237,7 @@ impl Playback {
             clock: None,
             pool,
             hosts,
+            fetch: recordings::Fetch::default(),
             stretches,
             stretched_at: Instant::now(),
             play_start: Ticks::ZERO,
@@ -445,6 +449,7 @@ impl Playback {
     }
 
     fn compile_at(&mut self, doc: &Document, rate: f64) {
+        self.fetch.want(&self.pool, doc);
         self.hosts.sync(doc, rate, MAX_BLOCK);
         let sounds = self.pool.sounds();
         match sat_compile::compile_with_plugins(doc, rate, MAX_BLOCK, sounds, &self.hosts, &self.stretches) {
@@ -695,6 +700,16 @@ enum PatchDrag {
     PadNote { module: ModuleId, note: u8, from: Point, start: u8 },
     /// Moving a groove's step: later to the right, louder up.
     Groove { module: ModuleId, step: usize, rect: Rect },
+    /// Moving a recording on a multisampler's map: which, by what, the map in
+    /// its `rect`, and how it was.
+    Recording {
+        module: ModuleId,
+        zone: usize,
+        part: sat_ui::keymap::Part,
+        rect: Rect,
+        from: Point,
+        start: im::Vector<sat_doc::KeyZone>,
+    },
     /// Moving a display's handle: what it sets sideways and up.
     Handle { from: Point, x: Option<HandleAxis>, y: Option<HandleAxis> },
     /// Setting a modulation route's depth by its band: right is more, a
@@ -886,6 +901,8 @@ enum Target {
     Unsaved(PathBuf),
     /// A recording that was cut off.
     Take(takes::Cut),
+    /// A recording of a multisampler.
+    Recording(ModuleId, usize),
     /// The groove of a module or of a setting.
     Groove(Place),
     /// The root of a scale.
@@ -1640,15 +1657,16 @@ impl App {
     }
 
     /// A file dropped on the window or picked to import: MIDI becomes
-    /// tracks, a WAV an audio clip (or, on a patch, a sampler's sound), and
-    /// anything else is opened as a project.
+    /// tracks, a sound an audio clip (or, on a patch, a sampler's sound), an
+    /// SFZ file an instrument, and anything else is opened as a project.
     fn bring_in(&mut self, path: &Path) {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         match ext.as_str() {
             "mid" | "midi" => self.import_midi(path),
             "clap" => self.add_plugin(path),
-            "wav" if matches!(self.view, MainView::Grid(_)) => self.drop_sound(path),
-            "wav" => self.import_audio(path),
+            "sfz" => self.drop_instrument(path),
+            _ if sat_disk::is_sound(path) && matches!(self.view, MainView::Grid(_)) => self.drop_sound(path),
+            _ if sat_disk::is_sound(path) => self.import_audio(path),
             _ => self.open_path(path),
         }
     }
@@ -1703,10 +1721,10 @@ impl App {
     fn import(&mut self) {
         let dialog = places::Dialog::new()
             .set_title("Import audio or MIDI")
-            .add_filter("WAV audio, MIDI files", &["wav", "WAV", "mid", "MID", "midi", "MIDI"]);
+            .add_filter("audio, MIDI files", &recordings::both(&[&sat_disk::SOUND_FILES, &["mid", "midi"]]));
         for path in dialog.pick_files().unwrap_or_default() {
             match path.extension() {
-                Some(e) if e.eq_ignore_ascii_case("wav") => self.import_audio(&path),
+                _ if sat_disk::is_sound(&path) => self.import_audio(&path),
                 _ => self.import_midi(&path),
             }
         }
@@ -1779,6 +1797,8 @@ impl App {
     /// stretched and the rate.
     fn render_copy(&mut self) -> (Document, sat_disk::Sounds, sat_compile::Stretches, f64) {
         self.settle_plugins();
+        // a sound still being read belongs in it too
+        self.playback.finish_fetch(self.history.doc());
         let p = &mut self.playback;
         let rate = p.compiled.schedule.sample_rate();
         (self.history.doc().clone(), p.pool.sounds().clone(), p.stretches.copy(), rate)
@@ -1818,7 +1838,8 @@ impl App {
                     None => self.say(format!("{} changed while it was consolidated: do it again", j.name())),
                 }
             }
-            (jobs::For::Export, Ok(jobs::Done::Sound(_))) => {}
+            (jobs::For::Instrument(to), Ok(jobs::Done::Instrument(x))) => self.place_instrument(*x, to),
+            (_, Ok(jobs::Done::Sound(_) | jobs::Done::Instrument(_))) => {}
         }
         true
     }
@@ -1834,6 +1855,9 @@ impl App {
 
     /// [`App::load_sound`] for a sound already in the pool.
     fn load_file(&mut self, module: Option<ModuleId>, grid: sat_doc::ZoneId, file: sat_doc::AudioFile) {
+        if let Some(m) = module.filter(|m| self.is_multi(*m)) {
+            return self.add_recording(m, file);
+        }
         let doc = self.history.doc();
         let mut ops = Vec::new();
         if !doc.audio.contains_key(&file.id) {
@@ -4144,6 +4168,12 @@ impl App {
             }
             return self.open_menu(rows, Target::Knob(m, key), pt);
         }
+        // a recording on a multisampler's map
+        if matches!(self.view, MainView::Grid(_))
+            && let Some((rows, target)) = self.recording_menu(pt)
+        {
+            return self.open_menu(rows, target, pt);
+        }
         // a module in the patch view: save it (or the picked ones, or the
         // whole patch) as a preset
         if matches!(self.view, MainView::Grid(_))
@@ -4455,6 +4485,8 @@ impl App {
     fn run_act(&mut self, act: Act, target: Target) {
         match (act, &target) {
             (act, Target::Slot(k, scene)) => return self.slot_act(act, *k, *scene),
+            (act, Target::Recording(m, i)) => return self.recording_act(act, *m, *i),
+            (Act::PlayFolder, Target::Folder(path)) => return self.play_folder(path),
             (Act::RemoveFolder, Target::Folder(path)) => return self.remove_folder(path),
             (Act::FindPlugins, _) => return self.find_plugins(),
             (Act::TurnLast, Target::Knob(m, key)) => return self.turn_last(*m, key),
@@ -6253,6 +6285,7 @@ impl App {
             }
             None if matches!(self.quick_drag, Some(quick::QuickDrag::Width(..))) => CursorIcon::ColResize,
             None if self.on_card_edge() => CursorIcon::ColResize,
+            None if self.recording_cursor().is_some() => self.recording_cursor().unwrap_or_default(),
             None if self.view == MainView::Arrange && self.palette.is_none() => {
                 match self.layout.as_ref().map(|l| l.hit_with(Some(self.history.doc()), self.cursor)) {
                     Some(
@@ -7305,6 +7338,7 @@ impl App {
                 self.grid.selected = Some(id);
             }
             PatchHit::Header(id) => {
+                self.grid.recording = None;
                 if !self.grid.picked.contains(&id) {
                     self.grid.picked.clear();
                 }
@@ -7421,12 +7455,19 @@ impl App {
                 let shown =
                     |k: &&sat_ui::face::Control| matches!(k.ctl, sat_ui::face::Ctl::Graph(_)) && k.rect.contains(under);
                 let Some(g) = l.card(id).and_then(|c| c.face.iter().find(shown)).copied() else { return };
-                if !self.press_shared_graph(id, g.ctl, g.rect, pt, spt, double) {
+                if g.ctl == sat_ui::face::Ctl::Graph(sat_ui::face::Graph::Map) {
+                    self.press_recording(id, g.rect, pt);
+                } else if !self.press_shared_graph(id, g.ctl, g.rect, pt, spt, double) {
                     self.press_display(id, g, pt, double);
                 }
             }
+            PatchHit::Recording(id) => {
+                self.grid.selected = Some(id);
+                self.press_recording_value(id, pt, double);
+            }
             PatchHit::Module(id) => {
                 self.grid.selected = Some(id);
+                self.grid.recording = None;
                 self.edit_module(id, double);
             }
             PatchHit::ModDepth(route) => {
@@ -7504,7 +7545,11 @@ impl App {
             }
             PatchHit::Sound(id) => {
                 self.grid.selected = Some(id);
-                let dialog = places::Dialog::new().set_title("Load a sound").add_filter("WAV audio", &["wav", "WAV"]);
+                if self.is_multi(id) {
+                    return self.pick_recordings(id);
+                }
+                let sounds = recordings::both(&[&sat_disk::SOUND_FILES]);
+                let dialog = places::Dialog::new().set_title("Load a sound").add_filter("audio", &sounds);
                 if let Some(path) = dialog.pick_file() {
                     self.load_sound(Some(id), l.grid, &path);
                 }
@@ -7674,6 +7719,9 @@ impl App {
                     self.edit("modulation depth", vec![Op::SetModRoute { id: route, route: Some(r) }]);
                 }
             }
+            PatchDrag::Recording { module, zone, part, rect, from, start } => {
+                self.drag_recording(module, zone, part, rect, (from, pt), &start);
+            }
             PatchDrag::Handle { from, x, y } => self.drag_display(from, x, y, pt),
             PatchDrag::Groove { module, step, rect } => self.drag_groove(module, step, rect, pt),
             PatchDrag::PadNote { module, note, from, start } => {
@@ -7721,6 +7769,7 @@ impl App {
             | PatchDrag::PadNote { .. }
             | PatchDrag::Groove { .. }
             | PatchDrag::Handle { .. }
+            | PatchDrag::Recording { .. }
             | PatchDrag::Depth { .. } => self.history.end_gesture(),
             // patching between ports (on a source grid: into a note processor's input)
             PatchDrag::Wire { from, detach, .. }
@@ -7773,6 +7822,9 @@ impl App {
         }
         match key {
             Key::Named(NamedKey::Delete | NamedKey::Backspace) => {
+                if self.remove_recording() {
+                    return true;
+                }
                 let Some(id) = self.grid.selected.take() else { return false };
                 // a closed group's card goes whole
                 match self.history.doc().group_of(id).filter(|g| !g.open) {
@@ -9059,6 +9111,11 @@ impl App {
                 g.window.request_redraw();
             }
         }
+        if self.playback.take_fetched(self.history.doc())
+            && let Some(g) = &self.gfx
+        {
+            g.window.request_redraw();
+        }
         if self.playback.take_stretched(self.history.doc())
             && let Some(g) = &self.gfx
         {
@@ -9103,7 +9160,8 @@ impl App {
             let light = midi.last_activity.map(|t| t + midi::LIGHT).filter(|t| *t > Instant::now());
             let idle = self.cc_gesture.map(|t| t + CC_IDLE);
             // and look for stretched audio still being rendered
-            let audio = (self.playback.stretches.waiting() > 0).then(|| Instant::now() + Duration::from_millis(30));
+            let audio = (self.playback.stretches.waiting() > 0 || self.playback.fetch.busy())
+                .then(|| Instant::now() + Duration::from_millis(30));
             let notice = self.notice.as_ref().map(|n| n.1 + NOTICE);
             let job = self.jobs.busy().then(|| Instant::now() + Duration::from_millis(50));
             let wakes =

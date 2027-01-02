@@ -19,6 +19,7 @@ pub mod euclid;
 pub mod fx;
 pub mod groove;
 pub mod instrument;
+pub mod keymap;
 pub mod library;
 pub mod live;
 pub mod macros;

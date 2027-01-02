@@ -39,6 +39,7 @@ cargo run --release -p sat-ui --example screenshot -- grid.png 2 clip grid  # it
 cargo run --release -p sat-ui --example screenshot -- ins.png 2 clip instrument  # its instrument grid
 cargo run --release -p sat-ui --example screenshot -- fx.png 2 clip fx       # its fx grid
 cargo run --release -p sat-ui --example screenshot -- smp.png 2 ah instrument  # the vox sampler
+SAT_SOUND="grand piano" SAT_RECORDING=20 cargo run --release -p sat-ui --example screenshot -- multi.png 2 chords instrument  # a recorded sound (SAT_DOCK=collapsed for more room)
 cargo run --release -p sat-ui --example screenshot -- pan.png 2 panel       # quick-tweak panel (SAT_QUICK=cards,fold,large,wide,learn,typing)
 cargo run --release -p sat-ui --example screenshot -- sig.png 2 panel grid   # live signals (SAT_SCOPES=click=filter,hover=adsr,pin=lfo)
 cargo run --release -p sat-ui --example screenshot -- mac.png 2 macros instrument  # the panel under the patch (SAT_DOCK=collapsed,max,focus,noleft for other layouts)
@@ -85,7 +86,8 @@ the budget the demo set takes, per callback size:
 | `sat-dsp` | oscillators (polyBLEP), state-variable filter, ADSR, noise, drum voices, gain and pan laws, biquads, eq, compressor, delay, reverb, saturation, limiter, time stretching and pitch shifting, notes from audio | in progress |
 | `sat-engine` | flat schedule, mixer strips, test synth, patchable voice instrument, drum synth, sampler, audio region playback with fades and crossfades, session region launching, fx chains, automation, loop, lock-free commands, schedule swap with state carry-over, offline render | done (single-threaded) |
 | `sat-compile` | document → schedule: track tree, solo, sends, placements and looping regions, audio region comps, instrument patches, samplers and fx chains from their grids, live parameter mapping, offline render with tail, stems | done |
-| `sat-disk` | WAV import and export (hound), the open project's pool of decoded sounds, writing sounds into the bundle, waveform peaks | in progress |
+| `sat-disk` | WAV import and export (hound), FLAC, AIFF and Ogg Vorbis import (symphonia), SFZ instruments and folders of recordings, the open project's pool of decoded sounds, writing sounds into the bundle, waveform peaks | in progress |
+| `sat-library` | the recorded instruments that come with the app, as Ogg Vorbis files and an SFZ file each; reading SFZ and note names in file names | done |
 | `sat-modules` | built-in modules and their parameter specs: source modules (which editor each opens, the euclid generator, the drum kit, the hand-edit layer), instrument and fx modules, the default voice patch, fx chains and insertion, patching rules | in progress |
 | `sat-theme` | Dots design tokens (`assets/dots/tokens.json`) generated into a Rust `Palette`, the app's themes (`Look`), plus spacing, radius and type scales | done |
 | `sat-ui` | vello + parley painter, top bar, arrange view, source grid, piano roll, step editors, mixer, shared controls (faders, knobs, meters), hit-testing, headless GPU rendering | in progress |
@@ -271,7 +273,9 @@ read, how fast and at what pitch apart, so it can stand still), a unison
 oscillator (a stack of detuned voices spread in stereo), an fm
 operator (ratio, feedback, an amp input for its envelope) and a plucked
 string that can also be driven by audio; noise comes in colours. All are band
-limited. A note can move while it sounds: the piano roll's bend, press and
+limited.
+
+A note can move while it sounds: the piano roll's bend, press and
 slide lanes draw a curve across each note (bends show over the notes too),
 which leave it as its pitch, pressure and slide signals. The sampler
 and the 808 follow the bend; pressure and slide need a voice patch, and the
@@ -279,6 +283,27 @@ drum rack ignores all three. MPE controllers play the same three per finger,
 and what they do is recorded into the notes' curves, thinned to a few points.
 A plain keyboard's pitch wheel (two semitones) and aftertouch move every note
 it holds. One pitch held by two fingers at once counts as one note.
+
+Multisampler: a module that plays one recording out of many. Each recording
+(`KeyZone` in `sat-doc`) says which keys and velocities it answers, its own
+note, tuning, gain and side, where it starts and loops, and whether it plays
+when a key is let go. Recordings with the same keys and velocities are takes of
+one note, and `takes` says how they change. The engine (`multi.rs` in
+`sat-engine`) gets a `KeyMap` made once by `sat-compile`, so picking a recording
+on the audio thread allocates nothing. The layers follow the velocity of each
+note, or the `dynamics` knob (and its cable) when `layers` is set to it, and
+`blend` fades between them. A song in code puts one on a track with
+`library::play_recorded(doc, track, keymap::recorded("harp")?)`, or
+with the ops of a sound in `library::SOUNDS`.
+
+The recorded instruments are built into the app (22 MB). A song names their
+files as `library/…` and does not copy them, and the app reads them beside
+playback when a song starts to use them; recordings a user adds are copied into
+the song. All are kept in memory whole. Each folder in
+`crates/sat-library/instruments` says in `about.txt` where its recordings come
+from and their licence, which must allow sharing them. `tools/prepare.py` cuts
+them from the originals and `tools/even.py` evens the loudness of their notes;
+the french horn's map was corrected by hand afterwards.
 
 Mixing: send levels are automated like any other parameter, with a lane in
 the arrangement, and a send can be taken before or after the fader. Modules that look ahead (the limiter, and

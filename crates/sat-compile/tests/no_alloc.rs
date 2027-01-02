@@ -284,3 +284,34 @@ fn ring_of(ops: &mut Vec<Op>, doc: &Document, grid: ZoneId) -> ModuleId {
         id
     })
 }
+
+#[test]
+fn a_recorded_instrument_does_not_allocate() {
+    use sat_modules::library::{PATTERNS, play_recorded};
+    let mut h = History::new(Document::new(1), 10);
+    let bar = Ticks::quarters(4);
+    for (i, name) in ["grand piano", "string section"].into_iter().enumerate() {
+        let (t, op) = Op::add_track(name, None, i);
+        h.apply("track", [op]).unwrap();
+        let x = sat_modules::keymap::recorded(name).unwrap();
+        let ops = play_recorded(h.doc(), t, x);
+        h.apply("instrument", ops).unwrap();
+        let p = PATTERNS.iter().find(|p| p.name == "rolling arp").unwrap();
+        let (clip, ops) = p.ops(h.doc(), t, bar, (0.0, 0.0)).unwrap();
+        h.apply("notes", ops).unwrap();
+        let (id, start, offset) = (PlacementId::new(), Ticks::ZERO, Ticks::ZERO);
+        h.apply("place", [Op::AddPlacement { id, clip, start, offset, length: bar }]).unwrap();
+    }
+    let mut pool = sat_disk::Pool::new();
+    assert!(pool.load(std::path::Path::new(""), h.doc()).is_empty());
+    let c = sat_compile::compile_with(h.doc(), SR, BLOCK, pool.sounds()).unwrap();
+    let (mut e, mut h) = engine(c.schedule, 16);
+    let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+    assert!(h.send(Command::Play).is_ok());
+    let mut peak = 0f32;
+    for _ in 0..(SR as usize * 3 / BLOCK) {
+        assert_no_alloc(|| e.process(&mut l, &mut r));
+        peak = l.iter().fold(peak, |a, v| a.max(v.abs()));
+    }
+    assert!(peak > 0.05, "it was heard: {peak}");
+}

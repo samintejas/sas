@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 use crate::bits::Bits;
 use crate::control::{self, is_control};
 use crate::latency::Line;
+use crate::multi::{KeyMap, Multi};
 use crate::plugged::{Late, Plugged};
 use crate::rows::{On, Turn, control_step};
 use crate::running::LivePart;
@@ -725,6 +726,7 @@ impl Player {
         // one note to a voice
         match &mut engine {
             Engine::Sampler(s) => s.voices = vec![Default::default()].into(),
+            Engine::Multi(s) => s.voices = vec![Default::default()].into(),
             Engine::Drums { voices, on, ages, lr, count, .. } => {
                 *voices = vec![drums::Voice::default()].into();
                 *on = vec![false].into();
@@ -736,6 +738,7 @@ impl Player {
         }
         let voices = match &engine {
             Engine::Sampler(_) => Some(9),
+            Engine::Multi(_) => Some(crate::multi::VOICES as u8),
             Engine::Drums { .. } => Some(3),
             _ => None,
         };
@@ -768,6 +771,13 @@ fn tune(engine: &mut Engine, p: &[f32; MAX_PARAMS], sr: f32) {
             s.params = *p;
             s.refresh(sr);
         }
+        Engine::Multi(s) => {
+            let retuned = s.params[1] != p[1];
+            s.params = *p;
+            if retuned {
+                s.refresh(sr);
+            }
+        }
         Engine::Drums { kit, level, .. } => {
             *level = db_gain(p[0]);
             (kit.tune, kit.decay) = (p[1], p[2]);
@@ -781,6 +791,7 @@ fn tune(engine: &mut Engine, p: &[f32; MAX_PARAMS], sr: f32) {
 fn sound(engine: &mut Engine, curves: &[TouchCurves], sr: f32) -> (f32, f32) {
     match engine {
         Engine::Sampler(s) => s.next(curves, sr),
+        Engine::Multi(s) => s.next(curves, sr),
         Engine::Drums { kit, level, voices, on, lr, .. } if on[0] => {
             let y = voices[0].next(kit, sr) * *level;
             on[0] = !voices[0].done(kit, sr);
@@ -799,6 +810,7 @@ fn sound(engine: &mut Engine, curves: &[TouchCurves], sr: f32) -> (f32, f32) {
 fn sounding(engine: &Engine) -> bool {
     match engine {
         Engine::Sampler(s) => s.sounding(),
+        Engine::Multi(s) => s.sounding(),
         Engine::Drums { on, .. } => on.contains(&true),
         Engine::Bass { voice, .. } => voice.sounding(),
         _ => false,
@@ -809,6 +821,7 @@ fn sounding(engine: &Engine) -> bool {
 fn silence(engine: &mut Engine) {
     match engine {
         Engine::Sampler(s) => s.voices.fill(Default::default()),
+        Engine::Multi(s) => s.voices.fill(Default::default()),
         Engine::Drums { on, .. } => on.fill(false),
         Engine::Bass { voice, .. } => *voice = Bass808::default(),
         _ => {}
@@ -879,6 +892,7 @@ enum Engine {
         count: usize,
     },
     Sampler(Sampler),
+    Multi(Multi),
     Bass {
         voice: Bass808,
         params: [f32; MAX_PARAMS],
@@ -1590,6 +1604,7 @@ impl Instrument {
                 *c = count.max(1);
             }
             Engine::Sampler(s) => s.make_room(room),
+            Engine::Multi(s) => s.make_room(room),
             _ => {}
         }
         self
@@ -1601,6 +1616,14 @@ impl Instrument {
     /// voices (16 when 0).
     pub fn sampler(events: Vec<NoteEvent>, sample: Option<Arc<Sample>>, params: [f32; MAX_PARAMS]) -> Instrument {
         Instrument::with(events, Engine::Sampler(Sampler::new(sample, params)))
+    }
+
+    /// The multisampler playing the recordings of `map`. Parameters: level
+    /// (dB), tune (semitones), attack (s), release (s), velocity sensitivity
+    /// (0–1), what picks the layer (0 velocity, 1 dynamics), dynamics (0–1),
+    /// blend (0–1), takes ([`crate::Takes`] index), voices (16 when 0).
+    pub fn multi(events: Vec<NoteEvent>, map: KeyMap, params: [f32; MAX_PARAMS]) -> Instrument {
+        Instrument::with(events, Engine::Multi(Multi::new(Arc::new(map), params)))
     }
 
     /// The 808 bass. Parameters: level (dB), tune (semitones), decay (s),
@@ -1905,9 +1928,9 @@ fn set_param(engine: &mut Engine, slot: u16, index: u8, v: f32) -> bool {
             }
             _ => false,
         },
-        Engine::Sampler(s) => match (slot, index as usize) {
+        Engine::Sampler(Sampler { params, .. }) | Engine::Multi(Multi { params, .. }) => match (slot, index as usize) {
             (0, i) if i < MAX_PARAMS => {
-                s.params[i] = v;
+                params[i] = v;
                 true
             }
             _ => false,
@@ -1989,6 +2012,7 @@ fn adopt(engine: &mut Engine, old: &mut Engine) {
         (Engine::Sampler(s), Engine::Sampler(o)) if s.same_sound(o) => {
             s.adopt(o);
         }
+        (Engine::Multi(s), Engine::Multi(o)) => s.adopt(o),
         (Engine::Bass { voice, lr, touch, .. }, Engine::Bass { voice: v2, lr: l2, touch: t2, .. }) => {
             *voice = *v2;
             *lr = *l2;
@@ -2054,6 +2078,7 @@ fn stop_live(engine: &mut Engine, e: &NoteEvent) {
                 }
             }
             Engine::Sampler(s) => s.release_live(pitch),
+            Engine::Multi(s) => s.release_live(pitch),
             Engine::Plugged(p) => p.release_live(pitch),
             Engine::Bass { voice, .. } => voice.release(),
             Engine::Drums { .. } => {}
@@ -2086,6 +2111,7 @@ fn touch_live(engine: &mut Engine, e: &NoteEvent, dim: usize, x: f32) {
             }
         }
         Engine::Sampler(s) => s.touch_live(e.pitch, dim, x),
+        Engine::Multi(s) => s.touch_live(e.pitch, dim, x),
         Engine::Plugged(p) => p.touch_live(e.pitch, dim, x),
         Engine::Bass { voice, touch, .. } => {
             // one voice: only the note it is playing now moves it
@@ -2117,6 +2143,7 @@ fn remap(engine: &mut Engine, old: &[TouchCurves], new: &[TouchCurves]) {
             });
         }
         Engine::Sampler(s) => s.remap(old, new),
+        Engine::Multi(s) => s.remap(old, new),
         Engine::Plugged(p) => p.remap(old, new),
         Engine::Bass { touch, .. } => touch.remap(old, new),
         Engine::Drums { .. } => {}
@@ -2129,6 +2156,7 @@ fn release(engine: &mut Engine) {
     match engine {
         Engine::Patch(voices) => release_voices(&mut voices.0.all()),
         Engine::Sampler(s) => s.release_all(),
+        Engine::Multi(s) => s.release_all(),
         Engine::Plugged(p) => p.release_all(),
         Engine::Bass { voice, .. } => voice.release(),
         Engine::Drums { .. } => {}
@@ -2313,6 +2341,7 @@ fn start_rolled(engine: &mut Engine, clock: u64, e: &NoteEvent, rolled: crate::R
             ages[slot] = clock;
         }
         Engine::Sampler(s) => s.start(e, rolled, clock, sr),
+        Engine::Multi(s) => s.start(e, rolled, clock, sr),
         Engine::Plugged(p) => p.start(e, rolled),
         Engine::Bass { voice, lr, touch, .. } => {
             *touch = Touch::start(e);
@@ -2553,6 +2582,7 @@ fn finish(engine: &mut Engine, out: &mut crate::Buf, off: usize, len: usize, son
 fn refresh(engine: &mut Engine, sr: f32) {
     match engine {
         Engine::Sampler(s) => s.refresh(sr),
+        Engine::Multi(s) => s.refresh(sr),
         Engine::Layers(layers) => {
             for l in layers.iter_mut() {
                 refresh(&mut l.engine, sr);
@@ -2617,6 +2647,13 @@ fn run_native(engine: &mut Engine, curves: &[TouchCurves], sr: f32, out: &mut cr
             }
         }
         Engine::Sampler(s) => {
+            for (a, b) in ol.iter_mut().zip(or.iter_mut()) {
+                let (l, r) = s.next(curves, sr);
+                *a += l;
+                *b += r;
+            }
+        }
+        Engine::Multi(s) => {
             for (a, b) in ol.iter_mut().zip(or.iter_mut()) {
                 let (l, r) = s.next(curves, sr);
                 *a += l;

@@ -448,6 +448,12 @@ fn a_panic_drops_one_action_and_keeps_the_work() {
 
 #[test]
 fn unsaved_work_opens_again_and_saves_somewhere() {
+    // on as much stack as the app's own thread has, see below
+    let thread = std::thread::Builder::new().stack_size(8 << 20).spawn(open_unsaved_work).expect("a thread");
+    thread.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+}
+
+fn open_unsaved_work() {
     let mut app = edited("lost song");
     let doc = app.history.doc().clone();
     app.keep_unsaved();

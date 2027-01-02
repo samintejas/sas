@@ -64,6 +64,7 @@ pub const MODULES: [(&str, &[&str]); 8] = {
                 i::STRING,
                 i::NOISE,
                 i::SAMPLER,
+                i::MULTI,
                 i::BASS_808,
                 i::DRUM_RACK,
                 i::VOICE_OUT,
@@ -164,6 +165,8 @@ pub enum Item {
     InProject(AudioId),
     /// A sound file in one of the user's folders.
     File(PathBuf),
+    /// A recorded instrument, an SFZ file in one of the user's folders.
+    Recorded(PathBuf),
     /// Pick another folder of samples.
     AddFolder,
     /// A plugin installed on this computer.
@@ -207,6 +210,7 @@ impl Item {
             Item::Pattern(i) => format!("n:{}", PATTERNS[*i].name),
             Item::Built(i) => format!("b:{}", demo_sounds::SAMPLES[*i].0),
             Item::File(p) => format!("f:{}", p.to_str()?),
+            Item::Recorded(p) => format!("r:{}", p.to_str()?),
             Item::Plugin(x) => x.id(),
             Item::Preset(_) | Item::InProject(_) | Item::AddFolder | Item::AddPlugin => return None,
         })
@@ -222,6 +226,7 @@ impl Item {
             "n" => PATTERNS.iter().position(|s| s.name == name).map(Item::Pattern),
             "b" => demo_sounds::SAMPLES.iter().position(|s| s.0 == name).map(Item::Built),
             "f" => Some(Item::File(name.into())),
+            "r" => Some(Item::Recorded(name.into())),
             _ => None,
         }
     }
@@ -236,7 +241,7 @@ impl Item {
             Item::Preset(n) => n.clone(),
             Item::Built(i) => demo_sounds::SAMPLES[*i].0.into(),
             Item::InProject(id) => doc.audio.get(id).map_or_else(String::new, |a| a.name.clone()),
-            Item::File(p) => stem(p),
+            Item::File(p) | Item::Recorded(p) => stem(p),
             Item::AddFolder => "add a folder…".into(),
             Item::Plugin(x) => x.name.clone(),
             Item::AddPlugin => "add a plugin file…".into(),
@@ -296,6 +301,8 @@ pub struct Folder {
     pub dirs: Vec<Folder>,
     /// Its sound files, by name.
     pub files: Vec<PathBuf>,
+    /// Its recorded instruments (SFZ files), by name.
+    pub instruments: Vec<PathBuf>,
 }
 
 /// Most sound files listed from one folder.
@@ -304,7 +311,7 @@ const MOST_FILES: usize = 20_000;
 const DEEPEST: usize = 8;
 
 impl Folder {
-    /// Reads `path`: its WAV files and the folders in it that have any.
+    /// Reads `path`: its sound files, SFZ files and the folders in it that have any.
     /// Links to folders are not followed, and a very large folder is cut
     /// short. It can take a while: call it off the interface's thread.
     pub fn read(path: &Path) -> Folder {
@@ -322,17 +329,20 @@ impl Folder {
             }
             if ty.is_dir() {
                 dirs.push(at);
-            } else if *left > 0 && at.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav")) {
+            } else if *left > 0 && sat_disk::is_sound(&at) {
                 *left -= 1;
                 f.files.push(at);
+            } else if sat_disk::instrument::is_instrument(&at) {
+                f.instruments.push(at);
             }
         }
         f.files.sort_by_key(|p| stem(p).to_lowercase());
+        f.instruments.sort_by_key(|p| stem(p).to_lowercase());
         dirs.sort_by_key(|p| stem(p).to_lowercase());
         if depth < DEEPEST {
             for d in dirs {
                 let d = Folder::read_in(&d, depth + 1, left);
-                if !d.dirs.is_empty() || !d.files.is_empty() {
+                if !(d.dirs.is_empty() && d.files.is_empty() && d.instruments.is_empty()) {
                     f.dirs.push(d);
                 }
             }
@@ -477,6 +487,7 @@ fn folder(view: &BrowserView, doc: &Document, f: &Folder, path: &str) -> Node {
         Vec::new()
     } else {
         (f.dirs.iter().map(|d| folder(view, doc, d, &path)))
+            .chain(f.instruments.iter().map(|p| leaf(doc, Item::Recorded(p.clone()))))
             .chain(f.files.iter().map(|p| leaf(doc, Item::File(p.clone()))))
             .collect()
     };
@@ -548,8 +559,10 @@ fn tree(view: &BrowserView, doc: &Document) -> Vec<Node> {
     out.push(dir("sounds", "sounds", by_use(doc, (0..SOUNDS.len()).map(Item::Sound))));
     out.push(dir("notes", "notes", by_use(doc, (0..PATTERNS.len()).map(Item::Pattern))));
     let mut samples = by_use(doc, (0..demo_sounds::SAMPLES.len()).map(Item::Built));
-    // frozen tracks are the project's own business
-    let mut own: Vec<_> = doc.audio.values().filter(|a| !a.file.starts_with("freeze/")).collect();
+    // frozen tracks are the project's own business, and the app's recorded
+    // instruments are among the sounds
+    let shown = |a: &&sat_doc::AudioFile| !a.file.starts_with("freeze/") && !a.in_library();
+    let mut own: Vec<_> = doc.audio.values().filter(shown).collect();
     own.sort_by_key(|a| a.name.to_lowercase());
     if !own.is_empty() {
         let kids = own.into_iter().map(|a| leaf(doc, Item::InProject(a.id))).collect();
@@ -917,7 +930,7 @@ impl Foot {
         let inner = all.width() - 24.0;
         let pic = match &item {
             Item::Module(_) | Item::Setting(_) => card_size(item.kind().unwrap_or_default(), inner).1,
-            Item::Preset(_) | Item::Plugin(_) => 0.0,
+            Item::Preset(_) | Item::Plugin(_) | Item::Recorded(_) => 0.0,
             _ => PICTURE_H,
         };
         // a short window keeps its tree and leaves the picture out
@@ -1138,6 +1151,7 @@ fn about(sounds: &sat_disk::Pool, item: &Item) -> String {
         Item::File(p) => {
             p.parent().and_then(|p| p.file_name()).map_or_else(String::new, |n| n.to_string_lossy().into())
         }
+        Item::Recorded(_) => "recorded instrument".into(),
         Item::Module(k) => zone_word(k).into(),
         Item::Plugin(x) => {
             let what = if x.instrument { "instrument" } else { "effect" };
@@ -1200,7 +1214,7 @@ fn draw_picture(
                 draw_wave(p, ov, r, ink);
             }
         }
-        Item::Preset(_) | Item::Plugin(_) | Item::AddFolder | Item::AddPlugin => {}
+        Item::Preset(_) | Item::Plugin(_) | Item::Recorded(_) | Item::AddFolder | Item::AddPlugin => {}
     }
 }
 

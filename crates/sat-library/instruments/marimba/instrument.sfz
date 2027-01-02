@@ -1,0 +1,11 @@
+<global> ampeg_release=0.6 volume=10.7 amp_veltrack=80
+<region> sample=F2.ogg pitch_keycenter=41 lokey=37 hikey=44
+<region> sample=C3.ogg pitch_keycenter=48 lokey=45 hikey=51 tune=-4
+<region> sample=G3.ogg pitch_keycenter=55 lokey=52 hikey=57
+<region> sample=B3.ogg pitch_keycenter=59 lokey=58 hikey=62 tune=-4
+<region> sample=F4.ogg pitch_keycenter=65 lokey=63 hikey=68
+<region> sample=C5.ogg pitch_keycenter=72 lokey=69 hikey=75 tune=-4
+<region> sample=G5.ogg pitch_keycenter=79 lokey=76 hikey=81
+<region> sample=B5.ogg pitch_keycenter=83 lokey=82 hikey=86
+<region> sample=F6.ogg pitch_keycenter=89 lokey=87 hikey=92
+<region> sample=C7.ogg pitch_keycenter=96 lokey=93 hikey=103

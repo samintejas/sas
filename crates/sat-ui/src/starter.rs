@@ -46,6 +46,7 @@ pub const STARTERS: [Starter; 4] = [
         sound: Make::Kit(Sound {
             name: "kit",
             tags: &["drums"],
+            recorded: None,
             osc: &[(SAMPLER, &[("mode", 1.0), ("attack", 0.0005), ("release", 0.05), ("vel", 0.6), ("level", -3.0)])],
             filter: [20_000.0, 0.0, 0.0],
             env: [0.002, 0.1, 1.0, 0.1],

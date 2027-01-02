@@ -45,6 +45,7 @@
 //! `SAT_SCOPES=<word>[,<word>...]` plays the song into the selected clip and shows live signals on the selected clip's
 //! track, its patch fitted (view `grid`): `click=<module kind>` selects that module, `hover=<kind>` puts the pointer
 //! on a cable out of it, `pin=<kind>` pins its first output to the panel.
+//! `SAT_SOUND=<name>` makes that sound of the browser the selected clip's track's, with recording `SAT_RECORDING=<n>` picked.
 //! `SAT_TIDY=1` tidies the selected clip's patch after the above.
 //! `SAT_UI_SCALE` sets the interface scale (0.9).
 //! `SAT_LAUNCHER=0` hides the clip launcher beside the arrangement (shown, with the verse playing, by default),
@@ -1271,7 +1272,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if quick_has("large") {
         quick.large = Some((demo.doc.clips[&demo.selected].track, None));
     }
+    let mut recording = None;
+    if let Ok(name) = std::env::var("SAT_SOUND") {
+        let track = demo.doc.clips[&demo.selected].track;
+        let sound = sat_modules::library::SOUNDS.iter().find(|s| s.name == name).expect("a sound of the browser");
+        let mut h = sat_doc::History::new(demo.doc.clone(), 4);
+        let mut ops = sound.ops(h.doc(), track);
+        ops.extend(sat_ui::patch::part_new(h.doc(), &ops));
+        h.apply("sound", ops).unwrap();
+        demo.doc = h.doc().clone();
+        let n = std::env::var("SAT_RECORDING").ok().and_then(|n| n.parse().ok());
+        recording = n.zip(demo.doc.modules.values().find(|m| m.name == name)).map(|(n, m)| (m.id, n));
+    }
     let mut patch_view = sat_ui::patch::PatchView {
+        recording,
         knob: mod_knob,
         selected: mod_src,
         open_mods: mod_open,

@@ -11,6 +11,10 @@ rust-version.workspace = true
 hound.workspace = true
 sat-doc.workspace = true
 sat-engine.workspace = true
+sat-library.workspace = true
+sat-dsp.workspace = true
+symphonia.workspace = true
+im.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

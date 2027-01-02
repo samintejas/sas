@@ -772,7 +772,7 @@ fn vkind(kind: &str) -> Option<VKind> {
         ins::RING => VKind::Ring,
         ins::FOLD => VKind::Fold,
         ins::SPREAD => VKind::Spread,
-        ins::SAMPLER | ins::BASS_808 | ins::DRUM_RACK => VKind::Player,
+        ins::SAMPLER | ins::MULTI | ins::BASS_808 | ins::DRUM_RACK => VKind::Player,
         _ => return None,
     })
 }
@@ -1813,12 +1813,39 @@ fn player(doc: &Document, m: &Module, sounds: &Sounds, plugins: &dyn Plugins) ->
                 .with_voices(v[9] as usize, module_voices(doc, m))
                 .with_slices(slices)
         }
+        ins::MULTI => {
+            Instrument::multi(Vec::new(), key_map(m, sounds), v).with_voices(v[9] as usize, module_voices(doc, m))
+        }
         ins::DRUM_RACK => Instrument::drums(Vec::new(), v[0], v[1], v[2])
             .with_voices(v[3] as usize, module_voices(doc, m))
             .with_pads(&rack::engine_map(m)),
         ins::PLUGIN_SYNTH => Instrument::plugged(m.id.0.as_u128() as u64, plugins.processor(m.id), v),
         _ => Instrument::bass_808(Vec::new(), v),
     }
+}
+
+/// What each key of the multisampler `m` plays, of the recordings loaded.
+fn key_map(m: &Module, sounds: &Sounds) -> sat_engine::KeyMap {
+    let zone = |z: &sat_doc::KeyZone| {
+        Some(sat_engine::KeyZone {
+            sample: sounds.get(&z.audio)?.clone(),
+            keys: z.keys,
+            vels: z.vels,
+            root: z.root as f32 - z.tune,
+            gain_db: z.gain_db,
+            pan: z.pan,
+            start: z.start as f64,
+            end: z.end as f64,
+            looped: z.looped.map(|l| sat_engine::ZoneLoop {
+                start: l.start as f64,
+                end: l.end as f64,
+                fade: l.fade as f64,
+            }),
+            tail: z.tail,
+            once: z.once,
+        })
+    };
+    sat_engine::KeyMap::new(m.map.iter().filter_map(zone).collect())
 }
 
 /// Live parameter targets of the pads of the drum racks in `slots`, mapped
