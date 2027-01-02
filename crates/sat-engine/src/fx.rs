@@ -2,6 +2,7 @@
 //! over stereo registers, processing the track's audio in place before the
 //! mixer strip. Everything is allocated in [`Fx::new`].
 
+use sat_dsp::amp::Amp;
 use sat_dsp::color::{self, PitchShift};
 use sat_dsp::convolve::{Convolver, Impulse};
 use sat_dsp::fx::{
@@ -23,7 +24,7 @@ use crate::transport::{PlugEvent, Transport};
 use crate::watch::Watch;
 
 /// Parameter slots per fx module; the last is the bypass switch.
-pub const FX_PARAMS: usize = 10;
+pub const FX_PARAMS: usize = crate::instrument::MAX_PARAMS;
 /// Most inputs an fx module has (a [`FxKind::Merge`] has them all).
 pub const FX_INS: usize = 8;
 /// Added to a register's number in [`Route::src`] and [`Route::via`] to read
@@ -56,6 +57,8 @@ pub enum FxKind {
     FilterDelay,
     /// Saturation.
     Drive,
+    /// A guitar amplifier and its cabinet.
+    Amp,
     /// Tape machine.
     Tape,
     /// Peak limiter.
@@ -155,6 +158,7 @@ enum State {
     Convolution(Box<Convolver>),
     FilterDelay(Box<FilterDelay>),
     Drive(Box<Drive>),
+    Amp(Box<Amp>),
     Tape(Box<Tape>),
     Limiter(Box<Limiter>),
     Filter(Box<Filter>),
@@ -199,6 +203,7 @@ impl State {
             FxKind::Convolution => State::Convolution(Box::new(Convolver::new(sr))),
             FxKind::FilterDelay => State::FilterDelay(Box::new(FilterDelay::new(sr))),
             FxKind::Drive => State::Drive(Box::default()),
+            FxKind::Amp => State::Amp(Box::default()),
             FxKind::Tape => State::Tape(Box::new(Tape::new(sr))),
             FxKind::Limiter => State::Limiter(Box::new(Limiter::new(sr))),
             FxKind::Filter => State::Filter(Box::default()),
@@ -1037,6 +1042,7 @@ impl Fx {
                             State::Convolution(v) => v.process(l, rr, p, sr),
                             State::FilterDelay(d) => d.process(l, rr, p, sr),
                             State::Drive(d) => d.process(l, rr, p, sr),
+                            State::Amp(a) => a.process(l, rr, p, sr),
                             State::Tape(t) => t.process(l, rr, p, sr),
                             State::Limiter(x) => x.process(l, rr, p, sr),
                             State::Filter(f) => f.process(l, rr, p, sr),

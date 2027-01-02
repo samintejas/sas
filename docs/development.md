@@ -54,6 +54,14 @@ cargo run -p sat-compile --example render_reference -- reference_song.wav
 
 renders the reference song that the golden tests null-test against.
 
+```sh
+cargo run --release -p sat-compile --example guitars -- <folder>
+```
+
+plays phrases on the modelled guitar (`sat_dsp::guitar`) through the amplifier
+(`sat_dsp::amp`) and writes a WAV of each. How long the guitar's partials ring
+and how its lows and highs balance were set from recordings of real guitars.
+
 ## Running the app
 
 ```sh
@@ -83,7 +91,7 @@ the budget the demo set takes, per callback size:
 |---|---|---|
 | `sat-time` | ticks (960 PPQ), tempo map with step and linear ramps, meter map, quantisation | done |
 | `sat-doc` | entities, `Op` reducer, transactions, undo with gestures, project bundle | done |
-| `sat-dsp` | oscillators (polyBLEP), state-variable filter, ADSR, noise, drum voices, gain and pan laws, biquads, eq, compressor, delay, reverb, saturation, limiter, time stretching and pitch shifting, notes from audio | in progress |
+| `sat-dsp` | oscillators (polyBLEP), state-variable filter, ADSR, noise, drum voices, a modelled guitar, a guitar amplifier and cabinet, gain and pan laws, biquads, eq, compressor, delay, reverb, saturation, limiter, time stretching and pitch shifting, notes from audio | in progress |
 | `sat-engine` | flat schedule, mixer strips, test synth, patchable voice instrument, drum synth, sampler, audio region playback with fades and crossfades, session region launching, fx chains, automation, loop, lock-free commands, schedule swap with state carry-over, offline render | done (single-threaded) |
 | `sat-compile` | document → schedule: track tree, solo, sends, placements and looping regions, audio region comps, instrument patches, samplers and fx chains from their grids, live parameter mapping, offline render with tail, stems | done |
 | `sat-disk` | WAV import and export (hound), FLAC, AIFF and Ogg Vorbis import (symphonia), SFZ instruments and folders of recordings, the open project's pool of decoded sounds, writing sounds into the bundle, waveform peaks | in progress |
@@ -279,7 +287,9 @@ A note can move while it sounds: the piano roll's bend, press and
 slide lanes draw a curve across each note (bends show over the notes too),
 which leave it as its pitch, pressure and slide signals. The sampler
 and the 808 follow the bend; pressure and slide need a voice patch, and the
-drum rack ignores all three. MPE controllers play the same three per finger,
+drum rack ignores all three. The guitar follows all three in its own way: a
+bend pushes the string, pressure is vibrato, and slide rests the palm on the
+strings. MPE controllers play the same three per finger,
 and what they do is recorded into the notes' curves, thinned to a few points.
 A plain keyboard's pitch wheel (two semitones) and aftertouch move every note
 it holds. One pitch held by two fingers at once counts as one note.
