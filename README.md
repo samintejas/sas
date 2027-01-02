@@ -92,11 +92,19 @@ ready-made sound in the browser and hear it on your track straight away.
   <img alt="Four modules: wavetable, tape, granular and convolution, each drawing its own sound" src="docs/images/colours-light.png">
 </picture>
 
-## Carve the mix by eye and ear
+## See where your mix clashes, and fix it
 
-The parametric EQ draws its curve over the live sound. Grab a point and drag it
-until the sound sits right, and add as many bands as you need, up to 40. Any band
-can move too: let the drums push a dip into the bass every time they hit.
+Put your bass and your drums in one spectrum. Wherever they fight over the same
+space, the picture glows red and names the track in the way.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/compare-dark.png">
+  <img alt="One spectrum with the sub bass, the kick and the kit, glowing red where the kick and the bass clash at 49 Hz" src="docs/images/compare-light.png">
+</picture>
+
+Then reach for the parametric EQ, which draws its curve over the live sound. Grab a
+point and drag it until everything has room. Any band can move too: let the drums
+push a dip into the bass every time they hit.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/eq-dark.png">
