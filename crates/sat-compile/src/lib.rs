@@ -734,6 +734,7 @@ fn vkind(kind: &str) -> Option<VKind> {
     Some(match kind {
         ins::VCO => VKind::Vco,
         ins::WAVETABLE => VKind::Wavetable,
+        ins::GRANULAR => VKind::Grains,
         ins::UNISON => VKind::Unison,
         ins::FM_OP => VKind::FmOp,
         ins::STRING => VKind::Pluck,
@@ -955,6 +956,16 @@ fn tables(doc: &Document, slots: &[ModuleId], sounds: &Sounds) -> Vec<(u16, Arc<
         .filter_map(|(i, id)| Some((i as u16, doc.modules.get(id).filter(|m| m.kind == ins::WAVETABLE)?)))
         .filter_map(|(i, m)| Some((i, table(m)?)))
         .collect()
+}
+
+/// The sounds of the granular modules in `slots` (silent until they have
+/// one).
+fn grain_sounds(doc: &Document, slots: &[ModuleId], sounds: &Sounds) -> Vec<(u16, Arc<Sample>)> {
+    let sound = |id| {
+        let m: &Module = doc.modules.get(id).filter(|m| m.kind == ins::GRANULAR)?;
+        sounds.get(&m.audio?).cloned()
+    };
+    slots.iter().enumerate().filter_map(|(i, id)| Some((i as u16, sound(id)?))).collect()
 }
 
 /// What a track's patch sends across to its fx zone: the instrument
@@ -1414,6 +1425,7 @@ fn build_patch_of(doc: &Document, grid: ZoneId, link: &Link, voice: bool) -> Opt
         sends,
         buses,
         tables: Vec::new(),
+        sounds: Vec::new(),
         curves: Arc::from([]),
         ports,
         probes: None,
@@ -1724,6 +1736,7 @@ fn build_instrument(
     let beside_ids: Vec<ModuleId> = beside.iter().map(|m| m.id).collect();
     if let Some(mut built) = build_patch_linked(doc, g, link) {
         built.patch.tables = tables(doc, &built.slots, sounds);
+        built.patch.sounds = grain_sounds(doc, &built.slots, sounds);
         let Built { patch, slots, .. } = &mut built;
         let mut at: Places = places(slots, false).collect();
         let mut targets = module_targets(doc, slots);
@@ -1914,6 +1927,7 @@ fn control(
     let hears = heard(Some(&built));
     let Built { patch, slots, .. } = &mut built;
     patch.tables = tables(doc, slots, sounds);
+    patch.sounds = grain_sounds(doc, slots, sounds);
     // nothing reads a control patch's live knob values
     patch.tap = None;
     patch.exports.clear();

@@ -116,6 +116,7 @@ pub fn handles(doc: &Document, m: &Module, g: Graph, rect: Rect) -> Vec<Handle> 
         }
         Graph::Space => h(at(p("decay"), 0.5), Some("decay"), None),
         Graph::Table => h(at(p("pos"), 0.5), Some("pos"), None),
+        Graph::Cloud => h(at(p("pos"), p("size")), Some("pos"), Some("size")),
         Graph::Sound => {
             let mut out = h(at(v("start"), 0.5), Some("start"), None);
             if v("mode").round() as usize == 2 {
@@ -685,7 +686,14 @@ fn paint(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, full: Rect, 
             }
             p.polyline(&pts, 1.8, accent);
         }
-        Graph::Keys | Graph::Steps | Graph::Notes | Graph::Dial | Graph::Sound | Graph::Table | Graph::Space => {}
+        Graph::Keys
+        | Graph::Steps
+        | Graph::Notes
+        | Graph::Dial
+        | Graph::Sound
+        | Graph::Cloud
+        | Graph::Table
+        | Graph::Space => {}
     }
 }
 

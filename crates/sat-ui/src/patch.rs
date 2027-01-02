@@ -1252,7 +1252,7 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
         // what shows a clip's notes or a sound is drawn here, not by the face
         let own = |k: &&crate::face::Control| {
             use crate::face::{Ctl, Graph};
-            matches!(k.ctl, Ctl::Graph(Graph::Notes | Graph::Sound | Graph::Table | Graph::Space))
+            matches!(k.ctl, Ctl::Graph(Graph::Notes | Graph::Sound | Graph::Cloud | Graph::Table | Graph::Space))
         };
         preview = preview.or(f.iter().find(own).map(|k| k.rect));
         f.extend(crate::face::share(&m.kind, header));
@@ -2069,8 +2069,18 @@ pub fn clip_chain(doc: &Document, clip: ClipId) -> Vec<ModuleId> {
     chain
 }
 
-/// A sampler's waveform, with where notes start and where the loop starts.
-fn draw_sound(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, sounds: &sat_disk::Pool, pv: Rect) {
+/// A sampler's waveform, with where notes start and where the loop starts,
+/// or a granular's, with the part its grains come from bright (live while it
+/// moves).
+fn draw_sound(
+    p: &mut Painter<'_>,
+    th: &Theme,
+    doc: &Document,
+    m: &Module,
+    sounds: &sat_disk::Pool,
+    live: &LiveMods,
+    pv: Rect,
+) {
     let c = &th.c;
     p.rect(pv, th.c.bg_well);
     let name = sat_modules::instrument::sound_name(doc, m);
@@ -2086,10 +2096,21 @@ fn draw_sound(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, sound
     let r = sat_modules::macros::resolved(doc, m);
     let at = |key: &str| r.params.get(key).copied().unwrap_or(0.0) as f64;
     let (start, looped) = (at("start"), at("mode").round() as i32 == 2);
+    let lit = if m.kind == sat_modules::instrument::GRANULAR {
+        let moved = live.get(&(m.id, "pos".to_string())).and_then(|v| v.first()).map(|v| *v as f64);
+        let pos = moved.unwrap_or(at("pos"));
+        let secs = m.audio.and_then(|a| doc.audio.get(&a)).map_or(1.0, |f| f.frames as f64 / f.rate.max(1) as f64);
+        pos - at("spray") / secs..pos + (at("spray") + at("size")) / secs
+    } else {
+        start..f64::INFINITY
+    };
     let col = th.track(doc.tracks.get(&doc.zones[&m.zone].track).map_or(0, |t| t.color.0));
     for (i, (lo, hi)) in peaks.iter().enumerate() {
         let x = wave.x0 + i as f64;
-        let a = if (i as f64) < start * peaks.len() as f64 { 0.35 } else { 0.9 };
+        // (a part narrower than a line still shows one)
+        let n = peaks.len() as f64;
+        let on = (i + 1) as f64 > lit.start * n && (i as f64) < lit.end * n;
+        let a = if on { 0.9 } else { 0.35 };
         let (y0, y1) = (mid - *hi as f64 * half, mid - *lo as f64 * half);
         p.rect(Rect::new(x, y0.min(mid - 0.5), x + 1.0, y1.max(mid + 0.5)), col.alpha(a));
     }
@@ -2097,7 +2118,9 @@ fn draw_sound(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, sound
         let x = wave.x0 + f * wave.width();
         p.rect(Rect::new(x - 0.5, wave.y0, x + 0.5, wave.y1), col);
     };
-    mark(p, start, c.text_max);
+    if lit.end.is_infinite() {
+        mark(p, start, c.text_max);
+    }
     if looped {
         let lf = at("loop");
         mark(p, lf, c.accent_warning);
@@ -2451,8 +2474,13 @@ pub fn draw(
             }
             // a sampler's sound
             if let Some(pv) = card.preview.filter(|_| is_sampler(&m.kind)) {
-                draw_sound(p, th, doc, m, sounds, pv);
+                draw_sound(p, th, doc, m, sounds, live, pv);
                 draw_handles(p, th, doc, m, crate::face::Graph::Sound, pv);
+            }
+            // a granular's, and where its grains come from
+            if let Some(pv) = card.preview.filter(|_| m.kind == sat_modules::instrument::GRANULAR) {
+                draw_sound(p, th, doc, m, sounds, live, pv);
+                draw_handles(p, th, doc, m, crate::face::Graph::Cloud, pv);
             }
             // a wavetable's cycles
             if let Some(pv) = card.preview.filter(|_| is_wavetable(&m.kind)) {

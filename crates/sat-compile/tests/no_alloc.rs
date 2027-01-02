@@ -145,6 +145,10 @@ fn instrument_patches_drums_and_samplers_do_not_allocate() {
     let mut ops = vec![op, Op::AddAudio { file }, Op::SetModuleAudio { module: smp, audio: Some(audio) }];
     ins::plug_in(s.h.doc(), &mut ops);
     s.h.apply("sampler", ops).unwrap();
+    // a cloud of the same sound in the bass's voices
+    let (cloud, op) = sat_modules::add_module(s.h.doc(), grid, ins::GRANULAR, (200.0, 1500.0));
+    let own = Op::SetModuleAudio { module: cloud, audio: Some(audio) };
+    s.h.apply("cloud", [op, own, cable(cloud, "out", osc[0], "pos")]).unwrap();
     // an 808 beside the bass's voices, and another and a drum rack in them
     let mut ops = Vec::new();
     for (kind, port) in [(ins::BASS_808, None), (ins::BASS_808, Some("carrier")), (ins::DRUM_RACK, Some("in"))] {

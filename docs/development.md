@@ -266,7 +266,9 @@ audio device and feeds live per-track meters.
 Sound design: next to the vco (which has pulse width and a hard sync input)
 the voice patch has a wavetable oscillator (eight built-in tables, or a WAV of
 your own dropped on it, with a position to sweep and its own unison), a
-unison oscillator (a stack of detuned voices spread in stereo), an fm
+granular oscillator (any recording as a cloud of short grains, where it is
+read, how fast and at what pitch apart, so it can stand still), a unison
+oscillator (a stack of detuned voices spread in stereo), an fm
 operator (ratio, feedback, an amp input for its envelope) and a plucked
 string that can also be driven by audio; noise comes in colours. All are band
 limited. A note can move while it sounds: the piano roll's bend, press and
