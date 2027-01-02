@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use sat_doc::*;
 use sat_engine::{Clocked, LivePart, ModTap, Node};
-use sat_modules::clocked::{CLOCK, RESET, clocked_by};
+use sat_modules::clocked::{CLOCK, RESET, clocked_in, clocks};
 use sat_modules::instrument as ins;
 use sat_modules::live::{self, LiveKnob, Pull};
 
@@ -241,10 +241,10 @@ impl Shares {
     pub fn of(doc: &Document, tr: &Track, link: &Link) -> Shares {
         // the clocked modules, by what their clock and reset hear
         let sources = link.wiring.sources.iter().map(|g| g.module);
-        let mut clocks: Vec<ModuleId> = sources.filter_map(|m| clocked_by(doc, m)).collect();
-        clocks.sort();
-        clocks.dedup();
-        let clock_of = clocks.iter().enumerate().map(|(i, m)| (*m, i as u16)).collect();
+        let mut stepped: Vec<ModuleId> = sources.flat_map(|m| clocks(doc, m)).collect();
+        stepped.sort();
+        stepped.dedup();
+        let clock_of = stepped.iter().enumerate().map(|(i, m)| (*m, i as u16)).collect();
         // the live knobs, one set for the sources that have the same
         let mut all: Vec<Vec<LiveKnob>> = Vec::new();
         let mut set_of = BTreeMap::new();
@@ -265,7 +265,7 @@ impl Shares {
             }
         }
         let tap = Arc::new(ModTap::new(all.iter().map(Vec::len).sum(), 1));
-        Shares { clocks, clock_of, parts: Vec::new(), running: Vec::new(), knobs: all, tap, set_of }
+        Shares { clocks: stepped, clock_of, parts: Vec::new(), running: Vec::new(), knobs: all, tap, set_of }
     }
 
     /// The clock that steps module `m`.
@@ -273,9 +273,9 @@ impl Shares {
         self.clock_of.get(&m).copied()
     }
 
-    /// Does a clock play the notes of `source`?
-    pub fn steps(&self, doc: &Document, source: ModuleId) -> bool {
-        !self.clock_of.is_empty() && clocked_by(doc, source).is_some_and(|m| self.clock_of.contains_key(&m))
+    /// Does a clock play the notes of `source` in `clip`?
+    pub fn steps(&self, doc: &Document, clip: ClipId, source: ModuleId) -> bool {
+        !self.clock_of.is_empty() && clocked_in(doc, source, clip).is_some_and(|m| self.clock_of.contains_key(&m))
     }
 
     /// The live knobs the notes of `source` in `clip` play by, if it has
@@ -288,7 +288,7 @@ impl Shares {
     /// Are the notes of `source` in `clip` worked out ahead, on the song's
     /// grid?
     pub fn ahead(&self, doc: &Document, clip: ClipId, source: ModuleId) -> bool {
-        !self.steps(doc, source) && !self.set_of.contains_key(&(clip, source))
+        !self.steps(doc, clip, source) && !self.set_of.contains_key(&(clip, source))
     }
 
     /// Every source with live knobs, and its clip.

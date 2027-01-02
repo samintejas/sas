@@ -34,9 +34,20 @@ pub fn pulses(doc: &Document, module: ModuleId, port: &str) -> Option<PortRef> {
 /// The module whose clock plays the notes of `source`: itself, or the
 /// nearest one feeding it through note processors. `None` on the grid.
 pub fn clocked_by(doc: &Document, source: ModuleId) -> Option<ModuleId> {
-    crate::chain(doc, source)
-        .into_iter()
-        .find(|m| doc.modules.get(m).is_some_and(|x| takes_clock(&x.kind)) && pulses(doc, *m, CLOCK).is_some())
+    clocks(doc, source).next()
+}
+
+/// [`clocked_by`], for the notes `source` plays in `clip`: only what sends
+/// notes there counts, so makers that take turns keep their own time.
+pub fn clocked_in(doc: &Document, source: ModuleId, clip: ClipId) -> Option<ModuleId> {
+    clocks(doc, source).find(|m| crate::blocks::sounds(doc, *m, clip))
+}
+
+/// The modules behind `source` a clock steps through, the nearest first.
+pub fn clocks(doc: &Document, source: ModuleId) -> impl Iterator<Item = ModuleId> + '_ {
+    let stepped =
+        |m: &ModuleId| doc.modules.get(m).is_some_and(|x| takes_clock(&x.kind)) && pulses(doc, *m, CLOCK).is_some();
+    crate::chain(doc, source).into_iter().filter(stepped)
 }
 
 /// A step of `module` on the song's grid (a euclid's first ring).
