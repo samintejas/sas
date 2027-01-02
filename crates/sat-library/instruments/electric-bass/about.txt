@@ -1,0 +1,5 @@
+name: electric bass
+tags: bass, real, warm
+from: Black And Blue Basses, by Karoryfer Samples, as cut for Kition
+link: https://github.com/sfzinstruments/karoryfer.black-and-blue-basses
+licence: CC0 1.0 (public domain)

@@ -5,7 +5,8 @@ usage: prepare.py <folder with the unpacked npm packages> <instruments folder>
 
 Needs ffmpeg and numpy. The packages, by folder: @audio-samples/piano-velocity4,
 -velocity9, -velocity14 and -release, @minicut/music-samples-1 and -2,
-@kition/resource-instruments-zither, tiny-orchestra.
+@kition/resource-instruments-zither, -acoustic-drums, -electric-bass, -guitar,
+-fiddle and -flute, tiny-orchestra.
 """
 import json, os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
@@ -190,6 +191,9 @@ class Instrument:
                             a, b, f = z["loop"]
                             t += f" loop_mode=loop_continuous loop_start={a} loop_end={b - 1} loop_crossfade={f / 44100:.3f}"
                         text.append(t)
+        self.save(text)
+
+    def save(self, text):
         open(f"{self.dir}/instrument.sfz", "w").write("\n".join(text) + "\n")
         with ThreadPoolExecutor(4) as p:
             list(p.map(lambda j: write(j[0], j[1], j[2], j[3]), self.jobs))
@@ -346,6 +350,82 @@ licence: CC0 1.0 (public domain)""", release=1.2, vel=60)
     i.done(min(keys) - 5, max(keys) + 7)
 
 
+def packed(what, rate=44100):
+    """The recordings of one of Kition's packs: note, velocity, sound, loop."""
+    d = f"{SRC}/_kition_resource-instruments-{what}/package/instruments/{what}"
+    f = next(f for f in os.listdir(d) if f.endswith(".opus"))
+    x, r = read(f"{d}/{f}", rate), rate / 48000
+    for z in json.load(open(f"{d}/{f[:-5]}.json"))["zones"]:
+        a = int(z["start"] * r)
+        y = x[a: int(z["end"] * r)] * z.get("gain", 1)
+        yield int(round(z["root"])), z["velocity"], y, [int(p * r) - a for p in z["loop"]] if "loop" in z else None
+
+
+def drums():
+    i = Instrument("drum-kit", """name: drum kit
+tags: drums, real, short
+from: Virtuosity Drums, by Versilian Studios and Karoryfer Samples, as cut for Kition
+link: https://github.com/sfzinstruments/virtuosity_drums
+licence: CC0 1.0 (public domain)""")
+    hits = {}
+    for k, v, y, _ in packed("acoustic-drums", 48000):
+        hits.setdefault(k, {}).setdefault(v, []).append(y)
+    # as loud as in the pack, but for the ride, which was lost; other notes
+    # that mean the same drum play it too
+    up, also, hats = {51: 4}, {36: 35, 38: 40, 49: 57, 51: 59}, (42, 44, 46)
+    text = ["<global> ampeg_release=0.08 amp_veltrack=85 loop_mode=one_shot"]
+    for k, layers in sorted(hits.items()):
+        text.append("<group> group=1 off_by=1" if k in hats else "<group>")
+        low = 0
+        for v in sorted(layers):
+            high = 127 if v == max(layers) else int(v * 127)
+            for n, y in enumerate(layers[v]):
+                f = f"{name(k)}-{high}-{n + 1}.ogg"
+                i.jobs.append((f"{i.dir}/{f}", y, 48000, 5))
+                i.zones.append(k)
+                for key in {k, also.get(k, k)}:
+                    text.append(f"<region> sample={f} key={key} pitch_keycenter={key} lovel={low} hivel={high}"
+                                f" seq_length={len(layers[v])} seq_position={n + 1}" + (f" volume={up[k]}" if k in up else ""))
+            low = high + 1
+    i.save(text)
+
+
+def more():
+    bass = Instrument("electric-bass", """name: electric bass
+tags: bass, real, warm
+from: Black And Blue Basses, by Karoryfer Samples, as cut for Kition
+link: https://github.com/sfzinstruments/karoryfer.black-and-blue-basses
+licence: CC0 1.0 (public domain)""", release=0.12, vel=65)
+    for n, (k, v, y, _) in enumerate(packed("electric-bass")):
+        vels = (0, 82) if v < 1 else (83, 127)
+        bass.add(k, fade(trim(y), 0.6), vels, f"{vels[1]}-{n % 2 + 1}", tune=check("bass", k, y))
+    bass.done(23, 67)
+    guitar = Instrument("classical-guitar", """name: classical guitar
+tags: pluck, real, warm
+from: Spanish classical guitar, by the FreePats project, as cut for Kition
+link: https://github.com/freepats/spanish-classical-guitar
+licence: CC0 1.0 (public domain)""", release=0.2, vel=70)
+    for k, _, y, _ in packed("guitar"):
+        y = trim(y)
+        guitar.add(k, fade(y, len(y) / 44100 * 0.3), tune=check("guitar", k, y))
+    guitar.done(36, 89)
+    for what, folder, about, low, high in (
+        ("fiddle", "erhu", """name: erhu
+tags: strings, real, bright
+from: AliExpress Erhu, by Karoryfer Samples, as cut for Kition
+link: https://github.com/sfzinstruments/aliexpress-erhu""", 55, 91),
+        ("flute", "flute", """name: flute
+tags: winds, real, soft
+from: Versilian Studios Chamber Orchestra 2, Community Edition, by Sam Gossner, as cut for Kition
+link: https://github.com/sgossner/VSCO-2-CE""", 57, 98)):
+        i = Instrument(folder, about + "\nlicence: CC0 1.0 (public domain)", release=0.18, attack=0.01, vel=60)
+        taken = {}
+        for k, _, y, l in packed(what):
+            n = taken[k] = taken.get(k, 0) + 1
+            i.add(k, y, tag="" if n == 1 else str(n), tune=check(what, k, y), looped=(l[0], l[1], min(4410, l[0], (l[1] - l[0]) // 3)))
+        i.done(low, high)
+
+
 def frozen():
     i = Instrument("frozen-piano", f"name: frozen piano\ntags: texture, real, wide\n{VSCO}; moments of its upright piano, held",
                    release=2.5, attack=0.5, vel=30)
@@ -376,6 +456,6 @@ def frozen():
     i.done(24, 96)
 
 
-for f in (grand, upright, strings, short, horn, plucked, zither, frozen):
+for f in (grand, upright, strings, short, horn, plucked, zither, frozen, drums, more):
     if len(sys.argv) < 4 or f.__name__ in sys.argv[3:]:
         f()

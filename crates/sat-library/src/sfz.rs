@@ -228,8 +228,9 @@ pub fn read(text: &str, file: &mut dyn FnMut(&str) -> Option<String>) -> Read {
     }
     // the key that picks how it is played, where that is another key's job
     let mut ways: Option<i32> = None;
+    let chokes = choke_groups(&all);
     for (ops, folder, shift) in &all {
-        region(&mut out, ops, folder, *shift, &mut ways);
+        region(&mut out, ops, folder, *shift, &chokes, &mut ways);
     }
     stacked(&mut out);
     if let Some((ops, ..)) = all.first() {
@@ -241,7 +242,23 @@ pub fn read(text: &str, file: &mut dyn FnMut(&str) -> Option<String>) -> Read {
     out
 }
 
-fn region(out: &mut Read, ops: &Ops, folder: &str, shift: i32, ways: &mut Option<i32>) {
+/// The choke group of each `group` that cuts something off, or is cut off by
+/// one that does. Groups that cut each other off are one.
+fn choke_groups(all: &[(Ops, String, i32)]) -> HashMap<String, u8> {
+    let mut out: HashMap<String, u8> = HashMap::new();
+    for (ops, ..) in all {
+        let Some(by) = ops.get("off_by") else { continue };
+        let own = ops.get("group").unwrap_or(by);
+        let next = out.values().max().map_or(1, |n| n.saturating_add(1));
+        let (a, b) = (out.get(by).copied().unwrap_or(next), out.get(own).copied().unwrap_or(next));
+        out.values_mut().filter(|n| **n == a || **n == b).for_each(|n| *n = a.min(b));
+        out.insert(by.clone(), a.min(b));
+        out.insert(own.clone(), a.min(b));
+    }
+    out
+}
+
+fn region(out: &mut Read, ops: &Ops, folder: &str, shift: i32, chokes: &HashMap<String, u8>, ways: &mut Option<i32>) {
     let get = |k: &str| ops.get(k).map(String::as_str);
     let num = |k: &str| get(k).and_then(|v| v.parse::<f32>().ok()).filter(|x| x.is_finite());
     let key = |k: &str| get(k).and_then(note).map(|n| n + shift);
@@ -299,6 +316,7 @@ fn region(out: &mut Read, ops: &Ops, folder: &str, shift: i32, ways: &mut Option
         end: frames("end").map_or(0, |e| e + 1),
         tail,
         once: mode == Some("one_shot"),
+        choke: chokes.get(get("off_by").or(get("group")).unwrap_or("")).copied().unwrap_or(0),
         ..KeyZone::new(AudioId(uuid::Uuid::nil()), small(root))
     };
     // an end before the start: silent
@@ -379,6 +397,15 @@ mod tests {
         assert_eq!((of(1, None), of(1, Some((5, 50)))), (None, Some((5, 50, 0))));
         assert_eq!(of(2, Some((5, 50))), None);
         assert!(r.regions[3].zone.once && !r.regions[0].zone.once);
+    }
+
+    #[test]
+    fn a_closed_hat_cuts_off_an_open_one() {
+        let text = "<region> key=36 group=3 sample=kick.wav\n<region> key=42 group=900 sample=closed.wav\n\
+                    <region> key=46 group=7 off_by=900 sample=open.wav\n<region> key=49 group=8 off_by=9 sample=crash.wav\n\
+                    <region> key=50 group=9 off_by=8 sample=stop.wav";
+        let all: Vec<u8> = zones(text).iter().map(|(_, z)| z.choke).collect();
+        assert_eq!(all, [0, 1, 1, 2, 2]);
     }
 
     #[test]

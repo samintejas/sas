@@ -1,0 +1,5 @@
+name: drum kit
+tags: drums, real, short
+from: Virtuosity Drums, by Versilian Studios and Karoryfer Samples, as cut for Kition
+link: https://github.com/sfzinstruments/virtuosity_drums
+licence: CC0 1.0 (public domain)
