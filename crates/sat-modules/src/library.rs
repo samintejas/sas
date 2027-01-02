@@ -6,6 +6,7 @@ use sat_doc::sat_time::{PPQ, Ticks};
 use sat_doc::{CableId, ClipId, Document, Expr, Key, Module, ModuleId, Note, Op, PortRef, TrackId, TrackKind, ZoneId};
 use sat_dsp::scale;
 
+use crate::keymap::{self, Instrument};
 use crate::{chords, euclid, fx, instrument as ins, notefx};
 
 /// Knobs that differ from their defaults.
@@ -50,6 +51,9 @@ pub const SETTINGS: &[Setting] = &[
     set(ins::SAMPLER, "tight one-shot", &[("mode", 1.0), ("release", 0.02)]),
     set(ins::SAMPLER, "soft pad", &[("attack", 0.6), ("release", 2.4)]),
     set(ins::SAMPLER, "tape loop", &[("mode", 2.0), ("loop", 0.2), ("release", 0.8)]),
+    set(ins::MULTI, "one strength", &[("by", 1.0), ("dynamics", 0.5), ("blend", 1.0)]),
+    set(ins::MULTI, "slow swell", &[("attack", 0.9), ("release", 1.8), ("vel", 0.3)]),
+    set(ins::MULTI, "short", &[("release", 0.05)]),
     set(ins::VCO, "fat saw", &[("wave", 2.0), ("fine", -12.0)]),
     set(ins::VCO, "thin pulse", &[("wave", 3.0), ("pw", 0.12)]),
     set(ins::VCO, "sub sine", &[("wave", 0.0), ("tune", -12.0)]),
@@ -192,6 +196,8 @@ pub struct Sound {
     pub name: &'static str,
     /// What it is for, then words that describe it.
     pub tags: &'static [&'static str],
+    /// The recorded instrument its multisampler plays (see [`sat_library`]).
+    pub recorded: Option<&'static str>,
     /// Its oscillators (mixed), or one instrument that plays notes itself.
     pub osc: &'static [(&'static str, Knobs)],
     /// The filter: cutoff, resonance and how far the envelope opens it.
@@ -212,6 +218,7 @@ pub const SOUNDS: &[Sound] = &[
     Sound {
         name: "rubber bass",
         tags: &["bass", "warm", "short"],
+        recorded: None,
         osc: &[(ins::VCO, &[("wave", 2.0)])],
         filter: [380.0, 0.45, 0.7],
         env: [0.003, 0.16, 0.15, 0.08],
@@ -221,6 +228,7 @@ pub const SOUNDS: &[Sound] = &[
     Sound {
         name: "round sub",
         tags: &["bass", "dark", "long"],
+        recorded: None,
         osc: &[(ins::VCO, &[("wave", 0.0)])],
         filter: [300.0, 0.1, 0.1],
         env: [0.01, 0.3, 0.9, 0.12],
@@ -230,6 +238,7 @@ pub const SOUNDS: &[Sound] = &[
     Sound {
         name: "reese",
         tags: &["bass", "dark", "wide"],
+        recorded: None,
         osc: &[(ins::VCO, &[("fine", -14.0)]), (ins::VCO, &[("fine", 14.0), ("level", 0.9)])],
         filter: [700.0, 0.2, 0.15],
         env: [0.01, 0.3, 0.9, 0.2],
@@ -239,6 +248,7 @@ pub const SOUNDS: &[Sound] = &[
     Sound {
         name: "long 808",
         tags: &["bass", "dark", "long"],
+        recorded: None,
         osc: &[(ins::BASS_808, &[("decay", 3.0), ("punch", 12.0), ("drive", 0.5)])],
         filter: PLAIN,
         env: GATE,
@@ -248,6 +258,7 @@ pub const SOUNDS: &[Sound] = &[
     Sound {
         name: "acid line",
         tags: &["bass", "bright", "short"],
+        recorded: None,
         osc: &[(ins::VCO, &[("wave", 3.0)])],
         filter: [520.0, 0.8, 0.9],
         env: [0.002, 0.2, 0.1, 0.06],
@@ -262,6 +273,7 @@ pub const SOUNDS: &[Sound] = &[
         env: GATE,
         level: 0.0,
         fx: &[(fx::AMP, &[("type", 3.0), ("gain", 0.4), ("cab", 4.0)])],
+        recorded: None,
     },
     Sound {
         name: "singing lead guitar",
@@ -275,6 +287,7 @@ pub const SOUNDS: &[Sound] = &[
             (fx::DELAY, &[("mix", 0.16), ("feedback", 0.3)]),
             (fx::REVERB, &[("mix", 0.14)]),
         ],
+        recorded: None,
     },
     Sound {
         name: "heavy rhythm guitar",
@@ -284,6 +297,7 @@ pub const SOUNDS: &[Sound] = &[
         env: GATE,
         level: 0.0,
         fx: &[(fx::AMP, &[("type", 2.0), ("gain", 0.4), ("bass", 0.6), ("mid", 0.4), ("cab", 3.0)])],
+        recorded: None,
     },
     Sound {
         name: "clean electric guitar",
@@ -297,6 +311,7 @@ pub const SOUNDS: &[Sound] = &[
             (fx::CHORUS, &[("rate", 0.5), ("mix", 0.2)]),
             (fx::REVERB, &[("mix", 0.2)]),
         ],
+        recorded: None,
     },
     Sound {
         name: "steel acoustic guitar",
@@ -306,6 +321,7 @@ pub const SOUNDS: &[Sound] = &[
         env: GATE,
         level: 2.0,
         fx: &[(fx::REVERB, &[("mix", 0.1)])],
+        recorded: None,
     },
     Sound {
         name: "nylon guitar",
@@ -315,10 +331,12 @@ pub const SOUNDS: &[Sound] = &[
         env: GATE,
         level: 4.0,
         fx: &[(fx::REVERB, &[("mix", 0.14)])],
+        recorded: None,
     },
     Sound {
         name: "glass keys",
         tags: &["keys", "bright", "long"],
+        recorded: None,
         osc: &[(ins::WAVETABLE, &[("table", 4.0), ("pos", 0.3)]), (ins::FM_OP, &[("ratio", 12.0), ("level", 0.4)])],
         filter: [5200.0, 0.1, 0.1],
         env: [0.002, 0.7, 0.25, 0.6],
@@ -328,6 +346,7 @@ pub const SOUNDS: &[Sound] = &[
     Sound {
         name: "felt keys",
         tags: &["keys", "warm", "short"],
+        recorded: None,
         osc: &[(ins::STRING, &[("bright", 0.3)])],
         filter: [1300.0, 0.1, 0.3],
         env: [0.004, 0.5, 0.2, 0.3],
@@ -337,6 +356,7 @@ pub const SOUNDS: &[Sound] = &[
     Sound {
         name: "tape organ",
         tags: &["keys", "warm", "long"],
+        recorded: None,
         osc: &[(ins::VCO, &[("wave", 1.0)]), (ins::VCO, &[("wave", 3.0), ("tune", 12.0), ("level", 0.5)])],
         filter: [1500.0, 0.1, 0.0],
         env: [0.02, 0.2, 0.9, 0.15],
@@ -346,6 +366,7 @@ pub const SOUNDS: &[Sound] = &[
     Sound {
         name: "slow air",
         tags: &["pad", "warm", "wide"],
+        recorded: None,
         osc: &[(ins::WAVETABLE, &[("pos", 0.15), ("voices", 5.0), ("detune", 26.0)])],
         filter: [1100.0, 0.1, 0.3],
         env: [0.7, 1.2, 0.8, 1.6],
@@ -355,6 +376,7 @@ pub const SOUNDS: &[Sound] = &[
     Sound {
         name: "night strings",
         tags: &["pad", "dark", "wide"],
+        recorded: None,
         osc: &[(ins::UNISON, &[("voices", 7.0), ("detune", 24.0)])],
         filter: [620.0, 0.2, 0.4],
         env: [0.4, 1.0, 0.7, 1.2],
@@ -364,6 +386,7 @@ pub const SOUNDS: &[Sound] = &[
     Sound {
         name: "bright saw",
         tags: &["lead", "bright", "wide"],
+        recorded: None,
         osc: &[(ins::VCO, &[("fine", -10.0)]), (ins::VCO, &[("fine", 10.0)])],
         filter: [5200.0, 0.2, 0.2],
         env: [0.004, 0.3, 0.7, 0.2],
@@ -373,6 +396,7 @@ pub const SOUNDS: &[Sound] = &[
     Sound {
         name: "hollow square",
         tags: &["lead", "warm", "short"],
+        recorded: None,
         osc: &[(ins::VCO, &[("wave", 3.0)])],
         filter: [1800.0, 0.3, 0.4],
         env: [0.004, 0.2, 0.5, 0.15],
@@ -382,6 +406,7 @@ pub const SOUNDS: &[Sound] = &[
     Sound {
         name: "nylon pluck",
         tags: &["pluck", "warm", "short"],
+        recorded: None,
         osc: &[(ins::STRING, &[("pick", 0.12), ("decay", 1.8)])],
         filter: [2600.0, 0.1, 0.5],
         env: [0.002, 0.6, 0.05, 0.2],
@@ -391,6 +416,7 @@ pub const SOUNDS: &[Sound] = &[
     Sound {
         name: "bit pluck",
         tags: &["pluck", "bright", "short"],
+        recorded: None,
         osc: &[(ins::VCO, &[("wave", 3.0), ("pw", 0.2)])],
         filter: [3600.0, 0.4, 0.6],
         env: [0.002, 0.09, 0.02, 0.05],
@@ -400,6 +426,7 @@ pub const SOUNDS: &[Sound] = &[
     Sound {
         name: "tight kit",
         tags: &["drums", "bright", "short"],
+        recorded: None,
         osc: &[(ins::DRUM_RACK, &[("decay", 0.6)])],
         filter: PLAIN,
         env: GATE,
@@ -409,11 +436,155 @@ pub const SOUNDS: &[Sound] = &[
     Sound {
         name: "dusty kit",
         tags: &["drums", "dark", "long"],
+        recorded: None,
         osc: &[(ins::DRUM_RACK, &[("decay", 1.4), ("tune", -2.0)])],
         filter: PLAIN,
         env: GATE,
         level: 2.0,
         fx: &[(fx::DRIVE, &[("drive", 10.0), ("tone", 5000.0), ("level", -4.0)]), (fx::EQ, &[("high", -4.0)])],
+    },
+    Sound {
+        name: "grand piano",
+        tags: &["keys", "real", "long"],
+        recorded: Some("grand piano"),
+        osc: &[(ins::MULTI, &[])],
+        filter: PLAIN,
+        env: GATE,
+        level: 0.0,
+        fx: &[(fx::REVERB, &[("mix", 0.12)])],
+    },
+    Sound {
+        name: "upright piano",
+        tags: &["keys", "real", "warm"],
+        recorded: Some("upright piano"),
+        osc: &[(ins::MULTI, &[])],
+        filter: PLAIN,
+        env: GATE,
+        level: 3.0,
+        fx: &[(fx::REVERB, &[("mix", 0.14)])],
+    },
+    Sound {
+        name: "soft piano",
+        tags: &["keys", "real", "dark"],
+        recorded: Some("grand piano"),
+        osc: &[(ins::MULTI, &[("vel", 0.25), ("by", 1.0), ("dynamics", 0.0), ("attack", 0.006), ("release", 0.6)])],
+        filter: PLAIN,
+        env: GATE,
+        level: 3.0,
+        fx: &[(fx::FX_FILTER, &[("cutoff", 2400.0), ("res", 0.05)]), (fx::HALL, &[("mix", 0.25)])],
+    },
+    Sound {
+        name: "frozen piano",
+        tags: &["texture", "real", "wide"],
+        recorded: Some("frozen piano"),
+        osc: &[(ins::MULTI, &[])],
+        filter: PLAIN,
+        env: GATE,
+        level: 2.0,
+        fx: &[(fx::HALL, &[("mix", 0.4)])],
+    },
+    Sound {
+        name: "string haze",
+        tags: &["texture", "real", "dark"],
+        recorded: Some("string haze"),
+        osc: &[(ins::MULTI, &[])],
+        filter: PLAIN,
+        env: GATE,
+        level: 0.0,
+        fx: &[(fx::HALL, &[("mix", 0.4)])],
+    },
+    Sound {
+        name: "string section",
+        tags: &["strings", "real", "wide"],
+        recorded: Some("string section"),
+        osc: &[(ins::MULTI, &[])],
+        filter: PLAIN,
+        env: GATE,
+        level: 0.0,
+        fx: &[(fx::HALL, &[("mix", 0.22)])],
+    },
+    Sound {
+        name: "slow strings",
+        tags: &["strings", "real", "long"],
+        recorded: Some("string section"),
+        osc: &[(ins::MULTI, &[("attack", 0.9), ("release", 1.8), ("vel", 0.3)])],
+        filter: PLAIN,
+        env: GATE,
+        level: 0.0,
+        fx: &[(fx::HALL, &[("mix", 0.35)])],
+    },
+    Sound {
+        name: "short cellos",
+        tags: &["strings", "real", "short"],
+        recorded: Some("short cellos"),
+        osc: &[(ins::MULTI, &[])],
+        filter: PLAIN,
+        env: GATE,
+        level: -4.0,
+        fx: &[(fx::REVERB, &[("mix", 0.22)])],
+    },
+    Sound {
+        name: "french horn",
+        tags: &["brass", "real", "warm"],
+        recorded: Some("french horn"),
+        osc: &[(ins::MULTI, &[])],
+        filter: PLAIN,
+        env: GATE,
+        level: 3.0,
+        fx: &[(fx::HALL, &[("mix", 0.22)])],
+    },
+    Sound {
+        name: "harp",
+        tags: &["pluck", "real", "warm"],
+        recorded: Some("harp"),
+        osc: &[(ins::MULTI, &[])],
+        filter: PLAIN,
+        env: GATE,
+        level: 0.0,
+        fx: &[(fx::HALL, &[("mix", 0.18)])],
+    },
+    Sound {
+        name: "harp echoes",
+        tags: &["pluck", "real", "wide"],
+        recorded: Some("harp"),
+        osc: &[(ins::MULTI, &[])],
+        filter: PLAIN,
+        env: GATE,
+        level: 2.0,
+        fx: &[
+            (fx::DELAY, &[("sync", 1.0), ("len", sat_dsp::sync::length("1/8.")), ("feedback", 0.45), ("mix", 0.3)]),
+            (fx::HALL, &[("mix", 0.25)]),
+        ],
+    },
+    Sound {
+        name: "zither",
+        tags: &["pluck", "real", "bright"],
+        recorded: Some("zither"),
+        osc: &[(ins::MULTI, &[])],
+        filter: PLAIN,
+        env: GATE,
+        level: 0.0,
+        fx: &[(fx::HALL, &[("mix", 0.15)])],
+    },
+    Sound {
+        name: "marimba",
+        tags: &["mallet", "real", "warm"],
+        recorded: Some("marimba"),
+        osc: &[(ins::MULTI, &[])],
+        filter: PLAIN,
+        env: GATE,
+        level: 0.0,
+        fx: &[(fx::REVERB, &[("mix", 0.16)])],
+    },
+    Sound {
+        name: "glockenspiel",
+        tags: &["bells", "real", "bright"],
+        recorded: Some("glockenspiel"),
+        osc: &[(ins::MULTI, &[])],
+        filter: PLAIN,
+        env: GATE,
+        level: 0.0,
+        fx: &[(fx::HALL, &[("mix", 0.22)])],
     },
 ];
 
@@ -431,6 +602,22 @@ fn cable(ops: &mut Vec<Op>, from: (ModuleId, &str), to: (ModuleId, &str)) {
     ops.push(Op::Connect { id: CableId::new(), from: PortRef::new(from.0, from.1), to: PortRef::new(to.0, to.1) });
 }
 
+/// Ops that make recorded instrument `x` the sound of `track`, as
+/// [`Sound::ops`] does.
+pub fn play_recorded(doc: &Document, track: TrackId, x: Instrument) -> Vec<Op> {
+    let plain = Sound {
+        name: "",
+        tags: &[],
+        recorded: None,
+        osc: &[(ins::MULTI, &[])],
+        filter: PLAIN,
+        env: GATE,
+        level: 0.0,
+        fx: &[],
+    };
+    plain.build(doc, track, Some(x))
+}
+
 impl Sound {
     /// Is it played by one module that takes notes itself (a drum rack, an 808)?
     fn native(&self) -> bool {
@@ -441,6 +628,10 @@ impl Sound {
     /// effects make way for new ones, and whatever played the old
     /// instrument plays this one. The notes, clips and mixer stay.
     pub fn ops(&self, doc: &Document, track: TrackId) -> Vec<Op> {
+        self.build(doc, track, self.recorded.and_then(keymap::recorded))
+    }
+
+    fn build(&self, doc: &Document, track: TrackId, recorded: Option<Instrument>) -> Vec<Op> {
         let Some(t) = doc.tracks.get(&track) else { return Vec::new() };
         let (Some(zone), Some(fx_zone)) = (t.instrument_zone, t.fx_zones.front().copied()) else {
             return Vec::new();
@@ -451,7 +642,12 @@ impl Sound {
         let mut ops: Vec<Op> = old.into_iter().map(|id| Op::RemoveModule { id }).collect();
         if self.native() {
             let (kind, knobs) = self.osc[0];
-            add(&mut ops, zone, kind, knobs, (0.0, 0.0));
+            let id = add(&mut ops, zone, kind, knobs, (0.0, 0.0));
+            if let Some(mut x) = recorded {
+                x.knobs.extend(knobs.iter().copied());
+                x.name = if self.name.is_empty() { x.name } else { self.name.into() };
+                ops.extend(keymap::load(doc, id, x));
+            }
         } else {
             self.voice(&mut ops, zone);
         }
@@ -523,12 +719,14 @@ impl Sound {
                 .map_or_else(|| crate::spec(kind, k).map_or(0.0, |s| s.default), |(_, v)| *v)
         };
         // drums and an 808 are hits
-        let hit = self.native();
-        let fades = hit || kind == ins::STRING || self.env[2] < 0.3;
+        let recorded = self.recorded.is_some();
+        let held = ["strings", "brass", "texture"].contains(&self.tags[0]) && !self.tags.contains(&"short");
+        let hit = self.native() && !recorded;
+        let fades = hit || recorded && !held || kind == ins::STRING || self.env[2] < 0.3;
         let wave = match kind {
             ins::VCO => get("wave").round() as u32,
             ins::BASS_808 | ins::DRUM_RACK => 0,
-            ins::FM_OP => 4,
+            ins::FM_OP | ins::MULTI => 4,
             ins::WAVETABLE if get("table") > 0.0 => 4,
             _ => 2,
         };
@@ -792,6 +990,7 @@ pub fn next_after(kind: &str) -> &'static [&'static str] {
         ins::CLOCK => &[ins::CLOCK_DIV, ins::COUNT, ins::ADSR],
         ins::CLOCK_DIV | ins::PULSE | ins::CHANCE_GATE => &[ins::ADSR, ins::SAMPLE_HOLD, ins::COUNT],
         ins::COUNT | ins::SAMPLE_HOLD => &[ins::QUANTIZE, ins::MATH],
+        ins::MULTI => &[fx::EQ, fx::HALL, fx::DELAY],
         ins::DRUM_RACK | ins::SAMPLER => &[fx::COMP, fx::EQ, fx::DRIVE],
         ins::BASS_808 => &[fx::DRIVE, fx::EQ, fx::COMP],
         ins::GUITAR => &[fx::AMP, fx::DELAY, fx::REVERB],

@@ -14,6 +14,8 @@ use sat_doc::{Document, ParamTarget, TrackId, ZoneId};
 pub enum Done {
     /// A sound, ready for the pool.
     Sound(sat_disk::Ready),
+    /// An instrument, ready for the pool.
+    Instrument(Box<sat_disk::instrument::Loaded>),
     /// Something to tell.
     Said(String),
 }
@@ -25,6 +27,8 @@ pub enum For {
     Freeze(TrackId, Box<Heard>),
     /// Making audio clips one.
     Consolidate(Box<sat_ui::join::AudioJoin>),
+    /// Loading an instrument, to go here.
+    Instrument(crate::recordings::Where),
     /// Writing files.
     Export,
 }

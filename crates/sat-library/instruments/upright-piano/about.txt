@@ -1,0 +1,5 @@
+name: upright piano
+tags: keys, real, warm
+from: Versilian Studios Chamber Orchestra 2, Community Edition, by Sam Gossner
+link: https://github.com/sgossner/VSCO-2-CE
+licence: CC0 1.0 (public domain)

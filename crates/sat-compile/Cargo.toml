@@ -15,6 +15,8 @@ sat-modules.workspace = true
 im.workspace = true
 
 [dev-dependencies]
+sat-disk.workspace = true
+sat-library.workspace = true
 assert_no_alloc.workspace = true
 criterion.workspace = true
 

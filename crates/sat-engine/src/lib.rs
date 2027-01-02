@@ -27,6 +27,7 @@ mod latency;
 mod metronome;
 mod midi_in;
 mod monitor;
+mod multi;
 mod onsets;
 mod parallel;
 mod player;
@@ -57,6 +58,7 @@ pub use instrument::{
 pub use metronome::ClickGrid;
 pub use midi_in::{LiveTargets, MAX_LIVE_TARGETS, MidiIn};
 pub use monitor::{InputChannel, Monitor, MonitorMode};
+pub use multi::{KeyMap, KeyZone, Takes, ZoneLoop};
 pub use onsets::{MIN_GAP_S, onsets};
 pub use parallel::{MAX_WORKERS, auto_workers, workers_for};
 pub use player::{AudioClipSegs, AudioPlayer, AudioSeg, GRAIN, WarpMap};

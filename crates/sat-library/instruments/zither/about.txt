@@ -1,0 +1,5 @@
+name: zither
+tags: pluck, real, bright
+from: Versilian Community Sample Library, by Sam Gossner and others, as cut for Kition
+link: https://github.com/sgossner/VCSL
+licence: CC0 1.0 (public domain)

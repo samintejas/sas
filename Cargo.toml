@@ -20,9 +20,10 @@ sat-theme = { path = "crates/sat-theme" }
 sat-ui = { path = "crates/sat-ui" }
 sat-disk = { path = "crates/sat-disk" }
 sat-plug = { path = "crates/sat-plug" }
+sat-library = { path = "crates/sat-library" }
 im = { version = "15", features = ["serde"] }
 uuid = { version = "1", features = ["v7", "serde"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 # float_roundtrip: a number must come back from a file as it was, to the last bit
 serde_json = { version = "1", features = ["float_roundtrip"] }
 zstd = "0.13"
@@ -41,6 +42,7 @@ cpal = "0.18"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 dirs = "6"
 hound = "3.5"
+symphonia = { version = "0.5", default-features = false, features = ["flac", "ogg", "vorbis", "aiff", "pcm"] }
 thread-priority = "3"
 midir = "0.11"
 midly = { version = "0.5.3", default-features = false, features = ["std"] }
@@ -56,4 +58,10 @@ debug = 1
 
 # offline work on sounds is far too slow unoptimised
 [profile.dev.package.sat-dsp]
+opt-level = 3
+
+[profile.dev.package.symphonia-codec-vorbis]
+opt-level = 3
+
+[profile.dev.package.symphonia-core]
 opt-level = 3

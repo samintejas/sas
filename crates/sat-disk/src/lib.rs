@@ -9,6 +9,8 @@
 
 #![warn(missing_docs)]
 
+pub mod instrument;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -35,14 +37,117 @@ pub enum DiskError {
     /// Not a WAV file sat can read.
     #[error("wav: {0}")]
     Wav(#[from] hound::Error),
+    /// Not a file sat can read.
+    #[error("{0}")]
+    Other(#[from] symphonia::core::errors::Error),
     /// The file holds no audio.
     #[error("the file holds no audio")]
     Empty,
 }
 
+/// The files [`decode`] reads, by extension.
+pub const SOUND_FILES: [&str; 5] = ["wav", "flac", "ogg", "aif", "aiff"];
+
+/// Is `path` a sound file, by its extension?
+pub fn is_sound(path: &Path) -> bool {
+    path.extension().is_some_and(|x| SOUND_FILES.iter().any(|s| x.eq_ignore_ascii_case(s)))
+}
+
+/// Decodes a sound file: WAV, FLAC, Ogg Vorbis or AIFF.
+pub fn decode(path: &Path) -> Result<Sample, DiskError> {
+    if path.extension().is_none_or(|x| x.eq_ignore_ascii_case("wav")) {
+        return decode_wav(path);
+    }
+    decode_any(Box::new(fs::File::open(path)?), path.extension().and_then(|x| x.to_str()))
+}
+
+/// Decodes what symphonia can tell the format of.
+fn decode_any(src: Box<dyn symphonia::core::io::MediaSource>, ext: Option<&str>) -> Result<Sample, DiskError> {
+    use symphonia::core::{audio::SampleBuffer, codecs, errors::Error, io::MediaSourceStream, probe::Hint};
+    let mut hint = Hint::new();
+    ext.into_iter().for_each(|x| {
+        hint.with_extension(x);
+    });
+    let stream = MediaSourceStream::new(src, Default::default());
+    // what an encoder put before and after the sound is no part of it
+    let gapless = symphonia::core::formats::FormatOptions { enable_gapless: true, ..Default::default() };
+    let found = symphonia::default::get_probe().format(&hint, stream, &gapless, &Default::default())?;
+    let mut format = found.format;
+    let track = format.default_track().ok_or(DiskError::Empty)?;
+    let (id, rate) = (track.id, track.codec_params.sample_rate.unwrap_or(44_100));
+    let mut decoder = symphonia::default::get_codecs().make(&track.codec_params, &codecs::DecoderOptions::default())?;
+    let mut out = Sample { rate: rate as f32, l: Vec::new(), r: Vec::new() };
+    let mut buf: Option<SampleBuffer<f32>> = None;
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            // the end of the file
+            Err(Error::IoError(_) | Error::ResetRequired) => break,
+            Err(e) => return Err(e.into()),
+        };
+        if packet.track_id() != id {
+            continue;
+        }
+        let audio = match decoder.decode(&packet) {
+            Ok(a) => a,
+            // a damaged bit is skipped
+            Err(Error::DecodeError(_)) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let (spec, room) = (*audio.spec(), audio.capacity() as u64);
+        let b = match &mut buf {
+            Some(b) if b.capacity() >= audio.frames() * spec.channels.count() => b,
+            _ => buf.insert(SampleBuffer::new(room, spec)),
+        };
+        b.copy_interleaved_ref(audio);
+        let n = spec.channels.count().max(1);
+        out.l.extend(b.samples().chunks_exact(n).map(|f| f[0]));
+        out.r.extend(b.samples().chunks_exact(n).map(|f| f[1.min(n - 1)]));
+    }
+    if out.frames() == 0 {
+        return Err(DiskError::Empty);
+    }
+    Ok(out)
+}
+
+/// Decodes a sound that comes with the app (see [`sat_library`]).
+pub fn decode_library(file: &str) -> Result<Sample, DiskError> {
+    let bytes = sat_library::bytes(file)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "it does not come with this version of the app"))?;
+    let mut s = decode_any(Box::new(io::Cursor::new(bytes)), Some("ogg"))?;
+    // its last block may be read to the end: the sound stops sooner
+    let frames = sat_library::frames(file).unwrap_or(s.frames());
+    s.l.truncate(frames);
+    s.r.truncate(frames);
+    Ok(s)
+}
+
+/// Does `each` for every one of `all` on a few threads at once, in any order;
+/// the results are in order.
+pub(crate) fn at_once<T: Sync, R: Send>(all: &[T], each: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8).min(all.len());
+    let work = || {
+        let mut out = Vec::new();
+        while let Some((i, x)) = {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            all.get(i).map(|x| (i, x))
+        } {
+            out.push((i, each(x)));
+        }
+        out
+    };
+    let mut out: Vec<(usize, R)> = std::thread::scope(|s| {
+        let all: Vec<_> = (0..threads).map(|_| s.spawn(work)).collect();
+        all.into_iter().flat_map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    });
+    out.sort_by_key(|(i, _)| *i);
+    out.into_iter().map(|(_, r)| r).collect()
+}
+
 /// Decodes a WAV file (8–32 bit integer or 32-bit float, any channel count;
 /// channels past the second are dropped).
-pub fn decode(path: &Path) -> Result<Sample, DiskError> {
+fn decode_wav(path: &Path) -> Result<Sample, DiskError> {
     let mut r = hound::WavReader::open(path)?;
     let spec = r.spec();
     let data: Vec<f32> = match spec.sample_format {
@@ -64,23 +169,44 @@ pub fn is_mono(s: &Sample) -> bool {
     s.l == s.r
 }
 
-/// Writes a sound as a 32-bit float WAV (mono when both channels match).
+/// The fewest bits (16, 24 or 32) that hold `s` exactly.
+fn bits(s: &Sample) -> u16 {
+    let fits = |bits: u32| {
+        let top = (1u32 << (bits - 1)) as f32;
+        let whole = |x: &f32| (x * top).fract() == 0.0 && (-1.0..1.0).contains(x);
+        s.l.iter().chain(&s.r).all(whole)
+    };
+    if fits(16) {
+        16
+    } else if fits(24) {
+        24
+    } else {
+        32
+    }
+}
+
+/// Writes a sound as a WAV (mono when both channels match): 32-bit float, or
+/// 16 or 24 bits where nothing is lost by it.
 pub fn encode(path: &Path, s: &Sample) -> Result<(), DiskError> {
     let channels = if is_mono(s) { 1 } else { 2 };
+    let bits = bits(s);
+    let float = bits == 32;
     let spec = hound::WavSpec {
         channels,
         sample_rate: s.rate.round().max(1.0) as u32,
-        bits_per_sample: 32,
-        sample_format: hound::SampleFormat::Float,
+        bits_per_sample: bits,
+        sample_format: if float { hound::SampleFormat::Float } else { hound::SampleFormat::Int },
     };
+    let top = (1u64 << (bits - 1)) as f32;
     // write beside the target and rename, so a crash never leaves half a file
     let tmp = path.with_extension("wav.tmp");
     {
         let mut w = hound::WavWriter::create(&tmp, spec)?;
+        let mut put = |x: f32| if float { w.write_sample(x) } else { w.write_sample((x * top) as i32) };
         for i in 0..s.frames() {
-            w.write_sample(s.l[i])?;
+            put(s.l[i])?;
             if channels == 2 {
-                w.write_sample(s.r[i])?;
+                put(s.r[i])?;
             }
         }
         w.finalize()?;
@@ -341,17 +467,40 @@ impl Pool {
     /// `audio/` folder. Returns the sounds that could not be read; the
     /// project still opens, and their samplers stay silent.
     pub fn load(&mut self, bundle: &Path, doc: &Document) -> Vec<(String, DiskError)> {
+        let wants: Vec<AudioId> = self.wants(doc).iter().map(|f| f.id).collect();
+        let wanted = |f: &&AudioFile| !self.sounds.contains_key(&f.id) && (!f.in_library() || wants.contains(&f.id));
+        let wanted: Vec<&AudioFile> = doc.audio.values().filter(wanted).collect();
+        let read = at_once(&wanted, |f| {
+            let sound = if f.in_library() { decode_library(&f.file) } else { decode(&path_in(bundle, f)) };
+            sound.map(Ready::new)
+        });
         let mut failed = Vec::new();
-        for f in doc.audio.values() {
-            if self.sounds.contains_key(&f.id) {
-                continue;
-            }
-            match decode(&path_in(bundle, f)) {
-                Ok(s) => self.insert(f.id, Ready::new(s)),
+        for (f, r) in wanted.into_iter().zip(read) {
+            match r {
+                Ok(s) => self.insert(f.id, s),
                 Err(e) => failed.push((f.name.clone(), e)),
             }
         }
         failed
+    }
+
+    /// The sounds that come with the app, that `doc` plays and that are not
+    /// loaded yet.
+    pub fn wants(&self, doc: &Document) -> Vec<AudioFile> {
+        let mut played = std::collections::BTreeSet::new();
+        for m in doc.modules.values() {
+            played.extend(m.map.iter().map(|z| z.audio).chain(m.audio));
+        }
+        for a in doc.clips.values().filter_map(|c| c.audio.as_ref()) {
+            played.extend(a.takes.iter().map(|t| t.audio));
+        }
+        let files = played.iter().filter_map(|id| doc.audio.get(id));
+        files.filter(|f| f.in_library() && !self.sounds.contains_key(&f.id)).cloned().collect()
+    }
+
+    /// Takes in a sound made ready on another thread, as `id`.
+    pub fn put(&mut self, id: AudioId, sound: Ready) {
+        self.insert(id, sound);
     }
 
     /// Min and max of the left channel over `n` equal parts of a sound,
@@ -379,7 +528,7 @@ pub fn peaks(s: &Sample, n: usize) -> Vec<(f32, f32)> {
 /// (their files are expected to be there already).
 pub fn write_sounds(bundle: &Path, doc: &Document, sounds: &Sounds) -> Result<usize, DiskError> {
     let mut n = 0;
-    for f in doc.audio.values() {
+    for f in doc.audio.values().filter(|f| !f.in_library()) {
         let path = path_in(bundle, f);
         if path.exists() {
             continue;

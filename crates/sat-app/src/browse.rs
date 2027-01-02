@@ -8,7 +8,9 @@
 use std::sync::mpsc;
 
 use sat_engine::{Preview, Sample};
-use sat_modules::instrument::{SAMPLER, takes_sound};
+use sat_modules::instrument::{MULTI, SAMPLER, takes_sound};
+
+use crate::recordings::Where;
 use sat_modules::library::{self, PATTERNS, SETTINGS, SOUNDS};
 use sat_ui::browser::{self, BrowserHit, DragItem, Folder, Item};
 use sat_ui::demo_sounds;
@@ -80,6 +82,11 @@ enum Place {
 }
 
 impl App {
+    /// The track a recorded instrument can become the sound of.
+    pub(super) fn instrument_track(&self) -> Option<TrackId> {
+        self.browse_track().filter(|t| self.takes(*t, &Item::Recorded(PathBuf::new())))
+    }
+
     /// The track the browser adds to: the patch's, else the selected one.
     fn browse_track(&self) -> Option<TrackId> {
         let shown = match self.view {
@@ -142,7 +149,9 @@ impl App {
                 let zone = patch::module_zone(item.kind().unwrap());
                 patch::grid_kinds(doc, t).iter().any(|(k, _)| *k == zone)
             }
-            Item::Preset(_) | Item::Sound(_) | Item::Pattern(_) => track.kind == TrackKind::Track && !audio,
+            Item::Preset(_) | Item::Sound(_) | Item::Pattern(_) | Item::Recorded(_) => {
+                track.kind == TrackKind::Track && !audio
+            }
             _ => track.kind == TrackKind::Track && !audio && self.sampler_on(t).is_some(),
         }
     }
@@ -523,6 +532,14 @@ impl App {
         let near = self.arrange.selected_track;
         let track = track.filter(|t| self.takes(*t, item));
         match item {
+            Item::Recorded(path) => {
+                let to = match place {
+                    Place::Module(m) if self.is_multi(m) => Where::Module(m),
+                    Place::Canvas(t, at) => Where::Canvas(t, at),
+                    _ => Where::Track(track),
+                };
+                return self.load_instrument(vec![path.clone()], to);
+            }
             Item::Preset(name) => {
                 let Some(n) = self.presets.iter().position(|p| p.name == *name) else { return };
                 if track.is_none() {
@@ -850,8 +867,17 @@ impl App {
         if row.key == browser::PLUGINS {
             return Some((vec![ctx::item("look for new plugins", "", Act::FindPlugins)], Target::Plugins));
         }
-        let f = self.browse.folders.iter().find(|f| row.key == format!("samples>{}", f.display()))?;
-        Some((vec![ctx::item("remove from the browser", "", Act::RemoveFolder)], Target::Folder(f.clone())))
+        // a folder of recordings, the key of which ends in its path
+        let path = row.key.strip_prefix("samples>").filter(|_| row.item.is_none())?;
+        let path = PathBuf::from(path.rsplit('>').next()?);
+        if !path.is_dir() {
+            return None;
+        }
+        let mut rows = vec![ctx::item("play it as one instrument", "", Act::PlayFolder)];
+        if self.browse.folders.contains(&path) {
+            rows.push(ctx::item("remove from the browser", "", Act::RemoveFolder));
+        }
+        Some((rows, Target::Folder(path)))
     }
 
     /// Takes a folder out of the browser (it stays on disk).
@@ -943,6 +969,7 @@ impl App {
                     Item::Setting(i) if SETTINGS[*i].kind == kind => true,
                     Item::Plugin(p) if self.swaps(c.module, p.kind()) => true,
                     _ if item.is_sample() => takes_sound(kind),
+                    Item::Recorded(_) => kind == MULTI,
                     _ => item.kind().is_some_and(|k| follows(doc, c.module, k)),
                 };
                 if ok {
@@ -951,7 +978,7 @@ impl App {
             }
             let zone = match item.kind() {
                 Some(k) => patch::module_zone(k),
-                None if item.is_sample() => ZoneKind::Instrument,
+                None if item.is_sample() || matches!(item, Item::Recorded(_)) => ZoneKind::Instrument,
                 // a sound, pattern or preset is for the whole track
                 None => return self.takes(l.track, item).then_some((l.canvas, Place::Track(l.track))),
             };

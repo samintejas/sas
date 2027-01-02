@@ -21,15 +21,21 @@ fn phrase(app: &App, m: ModuleId, clip: ClipId, pass: u64) -> Vec<sat_doc::Note>
 #[test]
 fn every_play_and_every_lap_is_another_take() {
     let (mut app, m, clip) = app();
-    let mut seen = vec![phrase(&app, m, clip, 1)];
+    let mut takes = vec![app.history.doc().take.play];
+    let mut phrases = vec![phrase(&app, m, clip, 1)];
     for _ in 0..3 {
         app.toggle_play(false);
         let now = phrase(&app, m, clip, 1);
-        assert!(!seen.contains(&now), "a phrase heard before");
-        seen.push(now.clone());
+        let take = app.history.doc().take.play;
+        assert!(!takes.contains(&take), "a take heard before");
+        takes.push(take);
+        phrases.push(now.clone());
         app.toggle_play(false);
         assert_eq!(phrase(&app, m, clip, 1), now, "stopping keeps what was heard, to see and export");
     }
+    // 16 steps have 65536 phrases, so two takes can come to the same one, but
+    // not all of them
+    assert!(phrases.iter().any(|p| *p != phrases[0]), "every take is the same phrase");
     let doc = app.history.doc().clone();
     let p = *doc.placements.values().find(|p| p.clip == clip).unwrap();
     app.new_lap(1);

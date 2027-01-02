@@ -35,7 +35,8 @@ impl Progress {
         self.done.load(Relaxed) as f32 / 1000.0
     }
 
-    pub(crate) fn set(&self, done: f64) {
+    /// Says how far it is, 0–1.
+    pub fn set(&self, done: f64) {
         self.done.store((done.clamp(0.0, 1.0) * 1000.0) as u32, Relaxed);
     }
 
