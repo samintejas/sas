@@ -216,26 +216,16 @@ fn guitar(doc: &Document) -> Vec<Op> {
     ops
 }
 
-/// An eq on the 808 that does nothing yet, and a spectrum after it.
+/// A spectrum of the 808, wide in the panel (the macros there, none of them
+/// used, are folded).
 fn clash(doc: &Document) -> Vec<Op> {
-    let mut h = History::new(doc.clone(), 10);
-    let zone = *doc.tracks[&track_named(doc, "sub")].fx_zones.front().unwrap();
-    let (eq, mut ops) = fx::insert(h.doc(), zone, fx::PEQ);
-    ops.extend([("b2.shape", 0.0), ("b2.freq", CLASH as f32), ("b2.q", 1.2)].map(|(k, v)| value(eq, k, v)));
-    h.apply("eq", ops.clone()).expect("an eq");
-    let (sees, more) = fx::insert(h.doc(), zone, fx::SPECTRUM);
-    h.apply("spectrum", more.clone()).expect("a spectrum");
-    ops.extend(more);
-    // (in the panel it is wide, and the macros, which there are none of, are folded)
+    let track = track_named(doc, "sub");
+    let (sees, mut ops) = fx::insert(doc, *doc.tracks[&track].fx_zones.front().unwrap(), fx::SPECTRUM);
     let sizes = [
         (None, CardSize { folded: true, ..CardSize::default() }),
-        (Some(sees), CardSize { width: Some(620.0), ..CardSize::default() }),
+        (Some(sees), CardSize { width: Some(760.0), ..CardSize::default() }),
     ];
-    ops.push(Op::SetPanelSizes { track: track_named(doc, "sub"), sizes: sizes.into_iter().collect() });
-    // (side by side, with room for each)
-    let (x, y) = h.doc().modules[&eq].pos;
-    let out = h.doc().modules_on(zone).find(|m| m.kind == fx::FX_OUT).expect("its end").id;
-    ops.extend([(sees, 480.0), (out, 820.0)].map(|(id, dx)| Op::MoveModule { id, pos: (x + dx, y) }));
+    ops.push(Op::SetPanelSizes { track, sizes: sizes.into_iter().collect() });
     ops
 }
 
@@ -632,35 +622,37 @@ pub fn tell(f: &mut Film) {
     f.until(19.6);
 
     // the kick and the 808 in each other's way, and out of it
-    f.cam(900.0, (6.0, 7.0, 0.0), 0.15, Point::new(800.0, 500.0), 0.35);
+    f.cam(900.0, (6.0, 7.0, 0.0), 0.15, Point::new(700.0, 500.0), 0.35);
     f.rest(0.1);
-    f.app.dock.panel_open = true;
+    song(f, "drums", 52.0, 15, 46.0, true);
+    f.app.select_clip(clip_named(f.doc(), "808"));
     f.app.panel = PanelView::Quick;
     f.app.quick.scroll = 0.0;
-    let (eq, sees) = (module(f.doc(), "sub", fx::PEQ), module(f.doc(), "sub", fx::SPECTRUM));
-    patch(f, "808", eq);
-    look_at(f, eq, 1.0, 0.36, 0.6);
+    let sees = module(f.doc(), "sub", fx::SPECTRUM);
+    f.app.lay_out(WIN.0, WIN.1);
     let card_of = |f: &Film| {
         let l = f.app.quick_layout.as_ref().expect("the panel");
         l.cards.iter().find(|c| c.id == Some(sees)).expect("the spectrum").clone()
     };
     let c = card_of(f);
     f.say("See where sounds clash");
-    f.cam(520.0, (-9.0, 8.0, -1.0), 0.3, mid(c.rect), 0.45);
+    let low = c.rect.origin() + Vec2::new(300.0, 150.0);
+    f.cam(500.0, (-9.0, 8.0, -1.0), 0.35, low, 0.45);
     f.click(mid(c.more.expect("its +")), 0.5);
     f.rest(0.1);
     let kick = track_named(f.doc(), "kick");
     let i = sat_modules::compare::others(f.doc(), sees).iter().position(|t| *t == kick).unwrap();
     let at = menu_row(f, Act::Pick(i as u16));
     f.click(at, 0.35);
-    f.until(21.35);
-    f.say("Make room");
-    let to = |f: &Film, db: f64| {
-        let r = card(f, eq).face.iter().find(|k| k.ctl == Ctl::Graph(Graph::Peq)).expect("its curve").rect;
-        on_screen(f, Point::new(sat_ui::visual::hz_x(r, CLASH), sat_ui::eq::db_y(r, db)))
-    };
-    f.cam(760.0, (8.0, 8.0, 1.0), 0.3, Point::new(mid(c.rect).x, 480.0), 0.5);
-    f.drag(to(f, 0.0), 0.5, to(f, -8.0), 0.9);
+    f.cam(440.0, (-7.0, 8.0, -1.0), 0.15, low, 0.5);
+    f.until(21.0);
+    f.say("Make room right there");
+    f.click(mid(card_of(f).eq.expect("its eq")), 0.5);
+    f.rest(0.1);
+    let (_, r) = card_of(f).curve.expect("the eq's curve");
+    let on = |hz: f64, db: f64| Point::new(sat_ui::visual::hz_x(r, hz), sat_ui::eq::db_y(r, db));
+    f.cam(430.0, (8.0, 8.0, 1.0), 0.25, low + Vec2::new(0.0, 65.0), 0.6);
+    f.drag(on(400.0, 0.0), 0.5, on(CLASH, -8.0), 0.9);
     f.say("");
     f.until(23.1);
 
