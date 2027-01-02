@@ -118,6 +118,7 @@ pub const MODULES: [(&str, &[&str]); 8] = {
             "audio effects",
             &[
                 fx::EQ,
+                fx::PEQ,
                 fx::COMP,
                 fx::LIMITER,
                 fx::GATE,

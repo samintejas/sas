@@ -200,12 +200,22 @@ fn instrument_patches_drums_and_samplers_do_not_allocate() {
     // and a full fx chain on the bass
     let fx_grid = s.h.doc().tracks[&s.bass].fx_zones[0];
     use sat_modules::fx;
-    for k in [fx::EQ, fx::COMP, fx::DRIVE, fx::TAPE, fx::FX_FILTER, fx::DELAY, fx::REVERB, fx::CONVOLUTION, fx::LIMITER]
-    {
+    for k in [
+        fx::EQ,
+        fx::PEQ,
+        fx::COMP,
+        fx::DRIVE,
+        fx::TAPE,
+        fx::FX_FILTER,
+        fx::DELAY,
+        fx::REVERB,
+        fx::CONVOLUTION,
+        fx::LIMITER,
+    ] {
         let (_, ops) = fx::insert(s.h.doc(), fx_grid, k);
         s.h.apply("fx", ops).unwrap();
     }
-    assert_eq!(sat_compile::build_fx(s.h.doc(), fx_grid).unwrap().0.len(), 11);
+    assert_eq!(sat_compile::build_fx(s.h.doc(), fx_grid).unwrap().0.len(), 12);
     // an arp on the bass's notes, with an lfo on two of its knobs
     let src = s.h.doc().tracks[&s.bass].source_zone.unwrap();
     let roll = sat_modules::clip_sources(s.h.doc(), s.bass_clip)[0];

@@ -15,6 +15,7 @@ pub mod fx;
 pub mod granular;
 pub mod loudness;
 pub mod osc;
+pub mod peq;
 pub mod pitch;
 pub mod scale;
 pub mod spaces;

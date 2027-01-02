@@ -100,6 +100,24 @@ pub const SETTINGS: &[Setting] = &[
     set(fx::EQ, "warm", &[("low", 4.0), ("mid", -1.0), ("freq", 600.0), ("high", -3.0)]),
     set(fx::EQ, "scooped", &[("low", 4.0), ("mid", -7.0), ("freq", 700.0), ("high", 4.0)]),
     set(
+        fx::PEQ,
+        "room for the kick",
+        &[("b1.on", 2.0), ("b1.freq", 35.0), ("b2.freq", 60.0), ("b2.shape", 0.0), ("b2.q", 1.4), ("b2.gain", -5.0)],
+    ),
+    set(fx::PEQ, "clear the mud", &[("b1.on", 2.0), ("b1.freq", 60.0), ("b3.freq", 280.0), ("b3.gain", -4.0)]),
+    set(
+        fx::PEQ,
+        "vocal up front",
+        &[
+            ("b1.on", 2.0),
+            ("b1.freq", 90.0),
+            ("b3.gain", -2.5),
+            ("b4.freq", 3200.0),
+            ("b4.gain", 2.5),
+            ("b5.gain", 2.0),
+        ],
+    ),
+    set(
         fx::COMP,
         "drum glue",
         &[("thresh", -16.0), ("ratio", 2.0), ("attack", 0.03), ("release", 0.12), ("makeup", 2.0)],
@@ -163,13 +181,17 @@ impl Setting {
     /// and anything that is not a knob stay.
     pub fn load_ops(&self, module: ModuleId) -> Vec<Op> {
         let params = self.params();
-        crate::params_of(self.kind)
-            .iter()
-            .map(|p| {
-                let value = params.get(p.key).copied().unwrap_or(p.default);
-                Op::SetValue { target: sat_doc::ParamTarget::Module { module, param: p.key.into() }, value }
-            })
-            .collect()
+        let op = |p: &crate::ParamSpec| {
+            let value = params.get(p.key).copied().unwrap_or(p.default);
+            Op::SetValue { target: sat_doc::ParamTarget::Module { module, param: p.key.into() }, value }
+        };
+        let bands = if self.kind == fx::PEQ { crate::peq::BANDS } else { 0 };
+        // (a band that is not there needs no more than that)
+        let band = |i: usize| {
+            let n = if params.contains_key(crate::peq::key(i, crate::peq::ON)) { crate::peq::BAND.len() } else { 1 };
+            crate::peq::BAND[..n].iter().filter_map(move |s| crate::peq::spec(crate::peq::key(i, s.key)))
+        };
+        crate::params_of(self.kind).iter().chain((0..bands).flat_map(band)).map(op).collect()
     }
 }
 
@@ -911,10 +933,10 @@ pub fn next_after(kind: &str) -> &'static [&'static str] {
         ins::CLOCK_DIV | ins::PULSE | ins::CHANCE_GATE => &[ins::ADSR, ins::SAMPLE_HOLD, ins::COUNT],
         ins::COUNT | ins::SAMPLE_HOLD => &[ins::QUANTIZE, ins::MATH],
         ins::MULTI => &[fx::EQ, fx::HALL, fx::DELAY],
-        ins::DRUM_RACK | ins::SAMPLER => &[fx::COMP, fx::EQ, fx::DRIVE],
-        ins::BASS_808 => &[fx::DRIVE, fx::EQ, fx::COMP],
+        ins::DRUM_RACK | ins::SAMPLER => &[fx::COMP, fx::PEQ, fx::DRIVE],
+        ins::BASS_808 => &[fx::DRIVE, fx::PEQ, fx::COMP],
         ins::VCA | ins::VOICE_OUT => &[fx::EQ, fx::DELAY, fx::REVERB],
-        fx::EQ => &[fx::COMP, fx::REVERB],
+        fx::EQ | fx::PEQ => &[fx::COMP, fx::REVERB],
         fx::COMP | fx::GATE => &[fx::EQ, fx::LIMITER],
         fx::DRIVE | fx::TAPE | fx::CRUSH => &[fx::EQ, fx::FX_FILTER],
         fx::DELAY | fx::FILTER_DELAY => &[fx::REVERB, fx::EQ],

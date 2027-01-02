@@ -64,6 +64,9 @@ pub enum Graph {
     Filter,
     /// A three band eq's curve.
     Eq,
+    /// A parametric eq's curve over its sound, a point for each band (see
+    /// [`crate::eq`]).
+    Peq,
     /// A compressor's transfer curve.
     Comp,
     /// A gate's transfer curve.
@@ -149,6 +152,12 @@ pub enum Ctl {
     Recording,
     /// Whose setting a module uses, by name; a click opens the list.
     Uses,
+    /// An eq's bands: a button for each, and one that adds a band.
+    Bands,
+    /// Turns the picked one on and off.
+    BandOn,
+    /// Removes it.
+    BandRemove,
 }
 
 /// One control on a card: what it is, the parameter it sets (empty for a
@@ -228,6 +237,7 @@ pub fn graph_of(kind: &str) -> Option<Graph> {
         ins::MULTI => Graph::Map,
         ins::GRANULAR => Graph::Cloud,
         fx::EQ => Graph::Eq,
+        fx::PEQ => Graph::Peq,
         fx::COMP => Graph::Comp,
         fx::GATE => Graph::Gate,
         fx::DRIVE => Graph::Drive,
@@ -524,6 +534,7 @@ fn width_of(kind: &str, n: usize) -> f64 {
         ins::LFO | sat_modules::fx::FX_LFO => return 108.0 + CELL * 2.0,
         sat_modules::EUCLID => return FULL + GAP + CELL * 5.0,
         sat_modules::PIANO_ROLL => return 232.0,
+        sat_modules::fx::PEQ => return crate::eq::WIDTH,
         _ => {}
     }
     let p = parts(kind, n);
@@ -549,6 +560,7 @@ fn height_of(kind: &str, n: usize) -> f64 {
         }
         SCALE => return KEYS_H + 66.0,
         GROOVE => return STEPS_H + KNOB_ROW_H + 8.0,
+        sat_modules::fx::PEQ => return crate::eq::HEIGHT,
         sat_modules::instrument::LFO | sat_modules::fx::FX_LFO => return KNOB_ROW_H + 6.0,
         _ => {}
     }
@@ -603,6 +615,7 @@ fn layout_of(kind: &str, n: usize, x0: f64, x1: f64, y: f64) -> Vec<Control> {
         }
         ins::LFO | sat_modules::fx::FX_LFO => return lfo_face(x0, x1, y),
         sat_modules::EUCLID => return euclid_face(x0, x1, y),
+        sat_modules::fx::PEQ => return crate::eq::face(x0, x1, y),
         _ => {}
     }
     let mut out = Vec::new();
@@ -726,6 +739,8 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, controls:
             Ctl::Graph(Graph::Notes | Graph::Dial | Graph::Sound | Graph::Cloud | Graph::Table | Graph::Space)
             | Ctl::Load => {}
             Ctl::Graph(Graph::Map) => crate::keymap::draw(p, th, cx, m, c.rect),
+            Ctl::Bands => crate::eq::draw_chips(p, th, cx, m, c.rect),
+            Ctl::BandOn | Ctl::BandRemove => crate::eq::draw_button(p, th, cx, m, c),
             Ctl::Recording => crate::keymap::draw_values(p, th, cx, m, c.rect),
             Ctl::Graph(g) => crate::display::draw(p, th, cx, m, c.rect, g),
         }
@@ -933,7 +948,9 @@ fn draw_drop(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, d: &Co
         return;
     }
     let v = name.unwrap_or_else(|| spec.map_or(String::new(), |s| s.show(value(doc, m, d.key))));
-    drop_box(p, th, d.rect, spec.map_or("", |s| s.label), &v);
+    // (an eq's say which band they are of)
+    let label = spec.filter(|_| m.kind != sat_modules::fx::PEQ).map_or("", |s| s.label);
+    drop_box(p, th, d.rect, label, &v);
 }
 
 /// Whose setting `m` uses, right-aligned before a chevron.
