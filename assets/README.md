@@ -6,3 +6,6 @@
   source of truth. Replace the file to update the theme.
 - `fonts/`: Geist (labels) and Geist Mono (numbers), variable TTFs from
   Google Fonts, under the SIL Open Font License (`fonts/OFL.txt`).
+- `logo/`: the Signals logo, two linked rings with the name in Syne. The SVG
+  files and the frames of its animation are drawn by `logo.py` (see its
+  header). Syne is under the SIL Open Font License (`logo/OFL.txt`).
