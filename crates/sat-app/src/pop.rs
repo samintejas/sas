@@ -228,7 +228,7 @@ mod tests {
         let project = crate::project::Project::new(None, "panel test".into(), 0);
         let mut app = App::new(d.doc, project, Some(d.selected), d.sounds);
         let doc = app.history.doc().clone();
-        let track = doc.tracks.values().find(|t| t.name == "lead").unwrap().id;
+        let track = doc.tracks.values().find(|t| t.name == "saws").unwrap().id;
         let clips: Vec<ClipId> = doc.clips_on(track).map(|c| c.id).collect();
         assert!(clips.len() > 1);
         app.open_editor();
@@ -245,7 +245,7 @@ mod tests {
             app.panel = PanelView::Quick;
         }
         // an empty launcher slot is its track's too
-        let other = doc.tracks.values().find(|t| t.name == "808").unwrap().id;
+        let other = doc.tracks.values().find(|t| t.name == "bass").unwrap().id;
         let scene = doc.scenes[0].id;
         app.session_hit(sat_ui::session::SessionHit::Stop(other, scene), false, Point::ZERO);
         assert_eq!(app.arrange.selected_track, Some(other));

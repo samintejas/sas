@@ -497,7 +497,7 @@ fn random_use_never_breaks_the_app() {
 fn a_track_freezes_while_the_work_goes_on() {
     let mut app = edited("freezing");
     let named = |app: &App, name: &str| app.history.doc().tracks.values().find(|t| t.name == name).unwrap().id;
-    let (lead, pads) = (named(&app, "lead"), named(&app, "pads"));
+    let (lead, pads) = (named(&app, "saws"), named(&app, "pads"));
     let gain = |app: &mut App, t: TrackId, db: f32| {
         app.edit("gain", vec![Op::SetValue { target: ParamTarget::Gain(t), value: db }]);
     };

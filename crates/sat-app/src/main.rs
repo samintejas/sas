@@ -9322,7 +9322,7 @@ fn main() {
         }
         None => {
             let d = sat_ui::demo::demo();
-            (d.doc, Project::new(None, "demo set".into(), 0), Some(d.selected), d.sounds)
+            (d.doc, Project::new(None, "ember tide".into(), 0), Some(d.selected), d.sounds)
         }
     };
     if args.export.is_some() || args.stems.is_some() {
