@@ -94,6 +94,7 @@ pub fn handles(doc: &Document, m: &Module, g: Graph, rect: Rect) -> Vec<Handle> 
         Graph::Pluck => h(at(v("pick"), 0.5 + 0.38 * p("pluck")), Some("pick"), Some("pluck")),
         Graph::Fold => h(at(0.5, 0.5), Some("bias"), Some("fold")),
         Graph::Drive => h(at(0.5, 0.5), Some("bias"), Some("drive")),
+        Graph::Tape => h(at(p("wow"), 0.5 + 0.38 * p("drive")), Some("wow"), Some("drive")),
         Graph::Crush => h(at(p("rate"), p("bits")), Some("rate"), Some("bits")),
         Graph::Chorus => h(at(0.25, sway(doc, m, 0.25)), Some(timer(m)), Some("depth")),
         Graph::Comb => h(at(p("delay"), p("feedback")), Some("delay"), Some("feedback")),
@@ -553,6 +554,28 @@ fn paint(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, full: Rect, 
             let norm = 1.0 / k.tanh();
             let mix = v("mix");
             transfer(p, &|x| x * (1.0 - mix) + ((x * k + bias).tanh() - bias.tanh()) * norm * mix);
+        }
+        Graph::Tape => {
+            mid_line(p);
+            let gain = 10f32.powf(v("drive") as f32 / 20.0);
+            let full = sat_dsp::tape::saturate(1.0, gain);
+            // (a wave and its eighth harmonic, which wear takes)
+            let hiss = pos(doc, m, "hiss");
+            let bright = (1.0 - v("wear")).powi(2);
+            let y = |t: f64| {
+                let slow = f64::from(sat_dsp::tape::wander(t * 2.0 + 0.1)) * v("wow") * 0.045;
+                let fast = (TAU * t * 17.0).sin() * v("flutter") * 0.006;
+                let (s, c) = (TAU * 7.0 * (t + slow + fast)).sin_cos();
+                let x = s + 0.22 * bright * (8.0 * s.atan2(c)).sin();
+                let y = f64::from(sat_dsp::tape::saturate(x as f32, gain) / full);
+                // the dropouts, and the hiss as a rough edge
+                let dip = 1.0 - 0.8 * v("drops") * (-((t - 0.72) * 18.0).powi(2)).exp();
+                let rough = (t * 7919.0).sin() * (t * 6101.0).cos() * (hiss * hiss) * 0.25;
+                0.5 + 0.38 * (y * dip + rough)
+            };
+            let pts = plot(r, 480, y);
+            fill(p, &pts, r.center().y, soft);
+            p.polyline(&pts, 1.5, accent);
         }
         Graph::Crush => {
             mid_line(p);

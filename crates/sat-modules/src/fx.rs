@@ -35,6 +35,8 @@ pub const OWN_SPACE: usize = sat_dsp::spaces::SPACES.len() - 1;
 pub const FILTER_DELAY: &str = "filter_delay";
 /// Saturation.
 pub const DRIVE: &str = "drive";
+/// A worn tape machine: wobble, soft saturation, dull highs, dropouts, hiss.
+pub const TAPE: &str = "tape";
 /// Peak limiter.
 pub const LIMITER: &str = "limiter";
 /// Stereo filter.
@@ -137,12 +139,13 @@ pub const BYPASS: &str = "bypass";
 pub const BYPASS_INDEX: u8 = 9;
 
 /// Fx modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 36] = [
+pub const MODULES: [(&str, &str); 37] = [
     (FX_IN, "in"),
     (EQ, "eq"),
     (COMP, "comp"),
     (GATE, "gate"),
     (DRIVE, "drive"),
+    (TAPE, "tape"),
     (CRUSH, "crush"),
     (FX_FILTER, "filter"),
     (CHORUS, "chorus"),
@@ -206,9 +209,9 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
     match kind {
         FX_IN => &IN_PORTS,
         FX_OUT => &OUT_PORTS,
-        EQ | DELAY | REVERB | HALL | CONVOLUTION | FILTER_DELAY | DRIVE | LIMITER | FX_FILTER | CHORUS | FLANGER
-        | PHASER | TREMOLO | CRUSH | PITCH | UTILITY | PLUGIN | FX_SEND | SCOPE | SPECTRUM | HISTORY | STEREO
-        | TUNER => &THROUGH,
+        EQ | DELAY | REVERB | HALL | CONVOLUTION | FILTER_DELAY | DRIVE | TAPE | LIMITER | FX_FILTER | CHORUS
+        | FLANGER | PHASER | TREMOLO | CRUSH | PITCH | UTILITY | PLUGIN | FX_SEND | SCOPE | SPECTRUM | HISTORY
+        | STEREO | TUNER => &THROUGH,
         FX_RECEIVE => &OUT_ONLY,
         COMP | GATE => &COMP_PORTS,
         RING_MOD => &RING_PORTS,
@@ -285,6 +288,15 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("mix", "mix", 0.0, 1.0, 0.3, Unit::Percent),
         synced(FX_SYNCS),
         len("1/8."),
+    ];
+    const TAPE_P: [ParamSpec; 7] = [
+        p("drive", "drive", 0.0, 24.0, 6.0, Unit::Db),
+        p("wow", "wow", 0.0, 1.0, 0.25, Unit::Percent),
+        p("flutter", "flutter", 0.0, 1.0, 0.2, Unit::Percent),
+        p("wear", "wear", 0.0, 1.0, 0.3, Unit::Percent),
+        p("drops", "dropouts", 0.0, 1.0, 0.0, Unit::Percent),
+        p("hiss", "hiss", -60.0, -20.0, -60.0, Unit::Db),
+        p("level", "level", -24.0, 12.0, 0.0, Unit::Db),
     ];
     const DRIVE_P: [ParamSpec; 5] = [
         p("drive", "drive", 0.0, 36.0, 6.0, Unit::Db),
@@ -400,6 +412,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         CONVOLUTION => &CONVOLUTION_P,
         FILTER_DELAY => &FILTER_DELAY_P,
         DRIVE => &DRIVE_P,
+        TAPE => &TAPE_P,
         LIMITER => &LIMITER_P,
         FX_FILTER => &FILTER_P,
         SPLIT => &SPLIT_P,
