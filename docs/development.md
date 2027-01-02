@@ -28,6 +28,10 @@ The app's tests play it at random (`sat-app/src/monkey.rs`); for a long run:
 Linux you need `libasound2-dev` and `libxkbcommon-dev` to build; the file
 dialogs use the desktop portal, with `zenity` as a fallback.
 
+The showcase video is filmed by a test too: a script (`sat-app/src/film/story.rs`)
+moves the mouse over the real app while the engine plays the demo song. How to run
+it is at the top of `sat-app/src/film.rs`.
+
 To render a frame without a window (any Vulkan, Metal or DX12 adapter,
 including Mesa's lavapipe):
 

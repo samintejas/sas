@@ -51,6 +51,8 @@ mod cushion;
 #[cfg(test)]
 mod dice_tests;
 mod export;
+#[cfg(test)]
+mod film;
 mod hosting;
 mod input;
 mod jobs;
