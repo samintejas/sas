@@ -18,8 +18,9 @@ arrange it all on a timeline.
   samplers, drums and effects, joined by cables. Almost any knob can be moved by
   another module, and you can watch the signal in every cable. If you'd rather
   not start from nothing, pick a ready-made sound in the browser.
-- **Play real instruments.** Pianos, strings, cellos, a french horn, a harp,
-  bells and more, recorded note by note, are in the browser. You can also open
+- **Play real instruments.** Pianos, strings, a french horn, a flute, a harp,
+  a guitar, a bass, a drum kit and more, recorded note by note, are in the
+  browser. You can also open
   an SFZ instrument, or a folder of recordings, as an instrument of your own.
 - **Record.** Play a MIDI keyboard or an MPE controller, or sing into a
   microphone. Record several takes and choose the best bits of each.
@@ -136,6 +137,15 @@ The recorded instruments are made from free recordings by generous people:
   by Alexander Holm, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/),
   cut and shortened. Please credit Alexander Holm if you publish the recordings
   themselves.
+- The drum kit is from
+  [Virtuosity Drums](https://github.com/sfzinstruments/virtuosity_drums) by
+  Versilian Studios and Karoryfer Samples, the electric bass from
+  [Black And Blue Basses](https://github.com/sfzinstruments/karoryfer.black-and-blue-basses)
+  and the erhu from
+  [AliExpress Erhu](https://github.com/sfzinstruments/aliexpress-erhu), both by
+  Karoryfer Samples, and the classical guitar from
+  [FreePats](https://github.com/freepats/spanish-classical-guitar), all in the
+  public domain (CC0).
 - The zither is from the
   [Versilian Community Sample Library](https://github.com/sgossner/VCSL) and the
   others are from

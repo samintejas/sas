@@ -506,6 +506,56 @@ pub const SOUNDS: &[Sound] = &[
         level: 0.0,
         fx: &[(fx::HALL, &[("mix", 0.22)])],
     },
+    Sound {
+        name: "erhu",
+        tags: &["strings", "real", "bright"],
+        recorded: Some("erhu"),
+        osc: &[(ins::MULTI, &[])],
+        filter: PLAIN,
+        env: GATE,
+        level: 0.0,
+        fx: &[(fx::HALL, &[("mix", 0.2)])],
+    },
+    Sound {
+        name: "flute",
+        tags: &["winds", "real", "soft"],
+        recorded: Some("flute"),
+        osc: &[(ins::MULTI, &[])],
+        filter: PLAIN,
+        env: GATE,
+        level: 0.0,
+        fx: &[(fx::HALL, &[("mix", 0.22)])],
+    },
+    Sound {
+        name: "classical guitar",
+        tags: &["pluck", "real", "warm"],
+        recorded: Some("classical guitar"),
+        osc: &[(ins::MULTI, &[])],
+        filter: PLAIN,
+        env: GATE,
+        level: 0.0,
+        fx: &[(fx::REVERB, &[("mix", 0.14)])],
+    },
+    Sound {
+        name: "electric bass",
+        tags: &["bass", "real", "warm"],
+        recorded: Some("electric bass"),
+        osc: &[(ins::MULTI, &[])],
+        filter: PLAIN,
+        env: GATE,
+        level: 2.0,
+        fx: &[(fx::COMP, &[("thresh", -18.0), ("ratio", 3.0), ("makeup", 3.0)])],
+    },
+    Sound {
+        name: "real kit",
+        tags: &["drums", "real", "short"],
+        recorded: Some("drum kit"),
+        osc: &[(ins::MULTI, &[("blend", 0.0)])],
+        filter: PLAIN,
+        env: GATE,
+        level: 4.0,
+        fx: &[(fx::COMP, &[("thresh", -14.0), ("ratio", 2.0), ("makeup", 1.0)]), (fx::REVERB, &[("mix", 0.08)])],
+    },
 ];
 
 /// Card width plus the gap between cards.
@@ -640,8 +690,8 @@ impl Sound {
         };
         // drums and an 808 are hits
         let recorded = self.recorded.is_some();
-        let held = ["strings", "brass", "texture"].contains(&self.tags[0]) && !self.tags.contains(&"short");
-        let hit = self.native() && !recorded;
+        let held = ["strings", "brass", "winds", "texture"].contains(&self.tags[0]) && !self.tags.contains(&"short");
+        let hit = self.native() && (!recorded || self.tags[0] == "drums");
         let fades = hit || recorded && !held || kind == ins::STRING || self.env[2] < 0.3;
         let wave = match kind {
             ins::VCO => get("wave").round() as u32,

@@ -125,10 +125,15 @@ fn recorded_instruments_play_by_strength_and_as_long_as_held() {
             .map(|r| {
                 s.spawn(move || {
                     // (a glockenspiel has no lower notes)
-                    let key = if r.name == "glockenspiel" { 86 } else { 62 };
+                    let key = match r.name {
+                        "glockenspiel" => 86,
+                        "drum kit" => 38,
+                        _ => 62,
+                    };
                     let (soft, hard) = (held(r.name, key, 0.3, 1.0), held(r.name, key, 0.95, 1.0));
                     let texture = r.tags[0] == "texture";
-                    let long = ["strings", "brass", "texture"].contains(&r.tags[0]) && !r.tags.contains(&"short");
+                    let long =
+                        ["strings", "brass", "winds", "texture"].contains(&r.tags[0]) && !r.tags.contains(&"short");
                     let (a, b) = (db(&soft[..sec]), db(&hard[..sec]));
                     let mut line = format!("{:16} soft {a:6.1} hard {b:6.1}", r.name);
                     let mut ok = b > a + if texture { 1.0 } else { 3.0 } && (-45.0..-8.0).contains(&b);

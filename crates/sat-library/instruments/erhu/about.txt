@@ -1,0 +1,5 @@
+name: erhu
+tags: strings, real, bright
+from: AliExpress Erhu, by Karoryfer Samples, as cut for Kition
+link: https://github.com/sfzinstruments/aliexpress-erhu
+licence: CC0 1.0 (public domain)

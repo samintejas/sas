@@ -1843,6 +1843,7 @@ fn key_map(m: &Module, sounds: &Sounds) -> sat_engine::KeyMap {
             }),
             tail: z.tail,
             once: z.once,
+            choke: z.choke,
         })
     };
     sat_engine::KeyMap::new(m.map.iter().filter_map(zone).collect())

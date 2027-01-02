@@ -287,7 +287,8 @@ it holds. One pitch held by two fingers at once counts as one note.
 Multisampler: a module that plays one recording out of many. Each recording
 (`KeyZone` in `sat-doc`) says which keys and velocities it answers, its own
 note, tuning, gain and side, where it starts and loops, and whether it plays
-when a key is let go. Recordings with the same keys and velocities are takes of
+when a key is let go. Recordings of one choke group cut each other off, as a
+closed hi-hat does an open one. Recordings with the same keys and velocities are takes of
 one note, and `takes` says how they change. The engine (`multi.rs` in
 `sat-engine`) gets a `KeyMap` made once by `sat-compile`, so picking a recording
 on the audio thread allocates nothing. The layers follow the velocity of each
@@ -296,7 +297,7 @@ note, or the `dynamics` knob (and its cable) when `layers` is set to it, and
 `library::play_recorded(doc, track, keymap::recorded("harp")?)`, or
 with the ops of a sound in `library::SOUNDS`.
 
-The recorded instruments are built into the app (22 MB). A song names their
+The recorded instruments are built into the app (27 MB). A song names their
 files as `library/…` and does not copy them, and the app reads them beside
 playback when a song starts to use them; recordings a user adds are copied into
 the song. All are kept in memory whole. Each folder in
