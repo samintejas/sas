@@ -1476,7 +1476,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         probes.show(&keys, &[]);
         let end = (c.tempo.tick_to_secs(playhead.0 as f64) * 48_000.0) as i64;
         for m in demo.doc.modules.keys() {
-            live_mods.watches.extend(c.watch(*m).map(|w| (*m, w.clone())));
+            live_mods.watches.extend(c.watch(*m, 0).map(|w| ((*m, 0), w.clone())));
         }
         let (mut e, mut handle) = sat_engine::engine(c.schedule.clone(), 64);
         handle.send(sat_engine::Command::Locate((end - 144_000).max(0))).unwrap();
