@@ -18,6 +18,9 @@ use winit::window::CursorIcon;
 
 use super::*;
 
+/// The menu's first choke group, none.
+const CHOKE: u16 = 2;
+
 type Read = (AudioFile, Result<sat_disk::Ready, sat_disk::DiskError>);
 
 /// Reads the app's own sounds on a thread of its own.
@@ -362,6 +365,16 @@ impl App {
         if !z.tail {
             rows.push(ctx::item(long, "", Act::Pick(1)));
         }
+        if !z.tail {
+            // recordings of one choke group cut each other off
+            rows.push(ctx::Row::Line);
+            let last = zones.iter().map(|z| z.choke).max().unwrap_or(0).max(3).saturating_add(1);
+            rows.extend((0..=last).map(|n| {
+                let tick = if z.choke == n { " \u{2713}" } else { "" };
+                let name = if n == 0 { "no choke group".into() } else { format!("choke group {n}") };
+                ctx::item(name + tick, "", Act::Pick(CHOKE + n as u16))
+            }));
+        }
         rows.push(ctx::Row::Line);
         rows.push(ctx::item("remove this recording", "delete", Act::Delete));
         Some((rows, Target::Recording(m, i)))
@@ -374,6 +387,7 @@ impl App {
         match act {
             Act::Pick(0) => z.tail = !z.tail,
             Act::Pick(1) => z.once = !z.once,
+            Act::Pick(n) if n >= CHOKE => z.choke = (n - CHOKE) as u8,
             Act::Delete => {
                 zones.remove(i);
                 self.grid.recording = None;
@@ -501,6 +515,8 @@ mod tests {
         app.lay_out(1800.0, 1100.0);
         let (_, target) = app.recording_menu(p).unwrap();
         assert!(matches!(target, Target::Recording(x, 2) if x == m));
+        app.recording_act(Act::Pick(CHOKE + 2), m, 2);
+        assert_eq!(multi(&app).map[2].choke, 2);
         app.recording_act(Act::Pick(0), m, 2);
         assert!(multi(&app).map[2].tail);
         app.grid_key(&Key::Named(NamedKey::Delete));

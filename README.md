@@ -72,8 +72,8 @@ steel, nylon and bass, then plug it into the amp and turn up the gain.
 
 ## Real instruments too
 
-Grand piano, strings, cellos, french horn, harp, marimba and more, recorded note by
-note and included with the app. Bring your own as well: open an SFZ instrument, or
+Grand piano, strings, french horn, harp, flute, erhu, a drum kit and more, recorded
+note by note and included with the app. Bring your own as well: open an SFZ instrument, or
 turn a folder of recordings into something you can play.
 
 <picture>
@@ -204,6 +204,15 @@ The recorded instruments are made from free recordings by generous people:
   by Alexander Holm, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/),
   cut and shortened. Please credit Alexander Holm if you publish the recordings
   themselves.
+- The drum kit is from
+  [Virtuosity Drums](https://github.com/sfzinstruments/virtuosity_drums) by
+  Versilian Studios and Karoryfer Samples, the electric bass from
+  [Black And Blue Basses](https://github.com/sfzinstruments/karoryfer.black-and-blue-basses)
+  and the erhu from
+  [AliExpress Erhu](https://github.com/sfzinstruments/aliexpress-erhu), both by
+  Karoryfer Samples, and the classical guitar from
+  [FreePats](https://github.com/freepats/spanish-classical-guitar), all in the
+  public domain (CC0).
 - The electric guitar is from
   [tonejs-instruments](https://github.com/nbrosowsky/tonejs-instruments),
   [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), tuned and evened
