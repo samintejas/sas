@@ -197,12 +197,13 @@ fn load(doc: &Document, module: ModuleId, name: &str, knobs: &[(&'static str, f3
 
 /// `notes` as a hand on a guitar's neck plays them: long ones are bent up to,
 /// the bigger bends a whole tone, and shake once they have rung for a while.
-fn fretted(b: &mut B, notes: &[(i64, i64, u8)]) -> Vec<Note> {
+/// Long is from `held` sixteenths on.
+fn fretted(b: &mut B, notes: &[(i64, i64, u8)], held: i64) -> Vec<Note> {
     let mut out = Vec::new();
     let mut long = 0;
     for (s, l, p) in notes {
         let mut note = n(*s, *l, *p, if *s % 16 == 0 { 0.95 } else { 0.78 });
-        if *l >= 8 {
+        if *l >= held {
             let (id, end) = (CurveId::from_u128(b.fixed_id()), *l as f64 / 16.0);
             let (from, over) = if long % 3 == 1 { (-2.0, 0.11) } else { (-0.35, 0.03) };
             long += 1;
@@ -438,7 +439,7 @@ pub fn song() -> Demo {
     let wall_on = b.patch(wall, src, ins, WALL);
     let pushed = [("octave", 4.0), ("rhythm", 6.0), ("gate", 0.75), ("vel", 0.85)];
     let pushed = b.builder(&wall_on, &pushed, &[time]);
-    let w_push = b.chords(&wall_on, &pushed, "wall, pushed", 4, &GLOW_BARE, &[(DROP_2, 8)])[0];
+    let w_push = b.chords(&wall_on, &pushed, "wall, pushed", 4, &GLOW_BARE, &[(DROP, 8), (DROP_2, 8)])[0];
     let big = [("octave", 3.0), ("voicing", 4.0), ("gate", 0.97), ("vel", 0.85)];
     let big = b.builder(&wall_on, &big, &[]);
     let w_big = b.chords(&wall_on, &big, "wall, held", 4, &GLOW_BARE, &[(24, 8), (56, 8)]);
@@ -519,10 +520,17 @@ pub fn song() -> Demo {
     let lead_on = b.patch(lead, src, ins, RECORDED);
     b.ops.extend(load(&doc, lead_on.at(1), "electric guitar", &[("release", 0.09), ("vel", 0.35)]));
     let voice = b.notes(src, &[(PIANO_ROLL, &[(sat_modules::MORE, 1.0)])]);
-    let dream = fretted(&mut b, &[&DREAMING[..], &WAKING[..]].concat());
+    let dream = fretted(&mut b, &[&DREAMING[..], &WAKING[..]].concat(), 8);
     let l_dream = b.drawn(&lead_on, &voice, "dreaming", 3, 12, dream, &[(BREAK, 12)]);
-    let below = fretted(&mut b, &BELOW);
+    let below = fretted(&mut b, &BELOW, 8);
     b.drawn(&lead_on, &voice, "dreaming, below", 3, 8, below, &[(DROP_2, 16)]);
+    // in the first drop it digs into the harp's figure, an octave below
+    for (name, notes, at) in [("figure, guitar", figure(-12, 1.0), DROP), ("answer, guitar", answered(-12, 1.0), 24)] {
+        let six = Ticks::sixteenths(1).0;
+        let notes: Vec<_> = notes.iter().map(|x| (x.start.0 / six, x.len.0 / six, x.pitch)).collect();
+        let notes = fretted(&mut b, &notes, 5);
+        b.drawn(&lead_on, &voice, name, 3, 8, notes, &[(at, 8)]);
+    }
 
     // a voice that is not one answers in the gaps of the figure
     let (talk, src, ins) = b.track("voice", 1, Some(music));
@@ -550,7 +558,9 @@ pub fn song() -> Demo {
     let impact = pool(&mut b, 0xc2, "impact", &snd.impact);
     let fall = pool(&mut b, 0xc3, "downlifter", &snd.downlifter);
     let back = pool(&mut b, 0xc4, "reverse crash", &snd.reverse);
-    b.audio_clip(fx, "riser", 5, bars(LIFT_2), bars(4) - Ticks::quarters(2), whole(riser, "riser"));
+    for at in [LIFT, LIFT_2] {
+        b.audio_clip(fx, "riser", 5, bars(at), bars(4) - Ticks::quarters(2), whole(riser, "riser"));
+    }
     for at in [DROP, BREAK, DROP_2, HOME] {
         b.audio_clip(fx, "impact", 5, bars(at), long(secs(&snd.impact)), whole(impact, "impact"));
     }
@@ -646,6 +656,7 @@ pub fn song() -> Demo {
         (wall, hall, -13.0),
         (harp, hall, -11.0),
         (harp, pluck, -3.0),
+        (lead, pluck, -60.0),
         (saws, hall, -16.0),
         (lead, hall, -9.0),
         (lead, echo, -11.0),
@@ -1006,12 +1017,21 @@ pub fn song() -> Demo {
     // (its echo is louder where there is room for it)
     let mut throws: Vec<(f64, f32, Curve)> = vec![(0.0, 1.0, hold)];
     for at in [3.5, 11.25, 19.5, 23.5, 31.5, 51.5, 55.5, 63.5, 69.0] {
-        let usual = if (16.0..32.0).contains(&at) || (48.0..64.0).contains(&at) { -2.0 } else { 1.0 };
+        let usual = if (16.0..32.0).contains(&at) || (48.0..64.0).contains(&at) {
+            if at < 32.0 { 3.5 } else { -2.0 }
+        } else {
+            1.0
+        };
         throws.extend([(at, 4.0, hold), (at + 0.4, usual, hold)]);
     }
-    throws.extend([(16.0, -2.0, hold), (32.0, 1.0, hold), (48.0, -2.0, hold), (64.0, 1.0, hold)]);
+    throws.extend([(16.0, 3.5, hold), (32.0, 1.0, hold), (48.0, -2.0, hold), (64.0, 1.0, hold)]);
     throws.sort_by(|a, b| a.0.total_cmp(&b.0));
     b.lane(ParamTarget::SendLevel { track: harp, target: pluck }, &throws);
+    // the first drop has the most of it: the guitar goes there too, and it
+    // bounces from side to side for two bars
+    let only = [(0.0, -60.0, hold), (16.0, 3.0, hold), (32.0, -60.0, hold)];
+    b.lane(ParamTarget::SendLevel { track: lead, target: pluck }, &only);
+    b.lane(m(pluck_fx[0], "feedback"), &[(0.0, 0.66, hold), (16.0, 0.82, hold), (32.0, 0.66, hold)]);
     // for two beats before each drop all is still
     b.lane(
         ParamTarget::Gain(music),
@@ -1034,7 +1054,8 @@ pub fn song() -> Demo {
     );
     for (track, points) in [
         (harp, vec![(0.0, -7.0), (4.0, -4.0), (16.0, -2.5), (32.0, -3.0), (48.0, -2.0), (56.0, -3.0), (64.0, -5.0)]),
-        (lead, vec![(32.0, -6.0), (48.0, -7.0), (56.0, -6.0)]),
+        (pluck, vec![(0.0, 0.0), (16.0, 1.5), (32.0, 0.0)]),
+        (lead, vec![(16.0, -6.5), (32.0, -6.0), (48.0, -7.0), (56.0, -6.0)]),
         (arp, vec![(4.0, -4.0), (16.0, -1.0), (32.0, -3.5), (48.0, -1.0), (64.0, -4.0)]),
         (glass, vec![(0.0, -9.0), (48.0, -10.0)]),
         (piano, vec![(8.0, -1.0), (32.0, 2.0), (64.0, -1.5), (68.0, -5.5)]),
