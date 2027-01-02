@@ -313,8 +313,8 @@ fn a_scope_hears_its_track_and_changes_nothing() {
     s.h.apply("scope", ops).unwrap();
     assert_eq!(render(s.h.doc(), 48_000), driven);
     let c = compile(s.h.doc(), SR, BLOCK).unwrap();
-    let watch = c.watch(scope).unwrap().clone();
-    assert!(c.watch(drive).is_none());
+    let watch = c.watch(scope, 0).unwrap().clone();
+    assert!(c.watch(drive, 0).is_none());
     let (mut e, mut h) = engine(c.schedule, 16);
     h.send(Command::Play).unwrap();
     let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
@@ -325,7 +325,7 @@ fn a_scope_hears_its_track_and_changes_nothing() {
     assert!(watch.last(4096).iter().any(|x| x.0.abs() > 0.001));
     // what it heard stays when the track is built again
     let c2 = compile(s.h.doc(), SR, BLOCK).unwrap();
-    let again = c2.watch(scope).unwrap().clone();
+    let again = c2.watch(scope, 0).unwrap().clone();
     h.send(Command::Swap(Box::new(c2.schedule))).unwrap();
     run(&mut e, 1);
     assert!(again.written() > heard);
@@ -334,6 +334,41 @@ fn a_scope_hears_its_track_and_changes_nothing() {
     assert_eq!(render(s.h.doc(), 48_000), driven);
     s.h.apply("no drive", fx::take_out(s.h.doc(), drive)).unwrap();
     assert_eq!(render(s.h.doc(), 48_000), before);
+}
+
+#[test]
+fn a_spectrum_hears_another_track_and_changes_nothing() {
+    use sat_modules::{compare, fx};
+    let mut s = song();
+    let before = render(s.h.doc(), 48_000);
+    let zone = s.h.doc().tracks[&s.bass].fx_zones[0];
+    let (spec, ops) = fx::insert(s.h.doc(), zone, fx::SPECTRUM);
+    s.h.apply("spectrum", ops).unwrap();
+    let ops = compare::add(s.h.doc(), spec, s.drums).unwrap();
+    s.h.apply("compare", ops).unwrap();
+    // one that leads nowhere hears as well
+    let (aside, op) = sat_modules::add_module(s.h.doc(), zone, fx::SPECTRUM, (0.0, 600.0));
+    s.h.apply("aside", [op]).unwrap();
+    let ops = compare::add(s.h.doc(), aside, s.drums).unwrap();
+    s.h.apply("compare", ops).unwrap();
+    assert_eq!(render(s.h.doc(), 48_000), before);
+    let gain = Op::SetValue { target: ParamTarget::Gain(s.drums), value: -6.0 };
+    s.h.apply("fader", [gain]).unwrap();
+    let c = compile(s.h.doc(), SR, BLOCK).unwrap();
+    let watch = |m, j| c.watch(m, j).unwrap().clone();
+    let (own, drums, alone) = (watch(spec, 0), watch(spec, 1), watch(aside, 1));
+    assert!(c.watch(spec, 2).is_none());
+    let meter = c.meter(s.drums).unwrap().clone();
+    let (mut e, mut h) = engine(c.schedule, 16);
+    h.send(Command::Play).unwrap();
+    let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+    (0..24_000 / BLOCK).for_each(|_| e.process(&mut l, &mut r));
+    let level = |w: &sat_engine::Watch| w.history(24).iter().fold(0.0f32, |a, v| a.max(v.0));
+    assert!(level(&own) > 0.01 && level(&drums) > 0.01);
+    assert_eq!(level(&drums), level(&alone));
+    // they are written together, and the fader is told beside them
+    assert_eq!(own.written(), drums.written());
+    assert!((meter.fader() - 0.501).abs() < 0.01, "{}", meter.fader());
 }
 
 #[test]
@@ -1703,7 +1738,7 @@ fn a_parametric_eqs_bands_are_heard_turned_moved_and_shown() {
     }
     let diff = out.iter().zip(&plain.0).skip(12_000).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
     assert!(diff < 1e-3, "turned down it is flat again: {diff}");
-    let w = c.watch(eq).expect("a picture");
+    let w = c.watch(eq, 0).expect("a picture");
     assert!(w.last(4096).iter().any(|x| x.0.abs() > 0.01));
     // an lfo moves one
     let (lfo, ops) = fx::insert(s.h.doc(), grid, fx::FX_LFO);

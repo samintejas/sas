@@ -1,7 +1,7 @@
 //! What the quick-tweak panel does: its cards' knobs, titles and switches,
 //! the notes typed in it, and its menus.
 
-use sat_modules::fx;
+use sat_modules::{compare, fx};
 use sat_ui::quick::{self, CardId, MacroRef, QuickHit, Typing};
 
 use super::*;
@@ -57,6 +57,27 @@ impl App {
                 let at = bars.flat_map(|c| &c.look).flat_map(|b| &b.parts).find(|(p, _)| *p == part).map(|(_, r)| *r);
                 self.press_look(Some(m), part, at.unwrap_or_default());
             }
+            QuickHit::More(m) => {
+                let doc = self.history.doc();
+                let rows: Vec<ctx::Row> = compare::others(doc, m)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, t)| ctx::item(doc.tracks[&t].name.clone(), "", Act::Pick(i as u16)))
+                    .collect();
+                if rows.is_empty() {
+                    return self.say("every track is in there already".into());
+                }
+                self.open_menu(rows, Target::QuickMore(m), pt);
+            }
+            QuickHit::Input(m, slot) => {
+                let now = self.history.doc().modules.get(&m).and_then(compare::focus);
+                let front = if now == Some(slot) { -1.0 } else { slot as f32 };
+                self.set_compare(m, "signal in front", compare::FOCUS, front);
+            }
+            QuickHit::Faders(m) => {
+                let on = self.history.doc().modules.get(&m).is_some_and(compare::at_faders);
+                self.set_compare(m, "levels shown", compare::FADER, if on { 0.0 } else { 1.0 });
+            }
             QuickHit::Unpin(m) => self.take_out(m),
             QuickHit::Power(m) => self.toggle_bypass(m),
             QuickHit::Knob(m) => {
@@ -106,6 +127,21 @@ impl App {
                 self.open_menu(rows, Target::QuickAdd(t), pt);
             }
             QuickHit::Card(_) | QuickHit::Nothing => {}
+        }
+    }
+
+    fn set_compare(&mut self, module: ModuleId, what: &str, param: &str, value: f32) {
+        let target = ParamTarget::Module { module, param: param.into() };
+        self.edit(what, vec![Op::SetValue { target, value }]);
+    }
+
+    /// Shows the `i`th of the other tracks in `m`'s picture too.
+    fn compare_with(&mut self, m: ModuleId, i: usize) {
+        let doc = self.history.doc();
+        let Some(t) = compare::others(doc, m).get(i).copied() else { return };
+        match compare::add(doc, m, t) {
+            Some(ops) => self.edit("compare with a track", ops),
+            None => self.say("no free input or bus for it".into()),
         }
     }
 
@@ -251,6 +287,7 @@ impl App {
         let t = l.track?;
         match l.hit(pt) {
             QuickHit::Knob(m) => Some((vec![ctx::item("clear macro", "", Act::Delete)], Target::QuickMacro(m))),
+            QuickHit::Input(m, slot) => Some((vec![ctx::item("remove", "", Act::Delete)], Target::QuickInput(m, slot))),
             QuickHit::Title(id) | QuickHit::Card(id) => {
                 let folded = self.history.doc().tracks.get(&t)?.panel_sizes.get(&id).is_some_and(|s| s.folded);
                 let mut rows = vec![ctx::item(if folded { "unfold" } else { "fold" }, "", Act::ToggleGroup)];
@@ -267,6 +304,10 @@ impl App {
     pub(super) fn quick_act(&mut self, act: Act, target: &Target) {
         match (act, target) {
             (Act::Pick(i), Target::QuickAdd(t)) => self.add_card(*t, i as usize),
+            (Act::Pick(i), Target::QuickMore(m)) => self.compare_with(*m, i as usize),
+            (Act::Delete, Target::QuickInput(m, slot)) => {
+                self.edit("remove from the picture", compare::remove(self.history.doc(), *m, *slot));
+            }
             (Act::Delete, Target::QuickMacro(m)) => self.clear_macro(*m),
             (Act::Delete, Target::QuickCard(_, Some(m))) => self.take_out(*m),
             (Act::ToggleGroup, Target::QuickCard(t, id)) => self.fold_card(*t, *id),
@@ -381,6 +422,49 @@ mod tests {
         let l = drag(&mut app, l.bar.unwrap().center(), &[5000.0]);
         assert!(app.quick.scroll > 0.0 && app.quick.scroll == l.max_scroll);
         assert_eq!(l.cards.last().unwrap().rect.x1.round(), l.add.x0.round());
+    }
+
+    #[test]
+    fn another_track_goes_into_a_spectrum_and_out_again() {
+        // (see the next one)
+        let thread = std::thread::Builder::new().stack_size(8 << 20).spawn(compare_and_back).unwrap();
+        thread.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+    }
+
+    fn compare_and_back() {
+        let d = sat_ui::demo::demo();
+        let project = crate::project::Project::new(None, "compare".into(), 0);
+        let mut app = App::new(d.doc, project, Some(d.selected), d.sounds);
+        app.playback.output = None;
+        let t = app.arrange.selected_track.unwrap();
+        app.add_card(t, 1);
+        app.quick.scroll = 0.0;
+        let spectrum = |app: &mut App| {
+            let card = lay(app).cards.into_iter().find(|c| c.more.is_some()).unwrap();
+            (card.id.unwrap(), card)
+        };
+        let (m, card) = spectrum(&mut app);
+        assert!(card.names.is_none());
+        assert_eq!(lay(&mut app).hit(card.more.unwrap().center()), QuickHit::More(m));
+        let was = app.history.doc().modules.len();
+        let other = compare::others(app.history.doc(), m)[0];
+        app.quick_act(Act::Pick(0), &Target::QuickMore(m));
+        let names = spectrum(&mut app).1.names.unwrap();
+        assert_eq!(names.inputs[1].0.track, Some(other));
+        // its name brings it to the front, and again lets it go
+        let front = |app: &App| compare::focus(&app.history.doc().modules[&m]);
+        for want in [Some(1), None] {
+            app.press_quick(names.inputs[1].1.center(), false);
+            assert_eq!(front(&app), want);
+        }
+        app.press_quick(names.faders.unwrap().center(), false);
+        assert!(!compare::at_faders(&app.history.doc().modules[&m]));
+        // taken out, its send and receive go too
+        let (rows, target) = app.quick_menu(names.inputs[1].1.center()).unwrap();
+        assert_eq!(rows.len(), 1);
+        app.quick_act(Act::Delete, &target);
+        assert!(spectrum(&mut app).1.names.is_none());
+        assert_eq!(app.history.doc().modules.len(), was);
     }
 
     #[test]

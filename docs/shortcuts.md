@@ -241,6 +241,10 @@ and loop with it.
 |---|---|
 | panel: drag a macro, map, right-click a macro | play it; map the next touched knob in the patch to a free macro; clear it |
 | panel: + , drag a card's title, double-click it, its arrow, its dot | add a scope, spectrum, level history, stereo image, tuner or notes to the track; move the card; fold it; show it as wide as the panel (large macros show what each one moves: drag a range's ends); switch it off |
+| panel: + in the title of a spectrum, scope or level history | pick another track to show in it: a send at the end of that track's effects and a receive here are added and cabled, up to eight signals in all (you can also cable anything into the module's numbered inputs in the patch) |
+| click a name over such a picture; right-click it | bring that signal to the front, or let it go; take it out, with the send and receive nothing else uses |
+| "after faders" / "before faders" beside the names | compare the tracks as loud as they are in the mix (fader, automation, vca and groups, but not mute or solo), or as they come in |
+| the red glow in a spectrum with several signals | where two of them are strong at the same moment (with one in front: where another gets in its way), kept for four bars; the worst place is named |
 | panel: click the notes | write in them; Esc or a click outside ends it |
 
 ## Mixer
