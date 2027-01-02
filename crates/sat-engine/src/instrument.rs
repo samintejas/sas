@@ -14,6 +14,7 @@
 
 use sat_dsp::bass808::{self, Bass808};
 use sat_dsp::drums::{self, Kit, Pad};
+use sat_dsp::granular::{self, Cloud};
 use sat_dsp::osc::{self, StringParams, Unison, Wavetable};
 use sat_dsp::sync::{SongAt, random_at};
 use sat_dsp::{Adsr, AdsrParams, Mode, Noise, NoiseColor, Osc, Shape, Svf, db_gain, pan_gains, scale};
@@ -278,6 +279,10 @@ pub enum VKind {
     /// (fixed when built, see [`Patch::tables`]), position, tune, fine, fm
     /// amount, unison voices, detune (cents), width, level.
     Wavetable,
+    /// In: pitch, position. Out: audio, left, right. Params: position,
+    /// speed, grain size (s), density, spray (s), scatter (cents), spread,
+    /// tune, root, level. Plays its sound in [`Patch::sounds`].
+    Grains,
     /// In: pitch, fm. Out: audio, left, right. Params: wave, tune, fine,
     /// voices, detune (cents), blend, width, level.
     Unison,
@@ -671,6 +676,8 @@ pub struct Patch {
     pub buses: Option<Arc<crate::Buses>>,
     /// The wavetable each [`VKind::Wavetable`] plays, by module index.
     pub tables: Vec<(u16, Arc<Wavetable>)>,
+    /// The sound each [`VKind::Grains`] plays, by module index.
+    pub sounds: Vec<(u16, Arc<Sample>)>,
     /// The curves its notes follow (kept by [`Instrument::with_curves`]).
     pub curves: Arc<[TouchCurves]>,
     /// The ports it can show, and the pictures it shows them in (set by
@@ -851,6 +858,10 @@ impl Patch {
 
     fn table(&self, module: usize) -> Option<&Wavetable> {
         self.tables.iter().find(|(m, _)| *m as usize == module).map(|(_, t)| &**t)
+    }
+
+    fn sound(&self, module: usize) -> Option<&Sample> {
+        self.sounds.iter().find(|(m, _)| *m as usize == module).map(|(_, s)| &**s)
     }
 
     /// The pictures of its ports somebody is looking at.
@@ -2897,6 +2908,7 @@ fn source(
     p: &[f32; MAX_PARAMS],
     ins: impl Fn(usize, f32) -> f32,
     table: Option<&Wavetable>,
+    sound: Option<&Sample>,
     note: u64,
     sr: f32,
 ) -> (f32, f32, f32) {
@@ -2910,6 +2922,25 @@ fn source(
             let aux = &mut aux[..osc::UNISON_AUX];
             let y = Unison::new(aux, p[5], p[6], 1.0, p[7], &mut st.noise).next(inc, pm, |ph, _| wave.get(ph));
             (y.0 * p[8], y.1 * p[8], y.2 * p[8])
+        }
+        VKind::Grains => {
+            let Some(s) = sound else { return (0.0, 0.0, 0.0) };
+            let c = Cloud {
+                pos: p[0] + ins(1, 0.0),
+                speed: p[1],
+                size: p[2],
+                density: p[3],
+                spray: p[4],
+                scatter: p[5],
+                spread: p[6],
+            };
+            // a new note starts where the knob says
+            let fresh = st.n != note as u32;
+            st.n = note as u32;
+            let ratio = ((ins(0, MIDDLE) + p[7] - p[8]) / 12.0).exp2();
+            let aux = &mut aux[..granular::AUX];
+            let (l, r) = granular::next(aux, &c, (&s.l, &s.r), s.rate, ratio, fresh, sr, &mut st.noise);
+            ((l + r) * 0.5 * p[9], l * p[9], r * p[9])
         }
         VKind::Unison => {
             let inc = hz(ins(0, MIDDLE) + p[1] + p[2] / 100.0) / sr;
@@ -3038,9 +3069,9 @@ fn run_patch(patch: &Patch, plan: &Plan, voices: &mut Locked, sr: f32, now: &Son
                     let sync = (m.ins[2] != NONE).then(|| ins(2, 0.0));
                     (vco(st, Shape::from_index(p[0]), hz(pitch) / sr, pm, pulse(p), sync) * p[4], 0.0, 0.0)
                 }
-                VKind::Wavetable | VKind::Unison | VKind::FmOp | VKind::Pluck => {
+                VKind::Wavetable | VKind::Grains | VKind::Unison | VKind::FmOp | VKind::Pluck => {
                     let aux = &mut aux[plan.aux[i] as usize..];
-                    source(m.kind, st, aux, p, ins, patch.table(i), v.age, sr)
+                    source(m.kind, st, aux, p, ins, patch.table(i), patch.sound(i), v.age, sr)
                 }
                 VKind::Noise => {
                     let x = st.noise.sample();
@@ -3294,6 +3325,7 @@ fn strength(vel: f32) -> f32 {
 fn aux_of(k: VKind) -> usize {
     match k {
         VKind::Wavetable | VKind::Unison => osc::UNISON_AUX,
+        VKind::Grains => granular::AUX,
         VKind::Pluck => osc::STRING_AUX,
         VKind::Pulse => control::PULSE_AUX,
         VKind::Ladder => sat_dsp::color::LADDER,
@@ -4368,10 +4400,10 @@ fn run_module_on(
             let sync = (m.ins[2] != NONE).then(|| ins(2, 0.0));
             (vco(st, Shape::from_index(p[0]), hz(pitch) / sr, pm, pulse(&p), sync) * p[4], 0.0, 0.0)
         }),
-        VKind::Wavetable | VKind::Unison | VKind::FmOp | VKind::Pluck => {
+        VKind::Wavetable | VKind::Grains | VKind::Unison | VKind::FmOp | VKind::Pluck => {
             let aux = &mut aux[plan.aux[i] as usize..];
-            let table = patch.table(i);
-            each!(|k, p, ins| source(m.kind, st, aux, &p, ins, table, note, sr))
+            let (table, sound) = (patch.table(i), patch.sound(i));
+            each!(|k, p, ins| source(m.kind, st, aux, &p, ins, table, sound, note, sr))
         }
         VKind::Noise => each!(|k, p, _ins| {
             let x = st.noise.sample();
@@ -4983,27 +5015,33 @@ mod tests {
     fn the_bigger_oscillators_run_the_same_both_ways() {
         // each on its own, its position or amount moved by the envelope, its
         // sides on both voice out inputs, over a stolen voice
-        for (kind, table) in
-            [(VKind::Wavetable, true), (VKind::Unison, false), (VKind::FmOp, false), (VKind::Pluck, false)]
-        {
+        for kind in [VKind::Wavetable, VKind::Grains, VKind::Unison, VKind::FmOp, VKind::Pluck] {
             let mut p = simple_patch();
             let mut osc = VModule::new(kind);
             osc.outs = [6, 7, 8, NONE, NONE, NONE, NONE];
             osc.params[..9].copy_from_slice(match kind {
                 VKind::Wavetable => &[0.0, 0.2, 0.0, 3.0, 0.1, 3.0, 12.0, 1.0, 0.8],
+                VKind::Grains => &[0.1, 0.5, 0.05, 6.0, 0.1, 20.0, 1.0, 0.0, 60.0],
                 VKind::Unison => &[2.0, 0.0, 0.0, 7.0, 25.0, 0.7, 1.0, 0.8, 0.0],
                 VKind::FmOp => &[8.0, 4.0, 0.5, 0.4, 0.8, 0.0, 0.0, 0.0, 0.0],
                 _ => &[0.0, 0.0, 2.0, 0.7, 0.2, 0.8, 0.8, 0.0, 0.0],
             });
-            // the vco into its fm (a string's input)
+            if kind == VKind::Grains {
+                osc.params[9] = 0.8;
+            }
+            // the vco into its fm (a string's input, a cloud's position)
             osc.ins[if kind == VKind::Pluck { 0 } else { 1 }] = 3;
             p.mods.insert(3, osc);
             p.mods[4].ins[0] = 6;
-            if table {
+            if kind == VKind::Grains {
+                let x: Vec<f32> = (0..30_000).map(|i| (i as f32 * 0.03).sin()).collect();
+                p.sounds = vec![(3, Arc::new(Sample { rate: 44_100.0, l: x.clone(), r: x }))];
+            }
+            if kind == VKind::Wavetable {
                 p.mods[3].ins[2] = 4;
                 p.tables = vec![(3, Wavetable::built_in(3))];
             }
-            if matches!(kind, VKind::Wavetable | VKind::Unison) {
+            if matches!(kind, VKind::Wavetable | VKind::Grains | VKind::Unison) {
                 p.mods[5].ins[1] = 8;
             }
             p.routes = vec![Route::new(3, 3, 4, 0.3, crate::ModCurve { min: 0.0, max: 1.0, log: false, whole: false })];

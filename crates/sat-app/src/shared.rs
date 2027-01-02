@@ -296,8 +296,9 @@ mod tests {
     #[test]
     fn a_roll_picks_the_songs_scale_and_saves_one_under_a_name() {
         let d = sat_ui::demo::demo();
+        let clip = d.doc.clips.values().find(|c| c.name == "figure").unwrap().id;
         let project = crate::project::Project::new(None, "setting test".into(), 0);
-        let mut app = App::new(d.doc, project, Some(d.selected), d.sounds);
+        let mut app = App::new(d.doc, project, Some(clip), d.sounds);
         let song = Key { root: 9, scale: 2 };
         app.edit("song scale", vec![Op::SetKey { key: song }]);
         let (_, roll, notes, _) = app.roll_target().unwrap();
@@ -329,8 +330,9 @@ mod tests {
     #[test]
     fn in_key_draws_on_the_scale_and_turns_one_on_when_there_is_none() {
         let d = sat_ui::demo::demo();
+        let clip = d.doc.clips.values().find(|c| c.name == "figure").unwrap().id;
         let project = crate::project::Project::new(None, "in key test".into(), 0);
-        let mut app = App::new(d.doc, project, Some(d.selected), d.sounds);
+        let mut app = App::new(d.doc, project, Some(clip), d.sounds);
         app.edit("song scale", vec![Op::SetKey { key: Key { root: 9, scale: 2 } }]);
         app.open_editor();
         app.lay_out(1600.0, 1000.0);

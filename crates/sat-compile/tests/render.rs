@@ -1352,6 +1352,102 @@ fn oscillators_play_built_in_and_own_wavetables() {
 }
 
 #[test]
+fn a_tape_colours_the_track_and_hisses_when_told_to() {
+    use sat_modules::fx;
+    let mut s = song();
+    let grid = s.h.doc().tracks[&s.bass].fx_zones[0];
+    let play = |doc: &Document| {
+        let c = sat_compile::compile(doc, 48_000.0, 512).unwrap();
+        sat_engine::render(c.schedule, 0, 24_000, 512).0
+    };
+    let dry = play(s.h.doc());
+    let (tape, ops) = fx::insert(s.h.doc(), grid, fx::TAPE);
+    s.h.apply("insert", ops).unwrap();
+    let wet = play(s.h.doc());
+    assert_ne!(dry, wet);
+    assert!((0.5..2.0).contains(&(rms(&wet) / rms(&dry))), "{} {}", rms(&wet), rms(&dry));
+    let hiss = ParamTarget::Module { module: tape, param: "hiss".into() };
+    s.h.apply("hiss", [Op::SetValue { target: hiss, value: -20.0 }]).unwrap();
+    assert!(rms(&play(s.h.doc())) > rms(&wet));
+}
+
+#[test]
+fn a_granular_plays_its_sound_at_the_notes_pitch() {
+    use sat_modules::instrument as ins;
+    let mut s = song();
+    let grid = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();
+    let (ops, ids) = synth(s.h.doc(), grid, &[]);
+    s.h.apply("patch", ops).unwrap();
+    let (cloud, op) = sat_modules::add_module(s.h.doc(), grid, ins::GRANULAR, (196.0, 300.0));
+    let to = PortRef::new(ids[1], "in");
+    let old = s.h.doc().cables.values().find(|k| k.to == to).unwrap().id;
+    let link = Op::Connect { id: CableId::new(), from: PortRef::new(cloud, "out"), to };
+    s.h.apply("cloud", [op, Op::Disconnect { id: old }, link]).unwrap();
+    let audio = AudioId::new();
+    let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * std::f32::consts::TAU * 110.0 / 48_000.0).sin()).collect();
+    let mut sounds = sat_compile::Sounds::new();
+    sounds.insert(audio, std::sync::Arc::new(sat_engine::Sample::from_interleaved(48_000.0, 1, &tone)));
+    let play = |doc: &Document| {
+        let c = sat_compile::compile_with(doc, 48_000.0, 512, &sounds).unwrap();
+        sat_engine::render(c.schedule, 0, 24_000, 512).0
+    };
+    let silent = play(s.h.doc());
+    let file =
+        AudioFile { id: audio, name: "t".into(), file: "t.wav".into(), rate: 48_000, channels: 1, frames: 48_000 };
+    s.h.apply("wav", [Op::AddAudio { file }, Op::SetModuleAudio { module: cloud, audio: Some(audio) }]).unwrap();
+    let own = play(s.h.doc());
+    assert!(rms(&own) > rms(&silent) + 0.01, "{} {}", rms(&own), rms(&silent));
+    // a root an octave lower plays it an octave higher
+    let root = ParamTarget::Module { module: cloud, param: "root".into() };
+    s.h.apply("root", [Op::SetValue { target: root, value: 48.0 }]).unwrap();
+    assert_ne!(own, play(s.h.doc()));
+}
+
+#[test]
+fn a_convolution_answers_as_its_space_or_its_own_sound() {
+    use sat_modules::fx;
+    let mut s = song();
+    let grid = s.h.doc().tracks[&s.bass].fx_zones[0];
+    let (conv, ops) = fx::insert(s.h.doc(), grid, fx::CONVOLUTION);
+    s.h.apply("insert", ops).unwrap();
+    let set =
+        |k: &str, v: f32| Op::SetValue { target: ParamTarget::Module { module: conv, param: k.into() }, value: v };
+    let audio = AudioId::new();
+    // two clicks, a tenth of a second apart
+    let mut clicks = vec![0.0; 9600];
+    (clicks[0], clicks[4800]) = (1.0, 1.0);
+    let mut sounds = sat_compile::Sounds::new();
+    sounds.insert(audio, std::sync::Arc::new(sat_engine::Sample::from_interleaved(48_000.0, 1, &clicks)));
+    let play = |doc: &Document| {
+        let c = sat_compile::compile_with(doc, 48_000.0, 512, &sounds).unwrap();
+        sat_engine::render(c.schedule, 0, 24_000, 512).0
+    };
+    s.h.apply("dry", [set("mix", 0.0)]).unwrap();
+    let dry = play(s.h.doc());
+    s.h.apply("wet", [set("mix", 1.0), set("lowcut", 20.0)]).unwrap();
+    let church = play(s.h.doc());
+    s.h.apply("hall", [set("space", 3.0)]).unwrap();
+    let hall = play(s.h.doc());
+    assert_ne!(church, hall);
+    for (name, y) in [("church", &church), ("hall", &hall)] {
+        let ratio = rms(y) / rms(&dry);
+        assert!((0.3..2.5).contains(&ratio), "{name}: {ratio}");
+    }
+    // its own sound: silent until there is one
+    s.h.apply("own", [set("space", fx::OWN_SPACE as f32)]).unwrap();
+    assert!(rms(&play(s.h.doc())) < 0.9 * rms(&dry));
+    let file = AudioFile { id: audio, name: "c".into(), file: "c.wav".into(), rate: 48_000, channels: 1, frames: 9600 };
+    s.h.apply("wav", [Op::AddAudio { file }, Op::SetModuleAudio { module: conv, audio: Some(audio) }]).unwrap();
+    assert!(rms(&play(s.h.doc())) > 0.5 * rms(&dry));
+    // a macro on what is fixed when compiled asks for another schedule
+    for (key, fixed) in [("size", true), ("mix", false)] {
+        let (i, ops) = sat_modules::macros::learn(s.h.doc(), conv, key).unwrap();
+        s.h.apply("learn", ops).unwrap();
+        assert_eq!(sat_modules::macros::drives_notes(s.h.doc(), grid, i), fixed, "{key}");
+    }
+}
+
+#[test]
 fn notes_follow_their_curves_through_a_tempo_change() {
     let mut s = song();
     let grid = s.h.doc().tracks[&s.bass].instrument_zone.unwrap();

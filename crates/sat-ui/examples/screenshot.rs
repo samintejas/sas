@@ -25,7 +25,7 @@
 //! `SAT_GROUP=closed|open|knobs` groups the selected clip's patch filter, vca and adsr (shown as one card, opened, or with four knobs and a port on its card).
 //! `SAT_BACK=1` cables a delay in the selected clip's track fx back into its patch mixer (a block late).
 //! `SAT_VCA=1` puts some of the demo's tracks on two VCAs; `SAT_MIXER_X=<px>` scrolls the mixer.
-//! `SAT_LAUNCH=1` gives a verse clip a follow action, about to bring the next clip, and opens its settings.
+//! `SAT_LAUNCH=1` gives a clip of the second scene a follow action, about to bring the next clip, and opens its settings.
 //! `SAT_POP=clip` opens the selected clip's settings, `scale` or `groove` the song's from the top bar, `roll` the
 //! piano roll's scale (which then uses the song's, or with `SAT_ROLL=named` one called "chorus"; `heard` puts a scale module after it).
 //! `SAT_BUS=1` gives the selected clip's track fx a send to bus 2 and a comp whose side chain hears bus 1.
@@ -48,7 +48,7 @@
 //! `SAT_SOUND=<name>` makes that sound of the browser the selected clip's track's, with recording `SAT_RECORDING=<n>` picked.
 //! `SAT_TIDY=1` tidies the selected clip's patch after the above.
 //! `SAT_UI_SCALE` sets the interface scale (0.9).
-//! `SAT_LAUNCHER=0` hides the clip launcher beside the arrangement (shown, with the verse playing, by default),
+//! `SAT_LAUNCHER=0` hides the clip launcher beside the arrangement (shown, with the second scene playing, by default),
 //! `SAT_TIMELINE=0` the timeline;
 //! `SAT_TRACK_H` and `SAT_PX_PER_BAR` set the arrange zoom, `SAT_ARRANGE_Y` its scroll.
 //! `SAT_SOURCE=<module name>` picks that source's tab in the clip panel (the selected clip's); a module kind, such
@@ -65,10 +65,10 @@
 //! drum loop at 96 bpm, `warp` turns warp on, `pin` adds a pin dragged a sixteenth late, `repitch` or `complex` sets that mode, `pitch` shifts it up a fifth, `slice` slices it to a new track and shows its notes,
 //! `notes` writes down its melody (with `loop`, its drums) on a new track.
 //! `SAT_ARRANGE=<words>` sets the arrangement: `sel` (clips selected), `range` (a time selection), `drag` (the
-//! selection dragged a track down), `loopoff` (the loop brace off), `section` (the verse selected), `rename` (it renamed),
-//! `scrolled` (clips run past the timeline's left edge), `tall` (the 808 track and a lane resized on
+//! selection dragged a track down), `loopoff` (the loop brace off), `section` (the second one selected), `rename` (it renamed),
+//! `scrolled` (clips run past the timeline's left edge), `tall` (the bass track and a lane resized on
 //! their own), `stopq` (a stop queued on the
-//! 808 track, launches quantized to 4 bars), `edge` (the resize handle on a clip's left edge), `blocks` (module rows
+//! bass track, launches quantized to 4 bars), `edge` (the resize handle on a clip's left edge), `blocks` (module rows
 //! with blocks under the selected clip's track).
 
 use sat_doc::sat_time::Ticks;
@@ -153,7 +153,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         ..Default::default()
     };
-    let mut demo = sat_ui::showcase::picked();
+    let mut demo = sat_ui::demo::demo();
     if let Some(c) = demo.doc.clips.values().find(|c| c.name == view) {
         demo.selected = c.id;
     }
@@ -486,7 +486,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut fonts = Fonts::new();
     let mut scene = vello::Scene::new();
     // SAT_LAUNCHER=1 shows the clip launcher beside the arrangement (with
-    // the verse playing); SAT_TRACK_H sets the track height
+    // the second scene playing); SAT_TRACK_H sets the track height
     let launcher = std::env::var("SAT_LAUNCHER").map_or(true, |v| v != "0");
     let mut state = ArrangeState {
         selected_clip: Some(demo.selected),
@@ -591,10 +591,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if arrange_words.contains("scrolled") {
             state.origin = if state.px_per_bar > 150.0 { bars(8) + Ticks(2880) } else { bars(5) + Ticks(1920) };
         }
-        // `tall`: the 808 track and the first automation lane made taller on their own
+        // `tall`: the bass track and the first automation lane made taller on their own
         if arrange_words.contains("tall") {
             use sat_ui::arrange::RowSize;
-            if let Some(t) = demo.doc.tracks.values().find(|t| t.name == "808") {
+            if let Some(t) = demo.doc.tracks.values().find(|t| t.name == "bass") {
                 state.sizes.insert(RowSize::Track(t.id), 150.0);
             }
             if let Some(l) = demo.doc.lanes.values().find(|l| matches!(l.target, sat_doc::ParamTarget::Module { .. })) {
@@ -861,7 +861,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let named = |n: &str| demo.doc.tracks.values().find(|t| t.name == n).expect("a demo track").id;
         let mut ops = Vec::new();
         for (name, color, gain, on) in
-            [("low end", 1, -2.0, vec!["kit", "808"]), ("melody", 3, -5.0, vec!["arp", "lead", "bells"])]
+            [("low end", 1, -2.0, vec!["kit", "bass"]), ("melody", 3, -5.0, vec!["arp", "harp", "bells"])]
         {
             let (v, op) = Op::add_bus(TrackKind::Vca, name, None, 99);
             ops.extend([op, Op::SetTrackColor { id: v, color: sat_doc::Color(color) }]);
@@ -1069,6 +1069,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for k in kinds {
             let (id, op) = sat_modules::add_module(h.doc(), zone, k, (x, y));
             h.apply("add", [op]).unwrap();
+            // a sound to show on those that play one
+            if let Some(a) = h.doc().audio.keys().next().copied()
+                && k == sat_modules::instrument::GRANULAR
+            {
+                h.apply("sound", [sat_doc::Op::SetModuleAudio { module: id, audio: Some(a) }]).unwrap();
+            }
             let m = h.doc().modules[&id].clone();
             if x + sat_ui::patch::card_w(&m) as f32 > 1330.0 {
                 (x, y, col_h) = (0.0, y + col_h + 16.0, 0.0);
@@ -1088,7 +1094,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => MainView::Arrange,
     };
-    // in the clip launcher, the verse playing and the break queued on the drums
+    // in the clip launcher, the second scene playing and the break queued on the drums
     use sat_ui::session::Due;
     let mut session = sat_ui::session::SessionView::default();
     if launcher {
@@ -1106,14 +1112,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             session.queued.insert(*t, Due::new(Some(*c), sat_ui::demo::bars(8)).in_scene(Some(brk)));
         }
     }
-    // SAT_ARRANGE=stopq: the 808 track has a stop queued for bar 9, and launches wait 4 bars
+    // SAT_ARRANGE=stopq: the bass track has a stop queued for bar 9, and launches wait 4 bars
     if launcher && arrange_words.contains("stopq") {
         demo.doc.launch_quant = sat_doc::LaunchQuant::Bars4;
-        if let Some(t) = demo.doc.tracks.values().find(|t| t.name == "808") {
+        if let Some(t) = demo.doc.tracks.values().find(|t| t.name == "bass") {
             session.queued.insert(t.id, Due::new(None, sat_ui::demo::bars(8)));
         }
     }
-    // SAT_LAUNCH=1: a verse clip's launch settings, its follow action about to bring the next clip
+    // SAT_LAUNCH=1: a clip's launch settings, its follow action about to bring the next clip
     let launch = std::env::var("SAT_LAUNCH").ok();
     if launch.is_some() {
         use sat_doc::{ClipLaunch, Follow, FollowAction, FollowAfter, LaunchMode, LaunchQuant, Op, apply};

@@ -11,7 +11,7 @@ fn main() {
     assert!(!args.is_empty(), "an output folder");
     let dir = std::path::PathBuf::from(args.remove(0));
     std::fs::create_dir_all(&dir).unwrap();
-    let d = sat_ui::showcase::picked();
+    let d = sat_ui::demo::demo();
     let c = sat_compile::compile_with(&d.doc, 48_000.0, 1024, d.sounds.sounds()).unwrap();
     let at: Vec<String> =
         (0..=sat_compile::song_end(&d.doc).0 / bars(1).0).map(|b| c.sample(bars(b)).to_string()).collect();

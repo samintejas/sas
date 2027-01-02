@@ -52,8 +52,6 @@ pub mod session;
 pub mod setting;
 pub mod settings;
 pub mod shell;
-pub mod showcase;
-pub mod showcase_sounds;
 pub mod signals;
 pub mod slice;
 pub mod song;

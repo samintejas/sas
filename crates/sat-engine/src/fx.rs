@@ -3,11 +3,13 @@
 //! mixer strip. Everything is allocated in [`Fx::new`].
 
 use sat_dsp::color::{self, PitchShift};
+use sat_dsp::convolve::{Convolver, Impulse};
 use sat_dsp::fx::{
     Chorus, Comp, Crush, Delay, Drive, Eq, Filter, FilterDelay, Flanger, Gate, Hall, Limiter, Phaser, Reverb, RingMod,
     Tremolo, Utility,
 };
 use sat_dsp::sync::SongAt;
+use sat_dsp::tape::Tape;
 use sat_dsp::{Noise, db_gain};
 
 use std::sync::Arc;
@@ -47,10 +49,15 @@ pub enum FxKind {
     Reverb,
     /// Lush hall reverb.
     Hall,
+    /// Convolution reverb, answering as its impulse says (see
+    /// [`Fx::set_impulse`]).
+    Convolution,
     /// Ping-pong delay with filtered echoes.
     FilterDelay,
     /// Saturation.
     Drive,
+    /// Tape machine.
+    Tape,
     /// Peak limiter.
     Limiter,
     /// Filter.
@@ -145,8 +152,10 @@ enum State {
     Delay(Box<Delay>),
     Reverb(Box<Reverb>),
     Hall(Box<Hall>),
+    Convolution(Box<Convolver>),
     FilterDelay(Box<FilterDelay>),
     Drive(Box<Drive>),
+    Tape(Box<Tape>),
     Limiter(Box<Limiter>),
     Filter(Box<Filter>),
     Chorus(Box<Chorus>),
@@ -187,8 +196,10 @@ impl State {
             FxKind::Delay => State::Delay(Box::new(Delay::new(sr))),
             FxKind::Reverb => State::Reverb(Box::new(Reverb::new(sr))),
             FxKind::Hall => State::Hall(Box::new(Hall::new(sr))),
+            FxKind::Convolution => State::Convolution(Box::new(Convolver::new(sr))),
             FxKind::FilterDelay => State::FilterDelay(Box::new(FilterDelay::new(sr))),
             FxKind::Drive => State::Drive(Box::default()),
+            FxKind::Tape => State::Tape(Box::new(Tape::new(sr))),
             FxKind::Limiter => State::Limiter(Box::new(Limiter::new(sr))),
             FxKind::Filter => State::Filter(Box::default()),
             FxKind::Chorus => State::Chorus(Box::new(Chorus::new(sr))),
@@ -538,6 +549,14 @@ impl Fx {
         }
     }
 
+    /// Gives an [`FxKind::Convolution`] module in `slot` the space it
+    /// answers as.
+    pub fn set_impulse(&mut self, slot: usize, impulse: Arc<Impulse>) {
+        if let Some(State::Convolution(c)) = self.states.get_mut(slot) {
+            c.set(impulse);
+        }
+    }
+
     /// What a [`FxKind::Watch`] module in `slot` shows.
     pub fn watch(&self, slot: usize) -> Option<&Arc<Watch>> {
         match self.states.get(slot)? {
@@ -593,6 +612,11 @@ impl Fx {
                     if !Arc::ptr_eq(new, old) {
                         new.adopt(old);
                     }
+                } else if let (State::Convolution(new), State::Convolution(old)) =
+                    (&mut self.states[i], &mut old.states[j])
+                {
+                    // its space may be another one now
+                    new.adopt(old);
                 } else if kind != FxKind::External {
                     core::mem::swap(&mut self.states[i], &mut old.states[j]);
                 }
@@ -980,6 +1004,7 @@ impl Fx {
                             State::Delay(_)
                                 | State::Reverb(_)
                                 | State::Hall(_)
+                                | State::Convolution(_)
                                 | State::FilterDelay(_)
                                 | State::External(_)
                         );
@@ -1009,8 +1034,10 @@ impl Fx {
                             State::Delay(d) => d.process(l, rr, p, sr),
                             State::Reverb(v) => v.process(l, rr, p, sr),
                             State::Hall(v) => v.process(l, rr, p, sr),
+                            State::Convolution(v) => v.process(l, rr, p, sr),
                             State::FilterDelay(d) => d.process(l, rr, p, sr),
                             State::Drive(d) => d.process(l, rr, p, sr),
+                            State::Tape(t) => t.process(l, rr, p, sr),
                             State::Limiter(x) => x.process(l, rr, p, sr),
                             State::Filter(f) => f.process(l, rr, p, sr),
                             State::Chorus(c) => c.process(l, rr, p, sr),

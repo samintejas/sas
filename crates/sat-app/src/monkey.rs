@@ -448,6 +448,12 @@ fn a_panic_drops_one_action_and_keeps_the_work() {
 
 #[test]
 fn unsaved_work_opens_again_and_saves_somewhere() {
+    // on as much stack as the app's own thread has, see below
+    let thread = std::thread::Builder::new().stack_size(8 << 20).spawn(open_unsaved_work).expect("a thread");
+    thread.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+}
+
+fn open_unsaved_work() {
     let mut app = edited("lost song");
     let doc = app.history.doc().clone();
     app.keep_unsaved();
@@ -491,7 +497,7 @@ fn random_use_never_breaks_the_app() {
 fn a_track_freezes_while_the_work_goes_on() {
     let mut app = edited("freezing");
     let named = |app: &App, name: &str| app.history.doc().tracks.values().find(|t| t.name == name).unwrap().id;
-    let (lead, pads) = (named(&app, "lead"), named(&app, "pads"));
+    let (lead, pads) = (named(&app, "saws"), named(&app, "pads"));
     let gain = |app: &mut App, t: TrackId, db: f32| {
         app.edit("gain", vec![Op::SetValue { target: ParamTarget::Gain(t), value: db }]);
     };

@@ -3,6 +3,8 @@
 //! These mirror the "Entities" table of the architecture doc. They are plain
 //! data; every change goes through an [`Op`](crate::Op).
 
+use std::sync::Arc;
+
 use im::{OrdMap, OrdSet, Vector};
 use sat_time::Ticks;
 use serde::{Deserialize, Serialize};
@@ -220,6 +222,10 @@ pub struct MacroBind {
     pub hi: f32,
 }
 
+fn no_recordings(map: &Arc<Vector<KeyZone>>) -> bool {
+    map.is_empty()
+}
+
 /// A module on a grid.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Module {
@@ -255,8 +261,10 @@ pub struct Module {
     #[serde(default, skip_serializing_if = "Vector::is_empty")]
     pub slices: Vector<u64>,
     /// The recordings a multisampler plays, and the notes each is for.
-    #[serde(default, skip_serializing_if = "Vector::is_empty")]
-    pub map: Vector<KeyZone>,
+    /// Behind a pointer, since few modules have any and maps copy modules
+    /// whole as they change.
+    #[serde(default, skip_serializing_if = "no_recordings")]
+    pub map: Arc<Vector<KeyZone>>,
     /// What is written on a notes module.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,

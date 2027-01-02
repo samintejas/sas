@@ -20,7 +20,7 @@ fn main() {
     let frames: usize = args.next().and_then(|a| a.parse().ok()).unwrap_or(256);
     let rate: f64 = args.next().and_then(|a| a.parse().ok()).unwrap_or(48_000.0);
     let workers: usize = args.next().and_then(|a| a.parse().ok()).unwrap_or(0);
-    let d = sat_ui::showcase::picked();
+    let d = sat_ui::demo::demo();
     let mut compiled = sat_compile::compile_with(&d.doc, rate, 1024, d.sounds.sounds()).expect("compiles");
     let end = compiled.tempo.tick_to_secs(sat_compile::song_end(&d.doc).0 as f64);
     // as in the app: always there, on or off

@@ -80,6 +80,8 @@ pub enum Graph {
     Fold,
     /// What a saturator makes of a level.
     Drive,
+    /// A wave as a tape plays it back, its wobble drawn larger than it is.
+    Tape,
     /// A sine through a bit crusher.
     Crush,
     /// A chorus's delays swaying, left and right.
@@ -98,6 +100,8 @@ pub enum Graph {
     Echoes,
     /// A reverb's tail over time.
     Tail,
+    /// What a convolution answers to a click; dragging shortens its tail.
+    Space,
     /// A wavetable's cycles; dragging moves through them.
     Table,
     /// What a multisampler's recordings play, over the keys; dragging moves
@@ -105,6 +109,9 @@ pub enum Graph {
     Map,
     /// A sampler's sound; dragging moves where notes start and loop.
     Sound,
+    /// A granular's sound and the part its grains come from; dragging moves
+    /// it, up makes the grains longer.
+    Cloud,
     /// A ladder filter's response.
     Ladder,
     /// The formants of a vowel.
@@ -219,10 +226,12 @@ pub fn graph_of(kind: &str) -> Option<Graph> {
         ins::WAVETABLE => Graph::Table,
         ins::SAMPLER => Graph::Sound,
         ins::MULTI => Graph::Map,
+        ins::GRANULAR => Graph::Cloud,
         fx::EQ => Graph::Eq,
         fx::COMP => Graph::Comp,
         fx::GATE => Graph::Gate,
         fx::DRIVE => Graph::Drive,
+        fx::TAPE => Graph::Tape,
         fx::CRUSH => Graph::Crush,
         fx::CHORUS => Graph::Chorus,
         fx::FLANGER => Graph::Comb,
@@ -230,6 +239,7 @@ pub fn graph_of(kind: &str) -> Option<Graph> {
         fx::TREMOLO => Graph::Tremolo,
         fx::DELAY | fx::FILTER_DELAY => Graph::Echoes,
         fx::REVERB | fx::HALL => Graph::Tail,
+        fx::CONVOLUTION => Graph::Space,
         sat_modules::EUCLID => Graph::Dial,
         sat_modules::PIANO_ROLL
         | sat_modules::TURING
@@ -367,14 +377,23 @@ fn sound_face(kind: &str, x0: f64, x1: f64, y: f64) -> Vec<Control> {
     let mid = x0 + SOUND_W;
     let mut out = Vec::new();
     let parts = parts(kind, 0);
-    if kind == sat_modules::instrument::WAVETABLE {
-        out.push(c(Ctl::Drop, "table", Rect::new(x0, y, x0 + 84.0, y + SEG_H)));
+    if let Some((choice, _)) = sat_modules::instrument::own_sound(kind) {
+        out.push(c(Ctl::Drop, choice, Rect::new(x0, y, x0 + 84.0, y + SEG_H)));
         out.push(c(Ctl::Load, "", Rect::new(x0 + 88.0, y, mid, y + SEG_H)));
-        out.push(c(Ctl::Graph(Graph::Table), "", Rect::new(x0, y + SEG_H + 4.0, mid, y + FULL)));
+        let (graph, seg) = (graph_of(kind).unwrap_or(Graph::Table), parts.segs.first().map(|s| s.0));
+        let under = if seg.is_some() { SEG_H + 4.0 } else { 0.0 };
+        out.push(c(Ctl::Graph(graph), "", Rect::new(x0, y + SEG_H + 4.0, mid, y + FULL - under)));
+        if let Some(key) = seg {
+            out.push(c(Ctl::Seg(Glyphs::Text), key, Rect::new(x0, y + FULL - SEG_H, mid, y + FULL)));
+        }
     } else {
         out.push(c(Ctl::Load, "", Rect::new(x0, y, mid, y + SEG_H)));
-        out.push(c(Ctl::Graph(Graph::Sound), "", Rect::new(x0, y + SEG_H + 4.0, mid, y + FULL - SEG_H - 4.0)));
-        out.push(c(Ctl::Seg(Glyphs::Text), "mode", Rect::new(x0, y + FULL - SEG_H, mid, y + FULL)));
+        let (graph, seg) = (graph_of(kind).unwrap_or(Graph::Sound), parts.segs.first().map(|s| s.0));
+        let under = if seg.is_some() { SEG_H + 4.0 } else { 0.0 };
+        out.push(c(Ctl::Graph(graph), "", Rect::new(x0, y + SEG_H + 4.0, mid, y + FULL - under)));
+        if let Some(key) = seg {
+            out.push(c(Ctl::Seg(Glyphs::Text), key, Rect::new(x0, y + FULL - SEG_H, mid, y + FULL)));
+        }
     }
     let (first, step) = (y + 6.0, FULL - KNOB_ROW_H - 10.0);
     for (i, row) in parts.knobs.chunks(parts.knobs.len().div_ceil(2)).enumerate() {
@@ -499,9 +518,9 @@ fn width_of(kind: &str, n: usize) -> f64 {
         _ if hosts_plugin(kind) => return PLUGIN_CELL * PLUGIN_ROW as f64,
         SCALE => return 184.0,
         GROOVE => return 352.0,
-        ins::WAVETABLE => return SOUND_W + 8.0 + CELL * 4.0,
         ins::MULTI => return MAP_W + 8.0 + CELL * 4.0,
-        ins::SAMPLER => return SOUND_W + 8.0 + CELL * 5.0,
+        ins::WAVETABLE | sat_modules::fx::CONVOLUTION => return SOUND_W + 8.0 + CELL * 4.0,
+        ins::SAMPLER | ins::GRANULAR => return SOUND_W + 8.0 + CELL * 5.0,
         ins::LFO | sat_modules::fx::FX_LFO => return 108.0 + CELL * 2.0,
         sat_modules::EUCLID => return FULL + GAP + CELL * 5.0,
         sat_modules::PIANO_ROLL => return 232.0,
@@ -579,7 +598,9 @@ fn layout_of(kind: &str, n: usize, x0: f64, x1: f64, y: f64) -> Vec<Control> {
         SCALE => return scale_face(x0, x1, y),
         GROOVE => return groove_face(x0, x1, y),
         ins::MULTI => return multi_face(x0, x1, y),
-        ins::WAVETABLE | ins::SAMPLER => return sound_face(kind, x0, x1, y),
+        ins::WAVETABLE | ins::SAMPLER | ins::GRANULAR | sat_modules::fx::CONVOLUTION => {
+            return sound_face(kind, x0, x1, y);
+        }
         ins::LFO | sat_modules::fx::FX_LFO => return lfo_face(x0, x1, y),
         sat_modules::EUCLID => return euclid_face(x0, x1, y),
         _ => {}
@@ -702,7 +723,8 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, controls:
             Ctl::Graph(Graph::Keys) => draw_keys(p, th, cx.doc, m, c.rect),
             Ctl::Graph(Graph::Steps) => draw_steps(p, th, cx.doc, m, c.rect),
             // the patch draws these: they show a clip, or a sound
-            Ctl::Graph(Graph::Notes | Graph::Dial | Graph::Sound | Graph::Table) | Ctl::Load => {}
+            Ctl::Graph(Graph::Notes | Graph::Dial | Graph::Sound | Graph::Cloud | Graph::Table | Graph::Space)
+            | Ctl::Load => {}
             Ctl::Graph(Graph::Map) => crate::keymap::draw(p, th, cx, m, c.rect),
             Ctl::Recording => crate::keymap::draw_values(p, th, cx, m, c.rect),
             Ctl::Graph(g) => crate::display::draw(p, th, cx, m, c.rect, g),

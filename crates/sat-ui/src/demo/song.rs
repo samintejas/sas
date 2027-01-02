@@ -1,19 +1,21 @@
-//! "mothlight": two minutes in E major over a half-time beat. A small falling
-//! figure on a harp is there from the first second, and echoes in dotted
-//! eighths; the drops give it an 808, rolling hats, strings and an arp, and
-//! soft bells on the strong beats. Guitar, harp, bells, piano and strings are
-//! recordings that come with the app. The break has a tune of its own, and the
-//! last drop plays both.
+//! The song, "ember tide": two minutes in E major over a half-time beat. A
+//! small falling figure on a harp is there from the first second, and echoes in
+//! dotted eighths; the drops give it an 808, rolling hats, strings, a guitar
+//! and an arp, and soft bells on the strong beats. Guitar, harp, bells, piano
+//! and strings are recordings that come with the app. The break has a tune of
+//! its own, which the last drop plays under the figure.
 
 use super::*;
+use crate::demo_sounds;
 use sat_modules::chords::quality::{DOM7, SUS4};
-use sat_modules::fx::DELAY;
+use sat_modules::fx::{DELAY, SCOPE, SPECTRUM};
 use sat_modules::instrument::MULTI;
 use sat_modules::keymap;
 
 use sat_dsp::sync::length;
 
-const BPM: f32 = 143.0;
+/// Its tempo.
+pub const BPM: f32 = 143.0;
 
 /// The bars where each part starts.
 const VERSE: i64 = 4;
@@ -24,9 +26,6 @@ const LIFT_2: i64 = 44;
 const DROP_2: i64 = 48;
 const HOME: i64 = 64;
 const END: i64 = 72;
-
-/// How far above e major's relative f minor the recorded sounds are tuned.
-const TUNED: f32 = -4.0;
 
 /// The drop: amaj9, b, g#m7, c#m9, amaj9, b, emaj9, and a g#7 that wants c#m
 /// but falls back to a.
@@ -240,12 +239,11 @@ fn answered(up: i8, vel: f32) -> Vec<Note> {
 }
 
 /// Builds the song.
-pub fn song() -> Demo {
+pub fn demo() -> Demo {
     let mut doc = Document::new(43);
     let mut b = B { ops: Vec::new(), ids: 0x2000, plays: Vec::new(), clocks: Vec::new(), lanes: Vec::new() };
     let mut sounds = sat_disk::Pool::new();
-    let bar = 240.0 / BPM;
-    let snd = showcase_sounds::tuned(bar, TUNED);
+    let snd = demo_sounds::of_song();
     let mut pool = |b: &mut B, id: u128, name: &str, s: &sat_disk::Sample| -> AudioId {
         let f = sounds.add_with_id(AudioId::from_u128(0x1000 + id), name, s.clone());
         b.ops.push(Op::AddAudio { file: f.clone() });
@@ -254,7 +252,7 @@ pub fn song() -> Demo {
     let club: Vec<(&str, AudioId)> =
         snd.club.iter().enumerate().map(|(i, (name, s))| (*name, pool(&mut b, 0xa0 + i as u128, name, s))).collect();
     let drum = |name: &str| club.iter().find(|c| c.0 == name).expect("a drum").1;
-    let crash = pool(&mut b, 0xbf, "crash", &showcase_sounds::hit("crash"));
+    let crash = pool(&mut b, 0xbf, "crash", &demo_sounds::hit("crash"));
     let human: Chain = &[(GROOVE, &[("random", 0.08)]), (VELOCITY, &[("random", 0.2)])];
 
     // ---- drums: half time, one clap to a bar
@@ -311,7 +309,10 @@ pub fn song() -> Demo {
         back.chain(last.iter().map(|(s, p, v)| n(*s, 1, *p, *v * soft))).collect()
     };
     let wood = |soft: f32| -> Vec<Note> { (0..4).map(|i| n(i * 16 + 8, 1, 37, soft)).collect() };
-    let quiet = [wood(0.9), hats(0, 64, 32, 0.4, 0.55), hats(30, 2, 3, 0.3, 0.5), hats(60, 2, 4, 0.3, 0.6)].concat();
+    // eighths that swell, two of them split
+    let mut steady = hats(0, 64, 32, 0.4, 0.55);
+    steady.retain(|x| ![Ticks::sixteenths(30), Ticks::sixteenths(60)].contains(&x.start));
+    let quiet = [wood(0.9), steady, hats(30, 2, 3, 0.3, 0.5), hats(60, 2, 4, 0.3, 0.6)].concat();
     b.drawn(&on, &hand, "kit, soft", 0, 4, quiet, &[(VERSE, 8), (40, 4), (HOME, 4)]);
     let main = [claps(1.0, &[(30, 46, 0.7), (39, 40, 0.4), (61, 40, 0.45)]), busy(0.9)].concat();
     let t_main = b.drawn(&on, &hand, "kit", 0, 4, main, &[(DROP, 12), (DROP_2, 12)]);
@@ -344,7 +345,10 @@ pub fn song() -> Demo {
     let bass_on = b.patch(bass, src, ins, BASS);
     let under = b.roll(&bass_on);
     let lazy = [(0, 5, 0, 0.9), (10, 3, 0, 0.8), (14, 2, 12, 0.6), (16, 5, 0, 0.9), (27, 2, 7, 0.65), (29, 3, 12, 0.7)];
-    b.drawn(&bass_on, &under, "lazy", 1, 8, line(&DUSK_ROOTS, &lazy), &[(VERSE, 8)]);
+    let mut lazy = line(&DUSK_ROOTS, &lazy);
+    // (swung, its last note would hang over the region's end)
+    lazy.last_mut().expect("notes").len = Ticks::sixteenths(2);
+    b.drawn(&bass_on, &under, "lazy", 1, 8, lazy, &[(VERSE, 8)]);
     let bounce = [
         (0, 3, 0, 1.0),
         (3, 1, 12, 0.6),
@@ -799,6 +803,9 @@ pub fn song() -> Demo {
             (FX_FILTER, &above(350.0)),
             (COMP, &easy),
             (COMP, &behind),
+            // to look at in the panel, which opens on this track
+            (SCOPE, &[]),
+            (SPECTRUM, &[]),
         ],
     );
     b.ducked_by(&doc, arp, arp_fx[3], KICK);

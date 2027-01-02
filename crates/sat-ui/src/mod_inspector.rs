@@ -241,7 +241,7 @@ mod tests {
     #[test]
     fn a_knob_lists_what_moves_it_and_a_source_what_it_moves() {
         let demo = crate::demo::demo();
-        let track = demo.doc.clips[&demo.selected].track;
+        let track = demo.doc.tracks.values().find(|t| t.name == "pads").unwrap().id;
         let zone = demo.doc.tracks[&track].instrument_zone.unwrap();
         let find = |kind: &str| demo.doc.modules_on(zone).find(|m| m.kind == kind).map(|m| m.id).unwrap();
         let mut h = History::new(demo.doc.clone(), 4);

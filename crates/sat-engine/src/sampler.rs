@@ -16,6 +16,8 @@
 
 use std::sync::Arc;
 
+use sat_dsp::convolve::{self, Impulse};
+use sat_dsp::spaces::Space;
 use sat_dsp::{Adsr, AdsrParams, db_gain};
 
 use crate::instrument::MAX_PARAMS;
@@ -342,6 +344,94 @@ pub fn wavetable_of(sound: &Arc<Sample>) -> Option<Arc<sat_dsp::osc::Wavetable>>
     let t = sat_dsp::osc::Wavetable::from_samples(&sound.l).map(Arc::new);
     kept.push((Arc::downgrade(sound), t.clone()));
     t
+}
+
+fn space_of(s: &Sample) -> Space {
+    Space { rate: s.rate, l: s.l.clone(), r: s.r.clone() }
+}
+
+/// What a convolution answers with: the built-in space `space`, or `own` in
+/// its place, for a schedule at `rate` (see [`Impulse::new`]). The last ones
+/// made are kept, as a project is compiled on every edit.
+pub fn impulse_of(space: usize, own: Option<&Arc<Sample>>, rate: f32, size: f32, backwards: bool) -> Arc<Impulse> {
+    type Key = (usize, usize, u32, u32, bool);
+    type Kept = Vec<(Key, std::sync::Weak<Sample>, Arc<Impulse>)>;
+    const MOST: usize = 12;
+    static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(Vec::new());
+    let key = (
+        own.map_or(space, |_| usize::MAX),
+        own.map_or(0, |s| Arc::as_ptr(s) as usize),
+        rate.to_bits(),
+        size.to_bits(),
+        backwards,
+    );
+    let find = |kept: &mut Kept| {
+        kept.retain(|(k, s, _)| k.1 == 0 || s.strong_count() > 0);
+        let i = kept.iter().position(|(k, _, _)| *k == key)?;
+        // the last one used stands last
+        let it = kept.remove(i);
+        kept.push(it);
+        Some(kept[kept.len() - 1].2.clone())
+    };
+    let lock = || KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(i) = find(&mut lock()) {
+        return i;
+    }
+    let made = Arc::new(match own {
+        Some(s) => Impulse::new(&space_of(s), rate, size, backwards),
+        None => Impulse::new(&Space::built_in(space), rate, size, backwards),
+    });
+    let mut kept = lock();
+    if kept.len() >= MOST {
+        kept.remove(0);
+    }
+    kept.push((key, own.map_or_else(std::sync::Weak::new, Arc::downgrade), made.clone()));
+    made
+}
+
+/// A space's outline, for a picture of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shape {
+    /// The peaks of its two channels over equal stretches, its loudest at 1.
+    pub levels: Vec<(f32, f32)>,
+    /// How long it is, in seconds.
+    pub secs: f32,
+    /// Seconds in which it falls by 60 dB.
+    pub fall: f32,
+}
+
+/// The outline of the built-in space `space`, or of `own` in its place,
+/// kept while it is looked at.
+pub fn shape_of(space: usize, own: Option<&Arc<Sample>>) -> Arc<Shape> {
+    const COLS: usize = 96;
+    const MOST: usize = 32;
+    type Kept = Vec<((usize, usize), std::sync::Weak<Sample>, Arc<Shape>)>;
+    static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(Vec::new());
+    let key = (own.map_or(space, |_| usize::MAX), own.map_or(0, |s| Arc::as_ptr(s) as usize));
+    let mut kept = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    kept.retain(|(k, s, _)| k.1 == 0 || s.strong_count() > 0);
+    if let Some((_, _, s)) = kept.iter().find(|(k, _, _)| *k == key) {
+        return s.clone();
+    }
+    let space = match own {
+        Some(s) => Arc::new(space_of(s)),
+        None => Space::built_in(space),
+    };
+    let (l, r) = convolve::prepared(&space, space.rate, 1.0, false);
+    let n = l.len().div_ceil(COLS).max(1);
+    let peaks = |x: &[f32]| x.chunks(n).map(|c| c.iter().fold(0.0f32, |m, x| m.max(x.abs()))).collect::<Vec<_>>();
+    let (pl, pr) = (peaks(&l), peaks(&r));
+    let top = pl.iter().chain(&pr).fold(1e-9f32, |m, x| m.max(*x));
+    let made = Arc::new(Shape {
+        levels: pl.iter().zip(&pr).map(|(l, r)| (l / top, r / top)).collect(),
+        secs: l.len() as f32 / space.rate.max(1.0),
+        fall: convolve::fall(&l, &r, space.rate.max(1.0), false),
+    });
+    if kept.len() >= MOST {
+        kept.remove(0);
+    }
+    kept.push((key, own.map_or_else(std::sync::Weak::new, Arc::downgrade), made.clone()));
+    made
 }
 
 #[cfg(test)]
