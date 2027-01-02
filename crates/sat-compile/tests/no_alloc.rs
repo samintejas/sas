@@ -145,6 +145,10 @@ fn instrument_patches_drums_and_samplers_do_not_allocate() {
     let mut ops = vec![op, Op::AddAudio { file }, Op::SetModuleAudio { module: smp, audio: Some(audio) }];
     ins::plug_in(s.h.doc(), &mut ops);
     s.h.apply("sampler", ops).unwrap();
+    // a cloud of the same sound in the bass's voices
+    let (cloud, op) = sat_modules::add_module(s.h.doc(), grid, ins::GRANULAR, (200.0, 1500.0));
+    let own = Op::SetModuleAudio { module: cloud, audio: Some(audio) };
+    s.h.apply("cloud", [op, own, cable(cloud, "out", osc[0], "pos")]).unwrap();
     // an 808 beside the bass's voices, and another and a drum rack in them
     let mut ops = Vec::new();
     for (kind, port) in [(ins::BASS_808, None), (ins::BASS_808, Some("carrier")), (ins::DRUM_RACK, Some("in"))] {
@@ -196,11 +200,11 @@ fn instrument_patches_drums_and_samplers_do_not_allocate() {
     // and a full fx chain on the bass
     let fx_grid = s.h.doc().tracks[&s.bass].fx_zones[0];
     use sat_modules::fx;
-    for k in [fx::EQ, fx::COMP, fx::DRIVE, fx::FX_FILTER, fx::DELAY, fx::REVERB, fx::LIMITER] {
+    for k in [fx::EQ, fx::COMP, fx::DRIVE, fx::FX_FILTER, fx::DELAY, fx::REVERB, fx::CONVOLUTION, fx::LIMITER] {
         let (_, ops) = fx::insert(s.h.doc(), fx_grid, k);
         s.h.apply("fx", ops).unwrap();
     }
-    assert_eq!(sat_compile::build_fx(s.h.doc(), fx_grid).unwrap().0.len(), 9);
+    assert_eq!(sat_compile::build_fx(s.h.doc(), fx_grid).unwrap().0.len(), 10);
     // an arp on the bass's notes, with an lfo on two of its knobs
     let src = s.h.doc().tracks[&s.bass].source_zone.unwrap();
     let roll = sat_modules::clip_sources(s.h.doc(), s.bass_clip)[0];
@@ -224,6 +228,11 @@ fn instrument_patches_drums_and_samplers_do_not_allocate() {
     // a knob change that recompiles (a new cable) swaps in a schedule that adopts the voices
     let ops = sat_modules::patch(s.h.doc(), &PortRef::new(arp, "vel"), &PortRef::new(ids[0], "fm"), None).unwrap();
     s.h.apply("patch", ops).unwrap();
+    // and into another space: the old one rings out beside it
+    let conv = s.h.doc().modules_on(fx_grid).find(|m| m.kind == fx::CONVOLUTION).unwrap().id;
+    let size = ParamTarget::Module { module: conv, param: "size".into() };
+    assert!(sat_modules::shapes_notes(s.h.doc(), &size));
+    s.h.apply("size", [Op::SetValue { target: size, value: 1.5 }]).unwrap();
     let next = Box::new(sat_compile::compile_with(s.h.doc(), SR, BLOCK, &sounds).unwrap().schedule);
     let mut l = vec![0.0f32; BLOCK];
     let mut r = vec![0.0f32; BLOCK];

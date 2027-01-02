@@ -156,7 +156,7 @@ that plays a WAV repitched from its root note (gate, one shot or loop, with a
 start point, a crossfaded loop point and an envelope); every
 track's fx grid (eq, comp with side chain, gate with key input, drive,
 crush, filter, chorus, flanger, phaser, tremolo/auto-pan, ring mod, delay,
-reverb, utility, limiter, split and mix) runs between its sound and its strip, buses and the
+reverb, convolution, utility, limiter, split and mix) runs between its sound and its strip, buses and the
 master included. The way into the effects ("in") takes one cable, as every audio
 input does: a second sound cabled or added there brings a mix (up to eight
 inputs, a level each) in front of it, and the next ones open inputs on that
@@ -268,7 +268,9 @@ audio device and feeds live per-track meters.
 Sound design: next to the vco (which has pulse width and a hard sync input)
 the voice patch has a wavetable oscillator (eight built-in tables, or a WAV of
 your own dropped on it, with a position to sweep and its own unison), a
-unison oscillator (a stack of detuned voices spread in stereo), an fm
+granular oscillator (any recording as a cloud of short grains, where it is
+read, how fast and at what pitch apart, so it can stand still), a unison
+oscillator (a stack of detuned voices spread in stereo), an fm
 operator (ratio, feedback, an amp input for its envelope) and a plucked
 string that can also be driven by audio; noise comes in colours. All are band
 limited.

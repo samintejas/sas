@@ -57,6 +57,7 @@ pub const MODULES: [(&str, &[&str]); 8] = {
             "instruments",
             &[
                 i::WAVETABLE,
+                i::GRANULAR,
                 i::VCO,
                 i::UNISON,
                 i::FM_OP,
@@ -127,6 +128,7 @@ pub const MODULES: [(&str, &[&str]); 8] = {
                 fx::FILTER_DELAY,
                 fx::REVERB,
                 fx::HALL,
+                fx::CONVOLUTION,
                 fx::CHORUS,
                 fx::FLANGER,
                 fx::PHASER,

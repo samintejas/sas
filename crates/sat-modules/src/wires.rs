@@ -65,7 +65,8 @@ pub fn takes_notes(kind: &str) -> bool {
 /// nothing says otherwise.
 fn wants(kind: &str, port: &str) -> Option<Sig> {
     use instrument::*;
-    let pitched = [VCO, WAVETABLE, UNISON, FM_OP, STRING, FILTER, LADDER, NOTE_SPLIT].contains(&kind) || plays(kind);
+    let pitched =
+        [VCO, WAVETABLE, GRANULAR, UNISON, FM_OP, STRING, FILTER, LADDER, NOTE_SPLIT].contains(&kind) || plays(kind);
     match port {
         "pitch" if pitched => Some(Sig::Pitch),
         "gate" if takes_notes(kind) => Some(Sig::Gate),

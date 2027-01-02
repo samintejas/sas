@@ -1632,7 +1632,10 @@ impl App {
             .grid
             .selected
             .filter(|id| {
-                doc.modules.get(id).is_some_and(|m| m.zone == grid && sat_modules::instrument::takes_sound(&m.kind))
+                // (a convolution is among the track's effects)
+                let track = |z| doc.zones.get(&z).map(|z| z.track);
+                let here = |m: &sat_doc::Module| m.zone == grid || track(m.zone) == track(grid);
+                doc.modules.get(id).is_some_and(|m| here(m) && sat_modules::instrument::takes_sound(&m.kind))
             })
             .or_else(|| doc.modules_on(grid).find(|m| m.kind == sat_modules::instrument::SAMPLER).map(|m| m.id));
         self.load_sound(target, grid, path);
@@ -1875,12 +1878,10 @@ impl App {
         if doc.modules.get(&module).is_some_and(|m| !m.slices.is_empty()) {
             ops.push(Op::SetModuleSlices { module, slices: Default::default() });
         }
-        // a wavetable oscillator reads its own sound from now on
-        if doc.modules.get(&module).is_some_and(|m| m.kind == sat_modules::instrument::WAVETABLE) {
-            ops.push(Op::SetValue {
-                target: ParamTarget::Module { module, param: sat_modules::instrument::TABLE.into() },
-                value: sat_modules::instrument::OWN_TABLE as f32,
-            });
+        // a wavetable or a convolution reads its own sound from now on
+        let own = doc.modules.get(&module).and_then(|m| sat_modules::instrument::own_sound(&m.kind));
+        if let Some((param, own)) = own {
+            ops.push(Op::SetValue { target: ParamTarget::Module { module, param: param.into() }, value: own as f32 });
         }
         eprintln!("loaded {} ({} frames at {} Hz)", file.name, file.frames, file.rate);
         self.edit("load sound", ops);

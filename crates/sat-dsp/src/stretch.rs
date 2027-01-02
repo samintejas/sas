@@ -325,7 +325,7 @@ const TAPS: usize = 32;
 const PHASES: usize = 512;
 
 /// `len` samples of a sound read every `k` frames from its start.
-fn resample(l: &[f32], r: &[f32], k: f64, len: usize) -> (Vec<f32>, Vec<f32>) {
+pub(crate) fn resample(l: &[f32], r: &[f32], k: f64, len: usize) -> (Vec<f32>, Vec<f32>) {
     let half = TAPS as f64 / 2.0;
     // read faster than one frame at a time, the top would fold back
     let cut = (1.0 / k).min(1.0) * 0.97;

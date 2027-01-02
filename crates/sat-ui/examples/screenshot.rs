@@ -1069,6 +1069,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for k in kinds {
             let (id, op) = sat_modules::add_module(h.doc(), zone, k, (x, y));
             h.apply("add", [op]).unwrap();
+            // a sound to show on those that play one
+            if let Some(a) = h.doc().audio.keys().next().copied()
+                && k == sat_modules::instrument::GRANULAR
+            {
+                h.apply("sound", [sat_doc::Op::SetModuleAudio { module: id, audio: Some(a) }]).unwrap();
+            }
             let m = h.doc().modules[&id].clone();
             if x + sat_ui::patch::card_w(&m) as f32 > 1330.0 {
                 (x, y, col_h) = (0.0, y + col_h + 16.0, 0.0);

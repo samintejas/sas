@@ -734,6 +734,7 @@ fn vkind(kind: &str) -> Option<VKind> {
     Some(match kind {
         ins::VCO => VKind::Vco,
         ins::WAVETABLE => VKind::Wavetable,
+        ins::GRANULAR => VKind::Grains,
         ins::UNISON => VKind::Unison,
         ins::FM_OP => VKind::FmOp,
         ins::STRING => VKind::Pluck,
@@ -955,6 +956,16 @@ fn tables(doc: &Document, slots: &[ModuleId], sounds: &Sounds) -> Vec<(u16, Arc<
         .filter_map(|(i, id)| Some((i as u16, doc.modules.get(id).filter(|m| m.kind == ins::WAVETABLE)?)))
         .filter_map(|(i, m)| Some((i, table(m)?)))
         .collect()
+}
+
+/// The sounds of the granular modules in `slots` (silent until they have
+/// one).
+fn grain_sounds(doc: &Document, slots: &[ModuleId], sounds: &Sounds) -> Vec<(u16, Arc<Sample>)> {
+    let sound = |id| {
+        let m: &Module = doc.modules.get(id).filter(|m| m.kind == ins::GRANULAR)?;
+        sounds.get(&m.audio?).cloned()
+    };
+    slots.iter().enumerate().filter_map(|(i, id)| Some((i as u16, sound(id)?))).collect()
 }
 
 /// What a track's patch sends across to its fx zone: the instrument
@@ -1414,6 +1425,7 @@ fn build_patch_of(doc: &Document, grid: ZoneId, link: &Link, voice: bool) -> Opt
         sends,
         buses,
         tables: Vec::new(),
+        sounds: Vec::new(),
         curves: Arc::from([]),
         ports,
         probes: None,
@@ -1440,6 +1452,7 @@ fn fx_kind(kind: &str) -> Option<FxKind> {
         f::DELAY => FxKind::Delay,
         f::REVERB => FxKind::Reverb,
         f::HALL => FxKind::Hall,
+        f::CONVOLUTION => FxKind::Convolution,
         f::FILTER_DELAY => FxKind::FilterDelay,
         f::DRIVE => FxKind::Drive,
         f::LIMITER => FxKind::Limiter,
@@ -1465,6 +1478,18 @@ fn fx_kind(kind: &str) -> Option<FxKind> {
         k if f::shows_audio(k) => FxKind::Watch,
         _ => return None,
     })
+}
+
+/// What convolution `m` answers with at `rate`; `None` for other modules,
+/// and when its own sound is not there.
+fn impulse(m: &Module, doc: &Document, sounds: &Sounds, rate: f32) -> Option<Arc<sat_dsp::convolve::Impulse>> {
+    if m.kind != sat_modules::fx::CONVOLUTION {
+        return None;
+    }
+    let v = param_values(doc, m);
+    let space = v[0].round().max(0.0) as usize;
+    let own = if space >= sat_modules::fx::OWN_SPACE { Some(sounds.get(&m.audio?)?) } else { None };
+    Some(sat_engine::impulse_of(space, own, rate, v[1], v[7] > 0.5))
 }
 
 /// Which input of its fx module `p` is, if it is heard.
@@ -1711,6 +1736,7 @@ fn build_instrument(
     let beside_ids: Vec<ModuleId> = beside.iter().map(|m| m.id).collect();
     if let Some(mut built) = build_patch_linked(doc, g, link) {
         built.patch.tables = tables(doc, &built.slots, sounds);
+        built.patch.sounds = grain_sounds(doc, &built.slots, sounds);
         let Built { patch, slots, .. } = &mut built;
         let mut at: Places = places(slots, false).collect();
         let mut targets = module_targets(doc, slots);
@@ -1928,6 +1954,7 @@ fn control(
     let hears = heard(Some(&built));
     let Built { patch, slots, .. } = &mut built;
     patch.tables = tables(doc, slots, sounds);
+    patch.sounds = grain_sounds(doc, slots, sounds);
     // nothing reads a control patch's live knob values
     patch.tap = None;
     patch.exports.clear();
@@ -2955,6 +2982,9 @@ fn compile_inner(
                 for (slot, m) in slots.iter().enumerate() {
                     if let Some(w) = fx.watch(slot) {
                         watches.insert(*m, w.clone());
+                    }
+                    if let Some(i) = impulse(&doc.modules[m], doc, sounds, sample_rate as f32) {
+                        fx.set_impulse(slot, i);
                     }
                     if doc.modules[m].kind == sat_modules::fx::PLUGIN
                         && let Some(p) = plugins.processor(*m)
