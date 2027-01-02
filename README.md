@@ -1,5 +1,9 @@
-<!-- LOGO: when it is final, put it here in place of the heading, with "Signals" as its alt text. -->
-# Signals
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/signals-on-dark.svg">
+    <img alt="Signals" src="assets/logo/signals-on-light.svg" width="420">
+  </picture>
+</h1>
 
 **Make whole songs, and watch every sound take shape.**
 
