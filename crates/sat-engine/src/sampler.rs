@@ -426,7 +426,11 @@ mod tests {
     }
 
     fn params(mode: f32) -> [f32; MAX_PARAMS] {
-        [0.0, 60.0, 0.0, 0.0, mode, 0.001, 0.01, 0.0, 0.0, 0.0]
+        {
+            let mut p = [0.0; MAX_PARAMS];
+            (p[1], p[4], p[5], p[6]) = (60.0, mode, 0.001, 0.01);
+            p
+        }
     }
 
     fn render(i: &mut Instrument, frames: usize) -> Vec<f32> {

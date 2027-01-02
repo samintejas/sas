@@ -96,6 +96,10 @@ pub enum Graph {
     Bass,
     /// A delay's echoes over time.
     Echoes,
+    /// A guitar's strings, where they are picked and where they are heard.
+    Strings,
+    /// The tone of an amplifier and its cabinet.
+    Amp,
     /// A reverb's tail over time.
     Tail,
     /// What a convolution answers to a click; dragging shortens its tail.
@@ -213,12 +217,14 @@ pub fn graph_of(kind: &str) -> Option<Graph> {
         ins::FOLD => Graph::Fold,
         ins::LFO | fx::FX_LFO => Graph::Lfo,
         ins::BASS_808 => Graph::Bass,
+        ins::GUITAR => Graph::Strings,
         ins::WAVETABLE => Graph::Table,
         ins::SAMPLER => Graph::Sound,
         fx::EQ => Graph::Eq,
         fx::COMP => Graph::Comp,
         fx::GATE => Graph::Gate,
         fx::DRIVE => Graph::Drive,
+        fx::AMP => Graph::Amp,
         fx::CRUSH => Graph::Crush,
         fx::CHORUS => Graph::Chorus,
         fx::FLANGER => Graph::Comb,
@@ -400,6 +406,25 @@ fn euclid_face(x0: f64, x1: f64, y: f64) -> Vec<Control> {
     out
 }
 
+/// Knobs in a row of a guitar, and the height of its strings.
+const GUITAR_ROW: usize = 7;
+const STRINGS_H: f64 = 66.0;
+
+/// A guitar's face: its strings, what it is and how it is played, then two
+/// rows of knobs.
+fn guitar_face(x0: f64, x1: f64, y: f64) -> Vec<Control> {
+    use sat_modules::instrument::GUITAR;
+    let parts = parts(GUITAR, 0);
+    let mut out = vec![Control { ctl: Ctl::Graph(Graph::Strings), key: "", rect: Rect::new(x0, y, x1, y + STRINGS_H) }];
+    let y = y + STRINGS_H + GAP;
+    left_controls(&mut out, &parts, x0, y, SEG_H);
+    for (i, row) in parts.knobs.chunks(GUITAR_ROW).enumerate() {
+        let w = (x1 - x0) / GUITAR_ROW as f64 * row.len() as f64;
+        knob_row(&mut out, row, x0, x0 + w, y + SEG_H + GAP + KNOB_ROW_H * i as f64, false);
+    }
+    out
+}
+
 /// An lfo's face, one row high: its wave over the toggles, then its knobs.
 fn lfo_face(x0: f64, x1: f64, y: f64) -> Vec<Control> {
     let w = 100.0;
@@ -481,6 +506,7 @@ fn width_of(kind: &str, n: usize) -> f64 {
         GROOVE => return 352.0,
         ins::WAVETABLE | sat_modules::fx::CONVOLUTION => return SOUND_W + 8.0 + CELL * 4.0,
         ins::SAMPLER => return SOUND_W + 8.0 + CELL * 5.0,
+        ins::GUITAR => return parts(kind, n).flat().max(CELL * GUITAR_ROW as f64),
         ins::LFO | sat_modules::fx::FX_LFO => return 108.0 + CELL * 2.0,
         sat_modules::EUCLID => return FULL + GAP + CELL * 5.0,
         sat_modules::PIANO_ROLL => return 232.0,
@@ -509,6 +535,7 @@ fn height_of(kind: &str, n: usize) -> f64 {
         }
         SCALE => return KEYS_H + 66.0,
         GROOVE => return STEPS_H + KNOB_ROW_H + 8.0,
+        sat_modules::instrument::GUITAR => return STRINGS_H + SEG_H + 2.0 * (GAP + KNOB_ROW_H) + 6.0,
         sat_modules::instrument::LFO | sat_modules::fx::FX_LFO => return KNOB_ROW_H + 6.0,
         _ => {}
     }
@@ -559,6 +586,7 @@ fn layout_of(kind: &str, n: usize, x0: f64, x1: f64, y: f64) -> Vec<Control> {
         GROOVE => return groove_face(x0, x1, y),
         ins::WAVETABLE | ins::SAMPLER | sat_modules::fx::CONVOLUTION => return sound_face(kind, x0, x1, y),
         ins::LFO | sat_modules::fx::FX_LFO => return lfo_face(x0, x1, y),
+        ins::GUITAR => return guitar_face(x0, x1, y),
         sat_modules::EUCLID => return euclid_face(x0, x1, y),
         _ => {}
     }

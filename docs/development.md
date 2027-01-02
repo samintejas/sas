@@ -53,6 +53,14 @@ cargo run -p sat-compile --example render_reference -- reference_song.wav
 
 renders the reference song that the golden tests null-test against.
 
+```sh
+cargo run --release -p sat-compile --example guitars -- <folder>
+```
+
+plays phrases on the modelled guitar (`sat_dsp::guitar`) through the amplifier
+(`sat_dsp::amp`) and writes a WAV of each. How long the guitar's partials ring
+and how its lows and highs balance were set from recordings of real guitars.
+
 ## Running the app
 
 ```sh
@@ -82,7 +90,7 @@ the budget the demo set takes, per callback size:
 |---|---|---|
 | `sat-time` | ticks (960 PPQ), tempo map with step and linear ramps, meter map, quantisation | done |
 | `sat-doc` | entities, `Op` reducer, transactions, undo with gestures, project bundle | done |
-| `sat-dsp` | oscillators (polyBLEP), state-variable filter, ADSR, noise, drum voices, gain and pan laws, biquads, eq, compressor, delay, reverb, saturation, limiter, time stretching and pitch shifting, notes from audio | in progress |
+| `sat-dsp` | oscillators (polyBLEP), state-variable filter, ADSR, noise, drum voices, a modelled guitar, a guitar amplifier and cabinet, gain and pan laws, biquads, eq, compressor, delay, reverb, saturation, limiter, time stretching and pitch shifting, notes from audio | in progress |
 | `sat-engine` | flat schedule, mixer strips, test synth, patchable voice instrument, drum synth, sampler, audio region playback with fades and crossfades, session region launching, fx chains, automation, loop, lock-free commands, schedule swap with state carry-over, offline render | done (single-threaded) |
 | `sat-compile` | document → schedule: track tree, solo, sends, placements and looping regions, audio region comps, instrument patches, samplers and fx chains from their grids, live parameter mapping, offline render with tail, stems | done |
 | `sat-disk` | WAV import and export (hound), the open project's pool of decoded sounds, writing sounds into the bundle, waveform peaks | in progress |

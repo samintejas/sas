@@ -92,6 +92,13 @@ pub fn handles(doc: &Document, m: &Module, g: Graph, rect: Rect) -> Vec<Handle> 
         Graph::Fan => h(at(0.5 + 0.5 * p("detune"), 0.5), Some("detune"), Some("width")),
         Graph::Fm => h(at(p("feedback"), p("fm")), Some("feedback"), Some("fm")),
         Graph::Pluck => h(at(v("pick"), 0.5 + 0.38 * p("pluck")), Some("pick"), Some("pluck")),
+        // the bridge is on the left, the middle of the strings on the right
+        Graph::Strings => h(at(v("pos") * 2.0, 0.1 + 0.8 * p("pick")), Some("pos"), Some("pick")),
+        Graph::Amp => vec![
+            Handle { at: Point::new(hz_x(r, 90.0), r.center().y), x: None, y: Some("bass") },
+            Handle { at: Point::new(hz_x(r, 600.0), r.center().y), x: None, y: Some("mid") },
+            Handle { at: Point::new(hz_x(r, 3000.0), r.center().y), x: None, y: Some("treble") },
+        ],
         Graph::Fold => h(at(0.5, 0.5), Some("bias"), Some("fold")),
         Graph::Drive => h(at(0.5, 0.5), Some("bias"), Some("drive")),
         Graph::Crush => h(at(p("rate"), p("bits")), Some("rate"), Some("bits")),
@@ -497,6 +504,53 @@ fn paint(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, full: Rect, 
             p.polyline(&[at(0.0, 0.5), at(pick, 0.5 + pull), at(1.0, 0.5)], 1.8, accent);
             let w = r.width() * pos(doc, m, "decay");
             p.rect(Rect::new(r.x0, full.y1 - 3.0, r.x0 + w, full.y1 - 1.0), accent.alpha(0.6));
+        }
+        Graph::Strings => {
+            let kind = v("type").round() as usize;
+            let x = |share: f64| r.x0 + r.width() * share * 2.0;
+            let hear = 0.25 - 0.19 * v("pickup");
+            // what hears them: a pickup, or the hole in the wood
+            if kind == 1 || kind == 2 {
+                p.circle_stroke(Point::new(x(0.3), r.center().y), r.height() * 0.5, 1.4, th.tint(40));
+                p.circle(Point::new(x(hear), full.y0 + 5.0), 2.5, c.accent_warning);
+            } else {
+                let w = if kind == 3 { 9.0 } else { 7.0 };
+                let bar = Rect::new(x(hear) - w, full.y0 + 4.0, x(hear) + w, full.y1 - 4.0);
+                p.rect(bar, th.tint(20));
+                p.vline(x(hear), bar.y0, bar.y1, c.accent_warning);
+            }
+            // the strings, pulled where they are picked
+            let n = if kind == 3 { 4 } else { 6 };
+            let pick = v("pos") * 2.0;
+            for i in 0..n {
+                let y = r.y1 - r.height() * (i as f64 + 0.5) / n as f64;
+                let thick = (if kind == 3 { 2.6 } else { 1.9 }) - 1.1 * i as f64 / n as f64;
+                let at = |x: f64, y: f64| Point::new(r.x0 + r.width() * x, y);
+                p.polyline(&[at(0.0, y), at(pick, y - 2.5), at(1.0, y)], thick, accent.alpha(0.85));
+                // how much the palm covers
+                let palm = 0.3 * pos(doc, m, "mute");
+                if palm > 0.0 {
+                    p.line(at(0.0, y), at(palm, y), thick + 1.5, c.text_secondary);
+                }
+            }
+            p.vline(r.x0, full.y0, full.y1, th.tint(50));
+        }
+        Graph::Amp => {
+            hz_grid(p, th, full, r);
+            mid_line(p);
+            let hz: Vec<f32> = (0..=96).map(|i| (20.0 * 1000f64.powf(i as f64 / 96.0)) as f32).collect();
+            let knobs: Vec<f32> = sat_modules::params_of(&m.kind).iter().map(|s| value(doc, m, s.key)).collect();
+            let tone = sat_dsp::amp::Amp::tone(&knobs, &hz);
+            let pts: Vec<Point> = tone
+                .iter()
+                .zip(&hz)
+                .map(|(db, hz)| {
+                    let y = (f64::from(*db) / 24.0).clamp(-1.0, 1.0);
+                    Point::new(hz_x(r, f64::from(*hz)), r.center().y - r.height() * 0.5 * y)
+                })
+                .collect();
+            fill(p, &pts, r.y1, soft);
+            p.polyline(&pts, 1.8, accent);
         }
         Graph::Vowel => {
             quarters(p);

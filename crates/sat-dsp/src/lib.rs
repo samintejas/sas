@@ -6,12 +6,14 @@
 
 #![warn(missing_docs)]
 
+pub mod amp;
 pub mod bass808;
 pub mod color;
 pub mod convolve;
 pub mod drums;
 pub mod fft;
 pub mod fx;
+pub mod guitar;
 pub mod loudness;
 pub mod osc;
 pub mod pitch;
