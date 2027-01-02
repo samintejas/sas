@@ -3,8 +3,6 @@
 //! `cargo run --release -p sat-ui --example demo_mix <out dir> [<from>..<to>] [track]...`
 //! (from and to in bars; `all` is every track that plays).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use sat_doc::{Op, TrackFlag, TrackKind, apply, sat_time::Ticks};
 use sat_ui::demo::bars;
 
@@ -13,7 +11,15 @@ fn main() {
     assert!(!args.is_empty(), "an output folder");
     let dir = std::path::PathBuf::from(args.remove(0));
     std::fs::create_dir_all(&dir).unwrap();
-    let d = sat_ui::demo::demo();
+    let d = if std::env::var_os("SAT_SHOWCASE").is_some() { sat_ui::showcase::song() } else { sat_ui::demo::demo() };
+    let c = sat_compile::compile_with(&d.doc, 48_000.0, 1024, d.sounds.sounds()).unwrap();
+    let at: Vec<String> =
+        (0..=sat_compile::song_end(&d.doc).0 / bars(1).0).map(|b| c.sample(bars(b)).to_string()).collect();
+    std::fs::write(dir.join("bars.txt"), at.join(" ")).unwrap();
+    // the song as a project too, to open in the app
+    let bundle = dir.join("carrier.signals");
+    sat_doc::file::save_bundle(&bundle, &d.doc).unwrap();
+    sat_disk::write_sounds(&bundle, &d.doc, d.sounds.sounds()).unwrap();
     let (mut from, mut to) = (Ticks::ZERO, sat_compile::song_end(&d.doc));
     if let Some((a, b)) = args.first().and_then(|a| a.split_once("..")) {
         (from, to) = (bars(a.parse().expect("a bar")), bars(b.parse().expect("a bar")));
@@ -29,16 +35,12 @@ fn main() {
         apply(&mut doc, Op::SetTrackFlag { id: t.id, flag: TrackFlag::Solo, on: true }).unwrap();
         jobs.push((name, doc));
     }
-    let next = AtomicUsize::new(0);
-    std::thread::scope(|s| {
-        for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()) {
-            s.spawn(|| {
-                while let Some((name, doc)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let (l, r) = sat_compile::render_range(doc, d.sounds.sounds(), 48_000.0, from, to, false).unwrap();
-                    let sound = sat_disk::Sample { rate: 48_000.0, l, r };
-                    sat_disk::encode(&dir.join(format!("{name}.wav")), &sound).unwrap();
-                }
-            });
-        }
-    });
+    // one after the other: each render already uses every core
+    for (name, doc) in &jobs {
+        let (l, r) =
+            sat_compile::render_range(doc, d.sounds.sounds(), 48_000.0, from, to, to == sat_compile::song_end(&d.doc))
+                .unwrap();
+        let sound = sat_disk::Sample { rate: 48_000.0, l, r };
+        sat_disk::encode(&dir.join(format!("{name}.wav")), &sound).unwrap();
+    }
 }
