@@ -230,7 +230,7 @@ def build():
     keys, key_heads = markdown(keys, "keys")
     search += [[h, a, "Keys and mouse", ""] for h, a in key_heads]
     key_toc = "".join(f'<li><a href="#{a}">{esc(h)}</a></li>' for h, a in key_heads)
-    search += [["Get it running", "resources", "Resources", "install build download"], ["Credits", "credits", "Resources", "licence recordings"]]
+    search += [["Who can use it", "resources", "Resources", "access download vonnue closed source"], ["Credits", "credits", "Resources", "licence recordings"]]
 
     fill = {
         "home": home,
