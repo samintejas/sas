@@ -257,3 +257,47 @@ fn notes_are_copied_cut_pasted_and_duplicated() {
     app.undo(false);
     assert_eq!(starts(&app), [0, 1, 5]);
 }
+
+#[test]
+fn the_wheel_never_loses_the_song() {
+    let mut app = app();
+    let l = app.layout.clone().unwrap();
+    app.cursor = Point::new(l.timeline.x0 + 300.0, l.timeline.center().y);
+    for _ in 0..40 {
+        wheel(&mut app, SHIFT, 0.0, -4000.0);
+    }
+    let l = app.layout.clone().unwrap();
+    let end = sat_ui::arrange::song_span(app.history.doc()).1;
+    assert!(app.arrange.origin > Ticks::ZERO && l.x_of(end) > l.timeline.x0 + 100.0);
+    assert!(!l.clips.is_empty(), "the last regions are still there");
+    for _ in 0..40 {
+        wheel(&mut app, NONE, 0.0, -4000.0);
+    }
+    let l = app.layout.clone().unwrap();
+    let last = l.rows.last().unwrap();
+    assert!(app.arrange.scroll_y > 0.0 && last.y + last.h > l.timeline.center().y);
+    // one turn back moves at once: nothing was scrolled up out of sight
+    let y = last.y;
+    wheel(&mut app, NONE, 0.0, 30.0);
+    assert_eq!(app.layout.as_ref().unwrap().rows.last().unwrap().y, y + 30.0);
+}
+
+#[test]
+fn a_hidden_timeline_says_so_and_shows_again() {
+    let mut app = app();
+    let tool = |app: &App| {
+        let l = app.layout.as_ref().unwrap();
+        l.tools.iter().find(|(t, _)| *t == sat_ui::arrange::Tool::Timeline).unwrap().1.center()
+    };
+    assert!(app.layout.as_ref().unwrap().show_timeline.is_none());
+    app.cursor = tool(&app);
+    app.press();
+    app.released();
+    app.lay_out(SIZE.0, SIZE.1);
+    assert!(!app.arrange.timeline && app.layout.as_ref().unwrap().clips.is_empty());
+    app.cursor = app.layout.as_ref().unwrap().show_timeline.unwrap().center();
+    app.press();
+    app.released();
+    app.lay_out(SIZE.0, SIZE.1);
+    assert!(app.arrange.timeline && !app.layout.as_ref().unwrap().clips.is_empty());
+}

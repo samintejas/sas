@@ -1342,7 +1342,6 @@ impl App {
         let prefs = prefs::Prefs::load(prefs::Prefs { snap: arrange.snap, ..prefs::Prefs::defaults() });
         arrange.snap = prefs.snap;
         arrange.launcher = prefs.launcher;
-        arrange.timeline = prefs.timeline;
         let browse = browse::Browse::new(prefs.folders.clone());
         let mut app = App {
             project,
@@ -2336,6 +2335,7 @@ impl App {
         let mut scene = Scene::new();
         let drawn = shell::draw(&mut scene, &mut self.fonts, &self.theme, &frame, w, h);
         self.shell = Some(drawn.shell);
+        self.arrange.scroll_y = drawn.arrange.scroll_y;
         self.layout = Some(drawn.arrange);
         if let Some(m) = &drawn.mixer {
             self.mixer_scroll = self.mixer_scroll.min(m.max_scroll);
@@ -5298,7 +5298,8 @@ impl App {
                 let ppb = (px_per_bar * (0.012 * (self.cursor.y - press.y)).exp()).clamp(lo, hi);
                 let dx = (self.cursor.x - l.timeline.x0).max(0.0);
                 self.arrange.px_per_bar = ppb;
-                self.arrange.origin = Ticks((tick - dx * 3840.0 / ppb).max(0.0) as i64);
+                let (end, width) = (self.song_end(), l.timeline.width());
+                self.arrange.scroll_to(tick - dx * 3840.0 / ppb, end, width);
                 self.view_drag = Some(ViewDrag::Ruler { press, tick, px_per_bar, moved: true });
             }
         }
@@ -8136,7 +8137,6 @@ impl App {
             ui_scale: self.ui_scale,
             snap: self.arrange.snap,
             launcher: self.arrange.launcher,
-            timeline: self.arrange.timeline,
             note_len: self.note_len,
             stop_returns: self.stop_returns,
             buffer: self.buffer,
@@ -8605,6 +8605,13 @@ impl App {
         self.audio_layout.as_ref().map(|l| (l.wave, l.len.max(1) as f64))
     }
 
+    /// Where what there is to see in the timeline ends: the music, the loop
+    /// and the playhead.
+    fn song_end(&self) -> Ticks {
+        let doc = self.history.doc();
+        sat_ui::arrange::song_span(doc).1.max(doc.loop_range.end).max(self.playback.playhead())
+    }
+
     /// The wheel, the same everywhere: it scrolls, with shift sideways, with
     /// ctrl it zooms about the pointer, with alt it sizes rows.
     fn scroll(&mut self, dx: f64, dy: f64) {
@@ -8726,7 +8733,9 @@ impl App {
             self.arrange.launch_x = (self.arrange.launch_x - dx).clamp(0.0, (all - lr.width()).max(0.0));
         } else if dx.abs() > dy.abs() {
             let ticks_per_px = 3840.0 / self.arrange.px_per_bar;
-            self.arrange.origin = Ticks((self.arrange.origin.0 as f64 - dx * ticks_per_px).max(0.0) as i64);
+            let width = self.layout.as_ref().map_or(0.0, |l| l.timeline.width());
+            let to = self.arrange.origin.0 as f64 - dx * ticks_per_px;
+            self.arrange.scroll_to(to, self.song_end(), width);
         } else {
             self.arrange.scroll_y = (self.arrange.scroll_y - dy).max(0.0);
         }

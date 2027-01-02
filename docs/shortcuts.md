@@ -101,7 +101,7 @@ region editor and the patch.
 |---|---|
 | + track, above the headers | a menu: ready-made tracks (drums, bass, chords, melody), each with its sound, a first region in the scene at hand and its best knobs on macros; an empty track, a group, a return or a vca. The command palette has the ready-made ones too |
 | Ctrl+T | add a track below the selected one |
-| the toolbar's four boxes and rows | show the region launcher, the timeline, or both; hiding one of them shows the other |
+| the toolbar's four boxes and rows | show the region launcher, the timeline, or both; hiding one of them shows the other. The timeline always shows when the app starts |
 | launch, snap, − fit + in the toolbar | menus for what launches wait for and what edits snap to; zoom out, fit the whole song, zoom in |
 | the arrows left of the timeline | take that track, that group, that automation lane, or (at the top) the whole song back to the arrangement; an arrow shows only while something has left it for the launcher. Clicking the ruler only moves the playhead |
 | click a region, the ruler, a group's chevron | edit it in the piano roll, move the playhead, fold the group |

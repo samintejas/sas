@@ -180,6 +180,15 @@ impl ArrangeState {
         true
     }
 
+    /// Scrolls time to `origin`, as far right as leaves the last quarter or
+    /// more of a view `width` px wide past `end`: a wheel turned too far never
+    /// loses the song. A view already further right stays where it is.
+    pub fn scroll_to(&mut self, origin: f64, end: Ticks, width: f64) {
+        let view = width * (PPQ * 4) as f64 / self.px_per_bar;
+        let last = (end.0 as f64 - view / 4.0).max(self.origin.0 as f64);
+        self.origin = Ticks(origin.min(last).max(0.0) as i64);
+    }
+
     /// Zooms time by `k` (> 1 in) holding the tick at screen x `x` still,
     /// in a timeline whose left edge is at `x0`.
     pub fn zoom_at(&mut self, k: f64, x: f64, x0: f64) {
@@ -604,6 +613,12 @@ pub struct ArrangeLayout {
     pub add_scene: Option<Rect>,
     /// The launcher's "stop all" button, in the ruler band.
     pub stop_all: Option<Rect>,
+    /// The vertical scroll it was laid out at: the state's, as far as there
+    /// are rows.
+    pub scroll_y: f64,
+    /// Without the timeline: what stands in the space beside the launcher,
+    /// a button that brings the timeline back.
+    pub show_timeline: Option<Rect>,
     origin: Ticks,
     px_per_tick: f64,
 }
@@ -700,6 +715,8 @@ pub fn tools(bounds: Rect, launcher: bool, timeline: bool) -> Vec<(Tool, Rect)> 
 pub const SLOT_W: f64 = 84.0;
 /// Widest a scene column gets when the launcher has the view to itself.
 pub const SLOT_W_MAX: f64 = 220.0;
+/// Width of the button that brings a hidden timeline back.
+const SHOW_W: f64 = 124.0;
 /// Width of the column after the scenes: stop all, and a new scene.
 pub const ADD_W: f64 = 26.0;
 
@@ -744,6 +761,10 @@ impl ArrangeLayout {
         } else {
             Vec::new()
         };
+        // what is left beside the launcher says that the timeline is hidden
+        let space = Rect::new(gutter.x1, gutter.y0, bounds.x1, bounds.y1);
+        let show_timeline = (!st.timeline && space.width() >= SHOW_W + 16.0)
+            .then(|| Rect::from_center_size(space.center(), (SHOW_W, 24.0)));
         let corner = |y0: f64, y1: f64| launcher.map(|l| Rect::new(l.x1 - ADD_W, top + y0, l.x1 - 1.0, top + y1));
         let px_per_tick = st.px_per_bar / (PPQ * 4) as f64;
         let mut rows = Vec::new();
@@ -804,6 +825,12 @@ impl ArrangeLayout {
                 }
             }
         }
+        // never scrolled past the last row (and a track's height of room)
+        let all = y + st.scroll_y - timeline.y0;
+        let scroll_y = st.scroll_y.min(all + TRACK_H - timeline.height()).max(0.0);
+        for r in &mut rows {
+            r.y += st.scroll_y - scroll_y;
+        }
         let mut layout = ArrangeLayout {
             bounds,
             headers,
@@ -826,6 +853,8 @@ impl ArrangeLayout {
             add_scene: corner(SECTION_H, RULER_H - 1.0),
             stop_all: corner(0.0, SECTION_H),
             scene_heads,
+            scroll_y,
+            show_timeline,
             origin: st.origin,
             px_per_tick,
         };
@@ -1018,6 +1047,9 @@ impl ArrangeLayout {
     pub fn hit_with(&self, doc: Option<&Document>, pt: Point) -> Hit {
         if let Some((t, _)) = self.tools.iter().find(|(_, r)| r.contains(pt)) {
             return Hit::Tool(*t);
+        }
+        if self.show_timeline.is_some_and(|r| r.contains(pt)) {
+            return Hit::Tool(Tool::Timeline);
         }
         if self.add_track.contains(pt) {
             return Hit::AddTrack;
@@ -1581,6 +1613,12 @@ pub fn draw(
         draw_launcher(p, th, doc, st, tr, session, l);
     }
     draw_gutter(p, th, doc, session, l);
+    if let Some(r) = l.show_timeline {
+        p.rrect(r, 2.0, c.bg_control);
+        let icon = Rect::from_center_size((r.x0 + 15.0, r.center().y), (14.0, 14.0));
+        icons::draw(p, Icon::Timeline, icon, c.text_primary);
+        p.text(r.x0 + 29.0, r.center().y, "show timeline", &TextStyle::mono(11.0, c.text_primary), Align::Left);
+    }
     let x = l.x_of(tr.playhead);
     if x >= l.timeline.x0 && x < l.timeline.x1 {
         p.vline(x, l.section_lane.y1, l.ruler.y1, c.text_max);
