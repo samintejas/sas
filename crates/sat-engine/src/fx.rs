@@ -9,6 +9,7 @@ use sat_dsp::fx::{
     Chorus, Comp, Crush, Delay, Drive, Eq, Filter, FilterDelay, Flanger, Gate, Hall, Limiter, Phaser, Reverb, RingMod,
     Tremolo, Utility,
 };
+use sat_dsp::peq::{PARTS, Peq};
 use sat_dsp::sync::SongAt;
 use sat_dsp::tape::Tape;
 use sat_dsp::{Noise, db_gain};
@@ -42,6 +43,8 @@ pub enum FxKind {
     Out,
     /// Three-band eq.
     Eq,
+    /// Parametric eq, its bands' parameters set with [`Fx::set_bands`].
+    Peq,
     /// Compressor (second input: side chain).
     Comp,
     /// Delay.
@@ -152,6 +155,8 @@ impl FxModule {
 enum State {
     None,
     Eq(Box<Eq>),
+    /// And the sound after it, for its picture.
+    Peq(Peq, Arc<Watch>),
     Comp(Comp),
     Delay(Box<Delay>),
     Reverb(Box<Reverb>),
@@ -198,6 +203,7 @@ impl State {
     fn new(m: &FxModule, sr: f32) -> State {
         match m.kind {
             FxKind::Eq => State::Eq(Box::default()),
+            FxKind::Peq => State::Peq(Peq::new(0), Arc::default()),
             FxKind::Comp => State::Comp(Comp::default()),
             FxKind::Delay => State::Delay(Box::new(Delay::new(sr))),
             FxKind::Reverb => State::Reverb(Box::new(Reverb::new(sr))),
@@ -250,6 +256,10 @@ pub struct Fx {
     routes: Vec<Route>,
     /// The modules' own parameter values while routes move them.
     base: Vec<[f32; FX_PARAMS]>,
+    /// The parameters past those, of the bands of an eq, and their own
+    /// values while routes move them.
+    bands: Vec<Vec<f32>>,
+    base_bands: Vec<Vec<f32>>,
     /// What each register held at the last sample run, for its own routes.
     last: Vec<f32>,
     /// Live knob positions of the moved knobs, one row per (module, param).
@@ -328,6 +338,8 @@ impl Fx {
                 .collect(),
             regs: (0..nregs).map(|_| buf()).collect(),
             base: vec![[0.0; FX_PARAMS]; mods.len()],
+            bands: vec![Vec::new(); mods.len()],
+            base_bands: vec![Vec::new(); mods.len()],
             mods,
             input: buf(),
             zero: buf(),
@@ -520,7 +532,10 @@ impl Fx {
     /// [`OWN_SIGNAL`] added to the register in `src` and `via`. Those are
     /// read as the last samples run left them.
     pub fn with_routes(mut self, mut routes: Vec<Route>) -> Fx {
-        routes.retain(|r| (r.module as usize) < self.mods.len() && (r.param as usize) < FX_PARAMS - 1);
+        routes.retain(|r| {
+            let p = r.param as usize;
+            self.bands.get(r.module as usize).is_some_and(|b| p != FX_PARAMS - 1 && p < FX_PARAMS + b.len())
+        });
         routes.sort_by_key(|r| (r.module, r.param));
         self.knobs = (!routes.is_empty()).then(|| Arc::new(ModTap::new(routes.len(), 1)));
         self.routes = routes;
@@ -564,10 +579,23 @@ impl Fx {
         }
     }
 
-    /// What a [`FxKind::Watch`] module in `slot` shows of its input `j`.
+    /// Gives an [`FxKind::Peq`] module in `slot` its bands: [`PARTS`]
+    /// parameters each (see [`sat_dsp::peq`]), which are its parameters from
+    /// [`FX_PARAMS`] on. Comes before [`Fx::with_routes`].
+    pub fn set_bands(&mut self, slot: usize, params: Vec<f32>) {
+        if let Some(State::Peq(eq, _)) = self.states.get_mut(slot) {
+            *eq = Peq::new(params.len() / PARTS);
+            self.base_bands[slot] = params.clone();
+            self.bands[slot] = params;
+        }
+    }
+
+    /// What a [`FxKind::Watch`] module in `slot` shows of its input `j`, or
+    /// an eq beside its curve.
     pub fn watch(&self, slot: usize, j: usize) -> Option<&Arc<Watch>> {
         match self.states.get(slot)? {
             State::Watch(w) => w.get(j)?.as_ref(),
+            State::Peq(_, w) => (j == 0).then_some(w),
             _ => None,
         }
     }
@@ -579,6 +607,13 @@ impl Fx {
                 m.params[index as usize] = v;
                 true
             }
+            Some(_) => match self.bands[slot as usize].get_mut(index as usize - FX_PARAMS) {
+                Some(p) => {
+                    *p = v;
+                    true
+                }
+                None => false,
+            },
             _ => false,
         }
     }
@@ -626,6 +661,11 @@ impl Fx {
                 {
                     // its space may be another one now
                     new.adopt(old);
+                } else if let (State::Peq(new, now), State::Peq(old, was)) = (&mut self.states[i], &mut old.states[j]) {
+                    core::mem::swap(new, old);
+                    if !Arc::ptr_eq(now, was) {
+                        now.adopt(was);
+                    }
                 } else if kind != FxKind::External {
                     core::mem::swap(&mut self.states[i], &mut old.states[j]);
                 }
@@ -751,6 +791,9 @@ impl Fx {
         for (b, m) in self.base.iter_mut().zip(&self.mods) {
             *b = m.params;
         }
+        for (b, p) in self.base_bands.iter_mut().zip(&self.bands) {
+            b.copy_from_slice(p);
+        }
         let mut a = off;
         while a < off + len {
             let n = (MOD_TICK as usize).min(off + len - a);
@@ -763,6 +806,9 @@ impl Fx {
         }
         for (m, b) in self.mods.iter_mut().zip(&self.base) {
             m.params = *b;
+        }
+        for (b, p) in self.base_bands.iter().zip(&mut self.bands) {
+            p.copy_from_slice(b);
         }
     }
 
@@ -779,7 +825,8 @@ impl Fx {
         while j < self.routes.len() {
             let first = self.routes[j];
             let (m, p) = (first.module as usize, first.param as usize);
-            let mut pos = first.curve.pos(self.base[m][p]);
+            let mut pos =
+                first.curve.pos(if p < FX_PARAMS { self.base[m][p] } else { self.base_bands[m][p - FX_PARAMS] });
             while j < self.routes.len() && self.routes[j].module as usize == m && self.routes[j].param as usize == p {
                 let q = &self.routes[j];
                 let x = signal(q.src) * q.scale + q.offset;
@@ -788,7 +835,8 @@ impl Fx {
                 j += 1;
             }
             let pos = pos.clamp(0.0, 1.0);
-            self.mods[m].params[p] = first.curve.raw(pos);
+            let to = if p < FX_PARAMS { &mut self.mods[m].params[p] } else { &mut self.bands[m][p - FX_PARAMS] };
+            *to = first.curve.raw(pos);
             if let Some(t) = &self.knobs {
                 t.set(row, 0, pos);
             }
@@ -1011,7 +1059,9 @@ impl Fx {
                         // bypassed, a module that looks ahead stays as late,
                         // so switching it moves nothing
                         let (l, rr) = (&mut o[0].l[r.clone()], &mut o[0].r[r.clone()]);
-                        if let State::Limiter(x) = state {
+                        if let State::Peq(_, w) = state {
+                            w.write(l, rr);
+                        } else if let State::Limiter(x) = state {
                             for (l, r) in l.iter().zip(rr.iter()) {
                                 self.dry[i].step(*l, *r);
                             }
@@ -1053,6 +1103,10 @@ impl Fx {
                             State::Limiter(x) if on.holds() == Some(0.0) => x.pass(l, rr),
                             _ if !rings && on.holds() == Some(0.0) => {}
                             State::Eq(e) => e.process(l, rr, p, sr),
+                            State::Peq(e, w) => {
+                                e.process(l, rr, p[0], &self.bands[i], sr);
+                                w.write(l, rr);
+                            }
                             State::Comp(c) => {
                                 let side = side.map(|s| (&s.l[r.clone()], &s.r[r.clone()]));
                                 c.process(l, rr, side, p, sr)

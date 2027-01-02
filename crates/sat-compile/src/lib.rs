@@ -1450,6 +1450,7 @@ fn fx_kind(kind: &str) -> Option<FxKind> {
         f::FX_IN => FxKind::In,
         f::FX_OUT => FxKind::Out,
         f::EQ => FxKind::Eq,
+        f::PEQ => FxKind::Peq,
         f::COMP => FxKind::Comp,
         f::DELAY => FxKind::Delay,
         f::REVERB => FxKind::Reverb,
@@ -1621,13 +1622,13 @@ fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild>
     };
     for r in doc.routes_on(grid) {
         let (Some(src), Some(to)) = (signal(&r.from), slots.iter().position(|m| *m == r.module)) else { continue };
-        let specs = sat_modules::params_of(&doc.modules[&r.module].kind);
-        let Some(param) = specs.iter().take(FX_PARAMS - 1).position(|s| s.key == r.param) else { continue };
-        let spec = &specs[param];
+        let kind = &doc.modules[&r.module].kind;
+        let Some(param) = fx_param(kind, &r.param) else { continue };
+        let Some(spec) = sat_modules::spec(kind, &r.param) else { continue };
         let curve = ModCurve { min: spec.min, max: spec.max, log: spec.log(), whole: spec.whole() };
         let (scale, offset) = polarity(doc, r);
         let via = r.via.as_ref().and_then(signal).unwrap_or(NONE);
-        routes.push(Route { module: to as u16, param: param as u8, src, depth: r.depth, curve, scale, offset, via });
+        routes.push(Route { module: to as u16, param, src, depth: r.depth, curve, scale, offset, via });
     }
     // outputs sent back to the patch
     let sends = link
@@ -1655,6 +1656,18 @@ fn build_fx_linked(doc: &Document, grid: ZoneId, link: &Link) -> Option<FxBuild>
     Some(FxBuild { mods: out, slots, imports, pairs, routes, sends, lanes, bused, out_imports, ports })
 }
 
+/// The engine's number of parameter `key` of an fx module of `kind`.
+fn fx_param(kind: &str, key: &str) -> Option<u8> {
+    let own = sat_modules::params_of(kind).iter().take(FX_PARAMS - 1).position(|s| s.key == key);
+    own.map(|i| i as u8).or_else(|| sat_modules::peq::index(key).filter(|_| kind == sat_modules::fx::PEQ))
+}
+
+/// The parameters of an eq's bands, as its module's macros leave them.
+fn eq_bands(doc: &Document, m: &Module) -> Vec<f32> {
+    let m = sat_modules::macros::resolved(doc, m);
+    sat_modules::peq::values(|k| m.params.get(k).copied())
+}
+
 /// Live parameter targets of the modules in `slots`: every spec parameter,
 /// plus the bypass switch of fx modules.
 fn module_targets(doc: &Document, slots: &[ModuleId]) -> Vec<(ParamTarget, Param)> {
@@ -1671,6 +1684,12 @@ fn module_targets(doc: &Document, slots: &[ModuleId]) -> Vec<(ParamTarget, Param
             }
             let target = ParamTarget::Module { module: *id, param: s.key.into() };
             targets.push((target, Param::Module { slot, index: index as u8 }));
+        }
+        if m.kind == sat_modules::fx::PEQ {
+            for s in sat_modules::peq::params(m) {
+                let target = ParamTarget::Module { module: *id, param: s.key.into() };
+                targets.extend(sat_modules::peq::index(s.key).map(|index| (target, Param::Module { slot, index })));
+            }
         }
         if sat_modules::fx::bypassable(&m.kind) {
             let target = ParamTarget::Module { module: *id, param: sat_modules::fx::BYPASS.into() };
@@ -1847,6 +1866,7 @@ fn key_map(m: &Module, sounds: &Sounds) -> sat_engine::KeyMap {
             }),
             tail: z.tail,
             once: z.once,
+            choke: z.choke,
         })
     };
     sat_engine::KeyMap::new(m.map.iter().filter_map(zone).collect())
@@ -2960,6 +2980,11 @@ fn compile_inner(
                     params.insert(target, (id, param, Conv::Same));
                 }
                 let mut fx = Fx::new(chain, sample_rate, max_block).with_dice(doc.take.play as u32);
+                for (slot, m) in slots.iter().enumerate() {
+                    if doc.modules[m].kind == sat_modules::fx::PEQ {
+                        fx.set_bands(slot, eq_bands(doc, &doc.modules[m]));
+                    }
+                }
                 if !imports.is_empty() || !pairs.is_empty() || !routes.is_empty() {
                     fx = match &link.taps {
                         Some(t) => fx.with_taps(t.clone(), imports, routes).with_pairs(pairs),
@@ -2970,7 +2995,10 @@ fn compile_inner(
                         keys.dedup();
                         for (row, (m, p)) in keys.into_iter().enumerate() {
                             let id = slots[m as usize];
-                            let key = sat_modules::params_of(&doc.modules[&id].kind)[p as usize].key;
+                            let own = sat_modules::params_of(&doc.modules[&id].kind).get(p as usize);
+                            let Some(key) = own.map(|s| s.key).or_else(|| sat_modules::peq::key_at(p)) else {
+                                continue;
+                            };
                             taps.insert((id, key.to_string()), (tap.clone(), row));
                         }
                     }

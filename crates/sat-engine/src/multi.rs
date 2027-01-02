@@ -28,6 +28,8 @@ const NONE: u16 = u16::MAX;
 const MOVE: f32 = 0.03;
 /// How often a voice looks at the dynamics knob, in samples.
 const LOOK: u32 = 32;
+/// How fast a voice that another cut off is gone, in seconds.
+const CUT: f32 = 0.03;
 
 /// A loop inside a recording, in its frames.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -65,6 +67,8 @@ pub struct KeyZone {
     pub tail: bool,
     /// Plays to its end however short the note is.
     pub once: bool,
+    /// Recordings with the same number cut each other off (0: none).
+    pub choke: u8,
 }
 
 /// How the takes of a note alternate.
@@ -282,6 +286,8 @@ pub(crate) struct MVoice {
     tail: Head,
     env: Adsr,
     touch: Touch,
+    /// Another note cut it off.
+    cut: bool,
 }
 
 /// The multisampler's state inside an instrument node.
@@ -453,6 +459,13 @@ impl Multi {
             Some(l) => Head { gain, to: gain, ..Head::at(map, l.pick(takes, turn), n, key, self.params[1], sr, 0) },
             None => Head::default(),
         });
+        let choke = |h: &Head| map.takes.get(h.zone as usize).map_or(0, |t| t.zone.choke);
+        let mine = choke(&heads[0]);
+        if mine != 0 {
+            for v in self.voices.iter_mut().filter(|v| v.active && v.heads.iter().any(|h| choke(h) == mine)) {
+                v.cut = true;
+            }
+        }
         let room = voices_set(self.params[VOICES]).min(self.voices.len());
         let slot = (0..room)
             .find(|&i| !self.voices[i].active)
@@ -471,6 +484,7 @@ impl Multi {
             tail: Head::default(),
             env: Adsr::default(),
             touch: Touch::start(e),
+            cut: false,
         };
     }
 
@@ -489,6 +503,9 @@ impl Multi {
             if by_knob && v.time % LOOK as u64 == 0 {
                 v.follow(map, 127.0 * p[6].clamp(0.0, 1.0), p[7], takes, p[1], sr);
             }
+            if v.cut {
+                v.remaining = -1;
+            }
             let held = v.remaining > 0;
             if held {
                 v.remaining -= 1;
@@ -498,7 +515,8 @@ impl Multi {
             }
             let bend = if v.touch.on { (v.touch.next(curves)[0] / 12.0).exp2() as f64 } else { 1.0 };
             let once = |h: &Head| map.takes.get(h.zone as usize).is_some_and(|t| t.zone.once);
-            let gate = held || v.heads.iter().any(once);
+            let gate = held || (!v.cut && v.heads.iter().any(once));
+            let ap = if v.cut { AdsrParams { r: CUT, ..ap } } else { ap };
             let env = v.env.next(gate, &ap, sr);
             let (mut a, mut b) = (0.0, 0.0);
             for h in v.heads.iter_mut().filter(|h| !h.off()) {
@@ -593,6 +611,7 @@ mod tests {
             looped: None,
             tail: false,
             once: false,
+            choke: 0,
         }
     }
 
@@ -684,6 +703,19 @@ mod tests {
         assert!(near(v[8000], 0.4), "{}", v[8000]);
         let jump = v.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
         assert!(jump < 0.002, "without a click: {jump}");
+    }
+
+    #[test]
+    fn recordings_of_one_group_cut_each_other_off() {
+        let hit = |x, key, choke| KeyZone { once: true, choke, ..zone(flat(x), (key, key), (0, 127)) };
+        let zones = vec![hit(0.1, 42, 1), hit(0.3, 46, 1), hit(0.5, 36, 0)];
+        // an open hat, a kick that leaves it alone, and a closed one
+        let notes = [(0, 500, 46, 1.0), (4000, 500, 36, 1.0), (8000, 500, 42, 1.0)];
+        let v = render(zones, params(), &notes, 14_000);
+        assert!(near(v[3000], 0.3) && near(v[7000], 0.8), "{} {}", v[3000], v[7000]);
+        assert!(near(v[13_000], 0.6), "the open one is gone: {}", v[13_000]);
+        let jump = v[8100..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(jump < 0.005, "without a click: {jump}");
     }
 
     #[test]

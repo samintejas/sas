@@ -91,7 +91,7 @@ the budget the demo set takes, per callback size:
 |---|---|---|
 | `sat-time` | ticks (960 PPQ), tempo map with step and linear ramps, meter map, quantisation | done |
 | `sat-doc` | entities, `Op` reducer, transactions, undo with gestures, project bundle | done |
-| `sat-dsp` | oscillators (polyBLEP), state-variable filter, ADSR, noise, drum voices, a modelled guitar, a guitar amplifier and cabinet, gain and pan laws, biquads, eq, compressor, delay, reverb, saturation, limiter, time stretching and pitch shifting, notes from audio | in progress |
+| `sat-dsp` | oscillators (polyBLEP), state-variable filter, ADSR, noise, drum voices, a modelled guitar, a guitar amplifier and cabinet, gain and pan laws, biquads, eq, parametric eq, compressor, delay, reverb, saturation, limiter, time stretching and pitch shifting, notes from audio | in progress |
 | `sat-engine` | flat schedule, mixer strips, test synth, patchable voice instrument, drum synth, sampler, audio region playback with fades and crossfades, session region launching, fx chains, automation, loop, lock-free commands, schedule swap with state carry-over, offline render | done (single-threaded) |
 | `sat-compile` | document → schedule: track tree, solo, sends, placements and looping regions, audio region comps, instrument patches, samplers and fx chains from their grids, live parameter mapping, offline render with tail, stems | done |
 | `sat-disk` | WAV import and export (hound), FLAC, AIFF and Ogg Vorbis import (symphonia), SFZ instruments and folders of recordings, the open project's pool of decoded sounds, writing sounds into the bundle, waveform peaks | in progress |
@@ -162,7 +162,7 @@ sample and hold, slew, random, comparator, logic, clock divider)
 that every voice runs, a drum synth that plays drums by pitch, or a sampler
 that plays a WAV repitched from its root note (gate, one shot or loop, with a
 start point, a crossfaded loop point and an envelope); every
-track's fx grid (eq, comp with side chain, gate with key input, drive,
+track's fx grid (eq, parametric eq, comp with side chain, gate with key input, drive,
 tape, crush, filter, chorus, flanger, phaser, tremolo/auto-pan, ring mod, delay,
 reverb, convolution, utility, limiter, split and mix) runs between its sound and its strip, buses and the
 master included. The way into the effects ("in") takes one cable, as every audio
@@ -300,7 +300,8 @@ it holds. One pitch held by two fingers at once counts as one note.
 Multisampler: a module that plays one recording out of many. Each recording
 (`KeyZone` in `sat-doc`) says which keys and velocities it answers, its own
 note, tuning, gain and side, where it starts and loops, and whether it plays
-when a key is let go. Recordings with the same keys and velocities are takes of
+when a key is let go. Recordings of one choke group cut each other off, as a
+closed hi-hat does an open one. Recordings with the same keys and velocities are takes of
 one note, and `takes` says how they change. The engine (`multi.rs` in
 `sat-engine`) gets a `KeyMap` made once by `sat-compile`, so picking a recording
 on the audio thread allocates nothing. The layers follow the velocity of each
@@ -309,7 +310,7 @@ note, or the `dynamics` knob (and its cable) when `layers` is set to it, and
 `library::play_recorded(doc, track, keymap::recorded("harp")?)`, or
 with the ops of a sound in `library::SOUNDS`.
 
-The recorded instruments are built into the app (22 MB). A song names their
+The recorded instruments are built into the app (27 MB). A song names their
 files as `library/…` and does not copy them, and the app reads them beside
 playback when a song starts to use them; recordings a user adds are copied into
 the song. All are kept in memory whole. Each folder in

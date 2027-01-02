@@ -1,0 +1,5 @@
+name: classical guitar
+tags: pluck, real, warm
+from: Spanish classical guitar, by the FreePats project, as cut for Kition
+link: https://github.com/freepats/spanish-classical-guitar
+licence: CC0 1.0 (public domain)

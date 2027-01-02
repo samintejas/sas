@@ -118,6 +118,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_hats_of_the_kit_cut_each_other_off() {
+        let (_, map, _) = recorded("drum kit").unwrap().instrument();
+        assert!(map.iter().all(|z| z.once && (z.choke > 0) == [42, 44, 46].contains(&z.keys.0)));
+    }
+
+    #[test]
     fn every_recorded_instrument_plays_all_its_recordings() {
         assert!(RECORDED.len() >= 10);
         let mut ids = std::collections::HashSet::new();
@@ -130,7 +136,9 @@ mod tests {
             // no key or strength between the lowest and the highest is silent
             let hits = || map.iter().filter(|z| !z.tail);
             let (lo, hi) = (hits().map(|z| z.keys.0).min().unwrap(), hits().map(|z| z.keys.1).max().unwrap());
-            for key in lo..=hi {
+            // a kit has a drum here and there
+            let kit = [36, 38, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51];
+            for key in (lo..=hi).filter(|k| r.tags[0] != "drums" || kit.contains(k)) {
                 for vel in [1, 40, 64, 80, 100, 127] {
                     assert!(hits().any(|z| z.plays(key, vel)), "{}: key {key} at {vel}", r.name);
                 }

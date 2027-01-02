@@ -16,6 +16,8 @@ pub const FX_IN: &str = "fx_in";
 pub const FX_OUT: &str = "fx_out";
 /// Three-band eq.
 pub const EQ: &str = "eq";
+/// Parametric eq: as many bands as wanted, see [`crate::peq`].
+pub const PEQ: &str = "parametric_eq";
 /// Compressor with a side-chain input.
 pub const COMP: &str = "comp";
 /// Stereo delay.
@@ -146,9 +148,10 @@ pub const BYPASS: &str = "bypass";
 pub const BYPASS_INDEX: u8 = 15;
 
 /// Fx modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 38] = [
+pub const MODULES: [(&str, &str); 39] = [
     (FX_IN, "in"),
     (EQ, "eq"),
+    (PEQ, "parametric eq"),
     (COMP, "comp"),
     (GATE, "gate"),
     (DRIVE, "drive"),
@@ -229,8 +232,8 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
     match kind {
         FX_IN => &IN_PORTS,
         FX_OUT => &OUT_PORTS,
-        EQ | DELAY | REVERB | HALL | CONVOLUTION | FILTER_DELAY | DRIVE | AMP | TAPE | LIMITER | FX_FILTER | CHORUS
-        | FLANGER | PHASER | TREMOLO | CRUSH | PITCH | UTILITY | PLUGIN | FX_SEND | STEREO | TUNER => &THROUGH,
+        EQ | PEQ | DELAY | REVERB | HALL | CONVOLUTION | FILTER_DELAY | DRIVE | AMP | TAPE | LIMITER | FX_FILTER
+        | CHORUS | FLANGER | PHASER | TREMOLO | CRUSH | PITCH | UTILITY | PLUGIN | FX_SEND | STEREO | TUNER => &THROUGH,
         SCOPE | SPECTRUM | HISTORY => &COMPARE_PORTS,
         FX_RECEIVE => &OUT_ONLY,
         COMP | GATE => &COMP_PORTS,
@@ -256,6 +259,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("high", "high", -15.0, 15.0, 0.0, Unit::Db),
         p("freq", "freq", 200.0, 8000.0, 1000.0, Unit::Hz),
     ];
+    const PEQ_P: [ParamSpec; 1] = [p("level", "level", -24.0, 24.0, 0.0, Unit::Db)];
     const COMP_P: [ParamSpec; 5] = [
         p("thresh", "thresh", -50.0, 0.0, -18.0, Unit::Db),
         p("ratio", "ratio", 1.0, 20.0, 4.0, Unit::Ratio),
@@ -437,6 +441,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         FX_IN => &IN_P,
         FX_OUT => &OUT_P,
         EQ => &EQ_P,
+        PEQ => &PEQ_P,
         COMP => &COMP_P,
         DELAY => &DELAY_P,
         REVERB => &REVERB_P,

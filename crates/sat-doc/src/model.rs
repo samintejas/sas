@@ -222,6 +222,10 @@ pub struct MacroBind {
     pub hi: f32,
 }
 
+fn no_choke(x: &u8) -> bool {
+    *x == 0
+}
+
 fn no_recordings(map: &Arc<Vector<KeyZone>>) -> bool {
     map.is_empty()
 }
@@ -312,6 +316,10 @@ pub struct KeyZone {
     /// It plays to its end however short the note is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub once: bool,
+    /// Recordings with the same number cut each other off, as a closed
+    /// hi-hat does an open one. 0: none.
+    #[serde(default, skip_serializing_if = "no_choke")]
+    pub choke: u8,
 }
 
 /// A loop in a recording, in its frames.
@@ -341,6 +349,7 @@ impl KeyZone {
             looped: None,
             tail: false,
             once: false,
+            choke: 0,
         }
     }
 
