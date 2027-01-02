@@ -1,12 +1,15 @@
 //! "mothlight": two minutes in E major over a half-time beat. A small falling
-//! figure on a mallet is there from the first second, and echoes in dotted
-//! eighths; the drops give it a driven 808 locked to a hard kick, hats that
-//! roll up and down, a cowbell, and an arp whose highest notes strike bells. The break has a tune of its own, and the
+//! figure on a harp is there from the first second, and echoes in dotted
+//! eighths; the drops give it an 808, rolling hats, strings and an arp
+//! whose highest notes strike a glockenspiel. Harp, glockenspiel, piano and
+//! strings are recordings that come with the app. The break has a tune of its own, and the
 //! last drop plays both.
 
 use super::*;
 use sat_modules::chords::quality::{DOM7, SUS4};
 use sat_modules::fx::DELAY;
+use sat_modules::instrument::MULTI;
+use sat_modules::keymap;
 
 use sat_dsp::sync::length;
 
@@ -138,86 +141,64 @@ const BELOW: [(i64, i64, u8); 13] = [
     (112, 15, 84),
 ];
 
-/// The 808's first two bars, over and over: start and length in sixteenths,
-/// semitones above the root, strength. What is still held when the next note
-/// starts slides into it; the rest are hits, and the kick plays them too. It
-/// makes room for the snare on every ninth sixteenth.
-const ROLLING: [(i64, i64, i8, f32); 9] = [
-    (0, 3, 0, 1.0),
-    (3, 4, 0, 0.85),
-    (10, 4, 0, 0.95),
-    (14, 2, 0, 0.8),
-    (16, 6, 0, 1.0),
-    (22, 2, 0, 0.8),
-    (26, 3, 0, 0.95),
-    (28, 2, 12, 0.8),
-    (30, 2, 0, 0.7),
-];
-/// The two bars that answer them.
-const REPLYING: [(i64, i64, i8, f32); 10] = [
-    (0, 5, 0, 1.0),
-    (6, 2, 0, 0.85),
-    (10, 3, 0, 0.95),
-    (12, 3, 12, 0.8),
-    (16, 3, 0, 1.0),
-    (19, 4, 0, 0.9),
-    (22, 2, 7, 0.8),
-    (26, 2, 0, 0.95),
-    (28, 3, 0, 0.85),
-    (30, 2, 12, 0.8),
-];
-
-/// Two bars of one riff, two of the other, twice, over `roots`.
-fn rolling(roots: &[u8; 8]) -> Vec<Note> {
-    let (a, z) = (line(roots, &ROLLING), line(roots, &REPLYING));
-    let second = |x: &Note| x.start.0.rem_euclid(bars(4).0) >= bars(2).0;
-    a.into_iter().filter(|x| !second(x)).chain(z.into_iter().filter(second)).collect()
-}
-
-/// The 808: long, driven until its edges fold over, and it slides.
+/// The 808: it seldom slides, and has enough grit to be heard on small speakers.
 const SLIDING: Patch = (
     &[(
         BASS_808,
         P,
-        &[("level", 0.0), ("decay", 2.4), ("punch", 9.0), ("drive", 0.8), ("glide", 0.045), ("tone", 3200.0)],
+        &[("level", 0.0), ("decay", 1.3), ("punch", 4.0), ("drive", 0.5), ("glide", 0.07), ("tone", 2600.0)],
     )],
     &[(0, "pitch", 1, "pitch"), (0, "gate", 1, "gate"), (0, "vel", 1, "vel")],
 );
 
-/// The mallet: a sine with a bright tine that is gone at once, and a softer
-/// one an octave up. The harder the hit, the more of the tine.
-const MALLET: Patch = (
+/// A recorded harp, with a little of a struck tine on top that is gone at
+/// once. The harder the hit, the more of the tine.
+const STRUCK: Patch = (
     &[
+        (MULTI, P, &[]),
         (ADSR, P, &[("a", 0.001), ("d", 0.12), ("s", 0.0), ("r", 0.1)]),
         (MATH, P, &[("mode", 2.0), ("b", 1.0)]),
         (FM_OP, P, &[("ratio", 12.0), ("level", 0.55)]),
         (FM_OP, P, &[("ratio", 3.0), ("fm", 0.28), ("level", 0.8)]),
-        (VCO, P, &[("wave", 1.0), ("tune", 12.0), ("fine", 4.0), ("level", 0.22)]),
-        (MIXER, P, &[("g1", 0.0), ("g2", -2.0), ("g3", -60.0)]),
-        (ADSR, P, &[("a", 0.002), ("d", 0.5), ("s", 0.05), ("r", 0.35)]),
-        (MATH, P, &[("mode", 2.0), ("b", 1.0)]),
+        (ADSR, P, &[("a", 0.002), ("d", 0.3), ("s", 0.0), ("r", 0.2)]),
         (VCA, P, &[]),
-        (VOICE_OUT, P, &[("voices", 10.0), ("level", -4.0)]),
+        (MIXER, P, &[("g1", 0.0), ("g2", -15.0), ("g3", -60.0)]),
+        (VOICE_OUT, P, &[("voices", 12.0), ("level", 0.0)]),
     ],
     &[
+        (0, "pitch", 1, "pitch"),
         (0, "gate", 1, "gate"),
-        (1, "env", 2, "a"),
-        (0, "vel", 2, "b"),
-        (0, "pitch", 3, "pitch"),
-        (2, "out", 3, "amp"),
+        (0, "vel", 1, "vel"),
+        (0, "gate", 2, "gate"),
+        (2, "env", 3, "a"),
+        (0, "vel", 3, "b"),
         (0, "pitch", 4, "pitch"),
-        (3, "out", 4, "fm"),
+        (3, "out", 4, "amp"),
         (0, "pitch", 5, "pitch"),
-        (4, "out", 6, "1"),
-        (5, "out", 6, "2"),
-        (0, "gate", 7, "gate"),
-        (7, "env", 8, "a"),
-        (0, "vel", 8, "b"),
-        (6, "out", 9, "in"),
-        (8, "out", 9, "cv"),
-        (9, "out", 10, "in"),
+        (4, "out", 5, "fm"),
+        (0, "gate", 6, "gate"),
+        (5, "out", 7, "in"),
+        (6, "env", 7, "cv"),
+        (1, "out", 8, "1"),
+        (7, "out", 8, "2"),
+        (8, "out", 9, "in"),
     ],
 );
+/// A recorded instrument that hears the arp's highest notes too.
+const RINGING: Patch = (
+    &[(MULTI, P, &[]), (VOICE_OUT, P, &[("voices", 12.0), ("level", 0.0)]), (BUS_RECEIVE, P, &[("bus", PEAKS)])],
+    &[(0, "pitch", 1, "pitch"), (0, "gate", 1, "gate"), (0, "vel", 1, "vel"), (1, "out", 2, "in")],
+);
+/// A recorded instrument as it is.
+const RECORDED: Patch = (&[(MULTI, P, &[])], &[(0, "pitch", 1, "pitch"), (0, "gate", 1, "gate"), (0, "vel", 1, "vel")]);
+
+/// Ops that load the recordings called `name` into the multisampler
+/// `module`, with `knobs` as given.
+fn load(doc: &Document, module: ModuleId, name: &str, knobs: &[(&'static str, f32)]) -> Vec<Op> {
+    let mut x = keymap::recorded(name).expect("a recorded instrument");
+    x.knobs.extend(knobs.iter().copied());
+    keymap::load(doc, module, x)
+}
 
 fn figure(up: i8, vel: f32) -> Vec<Note> {
     let [a, b, c, d] = &FIGURE;
@@ -243,140 +224,72 @@ pub fn song() -> Demo {
     let club: Vec<(&str, AudioId)> =
         snd.club.iter().enumerate().map(|(i, (name, s))| (*name, pool(&mut b, 0xa0 + i as u128, name, s))).collect();
     let drum = |name: &str| club.iter().find(|c| c.0 == name).expect("a drum").1;
-    let street = showcase_sounds::street();
-    let street: Vec<(&str, AudioId)> =
-        street.iter().enumerate().map(|(i, (name, s))| (*name, pool(&mut b, 0xf0 + i as u128, name, s))).collect();
-    let hard = |name: &str| street.iter().find(|c| c.0 == name).expect("a drum").1;
     let crash = pool(&mut b, 0xbf, "crash", &showcase_sounds::hit("crash"));
     let human: Chain = &[(GROOVE, &[("random", 0.08)]), (VELOCITY, &[("random", 0.2)])];
 
     // ---- drums: half time, one clap to a bar
     let drums = b.group("drums", 0, None);
     let (kick, src, ins) = b.track("kick", 0, Some(drums));
-    let on = b.samplers(kick, src, ins, &[(36, hard("hard kick"), -1.0)]);
+    let on = b.samplers(kick, src, ins, &[(36, drum("deep kick"), -1.0)]);
     let low = b.roll(&on);
     let hits = |at: &[(i64, f32)]| at.iter().map(|(s, v)| n(*s, 1, 36, *v)).collect::<Vec<_>>();
     let few = hits(&[(0, 0.9), (10, 0.7), (16, 0.9), (26, 0.65)]);
     b.drawn(&on, &low, "soft", 0, 2, few, &[(VERSE, 8), (40, 4), (HOME, 4)]);
-    // the kick hits where the 808 does
-    let locked: Vec<Note> = [(0, &ROLLING[..]), (32, &REPLYING[..])]
-        .iter()
-        .flat_map(|(at, riff)| {
-            riff.iter().filter(|x| x.2 == 0).map(|(s, _, _, v)| n(at + s, 1, 36, *v)).collect::<Vec<_>>()
-        })
-        .collect();
-    let k_main = b.drawn(&on, &low, "with the 808", 0, 4, locked.clone(), &[(DROP, 12), (DROP_2, 12)]);
-    // the last bar's second half is left to the snare
-    let mut turn = locked;
-    turn.retain(|x| x.start < Ticks::sixteenths(56));
-    b.drawn(&on, &low, "with the 808, turning", 0, 4, turn, &[(28, 4), (60, 4)]);
+    let k_main = hits(&[(0, 1.0), (7, 0.75), (10, 0.95), (16, 1.0), (19, 0.8), (26, 0.95)]);
+    let k_main = b.drawn(&on, &low, "half time", 0, 2, k_main, &[(DROP, 14), (DROP_2, 14)]);
+    let turn = hits(&[(0, 1.0), (3, 0.75), (6, 0.85), (10, 0.95), (16, 1.0), (18, 0.75), (21, 0.85)]);
+    b.drawn(&on, &low, "half time, turning", 0, 2, turn, &[(30, 2), (62, 2)]);
 
     let (kit, src, ins) = b.track("kit", 0, Some(drums));
-    const SNARE: u8 = 40;
-    const CLAP: u8 = 38;
-    const RIM: u8 = 37;
-    const HAT: u8 = 42;
-    const HAT_UP: u8 = 43;
-    const HAT_DOWN: u8 = 44;
-    const OPEN: u8 = 46;
     let pads = [
-        (SNARE, hard("hard snare"), -3.0),
-        (CLAP, hard("dry clap"), -8.0),
-        (HAT, hard("hat"), -9.0),
-        (HAT_UP, hard("hat up"), -9.5),
-        (HAT_DOWN, hard("hat down"), -8.5),
-        (OPEN, hard("open hat"), -13.0),
-        (RIM, hard("rim"), -10.0),
+        (38, drum("club clap"), -5.0),
+        (40, drum("club snare"), -5.0),
+        (42, drum("tight hat"), -9.0),
+        (46, drum("airy hat"), -14.0),
+        (37, drum("low wood"), -8.0),
     ];
     let on = b.samplers(kit, src, ins, &pads);
     let hand = b.roll(&on);
-    // `many` hats from sixteenth `from`, evenly over `over` of them, that go
-    // from `lo` to `hi` in strength and through `pads` in pitch
-    let hats = |from: i64, over: i64, many: i64, (lo, hi): (f32, f32), pads: &[u8]| -> Vec<Note> {
+    // `many` hats from sixteenth `from`, evenly over `over` of them, that grow
+    // from `lo` to `hi`
+    let hats = |from: i64, over: i64, many: i64, lo: f32, hi: f32| -> Vec<Note> {
         let six = Ticks::sixteenths(1).0;
         (0..many)
             .map(|i| Note {
                 start: Ticks(six * from + six * over * i / many),
                 len: Ticks(six / 3),
-                ..n(0, 1, pads[i as usize * pads.len() / many as usize], lo + (hi - lo) * i as f32 / many as f32)
+                ..n(0, 1, 42, lo + (hi - lo) * i as f32 / many as f32)
             })
             .collect()
     };
-    // eighths with a few doubled, and rolls in threes, sixes and eights
-    // that bend up or down; four bars that never turn the same way
-    type Roll<'a> = (i64, i64, i64, (f32, f32), &'a [u8]);
-    let rolled = |rolls: &[Roll]| -> Vec<Note> {
-        let free = |s: &i64| !rolls.iter().any(|(at, over, ..)| (*at..at + over).contains(s));
-        let beat = (0..64).filter(|s| s % 2 == 0 || [5, 21, 37, 51].contains(s)).filter(free).map(|s| {
-            n(
-                s,
-                1,
-                HAT,
-                if s % 8 == 0 {
-                    0.9
-                } else if s % 4 == 0 {
-                    0.75
-                } else if s % 2 == 0 {
-                    0.6
-                } else {
-                    0.4
-                },
-            )
-        });
-        beat.chain(rolls.iter().flat_map(|(at, over, many, vel, pads)| hats(*at, *over, *many, *vel, pads))).collect()
+    // eighths with some of them split, four bars that never turn the same way
+    let busy = |soft: f32| -> Vec<Note> {
+        let rolls = [(14, 2, 4), (22, 2, 3), (28, 4, 12), (38, 2, 4), (46, 1, 2), (54, 2, 6), (58, 2, 3), (62, 2, 8)];
+        let mut out: Vec<Note> = (0..32)
+            .map(|i| i * 2)
+            .filter(|s| !rolls.iter().any(|(at, over, _)| (*at..at + over).contains(s)))
+            .flat_map(|s| hats(s, 2, 1, if s % 8 == 0 { 0.85 } else { 0.6 }, 1.0))
+            .collect();
+        for (at, over, many) in rolls {
+            out.extend(hats(at, over, many, 0.35, 0.8));
+        }
+        out.iter_mut().for_each(|x| x.velocity *= soft);
+        out
     };
-    let bent = || {
-        rolled(&[
-            (12, 4, 6, (0.5, 0.85), &[HAT]),
-            (22, 2, 4, (0.4, 0.8), &[HAT, HAT_UP]),
-            (28, 4, 12, (0.85, 0.4), &[HAT_UP, HAT, HAT_DOWN]),
-            (38, 2, 3, (0.5, 0.8), &[HAT]),
-            (46, 2, 8, (0.3, 0.85), &[HAT]),
-            (54, 2, 4, (0.8, 0.5), &[HAT, HAT_DOWN]),
-            (58, 6, 9, (0.45, 0.9), &[HAT_DOWN, HAT, HAT_UP]),
-        ])
+    let claps = |soft: f32, last: &[(i64, u8, f32)]| -> Vec<Note> {
+        let back = (0..4).flat_map(|i| [n(i * 16 + 8, 1, 38, soft), n(i * 16 + 8, 1, 40, 0.8 * soft)]);
+        back.chain(last.iter().map(|(s, p, v)| n(*s, 1, *p, *v * soft))).collect()
     };
-    // the first time round it has fewer of them
-    let plain = || {
-        rolled(&[
-            (14, 2, 3, (0.45, 0.8), &[HAT]),
-            (30, 2, 4, (0.4, 0.8), &[HAT]),
-            (60, 4, 12, (0.35, 0.9), &[HAT, HAT_UP]),
-        ])
-    };
-    let back = |last: &[(i64, u8, f32)]| -> Vec<Note> {
-        let two = (0..4).flat_map(|i| [n(i * 16 + 8, 1, SNARE, 1.0), n(i * 16 + 8, 1, CLAP, 0.85)]);
-        two.chain(last.iter().map(|(s, p, v)| n(*s, 1, *p, *v))).collect()
-    };
-    let rims: Vec<Note> = (0..4).map(|i| n(i * 16 + 8, 1, RIM, 0.9)).collect();
-    let quiet = [rims, hats(0, 64, 32, (0.4, 0.5), &[HAT]), hats(30, 2, 3, (0.3, 0.5), &[HAT])].concat();
+    let wood = |soft: f32| -> Vec<Note> { (0..4).map(|i| n(i * 16 + 8, 1, 37, soft)).collect() };
+    let quiet = [wood(0.9), hats(0, 64, 32, 0.4, 0.55), hats(30, 2, 3, 0.3, 0.5), hats(60, 2, 4, 0.3, 0.6)].concat();
     b.drawn(&on, &hand, "kit, soft", 0, 4, quiet, &[(VERSE, 8), (40, 4), (HOME, 4)]);
-    let ghosts = [(15, SNARE, 0.08), (29, OPEN, 0.7), (39, RIM, 0.7), (42, RIM, 0.6), (61, SNARE, 0.1)];
-    let t_main = b.drawn(&on, &hand, "kit", 0, 4, [back(&ghosts), plain()].concat(), &[(DROP, 8), (DROP_2, 8)]);
-    let ghosts = [(3, RIM, 0.6), (15, SNARE, 0.08), (18, OPEN, 0.7), (35, RIM, 0.6), (45, SNARE, 0.1), (50, OPEN, 0.7)];
-    b.drawn(&on, &hand, "kit, rolling", 0, 4, [back(&ghosts), bent()].concat(), &[(24, 4), (56, 4)]);
-    // the end of a round: everything stops for a beat, and the snare runs
-    let mut stop = [back(&ghosts), bent()].concat();
-    stop.retain(|x| x.start < Ticks::sixteenths(56));
-    stop.extend([(56, 1.0), (59, 0.8), (60, 0.5), (61, 0.65), (62, 0.8), (63, 0.95)].map(|(s, v)| n(s, 1, SNARE, v)));
-    b.drawn(&on, &hand, "kit, turning", 0, 4, stop, &[(28, 4), (60, 4)]);
+    let main = [claps(1.0, &[(30, 46, 0.7), (39, 40, 0.4), (61, 40, 0.45)]), busy(0.9)].concat();
+    let t_main = b.drawn(&on, &hand, "kit", 0, 4, main, &[(DROP, 12), (DROP_2, 12)]);
+    let fill = [claps(1.0, &[(55, 40, 0.5), (59, 40, 0.65), (61, 40, 0.75), (62, 40, 0.9)]), busy(0.9)].concat();
+    b.drawn(&on, &hand, "kit, turning", 0, 4, fill, &[(28, 4), (60, 4)]);
     // the lifts have no drums but a hat that winds up
-    let up = [
-        hats(0, 32, 16, (0.3, 0.5), &[HAT]),
-        hats(32, 16, 16, (0.35, 0.55), &[HAT]),
-        hats(48, 8, 16, (0.4, 0.8), &[HAT_DOWN, HAT, HAT_UP]),
-    ];
-    b.drawn(&on, &hand, "winding", 0, 4, up.concat(), &[(LIFT, 4), (LIFT_2, 4)]);
-
-    // a cowbell on two notes that sit in every chord but the last
-    let (bell, src, ins) = b.track("cowbell", 2, Some(drums));
-    let on = b.samplers(bell, src, ins, &[(56, hard("cowbell"), -6.0), (57, hard("high cowbell"), -6.0)]);
-    let hand = b.roll(&on);
-    let (c, f) = (56, 57);
-    let riff = [(3, c, 0.8), (6, c, 0.9), (9, f, 0.75), (12, c, 0.7), (19, c, 0.8), (22, f, 0.9), (25, c, 0.7)];
-    let riff = (0..4).flat_map(|i| riff.map(|(s, p, v)| n(i * 32 + s, 1, p, v)));
-    let riff = riff.filter(|x| x.start < bars(7)).collect();
-    b.drawn(&on, &hand, "cowbell", 2, 8, riff, &[(24, 8), (56, 8)]);
+    let up = [hats(0, 32, 16, 0.3, 0.5), hats(32, 16, 16, 0.35, 0.55), hats(48, 8, 16, 0.4, 0.8)].concat();
+    b.drawn(&on, &hand, "winding", 0, 4, up, &[(LIFT, 4), (LIFT_2, 4)]);
 
     let (ring, src, ins) = b.track("crash", 0, Some(drums));
     let on = b.samplers(ring, src, ins, &[(49, crash, -6.0)]);
@@ -386,13 +299,14 @@ pub fn song() -> Demo {
 
     // small tuned sounds, a loop of three beats against one of five
     let (perc, src, ins) = b.track("percussion", 2, Some(drums));
-    let pads = [(37, drum("click"), -9.0), (60, drum("shaker"), -12.0), (62, drum("wood"), -9.0)];
+    let pads =
+        [(37, drum("click"), -9.0), (60, drum("blip"), -11.0), (45, drum("fm tom"), -8.0), (62, drum("wood"), -9.0)];
     let on = b.samplers(perc, src, ins, &pads);
     let few = b.rings(src, &[(37, 12, 5, 0, 0.55, 1), (62, 20, 7, 2, 0.5, 2)], 0.0, human);
     b.clip(&on, &few, "three and five", 2, 15, &[(8, 8), (36, 8), (HOME, 6)]);
-    let more = [(37, 12, 5, 0, 0.7, 1), (60, 16, 8, 2, 0.55, 0), (62, 20, 7, 2, 0.5, 2)];
+    let more = [(37, 12, 5, 0, 0.7, 1), (60, 16, 3, 3, 0.55, 1), (45, 16, 2, 6, 0.75, 0), (62, 20, 7, 2, 0.5, 2)];
     let more = b.rings(src, &more, 0.0, human);
-    let p_main = b.clip(&on, &more, "with a shaker", 2, 15, &[(DROP, 16), (DROP_2, 16)]);
+    let p_main = b.clip(&on, &more, "all four", 2, 15, &[(DROP, 16), (DROP_2, 16)]);
 
     // ---- low
     let low_end = b.group("low", 1, None);
@@ -401,7 +315,21 @@ pub fn song() -> Demo {
     let under = b.roll(&bass_on);
     let lazy = [(0, 5, 0, 0.9), (10, 3, 0, 0.8), (14, 2, 12, 0.6), (16, 5, 0, 0.9), (27, 2, 7, 0.65), (29, 3, 12, 0.7)];
     b.drawn(&bass_on, &under, "lazy", 1, 8, line(&DUSK_ROOTS, &lazy), &[(VERSE, 8)]);
-    let b_main = b.drawn(&bass_on, &under, "with the 808", 1, 8, rolling(&GLOW_ROOTS), &[(56, 8)]);
+    let bounce = [
+        (0, 3, 0, 1.0),
+        (3, 1, 12, 0.6),
+        (6, 2, 0, 0.85),
+        (10, 3, 0, 0.95),
+        (13, 1, 12, 0.65),
+        (14, 2, 7, 0.8),
+        (16, 3, 0, 1.0),
+        (19, 2, 0, 0.8),
+        (22, 1, 12, 0.6),
+        (26, 2, 0, 0.95),
+        (29, 1, 7, 0.7),
+        (30, 2, 12, 0.8),
+    ];
+    let b_main = b.drawn(&bass_on, &under, "bouncing", 1, 8, line(&GLOW_ROOTS, &bounce), &[(56, 8)]);
     b.cc(
         b_main,
         bass_on.at(6),
@@ -411,11 +339,13 @@ pub fn song() -> Demo {
     let (sub, src, ins) = b.track("sub", 1, Some(low_end));
     let sub_on = b.patch(sub, src, ins, SLIDING);
     let deep = b.roll(&sub_on);
-    let s_main = b.drawn(&sub_on, &deep, "808", 1, 8, rolling(&GLOW_ROOTS), &[(DROP, 8), (DROP_2, 8)]);
-    // the second time it stops with the drums
-    let mut falling = rolling(&GLOW_ROOTS);
-    falling.retain(|x| x.start < Ticks::sixteenths(120));
-    b.drawn(&sub_on, &deep, "808, turning", 1, 8, falling, &[(24, 8), (56, 8)]);
+    let slides =
+        [(0, 7, 0, 1.0), (7, 3, 0, 0.75), (10, 5, 0, 0.95), (16, 3, 0, 1.0), (19, 6, 0, 0.8), (26, 5, 0, 0.95)];
+    let s_main = b.drawn(&sub_on, &deep, "808", 1, 8, line(&GLOW_ROOTS, &slides), &[(DROP, 8), (DROP_2, 8)]);
+    // one slide to eight bars: a note that starts while another is held
+    let mut once = line(&GLOW_ROOTS, &slides);
+    once.push(n(60, 3, GLOW_ROOTS[3] + 12, 0.8));
+    b.drawn(&sub_on, &deep, "808, one slide", 1, 8, once, &[(24, 8), (56, 8)]);
     let held = [30, 33, 37, 35, 33, 33].iter().enumerate().map(|(i, r)| n(i as i64 * 32, 30, *r, 0.42)).collect();
     b.drawn(&sub_on, &deep, "long notes", 1, 12, held, &[(BREAK, 12)]);
     let last = vec![n(0, 30, 33, 0.5), n(32, 30, 35, 0.5), n(64, 40, 28, 0.5)];
@@ -464,25 +394,27 @@ pub fn song() -> Demo {
 
     // each time the arp reaches its top a bell answers
     let (glass, src, ins) = b.track("bells", 3, Some(music));
-    let on = b.patch(glass, src, ins, GLASS);
+    let on = b.patch(glass, src, ins, RINGING);
+    b.ops.extend(load(&doc, on.at(1), "glockenspiel", &[("vel", 0.7)]));
     let high = [("octave", 5.0), ("gate", 1.0), ("vel", 0.75)];
     let pick = [("rate", 2.0), ("mode", 3.0), ("octaves", 1.0), ("gate", 0.9)];
     let answer = b.builder(&on, &high, &[(ARP, &pick), (VELOCITY, &[("random", 0.35)])]);
-    b.cable(on.at(8), "out", answer[1], "clock");
+    b.cable(on.at(3), "out", answer[1], "clock");
     b.chords(&on, &answer, "bells at dusk", 3, &DUSK, &[(VERSE, 8)]);
     let g_glow = b.chords(&on, &answer, "bells", 3, &GLOW, &[(DROP, 8), (24, 8), (DROP_2, 8), (56, 8)])[0];
     b.chords(&on, &answer, "bells in the dream", 3, &DREAM, &[(BREAK, 12)]);
     b.chords(&on, &answer, "bells leave", 3, &LAND, &[(HOME, 8)]);
 
-    // plucked strings where there is room
-    let (harp, src, ins) = b.track("harp", 2, Some(music));
-    let on = b.patch(harp, src, ins, HARP);
+    // a piano where there is room
+    let (piano, src, ins) = b.track("piano", 2, Some(music));
+    let on = b.patch(piano, src, ins, RECORDED);
+    b.ops.extend(load(&doc, on.at(1), "upright piano", &[("vel", 0.7), ("release", 0.5)]));
     let broken = [("octave", 3.0), ("voicing", 4.0), ("rhythm", 9.0), ("gate", 0.95), ("vel", 0.72)];
     let loose: Link = (VELOCITY, &[("random", 0.35)]);
     let rolled = b.builder(&on, &broken, &[time, loose]);
-    b.chords(&on, &rolled, "harp", 2, &DREAM, &[(BREAK, 12)]);
-    b.chords(&on, &rolled, "harp lands", 2, &LAND, &[(HOME, 7)]);
-    b.chords(&on, &rolled, "harp at dusk", 2, &DUSK_END, &[(8, 4)]);
+    b.chords(&on, &rolled, "piano", 2, &DREAM, &[(BREAK, 12)]);
+    b.chords(&on, &rolled, "piano lands", 2, &LAND, &[(HOME, 7)]);
+    b.chords(&on, &rolled, "piano at dusk", 2, &DUSK_END, &[(8, 4)]);
 
     // the wall: pushed chords in the first drop, held ones later
     let (wall, src, ins) = b.track("wall", 4, Some(music));
@@ -502,10 +434,23 @@ pub fn song() -> Demo {
         }
     }
 
+    // strings that hold the chords when it gets big, and in the break
+    let (strings, src, ins) = b.track("strings", 6, Some(music));
+    let on = b.patch(strings, src, ins, RECORDED);
+    let slow = [("attack", 0.35), ("release", 1.2), ("vel", 0.4)];
+    b.ops.extend(load(&doc, on.at(1), "string section", &slow));
+    let held = [("octave", 4.0), ("voicing", 4.0), ("gate", 1.0), ("vel", 0.75)];
+    let ids = b.builder(&on, &held, &[]);
+    b.chords(&on, &ids, "strings rise", 6, &CLIMB, &[(LIFT, 4), (LIFT_2, 4)]);
+    b.chords(&on, &ids, "strings", 6, &GLOW_BARE, &[(24, 8), (56, 8)]);
+    b.chords(&on, &ids, "strings dream", 6, &DREAM, &[(BREAK, 12)]);
+    b.chords(&on, &ids, "strings land", 6, &LAND, &[(HOME, 7)]);
+
     // ---- the figure
-    let (mallet, src, ins) = b.track("mallet", 7, Some(music));
+    let (harp, src, ins) = b.track("harp", 7, Some(music));
     let mal_ins = ins;
-    let mal_on = b.patch(mallet, src, ins, MALLET);
+    let mal_on = b.patch(harp, src, ins, STRUCK);
+    b.ops.extend(load(&doc, mal_on.at(1), "harp", &[("vel", 0.6), ("release", 0.8)]));
     let hand = b.roll(&mal_on);
     let mut near = figure(0, 0.85);
     near.retain(|x| x.start < bars(4));
@@ -629,7 +574,7 @@ pub fn song() -> Demo {
 
     // ---- the launcher
     let scenes: [(&str, Vec<(TrackId, ClipId)>); 3] = [
-        ("near", vec![(mallet, m_near)]),
+        ("near", vec![(harp, m_near)]),
         (
             "drop",
             vec![
@@ -642,11 +587,11 @@ pub fn song() -> Demo {
                 (arp, skips[0]),
                 (glass, g_glow),
                 (wall, w_push),
-                (mallet, m_whole),
+                (harp, m_whole),
                 (saws, s_fig),
             ],
         ),
-        ("dream", vec![(lead, l_dream), (wall, w_big[0]), (mallet, m_bye)]),
+        ("dream", vec![(lead, l_dream), (wall, w_big[0]), (harp, m_bye)]),
     ];
     for (i, (name, slots)) in scenes.into_iter().enumerate() {
         let id = SceneId::from_u128(b.fixed_id());
@@ -667,21 +612,20 @@ pub fn song() -> Demo {
         (arp, echo, -14.0),
         (glass, hall, -7.0),
         (glass, pluck, 0.0),
-        (harp, hall, -9.0),
-        (harp, pluck, 0.0),
+        (piano, hall, -9.0),
+        (strings, hall, -8.0),
+        (piano, pluck, 0.0),
         (wall, hall, -13.0),
-        (mallet, hall, -11.0),
-        (mallet, pluck, -3.0),
+        (harp, hall, -11.0),
+        (harp, pluck, -3.0),
         (saws, hall, -16.0),
         (lead, hall, -9.0),
         (lead, echo, -11.0),
         (talk, hall, -8.0),
         (talk, echo, -8.0),
         (kit, room, -12.0),
-        (kit, hall, -24.0),
+        (kit, hall, -19.0),
         (ring, hall, -14.0),
-        (bell, room, -14.0),
-        (bell, pluck, -14.0),
         (perc, room, -12.0),
         (perc, echo, -15.0),
         (candy, hall, -10.0),
@@ -692,21 +636,21 @@ pub fn song() -> Demo {
     }
     for (track, db) in [
         (drums, 0.0),
-        (kick, 1.0),
-        (kit, 5.0),
+        (kick, -4.0),
+        (kit, 2.0),
         (ring, -9.0),
-        (perc, -5.0),
-        (bell, -5.0),
+        (perc, -4.0),
         (low_end, 0.0),
         (bass, -3.0),
-        (sub, -2.5),
+        (sub, 0.0),
         (music, 0.0),
         (pad, 1.5),
         (arp, -2.5),
         (glass, -7.0),
-        (harp, -3.0),
+        (piano, 3.5),
+        (strings, -4.0),
         (wall, 0.0),
-        (mallet, 0.0),
+        (harp, 0.0),
         (saws, -3.0),
         (lead, -3.5),
         (talk, -5.0),
@@ -720,12 +664,12 @@ pub fn song() -> Demo {
     ] {
         b.ops.push(Op::SetValue { target: ParamTarget::Gain(track), value: db });
     }
-    for (track, pan) in [(glass, -0.25), (perc, 0.15), (bell, -0.18), (harp, 0.12), (ring, -0.1), (talk, 0.2)] {
+    for (track, pan) in [(glass, -0.25), (perc, 0.15), (piano, 0.12), (ring, -0.1), (talk, 0.2)] {
         b.ops.push(Op::SetValue { target: ParamTarget::Pan(track), value: pan });
     }
 
     // ---- fx: the kick (bus a) pushes what holds out of its way, the lead and
-    // the mallet (bus b) what is behind them, and the plucks (bus c) their own
+    // the harp (bus b) what is behind them, and the plucks (bus c) their own
     // echo, which so comes up between the notes
     const KICK: usize = 0;
     const TUNES: usize = 1;
@@ -733,8 +677,6 @@ pub fn song() -> Demo {
     let pumped =
         |ratio: f32, release: f32| [("thresh", -30.0), ("ratio", ratio), ("attack", 0.001), ("release", release)];
     let (hard, easy, some) = (pumped(2.4, 0.2), pumped(1.7, 0.2), pumped(1.3, 0.12));
-    // (the 808 only lets the click through: its own hit is part of the kick)
-    let quick = pumped(1.8, 0.07);
     let behind = [("thresh", -26.0), ("ratio", 1.4), ("attack", 0.008), ("release", 0.2)];
     let above = |hz: f32| [("mode", 2.0), ("cutoff", hz), ("res", 0.0)];
     let echoing = |len: f32, feedback: f32, hz: f32, mix: f32| {
@@ -771,7 +713,6 @@ pub fn song() -> Demo {
         &[
             (FX_FILTER, &[("mode", 2.0), ("cutoff", 20.0), ("res", 0.2)]),
             (COMP, &[("thresh", -12.0), ("ratio", 2.0), ("attack", 0.02), ("release", 0.12), ("makeup", 1.0)]),
-            (DRIVE, &[("drive", 7.0), ("tone", 12_000.0), ("level", -3.0), ("mix", 0.35)]),
         ],
     );
     let bass_fx = b.fx(
@@ -790,14 +731,12 @@ pub fn song() -> Demo {
         &doc,
         sub,
         &[
-            (DRIVE, &[("drive", 26.0), ("bias", 0.25), ("tone", 4500.0), ("level", -6.0), ("mix", 0.65)]),
-            // what a phone's speaker has of it
-            (EQ, &[("mid", 5.0), ("freq", 550.0)]),
-            (COMP, &quick),
+            (DRIVE, &[("drive", 16.0), ("bias", 0.2), ("tone", 2600.0), ("level", -5.0), ("mix", 0.5)]),
+            (COMP, &hard),
             (UTILITY, &[("width", 0.0)]),
         ],
     );
-    b.ducked_by(&doc, sub, sub_fx[2], KICK);
+    b.ducked_by(&doc, sub, sub_fx[1], KICK);
     let pad_fx = b.fx(
         &doc,
         pad,
@@ -825,22 +764,35 @@ pub fn song() -> Demo {
     );
     b.ducked_by(&doc, arp, arp_fx[3], KICK);
     b.ducked_by(&doc, arp, arp_fx[4], TUNES);
+    let string_fx = b.fx(
+        &doc,
+        strings,
+        &[
+            (FX_FILTER, &above(220.0)),
+            (EQ, &[("mid", -2.0), ("freq", 450.0), ("high", 1.5)]),
+            (COMP, &easy),
+            (COMP, &behind),
+            (UTILITY, &[("width", 0.55)]),
+        ],
+    );
+    b.ducked_by(&doc, strings, string_fx[2], KICK);
+    b.ducked_by(&doc, strings, string_fx[3], TUNES);
     let glass_fx =
         b.fx(&doc, glass, &[(CHORUS, &[("rate", 0.5), ("depth", 0.35), ("mix", 0.35)]), (FX_FILTER, &above(700.0))]);
     b.key(&doc, glass, glass_fx[1], PLUCKS, None);
-    let harp_fx = b.fx(
+    let piano_fx = b.fx(
         &doc,
-        harp,
+        piano,
         &[
             (FX_FILTER, &above(160.0)),
-            (EQ, &[("mid", -2.0), ("freq", 500.0), ("high", 2.0)]),
+            (EQ, &[("mid", -2.0), ("freq", 500.0), ("high", 5.0)]),
             (CHORUS, &[("rate", 0.25), ("depth", 0.3), ("mix", 0.3)]),
             (COMP, &[("thresh", -22.0), ("ratio", 2.5), ("attack", 0.012), ("release", 0.15), ("makeup", 3.0)]),
             (COMP, &behind),
         ],
     );
-    b.ducked_by(&doc, harp, harp_fx[4], TUNES);
-    b.key(&doc, harp, harp_fx[3], PLUCKS, None);
+    b.ducked_by(&doc, piano, piano_fx[4], TUNES);
+    b.key(&doc, piano, piano_fx[3], PLUCKS, None);
     let wall_fx = b.fx(
         &doc,
         wall,
@@ -858,7 +810,7 @@ pub fn song() -> Demo {
     b.ducked_by(&doc, wall, wall_fx[5], TUNES);
     let mal_fx = b.fx(
         &doc,
-        mallet,
+        harp,
         &[
             (FX_FILTER, &above(220.0)),
             (COMP, &[("thresh", -22.0), ("ratio", 3.0), ("attack", 0.006), ("release", 0.12), ("makeup", 5.0)]),
@@ -867,8 +819,8 @@ pub fn song() -> Demo {
             (LIMITER, &[("ceiling", -6.0), ("release", 0.05)]),
         ],
     );
-    b.key(&doc, mallet, mal_fx[2], TUNES, None);
-    b.key(&doc, mallet, mal_fx[2], PLUCKS, None);
+    b.key(&doc, harp, mal_fx[2], TUNES, None);
+    b.key(&doc, harp, mal_fx[2], PLUCKS, None);
     let saw_fx = b.fx(
         &doc,
         saws,
@@ -1033,7 +985,7 @@ pub fn song() -> Demo {
     }
     throws.extend([(16.0, -2.0, hold), (32.0, 1.0, hold), (48.0, -2.0, hold), (64.0, 1.0, hold)]);
     throws.sort_by(|a, b| a.0.total_cmp(&b.0));
-    b.lane(ParamTarget::SendLevel { track: mallet, target: pluck }, &throws);
+    b.lane(ParamTarget::SendLevel { track: harp, target: pluck }, &throws);
     // for two beats before each drop all is still
     b.lane(
         ParamTarget::Gain(music),
@@ -1055,11 +1007,12 @@ pub fn song() -> Demo {
         ],
     );
     for (track, points) in [
-        (mallet, vec![(0.0, -7.0), (4.0, -4.0), (16.0, -2.5), (32.0, -3.0), (48.0, -2.0), (56.0, -3.0), (64.0, -5.0)]),
+        (harp, vec![(0.0, -7.0), (4.0, -4.0), (16.0, -2.5), (32.0, -3.0), (48.0, -2.0), (56.0, -3.0), (64.0, -5.0)]),
         (lead, vec![(32.0, -6.5), (48.0, -5.0), (56.0, -4.5)]),
         (arp, vec![(4.0, -4.0), (16.0, -1.0), (32.0, -3.5), (48.0, -1.0), (64.0, -4.0)]),
         (glass, vec![(4.0, -8.0), (16.0, -4.5), (32.0, -6.5), (48.0, -4.5), (64.0, -7.0)]),
-        (harp, vec![(8.0, -7.5), (32.0, -3.0), (64.0, -4.0)]),
+        (piano, vec![(8.0, -1.0), (32.0, 2.0), (64.0, -1.5), (68.0, -5.5)]),
+        (strings, vec![(0.0, -4.0), (64.0, -7.0), (68.0, -9.5)]),
         // what comes before a drop leaves it room to be big
         (drums, vec![(0.0, -3.5), (16.0, 0.0), (32.0, -3.0), (48.0, 0.0), (64.0, -2.5)]),
         (low_end, vec![(0.0, -3.5), (16.0, 0.0), (32.0, -2.0), (48.0, 0.0), (64.0, -2.5)]),
@@ -1099,5 +1052,8 @@ pub fn song() -> Demo {
         carry_out(&mut doc, vec![Op::SetBlocks { clip, module: wall_fx[0], blocks: end }]);
     }
     b.finish(&mut doc);
+    // the recordings that come with the app
+    let lost = sounds.load(std::path::Path::new(""), &doc);
+    assert!(lost.is_empty(), "{lost:?}");
     Demo { doc, selected, sounds }
 }
