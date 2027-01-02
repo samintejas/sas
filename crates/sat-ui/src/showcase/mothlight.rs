@@ -1,8 +1,8 @@
 //! "mothlight": two minutes in E major over a half-time beat. A small falling
 //! figure on a harp is there from the first second, and echoes in dotted
-//! eighths; the drops give it an 808, rolling hats, strings and an arp
-//! whose highest notes strike a glockenspiel. Harp, glockenspiel, piano and
-//! strings are recordings that come with the app. The break has a tune of its own, and the
+//! eighths; the drops give it an 808, rolling hats, strings and an arp, and
+//! soft bells on the strong beats. Harp, glockenspiel, piano and strings are
+//! recordings that come with the app. The break has a tune of its own, and the
 //! last drop plays both.
 
 use super::*;
@@ -183,11 +183,6 @@ const STRUCK: Patch = (
         (7, "out", 8, "2"),
         (8, "out", 9, "in"),
     ],
-);
-/// A recorded instrument that hears the arp's highest notes too.
-const RINGING: Patch = (
-    &[(MULTI, P, &[]), (VOICE_OUT, P, &[("voices", 12.0), ("level", 0.0)]), (BUS_RECEIVE, P, &[("bus", PEAKS)])],
-    &[(0, "pitch", 1, "pitch"), (0, "gate", 1, "gate"), (0, "vel", 1, "vel"), (1, "out", 2, "in")],
 );
 /// A recorded instrument as it is.
 const RECORDED: Patch = (&[(MULTI, P, &[])], &[(0, "pitch", 1, "pitch"), (0, "gate", 1, "gate"), (0, "vel", 1, "vel")]);
@@ -392,19 +387,6 @@ pub fn song() -> Demo {
     b.cable(clock, "gate", skip[1], "clock");
     b.clocks.extend(skips.iter().map(|c| (*c, clock)));
 
-    // each time the arp reaches its top a bell answers
-    let (glass, src, ins) = b.track("bells", 3, Some(music));
-    let on = b.patch(glass, src, ins, RINGING);
-    b.ops.extend(load(&doc, on.at(1), "glockenspiel", &[("vel", 0.7)]));
-    let high = [("octave", 5.0), ("gate", 1.0), ("vel", 0.75)];
-    let pick = [("rate", 2.0), ("mode", 3.0), ("octaves", 1.0), ("gate", 0.9)];
-    let answer = b.builder(&on, &high, &[(ARP, &pick), (VELOCITY, &[("random", 0.35)])]);
-    b.cable(on.at(3), "out", answer[1], "clock");
-    b.chords(&on, &answer, "bells at dusk", 3, &DUSK, &[(VERSE, 8)]);
-    let g_glow = b.chords(&on, &answer, "bells", 3, &GLOW, &[(DROP, 8), (24, 8), (DROP_2, 8), (56, 8)])[0];
-    b.chords(&on, &answer, "bells in the dream", 3, &DREAM, &[(BREAK, 12)]);
-    b.chords(&on, &answer, "bells leave", 3, &LAND, &[(HOME, 8)]);
-
     // a piano where there is room
     let (piano, src, ins) = b.track("piano", 2, Some(music));
     let on = b.patch(piano, src, ins, RECORDED);
@@ -476,6 +458,19 @@ pub fn song() -> Demo {
             .map(|(s, l, p)| n(s, l, p, 0.7)),
     );
     let m_bye = b.drawn(&mal_on, &hand, "figure, leaving", 7, 8, bye, &[(HOME, 8)]);
+
+    // soft bells strike with its notes on the strong beats, later in the song
+    let (glass, src, ins) = b.track("bells", 3, Some(music));
+    let on = b.patch(glass, src, ins, RECORDED);
+    b.ops.extend(load(&doc, on.at(1), "glockenspiel", &[("vel", 0.7)]));
+    let hand = b.roll(&on);
+    let strong = |notes: Vec<Note>| -> Vec<Note> {
+        let half = Ticks::quarters(2).0;
+        let on_beat = notes.into_iter().filter(|x| x.start.0 % half == 0 && x.chance >= 1.0);
+        on_beat.map(|x| Note { velocity: 0.55, len: Ticks::quarters(2), ..x }).collect()
+    };
+    let g_glow = b.drawn(&on, &hand, "bells", 3, 8, strong(figure(0, 0.6)), &[(DROP_2, 8)]);
+    b.drawn(&on, &hand, "bells, again", 3, 8, strong(answered(0, 0.6)), &[(24, 8), (56, 8)]);
 
     // saws that play it an octave down in the drops
     let (saws, src, ins) = b.track("saws", 4, Some(music));
@@ -611,7 +606,6 @@ pub fn song() -> Demo {
         (arp, hall, -15.0),
         (arp, echo, -14.0),
         (glass, hall, -7.0),
-        (glass, pluck, 0.0),
         (piano, hall, -9.0),
         (strings, hall, -8.0),
         (piano, pluck, 0.0),
@@ -777,9 +771,7 @@ pub fn song() -> Demo {
     );
     b.ducked_by(&doc, strings, string_fx[2], KICK);
     b.ducked_by(&doc, strings, string_fx[3], TUNES);
-    let glass_fx =
-        b.fx(&doc, glass, &[(CHORUS, &[("rate", 0.5), ("depth", 0.35), ("mix", 0.35)]), (FX_FILTER, &above(700.0))]);
-    b.key(&doc, glass, glass_fx[1], PLUCKS, None);
+    b.fx(&doc, glass, &[(FX_FILTER, &above(700.0)), (FX_FILTER, &[("mode", 0.0), ("cutoff", 6500.0), ("res", 0.0)])]);
     let piano_fx = b.fx(
         &doc,
         piano,
@@ -1010,7 +1002,7 @@ pub fn song() -> Demo {
         (harp, vec![(0.0, -7.0), (4.0, -4.0), (16.0, -2.5), (32.0, -3.0), (48.0, -2.0), (56.0, -3.0), (64.0, -5.0)]),
         (lead, vec![(32.0, -6.5), (48.0, -5.0), (56.0, -4.5)]),
         (arp, vec![(4.0, -4.0), (16.0, -1.0), (32.0, -3.5), (48.0, -1.0), (64.0, -4.0)]),
-        (glass, vec![(4.0, -8.0), (16.0, -4.5), (32.0, -6.5), (48.0, -4.5), (64.0, -7.0)]),
+        (glass, vec![(0.0, -9.0), (48.0, -10.0)]),
         (piano, vec![(8.0, -1.0), (32.0, 2.0), (64.0, -1.5), (68.0, -5.5)]),
         (strings, vec![(0.0, -4.0), (64.0, -7.0), (68.0, -9.5)]),
         // what comes before a drop leaves it room to be big
