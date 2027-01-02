@@ -3,6 +3,8 @@
 //! then over minor chords, then cut up over a broken beat and major ones, and
 //! at last under the long tune that the lead sings in the break.
 
+mod mothlight;
+
 use im::{OrdMap, Vector};
 use sat_doc::sat_time::{PPQ, Ticks};
 use sat_doc::*;
@@ -19,11 +21,23 @@ use sat_modules::instrument::{
 use sat_modules::notefx::{ARP, CHANCE, GROOVE, VELOCITY};
 use sat_modules::{EUCLID, PIANO_ROLL, TURING};
 
+pub use mothlight::song as mothlight;
+
 use crate::demo::Demo;
 use crate::showcase_sounds;
 
 /// The song's tempo in its first drop; it breathes around it.
 pub const BPM: f32 = 124.0;
+
+/// The song that SAT_SHOWCASE names ("mothlight", or anything else for
+/// "carrier"), or the app's demo without it. For the examples.
+pub fn picked() -> Demo {
+    match std::env::var("SAT_SHOWCASE").as_deref() {
+        Ok("mothlight") => mothlight(),
+        Ok(_) => song(),
+        Err(_) => crate::demo::demo(),
+    }
+}
 
 /// Bars → ticks in 4/4.
 pub fn bars(n: i64) -> Ticks {
@@ -490,9 +504,59 @@ impl B {
         id
     }
 
+    /// The song's sections: name, the bar it starts at and a colour; the
+    /// last one ends at `end`.
+    fn sections(&mut self, parts: &[(&str, i64, u8)], end: i64) {
+        let ends = parts.iter().skip(1).map(|p| p.1).chain([end]);
+        let sections = parts.iter().zip(ends).map(|((name, start, color), end)| sat_doc::Section {
+            id: sat_doc::SectionId::from_u128(*start as u128 + 1),
+            name: (*name).into(),
+            start: bars(*start),
+            length: bars(end - start),
+            color: Color(*color),
+        });
+        self.ops.push(Op::SetSections { sections: sections.collect() });
+    }
+
+    /// Carries the ops out on `doc`. Of several makers on a track each then
+    /// plays in its own regions.
+    fn settle(&mut self, doc: &mut Document) {
+        sat_modules::instrument::plug_in(doc, &mut self.ops);
+        carry_out(doc, std::mem::take(&mut self.ops));
+        for (clip, _, last) in &self.plays {
+            let ops = sat_modules::feed_ops(doc, doc.clips[clip].track, *last);
+            carry_out(doc, ops);
+        }
+        sat_modules::blocks::settle_in(doc);
+        for (clip, first, _) in &self.plays {
+            for m in sat_modules::blocks::makers(doc, doc.clips[clip].track) {
+                let on = m == *first || self.clocks.contains(&(*clip, m));
+                let ops = sat_modules::blocks::switch(doc, m, *clip, on);
+                carry_out(doc, ops);
+            }
+        }
+    }
+
+    /// Tidies the patches and lays the automation along the song: the last
+    /// thing to do.
+    fn finish(self, doc: &mut Document) {
+        crate::patch::tidy_all(doc);
+        for (target, points) in self.lanes {
+            let ops = crate::automation::along_song(doc, &target, &points);
+            carry_out(doc, ops);
+        }
+    }
+
     /// Automation of `target` along the song through (bar, value, curve) points.
     fn lane(&mut self, target: ParamTarget, points: &[(f64, f32, Curve)]) {
         self.lanes.push((target, points.iter().map(|(b, v, c)| bp(*b, *v, *c)).collect()));
+    }
+}
+
+/// Carries `ops` out on `doc`.
+fn carry_out(doc: &mut Document, ops: Vec<Op>) {
+    for op in ops {
+        apply(doc, op).expect("the song's ops are valid");
     }
 }
 
@@ -1081,6 +1145,34 @@ fn line(roots: &[u8; 8], riff: &[(i64, i64, i8, f32)]) -> Vec<Note> {
         .collect()
 }
 
+/// `notes` as a singer would phrase them: long ones are scooped into from
+/// below, then swell, and their pressure comes with the swell.
+fn sung(b: &mut B, notes: &[(i64, i64, u8)]) -> Vec<Note> {
+    let mut out = Vec::new();
+    for (s, l, p) in notes {
+        let mut note = n(*s, *l, *p, if *l >= 8 { 0.9 } else { 0.78 });
+        if *l >= 8 {
+            let (id, end) = (CurveId::from_u128(b.fixed_id()), *l as f64 / 16.0);
+            let curves = NoteCurves {
+                bend: [bp(0.0, -1.0, Curve::Bend(-0.4)), bp(0.05, 0.0, Curve::Linear)].into_iter().collect(),
+                pressure: [
+                    bp(0.0, 0.1, Curve::Hold),
+                    bp(end * 0.35, 0.1, Curve::Bend(0.3)),
+                    bp(end * 0.8, 0.8, Curve::Linear),
+                    bp(end, 0.3, Curve::Linear),
+                ]
+                .into_iter()
+                .collect(),
+                ..NoteCurves::default()
+            };
+            b.ops.push(Op::SetCurves { id, curves });
+            note.expr.curves = Some(id);
+        }
+        out.push(note);
+    }
+    out
+}
+
 /// Builds the song.
 pub fn song() -> Demo {
     let mut doc = Document::new(42);
@@ -1507,34 +1599,9 @@ pub fn song() -> Demo {
     let lead_ins = ins;
     let lead_on = b.patch(lead, src, ins, LEAD);
     let voice = b.notes(src, &[(PIANO_ROLL, &[(sat_modules::MORE, 1.0)])]);
-    let sing = |b: &mut B, notes: &[(i64, i64, u8)]| -> Vec<Note> {
-        let mut out = Vec::new();
-        for (s, l, p) in notes {
-            let mut note = n(*s, *l, *p, if *l >= 8 { 0.9 } else { 0.78 });
-            if *l >= 8 {
-                let (id, end) = (CurveId::from_u128(b.fixed_id()), *l as f64 / 16.0);
-                let curves = NoteCurves {
-                    bend: [bp(0.0, -1.0, Curve::Bend(-0.4)), bp(0.05, 0.0, Curve::Linear)].into_iter().collect(),
-                    pressure: [
-                        bp(0.0, 0.1, Curve::Hold),
-                        bp(end * 0.35, 0.1, Curve::Bend(0.3)),
-                        bp(end * 0.8, 0.8, Curve::Linear),
-                        bp(end, 0.3, Curve::Linear),
-                    ]
-                    .into_iter()
-                    .collect(),
-                    ..NoteCurves::default()
-                };
-                b.ops.push(Op::SetCurves { id, curves });
-                note.expr.curves = Some(id);
-            }
-            out.push(note);
-        }
-        out
-    };
-    let sigh = sing(&mut b, &[&SONG[..], &SIGH[..]].concat());
+    let sigh = sung(&mut b, &[&SONG[..], &SIGH[..]].concat());
     let l_song = b.drawn(&lead_on, &voice, "song", 3, 16, sigh, &[(56, 16)]);
-    let cry = sing(&mut b, &[&SONG[..], &CRY[..]].concat());
+    let cry = sung(&mut b, &[&SONG[..], &CRY[..]].concat());
     let l_cry = b.drawn(&lead_on, &voice, "song, last", 3, 16, cry, &[(92, 16)]);
 
     // the machine answers in the rests of the tune
@@ -2269,43 +2336,11 @@ pub fn song() -> Demo {
         ("both", FINAL_AT, 3),
         ("home", OUTRO_AT, 6),
     ];
-    let ends = parts.iter().skip(1).map(|p| p.1).chain([END]);
-    b.ops.push(Op::SetSections {
-        sections: parts
-            .iter()
-            .zip(ends)
-            .map(|((name, start, color), end)| sat_doc::Section {
-                id: sat_doc::SectionId::from_u128(*start as u128 + 1),
-                name: (*name).into(),
-                start: bars(*start),
-                length: bars(end - start),
-                color: Color(*color),
-            })
-            .collect(),
-    });
+    b.sections(&parts, END);
 
-    sat_modules::instrument::plug_in(&doc, &mut b.ops);
-    for op in b.ops {
-        apply(&mut doc, op).expect("the song's ops are valid");
-    }
-    let done = |doc: &mut Document, ops: Vec<Op>| {
-        for op in ops {
-            apply(doc, op).expect("the song's ops are valid");
-        }
-    };
-    for (clip, _, last) in &b.plays {
-        let ops = sat_modules::feed_ops(&doc, doc.clips[clip].track, *last);
-        done(&mut doc, ops);
-    }
-    sat_modules::blocks::settle_in(&mut doc);
-    // of several makers in a track, each plays in its own regions
-    for (clip, first, _) in &b.plays {
-        for m in sat_modules::blocks::makers(&doc, doc.clips[clip].track) {
-            let ops = sat_modules::blocks::switch(&doc, m, *clip, m == *first || b.clocks.contains(&(*clip, m)));
-            done(&mut doc, ops);
-        }
-    }
+    b.settle(&mut doc);
     // the radio is on only where the signal is far away
+    let done = carry_out;
     for (clip, _, _) in b.plays.iter().filter(|p| doc.clips[&p.0].track == signal).cloned().collect::<Vec<_>>() {
         for m in [sig_fx[0], sig_fx[1]] {
             let ops = sat_modules::blocks::switch(&doc, m, clip, clip == f_far || clip == f_bye);
@@ -2321,11 +2356,7 @@ pub fn song() -> Demo {
         &mut doc,
         vec![Op::SetBlocks { clip: a_rise, module: arp_fx[0], blocks: Vector::unit(Block::over(bars(6), bars(8))) }],
     );
-    crate::patch::tidy_all(&mut doc);
-    for (target, points) in b.lanes {
-        let ops = crate::automation::along_song(&doc, &target, &points);
-        done(&mut doc, ops);
-    }
+    b.finish(&mut doc);
     Demo { doc, selected, sounds }
 }
 

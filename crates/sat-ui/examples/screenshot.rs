@@ -152,8 +152,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         ..Default::default()
     };
-    let mut demo =
-        if std::env::var_os("SAT_SHOWCASE").is_some() { sat_ui::showcase::song() } else { sat_ui::demo::demo() };
+    let mut demo = sat_ui::showcase::picked();
     if let Some(c) = demo.doc.clips.values().find(|c| c.name == view) {
         demo.selected = c.id;
     }

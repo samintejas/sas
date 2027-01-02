@@ -309,9 +309,11 @@ fn dull(x: Vec<f32>, hz: f32, rate: f32) -> Vec<f32> {
     x.into_iter().map(|x| low.process(x, hz, 0.0, rate, Mode::LowPass)).collect()
 }
 
-/// The demo song's electronic drums, a sound each.
-fn club() -> Vec<(&'static str, Sample)> {
+/// The demo song's electronic drums, a sound each, the tuned ones `up`
+/// semitones higher.
+fn club(up: f32) -> Vec<(&'static str, Sample)> {
     let rate = RATE;
+    let bleep = |rate, hz: f32, ratio, bend, fall, len| bleep(rate, hz * 2f32.powf(up / 12.0), ratio, bend, fall, len);
     let hit = |name, (mut l, mut r): (Vec<f32>, Vec<f32>), peak: f32| {
         normalize(&mut l, &mut r, peak);
         (name, Sample { rate, l, r })
@@ -453,8 +455,9 @@ fn vinyl(len: f32) -> Sample {
 }
 
 /// Small things that happen once in a song, each panned about and a beat or
-/// so long; `bar` is a bar's length in seconds.
-fn candy(bar: f32) -> Vec<(&'static str, Sample)> {
+/// so long; `bar` is a bar's length in seconds, `up` how many semitones above f
+/// minor they are.
+fn candy(bar: f32, up: f32) -> Vec<(&'static str, Sample)> {
     use std::f32::consts::TAU;
     let rate = FX_RATE;
     let beat = bar / 4.0;
@@ -492,7 +495,7 @@ fn candy(bar: f32) -> Vec<(&'static str, Sample)> {
             (p * TAU + (q * TAU).sin() * bend).sin() * (1.0 - t / long).max(0.0)
         }
     };
-    let hz = |note: f32| 440.0 * 2f32.powf((note - 69.0) / 12.0);
+    let hz = |note: f32| 440.0 * 2f32.powf((note + up - 69.0) / 12.0);
     let mut dice = Noise::new(271);
     let mut roll = move || dice.sample();
     let bubbles = (0..9)
@@ -714,22 +717,25 @@ pub struct Sounds {
 /// The sounds, made on first use. `bar` is a bar's length in seconds.
 pub fn sounds(bar: f32) -> &'static Sounds {
     static SOUNDS: OnceLock<Sounds> = OnceLock::new();
-    SOUNDS.get_or_init(|| {
-        let (kit, slices) = make_kit();
-        Sounds {
-            breaks: breaks(&kit, &slices),
-            kit,
-            slices,
-            club: club(),
-            candy: candy(bar),
-            riser: sweep(bar * 4.0, true, 3),
-            downlifter: sweep(bar * 2.0, false, 9),
-            impact: impact(),
-            reverse: reverse_crash(),
-            air: air(bar * 16.0),
-            vinyl: vinyl(bar * 4.0),
-        }
-    })
+    SOUNDS.get_or_init(|| tuned(bar, 0.0))
+}
+
+/// The same with what has a pitch `up` semitones above f minor's.
+pub fn tuned(bar: f32, up: f32) -> Sounds {
+    let (kit, slices) = make_kit();
+    Sounds {
+        breaks: breaks(&kit, &slices),
+        kit,
+        slices,
+        club: club(up),
+        candy: candy(bar, up),
+        riser: sweep(bar * 4.0, true, 3),
+        downlifter: sweep(bar * 2.0, false, 9),
+        impact: impact(),
+        reverse: reverse_crash(),
+        air: air(bar * 16.0),
+        vinyl: vinyl(bar * 4.0),
+    }
 }
 
 /// The samples the browser offers without any files: name, what it is for
