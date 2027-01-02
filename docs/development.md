@@ -34,12 +34,12 @@ including Mesa's lavapipe):
 ```sh
 cargo run --release -p sat-ui --example screenshot -- arrange.png 2         # region panel
 cargo run --release -p sat-ui --example screenshot -- mixer.png 2 mixer     # mixer panel
-cargo run --release -p sat-ui --example screenshot -- euclid.png 2 euclid   # a region by name
+cargo run --release -p sat-ui --example screenshot -- chords.png 2 "arp wanders 1"   # a region by name
 cargo run --release -p sat-ui --example screenshot -- grid.png 2 clip grid  # its source grid
 cargo run --release -p sat-ui --example screenshot -- ins.png 2 clip instrument  # its instrument grid
 cargo run --release -p sat-ui --example screenshot -- fx.png 2 clip fx       # its fx grid
-cargo run --release -p sat-ui --example screenshot -- smp.png 2 ah instrument  # the vox sampler
-SAT_SOUND="grand piano" SAT_RECORDING=20 cargo run --release -p sat-ui --example screenshot -- multi.png 2 chords instrument  # a recorded sound (SAT_DOCK=collapsed for more room)
+cargo run --release -p sat-ui --example screenshot -- smp.png 2 bells instrument  # the recorded bells
+SAT_SOUND="grand piano" SAT_RECORDING=20 cargo run --release -p sat-ui --example screenshot -- multi.png 2 "arp wanders 1" instrument  # a recorded sound (SAT_DOCK=collapsed for more room)
 cargo run --release -p sat-ui --example screenshot -- pan.png 2 panel       # quick-tweak panel (SAT_QUICK=cards,fold,large,wide,learn,typing)
 cargo run --release -p sat-ui --example screenshot -- sig.png 2 panel grid   # live signals (SAT_SCOPES=click=filter,hover=adsr,pin=lfo)
 cargo run --release -p sat-ui --example screenshot -- mac.png 2 macros instrument  # the panel under the patch (SAT_DOCK=collapsed,max,focus,noleft for other layouts)
@@ -164,9 +164,9 @@ mix. A voice out is heard without a cable while nothing else goes in. Every grid
 grid's parameters over a range. The bottom panel's quick-tweak row shows the
 selected track's macros next to its scopes, spectrums, level histories,
 stereo images, tuners and notes, which are fx modules that let the sound through as it is. Knobs,
-macros and bypass switches change the sound live while it plays. The demo song is made with
-built-in modules only, down to its guitars and the leads that sing its tune;
-this is the phase 4 gate. Sounds live in the bundle's `audio/` folder; an
+macros and bypass switches change the sound live while it plays. The demo song, Ember Tide,
+is made with the app's own modules and the recorded instruments that come with
+it; this is the phase 4 gate. Sounds live in the bundle's `audio/` folder; an
 imported sound is copied there when the project is saved. Phase 5 (session +
 recording) has started with the session view: a region launcher where scenes
 are rows and tracks and groups are columns. Regions, scenes and groups launch

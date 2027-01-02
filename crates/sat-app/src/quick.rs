@@ -346,6 +346,7 @@ mod tests {
         let t = app.arrange.selected_track.unwrap();
         app.add_card(t, 0);
         app.add_card(t, 1);
+        app.add_card(t, 0);
         app.quick.scroll = 0.0;
         let was = lay(&mut app);
         let (id, r) = (was.cards[0].id, was.cards[0].rect);

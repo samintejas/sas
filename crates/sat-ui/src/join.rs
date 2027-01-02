@@ -852,6 +852,10 @@ mod tests {
             (k, p)
         };
         doc.patterns = std::mem::take(&mut doc.patterns).into_iter().map(sure).collect();
+        let chances = doc.modules.values().filter(|m| m.kind == sat_modules::notefx::CHANCE);
+        let knobs = chances.map(|m| ParamTarget::Module { module: m.id, param: "chance".into() });
+        let sure: Vec<Op> = knobs.map(|target| Op::SetValue { target, value: 1.0 }).collect();
+        let doc = Batch::after(&doc, &sure);
         let mut n = 0;
         for t in crate::arrange_edit::clip_tracks(&doc) {
             let ids = all_of(&doc, t);

@@ -1114,7 +1114,7 @@ mod tests {
 
     fn demo() -> (Document, TrackId) {
         let d = sat_ui::demo::demo();
-        let t = d.doc.tracks.values().find(|t| t.name == "lead").unwrap().id;
+        let t = d.doc.tracks.values().find(|t| t.name == "saws").unwrap().id;
         (d.doc, t)
     }
 

@@ -1,0 +1,5 @@
+name: electric guitar
+tags: pluck, real, bright
+from: the electric guitar of tonejs-instruments, by nbrosowsky
+link: https://github.com/nbrosowsky/tonejs-instruments
+licence: CC BY 3.0
