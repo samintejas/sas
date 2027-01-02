@@ -85,6 +85,8 @@ pub struct PatchView {
     pub look: sat_modules::signals::Look,
     /// The recording picked on a multisampler's map, by number.
     pub recording: Option<(ModuleId, usize)>,
+    /// The band picked on a parametric eq, by number.
+    pub band: Option<(ModuleId, usize)>,
 }
 
 /// The canvas zoom range.
@@ -1378,6 +1380,9 @@ pub fn layout(
         for m in modules_on(doc, *zone) {
             let mut c = card(doc, m, world, view.scroll, compact);
             c.kind = *kind;
+            if m.kind == sat_modules::fx::PEQ {
+                crate::eq::show_band(&mut c.face, m, crate::eq::picked(m, view.band));
+            }
             c.color = color_zone(&m.kind, *kind);
             if *kind != ZoneKind::Source && compact.is_none() {
                 mod_list(doc, view, &mut c);
@@ -1742,6 +1747,7 @@ impl PatchLayout {
                     Ctl::Graph(Graph::Notes | Graph::Dial) => PatchHit::Module(c.module),
                     Ctl::Graph(_) => PatchHit::Graph(c.module),
                     Ctl::Load => PatchHit::Sound(c.module),
+                    Ctl::Bands | Ctl::BandOn | Ctl::BandRemove => PatchHit::Graph(c.module),
                     Ctl::Recording => PatchHit::Recording(c.module),
                     Ctl::Uses => PatchHit::Choice(c.module, k.key),
                 };

@@ -22,6 +22,7 @@ pub mod demo;
 pub mod demo_sounds;
 pub mod display;
 pub mod dock;
+pub mod eq;
 pub mod face;
 pub mod fixture;
 pub mod gfx;
