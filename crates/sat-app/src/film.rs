@@ -384,8 +384,12 @@ fn shoot() {
     };
     let from = std::env::var("FILM_FROM").map_or(0, |s| (s.parse::<f64>().unwrap() * FPS).round() as usize);
     let lens = Box::new(Lens::new((w, h)));
+    let first = std::mem::take(&mut f.sound);
     let mut f = Film::new(Take::Film { poses, lens, out: to, from });
     story::tell(&mut f);
+    // what is seen is what is heard: both passes sounded the same
+    let apart = f.sound.iter().zip(&first).position(|(a, b)| (a[0] - b[0]).abs() > 0.05);
+    assert!(apart.is_none(), "the picture is not of this sound from {:.2} s on", apart.unwrap() as f64 / RATE);
     if let Take::Film { out: Out::Video(mut ff), .. } = f.take {
         drop(ff.stdin.take());
         assert!(ff.wait().unwrap().success());

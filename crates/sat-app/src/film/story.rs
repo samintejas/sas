@@ -100,9 +100,15 @@ pub fn set() -> (Document, sat_disk::Pool, &'static str) {
     (h.doc().clone(), d.sounds, NAME)
 }
 
+/// An id for `name`, the same each time the song is made: dice are thrown by
+/// it, and the sound and the picture come from two runs.
+fn fixed(name: &str) -> u128 {
+    name.bytes().fold(0xf11, |a, b| a * 257 + b as u128)
+}
+
 /// A new region of `track`, `len` bars long and placed at bar `at`.
 fn add_clip(track: TrackId, name: &str, color: u8, at: i64, len: i64) -> (ClipId, Vec<Op>) {
-    let id = ClipId::new();
+    let id = ClipId::from_u128(fixed(name));
     let clip =
         Op::AddClip { id, track, name: name.into(), color: Color(color), length: bars(len), looped: true, seed: 5 };
     let place =
@@ -118,7 +124,15 @@ fn value(module: ModuleId, param: &str, value: f32) -> Op {
 fn by_chance(doc: &Document) -> Vec<Op> {
     let t = track_named(doc, "bells");
     let (clip, mut ops) = add_clip(t, "by chance", 3, 4, 8);
-    let (m, add) = sat_modules::add_module(doc, doc.tracks[&t].source_zone.unwrap(), sat_modules::TURING, (0.0, 300.0));
+    let m = ModuleId::from_u128(fixed("turing"));
+    let add = Op::AddModule {
+        id: m,
+        grid: doc.tracks[&t].source_zone.unwrap(),
+        kind: sat_modules::TURING.into(),
+        name: "turing".into(),
+        params: sat_modules::default_params(sat_modules::TURING),
+        pos: (0.0, 300.0),
+    };
     ops.push(add);
     ops.extend(sat_modules::blocks::play_new(doc, t, m, sat_modules::TURING, clip));
     let knobs =
@@ -152,7 +166,7 @@ fn grains(doc: &Document) -> Vec<Op> {
     let zone = doc.modules[&strings].map.iter().filter(|z| !z.tail).min_by_key(near).expect("a recording");
     let mut ops = vec![add, Op::SetTrackColor { id: t, color: Color(4) }];
     let mut add = |grid: ZoneId, kind: &str, x: f32, knobs: &[(&str, f32)]| {
-        let id = ModuleId::new();
+        let id = ModuleId::from_u128(fixed(kind));
         let (name, params) = (sat_modules::label_of(kind).into(), sat_modules::params_with(kind, knobs));
         ops.push(Op::AddModule { id, grid, kind: kind.into(), name, params, pos: (x, 0.0) });
         id
@@ -203,7 +217,7 @@ fn grains(doc: &Document) -> Vec<Op> {
 fn guitar(doc: &Document) -> Vec<Op> {
     let old = module(doc, "guitar", ins::MULTI);
     let zone = doc.modules[&old].zone;
-    let id = ModuleId::new();
+    let id = ModuleId::from_u128(fixed("guitar"));
     let params = sat_modules::params_with(ins::GUITAR, &[("play", 1.0), ("legato", 2.0), ("level", 0.0)]);
     let pos = doc.modules[&old].pos;
     let mut ops = vec![Op::AddModule { id, grid: zone, kind: ins::GUITAR.into(), name: "guitar".into(), params, pos }];
