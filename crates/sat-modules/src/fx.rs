@@ -69,7 +69,7 @@ pub const MIX_INS: usize = 8;
 /// The parameter that says how many of them a mix shows.
 pub const INPUTS: &str = "ins";
 
-/// How many inputs the mix `m` has.
+/// How many inputs the mix `m` shows.
 pub fn mix_ins(m: &sat_doc::Module) -> usize {
     m.params.get(INPUTS).map_or(2, |v| v.round().clamp(1.0, MIX_INS as f32) as usize)
 }
@@ -128,6 +128,11 @@ pub const SIGNAL: &str = "signal";
 /// changes the sound, so their order never matters.
 pub fn for_panel(kind: &str) -> bool {
     shows_audio(kind) || kind == NOTES || kind == SIGNAL
+}
+
+/// Does it show several signals over each other?
+pub fn compares(kind: &str) -> bool {
+    [SCOPE, SPECTRUM, HISTORY].contains(&kind)
 }
 
 /// Does it show the audio passing through?
@@ -203,6 +208,18 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         }
         [port("rate", true), port("sync", true), port("out", false), port("uni", false)]
     };
+    // the first goes through, the others are only shown
+    const COMPARE_PORTS: [PortSpec; MIX_INS + 1] = [
+        output("out"),
+        input("in"),
+        input("2"),
+        input("3"),
+        input("4"),
+        input("5"),
+        input("6"),
+        input("7"),
+        input("8"),
+    ];
     const COMP_PORTS: [PortSpec; 3] = [input("in"), input("side"), output("out")];
     const RING_PORTS: [PortSpec; 3] = [input("in"), input("carrier"), output("out")];
     const BAND_PORTS: [PortSpec; 3] = [input("in"), output("low"), output("high")];
@@ -213,8 +230,8 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         FX_IN => &IN_PORTS,
         FX_OUT => &OUT_PORTS,
         EQ | DELAY | REVERB | HALL | CONVOLUTION | FILTER_DELAY | DRIVE | AMP | TAPE | LIMITER | FX_FILTER | CHORUS
-        | FLANGER | PHASER | TREMOLO | CRUSH | PITCH | UTILITY | PLUGIN | FX_SEND | SCOPE | SPECTRUM | HISTORY
-        | STEREO | TUNER => &THROUGH,
+        | FLANGER | PHASER | TREMOLO | CRUSH | PITCH | UTILITY | PLUGIN | FX_SEND | STEREO | TUNER => &THROUGH,
+        SCOPE | SPECTRUM | HISTORY => &COMPARE_PORTS,
         FX_RECEIVE => &OUT_ONLY,
         COMP | GATE => &COMP_PORTS,
         RING_MOD => &RING_PORTS,

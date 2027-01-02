@@ -98,7 +98,8 @@ pub enum FxKind {
     /// A bus, heard [`crate::BUS_DELAY`] samples late. No input. Params:
     /// bus (0-based), level (dB).
     BusRecv,
-    /// Passes audio through and shows it (see [`Fx::watch`]).
+    /// Passes its first input through and shows all of them (see
+    /// [`Fx::watch`]).
     Watch,
     /// A modulator: a [`VKind::Lfo`], [`VKind::Random`] or
     /// [`VKind::Follower`], with its inputs, outputs and parameters (its
@@ -171,7 +172,8 @@ enum State {
     Utility(Utility),
     RingMod(RingMod),
     External(Ext),
-    Watch(Arc<Watch>),
+    /// One for each input with a cable, and always the first.
+    Watch([Option<Arc<Watch>>; FX_INS]),
     Mod(Box<ModState>),
     Bands(Box<[[f32; color::SPLIT]; 2]>),
     Pitch(Box<PitchShift>),
@@ -193,8 +195,8 @@ impl core::fmt::Debug for Ext {
 }
 
 impl State {
-    fn new(kind: FxKind, sr: f32) -> State {
-        match kind {
+    fn new(m: &FxModule, sr: f32) -> State {
+        match m.kind {
             FxKind::Eq => State::Eq(Box::default()),
             FxKind::Comp => State::Comp(Comp::default()),
             FxKind::Delay => State::Delay(Box::new(Delay::new(sr))),
@@ -215,7 +217,7 @@ impl State {
             FxKind::Gate => State::Gate(Gate::default()),
             FxKind::Utility => State::Utility(Utility),
             FxKind::RingMod => State::RingMod(RingMod::default()),
-            FxKind::Watch => State::Watch(Arc::default()),
+            FxKind::Watch => State::Watch(std::array::from_fn(|j| (j == 0 || m.ins[j] != NONE).then(Arc::default))),
             FxKind::Mod(_) => State::Mod(Box::default()),
             FxKind::Bands => State::Bands(Box::default()),
             FxKind::Pitch => State::Pitch(Box::new(PitchShift::new(sr))),
@@ -316,7 +318,7 @@ impl Fx {
             states: mods
                 .iter()
                 .map(|m| {
-                    let mut s = State::new(m.kind, sr);
+                    let mut s = State::new(m, sr);
                     if let State::Mod(st) = &mut s {
                         // two randoms draw their own numbers
                         st.noise = Noise::new((m.key as u32) ^ (m.key >> 32) as u32);
@@ -562,10 +564,10 @@ impl Fx {
         }
     }
 
-    /// What a [`FxKind::Watch`] module in `slot` shows.
-    pub fn watch(&self, slot: usize) -> Option<&Arc<Watch>> {
+    /// What a [`FxKind::Watch`] module in `slot` shows of its input `j`.
+    pub fn watch(&self, slot: usize, j: usize) -> Option<&Arc<Watch>> {
         match self.states.get(slot)? {
-            State::Watch(w) => Some(w),
+            State::Watch(w) => w.get(j)?.as_ref(),
             _ => None,
         }
     }
@@ -613,9 +615,11 @@ impl Fx {
                 self.on[i].adopt(&old.on[j]);
                 // an external processor's state lives in its host, not here
                 if let (State::Watch(new), State::Watch(old)) = (&self.states[i], &old.states[j]) {
-                    // the screen already reads the new one
-                    if !Arc::ptr_eq(new, old) {
-                        new.adopt(old);
+                    // the screen already reads the new ones
+                    for (new, old) in new.iter().zip(old).filter_map(|(n, o)| n.as_ref().zip(o.as_ref())) {
+                        if !Arc::ptr_eq(new, old) {
+                            new.adopt(old);
+                        }
                     }
                 } else if let (State::Convolution(new), State::Convolution(old)) =
                     (&mut self.states[i], &mut old.states[j])
@@ -964,6 +968,23 @@ impl Fx {
                         }
                     }
                 }
+                // (heard whether or not its output goes anywhere)
+                FxKind::Watch => {
+                    if !o[0].l.is_empty() {
+                        let src = input(0);
+                        o[0].l[r.clone()].copy_from_slice(&src.l[r.clone()]);
+                        o[0].r[r.clone()].copy_from_slice(&src.r[r.clone()]);
+                    }
+                    if let State::Watch(w) = &self.states[i]
+                        && !bypass
+                        && on.holds() != Some(0.0)
+                    {
+                        for (j, w) in w.iter().enumerate().filter_map(|(j, w)| Some((j, w.as_ref()?))) {
+                            let src = input(j);
+                            w.write(&src.l[r.clone()], &src.r[r.clone()]);
+                        }
+                    }
+                }
                 FxKind::Merge => {
                     if !o[0].l.is_empty() {
                         o[0].l[r.clone()].fill(0.0);
@@ -1061,9 +1082,8 @@ impl Fx {
                                 m.process(l, rr, side, p, sr)
                             }
                             State::External(e) => e.0.process(l, rr, &p[..EXTERNAL_PARAMS], &[], song),
-                            State::Watch(w) => w.write(l, rr),
                             State::Pitch(x) => x.process(l, rr, p, sr),
-                            State::Mod(_) | State::Bands(_) | State::None => {}
+                            State::Watch(_) | State::Mod(_) | State::Bands(_) | State::None => {}
                         }
                         let (spare, out) = (&self.spare, &mut o[0]);
                         if round {

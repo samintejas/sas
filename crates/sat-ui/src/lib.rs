@@ -16,6 +16,7 @@ pub mod blockrow;
 pub mod browser;
 pub mod chords;
 pub mod clip_card;
+pub mod compare;
 pub mod context;
 pub mod controls;
 pub mod demo;

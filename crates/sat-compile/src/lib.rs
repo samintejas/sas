@@ -119,7 +119,7 @@ pub struct Compiled {
     /// Where each modulated knob's live positions show up: the tap and its row.
     taps: HashMap<(ModuleId, String), (Arc<ModTap>, usize)>,
     /// What the scopes and their like show.
-    watches: HashMap<ModuleId, Arc<Watch>>,
+    watches: HashMap<(ModuleId, usize), Arc<Watch>>,
 }
 
 /// What a track takes from the launcher or the arrangement.
@@ -239,9 +239,9 @@ impl Compiled {
         self.meters.get(&track)
     }
 
-    /// What a scope, spectrum or level history shows.
-    pub fn watch(&self, module: ModuleId) -> Option<&Arc<Watch>> {
-        self.watches.get(&module)
+    /// What a scope, spectrum or level history shows of its input `j`.
+    pub fn watch(&self, module: ModuleId, j: usize) -> Option<&Arc<Watch>> {
+        self.watches.get(&(module, j))
     }
 
     /// A modulated knob's live positions (0–1), one per sounding voice.
@@ -2986,8 +2986,10 @@ fn compile_inner(
                 }
                 fx = fx.with_ports(ports);
                 for (slot, m) in slots.iter().enumerate() {
-                    if let Some(w) = fx.watch(slot) {
-                        watches.insert(*m, w.clone());
+                    for j in 0..FX_INS {
+                        if let Some(w) = fx.watch(slot, j) {
+                            watches.insert((*m, j), w.clone());
+                        }
                     }
                     if let Some(i) = impulse(&doc.modules[m], doc, sounds, sample_rate as f32) {
                         fx.set_impulse(slot, i);
@@ -3016,8 +3018,7 @@ fn compile_inner(
             lane_automation(doc, &ParamTarget::Gain(t), &tempo, sample_rate),
         )
         .with_pan_lane(lane_automation(doc, &ParamTarget::Pan(t), &tempo, sample_rate))
-        .with_envelopes(clip_envelopes(doc, t, &tempo, sample_rate))
-        .with_meter(meter);
+        .with_envelopes(clip_envelopes(doc, t, &tempo, sample_rate));
         let strip = match vca {
             Some(v) => {
                 vcas.entry(v.id).or_default().push(strip_id);
@@ -3025,7 +3026,8 @@ fn compile_inner(
                 strip.with_vca(v.mixer.gain_db, lane)
             }
             None => strip,
-        };
+        }
+        .with_meter(meter);
         strips.insert(t, strip_id);
         b.node(strip_id, NodeKind::Strip(Box::new(strip)), pre.map(|p| vec![(p, 1.0)]).unwrap_or_default());
         params.insert(ParamTarget::Gain(t), (strip_id, Param::GainDb, Conv::Same));

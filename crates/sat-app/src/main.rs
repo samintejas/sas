@@ -917,6 +917,10 @@ enum Target {
     Plugins,
     /// The panel's +, for a track.
     QuickAdd(TrackId),
+    /// The + of a module in the panel that shows several signals.
+    QuickMore(ModuleId),
+    /// One of those signals.
+    QuickInput(ModuleId, usize),
     /// A macro in the panel.
     QuickMacro(sat_ui::quick::MacroRef),
     /// A card of a track's panel.
@@ -2154,9 +2158,19 @@ impl App {
         let panel = self.arrange.selected_track.filter(|_| self.panel == PanelView::Quick);
         let zones = [track, panel].into_iter().flatten().filter_map(|t| doc.tracks.get(&t)).flat_map(|t| &t.fx_zones);
         for m in zones.flat_map(|z| doc.modules_on(*z)) {
-            if let Some(w) = self.playback.compiled.watch(m.id) {
-                out.watches.insert(m.id, w.clone());
+            for j in 0..sat_modules::fx::MIX_INS {
+                if let Some(w) = self.playback.compiled.watch(m.id, j) {
+                    out.watches.insert((m.id, j), w.clone());
+                }
             }
+        }
+        if !out.watches.is_empty() {
+            let fader = |t: &TrackId| Some((*t, self.playback.compiled.meter(*t)?.fader()));
+            out.faders = doc.tracks.keys().filter_map(fader).collect();
+            let at = self.playback.playhead();
+            let bar = doc.meter_map().map_or(Ticks::quarters(4), |m| m.sig_at(at).bar_len());
+            let secs = |t: Ticks| doc.tempo_map().map_or(0.0, |m| m.tick_to_secs(t.0 as f64));
+            out.bar = secs(at + bar) - secs(at);
         }
         out.probes = Some(self.playback.probes.clone());
         out.frozen = self.frozen.clone();
@@ -4501,7 +4515,14 @@ impl App {
                 }
                 return;
             }
-            (act, Target::QuickAdd(_) | Target::QuickMacro(_) | Target::QuickCard(..)) => {
+            (
+                act,
+                Target::QuickAdd(_)
+                | Target::QuickMore(_)
+                | Target::QuickInput(..)
+                | Target::QuickMacro(_)
+                | Target::QuickCard(..),
+            ) => {
                 return self.quick_act(act, &target);
             }
             (Act::PinScope, Target::Signal(p, _)) => return self.toggle_pin(p),

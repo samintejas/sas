@@ -14,6 +14,7 @@ pub mod blocks;
 pub mod bus;
 pub mod chords;
 pub mod clocked;
+pub mod compare;
 pub mod dice;
 pub mod euclid;
 pub mod fx;
@@ -186,11 +187,12 @@ pub fn params_shown(m: &Module) -> impl Iterator<Item = &'static ParamSpec> {
 }
 
 /// How many of its numbered ports `m` shows, if a knob of its sets that:
-/// the outputs of a note split, the inputs of a mix.
+/// the outputs of a note split, the inputs of a mix or a scope.
 pub fn counted(m: &Module) -> Option<usize> {
     match m.kind.as_str() {
         instrument::NOTE_SPLIT => Some(instrument::split_outs(m)),
         fx::MERGE => Some(fx::mix_ins(m)),
+        k if fx::compares(k) => Some(compare::shown(m)),
         _ => None,
     }
 }
@@ -214,6 +216,7 @@ pub fn ports_shown(m: &Module) -> &'static [PortSpec] {
     let n = match m.kind.as_str() {
         instrument::NOTE_SPLIT => 2 + instrument::split_outs(m),
         fx::MERGE => 1 + fx::mix_ins(m),
+        k if fx::compares(k) => 1 + compare::shown(m),
         EUCLID => EUCLID_FIRST + euclid::lane_count(m),
         PIANO_ROLL | notefx::MERGE_NOTES if m.params.get(MORE).is_none_or(|v| *v < 0.5) => {
             if m.kind == PIANO_ROLL {
@@ -384,6 +387,7 @@ pub fn patch(doc: &Document, from: &PortRef, to: &PortRef, moving: Option<CableI
     if entry {
         instrument::join_up(doc, &mut ops);
     }
+    ops.extend(compare::room(b, &to.port));
     Some(ops)
 }
 

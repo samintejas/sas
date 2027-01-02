@@ -10,6 +10,7 @@ use sat_modules::signals::Look;
 use sat_theme::{Rgba, Theme};
 use vello::kurbo::{Point, Rect};
 
+use crate::compare::Names;
 use crate::controls;
 use crate::icons::{self, Icon};
 use crate::paint::{Align, Fonts, Painter, TextStyle};
@@ -142,6 +143,10 @@ pub struct Card {
     pub power: Option<Rect>,
     /// Takes a pinned scope off the panel.
     pub unpin: Option<Rect>,
+    /// Shows another track in its picture.
+    pub more: Option<Rect>,
+    /// The signals in its picture, when there are several.
+    pub names: Option<Names>,
     /// How a pinned scope shows its signal.
     pub look: Option<signals::Bar>,
     /// Under the title (empty while folded).
@@ -172,6 +177,12 @@ pub enum QuickHit {
     Large(CardId),
     /// A setting of a pinned scope.
     Look(ModuleId, signals::Part),
+    /// Shows another track in a module's picture.
+    More(ModuleId),
+    /// The name of one of the signals there: a click brings it to the front.
+    Input(ModuleId, usize),
+    /// Shows them at their faders, or as they come in.
+    Faders(ModuleId),
     /// The pin that takes a pinned scope off.
     Unpin(ModuleId),
     /// A module's power switch.
@@ -353,6 +364,17 @@ impl QuickLayout {
         if c.learn.is_some_and(|r| r.contains(pt)) {
             return QuickHit::Learn;
         }
+        if let Some(m) = c.id {
+            if c.more.is_some_and(|r| r.contains(pt)) {
+                return QuickHit::More(m);
+            }
+            if let Some(slot) = c.names.as_ref().and_then(|n| n.hit(pt)) {
+                return QuickHit::Input(m, slot);
+            }
+            if c.names.as_ref().and_then(|n| n.faders).is_some_and(|r| r.contains(pt)) {
+                return QuickHit::Faders(m);
+            }
+        }
         if let (Some(r), Some(m)) = (c.unpin, c.id)
             && r.contains(pt)
         {
@@ -413,6 +435,8 @@ fn card(doc: &Document, id: CardId, mapped: &[MacroRef], rect: Rect, folded: boo
         large: None,
         power: None,
         unpin: None,
+        more: None,
+        names: None,
         look: None,
         body: Rect::ZERO,
         knobs: Vec::new(),
@@ -440,6 +464,7 @@ fn card(doc: &Document, id: CardId, mapped: &[MacroRef], rect: Rect, folded: boo
     out.large = Some(button());
     out.fold = (!large).then(&mut button);
     out.learn = module.is_none().then(&mut button);
+    out.more = module.filter(|m| fx::compares(&m.kind)).map(|_| button());
     if let Some((m, port)) = module.and_then(|m| Some((m, m.watch.as_ref()?))) {
         // its settings, as far as they leave the name some room
         let at = Rect::new(rect.x0 + 90.0, cy - 9.0, x, cy + 9.0);
@@ -449,6 +474,7 @@ fn card(doc: &Document, id: CardId, mapped: &[MacroRef], rect: Rect, folded: boo
     let b = out.body;
     if let Some(m) = module {
         out.writes = m.kind == fx::NOTES;
+        out.names = Names::new(doc, m, b);
         return out;
     }
     if large {
@@ -591,7 +617,7 @@ fn draw_card(
     let cy = card.title.center().y + 1.0;
     square(p, cy);
     p.hline(r.x0, r.x1 - 1.0, card.title.y1 - 1.0, c.border_subtle);
-    let end = [card.power, card.unpin, card.large, card.fold, card.learn]
+    let end = [card.power, card.unpin, card.large, card.fold, card.learn, card.more]
         .into_iter()
         .flatten()
         .map(|a| a.x0)
@@ -622,6 +648,7 @@ fn draw_card(
         (card.large, shrink, c.text_secondary),
         (card.fold, Icon::ChevronLeft, c.text_secondary),
         (card.learn, Icon::Plus, map),
+        (card.more, Icon::Plus, c.text_secondary),
         (card.unpin, Icon::Pin, c.accent_primary),
     ] {
         if let Some(a) = a {
@@ -646,17 +673,7 @@ fn draw_card(
         }
         Some(Module { watch: Some(port), .. }) => signals::draw(p, th, doc, port, look, clip, live, card.body),
         Some(m) => {
-            let (heard, rate) = live.heard(m.id);
-            crate::visual::draw(
-                p,
-                th,
-                &m.kind,
-                heard.filter(|_| !off),
-                rate,
-                &live.memory,
-                crate::visual::key(m.id),
-                card.body,
-            );
+            crate::compare::draw(p, th, doc, m, live, off, card.body);
         }
         None => draw_macros(p, th, doc, learn, card),
     });
