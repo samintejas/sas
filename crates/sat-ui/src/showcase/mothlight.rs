@@ -1,7 +1,7 @@
 //! "mothlight": two minutes in E major over a half-time beat. A small falling
 //! figure on a harp is there from the first second, and echoes in dotted
 //! eighths; the drops give it an 808, rolling hats, strings and an arp, and
-//! soft bells on the strong beats. Harp, glockenspiel, piano and strings are
+//! soft bells on the strong beats. Guitar, harp, bells, piano and strings are
 //! recordings that come with the app. The break has a tune of its own, and the
 //! last drop plays both.
 
@@ -193,6 +193,40 @@ fn load(doc: &Document, module: ModuleId, name: &str, knobs: &[(&'static str, f3
     let mut x = keymap::recorded(name).expect("a recorded instrument");
     x.knobs.extend(knobs.iter().copied());
     keymap::load(doc, module, x)
+}
+
+/// `notes` as a hand on a guitar's neck plays them: long ones are bent up to,
+/// the bigger bends a whole tone, and shake once they have rung for a while.
+fn fretted(b: &mut B, notes: &[(i64, i64, u8)]) -> Vec<Note> {
+    let mut out = Vec::new();
+    let mut long = 0;
+    for (s, l, p) in notes {
+        let mut note = n(*s, *l, *p, if *s % 16 == 0 { 0.95 } else { 0.78 });
+        if *l >= 8 {
+            let (id, end) = (CurveId::from_u128(b.fixed_id()), *l as f64 / 16.0);
+            let (from, over) = if long % 3 == 1 { (-2.0, 0.11) } else { (-0.35, 0.03) };
+            long += 1;
+            let mut bend =
+                vec![bp(0.0, from, Curve::Hold), bp(0.02, from, Curve::Linear), bp(over, 0.0, Curve::Linear)];
+            // five and a half times a second, a point at every turn and between
+            let (step, still) = (5.5f64.recip() / 4.0 * BPM as f64 / 240.0, (end * 0.35).max(over + 0.08));
+            for i in 0.. {
+                let at = still + step * i as f64;
+                if at >= end {
+                    break;
+                }
+                let depth = 0.3 * ((at - still) / (end * 0.4)).min(1.0) as f32;
+                bend.push(bp(at, depth * [0.0, 1.0, 0.0, -0.6][i % 4], Curve::Linear));
+            }
+            b.ops.push(Op::SetCurves {
+                id,
+                curves: NoteCurves { bend: bend.into_iter().collect(), ..NoteCurves::default() },
+            });
+            note.expr.curves = Some(id);
+        }
+        out.push(note);
+    }
+    out
 }
 
 fn figure(up: i8, vel: f32) -> Vec<Note> {
@@ -480,14 +514,14 @@ pub fn song() -> Demo {
     let s_fig = b.drawn(&saw_on, &hand, "figure, saws", 4, 8, figure(-12, 0.9), &[(DROP, 8)]);
     b.drawn(&saw_on, &hand, "answer, saws", 4, 8, answered(-12, 0.9), &[(24, 8), (56, 8)]);
 
-    // ---- the lead, phrased as a singer would
-    let (lead, src, ins) = b.track("lead", 3, Some(music));
-    let lead_ins = ins;
-    let lead_on = b.patch(lead, src, ins, LEAD);
+    // ---- the lead: an electric guitar through an amp
+    let (lead, src, ins) = b.track("guitar", 3, Some(music));
+    let lead_on = b.patch(lead, src, ins, RECORDED);
+    b.ops.extend(load(&doc, lead_on.at(1), "electric guitar", &[("release", 0.09), ("vel", 0.35)]));
     let voice = b.notes(src, &[(PIANO_ROLL, &[(sat_modules::MORE, 1.0)])]);
-    let dream = sung(&mut b, &[&DREAMING[..], &WAKING[..]].concat());
+    let dream = fretted(&mut b, &[&DREAMING[..], &WAKING[..]].concat());
     let l_dream = b.drawn(&lead_on, &voice, "dreaming", 3, 12, dream, &[(BREAK, 12)]);
-    let below = sung(&mut b, &BELOW);
+    let below = fretted(&mut b, &BELOW);
     b.drawn(&lead_on, &voice, "dreaming, below", 3, 8, below, &[(DROP_2, 16)]);
 
     // a voice that is not one answers in the gaps of the figure
@@ -825,19 +859,24 @@ pub fn song() -> Demo {
         ],
     );
     b.ducked_by(&doc, saws, saw_fx[3], KICK);
+    // an amp, driven until the notes sing, and its speaker, which has nothing
+    // above five kilohertz
     let lead_fx = b.fx(
         &doc,
         lead,
         &[
-            (DRIVE, &[("drive", 9.0), ("tone", 9000.0), ("level", -3.0), ("mix", 0.45)]),
-            (COMP, &[("thresh", -20.0), ("ratio", 3.0), ("attack", 0.01), ("release", 0.12), ("makeup", 3.0)]),
-            (CHORUS, &[("rate", 0.5), ("depth", 0.35), ("mix", 0.4)]),
-            (EQ, &[("low", -5.0), ("mid", 2.0), ("high", 1.5), ("freq", 2200.0)]),
+            (FX_FILTER, &above(140.0)),
+            (COMP, &[("thresh", -30.0), ("ratio", 3.0), ("attack", 0.03), ("release", 0.2), ("makeup", 10.0)]),
+            (EQ, &[("low", -6.0), ("mid", 5.0), ("freq", 900.0), ("high", -2.0)]),
+            (DRIVE, &[("drive", 22.0), ("bias", 0.18), ("tone", 7000.0), ("level", -4.0)]),
+            (EQ, &[("low", -3.0), ("mid", 9.0), ("freq", 2600.0), ("high", -4.0)]),
+            (FX_FILTER, &[("mode", 0.0), ("cutoff", 5200.0), ("res", 0.15)]),
+            (FX_FILTER, &above(180.0)),
             (COMP, &some),
         ],
     );
-    b.ducked_by(&doc, lead, lead_fx[4], KICK);
-    b.key(&doc, lead, lead_fx[3], TUNES, None);
+    b.ducked_by(&doc, lead, lead_fx[7], KICK);
+    b.key(&doc, lead, lead_fx[6], TUNES, None);
     b.fx(
         &doc,
         talk,
@@ -902,7 +941,6 @@ pub fn song() -> Demo {
     b.macro_slot(wall_ins, 0, "wide", &[(UNISON, "detune", 0.0, 0.6)]);
     b.macro_slot(mal_ins, 0, "tine", &[(FM_OP, "level", 0.0, 1.0)]);
     b.macro_slot(saw_ins, 0, "snap", &[(LADDER, "amount", 0.5, 1.0)]);
-    b.macro_slot(lead_ins, 0, "glide", &[(SLEW, "rise", 0.0, 0.7), (SLEW, "fall", 0.0, 0.7)]);
 
     // ---- automation along the song
     let m = |module: ModuleId, param: &str| ParamTarget::Module { module, param: param.into() };
@@ -943,10 +981,6 @@ pub fn song() -> Demo {
     b.lane(
         m(saw_on.at(7), "cutoff"),
         &[(16.0, 900.0, flat), (32.0, 2200.0, hold), (48.0, 1300.0, flat), (64.0, 2600.0, flat)],
-    );
-    b.lane(
-        m(lead_on.at(10), "cutoff"),
-        &[(32.0, 1000.0, flat), (44.0, 2600.0, hold), (48.0, 2200.0, flat), (64.0, 3800.0, flat)],
     );
     b.lane(
         m(drum_bus[0], "cutoff"),
@@ -1000,7 +1034,7 @@ pub fn song() -> Demo {
     );
     for (track, points) in [
         (harp, vec![(0.0, -7.0), (4.0, -4.0), (16.0, -2.5), (32.0, -3.0), (48.0, -2.0), (56.0, -3.0), (64.0, -5.0)]),
-        (lead, vec![(32.0, -6.5), (48.0, -5.0), (56.0, -4.5)]),
+        (lead, vec![(32.0, -6.0), (48.0, -7.0), (56.0, -6.0)]),
         (arp, vec![(4.0, -4.0), (16.0, -1.0), (32.0, -3.5), (48.0, -1.0), (64.0, -4.0)]),
         (glass, vec![(0.0, -9.0), (48.0, -10.0)]),
         (piano, vec![(8.0, -1.0), (32.0, 2.0), (64.0, -1.5), (68.0, -5.5)]),
