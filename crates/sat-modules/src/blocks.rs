@@ -249,6 +249,9 @@ pub fn add_again(m: &Module, id: ModuleId, grid: ZoneId) -> Vec<Op> {
     if !m.slices.is_empty() {
         ops.push(Op::SetModuleSlices { module: id, slices: m.slices.clone() });
     }
+    if !m.map.is_empty() {
+        ops.push(Op::SetModuleMap { module: id, map: m.map.clone() });
+    }
     if m.plugin.is_some() {
         ops.push(Op::SetModulePlugin { module: id, plugin: m.plugin.clone() });
         ops.push(Op::SetPluginState { module: id, state: m.plugin_state.clone() });

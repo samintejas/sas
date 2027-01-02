@@ -1,0 +1,7 @@
+<global> ampeg_release=1.5 volume=13.5 amp_veltrack=80
+<region> sample=G5.ogg pitch_keycenter=79 lokey=75 hikey=81 tune=-8
+<region> sample=C6.ogg pitch_keycenter=84 lokey=82 hikey=87 tune=-12
+<region> sample=G6.ogg pitch_keycenter=91 lokey=88 hikey=93 tune=-12
+<region> sample=C7.ogg pitch_keycenter=96 lokey=94 hikey=99 tune=-16
+<region> sample=G7.ogg pitch_keycenter=103 lokey=100 hikey=105 tune=-16
+<region> sample=C8.ogg pitch_keycenter=108 lokey=106 hikey=115 tune=-24

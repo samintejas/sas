@@ -1,0 +1,28 @@
+<global> ampeg_release=0.35 volume=8.6 ampeg_attack=0.01 amp_veltrack=40
+<region> sample=C2-v1.ogg pitch_keycenter=36 lokey=35 hikey=37 lovel=0 hivel=50 loop_mode=loop_continuous loop_start=57330 loop_end=217640 loop_crossfade=0.045 volume=9.0
+<region> sample=Ds2-v1.ogg pitch_keycenter=39 lokey=38 hikey=41 lovel=0 hivel=50 loop_mode=loop_continuous loop_start=57330 loop_end=301946 loop_crossfade=0.045 volume=9.4
+<region> sample=G2-v1.ogg pitch_keycenter=43 lokey=42 hikey=44 lovel=0 hivel=50 loop_mode=loop_continuous loop_start=57330 loop_end=341448 loop_crossfade=0.045 volume=16.6
+<region> sample=As2-v1.ogg pitch_keycenter=46 lokey=45 hikey=48 lovel=0 hivel=50 loop_mode=loop_continuous loop_start=57330 loop_end=341342 loop_crossfade=0.045 volume=20.1
+<region> sample=D3-v1.ogg pitch_keycenter=50 lokey=49 hikey=51 lovel=0 hivel=50 loop_mode=loop_continuous loop_start=57330 loop_end=342728 loop_crossfade=0.045 volume=22.6
+<region> sample=F3-v1.ogg pitch_keycenter=53 lokey=52 hikey=55 lovel=0 hivel=50 loop_mode=loop_continuous loop_start=57330 loop_end=342889 loop_crossfade=0.045 volume=16.2
+<region> sample=A3-v1.ogg pitch_keycenter=57 lokey=56 hikey=58 lovel=0 hivel=50 loop_mode=loop_continuous loop_start=57330 loop_end=343842 loop_crossfade=0.045 volume=11.7
+<region> sample=C4-v1.ogg pitch_keycenter=60 lokey=59 hikey=67 lovel=0 hivel=50 loop_mode=loop_continuous loop_start=57330 loop_end=341371 loop_crossfade=0.045 volume=11.1
+<region> sample=A1-v1.ogg pitch_keycenter=33 lokey=28 hikey=34 loop_mode=loop_continuous loop_start=57330 loop_end=191090 loop_crossfade=0.045 volume=16.8
+<region> sample=D5-v1.ogg pitch_keycenter=74 lokey=68 hikey=75 loop_mode=loop_continuous loop_start=57330 loop_end=299836 loop_crossfade=0.045 volume=-0.5
+<region> sample=F5-v1.ogg pitch_keycenter=77 lokey=76 hikey=84 loop_mode=loop_continuous loop_start=57330 loop_end=309580 loop_crossfade=0.045 volume=-3.1
+<region> sample=C2-v2.ogg pitch_keycenter=36 lokey=35 hikey=37 lovel=51 hivel=95 loop_mode=loop_continuous loop_start=57330 loop_end=154249 loop_crossfade=0.045 volume=8.1
+<region> sample=Ds2-v2.ogg pitch_keycenter=39 lokey=38 hikey=41 lovel=51 hivel=95 loop_mode=loop_continuous loop_start=57330 loop_end=198272 loop_crossfade=0.045 volume=5.9
+<region> sample=G2-v2.ogg pitch_keycenter=43 lokey=42 hikey=44 lovel=51 hivel=95 loop_mode=loop_continuous loop_start=57330 loop_end=264564 loop_crossfade=0.045 volume=8.8
+<region> sample=As2-v2.ogg pitch_keycenter=46 lokey=45 hikey=48 lovel=51 hivel=95 tune=8 loop_mode=loop_continuous loop_start=57330 loop_end=341568 loop_crossfade=0.045 volume=16.8
+<region> sample=D3-v2.ogg pitch_keycenter=50 lokey=49 hikey=51 lovel=51 hivel=95 loop_mode=loop_continuous loop_start=57330 loop_end=342351 loop_crossfade=0.045 volume=14.0
+<region> sample=F3-v2.ogg pitch_keycenter=53 lokey=52 hikey=55 lovel=51 hivel=95 loop_mode=loop_continuous loop_start=57330 loop_end=341413 loop_crossfade=0.045 volume=12.0
+<region> sample=A3-v2.ogg pitch_keycenter=57 lokey=56 hikey=58 lovel=51 hivel=95 loop_mode=loop_continuous loop_start=57330 loop_end=343848 loop_crossfade=0.045 volume=5.1
+<region> sample=C4-v2.ogg pitch_keycenter=60 lokey=59 hikey=67 lovel=51 hivel=95 loop_mode=loop_continuous loop_start=57330 loop_end=341374 loop_crossfade=0.045 volume=6.4
+<region> sample=C2-v3.ogg pitch_keycenter=36 lokey=35 hikey=37 lovel=96 hivel=127 tune=-6 loop_mode=loop_continuous loop_start=57330 loop_end=132009 loop_crossfade=0.045 volume=9.5
+<region> sample=Ds2-v3.ogg pitch_keycenter=39 lokey=38 hikey=41 lovel=96 hivel=127 loop_mode=loop_continuous loop_start=57330 loop_end=158747 loop_crossfade=0.045 volume=6.4
+<region> sample=G2-v3.ogg pitch_keycenter=43 lokey=42 hikey=44 lovel=96 hivel=127 loop_mode=loop_continuous loop_start=57330 loop_end=191396 loop_crossfade=0.045 volume=9.8
+<region> sample=As2-v3.ogg pitch_keycenter=46 lokey=45 hikey=48 lovel=96 hivel=127 tune=-4 loop_mode=loop_continuous loop_start=57330 loop_end=341468 loop_crossfade=0.045 volume=14.8
+<region> sample=D3-v3.ogg pitch_keycenter=50 lokey=49 hikey=51 lovel=96 hivel=127 loop_mode=loop_continuous loop_start=57330 loop_end=341590 loop_crossfade=0.045 volume=9.3
+<region> sample=F3-v3.ogg pitch_keycenter=53 lokey=52 hikey=55 lovel=96 hivel=127 loop_mode=loop_continuous loop_start=57330 loop_end=341496 loop_crossfade=0.045 volume=9.0
+<region> sample=A3-v3.ogg pitch_keycenter=57 lokey=56 hikey=58 lovel=96 hivel=127 loop_mode=loop_continuous loop_start=57330 loop_end=253262 loop_crossfade=0.045 volume=6.9
+<region> sample=C4-v3.ogg pitch_keycenter=60 lokey=59 hikey=67 lovel=96 hivel=127 loop_mode=loop_continuous loop_start=57330 loop_end=343343 loop_crossfade=0.045 volume=9.3

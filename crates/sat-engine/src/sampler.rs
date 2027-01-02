@@ -62,6 +62,26 @@ impl Sample {
         let j = (i + 1).min(n - 1);
         (self.l[i] + (self.l[j] - self.l[i]) * t, self.r[i] + (self.r[j] - self.r[i]) * t)
     }
+
+    /// Like [`Sample::at`] with a smooth curve through the four nearest
+    /// frames, which keeps the top end of a retuned recording clean.
+    #[inline]
+    pub(crate) fn at_smooth(&self, pos: f64) -> (f32, f32) {
+        let n = self.frames();
+        if pos < 0.0 || pos >= n as f64 {
+            return (0.0, 0.0);
+        }
+        let i = pos as usize;
+        let t = (pos - i as f64) as f32;
+        let at = [i.saturating_sub(1), i, (i + 1).min(n - 1), (i + 2).min(n - 1)];
+        let curve = |x: &[f32]| {
+            let [a, b, c, d] = at.map(|i| x[i]);
+            let (k1, k2) = ((c - a) * 0.5, a - 2.5 * b + 2.0 * c - 0.5 * d);
+            let k3 = (d - a) * 0.5 + (b - c) * 1.5;
+            ((k3 * t + k2) * t + k1) * t + b
+        };
+        (curve(&self.l), curve(&self.r))
+    }
 }
 
 /// How a note plays the sound.

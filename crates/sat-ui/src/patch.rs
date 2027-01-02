@@ -83,6 +83,8 @@ pub struct PatchView {
     pub naming: Option<String>,
     /// How the scopes in the patch show their signals.
     pub look: sat_modules::signals::Look,
+    /// The recording picked on a multisampler's map, by number.
+    pub recording: Option<(ModuleId, usize)>,
 }
 
 /// The canvas zoom range.
@@ -625,6 +627,8 @@ pub enum PatchHit {
     Dropdown(ModuleId, &'static str),
     /// A display (see [`crate::face::handles`] for what it drags).
     Graph(ModuleId),
+    /// The values of a multisampler's picked recording.
+    Recording(ModuleId),
     /// A card's mod chip: opens or closes its mod list.
     ModChip(ModuleId),
     /// A mod list row's remove button.
@@ -1738,6 +1742,7 @@ impl PatchLayout {
                     Ctl::Graph(Graph::Notes | Graph::Dial) => PatchHit::Module(c.module),
                     Ctl::Graph(_) => PatchHit::Graph(c.module),
                     Ctl::Load => PatchHit::Sound(c.module),
+                    Ctl::Recording => PatchHit::Recording(c.module),
                     Ctl::Uses => PatchHit::Choice(c.module, k.key),
                 };
             }
@@ -2110,6 +2115,9 @@ fn draw_sound(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, sound
 /// another.
 fn draw_load(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, r: Rect) {
     use sat_modules::instrument as ins;
+    if m.kind == ins::MULTI {
+        return crate::keymap::draw_name(p, th, m, r);
+    }
     let c = &th.c;
     p.rect(r, c.bg_field);
     let cy = r.center().y;

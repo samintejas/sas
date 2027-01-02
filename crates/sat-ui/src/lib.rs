@@ -29,6 +29,7 @@ pub mod homes;
 pub mod icons;
 pub mod import;
 pub mod join;
+pub mod keymap;
 pub mod launch_inspector;
 pub mod launch_record;
 pub mod links;
