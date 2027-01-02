@@ -145,6 +145,10 @@ fn instrument_patches_drums_and_samplers_do_not_allocate() {
     let mut ops = vec![op, Op::AddAudio { file }, Op::SetModuleAudio { module: smp, audio: Some(audio) }];
     ins::plug_in(s.h.doc(), &mut ops);
     s.h.apply("sampler", ops).unwrap();
+    // a cloud of the same sound in the bass's voices
+    let (cloud, op) = sat_modules::add_module(s.h.doc(), grid, ins::GRANULAR, (200.0, 1500.0));
+    let own = Op::SetModuleAudio { module: cloud, audio: Some(audio) };
+    s.h.apply("cloud", [op, own, cable(cloud, "out", osc[0], "pos")]).unwrap();
     // an 808 beside the bass's voices, and another and a drum rack in them
     let mut ops = Vec::new();
     for (kind, port) in [
@@ -202,8 +206,18 @@ fn instrument_patches_drums_and_samplers_do_not_allocate() {
     // and a full fx chain on the bass
     let fx_grid = s.h.doc().tracks[&s.bass].fx_zones[0];
     use sat_modules::fx;
-    for k in [fx::EQ, fx::COMP, fx::DRIVE, fx::AMP, fx::FX_FILTER, fx::DELAY, fx::REVERB, fx::CONVOLUTION, fx::LIMITER]
-    {
+    for k in [
+        fx::EQ,
+        fx::COMP,
+        fx::DRIVE,
+        fx::AMP,
+        fx::TAPE,
+        fx::FX_FILTER,
+        fx::DELAY,
+        fx::REVERB,
+        fx::CONVOLUTION,
+        fx::LIMITER,
+    ] {
         let (_, ops) = fx::insert(s.h.doc(), fx_grid, k);
         s.h.apply("fx", ops).unwrap();
     }

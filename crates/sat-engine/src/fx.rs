@@ -10,6 +10,7 @@ use sat_dsp::fx::{
     Tremolo, Utility,
 };
 use sat_dsp::sync::SongAt;
+use sat_dsp::tape::Tape;
 use sat_dsp::{Noise, db_gain};
 
 use std::sync::Arc;
@@ -58,6 +59,8 @@ pub enum FxKind {
     Drive,
     /// A guitar amplifier and its cabinet.
     Amp,
+    /// Tape machine.
+    Tape,
     /// Peak limiter.
     Limiter,
     /// Filter.
@@ -156,6 +159,7 @@ enum State {
     FilterDelay(Box<FilterDelay>),
     Drive(Box<Drive>),
     Amp(Box<Amp>),
+    Tape(Box<Tape>),
     Limiter(Box<Limiter>),
     Filter(Box<Filter>),
     Chorus(Box<Chorus>),
@@ -200,6 +204,7 @@ impl State {
             FxKind::FilterDelay => State::FilterDelay(Box::new(FilterDelay::new(sr))),
             FxKind::Drive => State::Drive(Box::default()),
             FxKind::Amp => State::Amp(Box::default()),
+            FxKind::Tape => State::Tape(Box::new(Tape::new(sr))),
             FxKind::Limiter => State::Limiter(Box::new(Limiter::new(sr))),
             FxKind::Filter => State::Filter(Box::default()),
             FxKind::Chorus => State::Chorus(Box::new(Chorus::new(sr))),
@@ -1038,6 +1043,7 @@ impl Fx {
                             State::FilterDelay(d) => d.process(l, rr, p, sr),
                             State::Drive(d) => d.process(l, rr, p, sr),
                             State::Amp(a) => a.process(l, rr, p, sr),
+                            State::Tape(t) => t.process(l, rr, p, sr),
                             State::Limiter(x) => x.process(l, rr, p, sr),
                             State::Filter(f) => f.process(l, rr, p, sr),
                             State::Chorus(c) => c.process(l, rr, p, sr),

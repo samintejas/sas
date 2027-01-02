@@ -107,6 +107,8 @@ pub const WAVETABLE: &str = "wavetable";
 pub const TABLE: &str = "table";
 /// [`TABLE`]'s value for the module's own sound.
 pub const OWN_TABLE: usize = sat_dsp::osc::TABLES.len() - 1;
+/// Granular oscillator: a cloud of short pieces of the module's sound.
+pub const GRANULAR: &str = "granular";
 /// Unison oscillator: a stack of detuned basic shapes in stereo.
 pub const UNISON: &str = "unison";
 /// Fm operator: a sine at a ratio of the pitch, with feedback.
@@ -151,7 +153,7 @@ pub fn ranged(kind: &str) -> bool {
 
 /// Does `kind` play a sound from the audio pool (see `Module::audio`)?
 pub fn takes_sound(kind: &str) -> bool {
-    kind == SAMPLER || own_sound(kind).is_some()
+    matches!(kind, SAMPLER | GRANULAR) || own_sound(kind).is_some()
 }
 
 /// The choice of `kind` that picks its own sound over a built-in one: the
@@ -422,9 +424,10 @@ const fn output(key: &'static str, kind: PortKind) -> PortSpec {
 const WAVES: &[&str] = &["sine", "tri", "saw", "square"];
 
 /// Instrument modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 47] = [
+pub const MODULES: [(&str, &str); 48] = [
     (VCO, "vco"),
     (WAVETABLE, "wavetable"),
+    (GRANULAR, "granular"),
     (UNISON, "unison"),
     (FM_OP, "fm op"),
     (STRING, "string"),
@@ -522,6 +525,8 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         output("left", Audio),
         output("right", Audio),
     ];
+    const GRANULAR_PORTS: [PortSpec; 5] =
+        [input("pitch", Mod), input("pos", Mod), output("out", Audio), output("left", Audio), output("right", Audio)];
     const UNISON_PORTS: [PortSpec; 5] =
         [input("pitch", Mod), input("fm", Mod), output("out", Audio), output("left", Audio), output("right", Audio)];
     const FM_OP_PORTS: [PortSpec; 4] = [input("pitch", Mod), input("fm", Mod), input("amp", Mod), output("out", Audio)];
@@ -604,6 +609,7 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
     match kind {
         VCO => &VCO_PORTS,
         WAVETABLE => &WAVETABLE_PORTS,
+        GRANULAR => &GRANULAR_PORTS,
         UNISON => &UNISON_PORTS,
         FM_OP => &FM_OP_PORTS,
         STRING => &STRING_PORTS,
@@ -694,6 +700,18 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("voices", "unison", 1.0, 16.0, 1.0, Unit::Int),
         p("detune", "detune", 0.0, 100.0, 15.0, Unit::Cents),
         p("width", "width", 0.0, 1.0, 1.0, Unit::Percent),
+        p("level", "level", 0.0, 1.0, 0.8, Unit::Percent),
+    ];
+    const GRANULAR_P: [ParamSpec; 10] = [
+        p("pos", "position", 0.0, 1.0, 0.1, Unit::Percent),
+        p("speed", "speed", -2.0, 2.0, 0.25, Unit::Bipolar),
+        p("size", "size", 0.005, 1.0, 0.12, Unit::Seconds),
+        p("density", "density", 1.0, 24.0, 8.0, Unit::Number),
+        p("spray", "spray", 0.001, 2.0, 0.03, Unit::Seconds),
+        p("scatter", "scatter", 0.0, 1200.0, 0.0, Unit::Cents),
+        p("spread", "spread", 0.0, 1.0, 0.5, Unit::Percent),
+        p("tune", "tune", -24.0, 24.0, 0.0, Unit::Semis),
+        p("root", "root", 0.0, 127.0, 60.0, Unit::Note),
         p("level", "level", 0.0, 1.0, 0.8, Unit::Percent),
     ];
     const UNISON_P: [ParamSpec; 8] = [
@@ -947,6 +965,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
     match kind {
         VCO => &VCO_P,
         WAVETABLE => &WAVETABLE_P,
+        GRANULAR => &GRANULAR_P,
         UNISON => &UNISON_P,
         FM_OP => &FM_OP_P,
         STRING => &STRING_P,

@@ -80,6 +80,8 @@ pub enum Graph {
     Fold,
     /// What a saturator makes of a level.
     Drive,
+    /// A wave as a tape plays it back, its wobble drawn larger than it is.
+    Tape,
     /// A sine through a bit crusher.
     Crush,
     /// A chorus's delays swaying, left and right.
@@ -108,6 +110,9 @@ pub enum Graph {
     Table,
     /// A sampler's sound; dragging moves where notes start and loop.
     Sound,
+    /// A granular's sound and the part its grains come from; dragging moves
+    /// it, up makes the grains longer.
+    Cloud,
     /// A ladder filter's response.
     Ladder,
     /// The formants of a vowel.
@@ -220,11 +225,13 @@ pub fn graph_of(kind: &str) -> Option<Graph> {
         ins::GUITAR => Graph::Strings,
         ins::WAVETABLE => Graph::Table,
         ins::SAMPLER => Graph::Sound,
+        ins::GRANULAR => Graph::Cloud,
         fx::EQ => Graph::Eq,
         fx::COMP => Graph::Comp,
         fx::GATE => Graph::Gate,
         fx::DRIVE => Graph::Drive,
         fx::AMP => Graph::Amp,
+        fx::TAPE => Graph::Tape,
         fx::CRUSH => Graph::Crush,
         fx::CHORUS => Graph::Chorus,
         fx::FLANGER => Graph::Comb,
@@ -381,8 +388,12 @@ fn sound_face(kind: &str, x0: f64, x1: f64, y: f64) -> Vec<Control> {
         }
     } else {
         out.push(c(Ctl::Load, "", Rect::new(x0, y, mid, y + SEG_H)));
-        out.push(c(Ctl::Graph(Graph::Sound), "", Rect::new(x0, y + SEG_H + 4.0, mid, y + FULL - SEG_H - 4.0)));
-        out.push(c(Ctl::Seg(Glyphs::Text), "mode", Rect::new(x0, y + FULL - SEG_H, mid, y + FULL)));
+        let (graph, seg) = (graph_of(kind).unwrap_or(Graph::Sound), parts.segs.first().map(|s| s.0));
+        let under = if seg.is_some() { SEG_H + 4.0 } else { 0.0 };
+        out.push(c(Ctl::Graph(graph), "", Rect::new(x0, y + SEG_H + 4.0, mid, y + FULL - under)));
+        if let Some(key) = seg {
+            out.push(c(Ctl::Seg(Glyphs::Text), key, Rect::new(x0, y + FULL - SEG_H, mid, y + FULL)));
+        }
     }
     let (first, step) = (y + 6.0, FULL - KNOB_ROW_H - 10.0);
     for (i, row) in parts.knobs.chunks(parts.knobs.len().div_ceil(2)).enumerate() {
@@ -505,7 +516,7 @@ fn width_of(kind: &str, n: usize) -> f64 {
         SCALE => return 184.0,
         GROOVE => return 352.0,
         ins::WAVETABLE | sat_modules::fx::CONVOLUTION => return SOUND_W + 8.0 + CELL * 4.0,
-        ins::SAMPLER => return SOUND_W + 8.0 + CELL * 5.0,
+        ins::SAMPLER | ins::GRANULAR => return SOUND_W + 8.0 + CELL * 5.0,
         ins::GUITAR => return parts(kind, n).flat().max(CELL * GUITAR_ROW as f64),
         ins::LFO | sat_modules::fx::FX_LFO => return 108.0 + CELL * 2.0,
         sat_modules::EUCLID => return FULL + GAP + CELL * 5.0,
@@ -584,7 +595,9 @@ fn layout_of(kind: &str, n: usize, x0: f64, x1: f64, y: f64) -> Vec<Control> {
         _ if hosts_plugin(kind) => return plugin_face(kind, n, x0, y),
         SCALE => return scale_face(x0, x1, y),
         GROOVE => return groove_face(x0, x1, y),
-        ins::WAVETABLE | ins::SAMPLER | sat_modules::fx::CONVOLUTION => return sound_face(kind, x0, x1, y),
+        ins::WAVETABLE | ins::SAMPLER | ins::GRANULAR | sat_modules::fx::CONVOLUTION => {
+            return sound_face(kind, x0, x1, y);
+        }
         ins::LFO | sat_modules::fx::FX_LFO => return lfo_face(x0, x1, y),
         ins::GUITAR => return guitar_face(x0, x1, y),
         sat_modules::EUCLID => return euclid_face(x0, x1, y),
@@ -708,7 +721,8 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, controls:
             Ctl::Graph(Graph::Keys) => draw_keys(p, th, cx.doc, m, c.rect),
             Ctl::Graph(Graph::Steps) => draw_steps(p, th, cx.doc, m, c.rect),
             // the patch draws these: they show a clip, or a sound
-            Ctl::Graph(Graph::Notes | Graph::Dial | Graph::Sound | Graph::Table | Graph::Space) | Ctl::Load => {}
+            Ctl::Graph(Graph::Notes | Graph::Dial | Graph::Sound | Graph::Cloud | Graph::Table | Graph::Space)
+            | Ctl::Load => {}
             Ctl::Graph(g) => crate::display::draw(p, th, cx, m, c.rect, g),
         }
     }

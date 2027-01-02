@@ -161,7 +161,7 @@ that every voice runs, a drum synth that plays drums by pitch, or a sampler
 that plays a WAV repitched from its root note (gate, one shot or loop, with a
 start point, a crossfaded loop point and an envelope); every
 track's fx grid (eq, comp with side chain, gate with key input, drive,
-crush, filter, chorus, flanger, phaser, tremolo/auto-pan, ring mod, delay,
+tape, crush, filter, chorus, flanger, phaser, tremolo/auto-pan, ring mod, delay,
 reverb, convolution, utility, limiter, split and mix) runs between its sound and its strip, buses and the
 master included. The way into the effects ("in") takes one cable, as every audio
 input does: a second sound cabled or added there brings a mix (up to eight
@@ -274,14 +274,18 @@ audio device and feeds live per-track meters.
 Sound design: next to the vco (which has pulse width and a hard sync input)
 the voice patch has a wavetable oscillator (eight built-in tables, or a WAV of
 your own dropped on it, with a position to sweep and its own unison), a
-unison oscillator (a stack of detuned voices spread in stereo), an fm
+granular oscillator (any recording as a cloud of short grains, where it is
+read, how fast and at what pitch apart, so it can stand still), a unison
+oscillator (a stack of detuned voices spread in stereo), an fm
 operator (ratio, feedback, an amp input for its envelope) and a plucked
 string that can also be driven by audio; noise comes in colours. All are band
 limited. A note can move while it sounds: the piano roll's bend, press and
 slide lanes draw a curve across each note (bends show over the notes too),
 which leave it as its pitch, pressure and slide signals. The sampler
 and the 808 follow the bend; pressure and slide need a voice patch, and the
-drum rack ignores all three. MPE controllers play the same three per finger,
+drum rack ignores all three. The guitar follows all three in its own way: a
+bend pushes the string, pressure is vibrato, and slide rests the palm on the
+strings. MPE controllers play the same three per finger,
 and what they do is recorded into the notes' curves, thinned to a few points.
 A plain keyboard's pitch wheel (two semitones) and aftertouch move every note
 it holds. One pitch held by two fingers at once counts as one note.

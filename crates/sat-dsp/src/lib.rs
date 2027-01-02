@@ -13,6 +13,7 @@ pub mod convolve;
 pub mod drums;
 pub mod fft;
 pub mod fx;
+pub mod granular;
 pub mod guitar;
 pub mod loudness;
 pub mod osc;
@@ -21,6 +22,7 @@ pub mod scale;
 pub mod spaces;
 pub mod stretch;
 pub mod sync;
+pub mod tape;
 pub mod transcribe;
 
 use core::f32::consts::{PI, TAU};

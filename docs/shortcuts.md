@@ -197,7 +197,7 @@ and loop with it.
 | Delete, Ctrl+G, Esc | remove the selected module, group the picked ones into one card, deselect |
 | the power icon on an effect | switch it off or on |
 | the rows icon on an effect, an lfo or another modulator, or a note module | give it a row under its track on the timeline, with blocks that say where it works (see [blocks](#blocks)); again: no row, so it is always on. Where a track has several note makers, each has its row. While the track plays, modules are pale while they are off; else those that are off in the picked region |
-| a module's display: drag its handles | shape it where you see it: a filter's cutoff and resonance, an envelope's stages, an eq's bands, a delay's time and feedback, and so on. Click a sampler's or wavetable's sound name to load a file |
+| a module's display: drag its handles | shape it where you see it: a filter's cutoff and resonance, an envelope's stages, an eq's bands, a delay's time and feedback, and so on. Click a sampler's, granular's or wavetable's sound name to load a file |
 | sampler: click its waveform | load a WAV (white line: where notes start; amber: where the loop starts) |
 | right-click a knob or a choice: modulation… (note modules too, and the knobs and rings in the euclid, turing and chord editors); right-click a source of modulation: what it moves… | a card with what moves the knob and how far, or every knob the source moves |
 | right-click a knob in the patch | map it to a macro, or take it off its macro |
