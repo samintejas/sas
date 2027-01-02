@@ -20,6 +20,7 @@ pub mod scale;
 pub mod spaces;
 pub mod stretch;
 pub mod sync;
+pub mod tape;
 pub mod transcribe;
 
 use core::f32::consts::{PI, TAU};

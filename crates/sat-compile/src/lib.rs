@@ -1455,6 +1455,7 @@ fn fx_kind(kind: &str) -> Option<FxKind> {
         f::CONVOLUTION => FxKind::Convolution,
         f::FILTER_DELAY => FxKind::FilterDelay,
         f::DRIVE => FxKind::Drive,
+        f::TAPE => FxKind::Tape,
         f::LIMITER => FxKind::Limiter,
         f::FX_FILTER => FxKind::Filter,
         f::SPLIT => FxKind::Split,
