@@ -91,7 +91,7 @@ the budget the demo set takes, per callback size:
 |---|---|---|
 | `sat-time` | ticks (960 PPQ), tempo map with step and linear ramps, meter map, quantisation | done |
 | `sat-doc` | entities, `Op` reducer, transactions, undo with gestures, project bundle | done |
-| `sat-dsp` | oscillators (polyBLEP), state-variable filter, ADSR, noise, drum voices, a modelled guitar, a guitar amplifier and cabinet, gain and pan laws, biquads, eq, compressor, delay, reverb, saturation, limiter, time stretching and pitch shifting, notes from audio | in progress |
+| `sat-dsp` | oscillators (polyBLEP), state-variable filter, ADSR, noise, drum voices, a modelled guitar, a guitar amplifier and cabinet, gain and pan laws, biquads, eq, parametric eq, compressor, delay, reverb, saturation, limiter, time stretching and pitch shifting, notes from audio | in progress |
 | `sat-engine` | flat schedule, mixer strips, test synth, patchable voice instrument, drum synth, sampler, audio region playback with fades and crossfades, session region launching, fx chains, automation, loop, lock-free commands, schedule swap with state carry-over, offline render | done (single-threaded) |
 | `sat-compile` | document → schedule: track tree, solo, sends, placements and looping regions, audio region comps, instrument patches, samplers and fx chains from their grids, live parameter mapping, offline render with tail, stems | done |
 | `sat-disk` | WAV import and export (hound), FLAC, AIFF and Ogg Vorbis import (symphonia), SFZ instruments and folders of recordings, the open project's pool of decoded sounds, writing sounds into the bundle, waveform peaks | in progress |
@@ -162,7 +162,7 @@ sample and hold, slew, random, comparator, logic, clock divider)
 that every voice runs, a drum synth that plays drums by pitch, or a sampler
 that plays a WAV repitched from its root note (gate, one shot or loop, with a
 start point, a crossfaded loop point and an envelope); every
-track's fx grid (eq, comp with side chain, gate with key input, drive,
+track's fx grid (eq, parametric eq, comp with side chain, gate with key input, drive,
 tape, crush, filter, chorus, flanger, phaser, tremolo/auto-pan, ring mod, delay,
 reverb, convolution, utility, limiter, split and mix) runs between its sound and its strip, buses and the
 master included. The way into the effects ("in") takes one cable, as every audio

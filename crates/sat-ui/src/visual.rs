@@ -19,7 +19,7 @@ use crate::controls::meter_pos;
 use crate::paint::{Align, Painter, TextStyle};
 
 /// Frames a spectrum is worked out from.
-const FRAMES: usize = 4096;
+pub const FRAMES: usize = 4096;
 /// The quietest a spectrum shows, in dB.
 const FLOOR: f32 = -84.0;
 /// How fast a spectrum falls back, in dB a second.
@@ -206,6 +206,16 @@ fn bins(x: impl Iterator<Item = f32>) -> Vec<f32> {
     fft.forward(&mut x);
     // half the frames, and the window's half
     x[..FRAMES / 2].iter().map(|v| power(*v).sqrt() * 4.0 / FRAMES as f32).collect()
+}
+
+/// Where `hz` is across a picture from 20 Hz to 20 kHz.
+pub fn hz_x(r: Rect, hz: f64) -> f64 {
+    r.x0 + r.width() * ((hz / 20.0).log10() / 3.0).clamp(0.0, 1.0)
+}
+
+/// The frequency at `x` across it, in Hz.
+pub fn x_hz(r: Rect, x: f64) -> f64 {
+    20.0 * 1000f64.powf(((x - r.x0) / r.width()).clamp(0.0, 1.0))
 }
 
 /// The bin step `i` of `n` from 20 Hz to 20 kHz starts at.

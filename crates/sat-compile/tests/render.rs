@@ -1668,6 +1668,61 @@ fn an_lfo_among_the_effects_moves_an_effects_knob() {
     }
 }
 
+#[test]
+fn a_parametric_eqs_bands_are_heard_turned_moved_and_shown() {
+    use sat_modules::{fx, peq};
+    let mut s = song();
+    let grid = s.h.doc().tracks[&s.bass].fx_zones[0];
+    let plain = render(s.h.doc(), 24_000);
+    let (eq, ops) = fx::insert(s.h.doc(), grid, fx::PEQ);
+    s.h.apply("eq", ops).unwrap();
+    assert_eq!(render(s.h.doc(), 24_000), plain, "flat it changes nothing");
+    let far = |a: &(Vec<f32>, Vec<f32>), b: &(Vec<f32>, Vec<f32>)| {
+        a.0.iter().zip(&b.0).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()))
+    };
+    // a band more, and one turned
+    let knob = |i: usize, part: &str| ParamTarget::Module { module: eq, param: peq::key(i, part).into() };
+    let (i, ops) = peq::add(&s.h.doc().modules[&eq], 150.0, 9.0).unwrap();
+    s.h.apply("add", ops).unwrap();
+    let more = render(s.h.doc(), 24_000);
+    assert!(far(&more, &plain) > 0.01);
+    assert!(sat_modules::shapes_notes(s.h.doc(), &knob(i, peq::ON)));
+    assert!(!sat_modules::shapes_notes(s.h.doc(), &knob(i, peq::GAIN)));
+    // its knob is live, and the sound after the eq is there to be seen
+    let c = compile(s.h.doc(), SR, BLOCK).unwrap();
+    let (mut e, mut h) = engine(c.schedule.clone(), 64);
+    for cmd in c.param_commands(&knob(i, peq::GAIN), 0.0) {
+        h.send(cmd).unwrap();
+    }
+    h.send(Command::Play).unwrap();
+    let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+    let mut out = Vec::new();
+    for _ in 0..24_000 / BLOCK {
+        e.process(&mut l, &mut r);
+        out.extend_from_slice(&l);
+    }
+    let diff = out.iter().zip(&plain.0).skip(12_000).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+    assert!(diff < 1e-3, "turned down it is flat again: {diff}");
+    let w = c.watch(eq).expect("a picture");
+    assert!(w.last(4096).iter().any(|x| x.0.abs() > 0.01));
+    // an lfo moves one
+    let (lfo, ops) = fx::insert(s.h.doc(), grid, fx::FX_LFO);
+    s.h.apply("lfo", ops).unwrap();
+    let id = ModRouteId::new();
+    let route = ModRoute::new(id, grid, PortRef::new(lfo, "out"), eq, peq::key(i, peq::GAIN), -0.5);
+    s.h.apply("route", [Op::SetModRoute { id, route: Some(route) }]).unwrap();
+    assert!(far(&render(s.h.doc(), 24_000), &more) > 0.01);
+    let c = compile(s.h.doc(), SR, BLOCK).unwrap();
+    let (mut e, mut h) = engine(c.schedule.clone(), 64);
+    h.send(Command::Play).unwrap();
+    e.process(&mut l, &mut r);
+    assert_eq!(c.live_mod(eq, peq::key(i, peq::GAIN)).len(), 1);
+    // and without the band all of it is gone
+    let ops = peq::remove(s.h.doc(), eq, i);
+    s.h.apply("remove", ops).unwrap();
+    assert_eq!(render(s.h.doc(), 24_000), plain);
+}
+
 /// The samples where a sound sets in after `gap` samples of quiet or less.
 fn onsets(l: &[f32]) -> Vec<usize> {
     let mut out: Vec<usize> = Vec::new();

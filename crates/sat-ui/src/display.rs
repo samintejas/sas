@@ -147,7 +147,7 @@ pub fn handles(doc: &Document, m: &Module, g: Graph, rect: Rect) -> Vec<Handle> 
             .enumerate()
             .map(|(i, k)| Handle { at: at(i as f64 / 7.0, v(k)), x: None, y: Some(k) })
             .collect(),
-        Graph::Keys | Graph::Steps | Graph::Notes | Graph::Dial | Graph::Map => Vec::new(),
+        Graph::Keys | Graph::Steps | Graph::Notes | Graph::Dial | Graph::Map | Graph::Peq => Vec::new(),
     }
 }
 
@@ -334,6 +334,9 @@ fn sec_grid(p: &mut Painter<'_>, th: &Theme, full: Rect, r: Rect, total: f64, st
 
 /// Draws display `g` of module `m` in `full`.
 pub fn draw(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, full: Rect, g: Graph) {
+    if g == Graph::Peq {
+        return crate::eq::draw(p, th, cx, m, full);
+    }
     p.rect(full, th.c.bg_well);
     p.clip(full, |p| paint(p, th, cx, m, full, g));
     let c = &th.c;
@@ -771,7 +774,8 @@ fn paint(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, full: Rect, 
         | Graph::Cloud
         | Graph::Table
         | Graph::Map
-        | Graph::Space => {}
+        | Graph::Space
+        | Graph::Peq => {}
     }
 }
 
