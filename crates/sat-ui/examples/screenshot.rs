@@ -40,7 +40,7 @@
 //! (main view zoomed), `tall` (a 480 px panel). Every editor shares the panel's
 //! height (`tall`, or `SAT_PANEL_H=<px>`). `SAT_STEPS` sets the euclid editor (see below).
 //! `SAT_COMPARE=<bar>,<track>,..` shows those tracks in the spectrum of the selected one (view `panel`) as they
-//! sound up to that bar; `SAT_QUICK=wide` shows it large, `scope` and `history` add those too.
+//! sound up to that bar; `SAT_QUICK=wide` shows it large, `eq` an eq over it, `scope` and `history` add those too.
 //! `SAT_QUICK=<words>` fills the quick-tweak panel (view `panel`): `cards` adds a level history and
 //! notes to the selected clip's track, `fold` folds the scope, `large` shows the macros large (`wide` the
 //! spectrum), `learn` waits for a knob to map, `typing` has the caret in the notes.
@@ -1274,6 +1274,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     // other tracks in the selected one's spectrum, as the song sounds
+    let mut over = None;
     if let Ok(names) = std::env::var("SAT_COMPARE") {
         use sat_modules::{compare, fx};
         let mut words = names.split(',');
@@ -1291,6 +1292,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let t = hist.doc().tracks.values().find(|t| t.name == word).unwrap_or_else(|| panic!("no track {word}")).id;
             let ops = compare::add(hist.doc(), m, t).expect("there is room");
             hist.apply("compare", ops).unwrap();
+        }
+        // an eq drawn over it, with the worst of the clash cut
+        if quick_has("eq") {
+            let (id, ops) = compare::add_eq(hist.doc(), m).expect("one sound to shape");
+            hist.apply("eq", ops).unwrap();
+            let set = |k: &str, value: f32| sat_doc::Op::SetValue {
+                target: sat_doc::ParamTarget::Module { module: id, param: k.into() },
+                value,
+            };
+            hist.apply("cut", [set("b3.freq", 53.0), set("b3.gain", -8.0), set("b3.q", 1.6)]).unwrap();
+            over = Some((id, 2));
         }
         let more = [(fx::SCOPE, "scope"), (fx::HISTORY, "history")].into_iter().filter(|(_, w)| quick_has(w));
         for (kind, _) in more {
@@ -1390,7 +1402,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut patch_view = sat_ui::patch::PatchView {
         recording,
-        band: eq.map(|m| (m, 2)),
+        band: eq.map(|m| (m, 2)).or(over),
         knob: mod_knob,
         selected: mod_src,
         open_mods: mod_open,

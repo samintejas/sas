@@ -10,7 +10,11 @@ use sat_ui::patch::PatchHit;
 use sat_ui::visual;
 use vello::kurbo::{Point, Rect};
 
+use super::quick::QuickDrag;
 use super::{App, Axis, HandleAxis, PatchDrag, Target};
+
+/// What a drag in one direction turns.
+type Held = Option<HandleAxis>;
 
 /// The menu's rows that are no shape.
 const TURN: u16 = 100;
@@ -47,7 +51,11 @@ impl App {
         let Some(k) = self.eq_part(id, pt) else { return false };
         match k.ctl {
             Ctl::Graph(_) => match self.dot(id, k.rect, pt) {
-                Some(d) => self.press_dot(id, d, k.rect, pt, double),
+                Some(d) => {
+                    if let Some((x, y)) = self.press_dot(id, d, k.rect, double) {
+                        self.grid_drag = Some(PatchDrag::Handle { from: pt, x, y });
+                    }
+                }
                 None if double => self.add_band(id, visual::x_hz(k.rect, pt.x) as f32, eq::y_db(k.rect, pt.y) as f32),
                 None => {}
             },
@@ -70,9 +78,24 @@ impl App {
         true
     }
 
+    /// A press on the curve of eq `id` over a spectrum of the panel, `pt` on
+    /// the screen.
+    pub fn press_curve(&mut self, id: ModuleId, rect: Rect, pt: Point, double: bool) {
+        match self.dot(id, rect, pt) {
+            Some(d) => {
+                if let Some((x, y)) = self.press_dot(id, d, rect, double) {
+                    self.quick_drag = Some(QuickDrag::Band { from: pt, x, y });
+                }
+            }
+            None if double => self.add_band(id, visual::x_hz(rect, pt.x) as f32, eq::y_db(rect, pt.y) as f32),
+            None => {}
+        }
+    }
+
     /// Takes hold of a point, which picks its band: across for the frequency,
-    /// up for the gain or, with Alt, the q.
-    fn press_dot(&mut self, id: ModuleId, d: Dot, rect: Rect, pt: Point, double: bool) {
+    /// up for the gain or, with Alt, the q. Returns what a drag turns, if it
+    /// starts one.
+    fn press_dot(&mut self, id: ModuleId, d: Dot, rect: Rect, double: bool) -> Option<(Held, Held)> {
         self.grid.band = Some((id, d.band));
         let across = peq::key(d.band, peq::FREQ);
         let up = if self.mods.alt_key() { peq::key(d.band, peq::Q) } else { d.up };
@@ -80,10 +103,12 @@ impl App {
         let target = |k: &str| ParamTarget::Module { module: id, param: k.into() };
         // mapping modes pick the control, a double click resets it
         if self.midi_map.is_some() || self.learn {
-            return self.begin_drag(target(d.up), Axis::Vertical { travel: 1.0 }, false);
+            self.begin_drag(target(d.up), Axis::Vertical { travel: 1.0 }, false);
+            return None;
         }
         if double {
-            return self.band_act(Act::Pick(RESET), id, Ok(d.band));
+            self.band_act(Act::Pick(RESET), id, Ok(d.band));
+            return None;
         }
         let doc = self.history.doc();
         let axis = |k: &str| {
@@ -96,7 +121,7 @@ impl App {
         };
         let (x, y) = (axis(across), axis(up));
         self.history.begin_gesture("eq band");
-        self.grid_drag = Some(PatchDrag::Handle { from: pt, x, y });
+        Some((x, y))
     }
 
     /// Adds a bell there and picks it.
@@ -109,6 +134,17 @@ impl App {
             }
             None => self.say(format!("an eq has {} bands at most: add another eq behind it", peq::BANDS)),
         }
+    }
+
+    /// Removes the band picked on a curve in the panel; false if none was.
+    pub fn remove_panel_band(&mut self) -> bool {
+        let curves = self.quick_layout.iter().flat_map(|l| &l.cards).filter_map(|c| c.curve);
+        let Some((id, i)) = self.grid.band.filter(|(id, _)| curves.clone().any(|(e, _)| e == *id)) else {
+            return false;
+        };
+        let there = self.history.doc().modules.get(&id).is_some_and(|m| peq::has(m, i));
+        self.band_act(Act::Delete, id, Ok(i));
+        there
     }
 
     /// Removes the picked band of the selected eq; false if none was picked.
@@ -129,14 +165,33 @@ impl App {
         let PatchHit::Graph(id) = l.hit(pt) else { return None };
         let at = l.to_world(pt);
         let k = self.eq_part(id, at)?;
-        let m = &self.history.doc().modules[&id];
+        let m = self.history.doc().modules.get(&id)?;
         let band = match k.ctl {
             Ctl::Graph(_) => self.dot(id, k.rect, at).map(|d| d.band),
             Ctl::Bands => Some(eq::chips(m, k.rect).0.into_iter().find(|(_, r)| r.contains(at))?.0),
             _ => peq::parse(k.key).map(|(i, _)| i),
         };
+        self.grid.selected = Some(id);
+        self.band_rows(id, band, k.rect, at)
+    }
+
+    /// The same for the curve of eq `id` over a spectrum of the panel.
+    pub(super) fn curve_menu(&mut self, id: ModuleId, rect: Rect, pt: Point) -> Option<(Vec<ctx::Row>, Target)> {
+        self.band_rows(id, self.dot(id, rect, pt).map(|d| d.band), rect, pt)
+    }
+
+    /// The menu of `band` of eq `id`, which it picks, or of the place `at`
+    /// on its curve in `rect`.
+    fn band_rows(
+        &mut self,
+        id: ModuleId,
+        band: Option<usize>,
+        rect: Rect,
+        at: Point,
+    ) -> Option<(Vec<ctx::Row>, Target)> {
+        let m = self.history.doc().modules.get(&id)?;
         let Some(i) = band else {
-            let place = (visual::x_hz(k.rect, at.x) as f32, eq::y_db(k.rect, at.y) as f32);
+            let place = (visual::x_hz(rect, at.x) as f32, eq::y_db(rect, at.y) as f32);
             let rows = vec![ctx::item("add a band here", "double-click", Act::Pick(0))];
             return Some((rows, Target::Band(id, Err(place))));
         };
@@ -151,7 +206,6 @@ impl App {
         rows.push(ctx::item(if on { "turn off" } else { "turn on" }, "", Act::Pick(TURN)));
         rows.push(ctx::item("reset", "double-click", Act::Pick(RESET)));
         rows.push(ctx::item("remove", "delete", Act::Delete));
-        self.grid.selected = Some(id);
         self.grid.band = Some((id, i));
         Some((rows, Target::Band(id, Ok(i))))
     }

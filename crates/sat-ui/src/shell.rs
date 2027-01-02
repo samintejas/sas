@@ -534,7 +534,10 @@ pub fn draw(scene: &mut Scene, fonts: &mut Fonts, th: &Theme, f: &Frame<'_>, w: 
             PanelView::Quick => {
                 let track = f.arrange.selected_track;
                 let (clip, live) = (f.arrange.selected_clip, f.live_mods);
-                ql = Some(crate::quick::draw(p, th, f.doc, track, f.quick, f.learn, live, clip, f.pointer, sl.panel))
+                let band = f.grid.band;
+                ql = Some(crate::quick::draw(
+                    p, th, f.doc, track, f.quick, f.learn, live, clip, band, f.pointer, sl.panel,
+                ))
             }
             PanelView::Mixer => {
                 let (track, folded) = (f.arrange.selected_track, &f.arrange.collapsed);

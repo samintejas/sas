@@ -7,7 +7,7 @@ use sat_ui::quick::{self, CardId, MacroRef, QuickHit, Typing};
 use super::*;
 
 /// A drag that starts in the panel (its knobs drag like any other).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) enum QuickDrag {
     /// A card by its title, from where.
     Card(CardId, Point),
@@ -19,6 +19,9 @@ pub(super) enum QuickDrag {
     Scroll(f64, f64),
     /// An end of a macro's range over one knob.
     Range { mac: MacroRef, bind: usize, hi: bool, bar: (f64, f64) },
+    /// A point of an eq's curve over a spectrum: from where, and what it
+    /// turns across and up.
+    Band { from: Point, x: Option<HandleAxis>, y: Option<HandleAxis> },
 }
 
 /// What the + adds, in the order of its menu.
@@ -32,7 +35,12 @@ impl App {
         if !matches!((hit, &self.quick.typing), (QuickHit::Notes(m), Some(x)) if x.module == m) {
             self.end_typing();
         }
+        if !matches!(hit, QuickHit::Curve(..)) {
+            self.grid.band = None;
+        }
         match hit {
+            QuickHit::Curve(eq, rect) => self.press_curve(eq, rect, pt, double),
+            QuickHit::Eq(m) => self.press_eq_switch(m),
             QuickHit::Fold(id) => self.fold_card(t, id),
             QuickHit::Edge(id) if double => {
                 // as wide as suits it again
@@ -135,6 +143,22 @@ impl App {
         self.edit(what, vec![Op::SetValue { target, value }]);
     }
 
+    /// Shows or hides the curve of the eq that shapes spectrum `m`'s sound,
+    /// and adds one where there is none.
+    fn press_eq_switch(&mut self, m: ModuleId) {
+        let doc = self.history.doc();
+        let Some(on) = doc.modules.get(&m).map(compare::shows_eq) else { return };
+        if compare::eq(doc, m).is_some() {
+            return self.set_compare(m, "eq curve", compare::EQ, if on { 0.0 } else { 1.0 });
+        }
+        let Some((_, mut ops)) = compare::add_eq(doc, m) else {
+            return self.say("no one track's sound to put an eq on here".into());
+        };
+        let target = ParamTarget::Module { module: m, param: compare::EQ.into() };
+        ops.push(Op::SetValue { target, value: 1.0 });
+        self.edit("add eq", ops);
+    }
+
     /// Shows the `i`th of the other tracks in `m`'s picture too.
     fn compare_with(&mut self, m: ModuleId, i: usize) {
         let doc = self.history.doc();
@@ -198,7 +222,8 @@ impl App {
 
     /// The pointer moved with something of the panel held.
     pub(super) fn quick_drag_to(&mut self) {
-        match self.quick_drag {
+        match self.quick_drag.clone() {
+            Some(QuickDrag::Band { from, x, y }) => self.drag_display(from, x, y, self.cursor),
             Some(QuickDrag::Card(id, from)) => {
                 if (self.cursor - from).hypot() > 4.0 && self.quick.large.is_none() {
                     self.quick.drag = Some((id, self.cursor.x));
@@ -235,7 +260,7 @@ impl App {
     /// Lets go of what was held.
     pub(super) fn end_quick_drag(&mut self) {
         match self.quick_drag.take() {
-            Some(QuickDrag::Range { .. } | QuickDrag::Width(..)) => self.history.end_gesture(),
+            Some(QuickDrag::Range { .. } | QuickDrag::Width(..) | QuickDrag::Band { .. }) => self.history.end_gesture(),
             Some(QuickDrag::Scroll(..)) => {}
             Some(QuickDrag::Card(pressed, _)) => {
                 let Some((id, x)) = self.quick.drag.take() else {
@@ -282,11 +307,12 @@ impl App {
     }
 
     /// The menu of what was right-clicked in the panel.
-    pub(super) fn quick_menu(&self, pt: Point) -> Option<(Vec<ctx::Row>, Target)> {
+    pub(super) fn quick_menu(&mut self, pt: Point) -> Option<(Vec<ctx::Row>, Target)> {
         let l = self.quick_layout.as_ref().filter(|_| self.panel == PanelView::Quick)?;
         let t = l.track?;
         match l.hit(pt) {
             QuickHit::Knob(m) => Some((vec![ctx::item("clear macro", "", Act::Delete)], Target::QuickMacro(m))),
+            QuickHit::Curve(eq, rect) => self.curve_menu(eq, rect, pt),
             QuickHit::Input(m, slot) => Some((vec![ctx::item("remove", "", Act::Delete)], Target::QuickInput(m, slot))),
             QuickHit::Title(id) | QuickHit::Card(id) => {
                 let folded = self.history.doc().tracks.get(&t)?.panel_sizes.get(&id).is_some_and(|s| s.folded);
@@ -465,6 +491,61 @@ mod tests {
         app.quick_act(Act::Delete, &target);
         assert!(spectrum(&mut app).1.names.is_none());
         assert_eq!(app.history.doc().modules.len(), was);
+    }
+
+    #[test]
+    fn an_eq_is_shaped_over_the_spectrum() {
+        // (see the next one)
+        let thread = std::thread::Builder::new().stack_size(8 << 20).spawn(shape_eq).unwrap();
+        thread.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+    }
+
+    fn shape_eq() {
+        use sat_modules::peq;
+        use sat_ui::{eq, visual};
+        let d = sat_ui::demo::demo();
+        let project = crate::project::Project::new(None, "eq".into(), 0);
+        let mut app = App::new(d.doc, project, Some(d.selected), d.sounds);
+        app.playback.output = None;
+        let t = app.arrange.selected_track.unwrap();
+        let zone = app.history.doc().tracks[&t].fx_zones[0];
+        let was: Vec<_> = app.history.doc().modules_on(zone).filter(|m| m.kind == fx::PEQ).map(|m| m.id).collect();
+        assert!(was.is_empty(), "the demo has an eq there now: pick another clip");
+        app.add_card(t, 1);
+        app.quick.scroll = 0.0;
+        let card = |app: &mut App| lay(app).cards.into_iter().find(|c| c.eq.is_some()).unwrap();
+        // its button adds one, then hides it and shows it again
+        let c = card(&mut app);
+        assert!(c.curve.is_none());
+        for shows in [true, false, true] {
+            app.press_quick(c.eq.unwrap().center(), false);
+            assert_eq!(card(&mut app).curve.is_some(), shows);
+        }
+        let (id, r) = card(&mut app).curve.unwrap();
+        let on = |hz: f64, db: f64| Point::new(visual::hz_x(r, hz), eq::db_y(r, db));
+        let get = |app: &App, k: &str| app.history.doc().modules[&id].params[k];
+        // a point is dragged there, and one undo takes it back
+        let (from, to) = (on(400.0, 0.0), on(120.0, -9.0));
+        app.cursor = from;
+        app.press_quick(from, false);
+        for at in [from.midpoint(to), to] {
+            app.cursor = at;
+            app.quick_drag_to();
+        }
+        app.end_quick_drag();
+        assert!((get(&app, "b3.freq") - 120.0).abs() < 2.0 && (get(&app, "b3.gain") + 9.0).abs() < 0.2);
+        app.undo(false);
+        assert_eq!((get(&app, "b3.freq"), get(&app, "b3.gain")), (400.0, 0.0));
+        // a double click adds a band and Delete takes it, and nothing else
+        app.press_quick(on(900.0, 6.0), true);
+        assert!((get(&app, "b6.gain") - 6.0).abs() < 0.2);
+        assert!(app.quick_menu(on(900.0, 6.0)).unwrap().0.len() > 8);
+        let clips = app.history.doc().clips.len();
+        app.panel = PanelView::Quick;
+        app.panel_focus = true;
+        app.press_key(ModifiersState::empty(), Key::Named(NamedKey::Delete));
+        assert!(!peq::has(&app.history.doc().modules[&id], 5));
+        assert!(app.grid.band.is_none() && app.history.doc().clips.len() == clips);
     }
 
     #[test]
