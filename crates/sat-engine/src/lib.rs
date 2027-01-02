@@ -64,7 +64,7 @@ pub use preview::Preview;
 pub use probe::{PROBE_FRAMES, PROBE_SPANS, PROBE_STEP, PROBES, Probe, ProbePort, Probes};
 pub use rows::{ClipRow, Row, Seat, Stretch, TrackRows, Turn};
 pub use running::{LiveNotes, LivePart, Running};
-pub use sampler::{PlayMode, SLICE_BASE, Sample, wavetable_of};
+pub use sampler::{PlayMode, SLICE_BASE, Sample, Shape, impulse_of, shape_of, wavetable_of};
 pub use sat_dsp::loudness::{Loudness, LoudnessReading};
 pub use schedule::{
     Alarm, Buf, Meter, NodeId, NodeKind, Param, Schedule, ScheduleBuilder, ScheduleError, Strip, db_to_gain,

@@ -148,7 +148,17 @@ pub fn ranged(kind: &str) -> bool {
 
 /// Does `kind` play a sound from the audio pool (see `Module::audio`)?
 pub fn takes_sound(kind: &str) -> bool {
-    kind == SAMPLER || kind == WAVETABLE
+    kind == SAMPLER || own_sound(kind).is_some()
+}
+
+/// The choice of `kind` that picks its own sound over a built-in one: the
+/// parameter and its value.
+pub fn own_sound(kind: &str) -> Option<(&'static str, usize)> {
+    match kind {
+        WAVETABLE => Some((TABLE, OWN_TABLE)),
+        crate::fx::CONVOLUTION => Some((crate::fx::SPACE, crate::fx::OWN_SPACE)),
+        _ => None,
+    }
 }
 
 /// Is `kind` an instrument with an audio output of its own (rather than a

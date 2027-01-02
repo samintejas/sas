@@ -1440,6 +1440,7 @@ fn fx_kind(kind: &str) -> Option<FxKind> {
         f::DELAY => FxKind::Delay,
         f::REVERB => FxKind::Reverb,
         f::HALL => FxKind::Hall,
+        f::CONVOLUTION => FxKind::Convolution,
         f::FILTER_DELAY => FxKind::FilterDelay,
         f::DRIVE => FxKind::Drive,
         f::LIMITER => FxKind::Limiter,
@@ -1465,6 +1466,18 @@ fn fx_kind(kind: &str) -> Option<FxKind> {
         k if f::shows_audio(k) => FxKind::Watch,
         _ => return None,
     })
+}
+
+/// What convolution `m` answers with at `rate`; `None` for other modules,
+/// and when its own sound is not there.
+fn impulse(m: &Module, doc: &Document, sounds: &Sounds, rate: f32) -> Option<Arc<sat_dsp::convolve::Impulse>> {
+    if m.kind != sat_modules::fx::CONVOLUTION {
+        return None;
+    }
+    let v = param_values(doc, m);
+    let space = v[0].round().max(0.0) as usize;
+    let own = if space >= sat_modules::fx::OWN_SPACE { Some(sounds.get(&m.audio?)?) } else { None };
+    Some(sat_engine::impulse_of(space, own, rate, v[1], v[7] > 0.5))
 }
 
 /// Which input of its fx module `p` is, if it is heard.
@@ -2928,6 +2941,9 @@ fn compile_inner(
                 for (slot, m) in slots.iter().enumerate() {
                     if let Some(w) = fx.watch(slot) {
                         watches.insert(*m, w.clone());
+                    }
+                    if let Some(i) = impulse(&doc.modules[m], doc, sounds, sample_rate as f32) {
+                        fx.set_impulse(slot, i);
                     }
                     if doc.modules[m].kind == sat_modules::fx::PLUGIN
                         && let Some(p) = plugins.processor(*m)

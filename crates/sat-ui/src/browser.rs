@@ -126,6 +126,7 @@ pub const MODULES: [(&str, &[&str]); 8] = {
                 fx::FILTER_DELAY,
                 fx::REVERB,
                 fx::HALL,
+                fx::CONVOLUTION,
                 fx::CHORUS,
                 fx::FLANGER,
                 fx::PHASER,

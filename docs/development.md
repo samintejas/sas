@@ -154,7 +154,7 @@ that plays a WAV repitched from its root note (gate, one shot or loop, with a
 start point, a crossfaded loop point and an envelope); every
 track's fx grid (eq, comp with side chain, gate with key input, drive,
 crush, filter, chorus, flanger, phaser, tremolo/auto-pan, ring mod, delay,
-reverb, utility, limiter, split and mix) runs between its sound and its strip, buses and the
+reverb, convolution, utility, limiter, split and mix) runs between its sound and its strip, buses and the
 master included. The way into the effects ("in") takes one cable, as every audio
 input does: a second sound cabled or added there brings a mix (up to eight
 inputs, a level each) in front of it, and the next ones open inputs on that

@@ -114,6 +114,7 @@ pub fn handles(doc: &Document, m: &Module, g: Graph, rect: Rect) -> Vec<Handle> 
                 Handle { at: at(((pre + d / 6.9) / TAIL_SECS).min(1.0), 0.37), x: Some("decay"), y: None },
             ]
         }
+        Graph::Space => h(at(p("decay"), 0.5), Some("decay"), None),
         Graph::Table => h(at(p("pos"), 0.5), Some("pos"), None),
         Graph::Sound => {
             let mut out = h(at(v("start"), 0.5), Some("start"), None);
@@ -684,7 +685,7 @@ fn paint(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, full: Rect, 
             }
             p.polyline(&pts, 1.8, accent);
         }
-        Graph::Keys | Graph::Steps | Graph::Notes | Graph::Dial | Graph::Sound | Graph::Table => {}
+        Graph::Keys | Graph::Steps | Graph::Notes | Graph::Dial | Graph::Sound | Graph::Table | Graph::Space => {}
     }
 }
 

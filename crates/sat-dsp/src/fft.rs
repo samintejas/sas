@@ -1,5 +1,5 @@
-//! A fast Fourier transform for offline work on sounds (stretching,
-//! transcribing). Not for the audio thread: a plan allocates.
+//! A fast Fourier transform, for offline work on sounds (stretching,
+//! transcribing) and for convolving live: only making a plan allocates.
 
 /// A complex number (real, imaginary).
 pub type C = (f32, f32);

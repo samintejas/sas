@@ -629,6 +629,8 @@ pub fn shapes_notes(doc: &Document, target: &ParamTarget) -> bool {
                 || param == instrument::VOICES && instrument::has_voices(&m.kind)
                 // and the table an oscillator reads
                 || (param == instrument::TABLE && m.kind == instrument::WAVETABLE)
+                // and the space a convolution answers as
+                || (m.kind == fx::CONVOLUTION && [fx::SPACE, "size", "dir"].contains(&param.as_str()))
         }),
         ParamTarget::Macro { zone: grid, index } => macros::drives_notes(doc, *grid, *index),
         _ => false,

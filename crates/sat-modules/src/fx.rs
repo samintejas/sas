@@ -24,6 +24,13 @@ pub const DELAY: &str = "delay";
 pub const REVERB: &str = "reverb";
 /// Lush hall reverb (feedback delay network).
 pub const HALL: &str = "hall";
+/// Convolution reverb: a recorded space, or the module's own sound as one.
+pub const CONVOLUTION: &str = "convolution";
+/// Its parameter that picks the space (the last choice, [`OWN_SPACE`], is
+/// the module's own sound).
+pub const SPACE: &str = "space";
+/// [`SPACE`]'s value for the module's own sound.
+pub const OWN_SPACE: usize = sat_dsp::spaces::SPACES.len() - 1;
 /// Ping-pong delay with a resonant filter on the echoes.
 pub const FILTER_DELAY: &str = "filter_delay";
 /// Saturation.
@@ -130,7 +137,7 @@ pub const BYPASS: &str = "bypass";
 pub const BYPASS_INDEX: u8 = 9;
 
 /// Fx modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 35] = [
+pub const MODULES: [(&str, &str); 36] = [
     (FX_IN, "in"),
     (EQ, "eq"),
     (COMP, "comp"),
@@ -147,6 +154,7 @@ pub const MODULES: [(&str, &str); 35] = [
     (FILTER_DELAY, "filter delay"),
     (REVERB, "reverb"),
     (HALL, "hall"),
+    (CONVOLUTION, "convolution"),
     (UTILITY, "utility"),
     (BAND_SPLIT, "band split"),
     (PITCH, "pitch shift"),
@@ -198,10 +206,9 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
     match kind {
         FX_IN => &IN_PORTS,
         FX_OUT => &OUT_PORTS,
-        EQ | DELAY | REVERB | HALL | FILTER_DELAY | DRIVE | LIMITER | FX_FILTER | CHORUS | FLANGER | PHASER
-        | TREMOLO | CRUSH | PITCH | UTILITY | PLUGIN | FX_SEND | SCOPE | SPECTRUM | HISTORY | STEREO | TUNER => {
-            &THROUGH
-        }
+        EQ | DELAY | REVERB | HALL | CONVOLUTION | FILTER_DELAY | DRIVE | LIMITER | FX_FILTER | CHORUS | FLANGER
+        | PHASER | TREMOLO | CRUSH | PITCH | UTILITY | PLUGIN | FX_SEND | SCOPE | SPECTRUM | HISTORY | STEREO
+        | TUNER => &THROUGH,
         FX_RECEIVE => &OUT_ONLY,
         COMP | GATE => &COMP_PORTS,
         RING_MOD => &RING_PORTS,
@@ -255,6 +262,17 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("damp", "damp", 500.0, 20_000.0, 6500.0, Unit::Hz),
         p("mod", "mod", 0.0, 1.0, 0.5, Unit::Percent),
         p("width", "width", 0.0, 1.0, 1.0, Unit::Percent),
+        p("mix", "mix", 0.0, 1.0, 0.3, Unit::Percent),
+    ];
+    const CONVOLUTION_P: [ParamSpec; 9] = [
+        p(SPACE, "space", 0.0, OWN_SPACE as f32, 2.0, Unit::Choice(sat_dsp::spaces::SPACES)),
+        p("size", "size", 0.25, 4.0, 1.0, Unit::Percent),
+        p("decay", "decay", 0.1, 1.0, 1.0, Unit::Percent),
+        p("pre", "pre", 0.0, sat_dsp::convolve::MAX_PRE, 0.0, Unit::Seconds),
+        p("lowcut", "lowcut", 20.0, 1000.0, 100.0, Unit::Hz),
+        p("damp", "damp", 500.0, 20_000.0, 20_000.0, Unit::Hz),
+        p("width", "width", 0.0, 2.0, 1.0, Unit::Percent),
+        p("dir", "direction", 0.0, 1.0, 0.0, Unit::Choice(&["forward", "backward"])),
         p("mix", "mix", 0.0, 1.0, 0.3, Unit::Percent),
     ];
     const FILTER_DELAY_P: [ParamSpec; 9] = [
@@ -379,6 +397,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         DELAY => &DELAY_P,
         REVERB => &REVERB_P,
         HALL => &HALL_P,
+        CONVOLUTION => &CONVOLUTION_P,
         FILTER_DELAY => &FILTER_DELAY_P,
         DRIVE => &DRIVE_P,
         LIMITER => &LIMITER_P,
