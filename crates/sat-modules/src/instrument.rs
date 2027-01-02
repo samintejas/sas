@@ -37,6 +37,8 @@ pub const DRUM_RACK: &str = "drum_rack";
 pub const BASS_808: &str = "bass_808";
 /// A self-contained sampler: plays its module's sound (see `Module::audio`).
 pub const SAMPLER: &str = "sampler";
+/// A multisampler: an instrument recorded note by note (see `Module::map`).
+pub const MULTI: &str = "multi_sampler";
 /// A hosted plugin instrument: `level` and seven knobs that turn plugin
 /// parameters, as the plugin effect's do (see [`crate::fx::PLUGIN`]).
 pub const PLUGIN_SYNTH: &str = "plugin_synth";
@@ -126,7 +128,7 @@ pub const MAX_VOICES: f32 = 128.0;
 
 /// Does [`VOICES`] say how many notes `kind` plays at once?
 pub fn has_voices(kind: &str) -> bool {
-    matches!(kind, VOICE_OUT | SAMPLER | DRUM_RACK)
+    matches!(kind, VOICE_OUT | SAMPLER | MULTI | DRUM_RACK)
 }
 
 /// How many outputs the note split `m` has.
@@ -143,12 +145,12 @@ pub fn split_knob(key: &str) -> Option<usize> {
 /// Can `kind` be one of several instruments layered on a track (a
 /// sampler, an 808 or a plugin)?
 pub fn ranged(kind: &str) -> bool {
-    matches!(kind, SAMPLER | BASS_808 | PLUGIN_SYNTH)
+    matches!(kind, SAMPLER | MULTI | BASS_808 | PLUGIN_SYNTH)
 }
 
 /// Does `kind` play a sound from the audio pool (see `Module::audio`)?
 pub fn takes_sound(kind: &str) -> bool {
-    kind == SAMPLER || kind == WAVETABLE
+    matches!(kind, SAMPLER | MULTI | WAVETABLE)
 }
 
 /// Is `kind` an instrument with an audio output of its own (rather than a
@@ -409,7 +411,7 @@ const fn output(key: &'static str, kind: PortKind) -> PortSpec {
 const WAVES: &[&str] = &["sine", "tri", "saw", "square"];
 
 /// Instrument modules that can be added: kind and label.
-pub const MODULES: [(&str, &str); 46] = [
+pub const MODULES: [(&str, &str); 47] = [
     (VCO, "vco"),
     (WAVETABLE, "wavetable"),
     (UNISON, "unison"),
@@ -455,6 +457,7 @@ pub const MODULES: [(&str, &str); 46] = [
     (DRUM_RACK, "drum rack"),
     (BASS_808, "808"),
     (SAMPLER, "sampler"),
+    (MULTI, "multisampler"),
     (PLUGIN_SYNTH, "plugin instrument"),
 ];
 
@@ -467,6 +470,12 @@ pub(crate) const FOLLOWER_P: [ParamSpec; 3] = [
     p("release", "release", 0.005, 5.0, 0.15, Unit::Seconds),
     p("gain", "gain", -24.0, 36.0, 0.0, Unit::Db),
 ];
+
+/// What picks the layer a multisampler plays, in engine order.
+pub const LAYERS_BY: &[&str] = &["velocity", "dynamics"];
+
+/// How a multisampler's takes of a note alternate, in engine order.
+pub const TAKES: &[&str] = &["by turns", "shuffled", "neighbours", "first only"];
 
 /// What a math module can do, in engine order.
 pub const MATHS: &[&str] = &[
@@ -628,7 +637,7 @@ pub fn ports(kind: &str) -> &'static [PortSpec] {
         FOLD => &FOLD_PORTS,
         SPREAD => &SPREAD_PORTS,
         NOTE_SPLIT => &SPLIT_PORTS,
-        DRUM_RACK | BASS_808 | SAMPLER | PLUGIN_SYNTH => &OWN_OUT,
+        DRUM_RACK | BASS_808 | SAMPLER | MULTI | PLUGIN_SYNTH => &OWN_OUT,
         BUS_SEND => &SEND_PORTS,
         BUS_RECEIVE => &RECEIVE_PORTS,
         _ => &[],
@@ -912,6 +921,18 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         p("loop", "loop from", 0.0, 0.95, 0.0, Unit::Percent),
         p(VOICES, "voices", 1.0, MAX_VOICES, 16.0, Unit::Int),
     ];
+    const MULTI_P: [ParamSpec; 10] = [
+        p("level", "level", -60.0, 6.0, -6.0, Unit::Db),
+        p("tune", "tune", -24.0, 24.0, 0.0, Unit::Semis),
+        p("attack", "attack", 0.0005, 4.0, 0.002, Unit::Seconds),
+        p("release", "release", 0.002, 12.0, 0.3, Unit::Seconds),
+        p("vel", "vel sens", 0.0, 1.0, 0.5, Unit::Percent),
+        p("by", "layers by", 0.0, 1.0, 0.0, Unit::Choice(LAYERS_BY)),
+        p("dynamics", "dynamics", 0.0, 1.0, 0.5, Unit::Percent),
+        p("blend", "blend", 0.0, 1.0, 0.5, Unit::Percent),
+        p("takes", "takes", 0.0, 3.0, 1.0, Unit::Choice(TAKES)),
+        p(VOICES, "voices", 1.0, MAX_VOICES, 32.0, Unit::Int),
+    ];
     match kind {
         VCO => &VCO_P,
         WAVETABLE => &WAVETABLE_P,
@@ -928,6 +949,7 @@ pub fn params(kind: &str) -> &'static [ParamSpec] {
         DRUM_RACK => &DRUM_P,
         BASS_808 => &BASS_808_P,
         SAMPLER => &SAMPLER_P,
+        MULTI => &MULTI_P,
         PLUGIN_SYNTH => &PLUGIN_P,
         CV_MIX => &CV_MIX_P,
         ATTEN => &ATTEN_P,
@@ -974,7 +996,7 @@ pub fn label(doc: &sat_doc::Document, grid: sat_doc::ZoneId) -> Option<String> {
     if mods.iter().any(|m| m.kind == VOICE_OUT) {
         return Some("synth patch".into());
     }
-    if let Some(m) = mods.iter().find(|m| matches!(m.kind.as_str(), DRUM_RACK | BASS_808 | PLUGIN_SYNTH)) {
+    if let Some(m) = mods.iter().find(|m| matches!(m.kind.as_str(), DRUM_RACK | BASS_808 | MULTI | PLUGIN_SYNTH)) {
         return Some(m.name.clone());
     }
     if let Some(m) = mods.iter().find(|m| m.kind == SAMPLER) {

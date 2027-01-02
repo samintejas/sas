@@ -136,7 +136,7 @@ fn save_all(
         e => file::FileError::Io(std::io::Error::other(e.to_string())),
     })?;
     if let Some(from) = from.filter(|f| *f != path) {
-        for f in doc.audio.values() {
+        for f in doc.audio.values().filter(|f| !f.in_library()) {
             let (old, new) = (sat_disk::path_in(from, f), sat_disk::path_in(path, f));
             if !new.exists() && old.exists() {
                 std::fs::copy(old, new)?;

@@ -134,6 +134,8 @@ pub enum Op {
     SetModuleAudio { module: ModuleId, audio: Option<AudioId> },
     /// Set a module's slice starts, in frames of its sound.
     SetModuleSlices { module: ModuleId, slices: Vector<u64> },
+    /// Sets the recordings a multisampler plays.
+    SetModuleMap { module: ModuleId, map: Vector<KeyZone> },
     /// Renames a module.
     RenameModule { id: ModuleId, name: String },
     /// Sets the plugin a plugin module hosts (see `Module::plugin`).
@@ -727,6 +729,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                     plugin_state: None,
                     plugin_knobs: Vector::new(),
                     slices: Vector::new(),
+                    map: Vector::new(),
                     text: String::new(),
                     watch: None,
                     row: false,
@@ -745,10 +748,15 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
             if d.audio.contains_key(&file.id) {
                 return Err(exists("audio file", file.id));
             }
-            // a plain name inside audio/, or inside freeze/ for a frozen render
-            let name = file.file.strip_prefix("freeze/").unwrap_or(&file.file);
-            if name.is_empty() || name.contains(['/', '\\']) || name.starts_with('.') {
-                return Err(OpError::BadValue("audio file names are plain names inside audio/ or freeze/"));
+            // a plain name inside audio/, inside freeze/ for a frozen render,
+            // or inside an instrument's folder in library/
+            let bad = |name: &str| name.is_empty() || name.contains(['/', '\\']) || name.starts_with('.');
+            let ok = match file.file.strip_prefix(crate::LIBRARY) {
+                Some(f) => f.split_once('/').is_some_and(|(dir, name)| !bad(dir) && !bad(name)),
+                None => !bad(file.file.strip_prefix("freeze/").unwrap_or(&file.file)),
+            };
+            if !ok {
+                return Err(OpError::BadValue("audio file names are plain names inside audio/, freeze/ or library/"));
             }
             if file.rate == 0 || !(1..=2).contains(&file.channels) {
                 return Err(OpError::BadValue("audio needs a rate and 1 or 2 channels"));
@@ -764,6 +772,7 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                 return Err(nf("audio file", id));
             }
             d.modules.update_where(|m| m.audio == Some(id), |m| m.audio = None);
+            d.modules.update_where(|m| m.map.iter().any(|z| z.audio == id), |m| m.map.retain(|z| z.audio != id));
             Structure
         }
         Op::SetModuleAudio { module, audio } => {
@@ -780,6 +789,16 @@ pub fn apply(d: &mut Document, op: Op) -> Result<Change, OpError> {
                 return Err(OpError::BadValue("slices rise, at most 128"));
             }
             d.modules.get_mut(&module).ok_or_else(|| nf("module", module))?.slices = slices;
+            Structure
+        }
+        Op::SetModuleMap { module, map } => {
+            if let Some(z) = map.iter().find(|z| !d.audio.contains_key(&z.audio)) {
+                return Err(nf("audio file", z.audio));
+            }
+            if map.iter().any(|z| !z.sound()) {
+                return Err(OpError::BadValue("a recording's keys, velocities and frames go from low to high"));
+            }
+            d.modules.get_mut(&module).ok_or_else(|| nf("module", module))?.map = map;
             Structure
         }
         Op::SetModulePlugin { module, plugin } => {

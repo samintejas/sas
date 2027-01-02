@@ -100,6 +100,9 @@ pub enum Graph {
     Tail,
     /// A wavetable's cycles; dragging moves through them.
     Table,
+    /// What a multisampler's recordings play, over the keys; dragging moves
+    /// their edges (see [`crate::keymap`]).
+    Map,
     /// A sampler's sound; dragging moves where notes start and loop.
     Sound,
     /// A ladder filter's response.
@@ -135,6 +138,8 @@ pub enum Ctl {
     Graph(Graph),
     /// The name of the sound a module plays; a click loads another.
     Load,
+    /// The note, tuning, gain and side of a multisampler's picked recording.
+    Recording,
     /// Whose setting a module uses, by name; a click opens the list.
     Uses,
 }
@@ -213,6 +218,7 @@ pub fn graph_of(kind: &str) -> Option<Graph> {
         ins::BASS_808 => Graph::Bass,
         ins::WAVETABLE => Graph::Table,
         ins::SAMPLER => Graph::Sound,
+        ins::MULTI => Graph::Map,
         fx::EQ => Graph::Eq,
         fx::COMP => Graph::Comp,
         fx::GATE => Graph::Gate,
@@ -377,6 +383,28 @@ fn sound_face(kind: &str, x0: f64, x1: f64, y: f64) -> Vec<Control> {
     out
 }
 
+/// A multisampler's face: its recordings over the keys under its name, with
+/// the values of the picked one, and its knobs right.
+fn multi_face(x0: f64, x1: f64, y: f64) -> Vec<Control> {
+    let c = |ctl, key, rect| Control { ctl, key, rect };
+    let (mid, y1) = (x0 + MAP_W, y + FULL);
+    let mut out = vec![
+        c(Ctl::Load, "", Rect::new(x0, y, mid, y + SEG_H)),
+        c(Ctl::Graph(Graph::Map), "", Rect::new(x0, y + SEG_H + 4.0, mid, y1 - SEG_H - 4.0)),
+        c(Ctl::Recording, "", Rect::new(x0, y1 - SEG_H, mid, y1)),
+    ];
+    let right = mid + 8.0;
+    out.push(c(Ctl::Seg(Glyphs::Text), "by", Rect::new(right, y, right + 106.0, y + SEG_H)));
+    out.push(c(Ctl::Drop, "takes", Rect::new(right + 110.0, y, x1, y + SEG_H)));
+    let low = y1 - KNOB_ROW_H;
+    knob_row(&mut out, &["level", "tune", "attack", "release"], right, x1, low - KNOB_ROW_H - 2.0, false);
+    knob_row(&mut out, &["vel", "blend", "dynamics", "voices"], right, x1, low, false);
+    out
+}
+
+/// Width of a multisampler's map.
+const MAP_W: f64 = 252.0;
+
 /// Width of a sound's wave.
 const SOUND_W: f64 = 208.0;
 
@@ -472,6 +500,7 @@ fn width_of(kind: &str, n: usize) -> f64 {
         SCALE => return 184.0,
         GROOVE => return 352.0,
         ins::WAVETABLE => return SOUND_W + 8.0 + CELL * 4.0,
+        ins::MULTI => return MAP_W + 8.0 + CELL * 4.0,
         ins::SAMPLER => return SOUND_W + 8.0 + CELL * 5.0,
         ins::LFO | sat_modules::fx::FX_LFO => return 108.0 + CELL * 2.0,
         sat_modules::EUCLID => return FULL + GAP + CELL * 5.0,
@@ -549,6 +578,7 @@ fn layout_of(kind: &str, n: usize, x0: f64, x1: f64, y: f64) -> Vec<Control> {
         _ if hosts_plugin(kind) => return plugin_face(kind, n, x0, y),
         SCALE => return scale_face(x0, x1, y),
         GROOVE => return groove_face(x0, x1, y),
+        ins::MULTI => return multi_face(x0, x1, y),
         ins::WAVETABLE | ins::SAMPLER => return sound_face(kind, x0, x1, y),
         ins::LFO | sat_modules::fx::FX_LFO => return lfo_face(x0, x1, y),
         sat_modules::EUCLID => return euclid_face(x0, x1, y),
@@ -673,6 +703,8 @@ pub fn draw(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, controls:
             Ctl::Graph(Graph::Steps) => draw_steps(p, th, cx.doc, m, c.rect),
             // the patch draws these: they show a clip, or a sound
             Ctl::Graph(Graph::Notes | Graph::Dial | Graph::Sound | Graph::Table) | Ctl::Load => {}
+            Ctl::Graph(Graph::Map) => crate::keymap::draw(p, th, cx, m, c.rect),
+            Ctl::Recording => crate::keymap::draw_values(p, th, cx, m, c.rect),
             Ctl::Graph(g) => crate::display::draw(p, th, cx, m, c.rect, g),
         }
     }

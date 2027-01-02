@@ -58,6 +58,13 @@ pub struct Part {
     /// Slice starts in its sound.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slices: Vec<u64>,
+    /// The recordings it plays, those the project it lands in has or that
+    /// come with the app.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub map: Vec<sat_doc::KeyZone>,
+    /// Those of them that come with the app.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<sat_doc::AudioFile>,
     /// What is written on it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
@@ -110,6 +117,8 @@ pub fn capture(doc: &Document, ids: &[ModuleId], name: &str) -> Preset {
                 plugin_state: m.plugin_state.clone(),
                 plugin_knobs: m.plugin_knobs.iter().cloned().collect(),
                 slices: m.slices.iter().copied().collect(),
+                map: m.map.iter().cloned().collect(),
+                files: library_files(doc, m),
                 text: m.text.clone(),
             }
         })
@@ -150,6 +159,12 @@ pub fn capture(doc: &Document, ids: &[ModuleId], name: &str) -> Preset {
     Preset { name: name.to_string(), modules, cables, routes, knobs, ports }
 }
 
+/// The recordings of `m` that come with the app.
+fn library_files(doc: &Document, m: &sat_doc::Module) -> Vec<sat_doc::AudioFile> {
+    let ids: std::collections::BTreeSet<AudioId> = m.map.iter().map(|z| z.audio).collect();
+    ids.iter().filter_map(|a| doc.audio.get(a)).filter(|f| f.in_library()).cloned().collect()
+}
+
 /// Every module of `track`'s zones.
 pub fn track_modules(doc: &Document, track: TrackId) -> Vec<ModuleId> {
     let Some(t) = doc.tracks.get(&track) else { return Vec::new() };
@@ -186,6 +201,7 @@ pub fn place(
     let mut ops = Vec::new();
     let mut ids: Vec<Option<(ModuleId, ZoneId)>> = Vec::new();
     let mut corners: HashMap<ZoneId, (f32, f32)> = HashMap::new();
+    let mut added: std::collections::HashSet<AudioId> = Default::default();
     for p in &preset.modules {
         let Some(zone) = zone_for(doc, track, &p.kind) else {
             ids.push(None);
@@ -206,6 +222,15 @@ pub fn place(
             if !p.slices.is_empty() {
                 ops.push(Op::SetModuleSlices { module: id, slices: p.slices.iter().copied().collect() });
             }
+        }
+        if !p.map.is_empty() {
+            for f in &p.files {
+                if !doc.audio.contains_key(&f.id) && added.insert(f.id) {
+                    ops.push(Op::AddAudio { file: f.clone() });
+                }
+            }
+            let there = |z: &&sat_doc::KeyZone| doc.audio.contains_key(&z.audio) || added.contains(&z.audio);
+            ops.push(Op::SetModuleMap { module: id, map: p.map.iter().filter(there).cloned().collect() });
         }
         if p.plugin.is_some() {
             ops.push(Op::SetModulePlugin { module: id, plugin: p.plugin.clone() });

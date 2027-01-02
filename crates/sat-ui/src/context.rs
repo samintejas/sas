@@ -13,6 +13,8 @@ use crate::paint::{Align, Painter, TextStyle};
 pub enum Act {
     /// Take a folder of samples out of the browser.
     RemoveFolder,
+    /// Make an instrument of a folder of recordings.
+    PlayFolder,
     /// Look for installed plugins again.
     FindPlugins,
     /// A plugin knob turns the parameter moved last.

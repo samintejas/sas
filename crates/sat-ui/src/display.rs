@@ -137,7 +137,7 @@ pub fn handles(doc: &Document, m: &Module, g: Graph, rect: Rect) -> Vec<Handle> 
             .enumerate()
             .map(|(i, k)| Handle { at: at(i as f64 / 7.0, v(k)), x: None, y: Some(k) })
             .collect(),
-        Graph::Keys | Graph::Steps | Graph::Notes | Graph::Dial => Vec::new(),
+        Graph::Keys | Graph::Steps | Graph::Notes | Graph::Dial | Graph::Map => Vec::new(),
     }
 }
 
@@ -684,7 +684,7 @@ fn paint(p: &mut Painter<'_>, th: &Theme, cx: &Ctx<'_>, m: &Module, full: Rect, 
             }
             p.polyline(&pts, 1.8, accent);
         }
-        Graph::Keys | Graph::Steps | Graph::Notes | Graph::Dial | Graph::Sound | Graph::Table => {}
+        Graph::Keys | Graph::Steps | Graph::Notes | Graph::Dial | Graph::Sound | Graph::Table | Graph::Map => {}
     }
 }
 

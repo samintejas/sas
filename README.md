@@ -18,6 +18,9 @@ arrange it all on a timeline.
   samplers, drums and effects, joined by cables. Almost any knob can be moved by
   another module, and you can watch the signal in every cable. If you'd rather
   not start from nothing, pick a ready-made sound in the browser.
+- **Play real instruments.** Pianos, strings, cellos, a french horn, a harp,
+  bells and more, recorded note by note, are in the browser. You can also open
+  an SFZ instrument, or a folder of recordings, as an instrument of your own.
 - **Record.** Play a MIDI keyboard or an MPE controller, or sing into a
   microphone. Record several takes and choose the best bits of each.
 - **Work with audio.** Drop in a WAV file and it can follow the song's tempo.
@@ -117,11 +120,27 @@ Signals is still young. For now:
 - It uses your system's default speakers and microphone. To use another audio
   interface, make it the default in your system's sound settings before you open
   Signals.
-- It opens WAV and MIDI files, but not MP3, FLAC or AIFF.
+- It opens WAV, FLAC, AIFF, Ogg Vorbis and MIDI files, but not MP3.
+- It opens SFZ instruments, but not SF2, Kontakt or Decent Sampler ones.
 
 If something goes wrong, please
 [open an issue](https://github.com/samintejas/sas/issues) and say what you were
 doing.
+
+## Credits
+
+The recorded instruments are made from free recordings by generous people:
+
+- The grand piano is the
+  [Salamander Grand Piano](https://archive.org/details/SalamanderGrandPianoV3)
+  by Alexander Holm, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/),
+  cut and shortened. Please credit Alexander Holm if you publish the recordings
+  themselves.
+- The zither is from the
+  [Versilian Community Sample Library](https://github.com/sgossner/VCSL) and the
+  others are from
+  [VSCO 2 Community Edition](https://github.com/sgossner/VSCO-2-CE), by Sam
+  Gossner and others, in the public domain (CC0).
 
 ## For developers
 

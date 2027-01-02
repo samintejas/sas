@@ -41,7 +41,7 @@ region editor and the patch.
 | file: export song as wav…, export loop as wav… | write the song (with its tail) or the loop range to a WAV |
 | file: export stems…, export every track…, export midi… | write a folder of WAVs with groups as one, or with every track; write the arrangement's notes as a MIDI file |
 | drop a `.signals` folder on the window | open it |
-| drop a `.wav` on the window, or file: import audio or midi… | place it as an audio region at the insert point (else the playhead), warped if its name gives a tempo; several go one after another. Dropped on a patch it loads into the track's sampler instead, adding one if there is none |
+| drop a `.wav`, `.flac`, `.aiff` or `.ogg` on the window, or file: import audio or midi… | place it as an audio region at the insert point (else the playhead), warped if its name gives a tempo; several go one after another. Dropped on a patch it loads into the track's sampler instead, adding one if there is none |
 | drop a `.mid` on the window | lay it out on new tracks from the insert point, one for each channel |
 | right-click a region: export as midi…, audio to midi… | write a notes region as a MIDI file; write down what an audio region plays on a new track |
 | Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z | undo, redo |
@@ -79,7 +79,7 @@ region editor and the patch.
 | put back, or Esc | the track as it was before the try; picking something else, another track or another tab does the same, any other edit keeps it |
 | drag from the browser | onto a track, a scene's slot, a time in the song, the empty space under the tracks (a new track), the patch canvas, or a module (a setting loads into one of its kind, a module goes in behind it, a sample into a sampler) |
 | the star, the two waves at the foot | list it under saved; show the sounds or patterns most like it |
-| samples, add a folder…; right-click the folder | list a folder of WAV files from the disk; take it out again |
+| samples, add a folder…; right-click the folder | list a folder of sound files and SFZ instruments from the disk; take it out again, or play it as one instrument |
 
 ## Launcher
 
@@ -198,7 +198,11 @@ and loop with it.
 | the power icon on an effect | switch it off or on |
 | the rows icon on an effect, an lfo or another modulator, or a note module | give it a row under its track on the timeline, with blocks that say where it works (see [blocks](#blocks)); again: no row, so it is always on. Where a track has several note makers, each has its row. While the track plays, modules are pale while they are off; else those that are off in the picked region |
 | a module's display: drag its handles | shape it where you see it: a filter's cutoff and resonance, an envelope's stages, an eq's bands, a delay's time and feedback, and so on. Click a sampler's or wavetable's sound name to load a file |
-| sampler: click its waveform | load a WAV (white line: where notes start; amber: where the loop starts) |
+| sampler: click its waveform | load a sound file (white line: where notes start; amber: where the loop starts) |
+| multisampler: press a recording on its map; drag its edges, or all of it; right-click it | hear and pick it; change which keys and how hard a hit it answers, move it along the keys; choose whether it plays when a key is let go, and how long |
+| multisampler: drag a value under the map, double-click it | the picked recording's own note, tuning, gain and side; back to plain |
+| multisampler: click its name; drop files on it | load an SFZ instrument or many recordings (the note, strength and take are read from their names); add them |
+| Delete with a recording picked | take it out of the multisampler |
 | right-click a knob or a choice: modulation… (note modules too, and the knobs and rings in the euclid, turing and chord editors); right-click a source of modulation: what it moves… | a card with what moves the knob and how far, or every knob the source moves |
 | right-click a knob in the patch | map it to a macro, or take it off its macro |
 | a parameter row with a macro badge (m1–m16) | drag it to play its macro |

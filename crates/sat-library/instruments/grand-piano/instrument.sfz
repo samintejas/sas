@@ -1,0 +1,122 @@
+<global> ampeg_release=0.25 volume=2.5 amp_veltrack=35
+<region> sample=A0-v4.ogg pitch_keycenter=21 lokey=21 hikey=22 lovel=0 hivel=50 volume=3.1
+<region> sample=C1-v4.ogg pitch_keycenter=24 lokey=23 hikey=25 lovel=0 hivel=50 volume=1.2
+<region> sample=Ds1-v4.ogg pitch_keycenter=27 lokey=26 hikey=28 lovel=0 hivel=50 volume=1.7
+<region> sample=Fs1-v4.ogg pitch_keycenter=30 lokey=29 hikey=31 lovel=0 hivel=50 volume=0.7
+<region> sample=A1-v4.ogg pitch_keycenter=33 lokey=32 hikey=34 lovel=0 hivel=50 volume=1.6
+<region> sample=C2-v4.ogg pitch_keycenter=36 lokey=35 hikey=37 lovel=0 hivel=50 volume=2.1
+<region> sample=Ds2-v4.ogg pitch_keycenter=39 lokey=38 hikey=40 lovel=0 hivel=50 volume=-0.5
+<region> sample=Fs2-v4.ogg pitch_keycenter=42 lokey=41 hikey=43 lovel=0 hivel=50 volume=-0.2
+<region> sample=A2-v4.ogg pitch_keycenter=45 lokey=44 hikey=46 lovel=0 hivel=50 volume=0.0
+<region> sample=C3-v4.ogg pitch_keycenter=48 lokey=47 hikey=49 lovel=0 hivel=50 volume=-0.1
+<region> sample=Ds3-v4.ogg pitch_keycenter=51 lokey=50 hikey=52 lovel=0 hivel=50 volume=-2.4
+<region> sample=Fs3-v4.ogg pitch_keycenter=54 lokey=53 hikey=55 lovel=0 hivel=50 volume=3.8
+<region> sample=A3-v4.ogg pitch_keycenter=57 lokey=56 hikey=58 lovel=0 hivel=50 volume=5.4
+<region> sample=C4-v4.ogg pitch_keycenter=60 lokey=59 hikey=61 lovel=0 hivel=50 volume=-1.9
+<region> sample=Ds4-v4.ogg pitch_keycenter=63 lokey=62 hikey=64 lovel=0 hivel=50 volume=0.3
+<region> sample=Fs4-v4.ogg pitch_keycenter=66 lokey=65 hikey=67 lovel=0 hivel=50 volume=-1.0
+<region> sample=A4-v4.ogg pitch_keycenter=69 lokey=68 hikey=70 lovel=0 hivel=50 volume=1.6
+<region> sample=C5-v4.ogg pitch_keycenter=72 lokey=71 hikey=73 lovel=0 hivel=50 volume=4.1
+<region> sample=Ds5-v4.ogg pitch_keycenter=75 lokey=74 hikey=76 lovel=0 hivel=50 volume=0.8
+<region> sample=Fs5-v4.ogg pitch_keycenter=78 lokey=77 hikey=79 lovel=0 hivel=50 volume=-1.2
+<region> sample=A5-v4.ogg pitch_keycenter=81 lokey=80 hikey=82 lovel=0 hivel=50 volume=2.5
+<region> sample=C6-v4.ogg pitch_keycenter=84 lokey=83 hikey=85 lovel=0 hivel=50 volume=4.4
+<region> sample=Ds6-v4.ogg pitch_keycenter=87 lokey=86 hikey=88 lovel=0 hivel=50 volume=2.9
+<region> sample=Fs6-v4.ogg pitch_keycenter=90 lokey=89 hikey=91 lovel=0 hivel=50 volume=4.3
+<region> sample=A6-v4.ogg pitch_keycenter=93 lokey=92 hikey=94 lovel=0 hivel=50 volume=5.9
+<region> sample=C7-v4.ogg pitch_keycenter=96 lokey=95 hikey=97 lovel=0 hivel=50 volume=6.3
+<region> sample=Ds7-v4.ogg pitch_keycenter=99 lokey=98 hikey=100 lovel=0 hivel=50 volume=12.2
+<region> sample=Fs7-v4.ogg pitch_keycenter=102 lokey=101 hikey=103 lovel=0 hivel=50 volume=7.4
+<region> sample=A7-v4.ogg pitch_keycenter=105 lokey=104 hikey=106 lovel=0 hivel=50 volume=10.2
+<region> sample=C8-v4.ogg pitch_keycenter=108 lokey=107 hikey=108 lovel=0 hivel=50 volume=7.5
+<region> sample=A0-v9.ogg pitch_keycenter=21 lokey=21 hikey=22 lovel=51 hivel=95 volume=3.3
+<region> sample=C1-v9.ogg pitch_keycenter=24 lokey=23 hikey=25 lovel=51 hivel=95 volume=3.1
+<region> sample=Ds1-v9.ogg pitch_keycenter=27 lokey=26 hikey=28 lovel=51 hivel=95 volume=1.9
+<region> sample=Fs1-v9.ogg pitch_keycenter=30 lokey=29 hikey=31 lovel=51 hivel=95 volume=1.4
+<region> sample=A1-v9.ogg pitch_keycenter=33 lokey=32 hikey=34 lovel=51 hivel=95 volume=2.9
+<region> sample=C2-v9.ogg pitch_keycenter=36 lokey=35 hikey=37 lovel=51 hivel=95 volume=3.0
+<region> sample=Ds2-v9.ogg pitch_keycenter=39 lokey=38 hikey=40 lovel=51 hivel=95 volume=1.1
+<region> sample=Fs2-v9.ogg pitch_keycenter=42 lokey=41 hikey=43 lovel=51 hivel=95 volume=0.4
+<region> sample=A2-v9.ogg pitch_keycenter=45 lokey=44 hikey=46 lovel=51 hivel=95 volume=1.2
+<region> sample=C3-v9.ogg pitch_keycenter=48 lokey=47 hikey=49 lovel=51 hivel=95 volume=0.4
+<region> sample=Ds3-v9.ogg pitch_keycenter=51 lokey=50 hikey=52 lovel=51 hivel=95 volume=-0.8
+<region> sample=Fs3-v9.ogg pitch_keycenter=54 lokey=53 hikey=55 lovel=51 hivel=95 volume=3.7
+<region> sample=A3-v9.ogg pitch_keycenter=57 lokey=56 hikey=58 lovel=51 hivel=95 volume=4.9
+<region> sample=C4-v9.ogg pitch_keycenter=60 lokey=59 hikey=61 lovel=51 hivel=95 volume=-1.5
+<region> sample=Ds4-v9.ogg pitch_keycenter=63 lokey=62 hikey=64 lovel=51 hivel=95 volume=-0.0
+<region> sample=Fs4-v9.ogg pitch_keycenter=66 lokey=65 hikey=67 lovel=51 hivel=95 volume=-1.3
+<region> sample=A4-v9.ogg pitch_keycenter=69 lokey=68 hikey=70 lovel=51 hivel=95 volume=0.9
+<region> sample=C5-v9.ogg pitch_keycenter=72 lokey=71 hikey=73 lovel=51 hivel=95 volume=4.4
+<region> sample=Ds5-v9.ogg pitch_keycenter=75 lokey=74 hikey=76 lovel=51 hivel=95 volume=1.8
+<region> sample=Fs5-v9.ogg pitch_keycenter=78 lokey=77 hikey=79 lovel=51 hivel=95 volume=-0.6
+<region> sample=A5-v9.ogg pitch_keycenter=81 lokey=80 hikey=82 lovel=51 hivel=95 volume=1.3
+<region> sample=C6-v9.ogg pitch_keycenter=84 lokey=83 hikey=85 lovel=51 hivel=95 volume=1.0
+<region> sample=Ds6-v9.ogg pitch_keycenter=87 lokey=86 hikey=88 lovel=51 hivel=95 volume=0.4
+<region> sample=Fs6-v9.ogg pitch_keycenter=90 lokey=89 hikey=91 lovel=51 hivel=95 volume=2.6
+<region> sample=A6-v9.ogg pitch_keycenter=93 lokey=92 hikey=94 lovel=51 hivel=95 volume=4.5
+<region> sample=C7-v9.ogg pitch_keycenter=96 lokey=95 hikey=97 lovel=51 hivel=95 volume=3.9
+<region> sample=Ds7-v9.ogg pitch_keycenter=99 lokey=98 hikey=100 lovel=51 hivel=95 volume=8.6
+<region> sample=Fs7-v9.ogg pitch_keycenter=102 lokey=101 hikey=103 lovel=51 hivel=95 volume=6.5
+<region> sample=A7-v9.ogg pitch_keycenter=105 lokey=104 hikey=106 lovel=51 hivel=95 volume=6.5
+<region> sample=C8-v9.ogg pitch_keycenter=108 lokey=107 hikey=108 lovel=51 hivel=95 volume=7.2
+<region> sample=A0-v14.ogg pitch_keycenter=21 lokey=21 hikey=22 lovel=96 hivel=127 volume=3.7
+<region> sample=C1-v14.ogg pitch_keycenter=24 lokey=23 hikey=25 lovel=96 hivel=127 volume=3.7
+<region> sample=Ds1-v14.ogg pitch_keycenter=27 lokey=26 hikey=28 lovel=96 hivel=127 volume=3.0
+<region> sample=Fs1-v14.ogg pitch_keycenter=30 lokey=29 hikey=31 lovel=96 hivel=127 volume=2.2
+<region> sample=A1-v14.ogg pitch_keycenter=33 lokey=32 hikey=34 lovel=96 hivel=127 volume=2.8
+<region> sample=C2-v14.ogg pitch_keycenter=36 lokey=35 hikey=37 lovel=96 hivel=127 volume=3.1
+<region> sample=Ds2-v14.ogg pitch_keycenter=39 lokey=38 hikey=40 lovel=96 hivel=127 volume=2.0
+<region> sample=Fs2-v14.ogg pitch_keycenter=42 lokey=41 hikey=43 lovel=96 hivel=127 volume=1.2
+<region> sample=A2-v14.ogg pitch_keycenter=45 lokey=44 hikey=46 lovel=96 hivel=127 volume=1.2
+<region> sample=C3-v14.ogg pitch_keycenter=48 lokey=47 hikey=49 lovel=96 hivel=127 volume=1.5
+<region> sample=Ds3-v14.ogg pitch_keycenter=51 lokey=50 hikey=52 lovel=96 hivel=127 volume=0.4
+<region> sample=Fs3-v14.ogg pitch_keycenter=54 lokey=53 hikey=55 lovel=96 hivel=127 volume=4.6
+<region> sample=A3-v14.ogg pitch_keycenter=57 lokey=56 hikey=58 lovel=96 hivel=127 volume=4.5
+<region> sample=C4-v14.ogg pitch_keycenter=60 lokey=59 hikey=61 lovel=96 hivel=127 volume=-2.5
+<region> sample=Ds4-v14.ogg pitch_keycenter=63 lokey=62 hikey=64 lovel=96 hivel=127 volume=1.2
+<region> sample=Fs4-v14.ogg pitch_keycenter=66 lokey=65 hikey=67 lovel=96 hivel=127 volume=-0.9
+<region> sample=A4-v14.ogg pitch_keycenter=69 lokey=68 hikey=70 lovel=96 hivel=127 volume=1.6
+<region> sample=C5-v14.ogg pitch_keycenter=72 lokey=71 hikey=73 lovel=96 hivel=127 volume=4.0
+<region> sample=Ds5-v14.ogg pitch_keycenter=75 lokey=74 hikey=76 lovel=96 hivel=127 volume=0.9
+<region> sample=Fs5-v14.ogg pitch_keycenter=78 lokey=77 hikey=79 lovel=96 hivel=127 volume=-0.3
+<region> sample=A5-v14.ogg pitch_keycenter=81 lokey=80 hikey=82 lovel=96 hivel=127 volume=1.8
+<region> sample=C6-v14.ogg pitch_keycenter=84 lokey=83 hikey=85 lovel=96 hivel=127 volume=2.3
+<region> sample=Ds6-v14.ogg pitch_keycenter=87 lokey=86 hikey=88 lovel=96 hivel=127 volume=1.1
+<region> sample=Fs6-v14.ogg pitch_keycenter=90 lokey=89 hikey=91 lovel=96 hivel=127 volume=2.7
+<region> sample=A6-v14.ogg pitch_keycenter=93 lokey=92 hikey=94 lovel=96 hivel=127 volume=3.8
+<region> sample=C7-v14.ogg pitch_keycenter=96 lokey=95 hikey=97 lovel=96 hivel=127 volume=2.0
+<region> sample=Ds7-v14.ogg pitch_keycenter=99 lokey=98 hikey=100 lovel=96 hivel=127 volume=7.5
+<region> sample=Fs7-v14.ogg pitch_keycenter=102 lokey=101 hikey=103 lovel=96 hivel=127 volume=7.9
+<region> sample=A7-v14.ogg pitch_keycenter=105 lokey=104 hikey=106 lovel=96 hivel=127 volume=4.6
+<region> sample=C8-v14.ogg pitch_keycenter=108 lokey=107 hikey=108 lovel=96 hivel=127 volume=7.6
+<group> trigger=release
+<region> sample=A0-off.ogg pitch_keycenter=21 lokey=21 hikey=22
+<region> sample=C1-off.ogg pitch_keycenter=24 lokey=23 hikey=25
+<region> sample=Ds1-off.ogg pitch_keycenter=27 lokey=26 hikey=28
+<region> sample=Fs1-off.ogg pitch_keycenter=30 lokey=29 hikey=31
+<region> sample=A1-off.ogg pitch_keycenter=33 lokey=32 hikey=34
+<region> sample=C2-off.ogg pitch_keycenter=36 lokey=35 hikey=37
+<region> sample=Ds2-off.ogg pitch_keycenter=39 lokey=38 hikey=40
+<region> sample=Fs2-off.ogg pitch_keycenter=42 lokey=41 hikey=43
+<region> sample=A2-off.ogg pitch_keycenter=45 lokey=44 hikey=46
+<region> sample=C3-off.ogg pitch_keycenter=48 lokey=47 hikey=49
+<region> sample=Ds3-off.ogg pitch_keycenter=51 lokey=50 hikey=52
+<region> sample=Fs3-off.ogg pitch_keycenter=54 lokey=53 hikey=55
+<region> sample=A3-off.ogg pitch_keycenter=57 lokey=56 hikey=58
+<region> sample=C4-off.ogg pitch_keycenter=60 lokey=59 hikey=61
+<region> sample=Ds4-off.ogg pitch_keycenter=63 lokey=62 hikey=64
+<region> sample=Fs4-off.ogg pitch_keycenter=66 lokey=65 hikey=67
+<region> sample=A4-off.ogg pitch_keycenter=69 lokey=68 hikey=70
+<region> sample=C5-off.ogg pitch_keycenter=72 lokey=71 hikey=73
+<region> sample=Ds5-off.ogg pitch_keycenter=75 lokey=74 hikey=76
+<region> sample=Fs5-off.ogg pitch_keycenter=78 lokey=77 hikey=79
+<region> sample=A5-off.ogg pitch_keycenter=81 lokey=80 hikey=82
+<region> sample=C6-off.ogg pitch_keycenter=84 lokey=83 hikey=85
+<region> sample=Ds6-off.ogg pitch_keycenter=87 lokey=86 hikey=88
+<region> sample=Fs6-off.ogg pitch_keycenter=90 lokey=89 hikey=91
+<region> sample=A6-off.ogg pitch_keycenter=93 lokey=92 hikey=94
+<region> sample=C7-off.ogg pitch_keycenter=96 lokey=95 hikey=97
+<region> sample=Ds7-off.ogg pitch_keycenter=99 lokey=98 hikey=100
+<region> sample=Fs7-off.ogg pitch_keycenter=102 lokey=101 hikey=103
+<region> sample=A7-off.ogg pitch_keycenter=105 lokey=104 hikey=106
+<region> sample=C8-off.ogg pitch_keycenter=108 lokey=107 hikey=108

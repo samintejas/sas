@@ -1,0 +1,16 @@
+[package]
+name = "sat-library"
+description = "Instruments recorded note by note: the ones that come with sat, and reading others from SFZ files and folders"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sat-doc.workspace = true
+im.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

@@ -254,6 +254,9 @@ pub struct Module {
     /// slice mode plays slice `n` for note `36 + n`.
     #[serde(default, skip_serializing_if = "Vector::is_empty")]
     pub slices: Vector<u64>,
+    /// The recordings a multisampler plays, and the notes each is for.
+    #[serde(default, skip_serializing_if = "Vector::is_empty")]
+    pub map: Vector<KeyZone>,
     /// What is written on a notes module.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
@@ -265,6 +268,90 @@ pub struct Module {
     /// one it is always enabled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub row: bool,
+}
+
+/// A recording of an instrument and the notes it plays: some keys, at some
+/// strengths. Recordings of the same keys and strengths are takes of the
+/// same note, and play by turns.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeyZone {
+    /// The recording, from the audio pool.
+    pub audio: AudioId,
+    /// The note that was played.
+    pub root: u8,
+    /// Retuning in semitones.
+    pub tune: f32,
+    /// Lowest and highest key.
+    pub keys: (u8, u8),
+    /// Softest and strongest velocity, 0 to 127.
+    pub vels: (u8, u8),
+    /// Gain in dB.
+    pub gain_db: f32,
+    /// Pan, -1 to 1.
+    pub pan: f32,
+    /// First frame played.
+    #[serde(default, skip_serializing_if = "no_frames")]
+    pub start: u64,
+    /// One past the last frame played (0: the recording's end).
+    #[serde(default, skip_serializing_if = "no_frames")]
+    pub end: u64,
+    /// What repeats while the note is held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub looped: Option<KeyLoop>,
+    /// It plays when the key is let go rather than hit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tail: bool,
+    /// It plays to its end however short the note is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub once: bool,
+}
+
+/// A loop in a recording, in its frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyLoop {
+    /// First frame.
+    pub start: u64,
+    /// One past the last.
+    pub end: u64,
+    /// How long its end fades into what comes before its start.
+    pub fade: u64,
+}
+
+impl KeyZone {
+    /// `audio` played as recorded by key `root` alone, at any strength.
+    pub fn new(audio: AudioId, root: u8) -> KeyZone {
+        KeyZone {
+            audio,
+            root,
+            tune: 0.0,
+            keys: (root, root),
+            vels: (0, 127),
+            gain_db: 0.0,
+            pan: 0.0,
+            start: 0,
+            end: 0,
+            looped: None,
+            tail: false,
+            once: false,
+        }
+    }
+
+    /// Does it play key `key` at velocity `vel` (0 to 127)?
+    pub fn plays(&self, key: u8, vel: u8) -> bool {
+        (self.keys.0..=self.keys.1).contains(&key) && (self.vels.0..=self.vels.1).contains(&vel)
+    }
+
+    /// Is it one that can be?
+    pub(crate) fn sound(&self) -> bool {
+        let ranges = [self.keys, self.vels].iter().all(|r| r.0 <= r.1 && r.1 <= 127);
+        let cut = self.end == 0 || self.start < self.end;
+        let looped = self.looped.is_none_or(|l| l.start < l.end);
+        ranges && self.root <= 127 && cut && looped && [self.tune, self.gain_db, self.pan].iter().all(|x| x.is_finite())
+    }
+}
+
+fn no_frames(x: &u64) -> bool {
+    *x == 0
 }
 
 /// The plugin parameter a knob turns.
@@ -292,6 +379,16 @@ pub struct AudioFile {
     pub channels: u16,
     /// Length in sample frames.
     pub frames: u64,
+}
+
+/// Where the files of recordings that come with the app are said to be.
+pub const LIBRARY: &str = "library/";
+
+impl AudioFile {
+    /// Does it come with the app, rather than with the project?
+    pub fn in_library(&self) -> bool {
+        self.file.starts_with(LIBRARY)
+    }
 }
 
 /// One end of a cable on a module.
