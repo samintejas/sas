@@ -92,6 +92,17 @@ ready-made sound in the browser and hear it on your track straight away.
   <img alt="Four modules: wavetable, tape, granular and convolution, each drawing its own sound" src="docs/images/colours-light.png">
 </picture>
 
+## Carve the mix by eye and ear
+
+The parametric EQ draws its curve over the live sound. Grab a point and drag it
+until the sound sits right, and add as many bands as you need, up to 40. Any band
+can move too: let the drums push a dip into the bass every time they hit.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/eq-dark.png">
+  <img alt="The parametric EQ: numbered points on a curve, drawn over the spectrum of a harp" src="docs/images/eq-light.png">
+</picture>
+
 ## From jam to finished song
 
 - **Perform it.** Launch regions and scenes in time with the music, and record what
