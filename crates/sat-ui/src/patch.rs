@@ -1252,7 +1252,7 @@ fn card(doc: &Document, m: &Module, canvas: Rect, scroll: Vec2, compact: Option<
         // what shows a clip's notes or a sound is drawn here, not by the face
         let own = |k: &&crate::face::Control| {
             use crate::face::{Ctl, Graph};
-            matches!(k.ctl, Ctl::Graph(Graph::Notes | Graph::Sound | Graph::Table))
+            matches!(k.ctl, Ctl::Graph(Graph::Notes | Graph::Sound | Graph::Table | Graph::Space))
         };
         preview = preview.or(f.iter().find(own).map(|k| k.rect));
         f.extend(crate::face::share(&m.kind, header));
@@ -2114,7 +2114,7 @@ fn draw_load(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, r: Rec
     p.rect(r, c.bg_field);
     let cy = r.center().y;
     let small = TextStyle::mono(9.5, c.text_secondary);
-    let own = m.kind != ins::WAVETABLE || value_of(doc, m, ins::TABLE).round() as usize >= ins::OWN_TABLE;
+    let own = ins::own_sound(&m.kind).is_none_or(|(key, own)| value_of(doc, m, key).round() as usize >= own);
     let mut room = r.width() - 14.0;
     if let Some(f) = m.audio.filter(|_| own).and_then(|a| doc.audio.get(&a)) {
         let secs = f.frames as f64 / f.rate.max(1) as f64;
@@ -2192,6 +2192,41 @@ fn draw_table(
         }
     }
     line(p, pos, 1.8, c.accent_primary);
+}
+
+/// What a convolution answers to a click, left above and right below, as its
+/// knobs leave it.
+fn draw_space(p: &mut Painter<'_>, th: &Theme, doc: &Document, m: &Module, sounds: &sat_disk::Pool, pv: Rect) {
+    use sat_modules::fx;
+    let c = &th.c;
+    p.rect(pv, c.bg_well);
+    let at = |key: &str| value_of(doc, m, key);
+    let space = at(fx::SPACE).round().max(0.0) as usize;
+    let own = m.audio.and_then(|a| sounds.get(a)).filter(|_| space >= fx::OWN_SPACE);
+    if space >= fx::OWN_SPACE && own.is_none() {
+        let small = TextStyle::mono(10.5, c.text_secondary);
+        let msg = if m.audio.is_some() { "sound missing" } else { "no sound yet" };
+        p.text(pv.center().x, pv.center().y, msg, &small, Align::Center);
+        return;
+    }
+    let wave = Rect::new(pv.x0 + 6.0, pv.y0 + 4.0, pv.x1 - 6.0, pv.y1 - 4.0);
+    let shape = sat_engine::shape_of(space, own);
+    let (n, back) = (shape.levels.len(), at("dir") > 0.5);
+    let (mid, half) = (wave.center().y, wave.height() / 2.0);
+    let w = wave.width() / n as f64;
+    for i in 0..n {
+        let k = if back { n - 1 - i } else { i };
+        let t = shape.secs * k as f32 / n as f32;
+        let g = sat_dsp::convolve::faded(t, shape.fall, at("decay"));
+        // 60 dB from the middle to the edge
+        let high = |x: f32| ((20.0 * (x * g).max(1e-6).log10() + 60.0) / 60.0).clamp(0.0, 1.0) as f64 * half;
+        let x = wave.x0 + w * i as f64;
+        let (l, r) = shape.levels[k];
+        p.rect(Rect::new(x, mid - high(l), x + w * 0.7, mid), c.accent_primary);
+        p.rect(Rect::new(x, mid, x + w * 0.7, mid + high(r)), c.accent_warning);
+    }
+    let long = format!("{:.1} s", shape.secs * at("size"));
+    p.text(pv.x1 - 7.0, pv.y0 + 9.0, &long, &TextStyle::mono(9.5, c.text_secondary), Align::Right);
 }
 
 /// Draws `grid` in `r` and returns its layout.
@@ -2422,6 +2457,11 @@ pub fn draw(
             // a wavetable's cycles
             if let Some(pv) = card.preview.filter(|_| is_wavetable(&m.kind)) {
                 draw_table(p, th, doc, m, sounds, live, pv);
+            }
+            // a convolution's space
+            if let Some(pv) = card.preview.filter(|_| m.kind == sat_modules::fx::CONVOLUTION) {
+                draw_space(p, th, doc, m, sounds, pv);
+                draw_handles(p, th, doc, m, crate::face::Graph::Space, pv);
             }
             if let Some(k) = card.face.iter().find(|k| k.ctl == crate::face::Ctl::Load) {
                 draw_load(p, th, doc, m, k.rect);
